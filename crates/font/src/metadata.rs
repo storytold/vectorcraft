@@ -45,7 +45,8 @@ impl FontMetadata {
         Ok((major, fraction))
     }
 
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    /// Checks that a font can store the version, the text and the links.
+    pub fn validate(&self) -> Result<(), String> {
         self.version_parts()?;
         if self.fields().any(|(_, _, value)| value.len() > 2048) {
             return Err("Use at most 2,048 bytes of text per font metadata field.".into());

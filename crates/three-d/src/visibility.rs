@@ -309,6 +309,7 @@ mod tests {
             cap: false,
             visibility_pieces: None,
             surface: None,
+            end: None,
             plane: None,
         }
     }

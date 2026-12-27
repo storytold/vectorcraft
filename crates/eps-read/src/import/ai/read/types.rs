@@ -41,7 +41,7 @@ pub(super) const MAX_POINTS: usize = 4_000_000;
 /// Largest placed file's preview read (pixels).
 pub(super) const MAX_PIXELS: u64 = 1 << 25;
 /// Most placed files whose other placement ([`super::Structure::placed_elsewhere`]) is kept.
-pub(super) const MAX_PLACED_ELSEWHERE: usize = 4096;
+pub(crate) const MAX_PLACED_ELSEWHERE: usize = 4096;
 
 /// The note for an image past the hard limits ([`super::raster::Limits`]) in a file without page
 /// art to replace it.
@@ -51,8 +51,8 @@ pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the ed
 /// that art (#1479).
 pub(super) const LARGE_IMAGES: &str = "very large images";
 
-/// Largest side of the document and its artboards (points).
-pub(super) const MAX_SIDE: f64 = 1e6;
+/// Largest side of the document and its artboards, and the limit on pattern tile coordinates (points).
+pub const MAX_SIDE: f64 = 1e6;
 
 /// Art space (y up) → a pattern's space in the document's terms (y down).
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
@@ -185,6 +185,9 @@ pub(crate) struct GState {
     pub(super) isolate: bool,
     pub(super) knockout: Knockout,
     pub(super) knockout_shape: bool,
+    /// How many texts that were never updated the art was in where the transparency (`Xy`) was set last: in the art of
+    /// more of them, it is carried over from before the innermost one ([`Reader::note_carried_look`]).
+    pub(super) set_in: usize,
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
@@ -233,6 +236,7 @@ impl Default for GState {
             isolate: false,
             knockout: Knockout::Off,
             knockout_shape: false,
+            set_in: 0,
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
@@ -339,6 +343,11 @@ pub(super) struct AddedParts {
     pub(super) last: NodeId,
     /// The transparency that each has without the container's.
     pub(super) own: Vec<PartState>,
+    /// Where they were all painted with one transparency, which what is written after the container takes the place of: how
+    /// many objects are looked at to give them another.
+    pub(super) painted: Option<usize>,
+    /// The entry that each had in [`Reader::type_looks`].
+    pub(super) looks: Vec<Option<PartState>>,
     /// Do they have the container's transparency?
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
@@ -355,6 +364,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::plugin_ended`] when it opened.
+    pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
     pub(super) group_ended: bool,
     /// [`Reader::look_ended`] when it opened.
@@ -385,8 +396,38 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::skipped`] when it opened.
+    pub(super) skipped: usize,
+    /// [`Reader::left_out`] when it opened.
+    pub(super) left_out: usize,
+    /// An opacity mask's art: the warnings about it ([`Reader::warn_once_shown`]).
+    pub(super) notes: Vec<&'static str>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
+    /// The last envelope whose dictionary was read in it, when it doesn't wait for its drawn art.
+    pub(super) drawn_envelope: Option<DrawnEnvelope>,
+}
+
+/// An envelope that stays its drawn art, from its dictionary to its plugin's `XP`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DrawnEnvelope {
+    /// How many children the innermost frame had: its drawn art is the one child after them.
+    pub(super) siblings: usize,
+    /// Its contents hold type.
+    pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
+}
+
+/// What a plugin's `XP` just ended, for the style marker that may follow it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PluginEnded {
+    /// An envelope, the last child of the innermost frame, live or as its drawn art, with this many
+    /// of its text slots right before it.
+    Envelope(usize),
+    /// A blend that wasn't made live: what the file draws of it is the last child of the innermost
+    /// frame. Its own art (its key objects and spine) was taken out, or may still be there.
+    Blend { own_art_out: bool },
 }
 
 /// What VectorCraft's own entries in a group's dictionary say that it stands for.
@@ -585,9 +626,13 @@ pub(super) struct PendingEnvelope {
     /// had: its drawn art is the one child after them.
     pub(super) depth: usize,
     pub(super) siblings: usize,
+    /// Where the innermost of them starts in the data ([`Frame::start`]): a later one can be as deep.
+    pub(super) start: usize,
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
 }
 
 /// What a reader of a pattern's definition has of its head, `(name) llx lly urx ury`: the operands
@@ -631,9 +676,11 @@ pub(super) struct SymbolHead {
 /// The colors a brush's art uses, counted as the page's are once a brush that is kept uses the art.
 #[derive(Debug, Default)]
 pub(super) struct BrushArtColors {
-    /// The named colors its color operators define.
+    /// The named colors defined by its color operators and image separation inks.
     pub(super) spots: Vec<Named>,
-    /// The named colors its gradient stops name.
+    /// The named colors used by its mesh corners.
+    pub(super) mesh_spots: Vec<Named>,
+    /// The colors its gradient stops name.
     pub(super) stop_spots: Vec<Named>,
     /// Its colors set in each model.
     pub(super) cmyk: usize,
@@ -643,12 +690,13 @@ pub(super) struct BrushArtColors {
 }
 
 impl BrushArtColors {
-    /// Keep each name's first definition only, its color operators' before its gradient stops',
-    /// and at most `limit` names in all. The process-color counts stay as they are.
+    /// Keep at most `limit` names, using the first definition in color operator and image ink,
+    /// mesh corner, then gradient stop order.
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut seen = std::collections::HashSet::new();
         let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
         self.spots.retain(|n| keep(n));
+        self.mesh_spots.retain(|n| keep(n));
         self.stop_spots.retain(|n| keep(n));
     }
 }
@@ -671,6 +719,18 @@ pub(super) struct Raster {
     pub(super) max: usize,
     /// A digit waiting for its pair.
     pub(super) half: Option<u8>,
+    /// Its image doesn't show (`1 Xw`, outside a compound path).
+    pub(super) hidden: bool,
+    /// Its image has counted as one that isn't read ([`Reader::count_open_image`]).
+    pub(super) counted: bool,
+}
+
+impl Raster {
+    /// No image was read from the raster object so far: it has none, or `%AI5_EndRaster` has yet to
+    /// end the samples of the one it has.
+    pub(super) fn unread(&self) -> bool {
+        self.operands.is_some() || !self.header_read
+    }
 }
 
 /// A placed file's operands, from `` ` `` and its preview, until `~`.
@@ -775,6 +835,10 @@ pub(super) const EPS_MIME: &str = "application/postscript";
 pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
 
+/// What the open result says of placed files the file's page has the pixels of: they show those.
+pub const LINKED_PAGE_PICTURES: &str =
+    "linked pictures show the copy in the file's PDF part until their files are found: relink them in the Links panel";
+
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a
 /// placeholder.
 pub const LINKED_PLACEHOLDERS: &str =
@@ -861,6 +925,9 @@ pub const NON_NATIVE_ART: &str = "Non-native art";
 /// The note for a file with a graph (`%_Gs` … `%_GS`) whose data and settings can't be kept: its
 /// drawn art comes in as plain art.
 pub const GRAPH_PLAIN: &str = "graphs come in as plain art, without their data or settings";
+
+/// The note for an editable graph that keeps its drawn paint where a pattern customization cannot be read.
+pub const GRAPH_PATTERN_UNREAD: &str = "graphs stay editable, but some pattern customizations could not be read";
 
 /// The note for a graph that starts inside another or doesn't end before its layer does: the art
 /// read so far is kept, and what follows the layer is read as usual.

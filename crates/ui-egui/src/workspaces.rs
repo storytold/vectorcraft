@@ -366,11 +366,13 @@ pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
                 app.ui.touch_workspace_restore = Some(current_name(&app.ui).to_string());
             }
             // Touch is built in, so the switch finds it.
+            crate::shortcuts::switches::end_views(app, &["view.rulers"]);
             let _ = switch(app, TOUCH);
         }
     } else if app.ui.touch_workspace_restore.is_some() && is_current(&app.ui, TOUCH) {
         let back = app.ui.touch_workspace_restore.take().filter(|n| find(&app.ui, n).is_some()).unwrap_or_else(|| ESSENTIALS.to_string());
         // `back` names a workspace that exists (or Essentials), so the switch finds it.
+        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
         let _ = switch(app, &back);
     } else if !auto {
         app.ui.touch_workspace_restore = None;
@@ -899,6 +901,10 @@ fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Re
     if id != change.id || new_id != change.new_id || saved_again {
         return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
     }
+    if !matches!(&change.call, WorkspaceCall::Delete(_)) {
+        // Restore the rulers setting before the workspace saves or replaces it.
+        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
+    }
     match &change.call {
         WorkspaceCall::Save(name) => save_as(&mut app.ui, name),
         WorkspaceCall::Switch(key) => switch(app, key).map(drop),
@@ -1090,8 +1096,6 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
 
 #[cfg(test)]
 mod tests {
-    use craft::behavior::dock::{Action, Permissions};
-
     use super::*;
 
     include!("tests/support/workspaces/tests.rs");
@@ -1359,49 +1363,6 @@ mod tests {
         assert_eq!(app.ui.brightness, crate::theme::Brightness::Light);
     }
 
-    /// A built-in workspace shows the panel it is for, from its collapsed column too: the second
-    /// panel it brings forward (Automation's Actions) as well as the only one (Painting's
-    /// Brushes). A panel closed there stays closed when the workspace is left and switched back
-    /// to, and Reset opens it again.
-    #[test]
-    fn builtin_workspaces_show_their_panel_after_switch_and_reset() {
-        let showing = crate::panel_docking::showing;
-        let mut app = app();
-        for (name, panel) in [("Painting", "brushes"), ("Automation", "actions"), ("Essentials Classic", "color")] {
-            switch(&mut app, name).unwrap();
-            assert!(showing(&app.ui, panel), "{name} shows {panel}");
-        }
-        assert!(crate::panel_docking::layout_of(&app.ui).opens_in_flyout(&"color".to_string()), "Classic's Color opens from its icon");
-        app.ui.open_panel = None;
-        switch(&mut app, ESSENTIALS).unwrap();
-        assert!(!showing(&app.ui, "color"), "Essentials opens no panel");
-        switch(&mut app, "Essentials Classic").unwrap();
-        assert!(!showing(&app.ui, "color"), "Classic comes back as it was left");
-        reset(&mut app);
-        assert!(showing(&app.ui, "color"), "Reset Essentials Classic shows Color again");
-    }
-
-    #[test]
-    fn save_apply_round_trip() {
-        let mut app = app();
-        app.ui.control_bar = true;
-        for panel in ["layers", "stroke"] {
-            Arc::make_mut(&mut app.ui.dock_workspace).apply(Action::activate(panel.to_string()), false, |_: &String| Permissions::ALL).unwrap();
-        }
-        let layout = crate::panel_docking::layout_of(&app.ui).clone();
-        save_as(&mut app.ui, "Mine").unwrap();
-        switch(&mut app, ESSENTIALS).unwrap();
-        assert!(!app.ui.control_bar);
-        switch(&mut app, "Mine").unwrap();
-        assert!(app.ui.control_bar);
-        assert_eq!(crate::panel_docking::layout_of(&app.ui), &layout);
-        // Survives the UiState JSON round trip.
-        let back: UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
-        let back = back.sanitized();
-        assert_eq!(back.workspaces, app.ui.workspaces);
-        assert_eq!(current_name(&back), "Mine");
-    }
-
     /// Painting lays the Tools panel out in two columns and Window › Toolbars › Double Column reads
     /// checked; every other built-in workspace has one column. Switching back to Essentials brings
     /// back its own column count, as it was left, and Reset Painting gives two columns again.
@@ -1616,27 +1577,5 @@ mod tests {
         prefs["workspaces"]["records"][id.as_str()]["taskBarHiddenActions"] = json!("fill");
         let read: UiState = serde_json::from_value(prefs).unwrap();
         assert!(read.workspaces.records[&id].task_bar_hidden_actions.is_empty(), "a value that is not a list shows every action");
-    }
-
-    /// Failed transitions and selecting or saving the current workspace leave the opening valid.
-    #[test]
-    fn workspace_options_accepts_without_a_successful_transition() {
-        use crate::tests::{panel_harness::Panel, picks::dialogs};
-        use craft::ui::contract::Role;
-        let mut app = app();
-        save_as(&mut app.ui, "Custom").unwrap();
-        let mut panel = Panel::new(app, dialogs);
-        panel.app().run("window.workspace.options", json!({})).unwrap();
-        panel.frame();
-        panel.click_role("Type", Role::COMBO_BOX);
-        panel.click("Millimeters");
-        assert!(panel.app().run("window.workspace", json!({"name": "Missing"})).is_err());
-        assert!(panel.app().run("window.workspace.new", json!({"name": ""})).is_err());
-        panel.app().run("window.workspace", json!({"name": "Custom"})).unwrap();
-        panel.app().run("window.workspace.new", json!({"name": "Custom"})).unwrap();
-        panel.click("OK");
-        assert_eq!(units(&panel.app()), mm_type());
-        let closed = panel.app().dialogs().unwrap().with(|host| host.open_serial(dialog_id(crate::dialogs::workspace_options::KIND)).is_none());
-        assert!(closed, "the accepted dialog closes");
     }
 }

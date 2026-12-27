@@ -2,135 +2,10 @@ use craft::menu::Node;
 
 use super::*;
 use crate::i18n::LangExt;
+use craft::keymap::CommandRef;
+use serde_json::Value;
 
 include!("../tests/support/menus/tests.rs");
-
-/// The label the built bar shows for `id`, with the step-naming wording (Undo Move) applied.
-fn shown_label(app: &mut VectorcraftApp, id: &str) -> Option<String> {
-    let ctx = crate::testing::ui_context();
-    crate::menus::model::refresh(app, &ctx);
-    // The bar keeps an item's own label; the row shows its state's title, which the model makes so.
-    let app = &*app;
-    app.menus.bar.items().into_iter().find(|it| it.command.id == id).map(|it| crate::menus::shown_label(app, id, &it.command.params, &it.label))
-}
-
-/// One frame of the whole app on `ctx`, with `events` as the host's input.
-fn app_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
-    let raw =
-        egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0))), ..Default::default() };
-    crate::testing::app_frame(app, ctx, raw);
-}
-
-/// The first open dialog and its fields.
-fn open_dialog(app: &VectorcraftApp) -> (craft::ui::dialog::OpenDialog, serde_json::Map<String, Value>) {
-    let dialog = crate::tests::picks::open_dialogs(app).into_iter().next().expect("a dialog is open");
-    let fields = match &dialog.fields {
-        Some(Value::Object(fields)) => fields.clone(),
-        _ => serde_json::Map::new(),
-    };
-    (dialog, fields)
-}
-
-/// A text field of an open dialog's fields.
-fn text_of(fields: &serde_json::Map<String, Value>, key: &str) -> String {
-    fields.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
-}
-
-/// Sets `fields` on the open dialog, then confirms it (`ok`) or cancels it.
-fn answer_open(app: &mut VectorcraftApp, fields: Value, ok: bool) {
-    let (dialog, _) = open_dialog(app);
-    let fields: Vec<(&str, Value)> = fields.as_object().into_iter().flatten().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    crate::tests::picks::answer_dialog(app, dialog.id, &fields, ok);
-}
-
-#[test]
-fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
-    let ctx = app.ui_ctx.clone().unwrap();
-    crate::tests_synthetic::key_frame(&mut app, &ctx, vec![]);
-    let view = menu_nodes("View");
-    let items = submenu_nodes(&view, "Snapping").expect("View › Snapping");
-    let expected = [
-        ("Smart Guides", "view.smartGuides"),
-        ("Snap to Point", "view.snapToPoint"),
-        ("Snap to Grid", "view.snapToGrid"),
-        ("Snap to Pixel", "view.snapToPixel"),
-        ("Snap to Glyph", "view.snapToGlyph"),
-        ("Pixel Snapping Options…", "view.snapToPixel.options"),
-    ];
-    assert_eq!(items.len(), 8);
-    assert_eq!(separators(items), [5]);
-    let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
-    assert_eq!(commands, expected);
-    let entries = menu_entries(&app);
-    for (_, id) in expected.iter().take(5) {
-        let top = entries.iter().find(|e| e.path == ["View"] && e.command.as_deref() == Some(id)).unwrap();
-        let nested = entries.iter().find(|e| e.path == ["View", "Snapping"] && e.command.as_deref() == Some(id)).unwrap();
-        assert_eq!(top.shortcut, nested.shortcut, "{id}");
-        assert_eq!(top.shortcut, shortcut_of(&app, id).map(|c| c.to_string()).unwrap_or_default(), "{id}");
-    }
-    let previous_lang = crate::i18n::current();
-    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
-    model::refresh(&mut app, &ctx);
-    let view = app.menus.bar.menus.iter().find(|m| m.title == tl!("View")).unwrap();
-    let translated = tl!("Snapping").to_string();
-    let localized = submenu_nodes(&view.children, &translated).is_some();
-    crate::i18n::set_current(previous_lang);
-    assert!(localized, "the built menu uses the localized Snapping label");
-    assert_ne!(translated, "Snapping");
-}
-
-#[test]
-fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
-    use crate::tests::panel_harness::Panel;
-    use craft::behavior::Mixed;
-
-    // Draw the model's real Snapping children in a small menu bar, without the top-level
-    // duplicate rows, so each pointer target and its checkmark have an unambiguous name.
-    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-        model::refresh(app, ui.ctx());
-        let view = app.menus.bar.menus.iter().find(|m| m.title == "View").unwrap();
-        let items = submenu_nodes(&view.children, "Snapping").unwrap().to_vec();
-        let bar = craft::tracked::Tracked::new(craft::menu::MenuBar::new(vec![craft::menu::Menu::new("Snapping", items)]));
-        craft::menu::MenuBarUi::new(&bar).show(ui);
-    }
-    let states = |app: &VectorcraftApp| {
-        let v = &app.ui.view;
-        [v.smart_guides, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph]
-    };
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("file.new", json!({})).unwrap();
-    let mut menu = Panel::new(app, draw);
-    menu.click("Snapping");
-    for (index, (label, id)) in [
-        ("Smart Guides", "view.smartGuides"),
-        ("Snap to Point", "view.snapToPoint"),
-        ("Snap to Grid", "view.snapToGrid"),
-        ("Snap to Pixel", "view.snapToPixel"),
-        ("Snap to Glyph", "view.snapToGlyph"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for _ in 0..2 {
-            let before = states(&menu.app());
-            assert!(menu.enabled(label), "{id}");
-            assert_eq!(checked(&menu.app(), id, &Value::Null), Some(before[index]), "{id}");
-            // The shared renderer exposes the state of the row's drawn checkmark.
-            assert_eq!(menu.toggled(label), Some(Mixed::Same(before[index])), "{id}");
-            menu.click(label);
-            let mut expected = before;
-            expected[index] = !expected[index];
-            assert_eq!(states(&menu.app()), expected, "{id} must toggle only its own state");
-            assert_eq!(checked(&menu.app(), id, &Value::Null), Some(expected[index]), "{id}");
-            menu.click("Snapping");
-            assert_eq!(menu.toggled(label), Some(Mixed::Same(expected[index])), "{id}");
-        }
-    }
-    assert!(menu.enabled("Pixel Snapping Options…"));
-    assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
-}
 
 #[test]
 fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
@@ -324,56 +199,6 @@ fn window_menu_labels_start_in_one_column() {
         let at = x(label, role);
         assert!((at - column).abs() < 0.5, "{label:?} starts at {at}, the checked {on:?} at {column}");
     }
-}
-
-/// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
-/// window's keymap. Each test that uses it runs in a process of its own ([`crate::testing::in_own_process`]): the menus'
-/// key holds the installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in
-/// that another test installs, or a font it adds, rebuilds this app's menus.
-fn settled_app() -> (VectorcraftApp, egui::Context) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
-    vectorcraft_text::FontDb::global().family_list();
-    app.run("file.new", json!({})).unwrap();
-    let ctx = crate::testing::ui_context();
-    for _ in 0..3 {
-        app_frame(&mut app, &ctx, vec![]);
-    }
-    (app, ctx)
-}
-
-/// A key press that a dialog takes builds the menus' states again once: the frames after it, with no press, keep them.
-/// The same key with no dialog or field to take it keeps them.
-#[test]
-fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
-    if !crate::testing::in_own_process("menus::tests::a_key_press_a_dialog_takes_rebuilds_the_menus_once") {
-        return;
-    }
-    let (mut app, ctx) = settled_app();
-    // F20 runs no command and changes nothing the menus show.
-    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-    let rebuilds = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
-        let before = app.menus.rebuilds;
-        app_frame(app, &ctx, events);
-        for _ in 0..4 {
-            app_frame(app, &ctx, vec![]);
-        }
-        app.menus.rebuilds - before
-    };
-    assert_eq!(rebuilds(&mut app, vec![]), 0, "idle frames keep the menus");
-    assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 0, "a key nothing takes keeps the menus");
-    app.run("file.documentSetup", json!({})).unwrap();
-    rebuilds(&mut app, vec![]);
-    // No field of the dialog has the keys: the dialog itself takes them.
-    ctx.memory_mut(|m| {
-        if let Some(field) = m.focused() {
-            m.surrender_focus(field);
-        }
-    });
-    rebuilds(&mut app, vec![]);
-    assert!(app.any_dialog_open(), "Document Setup is open");
-    assert!(!craft::ui::runtime::windows::WindowHost::of(&ctx).typing(), "no text field has the keys");
-    assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 1, "a key the dialog takes rebuilds the menus once");
 }
 
 /// A click away from the canvas builds the menus' states again once, at its release: the frame with its press keeps
@@ -652,52 +477,6 @@ fn closing_a_panel_flyout_unchecks_its_window_row() {
     assert!(!checked(&app), "the Window row is unchecked after its panel's flyout closes");
 }
 
-/// A view turned by the canvas's navigation (a Shift+drag on the canvas), with no command and no document change, moves
-/// View › Rotate View's check to the angle it was turned to.
-#[test]
-fn a_view_turned_on_the_canvas_moves_the_rotate_view_check() {
-    use craft::ui::runtime::commands::CommandState;
-    if !crate::testing::in_own_process("menus::tests::a_view_turned_on_the_canvas_moves_the_rotate_view_check") {
-        return;
-    }
-    let (mut app, ctx) = settled_app();
-    let rows: Vec<CommandRef> = app.menus.bar.items().into_iter().filter(|it| it.command.id == "view.rotate").map(|it| it.command.clone()).collect();
-    let angle = |row: &CommandRef| row.params["angle"].as_f64().unwrap_or(0.0);
-    let turned = rows.iter().find(|row| angle(row) != 0.0).expect("Rotate View lists an angle other than 0").clone();
-    let checked = |app: &VectorcraftApp, row: &CommandRef| app.menus.states.get(row).and_then(CommandState::is_checked) == Some(true);
-    assert!(!checked(&app, &turned), "the view starts unturned");
-    app.view_mut().expect("a view").rotation = angle(&turned);
-    for _ in 0..2 {
-        app_frame(&mut app, &ctx, vec![]);
-    }
-    assert!(checked(&app, &turned), "the angle the view is turned to is checked");
-}
-
-/// A font added to the fonts the whole process shares builds the menus again with no input, Type › Font then lists it,
-/// and the idle frames after that keep the menus.
-#[test]
-fn a_new_font_rebuilds_the_menus() {
-    const FAMILY: &str = "Menurebuild Sans";
-    if !crate::testing::in_own_process("menus::tests::a_new_font_rebuilds_the_menus") {
-        return;
-    }
-    let (mut app, ctx) = settled_app();
-    let lists =
-        |app: &VectorcraftApp| app.menus.bar.items().into_iter().any(|it| it.command.id == "text.setStyle" && it.command.params["font"] == FAMILY);
-    assert!(!lists(&app));
-    let font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "Version 1.000", "MenurebuildSans-Regular"));
-    let before = app.menus.rebuilds;
-    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1);
-    app_frame(&mut app, &ctx, vec![]);
-    assert!(app.menus.rebuilds > before, "the new font rebuilds the menus");
-    assert!(lists(&app), "Type › Font lists {FAMILY}");
-    let after = app.menus.rebuilds;
-    for _ in 0..3 {
-        app_frame(&mut app, &ctx, vec![]);
-    }
-    assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
-}
-
 #[test]
 fn create_font_is_available_with_or_without_an_active_drawing() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -712,81 +491,6 @@ fn create_font_is_available_with_or_without_an_active_drawing() {
     assert!(enabled(&app, "type.createFont"));
     app.run("type.createFont", json!({})).unwrap();
     assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
-}
-
-#[test]
-fn help_f1_opens_discover_without_a_document() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    let help = menu_nodes("Help");
-    assert!(command_rows(&help).iter().any(|(label, id, _)| (*label, *id) == ("VectorCraft Help…", "help.discover")));
-    assert!(enabled(&app, "help.discover"));
-    let ctx = crate::testing::ui_context();
-    for _ in 0..3 {
-        app_frame(&mut app, &ctx, vec![]);
-    }
-    // A press and its release, as a keyboard sends them: a second press of a key still down is a repeat.
-    let key =
-        |key| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
-    app_frame(&mut app, &ctx, key(egui::Key::F1).to_vec());
-    assert!(crate::panel_docking::showing(&app.ui, "discover"));
-    assert!(app.session.active().is_none());
-    app.run("help.discover", json!({})).unwrap();
-    assert!(crate::panel_docking::showing(&app.ui, "discover"));
-
-    let tools = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
-    let tool = tools["results"].as_array().unwrap().iter().position(|hit| hit["kind"] == "tool" && hit["id"] == "rectangle").unwrap();
-    let active_tool = app.session.tool_id();
-    let picked = app.run("help.discover.choose", json!({"index": tool})).unwrap();
-    assert_eq!(picked["result"]["id"], "rectangle");
-    assert!(app.ui.learn_locate.is_some());
-    assert_eq!(app.session.tool_id(), active_tool);
-    for _ in 0..2 {
-        app_frame(&mut app, &ctx, vec![]);
-    }
-    app_frame(&mut app, &ctx, key(egui::Key::Escape).to_vec());
-    assert!(!crate::panel_docking::showing(&app.ui, "discover"));
-    app.run("help.discover", json!({})).unwrap();
-    app.run("help.discover.back", json!({})).unwrap();
-    assert_eq!(app.ui.discover.query, "rectangle");
-    assert!(app.ui.discover.selected.is_none());
-    // PLAN: assumed `shortcuts.set` takes the tool's binding key `tool:rectangle` as its id
-    app.run("shortcuts.set", json!({"id": "tool:rectangle", "shortcut": "Shift+9"})).unwrap();
-    let tools = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
-    assert!(tools["results"].as_array().unwrap().iter().any(|hit| hit["kind"] == "tool" && hit["id"] == "rectangle" && hit["shortcut"] == "Shift+9"));
-
-    let commands = app.run("help.discover.search", json!({"query": "file.newDialog"})).unwrap();
-    let command = commands["results"].as_array().unwrap().iter().position(|hit| hit["id"] == "file.newDialog").unwrap();
-    app.run("help.discover.choose", json!({"index": command})).unwrap();
-    assert!(!app.any_dialog_open());
-    assert!(app.session.active().is_none());
-
-    let tutorial = crate::panels::learn::catalog::SKILLS[0].tutorials.first().unwrap();
-    let found = app.run("help.discover.search", json!({"query": tutorial.title})).unwrap();
-    let index = found["results"].as_array().unwrap().iter().position(|hit| hit["kind"] == "tutorial" && hit["id"] == tutorial.id).unwrap();
-    app.run("help.discover.choose", json!({"index": index})).unwrap();
-    assert!(app.session.active().is_none());
-    let text = crate::tests_labels::painted_text(&mut app, crate::panels::discover::show);
-    assert!(text.contains(tutorial.title), "{text}");
-    app.ui.discover.focus = true;
-    app_frame(&mut app, &ctx, vec![]);
-    app_frame(&mut app, &ctx, key(egui::Key::Escape).to_vec());
-    assert!(!crate::panel_docking::showing(&app.ui, "discover"));
-
-    app.run("file.new", json!({})).unwrap();
-    app.run("help.discover", json!({})).unwrap();
-    app.select_tool(vectorcraft_tools::addons::polygonal_lasso::ID);
-    let view = app.view_info();
-    for (x, y) in [(40.0, 40.0), (80.0, 40.0)] {
-        let down = vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, x, y);
-        let up = vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, x, y);
-        app.session.pointer(&down, view).unwrap();
-        app.session.pointer(&up, view).unwrap();
-    }
-    assert!(app.session.tool_ends_on_escape(view));
-    let canvas_ctx = crate::testing::ui_context();
-    app_frame(&mut app, &canvas_ctx, key(egui::Key::Escape).to_vec());
-    assert!(!app.session.tool_ends_on_escape(view));
-    assert!(crate::panel_docking::showing(&app.ui, "discover"));
 }
 
 /// In Standard Screen Mode Tab hides the panels, the toolbars and the Control bar, and the next Tab
@@ -1018,141 +722,6 @@ fn names_in_menus_are_not_interface_labels() {
     }
 }
 
-/// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
-#[test]
-fn map_art_dialogs_require_selected_artwork() {
-    for effect in [vectorcraft_effects::CLASSIC_EXTRUDE, vectorcraft_effects::CLASSIC_REVOLVE] {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
-        app.last_effect = Some((effect.into(), json!({})));
-        let dialog_on = |app: &VectorcraftApp| {
-            menu_entries(app).iter().find(|row| row.command.as_deref() == Some("effect.dialog") && row.params["effect"] == effect).unwrap().enabled
-        };
-        assert!(!dialog_on(&app), "no document supplies surfaces");
-        assert!(!enabled(&app, "effect.last"));
-        let error = app.run("effect.last", json!({})).unwrap_err();
-        assert!(error.contains("Select artwork"), "a request without a document explains the missing artwork: {error}");
-
-        app.run("file.new", json!({})).unwrap();
-        let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
-        app.run("layer.target", json!({"id": layer})).unwrap();
-        assert!(!dialog_on(&app), "a layer target has no selected surface source");
-        assert!(!enabled(&app, "effect.last"), "Last Effect opens the same dialog");
-        assert!(enabled(&app, "effect.applyLast"), "applying stored settings needs no surface controls");
-        for (command, params) in [("effect.dialog", json!({"effect": effect})), ("effect.last", json!({}))] {
-            let error = app.run(command, params).unwrap_err();
-            assert!(error.contains("Select artwork"), "direct requests explain the missing surface source: {error}");
-            assert!(app.three_d_dialog.is_none(), "a refused request opens no dialog");
-        }
-
-        let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
-        app.run("select.set", json!({"ids": [art]})).unwrap();
-        assert!(dialog_on(&app), "selected artwork supplies surfaces");
-        assert!(enabled(&app, "effect.last"));
-        app.run("effect.dialog", json!({"effect": effect})).unwrap();
-        assert!(app.three_d_dialog.is_some());
-        app.run("effect.last", json!({})).unwrap();
-        assert!(app.three_d_dialog.is_some());
-    }
-}
-
-#[test]
-fn last_effect_dialog_and_view_toggles() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
-    app.run("file.new", json!({})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    assert!(!enabled(&app, "effect.last"));
-    app.last_effect = Some(("distort.roughen".into(), json!({"size": 9})));
-    assert!(enabled(&app, "effect.last"));
-    assert_eq!(dynamic_label(&app, "effect.last", "Last Effect…"), "Last Effect: Roughen…");
-    app.run("effect.last", json!({})).unwrap();
-    // PLAN: the effect dialog's `__effect` and `size` fields need the effect dialog's own typed reader (effects set)
-    assert!(app.any_dialog_open(), "Last Effect… opens the effect's dialog");
-    for (id, on, off) in [
-        ("view.textThreads", "Hide Text Threads", "Show Text Threads"),
-        ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator"),
-        ("view.livePaintGaps", "Show Live Paint Gaps", "Hide Live Paint Gaps"),
-        ("view.curvatureComb", "Show Curvature Comb", "Hide Curvature Comb"),
-        ("type.hiddenCharacters", "Show Hidden Characters", "Hide Hidden Characters"),
-        ("view.template", "Hide Template", "Show Template"),
-    ] {
-        assert_eq!(dynamic_label(&app, id, ""), on);
-        app.run(id, json!({})).unwrap();
-        assert_eq!(dynamic_label(&app, id, ""), off);
-    }
-}
-
-/// Edit › Undo and Edit › Redo name the step in the UI language as the History panel lists it: a
-/// step that applied an effect by the effect's name as the Effect menu shows it
-/// (`i18n::effect_name`), even where the plain row of its English label holds another word, as
-/// French does for Feather, and any other step by `panels::history::step_name` of its label.
-#[test]
-fn undo_and_redo_name_the_step_as_the_history_panel_does() {
-    let fr = crate::i18n::Lang::from_code("fr").expect("fr registered");
-    crate::i18n::set_current(fr);
-    let mut app = app_with_a_rectangle();
-    app.run("effect.apply", json!({"effect": "stylize.feather"})).unwrap();
-    assert_eq!(app.session.active().unwrap().history.undo.last().map(|h| h.label.as_str()), Some("Feather"));
-    let shown = |app: &mut VectorcraftApp, id: &'static str| shown_label(app, id).unwrap_or_else(|| panic!("{id} is not a menu item"));
-    let step = |lang, template: &str, name: &str| crate::i18n::fmt(crate::i18n::tr(lang, template), &[("name", name)]);
-    let feather = crate::i18n::effect_name(fr, "stylize.feather").expect("the Effect menu names Feather");
-    assert_eq!(shown(&mut app, "edit.undo"), step(fr, "Undo {name}", &feather));
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(shown(&mut app, "edit.redo"), step(fr, "Redo {name}", &feather));
-    // Japanese names a rectangle in other words than English.
-    let ja = crate::i18n::Lang::from_code("ja").expect("ja registered");
-    crate::i18n::set_current(ja);
-    let rectangle = crate::panels::history::step_name(ja, "Rectangle").unwrap_or_else(|| "Rectangle".to_string());
-    assert_eq!(shown(&mut app, "edit.undo"), step(ja, "Undo {name}", &rectangle), "a step with a plain row");
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    assert_eq!(shown(&mut app, "edit.redo"), "Redo Feather");
-}
-
-/// Type › Type on a Path › Center on Top and Center on Bottom run `type.pathCenter.top` and
-/// `.bottom`, which the command palette also runs without params, and are enabled for type on a
-/// closed path only.
-#[test]
-fn center_on_top_and_bottom_are_type_on_a_path_items() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("file.new", json!({})).unwrap();
-    let type_menu = menu_nodes("Type");
-    let items: Vec<(&str, &str)> = command_rows(submenu_nodes(&type_menu, "Type on a Path").unwrap_or_default())
-        .into_iter()
-        .filter(|(_, id, params)| id.starts_with("type.pathCenter") && params.is_null())
-        .map(|(label, id, _)| (label, id))
-        .collect();
-    let ids = ["type.pathCenter.top", "type.pathCenter.bottom"];
-    assert_eq!(items, [("Center on Top", ids[0]), ("Center on Bottom", ids[1])]);
-    let palette = crate::palette::items();
-    for (label, id) in items {
-        assert!(palette.iter().any(|(l, i)| l == &format!("Type › Type on a Path › {label}") && i == id), "{label}");
-    }
-    let line = app.run("path.create", json!({"d": "M60 150 L340 150"})).unwrap()["id"].clone();
-    let open = app.run("text.createInPath", json!({"path": line, "mode": "onPath", "text": "Along", "at": [60, 150]})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [open]})).unwrap();
-    assert!(ids.iter().all(|id| !enabled(&app, id)), "type on an open path");
-    let square = app.run("path.create", json!({"d": "M60 200 L160 200 L160 300 L60 300 Z"})).unwrap()["id"].clone();
-    let closed = app.run("text.createInPath", json!({"path": square, "mode": "onPath", "text": "Round", "at": [60, 200]})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [closed]})).unwrap();
-    assert!(ids.iter().all(|id| enabled(&app, id)));
-    app.run("select.set", json!({"ids": [closed, open]})).unwrap();
-    assert!(ids.iter().all(|id| !enabled(&app, id)), "type on a closed path and on an open one");
-    // A palette pick runs the command with no params.
-    app.run("select.set", json!({"ids": [closed]})).unwrap();
-    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
-    let fired = Fired::new(craft::menu::CommandRef::new(ids[0]), FireSource::Palette, FirePhase::Press, 0.0);
-    crate::shortcuts::run_fired(&mut app, &crate::testing::ui_context(), &fired);
-    let doc = &app.session.active().unwrap().doc;
-    let start = match &doc.node(vectorcraft_doc::NodeId(closed.as_u64().unwrap())).unwrap().kind {
-        vectorcraft_doc::NodeKind::Text(t) => match t.kind {
-            vectorcraft_doc::TextKind::OnPath { start, .. } => start,
-            ref k => panic!("{k:?}"),
-        },
-        k => panic!("{k:?}"),
-    };
-    // Once round, the middle of the top edge an eighth of the way round.
-    assert!((start - 0.625).abs() < 1e-6, "{start}");
-}
-
 /// Type › Optical Margin Alignment menu check uses `shared_text_flag`; mixed values stay unchecked.
 #[test]
 fn optical_margin_alignment_menu_unchecked_when_shared_flag_none() {
@@ -1212,63 +781,6 @@ fn panel_ids_are_case_insensitive_and_labels_work() {
     assert!(checked(&app, "window.panel", &json!({"panel": "Layers"})).unwrap());
 }
 
-/// A document's 25 views are all listed at the bottom of the View menu, by name, and the last
-/// one brings back its zoom, centre and rotation after the view changed.
-#[test]
-fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
-    app.run("file.new", json!({})).unwrap();
-    for i in 1..=25 {
-        {
-            let v = app.view_mut().unwrap();
-            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, craft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
-        }
-        invoke(&mut app, "view.saved.new", json!({}));
-        answer_open(&mut app, json!({}), true);
-    }
-    assert_eq!(app.session.active().unwrap().doc.views.len(), 25);
-    let entries = menu_entries(&app);
-    let at = |id: &str| entries.iter().position(|e| e.command.as_deref() == Some(id));
-    let (edit, first, last) = (at("view.saved.edit").unwrap(), at("view.goto1").unwrap(), at("view.goto25").unwrap());
-    assert!(edit < first && last == first + 24, "listed in order after Edit Views…");
-    assert!(enabled(&app, "view.goto25"));
-    assert_eq!(display_label(&app, "view.goto25", "Saved View"), "View 25");
-    // The document's 26th view is refused, so there is never one the menu leaves out.
-    invoke(&mut app, "view.saved.new", json!({}));
-    answer_open(&mut app, json!({}), true);
-    assert!(app.any_dialog_open(), "the refused name leaves the dialog open");
-    answer_open(&mut app, json!({}), false);
-    {
-        let v = app.view_mut().unwrap();
-        (v.zoom, v.center, v.rotation) = (1.0, craft_geom::Point::new(0.0, 0.0), 0.0);
-    }
-    assert_eq!(app.run("view.goto25", json!({})).unwrap()["name"], "View 25");
-    let v = app.view().unwrap();
-    assert_eq!((v.zoom, v.center.x, v.center.y, v.rotation), (6.25, 250.0, -125.0, 25.0));
-}
-
-/// Edit Views… is off without a saved view and opens its list on the document's views, the
-/// way Edit Selection… does.
-#[test]
-fn edit_views_opens_its_dialog_on_the_saved_views() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
-    app.run("file.new", json!({})).unwrap();
-    assert!(!enabled(&app, "view.saved.edit"));
-    invoke(&mut app, "view.saved.edit", json!({}));
-    assert!(!app.any_dialog_open());
-    assert!(app.ui.status.contains("No saved views"), "{}", app.ui.status);
-    app.run("view.saved.new", json!({"name": "Detail"})).unwrap();
-    app.run("view.saved.new", json!({"name": "Page"})).unwrap();
-    assert!(enabled(&app, "view.saved.edit"));
-    invoke(&mut app, "view.saved.edit", json!({}));
-    let (_, fields) = open_dialog(&app);
-    assert_eq!((text_of(&fields, "orig1"), text_of(&fields, "name1")), ("Page".to_string(), "Page".to_string()));
-    // Deleting a view takes its slot out of the menu.
-    answer_open(&mut app, json!({"deleted0": true}), true);
-    assert_eq!(dynamic_label(&app, "view.goto1", ""), "Page");
-    assert!(shown_state(&app, "view.goto2", &Value::Null).is_none());
-}
-
 /// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
 #[test]
 fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
@@ -1306,54 +818,6 @@ fn the_context_menu_names_the_undo_and_redo_step() {
 }
 
 #[test]
-fn save_selection_asks_for_a_name() {
-    let mut app = app_with_a_rectangle();
-    invoke(&mut app, "select.save", json!({}));
-    let (dialog, fields) = open_dialog(&app);
-    assert_eq!(
-        (dialog.key.as_deref(), app.command_dialog.label(), text_of(&fields, "name").as_str()),
-        (Some("select.save"), Some("Save Selection"), "Selection 1")
-    );
-    // OK saves under the name typed.
-    answer_open(&mut app, json!({"name": "Logo"}), true);
-    assert_eq!(app.run("select.savedList", json!({})).unwrap(), json!(["Logo"]));
-    // The next one starts from the first free name.
-    invoke(&mut app, "select.save", json!({}));
-    assert_eq!(text_of(&open_dialog(&app).1, "name"), "Selection 1");
-}
-
-/// #8521: a case can be shorter in bytes (`ſ` upper case is `S`): after Change Case the Type tool
-/// still selects the characters it changed, so a second Change Case leaves the next one alone.
-#[test]
-fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("text.create", json!({"x": 40, "y": 40, "text": "ſx"})).unwrap()["id"].as_u64().unwrap();
-    let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
-        _ => String::new(),
-    };
-    app.session.select_tool("type", Default::default()).unwrap();
-    // Selected from the end back: the anchor stays at the end.
-    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 0}));
-    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
-    assert_eq!(plain(&app), "Sx");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 0, 1)));
-    assert_eq!(app.session.tool_options()["anchor"], json!(1));
-    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
-    assert_eq!(plain(&app), "Sx", "the x was never selected");
-    // Undo leaves a caret, as after any change the Type tool did not make.
-    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 2}));
-    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
-    assert_eq!(plain(&app), "SX");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 1, 2)));
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(plain(&app), "Sx");
-    let (_, a, b) = crate::panels::character::text_editing(&app).unwrap();
-    assert_eq!(a, b, "nothing selected after Undo");
-}
-
-#[test]
 fn change_case_from_the_menu_keeps_the_selection_after_a_dialog_preview_reflows_text() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
@@ -1379,175 +843,6 @@ fn change_case_from_the_menu_keeps_the_selection_after_a_dialog_preview_reflows_
     invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
     assert_eq!(case_text(&app, b).plain_text(), expected);
     assert_eq!(crate::panels::character::text_editing_shown(&app), Some((vectorcraft_doc::NodeId(b), 1, 2)));
-}
-
-/// #8521: in threaded text, Type > Change Case keeps exactly the changed characters selected, when
-/// the case makes them wider and the characters after them flow into the next frame, and when it
-/// makes them narrower and characters flow back.
-#[test]
-fn change_case_from_the_menu_keeps_the_selection_while_threaded_text_flows() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
-    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
-    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
-    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
-    let b = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.run("text.thread.create", json!({})).unwrap();
-    let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
-        _ => String::new(),
-    };
-    // "the quick brown fox jumps over the lazy dog and keeps ", in the first frame.
-    let word = 54;
-    assert!(plain(&app, a).len() > word);
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": word}));
-    let held = plain(&app, a).len();
-    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
-    assert!(plain(&app, a).len() < held, "the capitals are wider: text flows into the second frame");
-    assert_eq!(plain(&app, a)[..word], story[..word].to_uppercase());
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), 0, word)));
-    let held = plain(&app, a).len();
-    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
-    assert!(plain(&app, a).len() > held, "the small letters are narrower: text flows back");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), 0, word)));
-    assert_eq!(plain(&app, a) + &plain(&app, b), story, "only the selected characters changed");
-}
-
-/// Two threaded frames of `lead BBBBBBBBBBBBBBBB tail tail tail` (with the long word in small
-/// letters when not `capitals`), at 12 pt: the first is one line deep and as wide as halfway between
-/// its line with the long word in small letters and with it in capitals, as point type sets them, so
-/// the word in capitals starts the second frame and in small letters fits the first. → (the app, the
-/// first frame, the second, the word in small letters and in capitals, the story)
-fn frames_a_case_change_flows(capitals: bool) -> (VectorcraftApp, u64, u64, &'static str, &'static str, String) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
-    let (lower, upper) = ("bbbbbbbbbbbbbbbb", "BBBBBBBBBBBBBBBB");
-    let mut width = |words: String| {
-        let id = app.run("text.create", json!({"x": 10, "y": 250, "text": words, "size": 12})).unwrap()["id"].as_u64().unwrap();
-        let w = case_text(&app, id).cached_bounds.unwrap().width();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        app.run("edit.clear", json!({})).unwrap();
-        w
-    };
-    let (narrow, wide) = (width(format!("lead {lower}")), width(format!("lead {upper}")));
-    assert!(wide > narrow + 4.0, "the capitals are wider: {narrow} and {wide}");
-    let story = format!("lead {} tail tail tail", if capitals { upper } else { lower });
-    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": (narrow + wide) / 2.0, "height": 20}});
-    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
-    let b = app.run("shape.rectangle", json!({"x": 300, "y": 10, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.run("text.thread.create", json!({})).unwrap();
-    if capitals {
-        assert!(case_text(&app, b).plain_text().starts_with(upper), "the word in capitals starts the second frame");
-    } else {
-        assert!(case_text(&app, a).plain_text().starts_with(&format!("lead {lower}")), "the word in small letters fits the first frame");
-    }
-    (app, a, b, lower, upper, story)
-}
-
-/// The type object `id` of the active document.
-fn case_text(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
-    match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        vectorcraft_doc::NodeKind::Text(t) => (**t).clone(),
-        _ => panic!("not type"),
-    }
-}
-
-/// #8521: when Type > Change Case makes the characters selected at the start of the second frame
-/// of a threaded story narrow enough to fit the first frame's last line, they flow back into the
-/// first frame, and the Type tool selects them there, not the characters that now start the second
-/// frame. Undo puts them back, with the second frame selected as before.
-#[test]
-fn change_case_from_the_menu_follows_the_changed_characters_into_the_frame_before() {
-    let (mut app, a, b, lower, upper, story) = frames_a_case_change_flows(true);
-    let plain = |app: &VectorcraftApp, id: u64| case_text(app, id).plain_text();
-    let at = plain(&app, a).len();
-    app.run("select.set", json!({"ids": [b]})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": upper.len()}));
-    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
-    assert_eq!(plain(&app, a)[at..at + lower.len()], *lower, "the small letters fit the first frame");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(a), at, at + lower.len())));
-    assert!(app.session.active().unwrap().selection.contains(vectorcraft_doc::NodeId(a)));
-    assert_eq!(plain(&app, a) + &plain(&app, b), story.replace(upper, lower), "only the selected characters changed");
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(plain(&app, a) + &plain(&app, b), story);
-    assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(b)]);
-}
-
-/// #8521: with both frames of the story selected, the changed characters that the capitals push
-/// into the second frame are selected there, both frames stay selected, and Undo leaves a caret in
-/// the second frame, not a selection over the characters now at those offsets.
-#[test]
-fn change_case_from_the_menu_with_both_frames_selected_leaves_a_caret_after_undo() {
-    let (mut app, a, b, lower, upper, story) = frames_a_case_change_flows(false);
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 5, "caret": 5 + lower.len()}));
-    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
-    assert!(case_text(&app, b).plain_text().starts_with(upper), "the capitals flowed into the second frame");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(b), 0, upper.len())));
-    let both = vec![vectorcraft_doc::NodeId(a), vectorcraft_doc::NodeId(b)];
-    assert_eq!(app.session.active().unwrap().selection.objects, both);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(case_text(&app, a).plain_text() + &case_text(&app, b).plain_text(), story);
-    let after = crate::panels::character::text_editing(&app);
-    assert!(after.is_some_and(|(id, s, e)| id == vectorcraft_doc::NodeId(b) && s == e), "a caret in the second frame: {after:?}");
-}
-
-/// #8521: when the characters Change Case selects flow into a frame that cannot be selected (here
-/// a locked one), the Type tool keeps editing its frame, with a caret where they were.
-#[test]
-fn change_case_from_the_menu_leaves_a_caret_when_the_characters_flow_into_a_locked_frame() {
-    let (mut app, a, b, lower, upper, story) = frames_a_case_change_flows(true);
-    app.run("object.lock", json!({"ids": [a]})).unwrap();
-    app.run("select.set", json!({"ids": [b]})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": upper.len()}));
-    invoke(&mut app, "type.changeCase", json!({"case": "lower"}));
-    assert_eq!(case_text(&app, a).plain_text() + &case_text(&app, b).plain_text(), story.replace(upper, lower));
-    assert!(case_text(&app, a).plain_text().contains(lower), "the small letters flowed into the locked frame");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(b), 0, 0)));
-    assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(b)]);
-}
-
-/// A story of `w00x w01x …` threaded through three frames, laid out in the fallback font because
-/// `family` is not available yet. → (the app with the Type tool chosen, the frames, the story)
-fn story_before_its_font(family: &str) -> (VectorcraftApp, [u64; 3], String) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
-    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
-    let area = json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "area": {"width": 150, "height": 60}});
-    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
-    let mut add = |from: u64, rect: Value| app.run("text.thread.add", json!({"from": from, "rect": rect})).unwrap()["id"].as_u64().unwrap();
-    let b = add(a, json!([300, 10, 150, 60]));
-    let c = add(b, json!([300, 200, 150, 380]));
-    app.run("select.set", json!({"ids": [b]})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    (app, [a, b, c], story)
-}
-
-/// Make `family`, whose glyphs are wider than the fallback font's, available from another session:
-/// the documents of the app wait to be laid out in it.
-fn add_font_elsewhere(family: &str) {
-    let postscript = format!("{}-Regular", family.replace(' ', ""));
-    let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", &postscript));
-    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1);
-    vectorcraft_engine::Session::new().execute("text.rescanFonts", &json!({})).unwrap();
-}
-
-/// The text of `frames` joined in thread order.
-fn joined(app: &VectorcraftApp, frames: &[u64]) -> String {
-    frames.iter().map(|f| case_text(app, *f).plain_text()).collect()
-}
-
-/// The words of frame `id`, each with the byte it starts at.
-fn words_of(app: &VectorcraftApp, id: u64) -> Vec<(usize, String)> {
-    let text = case_text(app, id).plain_text();
-    text.split_whitespace().map(|w| (text.find(w).unwrap(), w.to_owned())).collect()
 }
 
 /// Type > Change Case while type waits to be laid out in fonts that changed: the characters the
@@ -1629,27 +924,6 @@ fn change_case_from_the_menu_follows_the_selected_characters_after_the_fonts_cha
     assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(c)]);
 }
 
-/// An action whose Change Case step names no type, as Insert Menu Item adds it, changes the
-/// characters the Type tool selects when it plays, also when the fonts moved them to another frame.
-#[test]
-fn an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change() {
-    use crate::panels::actions::tests_support::{action, push_set};
-
-    const FAMILY: &str = "Casefonts Action Sans";
-    if !crate::testing::in_own_process("menus::tests::an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change") {
-        return;
-    }
-    let (mut app, frames, story) = story_before_its_font(FAMILY);
-    push_set(&mut app, "Case", vec![action("Capitals", &[("type.changeCase", json!({"case": "upper"}))])]);
-    let (at, word) = words_of(&app, frames[1]).pop().unwrap();
-    app.session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": at, "caret": at + word.len()}));
-    add_font_elsewhere(FAMILY);
-    app.run("ui.action.play", json!({"action": "Capitals"})).unwrap();
-    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
-    let now = case_text(&app, frames[2]).plain_text().find(&word.to_uppercase()).expect("the word flowed into the third frame");
-    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(frames[2]), now, now + word.len())));
-}
-
 /// Type > Change Case changes nothing, and the status bar says why, when the fonts changed and the
 /// new layout splits the selected characters between two frames or flows them into a locked one.
 #[test]
@@ -1691,33 +965,6 @@ fn change_case_from_the_menu_after_select_all_changes_the_story_after_the_fonts_
     invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
     assert_eq!(joined(&app, &frames), story.to_uppercase());
     assert_eq!(crate::panels::character::text_story(&app), Some(frames.map(vectorcraft_doc::NodeId).to_vec()), "the story stays selected");
-}
-
-#[test]
-fn edit_selection_opens_its_dialog_on_the_saved_selections() {
-    let mut app = app_with_a_rectangle();
-    // Nothing saved yet: the item is off, and invoking it (palette, shortcut) only says so.
-    assert!(!enabled(&app, "select.editSaved"));
-    invoke(&mut app, "select.editSaved", json!({}));
-    assert!(!app.any_dialog_open());
-    assert!(app.ui.status.contains("No saved selections"), "{}", app.ui.status);
-    app.run("select.save", json!({"name": "Logo"})).unwrap();
-    assert!(enabled(&app, "select.editSaved"));
-    invoke(&mut app, "select.editSaved", json!({}));
-    let (dialog, fields) = open_dialog(&app);
-    assert_eq!(dialog.key.as_deref(), Some(crate::dialogs::edit_selection::KIND));
-    assert_eq!((text_of(&fields, "orig0"), text_of(&fields, "name0")), ("Logo".to_string(), "Logo".to_string()));
-}
-
-/// The commands that switch a preference and take no parameters refuse one and leave the preference as it is.
-#[test]
-fn the_preference_toggles_refuse_parameters() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    for id in ["view.preciseCursors", "file.saveToFileAutomatically"] {
-        assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
-    }
-    assert!(!app.session.prefs.use_precise_cursors);
-    assert!(!app.session.prefs.save_to_file_automatically);
 }
 
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.
@@ -1894,8 +1141,8 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
 }
 
 /// The View menu rows whose label names what they do (Hide Rulers and Show Rulers, Hide Grid and Show Grid, Preview and
-/// Outline) draw no check mark in either state, while Smart Guides, which keeps one label, shows a check that is on or
-/// off.
+/// Outline) draw no check mark in either state, while Snap to Point, which keeps one label, shows a check that is on
+/// or off.
 #[test]
 fn show_and_hide_rows_draw_no_check_mark() {
     use crate::tests::panel_harness::Panel;
@@ -1910,7 +1157,7 @@ fn show_and_hide_rows_draw_no_check_mark() {
     app.run("file.new", json!({})).unwrap();
     app.ui.view.rulers = true;
     app.ui.view.grid = true;
-    app.ui.view.smart_guides = true;
+    app.ui.view.snap_to_point = true;
     app.run("view.outline", json!({})).unwrap();
     let mut menu = Panel::new(app, draw);
     menu.click("View");
@@ -1918,21 +1165,21 @@ fn show_and_hide_rows_draw_no_check_mark() {
         assert!(menu.shows(label), "{label} in {:?}", menu.texts());
         assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
     }
-    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(true)), "a row with one label keeps its check");
+    assert_eq!(menu.toggled("Snap to Point"), Some(Mixed::Same(true)), "a row with one label keeps its check");
     menu.click("Rulers");
     assert!(menu.shows("Hide Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Hide Rulers"), None, "Hide Rulers draws no check mark");
     menu.click_menu_item("Hide Rulers");
     assert!(!menu.app().ui.view.rulers, "the row hides the rulers");
     menu.app().ui.view.grid = false;
-    menu.app().ui.view.smart_guides = false;
+    menu.app().ui.view.snap_to_point = false;
     menu.app().run("view.outline", json!({})).unwrap();
     menu.click("View");
     for label in ["Show Grid", "Outline"] {
         assert!(menu.shows(label), "{label} in {:?}", menu.texts());
         assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
     }
-    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(false)), "a row with one label shows it is off");
+    assert_eq!(menu.toggled("Snap to Point"), Some(Mixed::Same(false)), "a row with one label shows it is off");
     menu.click("Rulers");
     assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");
@@ -1969,177 +1216,93 @@ fn checkmark_preference_keeps_show_and_hide_labels_fixed() {
     assert_eq!(menu.toggled("Show Grid"), None);
 }
 
-/// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a
-/// document. Clicking a profile gives the open document that profile's default fill and stroke: here the shipped
-/// Print profile puts back the white fill and 1 pt black stroke that the document's Default Graphic Style had before
-/// it was redefined.
+/// Every group heading in View › Smart Guides and View › Snapping starts after a separator, so it reads as the title of
+/// the rows under it and not as one more row of the group above.
 #[test]
-fn use_profile_defaults_lists_the_profiles_and_gives_the_document_their_fill_and_stroke() {
-    use crate::tests::panel_harness::Panel;
-
-    const MENU: &str = USE_PROFILE_DEFAULTS;
-    const ID: &str = "file.newProfiles.applyDefaults";
-    const STYLE: &str = "Default Graphic Style";
-    let draw = draw_use_profile_defaults;
-
-    let file = menu_nodes("File");
-    let rows: Vec<(String, String, Value)> = command_rows(submenu_nodes(&file, MENU).unwrap_or_default())
-        .into_iter()
-        .map(|(label, id, params)| (label.to_string(), id.to_string(), params.clone()))
-        .collect();
-    let expected: Vec<(String, String, Value)> =
-        vectorcraft_engine::cmd::newdoc::profile_names().map(|name| (name.to_string(), ID.to_string(), json!({ "name": name }))).collect();
-    assert!(!expected.is_empty());
-    assert_eq!(rows, expected);
-
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    assert!(!enabled(&app, ID), "grayed out without a document");
-    app.run("file.new", json!({"colorMode": "rgb"})).unwrap();
-    let style = |app: &VectorcraftApp| app.session.active().and_then(|st| st.doc.graphic_style(STYLE).map(|g| g.appearance.clone()));
-    let paint = |app: &VectorcraftApp| (app.session.paint.fill.clone(), app.session.paint.stroke.clone(), app.session.paint.stroke_width);
-    let (shipped_style, shipped_paint) = (style(&app), paint(&app));
-    assert!(shipped_style.is_some());
-    // The document's Default Graphic Style redefined as no fill and a 0.25 pt stroke.
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-    app.run("paint.setFill", json!({"none": true})).unwrap();
-    app.run("stroke.set", json!({"weight": 0.25})).unwrap();
-    app.run("graphicStyle.redefine", json!({"name": STYLE})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    app.run("paint.default", json!({})).unwrap();
-    assert_ne!(style(&app), shipped_style);
-    assert_ne!(paint(&app), shipped_paint);
-    assert!(enabled(&app, ID));
-
-    let mut menu = Panel::new(app, draw);
-    menu.click(MENU);
-    assert!(menu.menu_item_enabled("Print"));
-    menu.click_menu_item("Print");
-    let app = menu.app();
-    assert_eq!(style(&app), shipped_style, "the shipped Print profile's Default Graphic Style");
-    assert_eq!(paint(&app), shipped_paint, "new art starts with the shipped fill and stroke");
+fn the_headings_of_the_smart_guides_and_snapping_submenus_follow_a_separator() {
+    let view = menu_nodes("View");
+    for (submenu, wanted) in [("Smart Guides", "Angles"), ("Snapping", super::smart_guides::SCOPE_HEADING)] {
+        let items = submenu_nodes(&view, submenu).unwrap_or_else(|| panic!("View › {submenu}"));
+        let headings: Vec<(usize, &str)> =
+            items.iter().enumerate().filter_map(|(i, n)| if let Node::Heading(title) = n { Some((i, title.as_str())) } else { None }).collect();
+        assert!(headings.iter().any(|(_, title)| *title == wanted), "{submenu} has {wanted}: {headings:?}");
+        let breaks = separators(items);
+        for (i, title) in headings {
+            assert!(i > 0 && breaks.contains(&(i - 1)), "{submenu}: a separator comes before {title}");
+        }
+    }
 }
 
-/// File › Use Profile Defaults.
-const USE_PROFILE_DEFAULTS: &str = "Use Profile Defaults";
-
-/// The real File › Use Profile Defaults rows, drawn as a menu of their own so each row has one name.
-fn draw_use_profile_defaults(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    model::refresh(app, ui.ctx());
-    let file = app.menus.bar.menus.iter().find(|m| m.title == "File").unwrap();
-    let items = submenu_nodes(&file.children, USE_PROFILE_DEFAULTS).unwrap().to_vec();
-    let bar = craft::tracked::Tracked::new(craft::menu::MenuBar::new(vec![craft::menu::Menu::new(USE_PROFILE_DEFAULTS, items)]));
-    craft::menu::MenuBarUi::new(&bar).show(ui);
-}
-
-fn write_print_profile_with_broken_color_profile(app: &mut VectorcraftApp, dir: &std::path::Path) -> String {
-    let saved = app.session.execute("file.saveCopy", &json!({"compress": false})).unwrap();
-    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
-    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
-    let broken = format!("Profile RGB broken 8350 {}", std::process::id());
-    file["profiles"] = json!({ broken.clone(): {"mime": "application/vnd.iccprofile", "data": "AAAA"} });
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("Print.vectorcraft"), serde_json::to_vec(&file).unwrap()).unwrap();
-    broken
-}
-
-/// A color profile in the profile's file that can't be used is named in the status bar after File › Use Profile
-/// Defaults, as New Document names it, and a later profile without warnings clears it.
+/// View › Smart Guides › Construction Guide Angles follows Construction Guides: it sets the angles that `prefs.get` and
+/// the Preferences window read, checks the set in use, and is dimmed with a reason while Construction Guides is off. With
+/// no parameters the command reads the set, and a refused call changes nothing.
 #[test]
-fn use_profile_defaults_says_what_the_profile_could_not_bring() {
-    use crate::tests::panel_harness::Panel;
+fn construction_guide_angles_sets_the_preference_and_checks_the_set_in_use() {
+    let command = super::smart_guides::ANGLES;
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let guides = items.iter().position(|n| matches!(n, Node::Item(it) if it.command.id == "view.smartGuides.construction")).unwrap();
+    assert!(matches!(&items[guides + 1], Node::Submenu { .. }), "the angles are right under Construction Guides");
+    let angles = submenu_nodes(items, "Construction Guide Angles").expect("the angles submenu");
+    let rows = command_rows(angles);
+    assert!(rows.iter().all(|(_, id, _)| *id == command));
 
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let root = vectorcraft_testkit::TempDir::new("menu-use-profile-defaults");
-    let dir = root.join("profiles");
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.session.attach_new_doc_profiles(dir.clone());
-    app.run("file.new", json!({"profile": null})).unwrap();
-    let broken = write_print_profile_with_broken_color_profile(&mut app, &dir);
-    app.ui.status.clear();
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.construction_guides = true;
+    let undo = app.session.active().unwrap().history.undo.len();
+    let shown = |app: &VectorcraftApp| -> Vec<String> {
+        rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()
+    };
+    assert_eq!(shown(&app), ["90° & 45° Angles"], "the default");
+    assert_eq!(checked(&app, command, &json!({})), None, "no set named, nothing to check");
 
-    let mut menu = Panel::new(app, draw_use_profile_defaults);
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Print");
-    let status = menu.app().ui.status.clone();
-    assert!(status.contains(&broken), "the status bar names the color profile: {status:?}");
-    // A profile that brings everything clears the earlier warning.
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Web");
-    let status = menu.app().ui.status.clone();
-    assert!(!status.contains(&broken), "the earlier warning is cleared: {status:?}");
-    assert!(status.is_empty());
+    assert_eq!(app.run(command, json!({"angles": "30° Angles"})).unwrap(), json!({"angles": "30° Angles"}));
+    assert_eq!(app.run("prefs.get", json!({"key": "constructionAngles"})).unwrap(), json!("30° Angles"));
+    assert_eq!(app.ui.engine_prefs["constructionAngles"], json!("30° Angles"), "the preferences to save hold it");
+    assert_eq!(shown(&app), ["30° Angles"]);
+    for bad in
+        [json!({"angles": "35° Angles"}), json!({"angles": 30}), json!({"set": "90° Angles"}), json!({"angles": "90° Angles", "x": 1}), json!([])]
+    {
+        assert!(app.run(command, bad.clone()).is_err(), "{bad}");
+        assert_eq!(app.run(command, json!({})).unwrap(), json!({"angles": "30° Angles"}), "{bad} changes nothing");
+    }
 
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Print");
-    menu.app().ui.status = "Find Font warning".to_string();
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Web");
-    assert_eq!(menu.app().ui.status, "Find Font warning");
+    let (_, id, params) = rows[0];
+    assert!(enabled(&app, id));
+    app.run("view.smartGuides.construction", json!({})).unwrap();
+    assert!(!app.session.prefs.construction_guides);
+    assert_eq!(super::state::shown_state(&app, id, params), Some((false, Some(false))), "dimmed, and the check stays readable");
+    assert_eq!(super::why_off(&app, id), Some(Some("turn on Construction Guides first".into())));
+    // A shortcut of a dimmed row runs it too: it says why and changes nothing.
+    for params in [params.clone(), json!({})] {
+        app.ui.status.clear();
+        invoke(&mut app, id, params.clone());
+        assert!(app.ui.status.contains("turn on Construction Guides first"), "{params}: {}", app.ui.status);
+        assert_eq!(app.session.prefs.construction_angles, "30° Angles", "{params}");
+    }
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }
 
-/// Playing a recorded Use Profile Defaults step shows the name of an unusable color profile in the status bar.
-/// Choosing Web from the File menu clears that warning.
+/// While Smart Guides is off, a choice that needs them stays available and its row says why it has no effect; the other
+/// choices, and every choice while Smart Guides is on, say nothing.
 #[test]
-fn playing_recorded_profile_defaults_shows_the_profile_warning() {
-    use crate::panels::actions::{PLAY_ACTION, START_RECORDING, STOP_RECORDING};
-    use crate::tests::panel_harness::Panel;
-
+fn a_choice_that_needs_smart_guides_says_so_while_they_are_off() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    let root = vectorcraft_testkit::TempDir::new("recorded-use-profile-defaults");
-    let dir = root.join("profiles");
+    let ctx = crate::testing::ui_context();
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.session.attach_new_doc_profiles(dir.clone());
-    app.run("file.new", json!({"profile": null})).unwrap();
-    let recording = app.run(START_RECORDING, json!({})).unwrap();
-
-    let mut menu = Panel::new(app, draw_use_profile_defaults);
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Print");
-    let mut app = menu.app();
-    app.run(STOP_RECORDING, json!({})).unwrap();
-    let broken = write_print_profile_with_broken_color_profile(&mut app, &dir);
-    app.status("");
-    app.run(PLAY_ACTION, json!({"action": recording["name"]})).unwrap();
-    assert!(app.ui.status.contains(&broken), "the status bar names the color profile: {:?}", app.ui.status);
-    drop(app);
-
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Web");
-    let status = menu.app().ui.status.clone();
-    assert!(status.is_empty(), "the status bar still shows {status:?}");
-}
-
-/// File › Use Profile Defaults › Print shows an error when the Print profile's file contains invalid bytes. A later Web
-/// click without warnings clears the error if it is still shown and preserves a status set in the meantime.
-#[test]
-fn use_profile_defaults_clears_a_previous_error_after_a_successful_retry() {
-    use crate::tests::panel_harness::Panel;
-
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let root = vectorcraft_testkit::TempDir::new("menu-use-profile-defaults-retry");
-    let dir = root.join("profiles");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("Print.vectorcraft"), b"invalid document").unwrap();
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.session.attach_new_doc_profiles(dir);
-    app.run("file.new", json!({"profile": null})).unwrap();
-
-    let mut menu = Panel::new(app, draw_use_profile_defaults);
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Print");
-    let status = menu.app().ui.status.clone();
-    assert!(status.contains("the Print profile can't be read"), "the status bar shows the Print error: {status:?}");
-
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Web");
-    assert!(menu.app().ui.status.is_empty());
-
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Print");
-    assert_eq!(menu.app().ui.status, status);
-    menu.app().ui.status = "Find Font warning".to_string();
-    menu.click(USE_PROFILE_DEFAULTS);
-    menu.click_menu_item("Web");
-    assert_eq!(menu.app().ui.status, "Find Font warning");
+    app.run("file.new", json!({})).unwrap();
+    let mut row = |guides: bool, id: &str| {
+        app.ui.view.smart_guides = guides;
+        model::refresh(&mut app, &ctx);
+        let item = app.menus.bar.items().into_iter().find(|it| it.command.id == id).unwrap_or_else(|| panic!("no {id}"));
+        assert!(enabled(&app, id), "{id}");
+        item.tooltip.clone()
+    };
+    let ticks = "view.smartGuides.rotationAngleTicks";
+    assert_eq!(row(false, ticks).as_deref(), Some("Has no effect while Smart Guides is off."));
+    assert_eq!(row(true, ticks), None);
+    assert_eq!(row(false, "view.smartGuides.measurementLabels"), None);
+    // Construction Guides is on by default, so the angles are available.
+    assert_eq!(row(false, super::smart_guides::ANGLES).as_deref(), Some("Has no effect while Smart Guides is off."));
 }

@@ -165,6 +165,32 @@ fn a_conic_of_97_stops_is_a_sweep_and_98_an_image() {
     }
 }
 
+/// The tints of two spot inks of one color take stops along a Smooth midpoint's curve: with 48 such
+/// midpoints a conic has more than a sweep shading holds, and is an image. Process swatches take
+/// none.
+#[test]
+fn a_conic_of_like_inks_with_smooth_midpoints_is_an_image() {
+    let geom = GradientGeom { start: Point::new(100.0, 100.0), end: Point::new(180.0, 100.0), aspect: 1.0, focal: None };
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let names = ["Gold", "Second Gold"];
+    let stops = (0..49u8).map(|i| GradientStop {
+        midpoint: 0.8,
+        swatch: Some(names[usize::from(i % 2)].into()),
+        ..GradientStop::new(f32::from(i) / 48.0, gold)
+    });
+    let straight = Gradient::new(GradientKind::Conic, stops.collect());
+    let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+    for (case, g, spot, sweep) in
+        [("straight", straight, true, true), ("smooth", smooth.clone(), true, false), ("smooth process swatches", smooth, false, true)]
+    {
+        let mut d = doc(g, geom);
+        d.swatches.extend(names.map(|name| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot }));
+        let (text, warnings) = uncompressed(&d, &PdfOptions::uncompressed());
+        assert_eq!(text.contains("/ShadingType 1"), sweep, "{case}");
+        assert_eq!(warnings.iter().any(|w| w.contains("conic gradients") && w.contains("images")), !sweep, "{case}: {warnings:?}");
+    }
+}
+
 /// PDF/A forbids calculator functions, and a sweep shading holds at most 97 stops: such a conic
 /// is drawn as an image of its colors, with a warning.
 #[test]

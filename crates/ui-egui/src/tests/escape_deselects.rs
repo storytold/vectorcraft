@@ -10,24 +10,6 @@ use crate::VectorcraftApp;
 
 include!("../tests/support/tests/escape_deselects.rs");
 
-/// The Tools panel floating in its own OS window counts the Escapes pressed there.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn two_escapes_in_the_floating_tools_window_reset_the_view() {
-    let mut h = crate::panel_docking::native_tests::Harness::new();
-    h.app.select_tool("selection");
-    h.app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
-    let id = h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].clone();
-    h.app.run("select.set", json!({"ids": [id]})).unwrap();
-    h.app.run("view.rotate", json!({"angle": 30})).unwrap();
-    let tools = h.float("tools");
-    assert_eq!((selected(&h.app), h.app.view().unwrap().rotation), (1, 30.0), "opening the tools window keeps the selection and view");
-    h.key_in(tools, Key::Escape);
-    assert_eq!((selected(&h.app), h.app.view().unwrap().rotation), (0, 30.0), "the first Escape deselects");
-    h.key_in(tools, Key::Escape);
-    assert_eq!(h.app.view().unwrap().rotation, 0.0, "the second Escape resets the view");
-}
-
 fn start_pen_path(app: &mut VectorcraftApp) {
     app.select_tool("pen");
     let view = app.view_info();

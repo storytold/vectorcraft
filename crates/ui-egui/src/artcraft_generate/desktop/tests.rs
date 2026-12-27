@@ -20,7 +20,7 @@ use vectorcraft_engine::Session as Engine;
 
 use super::*;
 use crate::Services;
-use crate::artcraft_account::{ArtCraftHost, SharedSignIn};
+use crate::artcraft_account::{ArtCraftHost, ListedAccount, SharedSignIn};
 
 impl Runtime {
     /// As while a request for a picture is on its way.
@@ -283,8 +283,9 @@ impl SharedSignIn for Kept {
         Ok(())
     }
 
-    fn listed(&self) -> Result<Option<(String, String)>, Error> {
-        Ok(self.0.lock().unwrap().as_ref().map(|saved| (saved.account.id.clone(), saved.account.username.clone())))
+    fn listed(&self) -> Result<Option<ListedAccount>, Error> {
+        let listed = |saved: &SavedSignIn| ListedAccount { id: saved.account.id.clone(), name: saved.account.username.clone(), sign_in: 0 };
+        Ok(self.0.lock().unwrap().as_ref().map(listed))
     }
 }
 

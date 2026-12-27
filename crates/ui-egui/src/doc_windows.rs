@@ -27,7 +27,7 @@ use crate::canvas::{BodyKind, show_document};
 use crate::caught::dock_part;
 use crate::state::View;
 
-mod views;
+pub(crate) mod views;
 pub(crate) use views::{
     Views, Win, close_current, close_window, current, find, label, new_window, retain as retain_views, show_window, unfit_all, view, view_by_id_mut,
     view_mut, windows,

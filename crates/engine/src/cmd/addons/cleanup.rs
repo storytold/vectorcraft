@@ -25,6 +25,8 @@ use super::super::pathops::{with_trim_param, with_trim_warning};
 use super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, number_or, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
+use vectorcraft_addons::cleanup::{Piece, flatten, pieces, retain_targets, ungroupable};
+
 /// Simplify Anchors' tolerance by default.
 const TOLERANCE: f64 = 20.0;
 /// Rejoin Path Pieces' gap by default, and the widest (pt).
@@ -53,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Health Check",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}], warning?: a stroke outline was too complex to trim}",
+            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out, and a Repeater's boundary is not counted as an object to remove or unwrap → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}], warning?: a stroke outline was too complex to trim}",
             has_doc,
             check
         ),
@@ -71,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fix All Issues",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents. An error, with nothing fixed, when the fixes would delete the artboard an open Create Font Sheet dialog uses → {scope, total, fixed: {kind: count}, warning?: a stroke outline was too complex to trim}",
+            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents. A Repeater's boundary is not removed or unwrapped. An error, with nothing fixed, when the fixes would delete the artboard an open Create Font Sheet dialog uses → {scope, total, fixed: {kind: count}, warning?: a stroke outline was too complex to trim}",
             has_doc,
             fix
         ),
@@ -80,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deep Ungroup…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{includeClipGroups?: bool (false: clipping groups, and the art inside them, stay as they are; true: they are ungrouped too and their clipping paths become plain paths), ids?: [id…] (default: the selection)} ungroup every level of the groups among the objects, as one undo step when a group goes; each object keeps the opacity of the groups it was in; a group that is the clipping path of a clipping group or layer that stays, or is inside that path, stays whole; from the selection, locked and hidden groups stay whole; named by `ids`, the groups it names and the groups in the groups and layers it names are ungrouped even when locked or hidden (a named layer stays), but not those on a locked artboard, and their objects become hidden or locked when a group was; locked and hidden objects stay locked or hidden and are not selected → {ids (the objects selected: those left, or with no group to take apart the selection as it was), ungrouped (groups)}",
+            "{includeClipGroups?: bool (false: clipping groups, and the art inside them, stay as they are; true: they are ungrouped too and their clipping paths become plain paths), ids?: [id…] (default: the selection)} ungroup every level of the groups among the objects, as one undo step when a group goes; each object keeps the opacity of the groups it was in, and a shown one takes the text wrap options of the outermost group that has some (in a clipping group, the clipping path does and the art it clipped has none); a group that is the clipping path of a clipping group or layer that stays, or is inside that path, stays whole; from the selection, locked and hidden groups stay whole; named by `ids`, the groups it names and the groups in the groups and layers it names are ungrouped even when locked or hidden (a named layer stays), but not those on a locked artboard, and their objects become hidden or locked when a group was; locked and hidden objects stay locked or hidden and are not selected → {ids (the objects selected: those left, or with no group to take apart the selection as it was), ungrouped (groups)}",
             has_selection,
             deep_ungroup
         ),
@@ -103,19 +105,6 @@ pub fn specs() -> Vec<CommandSpec> {
 /// selection.
 fn named(p: &Value) -> bool {
     p.get("ids").is_some_and(|v| !v.is_null())
-}
-
-/// Keep the items of `items` whose object (`id`) a command acts on: when `named`, every one not on
-/// a locked artboard, locked and hidden ones (and ones in a locked or hidden group or layer)
-/// included; else only those that can be edited.
-fn retain_targets<T>(d: &Document, items: &mut Vec<T>, named: bool, id: impl Fn(&T) -> NodeId) {
-    if named {
-        let locks = d.locked_artboards();
-        items.retain(|t| !locks.holds_id(id(t)));
-    } else {
-        let editable = d.editable();
-        items.retain(|t| editable(id(t)));
-    }
 }
 
 /// The paths (not guides) under `roots`, compound path members included, that a command acts on
@@ -313,47 +302,6 @@ fn fix_with_trim(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
     Ok(json!({ "scope": name, "total": total, "fixed": fixed }))
 }
 
-/// Is `n` a group Deep Ungroup takes apart (a clipping group only with `clips`)?
-fn ungroupable(n: &Node, clips: bool) -> bool {
-    matches!(n.kind, NodeKind::Group { clip, .. } if clips || !clip)
-}
-
-/// `n` with every level of grouping Deep Ungroup takes apart removed, into `out`; `count` counts
-/// the groups. Members take on the opacity of the groups they were in, are hidden when one of them
-/// was hidden and locked when one of them was locked, and a clipping path becomes a plain path. A
-/// locked or hidden group stays whole unless `named`. `left` gets the objects left of each group in
-/// `listed` that is taken apart.
-fn flatten(
-    n: Node,
-    clips: bool,
-    named: bool,
-    out: &mut Vec<Node>,
-    count: &mut usize,
-    listed: &HashSet<NodeId>,
-    left: &mut HashMap<NodeId, Vec<NodeId>>,
-) {
-    if !ungroupable(&n, clips) || (!named && (n.locked || !n.visible)) {
-        out.push(n);
-        return;
-    }
-    let NodeKind::Group { children, clip } = &n.kind else { return };
-    *count += 1;
-    let at = out.len();
-    for c in children {
-        let mut c = (**c).clone();
-        if *clip {
-            c.set_clipping_path(false);
-        }
-        c.opacity *= n.opacity;
-        c.visible &= n.visible;
-        c.locked |= n.locked;
-        flatten(c, clips, named, out, count, listed, left);
-    }
-    if listed.contains(&n.id) {
-        left.insert(n.id, out.iter().skip(at).map(|c| c.id).collect());
-    }
-}
-
 /// The outermost groups Deep Ungroup takes apart in layer `n`, its sublayers included, in paint
 /// order, leaving out those on a locked artboard and those in a clipping path.
 fn groups_in_layer(d: &Document, n: &Node, clips: bool, out: &mut Vec<NodeId>) {
@@ -418,7 +366,7 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     if count == 0 {
         selected = s.doc()?.selection.objects.to_vec();
     } else {
-        selected = s.edit("Deep Ungroup", move |d, sel| {
+        selected = s.edit_keeping_template_sources("Deep Ungroup", &groups, move |d, sel| {
             d.insert_beside(items, true)?;
             for id in holders {
                 if let Some(n) = d.node_mut(id) {
@@ -433,42 +381,6 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     Ok(json!({ "ids": selected.iter().map(|i| i.0).collect::<Vec<_>>(), "ungrouped": count }))
-}
-
-/// One path Rejoin Path Pieces takes: its id, its subpath, and whether it and every group and layer
-/// above it are visible, and whether they are all unlocked.
-type Piece = (NodeId, SubPath, (bool, bool));
-
-/// The open single-subpath paths under `roots` that Rejoin Path Pieces takes, in paint order
-/// (compound path members, clipping paths and guides stay out; [`retain_targets`]).
-fn pieces(d: &Document, roots: &[NodeId], named: bool) -> Vec<Piece> {
-    fn visit(n: &Node, above: (bool, bool), out: &mut Vec<Piece>) {
-        let state = (above.0 && n.visible, above.1 && !n.locked);
-        match &n.kind {
-            NodeKind::Path { path, guide: false, clipping: false, .. } => {
-                if let [sp] = path.subpaths.as_slice()
-                    && !sp.closed
-                {
-                    out.push((n.id, sp.clone(), state));
-                }
-            }
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| visit(c, state, out)),
-            _ => {}
-        }
-    }
-    let mut out = vec![];
-    for (id, n) in roots.iter().filter_map(|id| Some((*id, d.node(*id)?))) {
-        // The groups and layers above the root, and their state.
-        let above = d.ancestry(id).unwrap_or_default();
-        let above = above.split_last().map_or(&[][..], |(_, up)| up);
-        if above.last().and_then(|i| d.node(*i)).is_some_and(|parent| matches!(parent.kind, NodeKind::Compound { .. })) {
-            continue;
-        }
-        let state = above.iter().filter_map(|i| d.node(*i)).fold((true, true), |(v, u), a| (v && a.visible, u && !a.locked));
-        visit(n, state, &mut out);
-    }
-    retain_targets(d, &mut out, named, |piece| piece.0);
-    out
 }
 
 fn rejoin(s: &mut Session, p: &Value) -> Result<Value> {

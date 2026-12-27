@@ -118,8 +118,17 @@ fn pair_adjustment(left: &BezPath, advance: u16, right: &BezPath, gap: u16, budg
     Ok((delta >= f64::from(i16::MIN) && delta <= f64::from(i16::MAX)).then_some(delta as i16))
 }
 
-/// The kerning pairs `existing` with those added that bring neighbors in `sample` to `gap` units apart.
-pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, sample: &str, existing: &str, gap: u16) -> Result<String, String> {
+/// The kerning pairs `existing` with those added that bring neighbors in `sample` to `gap` units apart. Neighbors that
+/// `classes` has an adjustment for get no pair, which would take the place of that adjustment.
+pub fn suggest_pairs(
+    glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>,
+    sample: &str,
+    existing: &str,
+    classes: &crate::kerning::KerningClasses,
+    gap: u16,
+) -> Result<String, String> {
+    let by_class: std::collections::BTreeSet<_> = classes
+        .with_amounts(|amounts| sample.chars().take(79).zip(sample.chars().skip(1)).filter(|&(a, b)| amounts.get(a, b).is_some()).collect())?;
     let parsed = crate::design::parse_pairs(existing)?;
     let mut remaining = crate::design::MAX_PAIRS - parsed.len();
     for ch in sample.chars().take(80) {
@@ -131,7 +140,7 @@ pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, 
         }
     }
     let mut budget = 500_000;
-    let mut seen: std::collections::BTreeSet<_> = parsed.into_iter().map(|(a, b, _)| (a, b)).collect();
+    let mut seen: std::collections::BTreeSet<_> = parsed.into_iter().map(|(a, b, _)| (a, b)).chain(by_class).collect();
     let mut result = existing.to_owned();
     for (a, b) in sample.chars().take(79).zip(sample.chars().skip(1)) {
         if remaining == 0 {
@@ -183,23 +192,37 @@ mod tests {
     fn comma_suggestions_use_the_font_pair_syntax() {
         let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
         let glyphs = [('A', (block.clone(), 500)), (',', (block, 500))].into();
-        assert_eq!(suggest_pairs(&glyphs, "A,A", "A, -12", 80).unwrap_or_default(), "A, -12, ,A -20");
+        assert_eq!(suggest_pairs(&glyphs, "A,A", "A, -12", &Default::default(), 80).unwrap_or_default(), "A, -12, ,A -20");
+    }
+    #[test]
+    fn suggestions_leave_pairs_of_kerning_classes_alone() -> Result<(), String> {
+        use crate::kerning::{KerningClasses, PairAdjustment};
+        let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
+        let glyphs = [('A', (block.clone(), 500)), ('V', (block, 500))].into();
+        let mut classes = KerningClasses::default();
+        classes.add_class(true, "A", "A")?;
+        classes.add_class(false, "V", "V")?;
+        assert_eq!(suggest_pairs(&glyphs, "AVA", "", &classes, 80)?, "AV -20, VA -20", "classes without a pair adjust nothing");
+        classes.pairs.push(PairAdjustment { left: "A".into(), right: "V".into(), amount: 0 });
+        assert_eq!(suggest_pairs(&glyphs, "AVA", "", &classes, 80)?, "VA -20");
+        Ok(())
     }
     #[test]
     fn suggestions_keep_manual_pairs_and_skip_unmapped_text() {
         let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
         let glyphs = [('A', (block.clone(), 500)), ('V', (block, 500))].into();
-        let pairs = suggest_pairs(&glyphs, "AVAVA V?V", "AV -12", 80).unwrap_or_default();
+        let classes = Default::default();
+        let pairs = suggest_pairs(&glyphs, "AVAVA V?V", "AV -12", &classes, 80).unwrap_or_default();
         assert_eq!(pairs, "AV -12, VA -20");
-        assert_eq!(suggest_pairs(&glyphs, "AVAVA", &pairs, 80).unwrap_or_default(), pairs);
+        assert_eq!(suggest_pairs(&glyphs, "AVAVA", &pairs, &classes, 80).unwrap_or_default(), pairs);
         let full = (0..10920).filter_map(|i| char::from_u32(0x4e00 + i)).map(|ch| format!("{ch}V -5")).collect::<Vec<_>>().join(", ");
-        assert!(suggest_pairs(&glyphs, "AV", &full, 80).is_ok_and(|pairs| pairs == full));
+        assert!(suggest_pairs(&glyphs, "AV", &full, &classes, 80).is_ok_and(|pairs| pairs == full));
     }
     #[test]
     fn suggestions_name_the_letter_that_is_not_drawn() {
         let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
         let glyphs = [('A', (block, 500)), ('V', (BezPath::new(), 500))].into();
-        assert_eq!(suggest_pairs(&glyphs, "AV", "", 80), Err(crate::design::empty_glyph('V')));
+        assert_eq!(suggest_pairs(&glyphs, "AV", "", &Default::default(), 80), Err(crate::design::empty_glyph('V')));
     }
     #[test]
     fn margins_translate_without_rescaling() -> Result<(), String> {

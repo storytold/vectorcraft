@@ -2,35 +2,54 @@
 //! gives a real window, so a test lays text out and paints in the app's look; and the frame the
 //! hosts run.
 //!
-//! This crate's tests use it, and so does `vectorcraft-ui-egui-tests`, the crate of the interface
-//! tests that need only public items, which turns on the feature `testing`. A test that needs a
-//! private item stays in this crate, beside the code it tests.
+//! This crate's tests use it, and so do `vectorcraft-ui-egui-tests-canvas`, `-dialogs` and `-panels`,
+//! the crates of the interface tests that need only public items and the [`steps`], which turn on the
+//! feature `testing`. A test that needs another private item stays in this crate, beside the code it
+//! tests.
 
 // Test support only: a failed setup or assertion must panic, like `assert!`, so the shipped-code
 // ban on panicking (AGENTS.md › Robustness) doesn't apply here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod actions;
+pub mod background;
+pub mod clipboard;
+pub mod control_bar;
 pub mod folder;
 pub mod labels;
 pub mod panel_harness;
 pub mod picks;
+pub mod steps;
 pub mod synthetic;
 
 use craft::ui::runtime::frame::{FrameInput, set_input, take_output};
 use craft::ui::shell::embed;
 
-/// Whether this program is the test program of `vectorcraft-ui-egui-tests`. Cargo turns the feature
-/// `testing` on for every program of a build that has that crate, so what the interface does otherwise
-/// in a test (it draws and opens on the frame's thread, in English) is asked here while it runs.
+/// Installed plug-ins are process-wide. Tests that install filter plug-ins under a name another
+/// test also installs, or that check how plug-ins sharing a name are told apart, hold this lock
+/// while their plug-ins are installed, so each sees only its own plug-ins under that name.
+pub static SHARED_PLUGIN_NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Formats a decimal fixture with the system region used by the UI.
+pub fn regional_text(text: &str) -> String {
+    let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.1, 1);
+    let mark = decimal.strip_prefix('0').unwrap().strip_suffix('1').unwrap();
+    text.replace('.', mark)
+}
+
+/// Whether this program is the test program of one of the crates `vectorcraft-ui-egui-tests-*`. Cargo
+/// turns the feature `testing` on for every program of a build that has one of them, so what the
+/// interface does otherwise in a test (it draws and opens on the frame's thread, in English) is asked
+/// here while it runs.
 #[cfg(not(test))]
 pub(crate) fn in_test_crate() -> bool {
     static IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IN.get_or_init(|| std::env::current_exe().is_ok_and(|exe| is_test_crate(&exe)))
 }
 
-/// Whether `exe` is named as Cargo names the test program of `vectorcraft-ui-egui-tests`.
+/// Whether `exe` is named as Cargo names the test program of a crate `vectorcraft-ui-egui-tests-*`.
 fn is_test_crate(exe: &std::path::Path) -> bool {
-    exe.file_stem().and_then(std::ffi::OsStr::to_str).is_some_and(|name| name.starts_with("vectorcraft_ui_egui_tests-"))
+    exe.file_stem().and_then(std::ffi::OsStr::to_str).is_some_and(|name| name.starts_with("vectorcraft_ui_egui_tests_"))
 }
 
 /// The app and the test programs of other crates run the interface as a person's app does, also when the build turns on
@@ -38,11 +57,11 @@ fn is_test_crate(exe: &std::path::Path) -> bool {
 #[test]
 fn only_the_crate_of_the_interface_tests_runs_it_as_a_test() {
     for (exe, is) in [
-        ("target/debug/deps/vectorcraft_ui_egui_tests-0a1b2c", true),
-        ("target/debug/deps/vectorcraft_ui_egui_tests-0a1b2c.exe", true),
+        ("target/debug/deps/vectorcraft_ui_egui_tests_panels-0a1b2c", true),
+        ("target/debug/deps/vectorcraft_ui_egui_tests_canvas-0a1b2c.exe", true),
         ("target/debug/deps/vectorcraft_ui_egui-0a1b2c", false),
         ("target/debug/vectorcraft", false),
-        ("vectorcraft_ui_egui_tests-0a1b2c/vectorcraft.exe", false),
+        ("vectorcraft_ui_egui_tests_panels-0a1b2c/vectorcraft.exe", false),
     ] {
         assert_eq!(is_test_crate(std::path::Path::new(exe)), is, "{exe}");
     }

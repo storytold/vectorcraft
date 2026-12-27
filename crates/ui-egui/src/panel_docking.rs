@@ -25,15 +25,15 @@ use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
-    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
-    GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
+    DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, GroupDrag,
+    HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
-use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx};
+use craft::ui::runtime::env::{BodyMode, Env, PaneEdge, RevealEdge, ShellCx};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
@@ -56,7 +56,7 @@ pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
 /// Appearance needs room for the row label beside its swatch and stroke weight, including the spaces between them.
 pub(crate) const APPEARANCE_MIN_WIDTH: f32 = 232.0;
 /// The panels that show rows of a list above a footer of buttons.
-pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "variables"];
+pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "actionStudio", "variables"];
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
@@ -101,6 +101,8 @@ pub(crate) struct Runtime {
     shell: Option<ShellCx>,
     /// A queued chrome toggle must reach the shell before a capture reads its visibility.
     visibility_pending: bool,
+    /// The queued chrome toggles hold a Tab, which may hide the bars in the next pass ([`note_tab`]).
+    tab_pending: bool,
     /// What the dock reads of the panels, kept up to date by [`refresh_specs`].
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
@@ -359,6 +361,12 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
     Ok(closed)
 }
 
+/// Whether the dock is drawing on the app's window, so that [`apply`] puts off a change of the panels
+/// until its pass ends.
+pub(crate) fn puts_off_changes(app: &VectorcraftApp) -> bool {
+    app.ui_ctx.as_ref().is_some_and(|ctx| request_actions::<String>(ctx, Vec::new()).is_ok())
+}
+
 /// Drops what no longer fits the layout after a change: F-key group memory of panels shown again,
 /// a flyout of a panel no longer in a column collapsed to icons, a raise of a panel now closed and
 /// the models of closed rails. A [`FloatGrowth`] ends when its panel docks or shares a window, and waits while the panel
@@ -414,9 +422,48 @@ pub(crate) fn show_panels(app: &mut VectorcraftApp) {
     }
 }
 
+/// Shows the main window's Control bar and toolbars, and the panels with them, where Tab or Full Screen Mode hides the
+/// bars; nothing while the bars show. A Tab still queued may hide them, so then it always asks.
+pub(crate) fn show_bars(app: &mut VectorcraftApp) {
+    let pending = app.dock_rt.tab_pending;
+    let toggles: &[ChromeToggle] = if app.ui.screen_mode().body_only() {
+        if !pending && app.dock_rt.shell.as_ref().is_some_and(tab_reveals) {
+            return;
+        }
+        // One Tab would hide the bars if a queued one shows them. After the first two toggles the panels differ from
+        // the bars, and there Tab always shows both.
+        &[ChromeToggle::ShowPanels, ChromeToggle::PanelsKeepTools, ChromeToggle::Panels]
+    } else {
+        if !pending && !tab_hidden(app) {
+            return;
+        }
+        &[ChromeToggle::ShowPanels]
+    };
+    let Some(ctx) = &app.ui_ctx else { return };
+    for toggle in toggles {
+        request_chrome_toggle(ctx, egui::ViewportId::ROOT, *toggle);
+    }
+    invalidate_visibility(app);
+}
+
+/// Whether Tab shows the bars of `shell`, which shows the body only. Shift+Tab flips the docks against that reveal.
+fn tab_reveals(shell: &ShellCx) -> bool {
+    shell.body_mode() == BodyMode::Only && shell.dock_visible(PaneEdge::Top) != shell.dock_flipped()
+}
+
+/// A Tab that the next shell pass applies was queued: until then [`show_bars`] does not trust the last pass.
+pub(crate) fn note_tab(app: &mut VectorcraftApp) {
+    app.dock_rt.tab_pending = true;
+}
+
 /// A command queued a visibility change that the next shell pass will apply.
 pub(crate) fn invalidate_visibility(app: &mut VectorcraftApp) {
     app.dock_rt.visibility_pending = true;
+}
+
+/// Whether a command queued a visibility change that the next shell pass has still to apply.
+pub(crate) fn visibility_pending(app: &VectorcraftApp) -> bool {
+    app.dock_rt.visibility_pending
 }
 
 /// The layout in use.
@@ -774,7 +821,7 @@ fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
 
 /// Why automation does not open the ArtCraft Library panel.
 #[cfg(not(target_arch = "wasm32"))]
-const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtCraft library.";
+pub(crate) const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtCraft library.";
 
 /// Scripts, control requests, AI agents and injected input do not open the ArtCraft Library panel.
 fn check_artcraft_library(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
@@ -1834,7 +1881,7 @@ fn native_rect_in_app(ctx: Option<&egui::Context>, native: &Placement) -> Option
 
 /// Applies `actions` ([`apply`]) and brings `reveal`, the panel the command showed, into view ([`reveal_now`]). A closed
 /// panel that the actions open in a dock pass is in the layout only after the pass, and comes into view then.
-fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
+pub(crate) fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone();
     let changes = !actions.is_empty();
     let closed = apply(app, ctx.as_ref(), actions)?;
@@ -2449,6 +2496,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.shell = shell.cloned();
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
+    app.dock_rt.tab_pending = false;
     #[cfg(not(target_arch = "wasm32"))]
     if crate::artcraft_account::library_comes_by_automation(app) {
         close_artcraft_library(app);
@@ -2508,7 +2556,6 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .panel_menu_icon(IconId::new("menu"))
         .floating_rounded_body(true)
         .tab_look(PanelTabLook::Block)
-        .column_cards(ColumnCards::Stepped)
         .flush_docks(true)
         // A select or list that took the focus would read the letters of the tool shortcuts.
         .flyout_pointer_keeps_focus(true);

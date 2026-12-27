@@ -9,9 +9,12 @@ use craft::ui::runtime::frame;
 use craft::ui::style::StyleCx;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use egui::{Color32, Ui, pos2, vec2};
+pub(crate) use vectorcraft_ui_dialogs::canvas::raster::color_image_owned;
+#[cfg(test)]
+pub(crate) use vectorcraft_ui_dialogs::canvas::raster::{assert_handed_over, clear_handed_over};
 
 use super::artboards::{artboard_paper, paper_color, shows_artboards, shows_transparency_grid};
-use super::cursor::{STILL_SECS, still_wait};
+use super::cursor::{INKS_RETRY_SECS, STILL_SECS, still_wait};
 use super::fill::fill_uncovered;
 use super::grid::textured_quad;
 use super::guides::guide_color;
@@ -20,21 +23,12 @@ use crate::doc_windows::Win;
 use crate::{CacheKey, VectorcraftApp, caches::PatchCache};
 
 const WORKER_PATCH_BUDGET_MS: f64 = 8.0;
+const RENDER_FAILED: &str = "The canvas couldn't draw the document in this view";
 
-/// The raster `img` rendered in words ([`vectorcraft_render::Renderer::render_words`]) as an egui
-/// image, in the buffer `img` holds: a word and a [`egui::Color32`] are both four bytes aligned to
-/// four, so the pixels are not copied. A raster whose pixels don't match its size gives an empty
-/// image of that size.
-pub(crate) fn color_image_owned(img: vectorcraft_render::Rendered<Vec<u32>>) -> egui::ColorImage {
-    #[cfg(test)]
-    HANDED_OVER.with(|p| p.set(img.pixels.as_ptr() as usize));
-    let size = [img.width as usize, img.height as usize];
-    if size[0].saturating_mul(size[1]) == img.pixels.len() {
-        let pixels: Vec<egui::Color32> = bytemuck::allocation::try_cast_vec(img.pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec());
-        egui::ColorImage::new(size, pixels)
-    } else {
-        egui::ColorImage::new(size, vec![egui::Color32::TRANSPARENT; size[0].saturating_mul(size[1])])
-    }
+/// Whether a CMYK image was left out of what this thread drew since
+/// [`vectorcraft_render::decode_failures`] was `failed`, for want of memory for its inks.
+fn lacks_inks(failed: u64) -> bool {
+    vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks()
 }
 
 /// The pixels of the `w`×`h` frame through `view` to render again for `doc`, when only the document
@@ -79,9 +73,9 @@ pub(super) fn changed_pixels(
     }
     let (interacting, dragging) = if starting { (shown_key.interacting, shown_key.dragging) } else { (key.interacting, key.dragging) };
     let same_view = *shown_key == CacheKey { revision: shown_key.revision, placed: shown_key.placed, interacting, dragging, ..key.clone() };
-    // A frame waiting to render whole (copied pixels, or stacks left for later, drawn here or by
-    // the worker) is not patched or kept as it is: it renders whole.
-    let worker_kept = app.canvas.from_worker && app.canvas.moved || app.canvas.reused.is_some();
+    // A frame waiting to render whole (copied pixels, stacks left for later or an image without its
+    // inks, drawn here or by the worker) is not patched or kept as it is: it renders whole.
+    let worker_kept = app.canvas.from_worker && app.canvas.moved || app.canvas.reused.is_some() || app.canvas.no_inks.is_some();
     // A frame on its way of an older revision is not shown when it arrives ([`show_worker_frame`]).
     let on_its_way = app.canvas.worker.as_ref().and_then(|w| w.pending.as_ref()).is_some_and(|p| p.doc != key.doc || p.revision >= key.revision);
     if !same_view || app.canvas.texture.is_none() || worker_kept || on_its_way {
@@ -484,7 +478,8 @@ enum DragPixelsError {
 }
 
 /// Render the background and the moved objects whose device box is `art`. Retry when the
-/// background leaves stacks for later. Draw whole if the layers do not fit, a raster is stale,
+/// background leaves stacks for later, or either leaves out a CMYK image for want of memory for its
+/// inks. Draw whole if the layers do not fit, a raster is stale,
 /// or a contour gradient falls back to its first color. The moved objects also need a whole
 /// frame if they leave stacks for later or depend on the frame's size or drag resolution.
 /// A separate renderer draws the moved objects so `r` keeps the background's effect rasters.
@@ -500,6 +495,7 @@ fn drag_pixels(
     let ah = u32::try_from(at[3] - at[1]).map_err(|_| DragPixelsError::Whole)?;
     #[cfg(test)]
     counted(&WHOLE_RENDERS);
+    let failed = vectorcraft_render::decode_failures();
     let back = r.render_words(&moved.without(&job.doc), w, h, view, &job.opts);
     let s = r.stats;
     if s.moved > 0 || s.contour_fallbacks > 0 || (back.width, back.height) != (w, h) {
@@ -515,6 +511,9 @@ fn drag_pixels(
     #[cfg(test)]
     counted(&LAYER_RENDERS);
     let layer = alone.render_words(&job.doc, aw, ah, Affine::translate((-at[0] as f64, -at[1] as f64)) * view, &opts);
+    if lacks_inks(failed) {
+        return Err(DragPixelsError::Deferred);
+    }
     let t = alone.stats;
     let clean = t.moved == 0 && t.view_sized == 0 && t.previewed == 0 && t.stacks_deferred == 0 && t.contour_fallbacks == 0;
     let pixels = DragPixels { back: back.pixels, layer: layer.pixels, at, view_sized: s.view_sized > 0 };
@@ -553,9 +552,11 @@ fn tile_part(
     let mut view = job.view.as_coeffs();
     view[4] = fx - x0 as f64;
     view[5] = fy - y0 as f64;
+    let failed = vectorcraft_render::decode_failures();
     let part = renderer.render_words(&job.doc, w, h, Affine::new(view), &job.opts);
     let stats = &renderer.stats;
-    let usable = stats.view_sized == 0
+    let usable = !lacks_inks(failed)
+        && stats.view_sized == 0
         && stats.stacks_deferred == 0
         && stats.contour_fallbacks == 0
         && stats.moved == 0
@@ -724,6 +725,9 @@ pub(crate) struct WorkerFrame {
     /// The frame drew stacked images each on its own, past the frame's budget for making their
     /// pixels ([`vectorcraft_render::FrameStats::stacks_deferred`]): it is rendered again.
     pub(crate) deferred: bool,
+    /// The frame leaves out a CMYK image there isn't enough memory for the inks of: it is rendered
+    /// again later.
+    pub(crate) no_inks: bool,
 }
 
 /// The frame shown before isolation mode last changed (entered, left, or moved to another group or
@@ -742,6 +746,7 @@ pub(crate) struct IsolationFrame {
     whole_frames: bool,
     view_sized_bounds: Option<Rect>,
     reused: Option<f64>,
+    no_inks: Option<f64>,
 }
 
 impl IsolationFrame {
@@ -758,6 +763,7 @@ impl IsolationFrame {
             whole_frames: canvas.whole_frames,
             view_sized_bounds: canvas.view_sized_bounds,
             reused: canvas.reused,
+            no_inks: canvas.no_inks,
         })
     }
 
@@ -773,6 +779,7 @@ impl IsolationFrame {
         canvas.whole_frames = self.whole_frames;
         canvas.view_sized_bounds = self.view_sized_bounds;
         canvas.reused = self.reused;
+        canvas.no_inks = self.no_inks;
     }
 }
 
@@ -891,8 +898,8 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32>
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
 /// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
-/// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
-/// The parts share the stack budget of `r` as tiles do ([`CanvasTiles::draw`]).
+/// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]),
+/// or a CMYK image out for want of memory for its inks. The parts share the stack budget of `r` as tiles do ([`CanvasTiles::draw`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
     mut words: Vec<u32>,
@@ -902,12 +909,14 @@ fn composed_frame(
     let mut moved = 0;
     let stride = job.w as usize * 4;
     let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+    let failed = vectorcraft_render::decode_failures();
     for [x0, y0, x1, y1] in parts {
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
         r.set_stack_spent(r.stack_work());
-        // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
-        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 {
+        // A part that left stacks for a later frame would keep their wrong pixels in the next pans,
+        // and so would one that lacks an image.
+        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 || lacks_inks(failed) {
             return None;
         }
         moved += r.stats.moved;
@@ -951,7 +960,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
         let mut img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: words };
         crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), job.w, job.view, job.key.over());
         r.set_stack_budget(u64::MAX);
-        return WorkerFrame { img, contour_fallback: false, moved: 0, reused: true, view_sized, deferred: false };
+        return WorkerFrame { img, contour_fallback: false, moved: 0, reused: true, view_sized, deferred: false, no_inks: false };
     }
     let layered = matches!(&drag, Some(Drag::Layers(layers)) if layers.pixels.is_some());
     let mut holds_pixels = !layered && kept.as_ref().is_none_or(|k| only_position_differs(k, job));
@@ -969,6 +978,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
         })
     });
     let reused = copied.is_some();
+    let failed = vectorcraft_render::decode_failures();
     let (mut img, moved) = copied.unwrap_or_else(|| {
         #[cfg(test)]
         counted(&WHOLE_RENDERS);
@@ -980,11 +990,14 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let view_sized = !reused && r.stats.view_sized > 0;
     // A copied frame's parts leave no stacks for later ([`composed_frame`]).
     let deferred = !reused && r.stats.stacks_deferred > 0;
+    // Nor do they lack an image ([`composed_frame`], [`tile_part`]).
+    let no_inks = lacks_inks(failed);
     let contour_fallback = !reused && r.stats.contour_fallbacks > 0;
     let keeps = job.may_keep
         && moved == 0
         && (reused || r.stats.view_sized == 0)
         && !deferred
+        && !no_inks
         && !contour_fallback
         && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
         && (img.width, img.height) == (job.w, job.h);
@@ -1007,7 +1020,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     r.set_stack_budget(u64::MAX);
     r.set_stack_spent(0);
-    WorkerFrame { img, contour_fallback, moved, reused, view_sized, deferred }
+    WorkerFrame { img, contour_fallback, moved, reused, view_sized, deferred, no_inks }
 }
 
 /// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
@@ -1077,8 +1090,8 @@ pub(super) fn snapped_rect(min: egui::Pos2, size: egui::Vec2, device_ppp: f32) -
 /// Whether a view smooths the bitmaps it draws larger than their pixels. While Pixel Preview draws
 /// its own pixel raster, it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images in Pixel Preview.
 /// This requires a document pixel larger than a screen pixel and a region within the display's texture limit.
-/// Otherwise it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images. Off, each image pixel shows as
-/// a hard-edged square, in pattern tiles and placed documents too. An image marked pixelated is never smoothed (the renderer checks it).
+/// Otherwise it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images. Off, each pixel of an enlarged
+/// image shows as a hard-edged square, in pattern tiles and placed documents too. An image marked pixelated is never smoothed (the renderer checks it).
 pub(super) fn smooth_images(prefs: &vectorcraft_engine::Prefs, pixel_preview: bool) -> bool {
     if pixel_preview { prefs.anti_aliased_bitmaps } else { prefs.smooth_bitmaps }
 }
@@ -1120,13 +1133,10 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
     let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
-    let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
+    let followed = followed_keys(&mut app.canvas, &app.session, st);
+    let made = vectorcraft_render::placed_document::generation();
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
-    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
-    // Placed documents' bitmaps are being made: draw again when they are ready.
-    if vectorcraft_render::placed_document::busy() {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
-    }
+    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, followed, placed));
     poll_worker(app, ui, key.doc);
     // A frame kept from before isolation mode of another document than the one shown is dropped,
     // with its texture and document, also when the worker's frame for this document is shown
@@ -1148,21 +1158,30 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     if let Some(secs) = wait {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs));
     }
-    // A frame with copied pixels renders whole once it has been shown for STILL_SECS with the view unmoved.
+    // A frame with copied pixels renders whole once it has been shown for STILL_SECS with the view
+    // unmoved, and one that leaves out an image for want of memory for its inks after INKS_RETRY_SECS.
     let same_frame = app.canvas.key.as_ref() == Some(&key);
-    let settle = app.canvas.reused.filter(|_| same_frame).is_some_and(|at| {
-        let waited = frame::clock(ui.ctx()) - at;
-        // The clock went back (a new egui context): don't wait for it to catch up.
-        let waiting = (0.0..STILL_SECS).contains(&waited);
-        if waiting {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(STILL_SECS - waited));
-        }
-        !waiting
-    });
+    let due = |shown: Option<f64>, secs: f64| {
+        shown.filter(|_| same_frame).is_some_and(|at| {
+            let waited = frame::clock(ui.ctx()) - at;
+            // The clock went back (a new egui context): don't wait for it to catch up.
+            let waiting = (0.0..secs).contains(&waited);
+            if waiting {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs - waited));
+            }
+            !waiting
+        })
+    };
+    let settle = due(app.canvas.reused, STILL_SECS) || due(app.canvas.no_inks, INKS_RETRY_SECS);
     if wait.is_none() && (!same_frame || app.canvas.texture.is_none() || settle) {
         let (fw, fh, frame) = frame_view(pixel, (w, h), &view, ppp);
         let opts = frame_options(app, &key, mask_view, smooth_images);
         draw_frame(app, ui, Frame { key: &key, doc: &doc, effects: &effects, size: (fw, fh), view: frame, opts, pixel });
+    }
+    // Placed documents' bitmaps are being made, or files placed in them read, also those that a frame
+    // drawn here asked for: draw again when they are ready, or now when some are since `key` was made.
+    if vectorcraft_render::placed_document::busy() || vectorcraft_render::placed_document::generation() != made {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
     report_deferred(app, &effects);
     // The status bar reports each image that a renderer (this thread's or the worker's) could not
@@ -1175,6 +1194,19 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
             "{n} images couldn't be decoded and show as crossed boxes",
             &[],
         ));
+    }
+    if app.canvas.key.as_ref() == Some(&key) {
+        // Another view that failed is asked for again when the canvas goes to it.
+        for worker in [&mut app.canvas.worker, &mut app.canvas.fill_worker].into_iter().flatten() {
+            worker.forget_other(&key);
+        }
+        if app.ui.status == RENDER_FAILED && !app.canvas.worker.as_ref().is_some_and(|w| w.gave_up(&key)) {
+            app.status("");
+        }
+    }
+    // After the other messages, which it replaces: the canvas shows an earlier frame.
+    if app.canvas.worker.as_mut().is_some_and(|w| w.take_gave_up(&key)) {
+        app.status(RENDER_FAILED);
     }
     // The pages carry the transparency grid, so the display draws no checkerboard of its own.
     // PLAN: assumed the display's document space is the frame's pixels (Pixel Preview's region
@@ -1197,7 +1229,7 @@ pub(super) fn cache_key(
     t: &Tokens,
     v: &CanvasView,
     (w, h, ppp): (u32, u32, f32),
-    (pixel, smooth_images, (plugins, fonts), placed): (Option<[i64; 4]>, bool, (u64, u64), u64),
+    (pixel, smooth_images, [plugins, fonts, stand_ins], placed): (Option<[i64; 4]>, bool, [u64; 3], u64),
 ) -> CacheKey {
     // Paths made into guides are drawn as the ruler guides are (Preferences › Guides & Grid).
     let [r, g, b, _] = guide_color(&app.session.prefs, t).0;
@@ -1223,8 +1255,10 @@ pub(super) fn cache_key(
         highlight_substituted_fonts: app.session.prefs.highlight_substituted_fonts,
         trim_inner_stroke_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes(),
         placed,
+        placed_inks: if !st.doc.images.is_empty() && vectorcraft_render::proof::view().separations.is_some() { app.plate_reads.redraws } else { 0 },
         plugins,
         fonts,
+        stand_ins,
         pixel,
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
@@ -1247,6 +1281,16 @@ fn color_key() -> (vectorcraft_color::cms::ColorSettings, vectorcraft_color::cms
     (vectorcraft_color::cms::active_settings(), vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation())
 }
 
+/// [`CacheKey::plugins`], [`CacheKey::fonts`] and [`CacheKey::stand_ins`] of document `st`, one of the
+/// documents open in `session`.
+pub(super) fn followed_keys(canvas: &mut crate::CanvasCache, session: &vectorcraft_engine::Session, st: &vectorcraft_engine::DocState) -> [u64; 3] {
+    [
+        plugin_key(&mut canvas.plugin_keys, session, st),
+        font_key(&mut canvas.font_keys, session, st),
+        stand_in_key(&mut canvas.stand_in_keys, session, st),
+    ]
+}
+
 /// [`CacheKey::plugins`] of document `st`, one of the documents open in `session`. `keys` holds each
 /// document's value and the plug-in revision it was checked at, so a document is looked through only
 /// once after each change of the plug-in revision.
@@ -1267,6 +1311,16 @@ pub(super) fn font_key(
     st: &vectorcraft_engine::DocState,
 ) -> u64 {
     follow_key(keys, session, st, vectorcraft_text::shared_layout_inputs(), vectorcraft_render::draws_placed_documents)
+}
+
+/// [`CacheKey::stand_ins`] of document `st`, one of the documents open in `session`. `keys` holds each
+/// document's value and the revision it was checked at.
+fn stand_in_key(
+    keys: &mut std::collections::HashMap<u64, (u64, u64)>,
+    session: &vectorcraft_engine::Session,
+    st: &vectorcraft_engine::DocState,
+) -> u64 {
+    follow_key(keys, session, st, vectorcraft_doc::placed_document::stand_ins_revision(), vectorcraft_render::draws_placed_documents)
 }
 
 /// A key field of document `st`, one of the documents open in `session`: when `st` was not checked
@@ -1393,6 +1447,9 @@ pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
             app.canvas.fill_worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
         }
     }
+    if let Some(worker) = app.canvas.fill_worker.as_mut() {
+        worker.look();
+    }
     if let Some(done) = app.canvas.worker.as_mut().and_then(|w| w.poll()) {
         show_worker_frame(app, ui.ctx(), done, key_doc);
     }
@@ -1418,6 +1475,7 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
         return;
     }
     report_contour_fallback(app, done.key.doc, done.contour_fallback);
+    report_no_inks(app, ctx, done.key.doc, done.no_inks);
     upload(app, ctx, done.img, done.key.pixel.is_some());
     if let Some(d) = app.session.documents().iter().find(|d| d.uid as usize == done.key.doc) {
         d.plugin_effects.first_view_done();
@@ -1463,6 +1521,27 @@ fn report_contour_fallback(app: &mut VectorcraftApp, doc: usize, fallback: bool)
         app.status("A contour gradient could not be rasterized. The canvas displays its first color stop.");
     }
     app.canvas.contour_fallback = fallback;
+}
+
+/// Note whether the new frame of document `doc` leaves out a CMYK image there isn't enough memory for
+/// the inks of (`lacks`), to render it again later ([`crate::CanvasCache::no_inks`]), and say so when
+/// the frame before it left none out.
+fn report_no_inks(app: &mut VectorcraftApp, ctx: &egui::Context, doc: usize, lacks: bool) {
+    let same_doc = app.canvas.key.as_ref().is_some_and(|key| key.doc == doc);
+    if lacks && (app.canvas.no_inks.is_none() || !same_doc) {
+        app.status("There isn't enough memory for the inks of a CMYK image, so it isn't shown.");
+    }
+    app.canvas.no_inks = lacks.then(|| frame::clock(ctx));
+}
+
+/// Ask for a frame when the placed documents' bitmap generation
+/// ([`vectorcraft_render::placed_document::generation`]) went from `before` to `after` while a
+/// picture ([`picture`]), or the part of it an edit changed, was drawn. Without workers the drawing
+/// made the bitmap itself, so none is pending afterwards, and it may have shown another in its place.
+pub(super) fn show_bitmaps_made(ctx: &egui::Context, before: u64, after: u64) {
+    if after != before {
+        ctx.request_repaint();
+    }
 }
 
 /// The size and view matrix of the frame to render: the pixel region in Pixel Preview, else the whole canvas.
@@ -1514,6 +1593,8 @@ pub(super) fn frame_options(
         // Image Trace › the eye button held: the source image of the selected objects.
         trace_source: key.trace_source.clone(),
         smooth_images,
+        // Out of Pixel Preview only enlarged images show their pixels.
+        smooth_shrunk_images: key.pixel.is_none(),
         // Isolation mode: the art around the isolated group or layer is dimmed (#833).
         isolated: key.isolated.map(vectorcraft_doc::NodeId),
         // Images far smaller on screen than they are sample their mip levels (#1244).
@@ -1549,7 +1630,7 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let ppp = frame_ppp(view.rect.size(), ppp, max_side);
     let (w, h) = frame_size(view.rect.size(), ppp);
     let smooth = smooth_images(&app.session.prefs, pixel.is_some());
-    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, (0, 0), 0));
+    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, [0; 3], 0));
     let opts = frame_options(app, &key, st.shown_mask(), smooth);
     let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
     let point = matrix * at;
@@ -1642,8 +1723,6 @@ thread_local! {
     pub(crate) static TEST_STACK_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_render::STACK_WORK_BUDGET) };
     /// The most bytes a drag's layers hold together in unit tests ([`most_layer_bytes`]).
     pub(crate) static TEST_LAYER_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_KEPT_BYTES) };
-    /// The address of the words the last [`color_image_owned`] on this thread was given.
-    static HANDED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many whole frames [`render_job`] rendered on this thread, the frames without the objects
     /// a drag moves ([`DragLayers`]) included.
     pub(crate) static WHOLE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1659,22 +1738,6 @@ thread_local! {
 #[cfg(test)]
 fn counted(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
     counter.with(|c| c.set(c.get() + 1));
-}
-
-/// Clears what [`assert_handed_over`] checks, before the image it checks is made.
-#[cfg(test)]
-pub(crate) fn clear_handed_over() {
-    HANDED_OVER.with(|p| p.set(0));
-}
-
-/// Asserts that `image` was made by [`color_image_owned`] on this thread since
-/// [`clear_handed_over`], in the words it was given: the pixels were handed over, not copied.
-#[cfg(test)]
-#[track_caller]
-pub(crate) fn assert_handed_over(image: &egui::ColorImage, what: &str) {
-    let given = HANDED_OVER.with(std::cell::Cell::get);
-    assert!(given != 0, "{what}: the image is made from words handed over");
-    assert_eq!(image.pixels.as_ptr() as usize, given, "{what}: the image holds the words it was given, not a copy");
 }
 
 /// [`render_ms`] in unit tests: the time [`TEST_RENDER_MS`] holds.
@@ -1699,8 +1762,8 @@ fn first_frame_grace() -> std::time::Duration {
 ///
 /// A part that drew art in a way that depends on the frame's size
 /// ([`vectorcraft_render::FrameStats::view_sized`]), draws effects at a drag's lower resolution
-/// ([`vectorcraft_render::FrameStats::previewed`]), or uses this thread's moved rasters over a
-/// worker frame, could differ from the frame around it. It is not drawn, false is returned,
+/// ([`vectorcraft_render::FrameStats::previewed`]), leaves out a CMYK image for want of memory for
+/// its inks, or uses this thread's moved rasters over a worker frame, could differ from the frame around it. It is not drawn, false is returned,
 /// and the edits after it render whole until the next whole frame is
 /// shown ([`crate::CanvasCache::whole_frames`]).
 fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]>) -> bool {
@@ -1719,6 +1782,7 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         let part_view = Affine::translate((-f64::from(x0), -f64::from(y0))) * *view;
         let plain_patch = app.canvas.view_sized_bounds.is_some();
         let renderer = if plain_patch { patch_renderer(&mut app.canvas.patch_renderer) } else { &mut app.canvas.renderer };
+        let failed = vectorcraft_render::decode_failures();
         let part = effects.view(|| {
             canvas_render(renderer, |renderer| {
                 if plain_patch {
@@ -1736,6 +1800,7 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
             || renderer.stats.previewed > 0
             || renderer.stats.stacks_deferred > 0
             || renderer.stats.contour_fallbacks > 0
+            || lacks_inks(failed)
             || app.canvas.contour_fallback
             || app.canvas.from_worker && renderer.stats.moved > 0
         {
@@ -1801,10 +1866,17 @@ fn edit_in_frame_shown(
 
 fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let Frame { key, doc, effects, size: (w, h), view, opts, pixel } = frame;
+    // The frame shown stays when the worker gave this one up, and the status bar says so ([`picture`]).
+    if app.canvas.worker.as_ref().is_some_and(|w| w.gave_up(key)) {
+        return;
+    }
+    // After either worker fails, let the main worker draw the document if it is available.
+    let failing =
+        app.canvas.worker.as_ref().is_some_and(|w| w.failed_in(key.doc) || app.canvas.fill_worker.as_ref().is_some_and(|w| w.failed_in(key.doc)));
     let patch_start = monotonic_ms();
     // Going back to an isolation shows the frame kept from before it changed, when only a part of
     // it needs drawing again.
-    let back = isolation_changed(app, key, doc, &opts, view, (w, h));
+    let back = if failing { None } else { isolation_changed(app, key, doc, &opts, view, (w, h)) };
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
     // its renderer keeps the rasters of the art's effects that make those frames fast, and this
@@ -1825,8 +1897,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // ([`show_worker_frame`]).
     let over_budget =
         app.canvas.from_worker && app.canvas.patch_renderer.as_ref().and_then(|cache| cache.last_ms).is_some_and(|ms| ms > WORKER_PATCH_BUDGET_MS);
-    let heavy = doc.canvas.is_infinite() || first || app.canvas.last_ms > 8.0 || settling || staying || over_budget;
-    let changed = back.or_else(|| if over_budget { None } else { changed_pixels(app, key, doc, &opts, view, w, h) });
+    let heavy = doc.canvas.is_infinite() || first || app.canvas.last_ms > 8.0 || settling || staying || over_budget || failing;
+    let changed = back.or_else(|| if over_budget || failing { None } else { changed_pixels(app, key, doc, &opts, view, w, h) });
     // A new view can copy from the worker's last frame. The frame shown asked for again renders
     // whole. The worker keeps either one for the next pan to copy from.
     let may_copy = app.canvas.key.as_ref() != Some(key);
@@ -1890,6 +1962,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         }
         let t0 = monotonic_ms();
         let renderer = &mut app.canvas.renderer;
+        let failed = vectorcraft_render::decode_failures();
         let mut img = effects.view(|| canvas_render(renderer, |renderer| renderer.render_words(doc, w, h, view, &opts)));
         effects.first_view_done();
         let width = img.width;
@@ -1897,6 +1970,10 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         upload(app, ui.ctx(), img, pixel.is_some());
         let fallback = app.canvas.renderer.stats.contour_fallbacks > 0;
         report_contour_fallback(app, key.doc, fallback);
+        report_no_inks(app, ui.ctx(), key.doc, lacks_inks(failed));
+        if app.canvas.no_inks.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(INKS_RETRY_SECS));
+        }
         app.canvas.key = Some(key.clone());
         app.canvas.shown = Some((doc.clone(), opts.clone()));
         app.perf.render_ms = render_ms(t0);
@@ -2296,6 +2373,94 @@ mod tests {
             let key = fixture.app.canvas.key.as_ref().unwrap();
             assert_eq!((key.zoom, key.cx, key.cy), (2.0, 220.0, 150.0));
             assert!(fixture.picture.as_ref() == Some(&fresh), "the changed view's pixels show");
+        });
+    }
+
+    /// A view whose render fails on the worker is asked for once more. When that fails too, the last
+    /// frame stays, this thread does not draw the view, and the status bar says so once. The next
+    /// view is drawn on the worker as before. Returning to the first view lets the failed view retry.
+    #[test]
+    fn a_view_whose_render_fails_twice_keeps_the_last_frame_until_the_view_changes() {
+        with_default_colors(|| {
+            for newer_message in [None, Some("A newer message")] {
+                let mut fixture = OverWorkerFrame::new(12.0);
+                let before = fixture.picture.clone().unwrap();
+                let shown = fixture.app.canvas.key.clone();
+                fixture.app.status("");
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                for said in ["", RENDER_FAILED] {
+                    let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+                    assert_eq!(job.key.zoom, 2.0);
+                    fixture.completed.fail(job.key).unwrap();
+                    fixture.frame(12.0);
+                    assert_eq!(fixture.app.ui.status, said);
+                }
+                if let Some(message) = newer_message {
+                    fixture.app.status(message);
+                }
+                fixture.frame(12.0);
+                assert!(fixture.jobs.try_recv().is_err(), "not asked for a third time");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(RENDER_FAILED), "said once");
+                assert!(fixture.app.canvas.key == shown && fixture.app.canvas.from_worker);
+                assert!(fixture.picture.as_ref() == Some(&before), "the last frame stays");
+
+                fixture.look_at(1.0, Point::new(200.0, 150.0));
+                fixture.frame(12.0);
+                assert!(fixture.jobs.try_recv().is_err(), "the first view is already drawn");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""), "the first view clears only the render failure");
+
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                let job = fixture.jobs.try_recv().expect("the worker is asked for the failed view again");
+                assert_eq!((job.key.zoom, job.key.cx, job.key.cy), (2.0, 220.0, 150.0));
+
+                fixture.look_at(2.0, Point::new(200.0, 150.0));
+                fixture.frame(12.0);
+                fixture.finish(12.0);
+                assert_eq!(fixture.app.canvas.key.as_ref().map(|k| (k.zoom, k.cx)), Some((2.0, 200.0)));
+                assert!(fixture.picture.as_ref() != Some(&before), "the next view shows");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
+            }
+        });
+    }
+
+    /// Once a render of a document has failed on the worker, the worker draws the document's views
+    /// and edits, however fast they are, also after it has finished a frame again.
+    #[test]
+    fn a_failed_render_of_a_fast_document_is_not_tried_on_this_thread() {
+        with_default_colors(|| {
+            let mut fixture = OverWorkerFrame::new(1.0);
+            assert_eq!(fixture.edit(1.0), 1, "this thread draws an edit of a fast document");
+            let shown = fixture.app.canvas.key.clone();
+            // The worker's render of a view asked for earlier failed.
+            let failed = CacheKey { zoom: 3.0, ..shown.clone().unwrap() };
+            fixture.completed.fail(failed).unwrap();
+            fixture.look_at(2.0, Point::new(200.0, 150.0));
+            fixture.frame(1.0);
+            let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+            assert!(fixture.app.canvas.key == shown, "nothing is drawn on this thread");
+            fixture.completed.fail(job.key).unwrap();
+            assert_eq!(fixture.edit(1.0), 0, "the edit goes to the worker");
+            fixture.finish(1.0);
+            assert_eq!(fixture.edit(1.0), 0, "the next edit goes there too");
+            assert!(fixture.jobs.try_recv().is_ok());
+        });
+    }
+
+    #[test]
+    fn a_failed_fill_of_a_fast_document_sends_the_next_edit_to_the_main_worker() {
+        with_default_colors(|| {
+            let mut fixture = OverWorkerFrame::new(1.0);
+            assert_eq!(fixture.edit(1.0), 1, "this thread draws an edit of a fast document");
+
+            let (fill_worker, _fill_jobs, fill_completed) = crate::render_worker::Worker::test_channel();
+            let key = CacheKey { zoom: 3.0, ..fixture.app.canvas.key.clone().unwrap() };
+            fill_completed.fail(key).unwrap();
+            fixture.app.canvas.fill_worker = Some(fill_worker);
+
+            assert_eq!(fixture.edit(1.0), 0, "the edit goes to the main worker");
+            fixture.finish(1.0);
         });
     }
 

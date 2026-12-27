@@ -4,13 +4,15 @@
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms;
-use vectorcraft_color::harmony::{self, Harmony};
+use vectorcraft_color::harmony::Harmony;
 use vectorcraft_engine::Session;
 
 use super::color_wheel::{Settings, View, display_hsb};
 use super::tests_color_wheel::Panel;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
+
+include!("../tests/support/panels/tests_color_wheel_harmony.rs");
 
 #[test]
 fn the_harmony_rule_menu_uses_translated_names_and_keeps_the_rule_identity() {
@@ -43,39 +45,8 @@ fn the_harmony_rule_menu_uses_translated_names_and_keeps_the_rule_identity() {
     assert_eq!(chosen, Harmony::Complementary);
 }
 
-/// An app with a selected rectangle filled with `fill`, its Color Wheel panel showing `rule`.
-fn app(fill: serde_json::Value, rule: &str) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    app.run("paint.setFill", json!({"color": fill})).unwrap();
-    app.run("ui.colorWheel", json!({"harmony": true, "harmonyRule": rule})).unwrap();
-    app
-}
-
-fn fill(app: &VectorcraftApp) -> Color {
-    crate::panels::current_paints(app).0.color().expect("a solid fill")
-}
-
 fn hsb(c: &Color) -> [f32; 3] {
     display_hsb(&cms::active(), c)
-}
-
-fn undo_len(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().history.undo.len()
-}
-
-/// With the complementary rule and a red fill, the marker is the complement the rule gives, and
-/// picking it sets the fill to that color, as one undo step.
-#[test]
-fn a_complementary_marker_sits_opposite_and_a_click_applies_it() {
-    let mut p = Panel::new(app(json!("#ff0000"), "complementary"));
-    assert_eq!(p.value("Harmony color").as_deref(), Some("#00ffff"));
-    let undo = undo_len(&p.app());
-    p.click("Harmony color");
-    let want = harmony::apply(Harmony::Complementary, Color::rgb(1.0, 0.0, 0.0))[1];
-    assert_eq!(fill(&p.app()).to_hex(), want.to_hex());
-    assert_eq!(undo_len(&p.app()), undo + 1);
 }
 
 /// Picking a High Contrast marker applies the rule's color, whose brightness differs from the
@@ -90,22 +61,6 @@ fn a_press_held_on_a_marker_applies_the_rules_color() {
     let got = hsb(&fill(&p.app()));
     assert!((got[2] - want[2]).abs() < 0.01 && got[2] < 0.5 && (got[0] - want[0]).abs() < 1.0, "{got:?} {want:?}");
     assert_eq!(undo_len(&p.app()), undo + 1);
-}
-
-/// No markers show with Show Harmony off, in the box view, or with no color to edit.
-#[test]
-fn markers_show_only_on_the_wheel_with_a_color() {
-    let shown = |p: &Panel| p.fx.by_label("Harmony color").is_some();
-    assert!(shown(&Panel::new(app(json!("#ff0000"), "triad"))));
-    let mut a = app(json!("#ff0000"), "triad");
-    a.run("ui.colorWheel", json!({"harmony": false})).unwrap();
-    assert!(!shown(&Panel::new(a)));
-    let mut a = app(json!("#ff0000"), "triad");
-    a.run("ui.colorWheel", json!({"view": "box"})).unwrap();
-    assert!(!shown(&Panel::new(a)));
-    let mut a = app(json!("#ff0000"), "triad");
-    a.run("paint.setFill", json!({"none": true})).unwrap();
-    assert!(!shown(&Panel::new(a)));
 }
 
 /// A gray still shows its rule's markers, as the hue it was picked at turns them around the ring.

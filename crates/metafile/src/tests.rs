@@ -548,10 +548,12 @@ fn inline_graphics_are_written_with_their_type() {
 }
 
 /// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
-/// and in a group and a symbol. Without the stroke, the type is left out.
+/// and in a group and a symbol. As a clipping path, its stroke is written without the art it clips.
+/// Without the stroke, the type is left out.
 #[test]
 fn type_whose_miter_spike_reaches_the_region_is_written() {
-    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+    let mitered_cases = ["type", "group", "symbol", "clip group"].map(|what| (what, true));
+    for (what, mitered) in mitered_cases.into_iter().chain(["type", "group", "symbol"].map(|what| (what, false))) {
         let stroke = if mitered { blue() } else { Paint::None };
         let style = CharStyle { fill: red(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
         // The wedge's tip is at x = -15 and the spike's point at about x = 13.
@@ -560,6 +562,11 @@ fn type_whose_miter_spike_reaches_the_region_is_written() {
         let mut d = Document::new(100.0, 100.0);
         let n = match what {
             "group" => Node::group(NodeId(0), vec![Arc::new(text)]),
+            "clip group" => {
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let member = path(shapes::rectangle(Rect::new(-80.0, 0.0, 90.0, 100.0)), green, Paint::None, 0.0);
+                Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(text), Arc::new(member)], clip: true })
+            }
             "symbol" => {
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
                 Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
@@ -569,6 +576,431 @@ fn type_whose_miter_spike_reaches_the_region_is_written() {
         add(&mut d, n);
         let art = painted_layers(&d, d.artboards[0].rect).unwrap();
         assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), mitered, "{what}: {:?}", art.layers);
+        if what == "clip group" {
+            for clipping in [true, false] {
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+                let fills = fills(&ops);
+                assert!(
+                    fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255])
+                        || ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { pen, .. } if pen.rgb == [0, 0, 255])),
+                    "{ops:?}"
+                );
+                assert!(fills.iter().all(|(_, rgb)| *rgb == [0, 0, 255]), "{fills:?}");
+                assert!(!warnings.iter().any(|w| w.contains("clipping masks")), "{warnings:?}");
+            }
+        }
+    }
+}
+
+/// Area type whose frame is right of the region and whose glyphs reach onto it clips a rectangle.
+/// Without clips, the note about clipping masks is given when the rectangle is written, and not when
+/// it is off the region and left out.
+#[test]
+fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
+    for (left, written) in [(150.0, true), (220.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan A", CharStyle { size: 20.0, fill: blue(), ..CharStyle::default() });
+        t.xf = Affine::IDENTITY;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+        t.para.left_indent = -60.0;
+        t.cached_bounds = None;
+        let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let member = path(shapes::rectangle(Rect::new(left, 10.0, 290.0, 60.0)), red(), Paint::None, 0.0);
+        add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(text), Arc::new(member)], clip: true }));
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the glyphs' fill, from {left}, clipping={clipping}: {ops:?}");
+            assert_eq!(fills.iter().any(|(_, rgb)| *rgb == [255, 0, 0]), written, "from {left}, clipping={clipping}: {ops:?}");
+            let noted = warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written && !clipping, "from {left}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
+/// Make `d`'s first layer clip by its first member.
+fn clip_first_layer(d: &mut Document) {
+    let id = d.layers[0].id;
+    let Some(NodeKind::Layer { clip, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("a layer") };
+    *clip = true;
+}
+
+/// A layer's clipping path clips a rectangle that crosses the region. The rectangle is written, with
+/// the notes about the layer's blending mode and, without clips, about the clipping mask, when the
+/// clipping path is on the region. When the path is left of the region, neither the rectangle nor a
+/// note is written.
+#[test]
+fn what_a_layer_clips_off_the_region_is_left_out() {
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let clip = path(shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let member = path(shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+        let mut d = doc_with(200.0, 100.0, vec![clip, member]);
+        clip_first_layer(&mut d);
+        let layer = d.layers[0].id;
+        d.node_mut(layer).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("clip from {left}, clipping={clipping}");
+            assert_eq!(fills(&ops).len(), usize::from(on), "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), on && !clipping, "{case}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), on, "{case}: {warnings:?}");
+        }
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), on, "clip from {left}: {:?}", art.layers);
+    }
+}
+
+/// A clipping path with a 10 pt blue stroke clips a red rectangle that crosses the region, in a
+/// layer and in a group. When the path ends 3 pt left of the region, so that only its stroke reaches
+/// it, the stroke is written without the rectangle and, in formats without clips, without the note
+/// about clipping masks. They are written when the path reaches the region.
+#[test]
+fn what_a_path_clips_is_left_out_when_only_its_stroke_reaches_the_region() {
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let clip = path(shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue(), 10.0);
+            let member = path(shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+            let d = if layer {
+                let mut d = doc_with(200.0, 100.0, vec![clip, member]);
+                clip_first_layer(&mut d);
+                d
+            } else {
+                let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+                doc_with(200.0, 100.0, vec![group])
+            };
+            for clipping in [true, false] {
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+                let case = format!("path to {right}, layer={layer}, clipping={clipping}");
+                let stroked = fills(&ops).iter().any(|(_, rgb)| *rgb == [0, 0, 255])
+                    || ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { pen, .. } if pen.rgb == [0, 0, 255]));
+                assert!(stroked, "{case}: {ops:?}");
+                assert_eq!(fills(&ops).iter().any(|(_, rgb)| *rgb == [255, 0, 0]), reaches, "{case}: {ops:?}");
+                assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), reaches && !clipping, "{case}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// An unpainted clipping path on the region, with stroke lobes baked into its outline, clips a
+/// rectangle. The note about clipping masks (without clips) and the report of the lobes (in EMF) are
+/// given when the rectangle is on the region, and not when it is left of the region and left out.
+#[test]
+fn a_clipping_path_on_the_region_gives_its_notes_only_with_clipped_art() {
+    for (right, written) in [(-20.0, false), (60.0, true)] {
+        let mut clip = path(shapes::rectangle(Rect::new(-60.0, 40.0, 10.0, 60.0)), Paint::None, Paint::None, 0.0);
+        clip.extras_mut().baked_stroke_lobes = true;
+        let member = path(shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let scene = || crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let ((ops, warnings), reported) = vectorcraft_effects::stroke::with_lobe_fallback(scene);
+            let case = format!("rectangle to {right}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), written, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), written && !clipping, "{case}: {warnings:?}");
+            assert_eq!(reported, written && clipping, "{case}");
+        }
+    }
+}
+
+/// A clip group whose clipping path is a group of two rectangles, clipping by their overlap, holds a
+/// rectangle on the region. When the two do not overlap they clip to nothing, and the rectangle is
+/// left out, with clips and without, as is the note about clipping masks.
+#[test]
+fn what_a_path_without_an_outline_clips_is_left_out() {
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let part = |x: f64| Arc::new(path(shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, Paint::None, 0.0));
+        let mut clip = Node::group(NodeId(0), vec![part(10.0), part(second)]);
+        clip.extras_mut().clip_intersect = true;
+        let member = path(shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("second from {second}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), overlap, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), overlap && !clipping, "{case}: {warnings:?}");
+        }
+    }
+}
+
+/// An open clipping path of three points on the region clips a rectangle. With the points on one
+/// line the path encloses no area, and the rectangle is left out, with clips and without, as is the
+/// note about clipping masks. With a bend it is written.
+#[test]
+fn what_a_straight_clipping_path_clips_is_left_out() {
+    for (middle, bent) in [(50.0, false), (80.0, true)] {
+        let mut line = craft_geom::BezPath::new();
+        line.move_to((10.0, 40.0));
+        line.line_to((50.0, middle));
+        line.line_to((90.0, 60.0));
+        let clip = path(PathData::from_bezpath(&line), Paint::None, Paint::None, 0.0);
+        let member = path(shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("middle at {middle}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), bent, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), bent && !clipping, "{case}: {warnings:?}");
+        }
+    }
+}
+
+/// A clipping path of two alike rectangles on the region clips a rectangle. By the even-odd rule the
+/// two cancel one another, and the rectangle is left out, with clips and without, as is the note
+/// about clipping masks. By the nonzero rule it is written.
+#[test]
+fn what_contours_that_cancel_one_another_clip_is_left_out() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    for (fill_rule, written) in [(NonZero, true), (EvenOdd, false)] {
+        let rectangle = shapes::rectangle(Rect::new(10.0, 40.0, 90.0, 60.0)).subpaths;
+        let mut clip = path(PathData::new([rectangle.clone(), rectangle].concat()), Paint::None, Paint::None, 0.0);
+        let NodeKind::Path { rule, .. } = &mut clip.kind else { panic!("a path") };
+        *rule = fill_rule;
+        let member = path(shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("{fill_rule:?}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), written, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), written && !clipping, "{case}: {warnings:?}");
+        }
+    }
+}
+
+/// A blue path on the region, with a fill and a stroke, clips a red rectangle. The path is written
+/// either way. Without clips, the note about clipping masks is given only when the rectangle is
+/// written too.
+#[test]
+fn a_painted_clip_on_the_region_gives_the_clipping_note_only_with_clipped_art() {
+    for (left, written) in [(30.0, true), (220.0, false)] {
+        let clip = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), blue(), blue(), 2.0);
+        let member = path(shapes::rectangle(Rect::new(left, 10.0, left + 60.0, 60.0)), red(), Paint::None, 0.0);
+        let d = doc_with(200.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the clipping path's fill, from {left}, clipping={clipping}: {ops:?}");
+            assert_eq!(fills.iter().any(|(_, rgb)| *rgb == [255, 0, 0]), written, "from {left}, clipping={clipping}: {ops:?}");
+            let noted = warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written && !clipping, "from {left}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
+/// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
+/// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
+/// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops
+/// short of it, clips a rectangle that crosses the region and is left out.
+#[test]
+fn a_clip_group_off_the_region_reports_baked_lobes_only_when_it_writes_clipped_art() {
+    let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan A", CharStyle { size: 20.0, fill: Paint::None, ..CharStyle::default() });
+    t.xf = Affine::IDENTITY;
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+    t.para.left_indent = -60.0;
+    t.cached_bounds = None;
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+    let mut brushed = path(shapes::rectangle(Rect::new(-35.0, 40.0, -15.0, 60.0)), blue(), red(), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let cases = [
+        ("type over the rectangle", &text, Rect::new(150.0, 10.0, 290.0, 60.0), true),
+        ("type beside the rectangle", &text, Rect::new(220.0, 10.0, 290.0, 60.0), false),
+        ("a brushed path", &brushed, Rect::new(-35.0, 40.0, 150.0, 60.0), false),
+    ];
+    for (what, clip, member, written) in cases {
+        for baked in [true, false] {
+            let mut clip = clip.clone();
+            clip.extras_mut().baked_stroke_lobes = baked;
+            let member = path(shapes::rectangle(member), red(), Paint::None, 0.0);
+            let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+            let d = doc_with(200.0, 100.0, vec![group]);
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+            assert_eq!(!fills(&ops).is_empty(), written, "{what}: {ops:?}");
+            let out = export_regions_with(&d, &[d.artboards[0].rect], Kind::Emf, |_| None, write_region).unwrap().remove(0);
+            let reported = out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES);
+            assert_eq!(reported, baked && written, "{what}, baked={baked}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Area type whose glyphs are outside the region is written when its brush art reaches the region,
+/// both alone and as a symbol's art. Where the nib stops short of the region it is left out, without
+/// the note that type is written as outlines.
+#[test]
+fn area_type_whose_brush_art_reaches_the_region_is_written() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 40.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let style = CharStyle { size: 20.0, ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan A", style);
+    t.xf = Affine::IDENTITY;
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0)) };
+    t.para.left_indent = -50.0;
+    t.cached_bounds = None;
+    let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+    n.appearance = Appearance::basic(Paint::None, red(), 1.0).into();
+    add(&mut d, n);
+    let id = d.layers[0].children().unwrap()[0].id;
+    for (left, brushed, written) in [(260.0, true, true), (260.0, false, false), (272.0, true, false)] {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(left, 10.0, 350.0, 60.0)) };
+            t.cached_bounds = None;
+        }
+        for what in ["type", "symbol"] {
+            let mut d = d.clone();
+            if what == "symbol" {
+                let art = d.remove(id).unwrap();
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art });
+                add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY }));
+            }
+            for clipping in [true, false] {
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+                let case = format!("{what} at {left}, brushed={brushed}, clipping={clipping}");
+                assert_eq!(!fills(&ops).is_empty(), written, "{case}: {ops:?}");
+                assert_eq!(warnings.iter().any(|w| w.contains("type is written as outlines")), written, "{case}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
+/// onto the region, is written as that brush art, with clips (EMF) and without: alone, in a group,
+/// as a compound path and as a symbol's art. So is a path 40 pt left of the region whose nib is
+/// 100 pt wide, alone and as a symbol's art. Its blue fill, which is off the region, is left out. So
+/// is the whole path without its brush, and where the nib stops short of the region. As the clipping
+/// path of a clip group or layer it is written the same way, without the art it clips, which shows
+/// inside it alone, off the region. An image with that stroke, which paints no brush art on it, is
+/// left out. An object left out gives no note about its blending mode.
+#[test]
+fn a_path_whose_brush_art_reaches_the_region_is_written() {
+    let cases = [
+        ("path", -7.0, true, true),
+        ("group", -7.0, true, true),
+        ("compound path", -7.0, true, true),
+        ("symbol", -7.0, true, true),
+        ("clip group", -7.0, true, true),
+        ("clip layer", -7.0, true, true),
+        ("wide path", -40.0, true, true),
+        ("wide symbol", -40.0, true, true),
+        ("unbrushed path", -7.0, false, false),
+        ("short path", -15.0, true, false),
+        ("short group", -15.0, true, false),
+        ("short symbol", -15.0, true, false),
+        ("short instance", -15.0, true, false),
+        ("short clip group", -15.0, true, false),
+        ("short clip layer", -15.0, true, false),
+        ("image", -7.0, true, false),
+        ("distorted image", -7.0, true, false),
+    ];
+    for (what, right, brushed, written) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = if what.starts_with("wide") { 100.0 } else { 20.0 };
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut n = path(shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue(), red(), 1.0);
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        if brushed {
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        let n = match what {
+            "group" | "short group" => {
+                let blend = n.blend;
+                let mut g = Node::group(NodeId(0), vec![Arc::new(n)]);
+                g.blend = blend;
+                g
+            }
+            "compound path" => {
+                let (blend, appearance) = (n.blend, n.appearance.clone());
+                let rule = craft_geom::FillRule::NonZero;
+                let mut c = Node::new(NodeId(0), NodeKind::Compound { children: vec![Arc::new(n)], rule });
+                (c.blend, c.appearance) = (blend, appearance);
+                c
+            }
+            "symbol" | "wide symbol" | "short symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
+            }
+            // The instance blends, and its art does not.
+            "short instance" => {
+                let blend = std::mem::take(&mut n.blend);
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                let mut i = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+                i.blend = blend;
+                i
+            }
+            // The path clips a green rectangle that crosses the region.
+            "clip group" | "short clip group" | "clip layer" | "short clip layer" => {
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let member = path(shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
+                if what.ends_with("layer") {
+                    // The layer clips by the path, and the rectangle goes above it.
+                    add(&mut d, n);
+                    clip_first_layer(&mut d);
+                    member
+                } else {
+                    Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+                }
+            }
+            // An image with the path's fill and stroke, which paint nothing on it.
+            "image" | "distorted image" => {
+                let xf = Affine::translate((right - 20.0, 40.0)) * Affine::scale(5.0);
+                let mut im = image_node(&mut d, png(4, 4, [0, 0, 255, 255]), 4, 4, xf);
+                if what == "distorted image" {
+                    let q = [(right - 18.0, 40.0), (right - 2.0, 40.0), (right, 60.0), (right - 20.0, 60.0)].map(|(x, y)| Point::new(x, y));
+                    im.set_image_corners(q).unwrap();
+                }
+                (im.blend, im.appearance) = (n.blend, n.appearance.clone());
+                im
+            }
+            _ => n,
+        };
+        add(&mut d, n);
+        let is_image = |op: &crate::scene::Op| matches!(op, crate::scene::Op::Image { .. });
+        if what.ends_with("image") {
+            let (ops, _) = crate::scene::Scene::new(&d, Rect::new(-50.0, 0.0, 200.0, 100.0), false).run();
+            assert!(ops.iter().any(is_image), "{what}, in a region that holds it: {ops:?}");
+        }
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert!(!ops.iter().any(is_image), "{what}, clipping={clipping}: {ops:?}");
+            assert_eq!(!fills.is_empty(), written, "{what}, clipping={clipping}: {ops:?}");
+            assert!(fills.iter().all(|(_, rgb)| *rgb == [255, 0, 0]), "{what}, clipping={clipping}: {fills:?}");
+            assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. })), "{what}, clipping={clipping}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), written, "{what}, clipping={clipping}: {warnings:?}");
+            // No clipped art is written, so nothing is written unclipped.
+            assert!(!warnings.iter().any(|w| w.contains("clipping masks")), "{what}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
+/// An open path that Document Setup leaves unfilled is listed as an unpainted path when nothing else
+/// paints it. Left of the region it is left out, even where the brush of a stroke at 0% opacity has
+/// room to reach the region.
+#[test]
+fn an_unpainted_open_path_whose_clear_brush_could_reach_the_region_is_left_out() {
+    let open = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M-27 40 L-7 40 L-7 60").unwrap());
+    let mut n = path(open, blue(), red(), 1.0);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("3 pt. Round".into()), 0.0);
+    let mut d = Document::new(200.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    add(&mut d, n);
+    for (region, listed) in [(Rect::new(-50.0, 0.0, 200.0, 100.0), 1), (d.artboards[0].rect, 0)] {
+        let art = painted_layers(&d, region).unwrap();
+        let unpainted = art.layers.iter().flat_map(|(_, painted)| painted).filter(|p| matches!(p, Painted::Nothing { .. })).count();
+        assert_eq!(unpainted, listed, "{region:?}: {:?}", art.layers);
     }
 }
 
@@ -908,6 +1340,55 @@ fn the_shadow_of_art_off_the_page_gives_a_warning() {
     }
 }
 
+/// Images just off both sides of the page, whose brushed strokes leave them room to reach it though
+/// no brush art is painted on an image, are left out as art farther off is: the shadow of their group
+/// is reported, unless they are at 0% opacity.
+#[test]
+fn the_shadow_of_images_near_the_page_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let sides = [-27.0, 107.0].map(|x| {
+            let mut im = image_node(&mut d, png(4, 4, [0, 0, 255, 255]), 4, 4, Affine::translate((x, 40.0)) * Affine::scale(5.0));
+            im.appearance = Appearance::basic(Paint::None, red(), 1.0).into();
+            im.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            im.opacity = opacity;
+            Arc::new(im)
+        });
+        let mut group = Node::group(NodeId(0), sides.to_vec());
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        add(&mut d, group);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Image { .. })), "opacity {opacity}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "opacity {opacity}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
+/// The shadow of a group of brushed paths is reported when they are close enough to the artboard for
+/// their brush art to be tried, and none of it reaches it: the art of a round nib, and the fill of a
+/// path too short for its brush's first copy. A clear fill on such a path draws nothing.
+#[test]
+fn the_shadow_of_brushed_art_off_the_page_gives_a_warning() {
+    for (brush, side, fill, draws) in [("3 pt. Round", 30.0, 0.0, true), ("Leaves", 1.0, 1.0, true), ("Leaves", 1.0, 0.0, false)] {
+        let what = format!("{brush}, side {side}, fill {fill}");
+        let square = |x: f64| {
+            let mut n = path(shapes::rectangle(Rect::new(x, 40.0, x + side, 40.0 + side)), red(), blue(), 1.0);
+            n.appearance.fill_mut().unwrap().opacity = fill;
+            n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            Arc::new(n)
+        };
+        let mut group = Node::group(NodeId(0), vec![square(-5.0 - side), square(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(fills(&ops).is_empty(), "{what}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), draws, "{what}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// The steps of a blend with hidden keys draw, so the shadow of such blends off the page is
 /// reported.
 #[test]
@@ -928,6 +1409,52 @@ fn the_shadow_of_blend_steps_off_the_page_gives_a_warning() {
             assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "keys at {opacity}, clips {clips}: {warnings:?}");
         }
     }
+}
+
+/// Three steps between a clipping group with a red member and a blue path with a green stroke.
+fn group_to_path_blend() -> Document {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    let left = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let clip = path(left.clone(), Paint::None, Paint::None, 0.0);
+    let mut window = Node::group(NodeId(0), vec![clip.into(), path(left, red(), Paint::None, 0.0).into()]);
+    window.set_clips(true);
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let last = path(shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), blue(), green, 4.0);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    doc_with(200.0, 40.0, vec![Node::new(NodeId(0), NodeKind::Blend { children: vec![window.into(), last.into()], spec })])
+}
+
+/// The first step of a blend between a clipping group and a path is the clipping group with the
+/// path's fill and stroke as its own: both are written, as those of the other steps and the path are.
+#[test]
+fn a_step_that_is_a_group_with_paint_of_its_own_is_painted() {
+    let d = group_to_path_blend();
+    for clips in [true, false] {
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+        let blue = fills(&ops).iter().filter(|(_, rgb)| *rgb == [0, 0, 255]).count();
+        assert_eq!(blue, 4, "three steps and the path, clips {clips}");
+        let green = ops.iter().filter(|op| matches!(op, crate::scene::Op::Stroke { pen, .. } if pen.rgb == [0, 255, 0])).count();
+        assert_eq!(green, 4, "three steps and the path, clips {clips}");
+        assert!(!warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{warnings:?}");
+    }
+}
+
+/// When the budget for live art takes the steps but not the paint of the first, which is a group, the
+/// file is written without that paint, with a warning.
+#[test]
+fn the_paint_of_a_step_past_the_budget_for_live_art_is_reported() {
+    let d = group_to_path_blend();
+    let reported = |limit: usize| {
+        vectorcraft_doc::live::with_generation_budget(limit, || {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+            (fills(&ops).len(), warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT))
+        })
+    };
+    let (whole, warned) = reported(1000);
+    assert!(!warned, "the blend and its paint fit");
+    // One red member of the group and one of its step, and four blue fills.
+    assert_eq!(whole, 6);
+    assert!((1..1000).any(|limit| reported(limit) == (5, true)), "the steps fit, without the fill of the first");
 }
 
 /// PICT outlines the pen at write time and keeps only the trimmed band.
@@ -966,7 +1493,7 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) || r.width() <= 0.0 || r.height() <= 0.0 {
         return Err("the export region is empty".into());
     }
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: kind == Kind::Emf, ..Default::default() };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let (ops, mut warnings) = crate::scene::Scene::new(doc, r, kind == Kind::Emf).run();
@@ -1326,6 +1853,24 @@ fn zig_zag() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: Default::default(), visible: true }
 }
 
+/// A live effect in a pattern's tile is written in EMF as what it draws: as in the document whose
+/// tile holds that art as plain paths.
+#[test]
+fn a_live_effect_in_a_tile_is_written_as_it_draws() {
+    let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut art = path(shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None, 0.0);
+    art.appearance.effects.push(zig_zag());
+    let mut live = doc_with(100.0, 100.0, vec![path(shapes::rectangle(area), pattern("zig"), Paint::None, 0.0)]);
+    let drawn = vectorcraft_effects::bake_art(&mut live.clone(), &art).unwrap();
+    let mut def = PatternDef::new("zig", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 50.0, 50.0);
+    live.patterns.push(def);
+    let mut plain = live.clone();
+    plain.patterns[0].art = vec![Arc::new(drawn)];
+    let emf = |d: &Document| export(d, area, Kind::Emf).unwrap().bytes;
+    assert!(emf(&live) == emf(&plain), "the tiles hold the zigzag");
+}
+
 /// `boards` 100 pt squares side by side, each holding `paths` rectangles with a live Zig Zag
 /// and a gradient-filled one, and every second one an instance of a symbol whose art has a Zig
 /// Zag too; `boards` regions, one over each square.
@@ -1358,7 +1903,7 @@ fn zig_zag_boards(boards: usize, paths: usize) -> (Document, Vec<Rect>) {
 #[test]
 fn export_regions_writes_what_each_region_writes_alone() {
     let (d, mut regions) = zig_zag_boards(3, 2);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
     assert!(vectorcraft_effects::bake_document_placing_symbols(&d, true, layers).is_some(), "the document has live effects to apply");
     for _ in 0..2 {
         for kind in [Kind::Emf, Kind::Wmf] {
@@ -2060,6 +2605,125 @@ fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
     }
 }
 
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors at the box's edge, as on the canvas, also beside a gradient point there and in a
+/// tile drawn enlarged.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    // A square with an outside stroke, `unit` points to the unit, its gradient's box from 10 to 150,
+    // with a green point at `green` and a red one at `red`.
+    let stroked = |unit: f64, green: f64, red: f64| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+        let points = [(green, Color::rgb8(0, 255, 0)), (red, Color::rgb8(255, 0, 0))];
+        let points = points.map(|(x, color)| FreeformPoint::new(Point::new(x * unit, 80.0 * unit), color));
+        g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+        let square = shapes::rectangle(Rect::new(20.0 * unit, 20.0 * unit, 140.0 * unit, 140.0 * unit));
+        let mut n = path(square, Paint::None, Paint::Gradient(Box::new(g)), 20.0 * unit);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        n
+    };
+    // The box's edge is about as far from one point as from the other.
+    let d = doc_with(200.0, 200.0, vec![stroked(1.0, -2.0, 24.0)]);
+    let plain = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    // The tile's square and its stroke are 64 points wide on the 80-point page. The canvas draws the
+    // tile, 4e10 points wide there, at most 2,048 pixels wide, so the gradient has the fewest cells,
+    // 8, and the center of the first, at 18.75, is halfway between the points.
+    let tiny = tiled_ops(stroked(1e-10, 6.75, 30.75), Affine::scale(4e9));
+    for (ops, drawn) in [(plain, "on the page"), (tiny, "in a tiny tile")] {
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        // The image covers the stroke, 160 units each way: a spot 2.5 units in from its left side.
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        let at = ((h / 2.0) as usize * image.width as usize + (w * 2.5 / 160.0) as usize) * 4;
+        let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+        // The field itself is nearly all green there.
+        assert!(red.abs_diff(128) <= 40 && green.abs_diff(128) <= 40, "{drawn}: red {red}, green {green}");
+    }
+}
+
+/// The canvas draws a tile at most 2,048 pixels wide, so the edge of a freeform gradient in a larger
+/// one has the colors of larger cells than the gradient's size on the page asks for, and so has the
+/// image.
+#[test]
+fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 100 units wide from x 1. The canvas draws the tile at 2 pixels a unit, so
+    // the box is 64 cells wide, and the center of the first is halfway between the points. At the
+    // tile's size on the page it would be 256 cells wide.
+    let points = [(1.0, Color::rgb8(0, 255, 0)), (2.5625, Color::rgb8(255, 0, 0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 8.0), c)).to_vec(), ..Default::default() });
+    let art = path(shapes::rectangle(Rect::new(1.0, 1.0, 101.0, 101.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+    let mut def = PatternDef::new("large", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 1024.0, 1024.0);
+    let paint = Paint::Pattern { pattern: "large".into(), xf: Affine::scale(8.0) };
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, xf, .. } = o { Some((image, xf)) } else { None });
+    let (image, xf) = image.expect("an image");
+    let at = xf.inverse() * Point::new(11.5, 64.5);
+    let at = (at.y as usize * image.width as usize + at.x as usize) * 4;
+    let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+    // The field itself is nearly all green there.
+    assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
+}
+
+/// The canvas rounds the scale it draws a tile at up to a power of two, so the edge of a freeform
+/// gradient in the tile has the colors of smaller cells than the gradient's size on the page asks
+/// for, and so has the image.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_scale_the_canvas_rounds_to() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 40 units wide from x 8. The canvas draws the tile at 4 pixels a unit, so
+    // the box is 64 cells wide, and the center of the first is halfway between the points. At the 3
+    // pixels a unit the page asks for it would be 32 cells wide, the first centered on the red point.
+    let points = [(8.0, Color::rgb8(0, 255, 0)), (8.625, Color::rgb8(255, 0, 0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 28.625), c)).to_vec(), ..Default::default() });
+    let mut art = path(shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), Paint::None, Paint::Gradient(Box::new(g)), 8.0);
+    art.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut def = PatternDef::new("rounded", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let paint = Paint::Pattern { pattern: "rounded".into(), xf: Affine::scale(1.5) };
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, xf, .. } = o { Some((image, xf)) } else { None });
+    let (image, xf) = image.expect("an image");
+    // In the stroke's outer band, past the box.
+    let at = xf.inverse() * Point::new(9.0, 43.0);
+    let at = (at.y as usize * image.width as usize + at.x as usize) * 4;
+    let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+    assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's. An RGB document keeps the smaller cells.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+    // between the points in cells of 8 points, and beside the black one in cells of 2.
+    let points = [(40.0, 0.0), (48.0, 100.0)].map(|(x, l)| FreeformPoint::new(Point::new(x, 296.0), Color::lab(l, 0.0, 0.0)));
+    g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    let square = shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0));
+    let mut n = path(square, Paint::None, Paint::Gradient(Box::new(g)), 40.0);
+    n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut d = doc_with(600.0, 600.0, vec![n]);
+    for (mode, lightness) in [(vectorcraft_doc::ColorMode::Cmyk, 50.0), (vectorcraft_doc::ColorMode::Rgb, 2.0)] {
+        d.color_mode = mode;
+        let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        // The image covers the stroke, 20 to 572 pt each way.
+        let along = |v: f64, n: u32| ((v - 20.0) / 552.0 * f64::from(n)) as usize;
+        let at = (along(296.0, image.height) * image.width as usize + along(30.0, image.width)) * 4;
+        let (got, want) = (image.rgba[at], Color::lab(lightness, 0.0, 0.0).to_rgba8(1.0)[0]);
+        assert!(got.abs_diff(want) <= 12, "{mode:?}: {got}, not {want}");
+    }
+}
+
 /// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the
 /// discarded pass go back to the budget, and every tile keeps its image.
 #[test]
@@ -2137,6 +2801,40 @@ fn a_distorted_repeater_in_tiles_is_reported_only_where_the_tiles_are_written() 
     }
 }
 
+/// A placed file whose baked art makes more objects than an expansion may is written as the file has
+/// it, with a warning.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+    let squares = |fill: Paint, n| {
+        let square = Arc::new(path(shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), fill, Paint::None, 0.0));
+        Node::group(NodeId(0), vec![square; n])
+    };
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("squares.vectorcraft"),
+        key: "metafile-baked-too-large".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    let read = (Document::new(100.0, 100.0), squares(red(), 1), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(p.clone())))]);
+    d.images.insert(p.key.clone(), blob);
+    let mut d = d.with_placed_art().into_owned();
+    d.bake_placed_art(&p.key, squares(blue(), 200));
+    for (room, reds, blues) in [(1_000, 0, 200), (150, 1, 0)] {
+        let run = || crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let (ops, warnings) = vectorcraft_doc::live::with_generation_budget(room, run);
+        let filled = |color: [u8; 3]| ops.iter().filter(|op| matches!(op, crate::scene::Op::Fill { rgb, .. } if *rgb == color)).count();
+        assert_eq!((filled([255, 0, 0]), filled([0, 0, 255])), (reds, blues), "room for {room}");
+        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), reds > 0, "room for {room}: {warnings:?}");
+    }
+}
+
 /// An image in a pattern's tiles that can't be decoded still has its warning after the tiles are
 /// written a second time, when the image comes from the cache of the first pass.
 #[test]
@@ -2165,6 +2863,26 @@ fn hex_tilings_and_stroked_tiles_keep_each_tile_apart() {
     let d = striped_doc(stripes("stroked", Some(line)));
     let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
     assert!(fills(&ops).len() > 400 && clips(&ops) > 200, "stroked: {} fills, {} clips", fills(&ops).len(), clips(&ops));
+}
+
+/// A marked clipping path above the art it clips draws as one below that art does, with the
+/// format's clips and without them.
+#[test]
+fn a_clipping_path_above_its_art_draws_the_same() {
+    let clip = path(shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), blue(), 2.0);
+    let art = path(shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(art)]);
+    group.set_clips(true);
+    let mut above = doc_with(200.0, 100.0, vec![group]);
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    let mut below = above.clone();
+    below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    for clipping in [true, false] {
+        let ops = |d: &Document| format!("{:?}", crate::scene::Scene::new(d, d.artboards[0].rect, clipping).run());
+        assert!(ops(&below).contains("[255, 0, 0]"), "the clipping path's fill is drawn, clipping={clipping}");
+        assert_eq!(ops(&above), ops(&below), "clipping={clipping}");
+    }
 }
 
 /// Frame paint survives empty glyph clips and stays outside nonempty glyph clips.
@@ -2239,4 +2957,44 @@ fn pattern_merge_reports_lobe_fallbacks_only_from_retained_art() {
     let out = export(&d, left, Kind::Emf).unwrap();
     assert!(out.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", out.warnings);
     assert!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "{:?}", out.warnings);
+}
+
+/// A CMYK image has the colors a fill of its inks has, through the document's profile. In an RGB
+/// document an object that shows through the image's own profile has that one's colors, also next
+/// to one that doesn't; a CMYK document shows both through its own.
+#[test]
+fn cmyk_images_have_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    let ink = [0, 204, 51, 0];
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, ink.repeat(4)).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    let [c, m, y, k] = ink.map(|v| f32::from(v) / 255.0);
+    let own = cms::Cms::default().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([c, m, y, k], false);
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v * 255.0).round() as u8);
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let (fill, own) = (rgb8(Color::cmyk(c, m, y, k).to_rgb()), rgb8(own));
+        assert!(!near(fill, own), "the profiles show the inks apart: {fill:?} {own:?}");
+        for (mode, second) in [(vectorcraft_doc::ColorMode::Rgb, own), (vectorcraft_doc::ColorMode::Cmyk, fill)] {
+            let mut d = Document::new(100.0, 100.0);
+            d.color_mode = mode;
+            for embedded in [false, true] {
+                let mut n = image_node(&mut d, vec![], 2, 2, Affine::scale(20.0));
+                let NodeKind::Image(im) = &n.kind else { panic!("an image") };
+                d.images.insert(im.key.clone(), blob.clone());
+                n.extras_mut().embedded_profile = embedded;
+                add(&mut d, n);
+            }
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+            let shown: Vec<[u8; 3]> = ops
+                .iter()
+                .filter_map(
+                    |o| if let crate::scene::Op::Image { image, .. } = o { Some([image.rgba[0], image.rgba[1], image.rgba[2]]) } else { None },
+                )
+                .collect();
+            assert_eq!(shown.len(), 2);
+            assert!(near(shown[0], fill) && near(shown[1], second), "{mode:?}: {shown:?}, not {fill:?} and {second:?}");
+        }
+    });
 }

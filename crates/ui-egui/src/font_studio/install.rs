@@ -1097,7 +1097,7 @@ mod tests {
     use vectorcraft_engine::font_export::Style;
     use vectorcraft_engine::font_install::{Build, Cancel, Installed, OwnFonts};
 
-    use super::super::tests::{font_action, settle_preview as settle, studio_with_a_clean_glyph};
+    use super::super::tests::{font_action, settle_preview, studio_with_a_clean_glyph};
     use super::{Asked, Caller, Failed, MAX_NAMED, Studio};
     use crate::tests::panel_harness::Panel;
     use crate::tests::picks::{answer_dialog, open_dialogs};
@@ -1127,12 +1127,40 @@ mod tests {
         panel.frame();
     }
 
-    /// Clicks `name` and waits for the job it starts.
-    fn click(panel: &mut Panel, name: &str) {
-        press(panel, name);
+    /// Waits for the running jobs and for those that the next frame starts after them: a font scan that ended during an
+    /// install has the installed font compared again. No update or comparison starts by itself while a job runs, also a
+    /// canceled one.
+    fn finish_jobs(panel: &mut Panel) {
+        for _ in 0..10 {
+            if !panel.app().background.looking_up() {
+                return;
+            }
+            crate::background::wait_lookups(&mut panel.app());
+            panel.frame();
+        }
+        assert!(!panel.app().background.looking_up(), "each job starts another one");
+    }
+
+    /// Lets the wait after the last change end, and shows what the jobs that it started gave. No job runs afterwards, and
+    /// an update that a dialog's preview or a gesture holds back still waits.
+    fn settle(panel: &mut Panel) {
+        finish_jobs(panel);
+        settle_preview(panel);
+        finish_jobs(panel);
+    }
+
+    /// Waits for the job that a click started, and shows what it did.
+    fn finish_click(panel: &mut Panel) {
         crate::background::wait_lookups(&mut panel.app());
         panel.frame();
         panel.frame();
+        finish_jobs(panel);
+    }
+
+    /// Clicks `name` and waits for the job it starts.
+    fn click(panel: &mut Panel, name: &str) {
+        press(panel, name);
+        finish_click(panel);
     }
 
     fn edit(panel: &mut Panel, edit: impl FnOnce(&mut Studio)) {
@@ -1203,6 +1231,40 @@ mod tests {
         assert_eq!(offered(&panel), ["Install"]);
         edit(&mut panel, |studio| studio.baseline = Some(710));
         assert!(panel.shows("Not installed"));
+    }
+
+    /// A font scan that ends while the install runs has the font compared again after it, and that comparison ends too.
+    #[test]
+    fn the_comparison_after_a_font_scan_during_an_install_ends() {
+        let (mut panel, fonts, _dir) = window();
+        let held = fonts.take_turn();
+        press(&mut panel, "Install");
+        vectorcraft_text::FontDb::global().load_system_fonts();
+        panel.frame();
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().install.rescanned);
+        drop(held);
+        finish_click(&mut panel);
+        assert!(!updating(&panel) && !panel.app().ui.font_studio.as_ref().unwrap().install.rescanned);
+        assert!(panel.shows(UP_TO_DATE));
+    }
+
+    /// A font scan has the installed font compared again. An edit cancels that comparison, and the drawing is compared
+    /// after it.
+    #[test]
+    fn an_edit_during_the_comparison_after_a_font_scan_is_compared() {
+        let (mut panel, _fonts, _dir) = window();
+        click(&mut panel, "Install");
+        vectorcraft_text::FontDb::global().load_system_fonts();
+        panel.frame();
+        assert!(updating(&panel), "the scan starts a comparison");
+        assert!(panel.shows(UP_TO_DATE));
+
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        let canceled = panel.app().ui.font_studio.as_ref().unwrap().install.running.as_ref().map(|running| running.cancel.is_cancelled());
+        assert_eq!(canceled, Some(true), "its result is about the font before the edit");
+        settle(&mut panel);
+        assert!(panel.shows(CHANGED));
+        assert!(!updating(&panel));
     }
 
     /// The menu has the rows of an installed font only while there is one.
@@ -1506,9 +1568,7 @@ mod tests {
         let click_there = |panel: &mut Panel| {
             panel.click_at(at);
             panel.frame();
-            crate::background::wait_lookups(&mut panel.app());
-            panel.frame();
-            panel.frame();
+            finish_click(panel);
         };
         click_there(&mut panel);
         assert!(panel.rect("Remove").contains(at));
@@ -2386,6 +2446,30 @@ mod tests {
         assert!(panel.app().session.set_active(0));
         settle(&mut panel);
         assert_eq!(fonts.generation(), installed + 1);
+    }
+
+    /// Closing the drawing cancels its update, also while the saved preferences still hold a copy of the window.
+    #[test]
+    fn closing_the_drawing_cancels_an_update() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        let installed = fonts.generation();
+
+        let held = fonts.take_turn();
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        wait_for_the_update(&mut panel);
+        let cancel = panel.app().ui.font_studio.as_ref().unwrap().install.running.as_ref().map(|running| running.cancel.clone()).unwrap();
+        let saved = crate::settings::from_app(&panel.app());
+        assert!(!cancel.is_cancelled());
+        assert!(panel.app().session.close_document(0));
+        panel.frame();
+        assert!(cancel.is_cancelled());
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
+        assert_eq!(fonts.generation(), installed);
+        drop(saved);
     }
 
     /// Where all parts of the window scroll together, what an install did scrolls into view.

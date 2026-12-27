@@ -8,15 +8,6 @@ include!("../tests/support/edit_toolbar/tests.rs");
 /// The + button of a toolbar made with New Toolbar.
 const ADD: &str = "Add Tool…";
 
-fn slots(app: &VectorcraftApp) -> Vec<Vec<&'static str>> {
-    crate::toolbar::slots(app).into_iter().map(|(_, s)| s).collect()
-}
-
-/// The slot holding `tool`.
-fn slot_of(app: &VectorcraftApp, tool: &str) -> Option<usize> {
-    slots(app).iter().position(|s| s.contains(&tool))
-}
-
 /// The first node called `name`.
 fn one(nodes: &Nodes, name: &str) -> Rect {
     named(nodes, name).first().copied().unwrap_or_else(|| panic!("no `{name}` drawn"))
@@ -109,22 +100,6 @@ fn every_tool_is_listed_once_under_a_heading() {
     assert_eq!(&heads[..3], ["Select", "Shapes", "Draw"]);
     assert!(heads.contains(&"Symbols") && heads.contains(&"Graph"), "{heads:?}");
     assert!(!heads.contains(&"More"), "every tool has a named heading: {heads:?}");
-}
-
-/// A toolbar edited and saved before the Enclosing Lasso Tool joined the Lasso group keeps its
-/// saved layout: the tool stays in the drawer until Reset Toolbar or a drag adds it.
-#[test]
-fn a_saved_toolbar_without_enclosing_lasso_keeps_its_layout() {
-    let mut app = app();
-    let id = vectorcraft_tools::addons::enclosing_lasso::ID;
-    let saved = ToolbarCategory { name: Some("Select".into()), slots: vec![["lasso", "magicWand"].iter().map(|t| t.to_string()).collect()] };
-    app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), ..Default::default() };
-    app.ui = std::mem::take(&mut app.ui).sanitized();
-    assert_eq!(slots(&app), [["lasso", "magicWand"]]);
-    assert!(slot_of(&app, id).is_none());
-    app.run("toolbar.reset", json!({})).unwrap();
-    let slot = slot_of(&app, "lasso").map(|i| slots(&app)[i].clone());
-    assert!(slot.is_some_and(|s| s.contains(&id)), "Reset Toolbar adds it");
 }
 
 /// The Polygonal Lasso Tool is in the Lasso tool's flyout in both toolbars, after the Enclosing
@@ -329,74 +304,6 @@ fn a_torn_off_pen_group_shows_smart_pen() {
         app.run("toolbar.reset", json!({})).unwrap();
         assert_eq!(pen(&app).and_then(|g| g.last().copied()), Some(id), "advanced: {advanced}");
     }
-}
-
-#[test]
-fn the_commands_add_move_remove_and_reset_tools() {
-    let mut app = app();
-    let shipped = slots(&app);
-    // At the end; the toolbar's slots come back.
-    let r = app.run("toolbar.addTool", json!({"tool": "artboard"})).unwrap();
-    assert_eq!(r, json!(slots(&app)));
-    assert_eq!(slots(&app).last().unwrap(), &["artboard"]);
-    // Before the first slot, moved out of its group.
-    app.run("toolbar.addTool", json!({"tool": "magicWand", "slot": 0})).unwrap();
-    assert_eq!(&slots(&app)[..3], [&["magicWand"][..], &["selection"], &["directSelection", "groupSelection", "selectByPath"]]);
-    assert_eq!(slots(&app)[3], ["lasso", "enclosingLasso", "polygonalLasso"]);
-    // After a slot, and into a group (last), moved out of the Rectangle group.
-    app.run("toolbar.addTool", json!({"tool": "slice", "slot": 1, "place": "after"})).unwrap();
-    assert_eq!(slots(&app)[2], ["slice"]);
-    let ellipse = slot_of(&app, "ellipse").unwrap();
-    app.run("toolbar.addTool", json!({"tool": "star", "slot": ellipse, "place": "group"})).unwrap();
-    assert_eq!(slots(&app)[ellipse], ["ellipse", "star"]);
-    assert!(!slots(&app)[slot_of(&app, "rectangle").unwrap()].contains(&"star"));
-    // Onto its own group: nothing changes.
-    let before = slots(&app);
-    app.run("toolbar.addTool", json!({"tool": "ellipse", "slot": ellipse, "place": "group"})).unwrap();
-    assert_eq!(slots(&app), before);
-    // The category label still names the first slot of its category.
-    assert_eq!(crate::toolbar::slots(&app)[0].0, Some("Select"));
-    // Out: one tool, or its whole group; an emptied slot goes.
-    app.run("toolbar.removeTool", json!({"tool": "ellipse"})).unwrap();
-    assert_eq!(slots(&app)[ellipse], ["star"]);
-    app.run("toolbar.removeTool", json!({"tool": "addAnchor", "group": true})).unwrap();
-    assert!(slot_of(&app, "pen").is_none() && slot_of(&app, "addAnchor").is_none());
-    // Bad params change nothing.
-    let before = slots(&app);
-    for p in [
-        json!({}),
-        json!({"tool": "nope"}),
-        json!({"tool": "pen", "slot": 999}),
-        json!({"tool": "pen", "slot": -1}),
-        json!({"tool": "pen", "place": "inside"}),
-    ] {
-        assert!(app.run("toolbar.addTool", p.clone()).is_err(), "{p}");
-    }
-    assert_eq!(app.run("toolbar.removeTool", json!({"tool": "pen"})).unwrap(), json!(before), "not in the toolbar: stays out");
-    assert!(app.run("toolbar.addTool", json!({"tool": "pen", "slot": "first"})).unwrap_err().contains("between 0 and"));
-    assert!(app.run("toolbar.removeTool", json!({"tool": "star", "group": "yes"})).is_err());
-    assert_eq!(slots(&app), before);
-    // The Advanced toolbar keeps its own edits.
-    app.run("window.toolbarAdvanced", json!({})).unwrap();
-    assert_eq!(slots(&app).len(), TOOL_GROUPS.len());
-    app.run("toolbar.removeTool", json!({"tool": "selection"})).unwrap();
-    assert!(app.ui.toolbar_edits.advanced.is_some() && slot_of(&app, "selection").is_none());
-    app.run("window.toolbarAdvanced", json!({})).unwrap();
-    assert_eq!(slots(&app)[0], ["magicWand"]);
-    // Reset puts the current one back as it ships.
-    assert_eq!(app.run("toolbar.reset", json!({})).unwrap(), json!(shipped));
-    assert!(app.ui.toolbar_edits.basic.is_none() && app.ui.toolbar_edits.advanced.is_some());
-    // An edit that gives back the shipped toolbar forgets the edits.
-    app.run("toolbar.addTool", json!({"tool": "artboard"})).unwrap();
-    app.run("toolbar.removeTool", json!({"tool": "artboard"})).unwrap();
-    assert!(app.ui.toolbar_edits.basic.is_none());
-    // Everything out, then a tool back: it starts its own category.
-    for tool in shipped.iter().flatten() {
-        app.run("toolbar.removeTool", json!({"tool": tool})).unwrap();
-    }
-    assert!(slots(&app).is_empty());
-    app.run("toolbar.addTool", json!({"tool": "pen"})).unwrap();
-    assert_eq!(crate::toolbar::slots(&app), [(Some("Draw"), vec!["pen"])]);
 }
 
 #[test]
@@ -634,22 +541,6 @@ fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
         }
         window.frame();
     }
-}
-
-/// A toolbar edited and saved before the Trim at Crossings Tool joined the Scissors group keeps
-/// its saved layout: the tool stays in the drawer until Reset Toolbar or a drag adds it.
-#[test]
-fn a_saved_toolbar_without_trim_at_crossings_keeps_its_layout() {
-    let mut app = app();
-    let trim = vectorcraft_tools::addons::trim::ID;
-    let saved = ToolbarCategory { name: Some("Draw".into()), slots: vec![["eraser", "scissors", "knife"].iter().map(|id| id.to_string()).collect()] };
-    app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), ..Default::default() };
-    app.ui = std::mem::take(&mut app.ui).sanitized();
-    assert_eq!(slots(&app), [["eraser", "scissors", "knife"]]);
-    assert!(slot_of(&app, trim).is_none());
-    app.run("toolbar.reset", json!({})).unwrap();
-    let slot = slot_of(&app, "scissors").map(|i| slots(&app)[i].clone());
-    assert!(slot.is_some_and(|s| s.contains(&trim)), "Reset Toolbar adds it");
 }
 
 /// The Circle tool has a button of its own in both toolbars as they ship, next to the Ellipse
@@ -1100,54 +991,6 @@ fn command_buttons_are_added_moved_and_removed_by_their_commands() {
     app.run("toolbar.reset", json!({"toolbar": "Mine"})).unwrap();
     assert!(mine_commands(&app).is_empty(), "Reset makes the toolbar blank");
     assert_eq!(crate::custom_toolbars::find(&app.ui, &copy).unwrap().commands.len(), 2, "the copy keeps its own");
-}
-
-/// Whether the button inside the toolbar called Mine whose name is `name` is pressed, by the toggled or selected state
-/// it reports, as a whole app frame at `time` draws it; the names of the toolbar's nodes when no such button is drawn
-/// or it reports neither state.
-fn mine_pressed(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, name: &str) -> Result<bool, Vec<String>> {
-    frame(app, ctx, time, vec![]);
-    let input = RawInput { time: Some(time + 0.05), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
-    let out = crate::testing::app_frame(app, ctx, input);
-    let nodes: Vec<_> = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default().into_iter().map(|(_, n)| n).collect();
-    let rect = |n: &egui::accesskit::Node| n.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
-    let bar = nodes.iter().filter(|n| n.label() == Some("Mine")).filter_map(rect).max_by(|a, b| a.area().total_cmp(&b.area()));
-    let inside: Vec<_> =
-        nodes.iter().filter(|n| n.label() != Some("Mine") && bar.zip(rect(n)).is_some_and(|(bar, r)| bar.contains(r.center()))).collect();
-    inside
-        .iter()
-        .find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some(name))
-        .and_then(|n| match (n.toggled(), n.is_selected()) {
-            (None, None) => None,
-            (toggled, selected) => Some(toggled == Some(egui::accesskit::Toggled::True) || selected == Some(true)),
-        })
-        .ok_or_else(|| inside.iter().filter_map(|n| n.label().map(str::to_string)).collect())
-}
-
-/// A Show or Hide command's button on a toolbar made with New Toolbar, with its icon or a label of its own, is pressed
-/// while its view shows and not while it is hidden.
-#[test]
-fn a_show_or_hide_button_is_pressed_while_its_view_shows() {
-    let mut app = app();
-    let ctx = ctx();
-    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
-    app.run("toolbar.addCommand", json!({"command": "view.rulers", "toolbar": "Mine"})).unwrap();
-    // Properties' own Rulers button is left out, so only the toolbar's button shows the rulers' state.
-    if crate::panel_docking::visible(&app, "properties") {
-        app.run("window.panel.close", json!({"panel": "properties"})).unwrap();
-    }
-    assert!(!crate::panel_docking::visible(&app, "properties"));
-    app.ui.view.rulers = true;
-    // The button is named after the command's catalog label in both states.
-    assert_eq!(mine_pressed(&mut app, &ctx, 0.0, "Show Rulers"), Ok(true), "pressed while the rulers show");
-    app.run("view.rulers", json!({})).unwrap();
-    assert_eq!(mine_pressed(&mut app, &ctx, 1.0, "Show Rulers"), Ok(false), "not pressed while they are hidden");
-    // A button with a label of its own shows the label in place of the icon, and the same state.
-    app.run("toolbar.renameCommand", json!({"command": "view.rulers", "toolbar": "Mine", "label": "Rul"})).unwrap();
-    let renamed = "Rul, View › Rulers › Show Rulers";
-    assert_eq!(mine_pressed(&mut app, &ctx, 2.0, renamed), Ok(false), "a renamed button is not pressed while they are hidden");
-    app.run("view.rulers", json!({})).unwrap();
-    assert_eq!(mine_pressed(&mut app, &ctx, 3.0, renamed), Ok(true), "a renamed button is pressed while they show");
 }
 
 /// Command buttons are kept with the preferences, and a toolbar saved before toolbars held commands

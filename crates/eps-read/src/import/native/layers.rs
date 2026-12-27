@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::ink_names::NameLimit;
 
 use crate::PageFonts;
 
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
-    scale_symbol_art,
+    same_ink, scale_symbol_art,
 };
-use super::slots::LAYERS_UNREAD;
+use super::page_pictures::wants_page_pictures;
+use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
 
 #[cfg(test)]
@@ -27,10 +29,12 @@ thread_local! {
 /// legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with its art on one
 /// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
 /// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]).
+/// The page's spot inks take the full names that private data has for them
+/// ([`restore_page_ink_names`]).
 /// `names`: the encoding of names that aren't UTF-8. Cancellation stops recovery of the editing copy.
 pub(in super::super) fn layered(
     ps: &[u8],
-    visible: Box<Imported>,
+    mut visible: Box<Imported>,
     page_space: Affine,
     trust: bool,
     dsc: &super::super::Dsc,
@@ -47,6 +51,9 @@ pub(in super::super) fn layered(
     // Private data kept apart from the program: the program's own header gives the author and
     // custom colors the private data's header may lack.
     let private = matches!(data, Ok(Cow::Owned(_)));
+    if private && let Ok(d) = data.as_deref() {
+        restore_page_ink_names(&mut visible, d, names, NameLimit::POSTSCRIPT);
+    }
     let read = |d: &[u8]| match (private, program_page) {
         (true, _) => ai::read_beside(d, true, ps, true, names),
         (false, Page::Program) => ai::read_program(d, true, true, names),
@@ -74,6 +81,69 @@ pub(in super::super) fn layered(
         Ok(read) => Ok(read),
         Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
         Err(why) => Ok(on_its_page(visible, data.as_deref().ok(), &tree, &why, page_space, names)),
+    }
+}
+
+/// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
+const MAX_RESTORED_NAMES: usize = 256 << 20;
+
+/// Give the spot inks of `page`, whose names the file's page shortens to `limit`, the full names the
+/// private data `data` has for them ([`restore_ink_names`]). If the custom color list fills up or a
+/// name cannot be read, the inks keep their names and a warning appears if a spot ink's name may be
+/// shortened.
+fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncoding, limit: NameLimit) {
+    if !page.document.swatches_iter().any(|s| s.spot && limit.may_be_shortened(&s.name)) {
+        return;
+    }
+    if let Some(inks) = ai::shortened_inks(data, names, limit) {
+        restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
+    } else {
+        page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
+    }
+}
+
+/// The document `visible` of a PDF part and its `warnings`, its spot inks with the full names that
+/// the editing data `data` has for them ([`restore_page_ink_names`]).
+fn with_ink_names(visible: Document, warnings: Vec<String>, data: &[u8], names: ai::NameEncoding) -> (Document, Vec<String>) {
+    let mut page = Imported { document: visible, warnings, preview: false, line_strokes: HashMap::new() };
+    restore_page_ink_names(&mut page, data, names, NameLimit::PDF);
+    (page.document, page.warnings)
+}
+
+/// Give the spot inks of `page` whose names `inks` lists (shortened → full, [`ai::shortened_inks`])
+/// their full names, in the swatches and in every color linked to them. An ink whose full name
+/// another swatch of the page has keeps its own. Colors past `room` bytes of names keep their color
+/// without the link. The page gets one warning if any links are removed.
+#[inline(never)]
+fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut room: usize) {
+    if inks.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<String> = page.document.swatches_iter().map(|s| s.name.clone()).collect();
+    let mut names: HashMap<String, &str> = HashMap::new();
+    for s in page.document.swatches_iter_mut().filter(|s| s.spot) {
+        if let Some(full) = inks.get(&s.name).filter(|full| taken.insert((*full).clone())) {
+            names.insert(std::mem::replace(&mut s.name, full.clone()), full);
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let mut lost_links = false;
+    let mut restore = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
+        let Some(&full) = link.as_deref().and_then(|name| names.get(name)) else { return false };
+        let left = room.checked_sub(full.len());
+        lost_links |= left.is_none();
+        *link = left.map(|_| full.to_string());
+        room = left.unwrap_or(0);
+        true
+    };
+    page.document.map_solid_paints(&mut restore);
+    for stroke in page.line_strokes.values_mut() {
+        vectorcraft_doc::swatches::map_shared_solid_paints(stroke, &mut restore);
+    }
+    if lost_links {
+        page.warnings.push("some colors lost the link to their spot ink: the ink names take too much memory".into());
     }
 }
 
@@ -120,7 +190,7 @@ fn on_its_page(
     if let Some(data) = data {
         let mut read = ai::Names::new(names);
         let have = v.document.patterns.len();
-        let own_palette = use_palette(data, &mut v.document, &mut read);
+        let own_palette = use_palette(data, &mut v.document, &mut v.warnings, &mut read);
         use_brushes(data, &mut v.document, have, &mut v.warnings, &mut read);
         let page = LibraryPage::Eps(page_space);
         let style_inks = use_styles(data, &mut v.document, have, page, &mut v.warnings, &mut read);
@@ -259,6 +329,7 @@ pub fn layered_ai_with_mismatch(
             return Ok((visible, warnings, false, false));
         }
     };
+    let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
@@ -267,7 +338,7 @@ pub fn layered_ai_with_mismatch(
         }
         let mut read = ai::Names::new(names);
         let have = visible.patterns.len();
-        let own_palette = use_palette(&data, &mut visible, &mut read);
+        let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
         let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
@@ -301,7 +372,7 @@ pub fn layered_ai_with_mismatch(
             }
         }
         let have = visible.patterns.len();
-        let own_palette = use_palette(&data, &mut visible, &mut read);
+        let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
         let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
@@ -368,7 +439,16 @@ pub fn layered_ai_with_mismatch(
     // any object of them came in as the page's art: those layers aren't used here, whatever came of
     // them.
     let live = free.is_none() && matches!(&built, Ok((done, _)) if holds_type_envelope(&done.layers));
-    if !live && let Some(alone) = alone {
+    // Layers that waited on it for the pictures of their linked files keep them where the layers with
+    // them draw as the page. Else they open alone too, with the files' previews.
+    let pictured = free.is_none()
+        && built
+            .as_ref()
+            .is_ok_and(|(_, notes)| notes.iter().any(|n| n == ai::LINKED_PAGE_PICTURES) && !notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)));
+    if !live
+        && !pictured
+        && let Some(alone) = alone
+    {
         cancel::check().map_err(|e| e.to_string())?;
         let AlonePageFrames { pages, unit } = *alone;
         let retried = read().ok().and_then(|mut structure| {
@@ -577,7 +657,11 @@ pub fn ai_layers_alone_decoded_with_fonts(
     // An envelope of type opens live only where the layers with it draw as the page, as the other
     // live envelopes do: the PDF part is imported to compare them with. Should none open live, the
     // layers open alone as they would have, the envelopes keeping their drawn art ([`layered_ai_from`]).
-    if structure.warped_type.has_envelopes() && alone_scale(&structure, &data, pages, unit, &mut text).is_some() {
+    // Linked files that show a preview wait on it too: it may have their pictures. Placed pages and
+    // EPS files keep their preview whatever it has.
+    let documents = structure.placed_pages.iter().map(|p| p.id).chain(structure.placed_eps.iter().map(|p| p.id)).collect();
+    let waits = structure.warped_type.has_envelopes() || wants_page_pictures(&structure.doc, &documents);
+    if waits && alone_scale(&structure, &data, pages, unit, &mut text).is_some() {
         let alone = Some(Box::new(AlonePageFrames { pages: pages.to_vec(), unit }));
         return Err(AiLayers {
             data: Ok(data),
@@ -621,7 +705,8 @@ pub struct AiLayers {
     /// when they are still to be read.
     structure: Option<Result<Box<ai::Structure>, String>>,
     /// The pages and their unit the layers open on without the PDF part, when they wait on it only
-    /// for their envelopes of type ([`ai_layers_alone`]). Selecting a PDF frame clears this fallback.
+    /// for their envelopes of type or the pictures of their linked files ([`ai_layers_alone`]).
+    /// Selecting a PDF frame clears this fallback.
     alone: Option<Box<AlonePageFrames>>,
     /// The text objects' frames and the text document of the editing copy, as far as they were read.
     text: Box<ReadText>,
@@ -667,6 +752,21 @@ impl AiLayers {
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
         }
+    }
+
+    /// Did the layers wait on the PDF part only for what they can open without ([`Self::open_alone`])?
+    pub fn opens_alone(&self) -> bool {
+        self.alone.is_some()
+    }
+
+    /// The layers without the PDF part, and the notes on them, when they waited on it only for their
+    /// envelopes of type or the pictures of their linked files ([`ai_layers_alone`]): what they open
+    /// as when it can't be imported. The envelopes keep their drawn art and the images their previews.
+    /// Type in fonts that aren't available is set in those `fonts` keeps for it.
+    pub fn open_alone(self, fonts: Option<&PageFonts>) -> Option<(Document, Vec<String>)> {
+        let Self { data, structure, alone, mut text, .. } = self;
+        let (data, structure, pages) = (data.ok()?, structure?.ok()?, alone?);
+        build_without_page(structure, &data, &pages.pages, pages.unit, &mut text, fonts).ok()?.ok()
     }
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.
@@ -727,6 +827,13 @@ pub fn ai_opened_artboard_decoded(data: &[u8], doc: &Document) -> Option<u32> {
     active_page(ai::active_artboard(data), doc)
 }
 
+/// The id of the artboard of `doc` at `active`, the index of the editing copy's active artboard
+/// that the document embedded beside that copy says ([`vectorcraft_pdf::Editing::active_artboard`]),
+/// as [`ai_opened_artboard`] gives it from the copy.
+pub fn ai_named_artboard(active: usize, doc: &Document) -> Option<u32> {
+    active_page(Some(active), doc)
+}
+
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the variables, data
 /// sets, active data set and lock of the variable library of its editing data `data`, as [`build`]
 /// gives a document read from the layers, and the note about what of the library wasn't read
@@ -745,15 +852,18 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// `doc` (a `.ai` read as its PDF part, in place of its layers) with the swatches and color groups
 /// of the palette of its editing data `data` in place of the default ones, as [`build`] gives a
 /// document read from the layers. The spot and pattern swatches of the PDF part's art that the
-/// palette doesn't have follow the palette's swatches. The patterns that the editing data defines come
-/// in for the palette's pattern swatches, with the images they show; one whose name a pattern of
-/// the PDF part already has takes a free variant of it ([`ai::palette`]). Left as
-/// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
-/// palette's names and keeps the notes on those the swatches take.
-fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
-    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
-        return false;
-    };
+/// palette doesn't have follow the palette's swatches, and a spot swatch that the palette has as a
+/// plain color stays a spot swatch when the header lists it ([`ai::listed_inks`]). When the header
+/// lists inks we don't read, one it doesn't list comes in beside the plain color, which takes a free
+/// name. The patterns that the editing data defines come in for the palette's pattern swatches, with
+/// the images they show; one whose name a pattern of the PDF part already has takes a free variant of
+/// it ([`ai::palette`]). Left as it is when the palette is empty. Whether the palette's swatches came
+/// in. `names` reads the palette's names and keeps the notes on those the swatches take; the note for
+/// the patterns left out is added to `warnings`.
+fn use_palette(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, names: &mut ai::Names) -> bool {
+    let Some(read) = ai::palette(data, &doc.patterns, doc.color_mode, names) else { return false };
+    let ai::PaletteSwatches { mut swatches, mut groups, patterns, images, note } = read;
+    add_notes(warnings, note.map(Into::into).into_iter().collect());
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -765,9 +875,40 @@ fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
     // An ink that took a default swatch's place may be in a color group.
     let art: Vec<_> =
         doc.swatches_iter().filter(|s| (s.spot || matches!(s.paint, vectorcraft_color::Paint::Pattern { .. })) && !named(&s.name)).cloned().collect();
-    let mut swatches = swatches;
+    // The palette has a spot swatch that tints another one as a plain color: the art's ink of its
+    // name takes its place, so that the art keeps its plate.
+    let inks: HashMap<&str, &vectorcraft_color::Swatch> = doc.swatches_iter().filter(|s| s.spot).map(|s| (s.name.as_str(), s)).collect();
+    let plain: Vec<_> = swatches
+        .iter_mut()
+        .chain(groups.iter_mut().flat_map(|g| &mut g.swatches))
+        .filter(|s| !s.spot && !s.global && matches!(s.paint, vectorcraft_color::Paint::Solid { .. }))
+        .filter_map(|s| Some((*inks.get(s.name.as_str())?, s)))
+        .collect();
+    // The art's inks that a plain swatch of their name may be or not: it may be one the header left
+    // out, or a process color whose name the page's writer gave another ink.
+    let mut unlisted = BTreeMap::new();
+    if !plain.is_empty() {
+        let (listed, all) = ai::listed_inks(data, names.encoding);
+        for (ink, swatch) in plain {
+            if listed.contains(&ink.name) {
+                swatch.clone_from(ink);
+            } else if !all {
+                unlisted.entry(ink.name.clone()).or_insert_with(|| ink.clone());
+            }
+        }
+    }
     swatches.extend(art);
     (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    if !unlisted.is_empty() {
+        let mut free = doc.free_swatch_names();
+        let renamed: HashMap<String, String> = unlisted.keys().map(|name| (name.clone(), free.take(name))).collect();
+        for swatch in doc.swatches.iter_mut().chain(doc.swatch_groups.iter_mut().flat_map(|g| &mut g.swatches)) {
+            if let Some(name) = renamed.get(&swatch.name) {
+                swatch.name.clone_from(name);
+            }
+        }
+        doc.swatches.extend(unlisted.into_values());
+    }
     true
 }
 
@@ -835,7 +976,7 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
         warnings.push(warning);
@@ -848,7 +989,7 @@ fn use_styles(
         let transform = trim.and_then(|t| t.transform);
         for style in &mut styles {
             if let Some(k) = scale {
-                super::build::scale_style(style, k);
+                super::build::scale_style(style, k, own_size);
                 style.appearance.keep_strokes_in_range();
             }
             if let Some(transform) = transform.filter(|&xf| xf != Affine::IDENTITY) {
@@ -860,7 +1001,7 @@ fn use_styles(
         doc.images.entry(key).or_insert(blob);
     }
     // Keep the visible page's swatches. The style paints and their tiles follow the same imported ink name.
-    let renamed = merge_file_inks(doc, swatches, false, None);
+    let renamed = merge_file_inks(doc, swatches, false, None, vec![]);
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
     if !renamed.is_empty() {
         for item in styles.iter_mut().flat_map(|style| &mut style.appearance.items) {
@@ -911,12 +1052,14 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the symbols of its
-/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows and
+/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows, the
+/// patterns the placed PDFs in them paint with, without swatches of their own, and
 /// the global and spot colors it is linked to that `doc` has no such swatch for (a color whose name
 /// another swatch has takes that swatch's place when it is a default swatch and not `own_palette`,
 /// the swatches being those of the editing data's palette, and else comes in under a free variant
 /// of the name, which the art then names, as does one whose name a color group has), as [`build`] gives a document read from the layers, and
-/// the note about instances that can't be drawn added to `warnings`. An object of their art linked
+/// the notes about instances that can't be drawn and blends that keep their drawn steps added to
+/// `warnings`. An object of their art linked
 /// to a graphic style keeps the link when [`use_styles`] gave `doc` the editing data's styles. The
 /// symbols' art is drawn as large as a document read from the layers draws it
 /// ([`scale_symbol_art`]): at the editing data's declared large canvas scale for EPS, and at the
@@ -936,24 +1079,35 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, guides_warning, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
-    warnings.extend(guides_warning);
-    let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
-    let k = match page {
-        _ if own_size => None,
-        LibraryPage::Eps(_) => Some(canvas_scale),
-        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
+    let page_scale = |canvas: f64| match page {
+        LibraryPage::Eps(_) => Some(canvas),
+        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
-    if let Some(k) = k {
+    let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
+    let ai::Symbols { symbols, guides_warning, inks_warning, mut images, patterns, swatches, scale, blends_drawn } = read;
+    warnings.extend(guides_warning.into_iter().chain(inks_warning));
+    let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
+    if let Some(k) = scale {
         scale_symbol_art(&mut symbols, k);
     }
+    if blends_drawn && !warnings.iter().any(|n| n == ai::BLEND_DRAWN) {
+        warnings.push(ai::BLEND_DRAWN.to_string());
+    }
+    // An ink gets no name that a plate without a swatch has, which would then take its color.
+    let inks: HashSet<&str> = swatches.iter().map(|s| s.name.as_str()).collect();
+    let plates = images.values().flat_map(vectorcraft_doc::ImageBlob::spot_plates).map(|(name, _)| name);
+    let plates: Vec<String> = plates.filter(|name| !inks.contains(name.as_str())).collect();
+    let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks), plates);
+    // The plates of separated images follow their inks as the paints do.
+    let plates: Vec<_> = if renamed.is_empty() { vec![] } else { images.keys().map(|key| (key.clone(), &renamed)).collect() };
+    let shown = ai::plates::rename(&mut images, plates);
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
-    let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
     for (mut symbol, options) in symbols.into_iter().zip(options) {
         let mut art = reid_page_art(doc, &symbol.art);
+        ai::plates::show(&mut art, &shown);
         if !renamed.is_empty() {
             vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
         }
@@ -961,15 +1115,30 @@ fn use_symbols(
         options.give(doc, &symbol.name);
         doc.symbols.push(symbol);
     }
+    for mut pattern in patterns {
+        for n in &mut pattern.art {
+            let mut art = reid_page_art(doc, n);
+            ai::plates::show(&mut art, &shown);
+            if !renamed.is_empty() {
+                vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
+            }
+            *n = Arc::new(art);
+        }
+        doc.patterns.push(pattern);
+    }
     // Symbols that hold instances of themselves can't be drawn: those instances go.
     doc.limit_depth_noting(warnings);
 }
 
+/// Adds the colors `swatches` of a file's editing data to those of `doc`, under names that neither
+/// another color, those still to add included, nor `reserved` has. Returns the new names of those that
+/// `doc` has under another one.
 fn merge_file_inks(
     doc: &mut Document,
     swatches: Vec<vectorcraft_color::Swatch>,
     replace_defaults: bool,
     aliases: Option<&HashMap<String, String>>,
+    reserved: Vec<String>,
 ) -> HashMap<String, String> {
     // A conflicting color takes a default swatch's place only when replacement was requested.
     // Other collisions, including color group names, give the incoming ink a free name.
@@ -984,9 +1153,15 @@ fn merge_file_inks(
     for have in doc.swatches_iter().chain([registration]) {
         known.entry(have.name.clone()).or_insert_with(|| have.clone());
     }
-    let mut names = doc.free_swatch_names();
-    let mut renamed = HashMap::new();
+    let mut taken: HashSet<String> = known.keys().cloned().chain(doc.swatch_groups.iter().map(|g| g.name.clone())).chain(reserved).collect();
+    // The names that colors to add keep: no color added before them is numbered to one of these.
+    let mut kept: HashSet<String> = swatches.iter().map(|s| s.name.clone()).filter(|name| !taken.contains(name)).collect();
+    taken.extend(kept.iter().cloned());
+    let (mut renamed, mut next) = (HashMap::new(), HashMap::new());
     for s in swatches {
+        // A name in brackets keeps the document's swatch, except from a spot ink in another color.
+        let in_brackets = s.name.starts_with('[') && s.name.ends_with(']');
+        let reserved = in_brackets && (!s.spot || s.name == registration.name);
         if let Some(alias) = aliases.and_then(|a| a.get(&s.name))
             && known.get(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
         {
@@ -994,15 +1169,16 @@ fn merge_file_inks(
             continue;
         }
         match known.get(&s.name) {
-            Some(have) if have == &s || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
-            Some(have) if is_default(have) => {
+            // A spot ink takes a swatch of its name and color, but for rounding.
+            Some(have) if have == &s || same_ink(have, &s) || reserved => {}
+            Some(have) if !in_brackets && is_default(have) => {
                 if let Some(default) = doc.swatch_mut(&s.name) {
                     default.clone_from(&s);
                     known.insert(s.name.clone(), s);
                 }
             }
             _ => {
-                let name = names.take(&s.name);
+                let name = if kept.remove(&s.name) { s.name.clone() } else { ai::free_swatch_name(&mut taken, &mut next, &s.name) };
                 if name != s.name {
                     renamed.insert(s.name.clone(), name.clone());
                 }
@@ -1268,7 +1444,7 @@ mod merge_inks_tests {
             ink("Alias", 0.1),
         ];
         let aliases = HashMap::from([("Alias".to_string(), "Red".to_string())]);
-        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases));
+        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases), vec![]);
         assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 2", 0.5), ink("Inks 2", 0.6), ink("New", 0.3), ink("New 2", 0.4)]);
         let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
         assert_eq!(renamed, HashMap::from([pair("Red", "Red 2"), pair("Inks", "Inks 2"), pair("New", "New 2"), pair("Alias", "Red")]));
@@ -1283,10 +1459,46 @@ mod merge_inks_tests {
         let default = defaults.into_iter().find(|s| !s.name.starts_with('[')).unwrap();
         let name = default.name.clone();
         doc.swatches = vec![ink("Red", 0.1), default].into();
-        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None);
+        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None, vec![]);
         let second = format!("{name} 2");
         assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink(&name, 0.7), ink(&second, 0.8)]);
         assert_eq!(renamed, HashMap::from([(name, second)]));
+    }
+
+    /// A numbered ink takes no name that a plate without a swatch has.
+    #[test]
+    fn a_files_ink_takes_no_reserved_name() {
+        let mut doc = document();
+        let renamed = merge_file_inks(&mut doc, vec![ink("Red", 0.5), ink("New", 0.3)], false, None, vec!["Red 2".to_string()]);
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 3", 0.5), ink("New", 0.3)]);
+        assert_eq!(renamed, HashMap::from([("Red".to_string(), "Red 3".to_string())]));
+    }
+
+    /// A numbered ink takes no name that a later ink of the file has: two inks in one color stay apart.
+    #[test]
+    fn a_files_ink_takes_no_name_of_a_later_one() {
+        let mut doc = document();
+        let renamed = merge_file_inks(&mut doc, vec![ink("Red", 0.5), ink("Red 2", 0.5)], false, None, vec![]);
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 3", 0.5), ink("Red 2", 0.5)]);
+        assert_eq!(renamed, HashMap::from([("Red".to_string(), "Red 3".to_string())]));
+    }
+
+    /// A spot ink with the name in brackets of a swatch in another color gets a number and leaves that
+    /// swatch as it is, also a default one. A process color of such a name takes the document's
+    /// swatch, and so does `[Registration]`.
+    #[test]
+    fn a_files_spot_ink_with_a_name_in_brackets_gets_a_number() {
+        let mut doc = document();
+        let (defaults, _) = default_swatches(doc.color_mode.model());
+        let none = defaults.into_iter().find(|s| s.name == "[None]").unwrap();
+        let own = vec![none, ink("[Dye]", 0.1), ink("[Gray]", 0.1)];
+        doc.swatches = own.clone().into();
+        let process = Swatch { spot: false, ..ink("[Gray]", 0.5) };
+        let theirs = vec![ink("[None]", 0.5), ink("[Dye]", 0.5), process, ink("[Registration]", 0.5)];
+        let renamed = merge_file_inks(&mut doc, theirs, true, None, vec![]);
+        assert_eq!(doc.swatches.to_vec(), [own, vec![ink("[None] 2", 0.5), ink("[Dye] 2", 0.5)]].concat());
+        let pair = |name: &str| (name.to_string(), format!("{name} 2"));
+        assert_eq!(renamed, HashMap::from([pair("[None]"), pair("[Dye]")]));
     }
 
     #[test]
@@ -1294,9 +1506,162 @@ mod merge_inks_tests {
         const INKS: usize = 200;
         let mut doc = document();
         let before = swatch_scans();
-        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None);
+        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None, vec![]);
         assert_eq!(swatch_scans() - before, 0);
         assert_eq!(doc.swatches.len(), INKS + 1);
+    }
+}
+
+#[cfg(test)]
+mod ink_name_tests {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    use super::{Arc, Document, HashMap, Imported, MAX_RESTORED_NAMES, NameLimit, Node, Rect, ai, restore_ink_names, restore_page_ink_names};
+
+    const FULL: &str = "Full name";
+
+    /// A path filled with `fill`.
+    fn filled(doc: &mut Document, fill: Paint) -> Node {
+        let path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0));
+        Node::path(doc.alloc_id(), path, Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    /// A page with the spot ink `Cut` and the global process color `Plain`: paths filled with a tint
+    /// of the ink, with a gradient of the ink and with the process color, a pattern whose tile is in
+    /// the ink, and a line's stroke in the ink. With the names `Cut` and `Plain` are short for.
+    fn page() -> (Imported, HashMap<String, String>) {
+        let swatch = |name: &str, spot: bool| Swatch { name: name.into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot };
+        let linked = |name: &str| Paint::Solid { color: Color::gray(0.5), swatch: Some(name.into()), tint: 0.5 };
+        let mut document = Document::new(100.0, 100.0);
+        document.swatches = vec![swatch("Cut", true), swatch("Plain", false)].into();
+        document.swatch_groups = vec![].into();
+        let stop = GradientStop { swatch: Some("Cut".into()), ..GradientStop::new(0.0, Color::gray(1.0)) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop, GradientStop::new(1.0, Color::gray(0.0))]);
+        let layer = document.layers[0].id;
+        for fill in [linked("Cut"), Paint::Gradient(Box::new(GradientPaint::new(gradient))), linked("Plain")] {
+            let node = filled(&mut document, fill);
+            document.insert(Some(layer), usize::MAX, node).unwrap();
+        }
+        let tile = filled(&mut document, linked("Cut"));
+        document.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let stroke = filled(&mut document, linked("Cut"));
+        let line_strokes = HashMap::from([(stroke.id, Arc::new(stroke))]);
+        let inks = HashMap::from([("Cut".to_string(), FULL.to_string()), ("Plain".to_string(), "Another".to_string())]);
+        (Imported { document, warnings: vec![], preview: false, line_strokes }, inks)
+    }
+
+    /// The swatches that the colors of `page` link to: those of the document, then the lines'.
+    fn links(page: &Imported) -> Vec<String> {
+        let mut links = vec![];
+        let mut add = |p: &Paint| match p {
+            Paint::Solid { swatch, .. } => links.extend(swatch.clone()),
+            Paint::Gradient(g) => links.extend(g.gradient.stops.iter().filter_map(|s| s.swatch.clone())),
+            _ => {}
+        };
+        page.document.visit_paints(&mut add);
+        for stroke in page.line_strokes.values() {
+            vectorcraft_doc::swatches::visit_node_paints(stroke, &mut add);
+        }
+        links
+    }
+
+    fn swatches(page: &Imported) -> Vec<&str> {
+        page.document.swatches_iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_shortened_spot_ink_takes_its_full_name_in_the_swatches_and_every_color() {
+        let (mut page, inks) = page();
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), [FULL, "Plain"], "a process color isn't an ink");
+        assert_eq!(links(&page), [FULL, FULL, "Plain", FULL, FULL]);
+        assert!(page.warnings.is_empty());
+    }
+
+    #[test]
+    fn too_many_custom_colors_warn_only_when_a_page_spot_ink_may_have_a_shortened_name() {
+        let full = "v".repeat(128);
+        let short = &full[..127];
+        let creator = crate::ai_editing::CREATOR_TEXT;
+        let limit = 1000;
+        let mut data = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 (Ink 0)\n");
+        for index in 1..limit {
+            data.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
+        }
+        data.push_str(&format!("%%+ 1 0 0 0 ({full})\n%%EndComments\n"));
+        let warning = "some spot inks may keep their shortened names: not all custom colors of the file could be read";
+
+        for spot in [true, false] {
+            let (mut page, _) = page();
+            page.document.swatches.push(Swatch { name: short.into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot });
+            restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
+            assert_eq!(swatches(&page), ["Cut", "Plain", short]);
+            if spot {
+                assert_eq!(page.warnings, [warning]);
+            } else {
+                assert!(page.warnings.is_empty());
+            }
+        }
+
+        let (mut page, _) = page();
+        restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
+        assert_eq!(swatches(&page), ["Cut", "Plain"]);
+        assert!(page.warnings.is_empty());
+    }
+
+    /// The numbers of the shortened names count the inks whose names the document leaves out (one of
+    /// spaces) or has as another's (one past the length of a swatch's name).
+    #[test]
+    fn shortened_names_are_numbered_as_the_header_lists_them() {
+        let creator = crate::ai_editing::CREATOR_TEXT;
+        let inks = |listed: &[&str]| {
+            let colors = listed.iter().map(|n| format!("1 0 0 0 ({n})")).collect::<Vec<_>>().join("\n%%+ ");
+            let data = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: {colors}\n%%EndComments\n");
+            ai::shortened_inks(data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT).unwrap()
+        };
+        let cut = |c: &str, number: &str| format!("{}{number}", c.repeat(if number.is_empty() { 127 } else { 115 }));
+
+        let spaces = " ".repeat(127);
+        let [blank, a, b] = [" ", "A", "B"].map(|end| format!("{spaces}{end}"));
+        let expected = [(cut(" ", ""), blank.clone()), (cut(" ", " 2"), a.clone()), (cut(" ", " 3"), b.clone())];
+        assert_eq!(inks(&[&blank, &a, &b]), HashMap::from(expected));
+
+        let whole = "v".repeat(1025);
+        let short = ai::short_swatch_name(&whole).unwrap();
+        let other = format!("{}C", "v".repeat(127));
+        let expected = [(cut("v", ""), short.clone()), (cut("v", " 2"), short.clone()), (cut("v", " 3"), other.clone())];
+        assert_eq!(inks(&[&whole, &short, &other]), HashMap::from(expected));
+    }
+
+    /// Two shortened inks with one full name don't both take it.
+    #[test]
+    fn one_shortened_ink_takes_a_full_name() {
+        let (mut page, mut inks) = page();
+        page.document.swatches.push(Swatch { name: "Cut 2".into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot: true });
+        inks.insert("Cut 2".into(), FULL.into());
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), [FULL, "Plain", "Cut 2"]);
+        assert_eq!(links(&page), [FULL, FULL, "Plain", FULL, FULL]);
+    }
+
+    /// Past the limit a color loses its link, so none links to a swatch that isn't there.
+    #[test]
+    fn restored_ink_names_have_a_limit() {
+        let (mut page, inks) = page();
+        restore_ink_names(&mut page, &inks, 2 * FULL.len() - 1);
+        assert_eq!(swatches(&page), [FULL, "Plain"]);
+        assert_eq!(links(&page), [FULL, "Plain"]);
+        assert_eq!(page.warnings, ["some colors lost the link to their spot ink: the ink names take too much memory"]);
+    }
+
+    #[test]
+    fn a_shortened_ink_keeps_its_name_when_the_page_has_the_full_one() {
+        let (mut page, inks) = page();
+        page.document.swatches.push(Swatch { name: FULL.into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot: true });
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), ["Cut", "Plain", FULL]);
+        assert_eq!(links(&page), ["Cut", "Cut", "Plain", "Cut", "Cut"]);
     }
 }
 

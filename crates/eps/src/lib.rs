@@ -22,8 +22,9 @@
 //! is [`native`]'s job; other files are run through a small PostScript interpreter, or come in as
 //! their TIFF preview. The reader is `vectorcraft-eps-read`, whose functions this crate exports again,
 //! with the modules both halves use: `ps` (numbers, strings, paths and data encodings), `tiff` (the
-//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers) and `ai_graph`
-//! (the records of a live graph those two write around its group).
+//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers), `ai_graph`
+//! (the records of a live graph those two write around its group) and `gradient_key` (the key those
+//! two find gradient definitions by).
 //!
 //! - `scene`: the document walk that writes the page.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
@@ -31,12 +32,15 @@
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
-//! - `gradient_key`: the key those two find gradient definitions by.
+//! - `gradient_midpoints`: the midpoints of the gradients those two write.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
-mod gradient_key;
+#[cfg(test)]
+mod brush_samples;
+mod colorants;
+mod gradient_midpoints;
 mod legacy_ai;
 mod ppd;
 mod print;
@@ -46,24 +50,27 @@ mod scene;
 mod import {
     pub(crate) use vectorcraft_eps_read::import::*;
 }
-use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, latin, ps, symbol_guides, tiff};
+use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, gradient_key, latin, ps, symbol_guides, tiff};
 
 pub use ai_editing::{
     AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
     private_data as ai_private_data,
 };
-pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, writes_image_mask};
+pub use legacy_ai::{
+    HIDDEN, HiddenObjects, LIVE as LEGACY_AI_LIVE, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, keep_hidden_members,
+    writes_image_mask,
+};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
-pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
+pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print, print_preparing};
 /// The reader's function, without its module of the same name.
 pub use vectorcraft_eps_read::import::import;
 pub use vectorcraft_eps_read::{
-    AiLayers, DOS_HEADER, DOS_MAGIC, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, Raster,
-    STYLES_UNREAD, Sections, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with,
-    ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, dcs,
-    decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting, import_with, is_eps,
-    is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, metafile_preview, native, page, page_widths_note,
-    sections, thumbnail,
+    AiLayers, DOS_HEADER, DOS_MAGIC, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS,
+    PageFonts, Raster, STYLES_UNREAD, Sections, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded,
+    ai_alone_with, ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard,
+    ai_opened_artboard_decoded, dcs, decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting,
+    import_with, is_eps, is_graphic_style_tile_loss, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    metafile_preview, native, page, page_picture_key, page_widths_note, sections, thumbnail,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use vectorcraft_eps_read::{ai_decodes, blend_work, included_eps_reads, with_ai_decode_limits};
@@ -236,6 +243,7 @@ pub fn preview_rect(region: Rect, origin: Point) -> Rect {
 pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (out, fallback) = with_lobe_fallback(|| export_inner(doc, opts, preview, thumbnail));
     let mut out = out?;
     if fallback {
@@ -252,10 +260,13 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     }
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    // The page holds pattern tiles, and leaves opacity masks out.
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: true, ..Default::default() };
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
-    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
+    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+        vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers)
+    });
     let doc = baked.as_ref().unwrap_or(doc);
     let page = scene::Scene::new(doc, opts).run();
     let mut setting_notes = vec![];
@@ -278,15 +289,19 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
             dos_eps(ps.as_bytes(), &tiff)?
         }
     };
-    Ok(EpsOutput { bytes, warnings: page.warnings, setting_notes })
+    let mut warnings = page.warnings;
+    warnings.extend(colorants::shortened_warnings(&page.shortened));
+    Ok(EpsOutput { bytes, warnings, setting_notes })
 }
 
 /// The DSC comments every file of ours has after its version line: creator, title, date,
-/// language level, data, and the spot colours `custom` with their CMYK equivalents.
+/// language level, data, and the spot colours `custom` with their CMYK equivalents. Every line is at
+/// most 255 characters: a longer title is cut, and the names of `custom` are within
+/// [`NameLimit::POSTSCRIPT`](vectorcraft_doc::ink_names::NameLimit::POSTSCRIPT).
 pub(crate) fn comments(s: &mut String, title: &str, created: Option<i64>, level: Level, custom: &[(String, [f32; 4])]) {
     use std::fmt::Write;
     let _ = writeln!(s, "%%Creator: VectorCraft {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "%%Title: {}", ps::string(title));
+    let _ = writeln!(s, "{}", ps::comment("%%Title: ", title));
     if let Some(t) = created {
         let [y, mo, d, h, mi, se] = vectorcraft_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02} UTC)");
@@ -335,6 +350,7 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
     let _ = writeln!(s, "[1 0 0 -1 {} {}] cm", ps::num(-o.origin.x), ps::num(o.origin.y));
     s.push_str(body);
     s.push_str("Q\nend\nshowpage\n%%PageTrailer\n%%Trailer\n");
+    let mut s = ps::fold_lines(s);
     if let Some(native) = o.native.as_deref() {
         data_section(&mut s, NATIVE, &ps::deflate(native));
     }

@@ -10,16 +10,13 @@ use super::edit::selected_roots;
 use super::object::group_nodes;
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_selection, switch_or};
 use crate::EngineError;
+use vectorcraft_addons::cutting::{bridges, contour};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer};
 use vectorcraft_render::effects;
 use vectorcraft_tools::builder::is_live_paint;
 
-mod bridges;
-mod contour;
-
 const CMD: &str = "object.stepAndRepeat";
-const DEFAULT_CUT_STROKE_WIDTH: f64 = 1.0;
 const MAX_CELLS: usize = 10_000;
 /// The most objects the copies may hold in all, counting every object inside each copy.
 const MAX_COPIED_OBJECTS: usize = 250_000;
@@ -252,6 +249,7 @@ fn check_bridge_parent(parent: &Node) -> Result<()> {
 fn reshapes_cut_members(node: &Node) -> bool {
     effects::has_pathfinder(node)
         || effects::addons::halftone::has_halftone(node)
+        || effects::has_vector_bevel(node)
         || node.appearance.effects.iter().any(|effect| effect.visible && (effects::is_geometry(&effect.id) || effects::is_three_d(&effect.id)))
         || node.appearance.items.iter().any(|item| item.opacity() > 0.0 && effects::paints(item) && effects::has_geometry(item.effects()))
 }
@@ -353,7 +351,7 @@ impl<'a> CutOutput<'a> {
         if let Some(existing) = row.and_then(|i| cut.appearance.stroke_at_mut(Some(i))) {
             existing.paint = stroke.clone();
         } else {
-            cut.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(stroke.clone(), DEFAULT_CUT_STROKE_WIDTH)));
+            cut.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(stroke.clone(), bridges::DEFAULT_CUT_STROKE_WIDTH)));
             // An added centered stroke would snap an unstroked path onto half points and move it off the art.
             if cut.extras().pixel_aligned {
                 cut.extras_mut().pixel_aligned = false;

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::layer::{MAX_ROWS, NewLayers, row_roots, rows_param};
@@ -20,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, or for a sublayer that is a clipping path. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, when a sublayer that is a clipping path would be merged into another layer, or when art would leave a clipping path or go into one (a layer inside such a sublayer can be merged into it under these conditions: rows can merge between layers and plain groups of one clipping path when those are shown and have no effects, the clipping path has no Pathfinder effect other than Trap, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group). The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
             has_doc,
             merge
         ),
@@ -38,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. Refused for a group that is a clipping path or is inside one, until its clipping mask is released. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. One undo step → {ids}",
             has_doc,
             release
         ),
@@ -231,15 +232,63 @@ fn template(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `id` is the clipping path of the clip group or clipping layer that holds it.
-fn is_clipping_path(d: &Document, id: NodeId) -> bool {
+pub(super) fn is_clipping_path(d: &Document, id: NodeId) -> bool {
     d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
 }
 
-/// Whether group `id` is a clipping path, or is inside one, in the layer holding it. Its objects going
-/// into sublayers of that layer would leave the clipping mask without them.
-fn in_clipping_path(d: &Document, id: NodeId) -> bool {
-    let layer = d.layer_containing(id);
-    d.ancestry(id).is_some_and(|chain| chain.into_iter().rev().take_while(|a| Some(*a) != layer).any(|a| is_clipping_path(d, a)))
+/// The clipping paths that the art of a layer or group is in.
+pub(super) struct ClippingPathsAround {
+    holder: Option<NodeId>,
+    /// From the outermost to the innermost, which may be the holder.
+    paths: Vec<NodeId>,
+    /// Whether the innermost clipping path takes its shape from every shown object of the holder, as
+    /// that object is. Each container below the clipping path is a shown layer or plain group without
+    /// effects. A live object, such as a compound shape or a Live Paint group, is not a plain group.
+    /// The clipping path and those containers have no clipping masks of their own. The clipping path
+    /// has no Pathfinder effect other than Trap that combines its objects.
+    direct: bool,
+    /// Whether a container from the outermost clipping path through the holder, inclusive,
+    /// has a Pathfinder effect other than Trap.
+    combined: bool,
+}
+
+impl ClippingPathsAround {
+    /// Of the art directly in `holder` (`None`: the top level).
+    pub(super) fn of(d: &Document, holder: Option<NodeId>) -> Self {
+        let chain = holder.and_then(|id| d.ancestry(id)).unwrap_or_default();
+        let paths: Vec<NodeId> = chain.iter().copied().filter(|id| is_clipping_path(d, *id)).collect();
+        let innermost = paths.last().copied();
+        let combines = |id: Option<NodeId>| id.and_then(|id| d.node(id)).is_some_and(vectorcraft_render::effects::cuts_members);
+        let plain = |id: &NodeId| {
+            d.node(*id).is_some_and(|n| {
+                (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && !super::flatten::is_live_group(n))
+                    && n.visible
+                    && !n.clips()
+                    && n.appearance.effects.is_empty()
+                    && n.appearance.items.iter().all(|item| item.effects().is_empty())
+            })
+        };
+        let path_clips = innermost.and_then(|id| d.node(id)).is_some_and(Node::clips);
+        let direct = !path_clips && !combines(innermost) && chain.iter().rev().take_while(|id| Some(**id) != innermost).all(plain);
+        let combined = paths.first().is_some_and(|outermost| chain.iter().skip_while(|id| *id != outermost).any(|id| combines(Some(*id))));
+        Self { holder, paths, direct, combined }
+    }
+
+    /// Whether art can go from `from` into this layer, or into a new layer in it, with every clipping
+    /// path keeping its shape. Both can be outside every clipping path. Inside clipping paths, they
+    /// must share the same clipping paths and be the same layer or both be direct. The destination
+    /// must also have no combining Pathfinder effect in its clipping path ancestry.
+    /// Hidden art and guides made from paths count as art: they join the shape once shown or released.
+    pub(super) fn keep_shape(&self, from: &Self) -> bool {
+        self.paths == from.paths && (self.paths.is_empty() || !self.combined && (self.holder == from.holder || self.direct && from.direct))
+    }
+}
+
+/// Whether the objects of group `id` can go into sublayers of the layer holding it with every clipping
+/// path keeping its shape. The clipping path that `id` is or is in would lose them, and a clipping
+/// path that `id` is a clip group in would also take its shape from the art that `id` clips.
+fn release_keeps_clipping_paths(d: &Document, id: NodeId) -> bool {
+    ClippingPathsAround::of(d, d.layer_containing(id)).keep_shape(&ClippingPathsAround::of(d, Some(id)))
 }
 
 /// Objects released from a layer or group, from bottom to top. A clipping layer keeps its first child.
@@ -248,10 +297,11 @@ fn releasable_objects(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     n.children().into_iter().flatten().skip(first_object).filter(|c| !c.is_layer() && !c.is_ruler_guide())
 }
 
-/// Whether `id` is a layer or group with objects to release. A group that is or is inside a clipping path is excluded.
+/// Whether `id` is a layer or group with objects to release. A group whose release could change the
+/// shape of a clipping path is excluded.
 pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
     d.node(id).is_some_and(|n| {
-        (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && !in_clipping_path(d, id)) && releasable_objects(n).next().is_some()
+        (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && release_keeps_clipping_paths(d, id)) && releasable_objects(n).next().is_some()
     })
 }
 
@@ -327,6 +377,26 @@ fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>)> {
     // stays in place. Merging a sublayer moves its children up and removes the sublayer.
     if others.iter().any(|o| is_clipping_path(d, *o) && (d.parent_of(*o) != Some(into) || is_layer(o))) {
         return Err(bad(C, "a clipping path stays in its layer or clip group; release the clipping mask first"));
+    }
+    // A listed layer gives the art in it, and another row leaves its layer or group. An empty layer
+    // gives none.
+    let target = ClippingPathsAround::of(d, Some(into));
+    let keeps = |o: &NodeId| {
+        let node = d.node(*o);
+        if node.is_some_and(Node::is_ruler_guide) {
+            return true;
+        }
+        let layer = node.filter(|n| n.is_layer());
+        let holder = if layer.is_some() { Some(*o) } else { d.parent_of(*o) };
+        // An object directly in the target keeps its place as an operand of the clipping path.
+        if holder == Some(into) {
+            return true;
+        }
+        let empty = layer.is_some_and(|n| n.children().is_none_or(|c| c.iter().all(|c| c.is_ruler_guide())));
+        empty || target.keep_shape(&ClippingPathsAround::of(d, holder))
+    };
+    if !others.iter().all(keeps) {
+        return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
     }
     Ok((into, others))
 }
@@ -405,6 +475,33 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": into.0, "discarded": hidden.len() }))
 }
 
+/// The members of group `n` as they go to the layer it is in, and whether the group gave them text wrap
+/// options ([`Node::members_with_text_wrap`]): its own, or those it takes along from a live object it is
+/// in ([`super::textwrap::wrap_to_take_along`]).
+fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
+    let along = d.parent_of(n.id).and_then(|from| super::textwrap::wrap_to_take_along(d, n.id, from, d.layer_containing(n.id)));
+    if along.is_none() {
+        return (n.members_with_text_wrap(), n.text_wrap_for_members().is_some());
+    }
+    let mut n = n.clone();
+    n.extras_mut().wrap = along;
+    (n.members_with_text_wrap(), n.text_wrap_for_members().is_some())
+}
+
+/// Object `o` in a layer that Build makes: itself in the top layer (`keeps`), else a copy. When a layer
+/// below holds it too, with the text wrap options its group gave it (`again`), it goes without them, so
+/// type wraps around it once. Area type keeps them: without them it would wrap around the objects above
+/// it. So does hidden area type, which can be shown later.
+fn built(d: &mut Document, o: &Arc<Node>, keeps: bool, again: bool) -> Arc<Node> {
+    let mut o = if keeps { o.clone() } else { Arc::new(d.reid(o)) };
+    let mut holds_area_type = false;
+    o.walk(&mut |c| holds_area_type |= matches!(&c.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+    if again && !holds_area_type {
+        Arc::make_mut(&mut o).clear_shown_text_wrap();
+    }
+    o
+}
+
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.releaseToLayers";
     let build = switch_or(p, "build", false, C)?;
@@ -419,14 +516,21 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let n = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
     let group = match n.kind {
         NodeKind::Layer { .. } => false,
-        NodeKind::Group { .. } if in_clipping_path(&st.doc, id) => {
-            return Err(bad(C, "a group in a clipping path stays whole; release the clipping mask first"));
+        NodeKind::Group { .. } if !release_keeps_clipping_paths(&st.doc, id) => {
+            return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
         }
         NodeKind::Group { .. } => true,
         _ => return Err(bad(C, "release a layer or a group")),
     };
     let layer_insert_index = usize::from(n.clips());
-    let objects: Vec<NodeId> = releasable_objects(n).map(|c| c.id).collect();
+    // Its objects, bottom first (sublayers, ruler guides and a layer's clipping path stay as they are).
+    let (objects, wraps): (Vec<Arc<Node>>, bool) = if group {
+        let (members, wraps) = group_members(&st.doc, n);
+        (members.into_iter().filter(|c| !c.is_layer() && !c.is_ruler_guide()).collect(), wraps)
+    } else {
+        (releasable_objects(n).cloned().collect(), false)
+    };
+    let ids: Vec<NodeId> = objects.iter().map(|c| c.id).collect();
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
     }
@@ -440,10 +544,13 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             (id, layer_insert_index)
         };
         let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
-            let originals = d.remove_many(&objects)?;
-            if group {
+            let removed = d.remove_many(&ids)?;
+            let originals = if group {
                 d.remove(id)?;
-            }
+                &objects
+            } else {
+                &removed
+            };
             let mut names = NewLayers::of(d);
             let mut layers = Vec::with_capacity(originals.len());
             let last = originals.len().saturating_sub(1);
@@ -451,7 +558,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut layer = names.make(d, None);
                 let held: Vec<Arc<Node>> = if build {
                     // Copies of the objects below and itself; the top layer keeps the originals.
-                    (0..=k).filter_map(|j| originals.get(j)).map(|o| if k == last { o.clone() } else { Arc::new(d.reid(o)) }).collect()
+                    let below = originals.iter().take(k).map(|o| (o, wraps));
+                    let all = below.chain(originals.get(k).map(|o| (o, false)));
+                    all.map(|(o, again)| built(d, o, k == last, again)).collect()
                 } else {
                     originals.get(k).cloned().into_iter().collect()
                 };

@@ -15,8 +15,9 @@
 //!   swapchain that still holds a frame the lost device couldn't present panics in the graphics
 //!   driver layer (#6374).
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::sync::{Arc, Mutex};
+use vectorcraft_ui_dialogs::graphics::{EPOCH, RENDERER, render_region};
+pub(crate) use vectorcraft_ui_dialogs::graphics::{TexCache, region_image_overprints};
 
 use craft::theme::ModeChoice;
 
@@ -45,43 +46,9 @@ impl GraphicsLoss {
 
 pub(crate) use vectorcraft_ui_dialogs::host::context_tag;
 
-thread_local! {
-    /// Bumped when the UI moves to a new egui context: [`TexCache`]s made before are emptied.
-    static EPOCH: Cell<u64> = const { Cell::new(0) };
-}
-
 /// The UI moved to a new egui context: every [`TexCache`] of this thread empties at its next use.
 pub(crate) fn forget_textures() {
     EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
-}
-
-/// A per-thread cache holding textures (thumbnails, previews, samples). Textures belong to the
-/// egui context they were uploaded to, so the cache goes back to `T::default()` when the UI moves
-/// to another one ([`forget_textures`]). Used like the `RefCell` it wraps.
-#[derive(Default)]
-pub(crate) struct TexCache<T> {
-    epoch: Cell<u64>,
-    value: RefCell<T>,
-}
-
-impl<T: Default> TexCache<T> {
-    /// Empty the cache if it was filled for another context.
-    fn refresh(&self) {
-        let now = EPOCH.with(Cell::get);
-        if self.epoch.replace(now) != now {
-            *self.value.borrow_mut() = T::default();
-        }
-    }
-
-    pub(crate) fn borrow(&self) -> Ref<'_, T> {
-        self.refresh();
-        self.value.borrow()
-    }
-
-    pub(crate) fn borrow_mut(&self) -> RefMut<'_, T> {
-        self.refresh();
-        self.value.borrow_mut()
-    }
 }
 
 impl VectorcraftApp {
@@ -154,60 +121,33 @@ impl VectorcraftApp {
     }
 }
 
-thread_local! {
-    /// The one renderer of the small renders below.
-    static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
-}
-
-/// A small document rendered at one pixel to the point (stroke previews: brushes, arrowheads),
-/// transparent where nothing paints. `build` makes the document of `size_px` pixels, as points.
-pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>) -> Option<egui::ColorImage> {
-    let (w, h) = (size_px[0] as f64, size_px[1] as f64);
-    Some(art_region(&build(w, h)?, craft_geom::Rect::new(0.0, 0.0, w, h), 1.0))
-}
-
 /// `region` of `doc` at `scale` pixels to the point, transparent where nothing paints and without template layers.
 pub(crate) fn art_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
     let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, false));
     crate::canvas::color_image_owned(img)
 }
 
-/// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
-/// thumbnails).
-pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32) -> egui::ColorImage {
-    region_image_overprints(doc, region, px, false)
-}
-
-/// A region thumbnail with character overprints darkened when drawing a separated plate or a
-/// simulated composite.
-pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
-    let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
-    let opts = vectorcraft_render::RenderOptions {
-        background: Some([255, 255, 255, 255]),
-        skip_templates: true,
-        overprint_preview: overprints,
-        ..Default::default()
-    };
-    render_region(&doc.without_template_sublayers(), region, scale, &opts)
+/// A small document of `size_pt` points rendered at `scale` pixels per point, transparent where
+/// nothing paints. Keeps brush stroke weights visually consistent across tile sizes and HiDPI.
+pub(crate) fn scaled_doc_image(
+    size_pt: [f64; 2],
+    scale: f64,
+    build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>,
+) -> Option<egui::ColorImage> {
+    let (w, h) = (size_pt[0].max(1.0), size_pt[1].max(1.0));
+    let doc = build(w, h)?;
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale.max(0.1), false));
+    Some(crate::canvas::color_image_owned(img))
 }
 
 pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
     render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
 }
 
-fn render_region(
-    doc: &vectorcraft_doc::Document,
-    region: craft_geom::Rect,
-    scale: f64,
-    opts: &vectorcraft_render::RenderOptions,
-) -> egui::ColorImage {
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, opts));
-    crate::canvas::color_image_owned(img)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_ui_dialogs::graphics::region_image;
 
     /// The picture of an artboard draws a layer's own fill without the shapes of its template
     /// sublayers, as an export does.

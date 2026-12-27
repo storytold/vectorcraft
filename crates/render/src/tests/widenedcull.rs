@@ -716,8 +716,9 @@ fn an_object_out_of_view_follows_its_symbol_and_brush() {
     for limit in [4.0, 400.0] {
         let art = corner(&mut d, limit);
         vectorcraft_brush::store(&mut d, &[Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
-        // The view is far from the path, and measures it to cull it.
-        r.render(&d, TILE, TILE, Affine::translate((-40.0, 200.0)), &opts);
+        // The view is far from the path, past the room for the point a brush can draw at so sharp a
+        // corner, and measures it to cull it.
+        r.render(&d, TILE, TILE, Affine::translate((-40.0, 2000.0)), &opts);
         let kept: Vec<f64> = r.geom.values().filter(|e| matches!(e.node.kind, NodeKind::Path { .. })).filter_map(|e| e.hairlines).collect();
         assert_eq!(kept.len(), 1, "the path's reach is kept with its bounds");
         hairlines.extend(kept);
@@ -830,6 +831,28 @@ fn a_placed_files_brushes_are_not_the_documents_brush_library() {
     };
     assert!(measured(&page(far_brushed_corner)), "the document's own brush");
     assert!(!measured(&super::placed_document::doc_with("widened-far-brush", FAR_BRUSH)), "a placed file's brush");
+}
+
+/// The outer half of a stroke that an override gives a square without one is drawn in a view that
+/// holds none of the square, from the instance and from a symbol that holds the instance.
+#[test]
+fn a_stroke_added_to_a_symbol_instance_is_drawn_outside_its_art() {
+    let stroked = |d: &mut Document| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 40.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 60.0, 60.0)), look);
+        let mut n = instance_of(d, "Square", square, Affine::IDENTITY);
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+        n
+    };
+    let nested = page(|d| {
+        let n = stroked(d);
+        instance_of(d, "Holder", n, Affine::IDENTITY)
+    });
+    for (what, d) in [("instance", page(stroked)), ("nested instance", nested)] {
+        // The stroke reaches from x 30 to the square's side at 50, and this tile from 32 to 42.
+        let tile = Renderer::new().render(&d, TILE, TILE, Affine::translate((-32.0, -50.0)), &on_white());
+        assert!(tile.pixel(5, 5)[0] < 30, "{what}: {:?}", tile.pixel(5, 5));
+    }
 }
 
 /// The Split view of an Image Trace object draws the miter of a traced shape on the side that shows

@@ -75,7 +75,7 @@ pub fn letters(doc: &Document, sequence: &str, components: &str) -> Result<Vec<L
 
 impl LetterArt {
     /// The letter with `outlines`; `None` without any.
-    fn new(outlines: Vec<(BezPath, FillRule)>) -> Option<Self> {
+    pub(crate) fn new(outlines: Vec<(BezPath, FillRule)>) -> Option<Self> {
         let ink = outlines.iter().map(|(outline, _)| outline.bounding_box()).reduce(|all, bounds| all.union(bounds))?;
         let key = key(&outlines);
         Some(Self { outlines, ink, key })

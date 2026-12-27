@@ -62,7 +62,11 @@ pub mod dock;
 mod edit_toolbar;
 mod edits;
 pub mod export_progress;
-mod fields;
+mod fields {
+    pub use vectorcraft_ui_dialogs::fields::*;
+
+    mod pastes;
+}
 mod file_asks;
 pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
@@ -78,6 +82,7 @@ pub mod hang_beacon;
 pub mod i18n;
 pub mod icon_data;
 pub mod icons;
+mod ink_retry;
 pub mod io;
 pub mod keymap;
 pub mod language_packs;
@@ -90,7 +95,14 @@ pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
-mod paint_preview;
+mod paint_preview {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::paint_preview::testing::*;
+    pub use vectorcraft_ui_dialogs::paint_preview::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod palette;
 mod panel_docking;
 mod panel_drag;
@@ -99,7 +111,9 @@ pub mod place;
 pub mod placing;
 pub mod plugin_runs;
 pub mod prefs_dialog;
-mod preset_keys;
+mod preset_keys {
+    pub use vectorcraft_ui_dialogs::preset_keys::*;
+}
 pub mod print;
 pub mod recovery;
 pub mod render_worker;
@@ -115,7 +129,12 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
-mod tab_picks;
+mod tab_picks {
+    pub use vectorcraft_ui_dialogs::tab_picks::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -129,9 +148,11 @@ pub mod updates_ui;
 pub mod workspaces;
 
 #[cfg(test)]
+use testing::control_bar as tests_removeanchors;
+#[cfg(test)]
 use tests::{
-    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, removeanchors as tests_removeanchors,
-    svg as tests_svg, synthetic as tests_synthetic, sysclip as tests_sysclip,
+    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, svg as tests_svg,
+    synthetic as tests_synthetic, sysclip as tests_sysclip,
 };
 /// What the interface's tests drive it with. It is part of this crate only in its own tests and with the feature
 /// `testing`, which only dev-dependencies turn on.
@@ -179,7 +200,7 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, MetricGuidesCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
@@ -338,6 +359,8 @@ pub struct VectorcraftApp {
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The placed files being read off the UI thread for Separations Preview ([`panels::separations::reads`]).
+    pub(crate) plate_reads: panels::separations::reads::PlateReads,
     /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
     pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
@@ -381,7 +404,7 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
-    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    /// The set Keyboard Shortcuts last migrated to the newer defaults, so a repaint does not repeat it.
     pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
@@ -509,19 +532,24 @@ pub struct VectorcraftApp {
     /// A test's clock for [`Self::tick`] and the progress window's delay, replacing the monotonic
     /// clock so idle scheduling can be driven one simulated frame at a time (production always
     /// leaves this `None`).
-    #[cfg(test)]
-    pub(crate) now_override: Option<f64>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub now_override: Option<f64>,
     /// The instant `now_override`'s zero stands for, so [`Self::instant`] reads the same test clock
     /// as an [`craft::ui::runtime::motion::Instant`].
-    #[cfg(test)]
-    pub(crate) clock_origin: craft::ui::runtime::motion::Instant,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub clock_origin: craft::ui::runtime::motion::Instant,
     /// An error the next tool choice returns before the engine sees it ([`Self::try_select_tool`]),
     /// so tests can drive a failed switch (production has no such field).
-    #[cfg(test)]
-    pub(crate) fail_next_tool_choice: Option<String>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fail_next_tool_choice: Option<String>,
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,
+    /// The settings that held keys invert, with the value each goes back to ([`shortcuts::switches`]).
+    pub(crate) held_switches: shortcuts::switches::HeldSwitches,
 }
 
 impl VectorcraftApp {

@@ -27,7 +27,7 @@ use crate::VectorcraftApp;
 mod desktop;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
+pub use desktop::{ArtCraftHost, ListedAccount, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
     Login, Place, Reach, access, act_from_panel, answers, ask_sign_in, by_person, host, in_use, led_by, library_comes_by_automation,

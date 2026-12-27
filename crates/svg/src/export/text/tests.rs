@@ -688,6 +688,47 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
     }
 }
 
+/// The canvas draws an underline from the first glyph of its run on the line, at the height that glyph
+/// stands at: a mark that the font moves from its letter takes the line with it.
+#[test]
+fn an_underline_is_as_far_off_as_the_first_glyph_puts_it() {
+    let db = FontDb::global();
+    let lined = CharStyle { underline: true, baseline_shift: 2.0, ..style() };
+    for (text, bidi) in [("gypsy", false), ("\u{5D0}\u{5D1} abc", true)] {
+        let t = TextObject::point(Point::new(20.0, 20.0), text, lined.clone());
+        let mut lay = vectorcraft_text::layout(db, &t);
+        lay.glyphs[0].xf = Affine::translate((0.0, -3.0)) * lay.glyphs[0].xf;
+        let bars = vectorcraft_text::decorations(&lay, db, &t);
+        assert_eq!(bars.len(), 1, "{text}");
+        let top = craft_geom::kurbo::Shape::bounding_box(&bars[0].1).y0;
+        let seg = if bidi { bidi_lines(&t, &lay).unwrap().1.remove(0).segs.remove(0) } else { text_lines(&t, &lay, false).remove(0).segs.remove(0) };
+        let below = seg.decoration_metrics(&lined).unwrap().underline_offset * lined.size;
+        assert!((seg.y - lined.baseline_shift + below - top).abs() < 1e-9, "{text}: {below} below the baseline for a line at {top}");
+    }
+}
+
+/// The canvas draws a run that other characters part with a line for each part, by the first glyph of
+/// the part. One `<tspan>` can't give two of them: where they differ, the reader chooses.
+#[test]
+fn a_parted_run_gives_the_line_its_parts_share() {
+    let db = FontDb::global();
+    // Drawn as "ab ", the two letters of the other run, the run's letter and " cd".
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "ab \u{5D0}", CharStyle { underline: true, ..style() });
+    t.runs.push(TextRun::new("\u{5D1}\u{5D2} cd", style()));
+    t.para.direction = Some(vectorcraft_doc::ParaDirection::LeftToRight);
+    let mut lay = vectorcraft_text::layout(db, &t);
+    let first = lay.glyphs[0].font_id;
+    let after = lay.glyphs.iter().position(|g| g.run == 1).unwrap();
+    let part = after + lay.glyphs[after..].iter().position(|g| g.run == 0).unwrap();
+    let other = db.resolve("Inter", "Regular").unwrap().0.id();
+    for (font, shared) in [(first, true), (other, false)] {
+        lay.glyphs[part].font_id = font;
+        assert_eq!(vectorcraft_text::decorations(&lay, db, &t).len(), 2, "{shared}");
+        let by = runs_lines_by(&lay, &lay.lines[0]);
+        assert_eq!(by[&0].map(|(font, _)| font), shared.then_some(first), "{by:?}");
+    }
+}
+
 /// Pattern definitions keep independent artwork attributes when first used by a frame.
 #[test]
 fn review13_frame_pattern_preserves_tile_attributes() {
@@ -713,5 +754,58 @@ fn review13_frame_pattern_preserves_tile_attributes() {
         let svg = crate::export(&d, &crate::ExportOptions::default());
         assert_eq!(svg.matches("id=\"pattern-owner\"").count(), 1, "resource export restores the caller's identity scope: {svg}");
         assert!(svg.contains("tile-art") && svg.contains("data-source=\"tile\""), "{svg}");
+    }
+}
+
+#[test]
+fn live_hyphens_write_the_character_in_their_own_face() {
+    let db = FontDb::global();
+    for (family, character) in [("Svg Unicode Dash", '\u{2010}'), ("Svg Ascii Dash", '-')] {
+        db.add_font(vectorcraft_text::test_fonts::limited_font(family, &family.replace(' ', ""), &character.to_string()).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let t = point("a");
+        let mut lay = vectorcraft_text::layout(db, &t);
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for(character);
+        let lines = text_lines(&t, &lay, false);
+        assert_eq!(lines.iter().flat_map(|l| &l.segs).map(|s| s.text.as_str()).collect::<String>(), character.to_string());
+        assert_eq!(drawn_hyphen(&lay.glyphs[0]), Some(character.to_string().as_str()));
+    }
+}
+
+#[test]
+fn a_hyphen_without_a_printable_character_requires_outlines() {
+    let db = FontDb::global();
+    let family = "Svg Soft Dash";
+    db.add_font(vectorcraft_text::test_fonts::limited_font(family, "SvgSoftDash-Regular", "\u{ad}").unwrap());
+    let face = db.face(family, "Regular").unwrap();
+    let mut lay = vectorcraft_text::layout(db, &point("a"));
+    let g = &mut lay.glyphs[0];
+    g.len = 0;
+    g.font_id = face.id();
+    g.gid = face.glyph_for('\u{ad}');
+    assert_ne!(g.gid, 0);
+    assert_eq!(face.glyph_for('-'), 0);
+    assert_eq!(face.glyph_for('\u{2010}'), 0);
+    assert_eq!(drawn_hyphen(g), None);
+    assert!(lacks_printable_hyphen(g));
+}
+
+/// A tatweel the layout adds needs no outlines, but a soft hyphen drawn with the tatweel's glyph does.
+#[test]
+fn a_soft_hyphen_with_the_tatweels_glyph_requires_outlines() {
+    let db = FontDb::global();
+    for (family, characters, lacks) in [("Svg Tatweel", "\u{640}", false), ("Svg Tatweel Dash", "\u{640}\u{ad}", true)] {
+        db.add_font(vectorcraft_text::test_fonts::one_glyph_font(family, &family.replace(' ', ""), characters).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let mut lay = vectorcraft_text::layout(db, &point("a"));
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for('\u{640}');
+        assert_ne!(g.gid, 0, "{family}");
+        assert_eq!(lacks_printable_hyphen(g), lacks, "{family}");
     }
 }

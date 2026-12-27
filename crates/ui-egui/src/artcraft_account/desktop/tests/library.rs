@@ -8,6 +8,7 @@ use vectorcraft_doc::{Node, NodeKind};
 use super::super::library::no_side_over;
 use super::*;
 use crate::artcraft_generate::ID as GENERATE;
+use crate::panel_docking::ONLY_THE_PERSON;
 use crate::panels::ARTCRAFT_LIBRARY_ID;
 
 /// The first two pages of mira's pictures, her pictures in no folder, her folders and the pictures of one of them.
@@ -916,7 +917,7 @@ fn turned_off_the_panel_asks_nothing_and_shows_no_pictures() {
 #[test]
 fn automation_neither_opens_the_panel_nor_uses_it() {
     let mut rig = Rig::with_lakes(1);
-    let refused = "Only the person using the app can open their ArtCraft library.";
+    let refused = ONLY_THE_PERSON;
     let panel = json!({"panel": ARTCRAFT_LIBRARY_ID});
     for id in ["window.panel", "window.panel.activate", "window.panel.float", "window.panel.dock"] {
         let answered = rig.agent_runs(id, panel.clone());
@@ -1258,7 +1259,7 @@ fn automation_does_not_uncover_a_library_that_is_behind_a_tab_or_minimized() {
     rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
     let showing = |rig: &Rig| crate::panel_docking::panel_body_shown(&rig.app, ARTCRAFT_LIBRARY_ID);
     assert!(rig.library_open() && !showing(&rig));
-    let refused = "Only the person using the app can open their ArtCraft library.";
+    let refused = ONLY_THE_PERSON;
     assert!(rig.agent_runs("window.panel.close", json!({"panel": "layers"})).contains(refused));
     assert!(!showing(&rig));
 
@@ -1311,7 +1312,7 @@ fn automation_does_not_open_the_library_from_its_icon() {
     assert!(rig.library_open() && !rig.library_showing());
     let expand = json!({"action": {"SetIconic": {"panel": ARTCRAFT_LIBRARY_ID, "iconic": false}}});
     let answered = rig.agent_runs("window.panel.layout", expand);
-    assert!(answered.contains("Only the person using the app can open their ArtCraft library."), "{answered}");
+    assert!(answered.contains(ONLY_THE_PERSON), "{answered}");
     assert!(!rig.library_showing());
     // The person's own click on the icon does.
     let at = icon(&mut rig);
@@ -1473,7 +1474,7 @@ fn automation_opens_generate_image_without_the_library() {
     rig.agent_runs("window.panel", json!({"panel": GENERATE}));
     assert!(rig.generate_showing() && !rig.library_showing());
     let answered = rig.agent_runs("window.panel.close", json!({"panel": GENERATE}));
-    assert!(answered.contains("Only the person using the app can open their ArtCraft library."), "{answered}");
+    assert!(answered.contains(ONLY_THE_PERSON), "{answered}");
     assert!(rig.generate_showing() && !rig.library_showing());
 }
 

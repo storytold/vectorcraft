@@ -118,7 +118,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "aiVersion",
         ty: "string",
         default: "\"pdf\"",
-        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 16, 15 or 14 (the same file with its editing copy in the older form of that version, for apps that don't read the newer one: linked images are embedded; in 15 and 14, strokes with a gradient are written as filled outlines; in 14, artboard names are left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art and gradient meshes with see-through points as their drawn look; in a CMYK document, 16 and 15, as the newer one, also write a stroke with an Art brush in Tints or in Tints and Shades as the brush's art where its RGB or Lab colors would mix to other colors in CMYK; each needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
+        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 16, 15 or 14 (the same file with its editing copy in the older form of that version, for apps that don't read the newer one: linked images are embedded; in 15 and 14, strokes with a gradient are written as filled outlines; in 14, artboard names are left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art, type with a stroke of its own whose dashes are aligned to corners as its outlines, such strokes on paths and compound paths as filled outlines and gradient meshes with see-through points as their drawn look; in a CMYK document, 16 and 15, as the newer one, also write a stroke with an Art brush in Tints or in Tints and Shades as the brush's art where its RGB or Lab colors would mix to other colors in CMYK; each needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
     },
     FormatOption {
         name: "transparentImages",
@@ -206,8 +206,9 @@ fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
     [(pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
 }
 
-/// The `.vectorcraft` file of `doc` with the options in `p`, with a note for each kind of effect
-/// setting that its version can't hold.
+/// The `.vectorcraft` file of `doc` with the options in `p`, with a note for the placed documents
+/// (and with Include Linked Files the linked images) of which it holds only the previews, and for
+/// each kind of effect setting that its version can't hold.
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
     let mut out = Vec::new();
     let warnings = encode_to(cmd, f, doc, p, &mut out)?;
@@ -216,15 +217,16 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
 /// writer) → its warnings.
-pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Vec<&'static str>> {
+pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Vec<String>> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
-    // Include Linked Files keeps placed documents' files; older versions get their art.
-    let full = if so.version < vectorcraft_format::PLACED_SINCE {
-        crate::cmd::place::document::editable_documents(doc).0
+    // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
+    // linked image is saved as a link with its preview whether or not its file is found.
+    let (full, mut warnings) = if so.version < vectorcraft_format::PLACED_SINCE {
+        crate::cmd::place::document::editable_documents(doc, so.include_linked)
     } else if so.include_linked {
-        crate::cmd::place::document::full_documents(doc).0
+        crate::cmd::place::document::full_documents(doc)
     } else {
-        std::borrow::Cow::Borrowed(doc)
+        (Cow::Borrowed(doc), Vec::new())
     };
     let _reads = full.use_prepared_placed_reads();
     // With a precision, the preview and PDF show the rounded art the file holds.
@@ -254,7 +256,9 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::with_readable_settings_folder(&native);
     so.pretty = so.pretty_fits(&native);
-    vectorcraft_format::save_to(&native, &so, w).map(limited_warnings).map_err(|e| bad(cmd, e.to_string()))
+    let limited = vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
+    warnings.extend(limited_warnings(limited).into_iter().map(str::to_owned));
+    Ok(warnings)
 }
 
 /// `doc` with its path geometry rounded to `decimals` places, as [`vectorcraft_format::save_to`]
@@ -335,25 +339,27 @@ pub(super) fn ai_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     Ok(so)
 }
 
-/// The original native document carried by an AI file, with validated save options.
-pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<Vec<u8>> {
-    let native = if so.include_linked {
-        match crate::cmd::place::document::full_documents(doc).0 {
-            Cow::Borrowed(d) => Cow::Borrowed(d),
-            Cow::Owned(full) => {
+/// The original native document carried by an AI file, with validated save options → its bytes and
+/// a warning for the linked files that Include Linked Files can't include.
+pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<(Vec<u8>, Vec<String>)> {
+    let (native, warnings) = if so.include_linked {
+        match crate::cmd::place::document::full_documents(doc) {
+            (Cow::Borrowed(d), warnings) => (Cow::Borrowed(d), warnings),
+            (Cow::Owned(full), warnings) => {
                 // Include available files, retaining placed objects even when their files
                 // are missing. Only drawn output substitutes unlinked preview images.
                 let mut original = doc.clone();
                 original.images = full.images;
-                Cow::Owned(original)
+                (Cow::Owned(original), warnings)
             }
         }
     } else {
-        Cow::Borrowed(doc)
+        (Cow::Borrowed(doc), Vec::new())
     };
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::with_readable_settings_folder(&native);
-    vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))
+    let bytes = vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok((bytes, warnings))
 }
 
 /// The first artboard (else the art) as a PNG fitted into [`PREVIEW_SIDE`] pixels and compressed at

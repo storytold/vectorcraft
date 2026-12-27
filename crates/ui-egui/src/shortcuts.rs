@@ -11,14 +11,16 @@ use vectorcraft_tools::ToolKey;
 
 use crate::VectorcraftApp;
 
-mod held_tool;
+pub(crate) mod held_tool;
 mod labels;
 mod presentation;
+pub(crate) mod switches;
 
 pub(crate) use held_tool::{HeldTool, note_tool_use};
 pub(crate) use labels::{leave_to_labels, run_left_by_labels};
 pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
+pub(crate) use switches::end as end_held_switches;
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
@@ -38,10 +40,14 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
         return;
     }
+    // A key that inverts a setting while it is held acts at once, during a drag too ([`switches::run_held`]).
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
-    if crate::canvas::value_box::paste_command(app, ctx, fired) || crate::canvas::value_box::edit_command(app, ctx, fired) {
+    if switches::run_held(app, ctx, fired)
+        || crate::canvas::value_box::paste_command(app, ctx, fired)
+        || crate::canvas::value_box::edit_command(app, ctx, fired)
+    {
         return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
@@ -100,8 +106,12 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         app.status(why);
         return;
     }
-    // Tab's Panels toggle fired from the palette, a menu or automation: the framework toggles the panels itself.
-    if ChromeCommand::from_ref(command).is_some() {
+    // Tab's Panels toggle fired from the palette, a menu or automation: the framework toggles the panels itself, in the
+    // next pass. The key's toggle ran in the pass its key went down.
+    if let Some(chrome) = ChromeCommand::from_ref(command) {
+        if chrome == ChromeCommand::TogglePanels && fired.source != FireSource::Key {
+            crate::panel_docking::note_tab(app);
+        }
         if picked {
             crate::palette::record_pick(app, command);
         }
@@ -167,8 +177,8 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if fired.phase == FirePhase::Release {
         return;
     }
-    // A held action key plays its action once, as production's action keys ignored repeats.
-    if fired.phase == FirePhase::Repeat && command.id == crate::panels::actions::PLAY_ACTION {
+    // A held action or preference key plays the action or toggles the preference once.
+    if fired.phase == FirePhase::Repeat && (command.id == crate::panels::actions::PLAY_ACTION || command.id == switches::TOGGLE) {
         return;
     }
     // A panel's pick shows the panel, where `window.panel` would put a showing one away.
@@ -176,8 +186,12 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         && command.id == "window.panel"
         && let Some(panel) = command.params.get("panel").and_then(serde_json::Value::as_str)
     {
-        match crate::panel_docking::reveal_panel(app, panel) {
-            Ok(_) => crate::palette::record_pick(app, command),
+        let shown = match crate::prefs_dialog::moved::of_command(command) {
+            Some(setting) => crate::prefs_dialog::moved::open(app, setting),
+            None => crate::panel_docking::reveal_panel(app, panel).map(drop),
+        };
+        match shown {
+            Ok(()) => crate::palette::record_pick(app, command),
             Err(e) => app.status(e),
         }
         return;
@@ -225,6 +239,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     } else {
         None
     };
+    let status_sets = app.ui.status_sets;
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
@@ -235,6 +250,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     if picked {
         crate::palette::record_pick(app, command);
+        crate::palette::say_state(app, ctx, command, status_sets);
     }
 }
 
@@ -326,8 +342,10 @@ pub(crate) fn engine_id(id: &str) -> Option<&'static str> {
     }
 }
 
-/// Once per pass: the returns of held tools that a gesture or a dialog deferred.
+/// Once per pass: the returns of held tools that a gesture or a dialog deferred, and those of the settings that held
+/// keys invert.
 pub(crate) fn follow_holds(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    switches::follow(app, ctx);
     held_tool::follow(app, ctx);
 }
 
@@ -516,6 +534,14 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
             && let Some(delta) = keyboard_grid_delta(app, direction)
         {
             params["gridDelta"] = json!([delta.x, delta.y]);
+        }
+        // With the Shared Points tool, what a drag of the points would take along moves with them.
+        let view = app.view_info();
+        if !patterns_only && app.session.active().is_some_and(|d| !d.selection.anchors.is_empty()) {
+            let with = app.session.tool_nudged_along(view);
+            if !with.is_empty() {
+                params["with"] = json!(with);
+            }
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);

@@ -133,7 +133,7 @@ fn released_before_press(ctx: &egui::Context, key: Option<egui::Key>) -> bool {
 
 /// The release of a tool key: times the hold it ended, then decides. A release that comes with the window
 /// losing the keyboard goes to another window, so it ends every hold without going back.
-pub(super) fn release(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
     if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
         app.held_tool.clear();
         return;

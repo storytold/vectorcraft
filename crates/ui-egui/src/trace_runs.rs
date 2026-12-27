@@ -56,6 +56,9 @@ pub struct Running {
     asked: Option<(String, Value)>,
     /// AI Enlarge is on in its settings.
     enlarge: bool,
+    /// That was set elsewhere than where the trace was started ([`set_enlarge`]), and the panel has no newer choice
+    /// ([`keep_enlarge_of_panel`]).
+    enlarge_set: bool,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
     /// The warnings of the place that put the image in ([`start_placed`]), which show once the trace ends.
@@ -168,6 +171,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         from_panel,
         asked,
         enlarge,
+        enlarge_set: false,
         hidden: false,
         placed: vec![],
         done,
@@ -259,8 +263,23 @@ pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on
     }
     // The warnings of the place show once the new trace ends, beside its notes, and not when the one before it stops.
     let mut runs = app.trace_runs.running.iter_mut().rev().filter(|r| r.doc == doc && r.target == target);
-    if let (Some(new), Some(before)) = (runs.next(), runs.next()) {
-        new.placed = std::mem::take(&mut before.placed);
+    if let Some(new) = runs.next() {
+        new.enlarge_set = true;
+        if let Some(before) = runs.next() {
+            new.placed = std::mem::take(&mut before.placed);
+        }
+    }
+}
+
+/// The person chose a preset or AI Enlarge in the Image Trace panel, for `object` (its document and id): the panel keeps
+/// that when a trace of it that runs now is done. With `shared`, the choice is for every picture that is not traced yet.
+pub(crate) fn keep_enlarge_of_panel(app: &mut VectorcraftApp, object: Option<(u64, NodeId)>, shared: bool) {
+    let documents = app.session.documents();
+    for r in &mut app.trace_runs.running {
+        let node = || documents.iter().find(|st| st.uid == r.doc).and_then(|st| st.doc.node(r.target));
+        if object == Some((r.doc, r.target)) || (shared && node().is_some_and(|n| !crate::panels::image_trace::is_trace(n))) {
+            r.enlarge_set = false;
+        }
     }
 }
 
@@ -383,7 +402,12 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     }
     traced.hand_in(&mut app.session);
     match app.run(run.command(), run.params().clone()) {
-        Ok(_) if r.from_panel => crate::panels::image_trace::traced(app),
+        Ok(_) if r.from_panel => {
+            if r.enlarge_set {
+                crate::panels::image_trace::enlarge_was_set(app, r.doc, r.target, r.enlarge);
+            }
+            crate::panels::image_trace::traced(app);
+        }
         Ok(_) => {}
         Err(e) => app.status(format!("Image Trace failed: {e}")),
     }

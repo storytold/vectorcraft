@@ -1,16 +1,31 @@
-use super::exporter::{OWN_COLORS, UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
+use super::exporter::{
+    OWN_COLORS, UNCONVERTED, UNCONVERTED_NO_MEMORY, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf,
+};
+use super::paint::process_ink;
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Standard, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 use vectorcraft_doc::NodeExtras;
 
-use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
+use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
 
-/// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
-fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
+/// The warning for an image whose spot plates don't decode, are larger than an image is written or
+/// are more than a DeviceN color space has inks for.
+const PLATES_IN_PROCESS: &str =
+    "the spot plates of an image that can't be read, are too large or don't share a DeviceN color space are written in process colors";
+
+/// The warning for an image with spot plates in a file that holds none of them for it.
+const PLATES_LEFT_OUT: &str = "the spot plates of images are written in their composite colors in PDF/A files, in files whose colors are RGB and in images with a color profile of their own";
+
+/// The warning for an image with spot plates that is written with its opacity mask as its alpha.
+const PLATES_MASKED: &str = "the spot plates of an image written with its opacity mask as its alpha are written in process colors";
+
+/// The byte count of `samples` color channels of `pixels` pixels, within
+/// [`crate::images::max_color_bytes`].
+pub(super) fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
-    (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
+    (u64::try_from(bytes).ok()? <= crate::images::max_color_bytes()).then_some(bytes)
 }
 
 /// What an exporter made an image from. The keys and names in it are kept apart from each other,
@@ -32,8 +47,13 @@ pub(super) struct ImageKey {
 enum ImageSource {
     /// An image in its own colors, by its key among the document's images.
     Placed(String),
-    /// Image `key` colorized with a paint ([`Exporter::colorized_image`]).
-    Colorized { key: String, paint: String, overprint: bool, opaque: bool, preserved_stencil: bool, ink_colors: bool },
+    /// An opacity mask does not count towards visible RGB image conversion warnings.
+    OpacityMask(String),
+    /// A PSD's process base (None) or a named plate, at its exported pixel dimensions.
+    Psd { key: String, plate: Option<String>, width: u32, height: u32 },
+    /// Image `key` colorized with a paint ([`Exporter::colorized_image`]), a spot swatch named for a
+    /// process plate in its own color with `as_shown`.
+    Colorized { key: String, paint: String, overprint: bool, opaque: bool, preserved_stencil: bool, ink_colors: bool, as_shown: bool },
     /// Image `key`, shown as `shown`, with the alpha of the image `mask` ([`Exporter::masked_image`]).
     Masked { key: String, shown: String, mask: String, clip: bool },
     /// A font's bitmap glyph, by a hash of its image file.
@@ -49,7 +69,11 @@ impl ImageKey {
     /// The key of the image among the document's images, `None` for a font's glyph.
     pub(super) fn document_key(&self) -> Option<&str> {
         match &self.source {
-            ImageSource::Placed(key) | ImageSource::Colorized { key, .. } | ImageSource::Masked { key, .. } => Some(key),
+            ImageSource::OpacityMask(key)
+            | ImageSource::Psd { key, .. }
+            | ImageSource::Placed(key)
+            | ImageSource::Colorized { key, .. }
+            | ImageSource::Masked { key, .. } => Some(key),
             ImageSource::Glyph(_) => None,
         }
     }
@@ -57,7 +81,9 @@ impl ImageKey {
 
 /// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
 /// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
-/// they have one.
+/// they have one. Also the plates of an image with spot inks ([`Exporter::separated_image`]) and a
+/// gradient's pixels in the inks it prints ([`tints_image`]) or in the process inks it puts down
+/// ([`process_image`]).
 #[derive(Clone, Hash)]
 struct Tinted {
     color: Arc<Vec<u8>>,
@@ -98,6 +124,41 @@ impl CustomImage for Tinted {
     }
 }
 
+/// Which of the process inks pixels of CMYK ink amounts `inks` put down where `alpha` shows them.
+pub(super) fn printed_inks(inks: &[u8], alpha: &[u8]) -> [bool; 4] {
+    let mut used = [false; 4];
+    for (pixel, _) in inks.as_chunks::<4>().0.iter().zip(alpha).filter(|(_, a)| **a > 0) {
+        for (used, ink) in used.iter_mut().zip(pixel) {
+            *used |= *ink > 0;
+        }
+    }
+    used
+}
+
+/// An image of `width` × `height` pixels of CMYK ink amounts `inks` in a DeviceN space of the `used`
+/// process inks, with `alpha` as its soft mask when some pixel isn't opaque. The plates of the other
+/// inks keep what is below it where it overprints (ISO 32000-1, 8.6.7). `None` without a used ink, and
+/// when the buffers don't hold that many pixels.
+pub(super) fn process_image(inks: &[u8], used: [bool; 4], alpha: Vec<u8>, (width, height): (u32, u32), interpolate: bool) -> Option<Image> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || inks.len() as u64 != pixels * 4 || alpha.len() as u64 != pixels {
+        return None;
+    }
+    let colorants = Process::ALL.into_iter().zip(used).filter(|(_, used)| *used).map(|(ink, _)| Colorant::Process(ink));
+    let space = DeviceNSpace::new(colorants)?;
+    let tints = inks.as_chunks::<4>().0.iter().flat_map(|pixel| pixel.iter().zip(used).filter(|(_, used)| *used).map(|(ink, _)| *ink)).collect();
+    tints_image(space, tints, alpha, (width, height), interpolate)
+}
+
+/// An image of `width` × `height` pixels in the inks of `space`: `tints` holds a byte for each ink of
+/// each pixel, and `alpha` a byte for each pixel, which is its soft mask when some pixel isn't
+/// opaque. `None` when they hold another number of bytes.
+pub(super) fn tints_image(space: DeviceNSpace, tints: Vec<u8>, alpha: Vec<u8>, (width, height): (u32, u32), interpolate: bool) -> Option<Image> {
+    let alpha = alpha.iter().any(|a| *a < 255).then(|| Arc::new(alpha));
+    let image = Tinted { color: Arc::new(tints), alpha, width, height, space: ImageColorspace::DeviceN, device_n: Some(space) };
+    Image::from_custom(image, interpolate).ok()
+}
+
 impl Exporter<'_> {
     /// Can the file not hold the overprint of an image colorized with `paint`? A PDF/A file has no
     /// DeviceN space ([`Self::colorized_image`]), so an image in a spot, gray or CMYK color sets
@@ -118,13 +179,15 @@ impl Exporter<'_> {
     /// Image `im` colorized with `paint` ([`vectorcraft_doc::NodeExtras::colorize`]): every pixel
     /// in the paint's color, with the image's coverage ([`vectorcraft_doc::ImageBlob::coverage`])
     /// as its soft mask, so white pixels are transparent. A spot color is written as its tint of
-    /// that ink (a DeviceN space of the one ink, which lists its Separation space), Registration in
-    /// every process ink and every spot ink of the document, other colors in gray, RGB or CMYK as
-    /// the Output settings write them. The coverage is resampled as the Compression settings ask
-    /// ([`crate::images::coverage_sized`]). `None` when the paint isn't a solid color, the image is
-    /// missing or left out, its pixels can't be decoded, or its color channel exceeds
-    /// [`vectorcraft_doc::MAX_RASTER_ALLOC`]; cached by key and paint (and size when images are
-    /// resampled), image rejections too.
+    /// that ink (a DeviceN space of the one ink, which lists its Separation space; one named for a
+    /// process plate is that process ink, or the swatch's own color in process inks where the file
+    /// keeps the colors shown), Registration in every process ink and every spot ink of the document
+    /// (the process inks alone, with a warning, when those are more than a DeviceN space of the file
+    /// holds), other colors in gray, RGB or CMYK as the Output settings write them. The coverage is
+    /// resampled as the Compression settings ask ([`crate::images::coverage_sized`]). `None` when the
+    /// paint isn't a solid color, the image is missing or left out, its pixels can't be decoded, or
+    /// its color channel exceeds [`vectorcraft_doc::MAX_RASTER_ALLOC`]; cached by key and paint (and
+    /// size when images are resampled), image rejections too.
     /// With `interpolate` (and the export's own setting), viewers may smooth it, unless every
     /// pixel is covered or not ([`vectorcraft_doc::bilevel_coverage`]). With `overprint`
     /// a gray or CMYK color is written as a DeviceN space of the process inks it holds, so the plates it
@@ -151,7 +214,12 @@ impl Exporter<'_> {
         let interpolate = interpolate && self.interpolate;
         // Opacity mask art keeps its own colors, so it doesn't share the image of the page's art.
         let ink_colors = self.ink_colors;
-        let source = ImageSource::Colorized { key: im.key.clone(), paint: format!("{paint:?}"), overprint, opaque, preserved_stencil, ink_colors };
+        // The process ink of a spot swatch named for a process plate, whose color the art keeps where
+        // the file has the colors shown.
+        let plate = swatch.as_deref().and_then(process_ink);
+        let as_shown = plate.is_some() && self.shown_colors;
+        let source =
+            ImageSource::Colorized { key: im.key.clone(), paint: format!("{paint:?}"), overprint, opaque, preserved_stencil, ink_colors, as_shown };
         let cache = self.image_key(source, size, interpolate);
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
@@ -183,26 +251,35 @@ impl Exporter<'_> {
         let interpolate = interpolate && (!binary_stencil || !vectorcraft_doc::bilevel_coverage(cover.iter().copied()));
         let n = cover.len();
         let registration = !self.plain_rgb && swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
-        let inks: Vec<(String, [f32; 4])> = if registration {
-            let spots: Vec<String> = doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.clone()).collect();
-            spots.iter().filter_map(|name| self.spot_ink(name)).collect()
+        let named: Vec<&str> = if registration {
+            // A spot ink named for a process plate prints on that plate, which the space has already.
+            doc.swatches_iter().filter(|w| w.spot && process_ink(&w.name).is_none()).map(|w| w.name.as_str()).collect()
         } else {
-            swatch.as_deref().and_then(|name| self.spot_ink(name)).into_iter().collect()
+            swatch.as_deref().into_iter().collect()
         };
+        let (used, inks): (Vec<&str>, Vec<(String, [f32; 4])>) = named.iter().filter_map(|name| Some((*name, self.spot_ink(name)?))).unzip();
         let pdf_a = self.out.standard == Standard::PdfA2b;
-        let direct_tints = registration || (!inks.is_empty() && !pdf_a);
-        if pdf_a && !inks.is_empty() {
+        let spot = !inks.is_empty();
+        let direct_tints = registration || (spot && !pdf_a && !as_shown);
+        if pdf_a && spot {
             self.warn("images colored with a spot color are written in process colors in PDF/A files, without the spot ink");
+        }
+        let too_many = registration && Process::ALL.len() + inks.len() > self.most_colorants;
+        if too_many && !pdf_a {
+            self.warn("images colored with Registration are written without the spot inks, which are too many for a DeviceN color space");
         }
         let spot_colorants =
             inks.into_iter().map(|(name, full)| Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) });
-        let device_n = if pdf_a {
+        let device_n = if pdf_a || too_many || as_shown {
             None
         } else if registration {
             DeviceNSpace::new(Process::ALL.into_iter().map(Colorant::Process).chain(spot_colorants))
+        } else if let Some(plate) = plate.filter(|_| spot) {
+            DeviceNSpace::new([Colorant::Process(plate)])
         } else {
             DeviceNSpace::new(spot_colorants)
         };
+        let used = if device_n.is_some() { used } else { vec![] };
         let (samples, space, device_n) = match &device_n {
             Some(d) if registration => (vec![q(*tint); d.colorants().len()], ImageColorspace::DeviceN, Some(d.clone())),
             Some(d) => (vec![q(*tint)], ImageColorspace::DeviceN, Some(d.clone())),
@@ -269,9 +346,220 @@ impl Exporter<'_> {
             (samples.repeat(n), Some(Arc::new(cover)))
         };
         let img = Image::from_custom(Tinted { color: Arc::new(color), alpha, width, height, space, device_n }, interpolate).ok();
+        if img.is_some() {
+            used.iter().for_each(|name| self.note_long_ink(name));
+        }
         self.images.insert(cache, img.clone());
         img
     }
+
+    /// Whether the art being drawn shows on the page itself: it is in no opacity mask and isn't art
+    /// that shows nothing ([`Self::unseen_art`]).
+    fn draws_visibly(&self) -> bool {
+        self.image_left_out.is_none() && !self.unseen_art
+    }
+
+    /// Whether the document has a spot swatch named `name`.
+    fn has_spot_swatch(&self, name: &str) -> bool {
+        self.doc.swatch(name).is_some_and(|w| w.spot)
+    }
+
+    /// Whether `blob` has a spot plate with a spot swatch of its name, outside a print job in sRGB
+    /// ([`Self::plain_rgb`]).
+    fn has_spot_plates(&self, blob: &vectorcraft_doc::ImageBlob) -> bool {
+        !self.plain_rgb && blob.is_separated() && blob.spot_plates().iter().any(|(name, _)| self.has_spot_swatch(name))
+    }
+
+    /// Whether one of those plates of `blob` has ink, or the plates can't be read.
+    fn has_spot_ink(&self, blob: &vectorcraft_doc::ImageBlob) -> bool {
+        let inked = |p: &vectorcraft_doc::separated::InkPlate| self.has_spot_swatch(&p.name) && p.data.iter().any(|v| *v > 0);
+        self.has_spot_plates(blob) && blob.separated().is_none_or(|image| image.spots().any(inked))
+    }
+
+    /// Image `blob` placed `size` points wide and high in a DeviceN space of its process inks and its
+    /// spot inks, when it holds a spot plate ([`vectorcraft_doc::separated`]) that has ink and a
+    /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
+    /// other images and where the file can't hold the plates (its colors are RGB, it is a PDF/A file,
+    /// it converts inks from the image's own profile, its plates are too large, or the inks don't
+    /// share a DeviceN space): those are written in their composite colors, with a warning except in
+    /// a print job in sRGB ([`Self::plain_rgb`]), where every spot ink is. Also `None` for an image
+    /// with the spot channels of a PSD, which [`Self::psd_plates`] writes, with its own warnings.
+    fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
+        if blob.is_psd_separated() || !self.has_spot_plates(blob) {
+            return None;
+        }
+        let out = self.out.clone();
+        if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
+            // The plates are not decoded, so ones without ink warn too.
+            self.warn(PLATES_LEFT_OUT);
+            return None;
+        }
+        let plates = blob.try_separated();
+        self.lacks_inks |= plates.is_err() && self.draws_visibly();
+        let Ok(Some(image)) = plates else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
+        let mut kept: Vec<(&vectorcraft_doc::separated::InkPlate, Colorant)> = vec![];
+        for plate in image.spots().filter(|p| p.data.iter().any(|v| *v > 0)) {
+            if let Some((name, full)) = self.spot_ink(&plate.name) {
+                kept.push((plate, Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) }));
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let plates: Vec<_> = kept.iter().map(|(plate, _)| *plate).collect();
+        let Some((width, height, inks, spots)) = crate::images::plates_sized(&image, &plates, size, self.compression) else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
+        let inks = match out.cmyk_pixels().map(|p| p.convert(&inks)) {
+            None => inks,
+            Some((inks, ImageColorspace::Cmyk)) => inks,
+            Some(_) => {
+                self.warn(PLATES_LEFT_OUT);
+                return None;
+            }
+        };
+        let inks = inks.as_chunks::<4>().0;
+        let process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|px| px[i] > 0)).collect();
+        let colorants = process.iter().map(|&i| Colorant::Process(Process::ALL[i])).chain(kept.into_iter().map(|(_, ink)| ink));
+        let Some(device_n) = DeviceNSpace::new(colorants) else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
+        let Some(len) = tinted_color_len(device_n.colorants().len(), inks.len()) else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
+        let mut color = Vec::with_capacity(len);
+        for (i, px) in inks.iter().enumerate() {
+            color.extend(process.iter().map(|&ink| px[ink]).chain(spots.iter().map(|plate| plate[i])));
+        }
+        let space = ImageColorspace::DeviceN;
+        Image::from_custom(Tinted { color: Arc::new(color), alpha: None, width, height, space, device_n: Some(device_n) }, interpolate).ok()
+    }
+
+    /// An opaque PSD first knocks out the art below with its process image. Its named inks
+    /// overprint that base regardless of the document's overprint setting. Keeping one
+    /// colorant per spot image also lets the PDF importer recover the original spot inks.
+    pub(super) fn psd_plates(&mut self, s: &mut Surface, im: &vectorcraft_doc::ImageObject, extras: &NodeExtras) -> bool {
+        // A luminosity mask uses the composite's brightness and has no inks to overprint.
+        if self.image_left_out.is_some() {
+            return false;
+        }
+        let Some(blob) = self.doc.image_blob(im).filter(|b| b.is_psd_separated()) else {
+            return false;
+        };
+        if self.left_out.contains(&im.key) {
+            return false;
+        }
+        let plates = blob.try_separated();
+        self.lacks_inks |= plates.is_err() && self.draws_visibly();
+        let Ok(Some(separated)) = plates else {
+            self.warn("the PSD spot plates could not be read and were left out");
+            return false;
+        };
+        let source_size = (separated.width, separated.height);
+        let c = self.compression;
+        let (width, height) = crate::images::psd_grid(c, source_size, self.image_size(im));
+        let mut colors = Vec::with_capacity(separated.plates.len());
+        for plate in separated.spots() {
+            if let Some((name, [c, m, y, k])) = self.spot_ink(&plate.name) {
+                colors.push((plate, Colorant::Spot { name, alternate: cmyk::Color::new_f32(c, m, y, k) }));
+            }
+        }
+        let converts = colors.len() != separated.spots().count();
+        if converts {
+            self.warn("a PSD plate without a matching spot swatch was converted to process inks");
+        }
+        let interpolate = self.interpolate && !extras.pixelated;
+        let plate_key = |plate, interpolate: bool| ImageKey {
+            source: ImageSource::Psd { key: im.key.clone(), plate, width, height },
+            size: None,
+            pixelated: !interpolate,
+            inks: InkReading::default(),
+        };
+        let key = plate_key(None, interpolate);
+        let out = &self.out;
+        let doc = self.doc;
+        let intent = self.intent;
+        let mut invalid_profile = false;
+        let base = self
+            .images
+            .entry(key)
+            .or_insert_with(|| {
+                let own = |ink: &str| colors.iter().any(|(plate, _)| plate.name == ink);
+                let icc = blob.cmyk_icc_profile();
+                let differs = icc.as_deref().filter(|icc| !out.source().has_cmyk_icc(icc));
+                let embedded = differs.and_then(|icc| out.source().with_cmyk_icc(icc).ok());
+                invalid_profile = differs.is_some() && embedded.is_none();
+                let equivalent = |p: &vectorcraft_doc::separated::InkPlate| {
+                    let swatch = doc.swatch(&p.name).and_then(|w| w.paint.color());
+                    if let Some(space) = embedded.as_ref().filter(|_| separated.has_psd_equivalents()) {
+                        swatch
+                            .map_or_else(|| separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source().inks_in(space, &color, intent))
+                    } else {
+                        swatch.map_or(separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source_cmyk(&color, intent))
+                    }
+                };
+                let inks = separated.process_inks(&own, &equivalent);
+                let samples = crate::images::psd_process_sized(inks, c, (width, height))?;
+                // Profile conversion can change the ink endpoints without changing their hard edges.
+                let interpolate = interpolate && !vectorcraft_doc::bilevel_coverage(samples.iter().copied());
+                // Existing documents kept fallback values in the document's CMYK space.
+                let source_profile = icc.as_deref().filter(|_| !invalid_profile && separated.has_psd_equivalents());
+                let convert = source_profile.and_then(|icc| out.psd_cmyk_pixels(embedded.as_ref().unwrap_or_else(|| out.source()), icc));
+                let transform = if source_profile.is_some() { convert.as_deref() } else { out.cmyk_pixels() };
+                let (samples, space) = match transform {
+                    Some(convert) => convert.convert(&samples),
+                    None => (samples, ImageColorspace::Cmyk),
+                };
+                let tag = if transform.is_none() && !invalid_profile { out.psd_cmyk_tag(icc.as_deref()) } else { None };
+                crate::images::lossless(samples, None, space, width, height, interpolate, tag)
+            })
+            .clone();
+        if invalid_profile {
+            self.warn("the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space");
+        }
+        let Some(base) = base else {
+            self.warn("the PSD spot plates could not be exported");
+            return false;
+        };
+        let mut images = Vec::with_capacity(colors.len());
+        for (plate, colorant) in colors {
+            let interpolate = interpolate && !vectorcraft_doc::bilevel_coverage(plate.data.iter().copied());
+            let cache = plate_key(Some(plate.name.clone()), interpolate);
+            let img = self.images.entry(cache).or_insert_with(move || {
+                let samples = crate::images::psd_plate_sized(plate.data.clone(), source_size, c, (width, height))?;
+                Image::from_custom(
+                    Tinted {
+                        color: Arc::new(samples),
+                        alpha: None,
+                        width,
+                        height,
+                        space: ImageColorspace::DeviceN,
+                        device_n: DeviceNSpace::new([colorant]),
+                    },
+                    interpolate,
+                )
+                .ok()
+            });
+            let Some(img) = img.clone() else {
+                self.warn("the PSD spot plates could not be exported");
+                return false;
+            };
+            images.push(img);
+        }
+        self.image(s, im, Some(base), extras);
+        for img in images {
+            self.overprinted = true;
+            crate::forms::form(s, crate::forms::Mark::Overprint, |s| self.image(s, im, Some(img), extras));
+        }
+        true
+    }
+
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
     /// cached by key (and size when images are resampled). The image object's `extras` say how its
@@ -280,8 +568,10 @@ impl Exporter<'_> {
     /// says. `None`, with [`UNDECODED`] among the warnings, for an image that is missing, can't be
     /// decoded or is in [`Self::left_out`]; `None`, with [`UNCONVERTED`], for one whose colors the
     /// Output settings convert but that can only be written in its own
-    /// ([`crate::images::Recoded::unconverted`]); a print job in sRGB ([`Self::plain_rgb`]) writes
-    /// that one as it is, with [`OWN_COLORS`]. An image of more pixels than are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// ([`crate::images::Recoded::unconverted`]), or [`UNCONVERTED_NO_MEMORY`] for one whose inks
+    /// there isn't enough memory for; a print job in sRGB ([`Self::plain_rgb`]) writes that one as it
+    /// is, with [`OWN_COLORS`]. An image of more pixels than are written
+    /// ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
     /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
     /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
     /// recoded or decoded to be written as it is ([`embed_or_refusal`]); neither a too large nor a
@@ -291,25 +581,40 @@ impl Exporter<'_> {
         let c = self.compression;
         let interpolate = !extras.pixelated && self.interpolate;
         let inks = self.ink_reading(extras);
-        let cache = ImageKey { inks, ..self.image_key(ImageSource::Placed(key.to_string()), size, interpolate) };
+        let source = if self.image_left_out.is_some() && self.convert && self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            ImageSource::OpacityMask(key.to_string())
+        } else {
+            ImageSource::Placed(key.to_string())
+        };
+        let cache = ImageKey { inks, ..self.image_key(source, size, interpolate) };
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
         }
         let doc = self.doc;
+        let blob = doc.image_blob(im).filter(|_| !self.left_out.contains(key));
+        if let Some(img) = blob.and_then(|blob| self.separated_image(blob, size, interpolate)) {
+            self.images.insert(cache, Some(img.clone()));
+            return Some(img);
+        }
         let out = self.out.clone();
         let profiles = out.source_profiles();
         let then = out.converts_tagged_pixels().then_some(&*out);
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
-        let mut unconverted = false;
+        // The warning for an image left out because its colors weren't converted.
+        let mut unconverted = None;
+        let mut no_memory = false;
         let mut budget_refused = None;
         let mut oversize = None;
         let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
             let cmyk_image = blob.is_cmyk();
             // RGB images of a CMYK document go to CMYK only with a CMYK destination; grey ones stay
             // grey ([`crate::images::recode`]).
-            let rgb_in_cmyk =
-                !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
+            let rgb_in_cmyk = !cmyk_image
+                && self.convert
+                && self.image_left_out.is_none()
+                && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
+                && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
                 out.recode_cmyk_image(blob, size, c, interpolate, None, inks)
@@ -323,6 +628,7 @@ impl Exporter<'_> {
                     crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
                 )
             };
+            no_memory = r.no_memory;
             budget_refused = r.budget_refused;
             oversize = r.oversize;
             let keep_original = budget_refused.is_none() && oversize.is_none();
@@ -338,17 +644,18 @@ impl Exporter<'_> {
                 }
             };
             if left_unconverted {
-                let own = keep_original.then(|| original(profiles)).flatten();
+                let own = (keep_original && (self.plain_rgb || !r.no_memory)).then(|| original(profiles)).flatten();
                 // A print job in sRGB draws the image in its own colors.
-                if self.plain_rgb {
-                    for w in [Some(OWN_COLORS), embed_warning].into_iter().flatten().filter(|_| own.is_some()) {
+                if self.plain_rgb && own.is_some() {
+                    for w in [Some(OWN_COLORS), embed_warning].into_iter().flatten() {
                         self.warn(w);
                     }
                     return own;
                 }
                 // The source image would be written in its own colors: it is left out, with a
-                // warning that names the conversion when it could have been written.
-                unconverted = own.is_some();
+                // warning that names the memory it lacked, or the conversion when it could have
+                // been written.
+                unconverted = if r.no_memory { Some(UNCONVERTED_NO_MEMORY) } else { own.is_some().then_some(UNCONVERTED) };
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
@@ -367,14 +674,18 @@ impl Exporter<'_> {
         });
         if let Some(source) = budget_refused {
             self.warn(over_budget(source));
-        } else if unconverted {
-            self.warn(UNCONVERTED);
+        } else if let Some(warning) = unconverted {
+            self.warn(warning);
         } else if let Some(source) = oversize {
             self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {
             self.warn(UNDECODED);
         }
-        self.images.insert(cache, img.clone());
+        self.lacks_inks |= no_memory && self.draws_visibly();
+        // Not cached without its inks until that is noted for the page.
+        if !no_memory || self.draws_visibly() {
+            self.images.insert(cache, img.clone());
+        }
         img
     }
 
@@ -441,6 +752,7 @@ impl Exporter<'_> {
             Some(b) if shown.key != im.key && !b.is_cmyk() => (doc.image_blob(im), Some(b)),
             b => (b, None),
         };
+        let mut shown_instead = false;
         let img = source.filter(|b| b.is_cmyk()).and_then(|blob| {
             let mut alpha = crate::images::mask_alpha(doc.image_blob(mi)?, im.width, im.height, m.clip)?;
             if let Some(hidden) = hidden {
@@ -449,13 +761,33 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
+            let shows = alpha.iter().any(|a| *a > 0);
             let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), inks);
-            for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
-                self.warn(w);
+            // The shown RGB pixels are used instead of the inks. Without a color mask the image is
+            // loaded again by itself, which reports the memory it lacks.
+            shown_instead = shows && hidden.is_some() && (r.no_memory || r.warning == Some(CMYK_KEPT_NO_MEMORY));
+            if r.image.is_some() {
+                let plates = self.has_spot_ink(blob).then_some(PLATES_MASKED);
+                for w in [r.warning, r.note, plates].into_iter().flatten() {
+                    self.warn(w);
+                }
             }
             let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));
             r.image.map(|i| (i, written))
         });
+        if shown_instead {
+            // A colorized image is drawn from the shown pixels anyway.
+            let colorized = matches!(extras.colorize.as_deref(), Some(Paint::Solid { .. })) && hidden.is_some_and(|b| b.takes_colorize());
+            if !colorized {
+                self.lacks_inks |= self.draws_visibly();
+                self.warn(CMYK_SHOWN_NO_MEMORY);
+            }
+            // Not cached until reported for the page: another object can show the image there in its
+            // own colors.
+            if colorized || !self.draws_visibly() {
+                return None;
+            }
+        }
         if retain_alpha && let Some((_, a)) = &img {
             self.mask_alphas.insert(cache.clone(), a.clone());
         }
@@ -494,20 +826,20 @@ impl Exporter<'_> {
     /// else as it is loaded ([`Self::load_image`]).
     pub(super) fn image(&mut self, s: &mut Surface, im: &vectorcraft_doc::ImageObject, img: Option<Image>, extras: &NodeExtras) {
         // An image placed or sized beyond [`MAX_COORD`] is left out.
-        if !writable(s, im.xf, Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into())) {
-            if self.image_left_out.is_some() {
-                self.image_left_out = Some(true);
+        let pixels = Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into());
+        let placed = im.xf.transform_rect_bbox(pixels);
+        if !writable(s, im.xf, pixels) {
+            if self.left_out_of_mask(s, placed) {
                 self.warn(UNWRITABLE_IMAGE);
             }
             return;
         }
         let Some(img) = img.or_else(|| self.load_image(im, self.image_size(im), extras)) else {
-            self.image_left_out = self.image_left_out.map(|_| true);
+            self.left_out_of_mask(s, placed);
             return;
         };
         let Some(size) = Size::from_wh(im.width.max(1) as f32, im.height.max(1) as f32) else {
-            if self.image_left_out.is_some() {
-                self.image_left_out = Some(true);
+            if self.left_out_of_mask(s, placed) {
                 self.warn(UNWRITABLE_IMAGE);
             }
             return;
@@ -787,6 +1119,7 @@ mod tests {
                 opaque: false,
                 preserved_stencil: false,
                 ink_colors: exporter.ink_colors,
+                as_shown: false,
             };
             let cache = exporter.image_key(source, (1.0, 1.0), true);
             assert!(matches!(exporter.images.get(&cache), Some(None)), "rejection for {key} was not cached");

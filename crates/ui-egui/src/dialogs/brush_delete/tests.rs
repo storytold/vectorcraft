@@ -4,11 +4,9 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::VectorcraftApp;
 
-/// An app with a window context for the dialog host and no document.
-pub(in crate::dialogs) fn app() -> VectorcraftApp {
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-}
+include!("../../tests/support/dialogs/brush_delete/tests.rs");
 
 /// Writes a native file for the test to revert to.
 pub(in crate::dialogs) fn save_for_revert(app: &mut VectorcraftApp, tag: &str) -> std::path::PathBuf {
@@ -17,6 +15,11 @@ pub(in crate::dialogs) fn save_for_revert(app: &mut VectorcraftApp, tag: &str) -
     app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
     app.run("file.saveAs", json!({"path": file.to_string_lossy()})).unwrap();
     file
+}
+
+/// The module's `pump`, on the interface's own app.
+fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    super::pump(app, ctx);
 }
 
 /// Answers the open question `D` the way its button does (`Some(choice)`: the button of that choice,

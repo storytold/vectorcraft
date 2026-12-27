@@ -18,9 +18,9 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 # panels and dialogs draw in egui's built-in fonts, which lack some symbols they show (→ ▾ ● ✓);
 # `theme::install_fonts` binds their families either way.
 interface-fonts = []
-# The harness of the interface's tests (`src/testing.rs`), for `vectorcraft-ui-egui-tests`. Only
-# dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
-testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady"]
+# The harness of the interface's tests (`src/testing.rs`), for the `vectorcraft-ui-egui-tests` crates.
+# Only dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady", "vectorcraft-ui-dialogs/testing"]
 
 [dependencies]
 craft = { workspace = true, features = [
@@ -160,11 +160,13 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
 # FreeHand data built in code, for the clipboard tests.
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The counters and readers of the dialogs that moved there.
+vectorcraft-ui-dialogs = { workspace = true, features = ["testing"] }
 wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }

@@ -813,7 +813,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let host = app.dialogs().ok_or("no window")?;
     let st = app.session.active().ok_or("no document")?;
     let target = Target { document: st.uid, reverts: st.reverts, artboard };
-    let artwork = vectorcraft_render::encode::art_bounds(&st.doc);
+    let fit_bounds = [vectorcraft_render::encode::output_bounds(&st.doc), st.selected_art_bounds()];
     value.seed_globals(&app.session.prefs);
     value.reference = app.ui.transform_panel.reference_point;
     let fills = fill_colors_for_mode(st.doc.color_mode);
@@ -827,7 +827,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
         origin: app.ruler_origin(),
         presets: artboard_presets(app),
         fills,
-        fit_bounds: [artwork, app.selection_bounds()],
+        fit_bounds,
     };
     host.with(|h| h.open(ArtboardOptionsDialog::new(target, value, setup)));
     Ok(json!({ "dialog": KIND }))
@@ -1066,26 +1066,7 @@ mod tests {
     use super::*;
     use vectorcraft_engine::Session;
 
-    /// An app with one 200 × 150 artboard on a window with a dialog host.
-    fn app() -> VectorcraftApp {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 200, "height": 150})).unwrap();
-        app
-    }
-
-    fn id() -> DialogId {
-        dialog_id(KIND)
-    }
-
-    fn is_open(app: &VectorcraftApp) -> bool {
-        app.dialogs().unwrap().with(|h| h.get::<ArtboardOptionsDialog>().is_some())
-    }
-
-    /// Sets fields as `ui.dialog.set` does, all or none.
-    fn set(app: &VectorcraftApp, fields: &[(&str, Value)]) -> Result<(), String> {
-        let fields: Vec<(String, Value)> = fields.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
-        app.dialogs().unwrap().with(|h| h.set_json_fields(&crate::testing::ui_context(), id(), &fields))
-    }
+    include!("../tests/support/dialogs/artboard_options/tests.rs");
 
     /// Changes the value as the form's controls do (the parts no field names).
     fn edit(app: &VectorcraftApp, change: impl FnOnce(&mut ArtboardOptionsValue)) {
@@ -1111,37 +1092,8 @@ mod tests {
         app.session.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect()
     }
 
-    fn undo_len(app: &VectorcraftApp) -> usize {
-        app.session.doc().unwrap().history.undo.len()
-    }
-
     fn actual_value(panel: &crate::tests::panel_harness::Panel) -> ArtboardOptionsValue {
         panel.app().dialogs().unwrap().with(|host| host.get::<ArtboardOptionsDialog>().unwrap().value.clone())
-    }
-
-    #[test]
-    fn fractional_artboard_lengths_show_their_full_unit_suffix() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-
-        let mut app = app();
-        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(1100.0, 1100.0));
-        open(&mut panel.app()).unwrap();
-        set(&panel.app(), &[("x", json!(1234.5678)), ("y", json!(567.8901))]).unwrap();
-        panel.frame();
-        panel.frame();
-        let shapes = panel.clipped_shapes();
-        for label in ["Width:", "Height:", "X:", "Y:"] {
-            let value = panel.value_role(label, Role::SPIN_BUTTON).unwrap();
-            assert!(value.ends_with("mm"), "{label}: {value}");
-            let whole = shapes.iter().any(|(clip, shape)| match shape {
-                egui::Shape::Text(text) if text.galley.text() == value.as_str() => clip.expand(0.5).contains_rect(text.visual_bounding_rect()),
-                _ => false,
-            });
-            assert!(whole, "the full {label} value {value} fits its visible field");
-        }
     }
 
     #[test]
@@ -1194,55 +1146,6 @@ mod tests {
             }
             panel.app().run("edit.undo", json!({})).unwrap();
             assert_eq!(panel.app().session.active().unwrap().doc, document);
-        }
-    }
-
-    #[test]
-    fn accepted_width_and_pixel_aspect_commit_before_ok_and_cancel_remains_safe() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-        use egui::{Key, Modifiers};
-
-        for (label, typed, blur, cancel) in [
-            ("Width:", "300", true, false),
-            ("Width:", "300", false, false),
-            ("Width:", "300", true, true),
-            ("Video Ruler Pixel Aspect Ratio:", "1.75", true, false),
-        ] {
-            let app = app();
-            let document = app.session.active().unwrap().doc.clone();
-            let undo = undo_len(&app);
-            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-            panel.room(egui::vec2(1100.0, 1100.0));
-            open(&mut panel.app()).unwrap();
-            panel.frame();
-            panel.click_role(label, Role::SPIN_BUTTON);
-            panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text(&crate::tests::regional_text(typed));
-            if blur {
-                panel.key(Key::Tab, Modifiers::NONE);
-            }
-            panel.click(if cancel { "Cancel" } else { "OK" });
-            panel.frame();
-            assert!(!is_open(&panel.app()));
-            if cancel {
-                assert_eq!(panel.app().session.active().unwrap().doc, document);
-                assert_eq!(undo_len(&panel.app()), undo);
-            } else {
-                {
-                    let app = panel.app();
-                    let artboard = &app.session.active().unwrap().doc.artboards[0];
-                    if label == "Width:" {
-                        assert_eq!(artboard.rect.width(), 300.0, "OK receives a focused field's accepted value in the same pass");
-                        assert_eq!(artboard.rect.height(), 150.0);
-                    } else {
-                        assert_eq!(artboard.video_ruler_pixel_aspect_ratio, 1.75);
-                    }
-                    assert_eq!(undo_len(&app), undo + 1);
-                }
-                panel.app().run("edit.undo", json!({})).unwrap();
-                assert_eq!(panel.app().session.active().unwrap().doc, document);
-            }
         }
     }
 
@@ -1835,6 +1738,22 @@ mod tests {
         assert_eq!(moved, 300.0, "the art stays");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(*app.session.doc().unwrap().doc, *before);
+    }
+
+    /// Fit to Artwork Bounds and Fit to Selected Art in the dialog hold the brush art of a brushed stroke.
+    #[test]
+    fn the_artwork_bounds_hold_brush_art() {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap();
+        app.run("brush.apply", json!({"name": "3 pt. Round"})).unwrap();
+        app.select_tool("artboard");
+        open(&mut app).unwrap();
+        let bounds = app.dialogs().unwrap().with(|h| h.get::<ArtboardOptionsDialog>().unwrap().setup.fit_bounds);
+        let art = bounds[0].expect("the rectangle counts");
+        // The 3 pt nib paints 1.5 pt past the rectangle on each side.
+        let off = [art.x0 - 98.5, art.y0 - 98.5, art.x1 - 121.5, art.y1 - 121.5];
+        assert!(off.iter().fold(0.0, |most: f64, o| most.max(o.abs())) < 0.2, "{art:?}");
+        assert_eq!(bounds[1], Some(art), "the selected rectangle is all the art");
     }
 
     /// Without art or selection both Fit entries are off, and Cancel leaves the document.

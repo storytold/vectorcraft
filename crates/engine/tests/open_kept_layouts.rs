@@ -5,7 +5,7 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
@@ -359,4 +359,51 @@ fn opening_keeps_saved_shapes_when_rebuilding_would_copy_too_much() {
     let result = fileio::open_bytes(&mut s, "wrapping.vectorcraft", &bytes, None).unwrap();
     assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("Text Wrap")));
     assert!(type_objects(&s.doc().unwrap().doc).iter().all(|t| t.wrap.is_empty()));
+}
+
+/// The art of symbols has the limit of the layers: past it, a symbol's type keeps its saved shapes,
+/// type on the layers still wraps, and the file opens with one warning.
+#[test]
+fn opening_keeps_saved_shapes_in_a_symbol_past_the_wrap_limit() {
+    let _process = process();
+    let mut doc = Document::new(600.0, 600.0);
+    let layer = doc.layers[0].id;
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+    let mut t = TextObject::point(Point::ZERO, "word", style());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: rect.clone() };
+    let wrap_object = |path: craft_geom::PathData, doc: &mut Document| {
+        let mut shape = Node::path(doc.alloc_id(), path, Default::default());
+        shape.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+        shape
+    };
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+    let shape = wrap_object(rect.clone(), &mut doc);
+    doc.insert(Some(layer), usize::MAX, shape).unwrap();
+    let mut art = vec![];
+    t.wrap = vec![vectorcraft_doc::WrapShape { path: rect.clone(), member_ends: vec![], wrap: vectorcraft_doc::TextWrap::default() }];
+    for _ in 0..100 {
+        art.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())))));
+    }
+    let mut path = rect;
+    path.subpaths.resize(4100, path.subpaths[0].clone());
+    // Grouped with type, whose outline fonts change.
+    let mut object = wrap_object(path, &mut doc);
+    let wrap = object.extras_mut().wrap.take();
+    let label = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Label", style()))));
+    let mut object = Node::group(doc.alloc_id(), vec![Arc::new(object), Arc::new(label)]);
+    object.extras_mut().wrap = wrap;
+    art.push(Arc::new(object));
+    let art = Arc::new(Node::group(doc.alloc_id(), art));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Heavy".into(), art, dynamic: false });
+    let mut s = Session::new();
+    let bytes = vectorcraft_format::save_file(&doc);
+    let result = fileio::open_bytes(&mut s, "symbol.vectorcraft", &bytes, None).unwrap();
+    let about_wrap = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Text Wrap"));
+    assert_eq!(about_wrap.count(), 1);
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(type_objects(doc).iter().map(|t| t.wrap.len()).collect::<Vec<_>>(), [1]);
+    let heavy = &doc.symbols.iter().find(|x| x.name == "Heavy").unwrap().art;
+    let kept = heavy.children().unwrap().iter().filter(|n| matches!(&n.kind, NodeKind::Text(text) if text.wrap == t.wrap));
+    assert_eq!(kept.count(), 100);
 }
