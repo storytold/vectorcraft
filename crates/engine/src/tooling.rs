@@ -1683,9 +1683,7 @@ impl Session {
             self.shown_picks =
                 picked.map(|selection| ShownPicks { state: self.active().map(|st| (st.uid, st.revision)), selection: selection.clone() });
         }
-        if matches!(ev.kind, PointerKind::Drag | PointerKind::Up) {
-            self.drop_renumbered_press(view);
-        }
+        self.drop_renumbered_press(ev.kind, view);
         let mut acts = match shown {
             Some(shown) => self.press_tool_on(shown, ev, view),
             None => self.with_tool_cx(view, |t, cx| t.pointer(cx, ev)),
@@ -1712,11 +1710,7 @@ impl Session {
             }
             Ok(with_status(ui, settled))
         });
-        match ev.kind {
-            PointerKind::Down => self.note_pressed_art(),
-            PointerKind::Up => self.pressed_art_in = None,
-            _ => {}
-        }
+        self.note_pressed_art(ev.kind);
         let kept = if released { self.keep_cut_off_drag() } else { Ok(vec![]) };
         let r = r.and_then(|mut ui| {
             ui.extend(kept?);
@@ -3124,10 +3118,13 @@ impl Session {
     }
 
     /// Note the document the press just taken by the tool found, when the press names points or segments by
-    /// number and its drag has not begun ([`vectorcraft_tools::Tool::pressed_art`]).
-    fn note_pressed_art(&mut self) {
-        let names = !self.tool.pressed_art().is_empty();
-        self.pressed_art_in = if names { self.press_documents() } else { None };
+    /// number and its drag has not begun ([`vectorcraft_tools::Tool::pressed_art`]). The release forgets it.
+    fn note_pressed_art(&mut self, kind: PointerKind) {
+        match kind {
+            PointerKind::Down if !self.tool.pressed_art().is_empty() => self.pressed_art_in = self.press_documents(),
+            PointerKind::Down | PointerKind::Up => self.pressed_art_in = None,
+            _ => {}
+        }
     }
 
     /// The documents a press made now would find ([`PressDocuments`]).
@@ -3141,7 +3138,10 @@ impl Session {
 
     /// Before the tool moves or releases a press whose drag has not begun, drop the press if an edit from outside
     /// the tool gave the points or segments it names by number other numbers since the press.
-    fn drop_renumbered_press(&mut self, view: ViewInfo) {
+    fn drop_renumbered_press(&mut self, kind: PointerKind, view: ViewInfo) {
+        if !matches!(kind, PointerKind::Drag | PointerKind::Up) {
+            return;
+        }
         let Some(pressed) = &self.pressed_art_in else { return };
         let Some(now) = self.press_documents() else { return };
         if std::sync::Arc::ptr_eq(&pressed.shown, &now.shown) && std::sync::Arc::ptr_eq(&pressed.base, &now.base) {

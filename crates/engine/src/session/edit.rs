@@ -1699,12 +1699,9 @@ impl Session {
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
         let numbers = drag_numbers(&*self.tool, self.tool_drag, &it, &it.doc, &it.selection, &st.doc, false);
-        let ends = match numbers {
-            DragNumbers::Hold => renumbered(&it.selection, &it.doc, &st.doc),
-            DragNumbers::Moved => true,
-            // Only the drag that joined the field's interaction ends: the field's preview names no renumbered point.
-            DragNumbers::MovedUnderCaller => false,
-        } || field_changed;
+        // A drag that joined a panel field's interaction ends alone: the field's preview names no renumbered point.
+        let drag_ends_alone = numbers == DragNumbers::MovedUnderCaller;
+        let ends = numbers == DragNumbers::Moved || (!drag_ends_alone && renumbered(&it.selection, &it.doc, &st.doc)) || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         let text_place = text_place.filter(|&(frame, anchor, caret)| {
             let end = anchor.max(caret);
@@ -1718,11 +1715,8 @@ impl Session {
             self.clear_deferred_overlay_cache();
             return;
         }
-        // A drag that joined a panel field's interaction ends alone: the field keeps its preview.
-        if numbers == DragNumbers::MovedUnderCaller {
-            it.tool_joined = false;
-            self.ended_gesture = true;
-        }
+        it.tool_joined &= !drag_ends_alone;
+        self.ended_gesture |= drag_ends_alone;
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
@@ -1794,10 +1788,7 @@ impl Session {
         self.clear_deferred_overlay_cache();
         if let Some((cmd, p)) = again {
             let count = self.preview_count;
-            self.preview_again(&cmd, &p, warn_on_snap);
-            if let Some(it) = self.docs.iter_mut().find(|d| d.uid == uid).and_then(|st| st.interaction.as_mut()) {
-                it.tool_preview = tool_preview;
-            }
+            self.preview_again(&cmd, &p, warn_on_snap, tool_preview);
             // The field's gesture still holds the interaction's latest preview.
             if field {
                 self.preview_count = count;
@@ -1929,8 +1920,9 @@ impl Session {
     }
 
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
-    /// or error for that command's result.
-    fn preview_again(&mut self, cmd: &str, p: &Value, warn_on_snap: bool) {
+    /// or error for that command's result. `tool_preview`: it is a preview of the tool's drag
+    /// ([`crate::Interaction::tool_preview`]).
+    fn preview_again(&mut self, cmd: &str, p: &Value, warn_on_snap: bool, tool_preview: bool) {
         let mut draft;
         let p = if cmd == "document.editSvgSource" && p.get("source").is_some() && p.get("recorded").is_some() {
             draft = p.clone();
@@ -1948,6 +1940,9 @@ impl Session {
                 }
             }
             Err(e) => self.note_settled_warning(&e.to_string()),
+        }
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.tool_preview = tool_preview;
         }
     }
 
