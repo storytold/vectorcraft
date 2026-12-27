@@ -1435,7 +1435,7 @@ pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
 
 /// Object › Expand: replace all Repeats below the selected roots with their placed copies.
 /// Return the sampled instances that stay linked.
-pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut HashSet<NodeId>) -> Result<Vec<NodeId>> {
+pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut HashSet<NodeId>, painting: bool) -> Result<Vec<NodeId>> {
     fn gather(n: &Node, out: &mut Vec<NodeId>) {
         if pattern::is_repeat(n) {
             out.push(n.id);
@@ -1450,6 +1450,7 @@ pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut Ha
         gather(n, &mut reps);
     }
     let mut work = RepeatExpansion::new(placed);
+    work.painting = painting;
     for id in reps {
         work.replace(d, id, true)?;
     }
@@ -1663,7 +1664,7 @@ mod expansion_tests {
         let mut holder = Node::group(doc.alloc_id(), vec![Arc::new(clipping_envelope), Arc::new(art)]);
         holder.set_clips(true);
         let holder = doc.insert(doc.default_layer(), 0, holder).unwrap();
-        expand_repeats(&mut doc, &[holder], &mut HashSet::new()).unwrap();
+        expand_repeats(&mut doc, &[holder], &mut HashSet::new(), false).unwrap();
         let mut instances = 0;
         doc.node(envelope_id).unwrap().walk(&mut |node| {
             assert!(!matches!(node.kind, NodeKind::Path { .. }));

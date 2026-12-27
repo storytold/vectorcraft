@@ -30,6 +30,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 
+use super::super::expand::discard_own_paint;
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -1169,6 +1170,14 @@ pub(crate) struct Passes {
     spent: BTreeMap<(String, String), super::symbols::Spent>,
     /// The notes of art that nested too deep, each once.
     pub(crate) warnings: Vec<String>,
+    /// Whether to discard the placed documents' own paint.
+    pub(crate) discard_paint: bool,
+}
+
+impl Passes {
+    pub(crate) fn new(discard_paint: bool) -> Self {
+        Self { discard_paint, ..Self::default() }
+    }
 }
 
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
@@ -1261,6 +1270,9 @@ fn expand_copies(
         }
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        if passes.discard_paint {
+            discard_own_paint(&mut out)?;
+        }
         out.appearance.effects = out.effects_as_group();
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));

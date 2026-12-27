@@ -71,6 +71,8 @@ pub struct RepeatExpansion<'a> {
     copies_left: usize,
     symbols_left: u64,
     linked_sampled_symbols: Vec<NodeId>,
+    /// Whether the Repeats discard their own unused paint ([`crate::expand::discard_own_paint`]).
+    pub painting: bool,
 }
 
 impl<'a> RepeatExpansion<'a> {
@@ -80,6 +82,7 @@ impl<'a> RepeatExpansion<'a> {
             copies_left: vectorcraft_doc::live::MAX_GENERATED,
             symbols_left: crate::symbols::MAX_EXPAND_NODES as u64,
             linked_sampled_symbols: Vec::new(),
+            painting: false,
         }
     }
 
@@ -100,7 +103,8 @@ impl<'a> RepeatExpansion<'a> {
         let mut art = self.copies(d, &n, tracked)?;
         let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
         let clip = InstanceClip::of(d, id);
-        self.finish_copies(d, &mut art, nested, 0, &mut final_ids, clip)?;
+        let check_paint = self.painting && d.is_visible(id);
+        self.finish_copies(d, &mut art, (nested, check_paint), 0, &mut final_ids, clip)?;
         for id in tracked.values_mut().flatten() {
             *id = final_ids[id];
         }
@@ -227,11 +231,12 @@ impl<'a> RepeatExpansion<'a> {
     // nested Repeat live, including the sampled paint on its source instances.
     // `clip` is the place of `art`: sampled instances that add nothing to a clipping region
     // stay linked, since their art would add to it.
+    // `check_paint` tracks whether clipboard expansion checks paint in this visible branch.
     fn finish_copies(
         &mut self,
         d: &mut Document,
         art: &mut Node,
-        nested: bool,
+        (nested, check_paint): (bool, bool),
         depth: usize,
         final_ids: &mut HashMap<NodeId, NodeId>,
         clip: InstanceClip,
@@ -241,6 +246,7 @@ impl<'a> RepeatExpansion<'a> {
         }
         let original_id = art.id;
         let placed_depth = if clip.adds_nothing { depth } else { crate::symbols::expand_colored_instance(d, art, &mut self.symbols_left, depth)? };
+        let check_paint = check_paint && art.visible;
         if placed_depth != depth {
             // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
             mark_materialized_samples(art, self.placed);
@@ -270,13 +276,17 @@ impl<'a> RepeatExpansion<'a> {
             if !nested {
                 return Ok(());
             }
+            if check_paint {
+                // Sampled symbol art can introduce Repeats with paint their effects read.
+                crate::expand::discard_own_paint(art)?;
+            }
             *art = self.copies(d, art, &mut HashMap::new())?;
         }
         // Every child but the first has the same place.
         let (first, rest) = (clip.child(art, 0), clip.child(art, 1));
         for (i, child) in art.children_mut().into_iter().flatten().enumerate() {
             let clip = if i == 0 { first } else { rest };
-            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1, final_ids, clip)?;
+            self.finish_copies(d, Arc::make_mut(child), (nested, check_paint), placed_depth + 1, final_ids, clip)?;
         }
         Ok(())
     }
@@ -291,7 +301,7 @@ pub fn finish_copies(
     nested: bool,
     final_ids: &mut HashMap<NodeId, NodeId>,
 ) -> Result<()> {
-    work.finish_copies(d, art, nested, 0, final_ids, InstanceClip::default())
+    work.finish_copies(d, art, (nested, false), 0, final_ids, InstanceClip::default())
 }
 
 #[cfg(test)]

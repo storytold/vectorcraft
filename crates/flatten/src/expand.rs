@@ -25,6 +25,34 @@ pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&
     }
 }
 
+/// Refuse clipboard expansion when retained fills or strokes would paint different shapes in a group.
+pub fn refuse_painted(painted: bool) -> Result<()> {
+    if painted {
+        return Err(EngineError::Other("Expand: a group's own fill or stroke would paint other shapes".into()));
+    }
+    Ok(())
+}
+
+/// Clears the paint rows and the contents position of `n`.
+pub fn clear_own_paint(n: &mut Node) {
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+}
+
+/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
+/// to an image when the object is visible and a retained Outline Stroke can read a stroke row or a
+/// live-effect plug-in can read paint rows.
+pub fn discard_own_paint(n: &mut Node) -> Result<()> {
+    if n.visible && !n.appearance.items.is_empty() {
+        let effects = n.effects_as_group();
+        let outlines_stroke = n.appearance.stroke().is_some() && effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+        let plugin_reads_paint = effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some());
+        refuse_painted(outlines_stroke || plugin_reads_paint)?;
+    }
+    clear_own_paint(n);
+    Ok(())
+}
+
 /// Makes the live shapes in `n` plain paths, and the flares and generated art objects plain groups
 /// of their parts.
 pub fn drop_live(n: &mut Node) {
