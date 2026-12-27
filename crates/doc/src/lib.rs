@@ -24,12 +24,14 @@ pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
+pub mod contour_corners;
 pub mod corners;
 pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
 pub mod dimension;
+pub mod fitted_text;
 pub mod flare;
 pub mod generated;
 pub mod graph;
@@ -190,7 +192,7 @@ pub use text::{
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
 };
-pub use trace::{TRACE_NAME, TraceMade, TraceView};
+pub use trace::{TRACE_NAME, TraceMade, TraceView, is_trace_group};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 

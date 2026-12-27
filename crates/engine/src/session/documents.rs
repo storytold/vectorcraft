@@ -1666,7 +1666,7 @@ pub(crate) fn remeasure_tree(n: &mut Arc<Node>) -> bool {
 
 /// The trees of `doc` that hold type: its layers, symbol definitions, graph designs and pattern
 /// tiles.
-fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+pub(crate) fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     let trees = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art));
     let trees = trees.chain(doc.graph_designs.iter().map(|g| &g.art));
     trees.chain(doc.patterns.iter().flat_map(|p| p.art.iter()))

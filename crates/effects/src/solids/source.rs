@@ -285,6 +285,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     if !needs(n) {
         return Ok(without_originals(n));
     }
+    let _shapes = crate::TypeOnOnePath::enter();
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
     let unmounted = doc.is_some_and(|d| shows_placed_document(&d.symbol_boxes(), n));
     let resolver = |room| Resolver {
