@@ -21536,7 +21536,8 @@ opacity mask holds it, `index` a brush's place in the library as `brush.list` li
 that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
 or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file
 is long enough for the size it declares; 512 MiB in the web app;
-32-bit builds keep 2 GiB, as do gray or CMYK TIFFs whose alpha or other extra channels don't fit; an image with a side over
+32-bit builds keep 2 GiB. So do CMYK TIFFs and BigTIFFs and gray TIFFs with 32-bit offsets when their extra channels
+don't fit. The image decoder reads gray BigTIFFs with extra channels within the usual allowance. An image with a side over
 65,535 pixels is drawn within 2 GiB at most, whatever its format), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
 reduced size"; the document keeps the whole file) or, when it can't be read that way or has more pixels than the
 allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance); `document.open` and `file.place` say the same in their `warnings`, which also count a TIFF's extra channels that aren't shown: those besides one alpha channel). `links.info {id?}` is the Link Info: `image.info`'s fields plus

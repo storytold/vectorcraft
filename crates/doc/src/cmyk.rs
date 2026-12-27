@@ -2107,10 +2107,10 @@ fn extra_tiff(bytes: &[u8]) -> Option<ExtraTiff<'_>> {
     Some(ExtraTiff { d, width: w, height: h, n, samples, bits, white_is_zero: photometric == Some(0), color: colour, alpha })
 }
 
-/// Whether the readers of this module take gray or CMYK TIFF `bytes` within `allowance` bytes: one
-/// with extra samples when all its samples and the RGBA pixels made of them fit, and one read as its
-/// inks, which are held to the allowance as they are decoded. So is gray with extra samples that
-/// only the image decoder reads. Reads only the file's tags.
+/// Whether the readers of this module take TIFF `bytes` within `allowance` bytes. For a CMYK TIFF
+/// or BigTIFF or a gray TIFF with 32-bit offsets, extra samples must fit with the RGBA pixels.
+/// Inks read on their own are held to the allowance as they are decoded. The image decoder reads
+/// gray BigTIFFs with extra samples within the usual allowance. Reads only the file's tags.
 pub(crate) fn tiff_samples_fit(bytes: &[u8], allowance: u64) -> bool {
     if let Some(ExtraTiff { mut d, n, samples, bits, color, .. }) = extra_tiff(bytes) {
         // The reader of a CMYK image's inks and its alpha apart checks its fifth byte itself. Gray

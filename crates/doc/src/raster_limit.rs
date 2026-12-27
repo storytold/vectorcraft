@@ -47,8 +47,9 @@ fn for_memory(memory: Option<u64>) -> u64 {
 }
 
 /// The most memory decoding the image file `bytes` may take: [`file_allowance`], and at most
-/// [`MAX_RASTER_ALLOC`] for a gray or CMYK TIFF whose extra channels don't fit with the rest of the
-/// decode, and for a TIFF or JPEG of colors its readers don't know.
+/// [`MAX_RASTER_ALLOC`] for a CMYK TIFF or BigTIFF or a gray TIFF with 32-bit offsets whose extra
+/// channels don't fit with the rest of the decode, and for a TIFF or JPEG of colors its readers
+/// don't know. The image decoder reads gray BigTIFFs with extra channels within the usual allowance.
 pub fn raster_allowance(bytes: &[u8]) -> u64 {
     let allowance = file_allowance(bytes);
     if allowance > MAX_RASTER_ALLOC && !samples_fit(bytes, allowance) { MAX_RASTER_ALLOC } else { allowance }

@@ -249,6 +249,28 @@ fn a_cmyk_tiff_keeps_its_inks_turned_or_not() {
     }
 }
 
+/// A CMYK BigTIFF keeps its inks and profile when linked or embedded in SVG.
+#[test]
+fn a_cmyk_bigtiff_imports_with_its_inks_and_profile() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    use vectorcraft_color::cms::{FOGRA51_CMYK, icc_bytes};
+
+    let icc = icc_bytes(FOGRA51_CMYK).unwrap();
+    let pixels = [10, 20, 30, 40, 50, 60, 70, 80];
+    let img = Image::from_raw(2, 1, ChannelLayout::Cmyk, SampleType::U8, pixels.to_vec()).unwrap().with_icc(Some(icc.to_vec()));
+    let tif = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let dir = folder("cmyk-bigtiff");
+    std::fs::write(dir.join("scan.tif"), &tif).unwrap();
+    let data = format!("data:;base64,{}", base64_encode(&tif));
+    for (href, linked) in [("scan.tif", true), (data.as_str(), false)] {
+        let (d, im) = import_one(&format!(r#"<image href="{href}" width="20" height="10"/>"#), Some(&dir));
+        let blob = &d.images[&im.key];
+        assert_eq!(im.link.is_some(), linked);
+        assert_eq!(blob.cmyk().map(|inks| inks.data).as_deref(), Some(pixels.as_slice()), "linked={linked}");
+        assert_eq!(blob.icc_of_cmyk_image().as_deref(), Some(icc.as_ref()), "linked={linked}");
+    }
+}
+
 /// A gray TIFF with an alpha channel, which the image decoder can't read, imports as Open and
 /// Place read it, with its transparency: upright, and turned by Orientation 6.
 #[test]

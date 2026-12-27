@@ -128,8 +128,9 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// none ([`psdread::decode_tagged`]).
 /// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
-/// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
-/// either, become RGBA too, whether they store their channels together or one plane per channel.
+/// Grayscale TIFFs with 32-bit offsets and extra channels become RGBA, whether they store their
+/// channels together or one plane per channel. Gray BigTIFFs keep their gray samples and alpha at
+/// their original depth.
 /// A TIFF's extra channels besides its alpha are left out, with a [`RasterImage::note`].
 /// A PCX file is recognized by its header ([`super::pcxread::is_pcx`]) and read by
 /// [`super::pcxread::decode`], which refuses an image past [`raster_allowance`] before decoding.
