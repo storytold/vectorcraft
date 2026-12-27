@@ -119,7 +119,7 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-fn reason(code: &str) -> &str {
+pub(crate) fn reason(code: &str) -> &str {
     match code {
         "missingFont" => tl!("Missing font; fallback will be used"),
         "substitutedFont" => tl!("Missing font style; closest style will be used"),

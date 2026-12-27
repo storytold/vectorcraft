@@ -506,16 +506,19 @@ pub struct VectorcraftApp {
     /// A test's clock for [`Self::tick`] and the progress window's delay, replacing the monotonic
     /// clock so idle scheduling can be driven one simulated frame at a time (production always
     /// leaves this `None`).
-    #[cfg(test)]
-    pub(crate) now_override: Option<f64>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub now_override: Option<f64>,
     /// The instant `now_override`'s zero stands for, so [`Self::instant`] reads the same test clock
     /// as an [`craft::ui::runtime::motion::Instant`].
-    #[cfg(test)]
-    pub(crate) clock_origin: craft::ui::runtime::motion::Instant,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub clock_origin: craft::ui::runtime::motion::Instant,
     /// An error the next tool choice returns before the engine sees it ([`Self::try_select_tool`]),
     /// so tests can drive a failed switch (production has no such field).
-    #[cfg(test)]
-    pub(crate) fail_next_tool_choice: Option<String>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fail_next_tool_choice: Option<String>,
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,

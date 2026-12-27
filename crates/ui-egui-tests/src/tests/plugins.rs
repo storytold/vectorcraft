@@ -5,11 +5,25 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::wat as tpl;
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use crate::i18n::LangExt as _;
 use crate::{VectorcraftApp, dialogs, io, menus};
 
 include!("../../../ui-egui/src/tests/support/tests/plugins.rs");
+
+const DESATURATE: &[u8] = include_bytes!("../../../plugins/tests/fixtures/desaturate.wasm");
+const DESATURATE_ID: &str = "org.vectorcraft.example.desaturate";
+
+/// Sets `field` of the top dialog as `ui.dialog.set` does.
+fn set_field(h: &mut Window, field: &str, value: Value) -> Result<(), String> {
+    let (ctx, id) = (h.ctx.clone(), top(h.state()).ok_or("no dialog is open")?);
+    h.state().dialogs().ok_or("no dialog host")?.with(|host| host.set_json_field(&ctx, id, field, value))
+}
+
+fn fill_rgb(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> [f32; 3] {
+    app.session.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated()
+}
 
 #[test]
 fn plugins_are_listed_in_the_object_and_effect_menus() {
@@ -34,6 +48,90 @@ fn plugins_are_listed_in_the_object_and_effect_menus() {
     for name in ["Desaturate…", "Test test.ui.echo…"] {
         assert!(!strings.contains(name), "{name} is a menu string to translate");
     }
+}
+
+#[test]
+fn filter_dialog_previews_and_commits_one_undo_step() {
+    let mut app = app();
+    app.canvas.worker_started = true; // Canvas uploads finish within the frame being asserted.
+    let mut h = window(app);
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(DESATURATE)})).unwrap();
+    let id = red_rect(h.state_mut());
+    let undo = h.state().session.doc().unwrap().history.undo.len();
+    menus::invoke(h.state_mut(), "plugin.dialog", json!({"id": DESATURATE_ID}));
+    step(&mut h);
+    assert!(top(h.state()).is_some(), "dialog open");
+    assert_eq!(fields(h.state())["amount"], json!(100.0));
+    // A click in the visible slider must reach the same values the live preview reads.
+    use egui_kittest::kittest::Queryable as _;
+    // Let the modal finish its opening placement before reading a widget's screen bounds.
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    let at = h.get_by_role(egui::accesskit::Role::Dialog).get_by_role(egui::accesskit::Role::Slider).rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    step(&mut h);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        step(&mut h);
+    }
+    let clicked = fields(h.state());
+    assert!(clicked["amount"].as_f64().is_some_and(|amount| amount > 0.0 && amount < 100.0), "slider at {at:?}: {clicked}");
+    // Agents set fields like `ui.dialog.set` does; the frame previews them.
+    set_field(&mut h, "amount", json!(50)).unwrap();
+    step(&mut h);
+    assert!(h.state().session.in_interaction(), "previewing");
+    let [r, g, b] = fill_rgb(h.state(), id);
+    for (got, want) in [(r, 0.6063), (g, 0.1063), (b, 0.1063)] {
+        assert!((got - want).abs() < 1e-4, "half desaturated on the canvas: {r} {g} {b}");
+    }
+    step(&mut h);
+    let (shown, _) = h.state().canvas.shown.as_ref().expect("a rendered canvas frame");
+    let shown_fill = shown.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
+    assert_eq!(shown_fill, fill_rgb(h.state(), id), "the canvas showed the preview before OK");
+    answer(&mut h, true);
+    assert!(top(h.state()).is_none());
+    let st = h.state().session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1);
+    assert_eq!(st.history.undo.last().unwrap().label, "Desaturate");
+    // Cancel rolls the preview back.
+    menus::invoke(h.state_mut(), "plugin.dialog", json!({"id": DESATURATE_ID}));
+    step(&mut h);
+    let previewed = fill_rgb(h.state(), id);
+    answer(&mut h, false);
+    assert_ne!(fill_rgb(h.state(), id), previewed);
+    assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
+    // With params, the menu command runs at once.
+    h.state_mut().run("plugin.dialog", json!({"id": DESATURATE_ID, "params": {"amount": 100}})).unwrap();
+    let [r, g, b] = fill_rgb(h.state(), id);
+    assert!((r - g).abs() < 1e-6 && (g - b).abs() < 1e-6);
+    assert!(h.state_mut().run("plugin.dialog", json!({"id": "test.ui.missing"})).is_err());
+}
+
+#[test]
+fn plugin_effects_open_the_effect_dialog_with_their_schema() {
+    let mut h = window(app());
+    let src =
+        tpl::module(&tpl::manifest("test.ui.fx", "effect", r#"{"mode":{"type":"choice","options":["a","b"],"default":"b"}}"#), tpl::ECHO, "", 1);
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    let id = red_rect(h.state_mut());
+    h.state_mut().run("effect.dialog", json!({"effect": "plugin.test.ui.fx"})).unwrap();
+    step(&mut h);
+    assert_eq!(fields(h.state())["mode"], json!("b"));
+    answer(&mut h, true);
+    let fx = &h.state().session.doc().unwrap().doc.node(id).unwrap().appearance.effects;
+    assert_eq!((fx[0].id.as_str(), &fx[0].params), ("plugin.test.ui.fx", &json!({"mode": "b"})));
+    assert_eq!(crate::panels::appearance::effect_label("plugin.test.ui.fx"), "Test test.ui.fx");
+    // Editing it again starts from its values.
+    h.state_mut().run("effect.dialog", json!({"effect": "plugin.test.ui.fx", "index": 0})).unwrap();
+    step(&mut h);
+    assert_eq!(fields(h.state())["mode"], json!("b"));
+    answer(&mut h, false);
 }
 
 /// A filter at API level 2 named `name` whose commands are `commands` (a JSON list).
@@ -220,6 +318,67 @@ fn engine_commands_with_two_labels_are_known_to_the_engine() {
         let switches = menus::DYNAMIC_LABELS.contains(&spec.label)
             && other_state(spec.label).is_some_and(|other| menus::DYNAMIC_LABELS.contains(&other.as_str()));
         assert_eq!(SWITCHING_LABELS.contains(&spec.label), switches, "{} ({})", spec.id, spec.label);
+    }
+}
+
+#[test]
+fn control_plugin_confirmation_reports_failure_and_keeps_fields() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = window(app().with_control(rx));
+    let id = "test.ui.cmds.control.failure";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Retry","kind":"filter","commands":[{{"id":"size","label":"Size","params":{{"by":{{"type":"number","min":0,"max":10,"default":2}}}}}}]}}"#
+    );
+    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
+    let wasm =
+        wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""by":2"#, r#"{"error":"Choose another size"}"#, triangle)).unwrap();
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    red_rect(h.state_mut());
+    for (method, params) in [
+        ("ui.menu.invoke", json!({"command": size, "params": {}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "params": {}}})),
+    ] {
+        let undo = h.state().session.doc().unwrap().history.undo.len();
+        assert_eq!(control(&mut h, &tx, method, params)["ok"], true);
+        let dialog = top(h.state()).unwrap();
+        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], false, "{method}: {r}");
+        assert!(r.to_string().contains("Choose another size"), "{r}");
+        assert_eq!(top(h.state()), Some(dialog));
+        assert_eq!(fields(h.state())["by"], json!(2.0));
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo);
+        set_field(&mut h, "by", json!(3)).unwrap();
+        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{r}");
+        answer(&mut h, true);
+        assert!(top(h.state()).is_none());
+        assert!(!h.state().session.in_interaction());
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+    }
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// An action's step can't grant what only a person approves: a played `plugin.install` with `grant`
+/// is refused at Accelerated and at Step by Step, and nothing is installed.
+#[test]
+fn an_action_step_cannot_grant_a_plugin_its_permissions() {
+    use crate::panels::actions::tests_support::{action, push_set};
+    use crate::panels::actions::{PlaybackSpeed, play};
+    let mut app = app();
+    let id = "test.ui.approval.action";
+    let manifest = format!(r#"{{"id":"{id}","name":"Asks","kind":"filter","permissions":["doc.read"]}}"#);
+    let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    let step = json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read"]});
+    push_set(&mut app, "Test", vec![action("Install", &[("plugin.install", step)])]);
+    // The set added after the Default Actions.
+    let set = (0..).find(|&i| crate::panels::actions::model::set_name(&app.ui.actions, i).is_none_or(|name| name == "Test")).unwrap_or(0);
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        app.ui.action_playback.speed = speed;
+        let e = play(&mut app, set, 0).unwrap_err();
+        assert!(e.contains("take effect only in a session started with --allow-plugin-grants"), "{e}");
+        assert!(vectorcraft_plugins::registry::get(id).is_none() && vectorcraft_plugins::registry::granted(id).is_none());
     }
 }
 

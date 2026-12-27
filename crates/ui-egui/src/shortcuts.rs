@@ -11,7 +11,7 @@ use vectorcraft_tools::ToolKey;
 
 use crate::VectorcraftApp;
 
-mod held_tool;
+pub(crate) mod held_tool;
 mod labels;
 mod presentation;
 pub(crate) mod switches;

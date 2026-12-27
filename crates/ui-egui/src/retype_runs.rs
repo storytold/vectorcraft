@@ -151,7 +151,7 @@ pub fn poll(app: &mut VectorcraftApp) {
 }
 
 /// Waits for the search running, then does what [`poll`] does once it is done.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(r) = app.retype_runs.running.take() else { return };
     let done = r.done.recv().ok();

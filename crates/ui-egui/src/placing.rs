@@ -347,7 +347,7 @@ impl Reading {
 
 /// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
 /// A stopped lane leaves a closed result channel.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
     if p.ready.is_some() {

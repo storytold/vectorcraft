@@ -6,6 +6,7 @@ pub(crate) use vectorcraft_ui_egui::panels::transparency::*;
 
 mod tests {
     use super::*;
+    use crate::panel_docking::PANEL_MIN_WIDTH;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
@@ -66,6 +67,37 @@ mod tests {
         let field = panel.rect_role("Opacity", Role::SPIN_BUTTON);
         let labels: Vec<_> = panel.texts().into_iter().filter(|(t, r)| t.trim_end_matches(':') == "Opacity" && r.right() <= field.left()).collect();
         assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
+    }
+
+    /// At a panel's width the Blend Mode select, the Opacity label and the Opacity field sit on one line inside the
+    /// panel, and the label and the blend mode are painted whole, not cut to an ellipsis.
+    #[test]
+    fn opacity_label_and_blend_mode_are_painted_whole_on_one_line() {
+        for (selected, width) in [(false, 300.0), (false, PANEL_MIN_WIDTH), (true, PANEL_MIN_WIDTH), (true, 300.0)] {
+            let mut app = new_app();
+            if selected {
+                run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+            }
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(width, 600.0));
+            panel.frame();
+            panel.frame();
+            let at = format!("object selected: {selected}, {width} pt wide");
+            let texts = panel.texts();
+            let cut: Vec<_> = panel.elided_texts().into_iter().filter(|t| matches!(t.trim_end_matches(':'), "Opacity" | "Normal")).collect();
+            assert!(cut.is_empty(), "{at}: the Opacity label and the blend mode are painted whole: cut {cut:?} of {texts:?}");
+            let label =
+                texts.iter().find(|(t, _)| t.trim_end_matches(':') == "Opacity").unwrap_or_else(|| panic!("{at}: no Opacity label: {texts:?}")).1;
+            let (blend, field) = (panel.rect_role("Blend Mode", Role::COMBO_BOX), panel.rect_role("Opacity", Role::SPIN_BUTTON));
+            assert!(
+                blend.right() <= label.left() && label.right() <= field.left(),
+                "{at}: the select, the label and the field: {blend:?} {label:?} {field:?}"
+            );
+            assert!(field.right() <= width + 0.5, "{at}: the field stays inside the panel: {field:?}");
+            for r in [blend, label] {
+                assert!((r.center().y - field.center().y).abs() <= 2.0, "{at}: {r:?} sits on the field's line: {field:?}");
+            }
+        }
     }
 
     /// The row of the art and mask thumbnails keeps room for the corner brackets round the thumbnail being edited: all

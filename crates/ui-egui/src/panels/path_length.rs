@@ -125,7 +125,6 @@ fn set_length(app: &mut VectorcraftApp, value: f64) {
 #[cfg(test)]
 mod tests {
     use craft::behavior::Mixed;
-    use craft::ui::contract::Role;
     use craft_geom::{PathData, Point, Rect, Vec2};
     use egui::{Key, Modifiers};
     use vectorcraft_doc::{NodeId, NodeKind, TextObject};
@@ -659,15 +658,5 @@ mod tests {
         commit_draft(&mut app);
         assert_eq!(app.session.selection_path_length(), Ok(200.0));
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
-    }
-
-    #[test]
-    fn the_window_menu_command_shows_the_panel() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
-        assert!(crate::panel_docking::showing(&app.ui, ID));
-        let panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, ID));
-        assert!(panel.shows_role("Length", Role::SPIN_BUTTON), "{:?}", panel.read_out());
     }
 }

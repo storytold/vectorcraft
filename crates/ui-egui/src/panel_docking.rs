@@ -1752,7 +1752,7 @@ fn native_rect_in_app(ctx: Option<&egui::Context>, native: &Placement) -> Option
 
 /// Applies `actions` ([`apply`]) and brings `reveal`, the panel the command showed, into view ([`reveal_now`]). A closed
 /// panel that the actions open in a dock pass is in the layout only after the pass, and comes into view then.
-fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
+pub(crate) fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone();
     let changes = !actions.is_empty();
     let closed = apply(app, ctx.as_ref(), actions)?;

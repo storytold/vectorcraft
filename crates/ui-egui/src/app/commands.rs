@@ -1027,9 +1027,9 @@ impl VectorcraftApp {
     fn activate_tool(&mut self, id: &str, fresh: bool) -> Result<(), String> {
         let v = self.view_info();
         let before = self.session.tool_id();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         let failed = self.fail_next_tool_choice.take();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         let failed: Option<String> = None;
         let switched = match failed {
             Some(e) => Err(e),

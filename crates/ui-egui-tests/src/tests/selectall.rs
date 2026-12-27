@@ -15,6 +15,44 @@ use crate::VectorcraftApp;
 
 include!("../../../ui-egui/src/tests/support/tests/selectall.rs");
 
+impl App {
+    /// The node of `id` in the latest frame.
+    fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|(n, _)| *n == id).map(|(_, node)| node)
+    }
+
+    /// The text field showing `text`: its node and rect. A number field's value is its text and the unit painted after it.
+    fn field(&self, text: &str) -> (NodeId, Rect) {
+        let shows = |value: &str| value.strip_prefix(text).is_some_and(|unit| unit.is_empty() || unit.starts_with(' '));
+        self.nodes
+            .iter()
+            .find(|(_, n)| !n.is_hidden() && n.supports_action(egui::accesskit::Action::SetValue) && n.value().is_some_and(shows))
+            .and_then(|(id, n)| n.bounds().map(|b| (*id, Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))))
+            .unwrap_or_else(|| {
+                let shown: Vec<_> =
+                    self.nodes.iter().filter(|&(_, n)| n.supports_action(egui::accesskit::Action::SetValue)).map(|(_, n)| n.value()).collect();
+                panic!("no field shows {text:?} in {shown:?}")
+            })
+    }
+
+    /// The text field `id` shows.
+    fn field_text(&self, id: NodeId) -> Option<&str> {
+        self.node(id)?.value()
+    }
+
+    /// Whether field `id` has the keyboard.
+    fn has_keyboard(&self, id: NodeId) -> bool {
+        self.focus == id
+    }
+
+    /// The selected character range of text field `id` (its text is one run).
+    fn field_selection(&self, id: NodeId) -> Option<(usize, usize)> {
+        let r = self.node(id)?.text_selection()?;
+        let (a, b) = (r.anchor.character_index, r.focus.character_index);
+        Some((a.min(b), a.max(b)))
+    }
+}
+
 #[test]
 fn cmd_a_in_a_panel_field_selects_its_text_and_leaves_the_art() {
     let mut a = App::new();
@@ -80,6 +118,61 @@ fn cmd_a_while_editing_type_selects_all_of_its_text() {
     assert!(names.contains(&json!("Z")), "{names:?}");
 }
 
+/// With the Artboard tool, Cmd+A after a click on an Artboards panel row selects every artboard
+/// and leaves the active artboard and the art as they are; so does the macOS menu bar's Select All.
+/// After a press on the canvas, with the panel closed, or with the Selection tool, Cmd+A selects
+/// every object.
+#[test]
+fn cmd_a_after_a_click_in_the_artboards_panel_selects_every_artboard() {
+    let mut a = App::new();
+    for x in [500, 1000] {
+        a.app.run("artboard.new", json!({"x": x, "y": 0, "width": 400, "height": 300})).unwrap();
+    }
+    a.app.run("window.panel", json!({"panel": "artboards"})).unwrap();
+    a.app.select_tool("artboard");
+    let picked = |a: &App| (crate::panels::artboards::picked(&a.app, 3), crate::panels::artboards::selected(&a.app, 3));
+    // Artboard 2's row, while Artboard 1 is active (the Control bar and the navigator show its name).
+    let row = |a: &mut App| {
+        crate::panels::artboards::select(&mut a.app, 0);
+        a.frame(vec![]);
+        text_at(&a.frame(vec![]), "Artboard 2", false)
+    };
+    let at = row(&mut a);
+    click_at(&mut a, at);
+    assert_eq!(picked(&a), (vec![1], 1));
+    let art = a.selected();
+    a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+    assert_eq!(picked(&a), (vec![0, 1, 2], 1), "Cmd+A selects every artboard, and Artboard 2 stays active");
+    assert_eq!(a.selected(), art, "and not the art");
+    // So does Select All in the macOS menu bar.
+    click_at(&mut a, at);
+    assert_eq!(picked(&a), (vec![1], 1));
+    a.menu("select.all");
+    assert_eq!(picked(&a), (vec![0, 1, 2], 1), "the menu's Select All selects every artboard");
+    assert_eq!(a.selected(), art, "and not the art");
+    // A press on the canvas gives the keys back to the art.
+    let canvas = a.app.canvas_view().unwrap().rect;
+    click_at(&mut a, canvas.left_top() + vec2(20.0, 20.0));
+    a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+    assert_eq!(a.selected(), 2, "after a press on the canvas, Cmd+A selects every object");
+    // So does closing the panel after the click on a row.
+    a.app.run("select.none", json!({})).unwrap();
+    let at = row(&mut a);
+    click_at(&mut a, at);
+    a.app.run("window.panel", json!({"panel": "artboards", "toggle": true})).unwrap();
+    a.frame(vec![]);
+    a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+    assert_eq!(a.selected(), 2, "with the panel closed, Cmd+A selects every object");
+    // With the Selection tool, Cmd+A after a click on a row selects every object.
+    a.app.run("select.none", json!({})).unwrap();
+    a.app.run("window.panel", json!({"panel": "artboards"})).unwrap();
+    a.app.select_tool("selection");
+    let at = row(&mut a);
+    click_at(&mut a, at);
+    a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+    assert_eq!(a.selected(), 2, "with the Selection tool, Cmd+A selects every object");
+}
+
 /// #516: Ctrl/Cmd+C, X and V in a focused field (the window's own clipboard keys, which egui sends
 /// as Copy, Cut and Paste events) edit the field's text, never the art.
 #[test]
@@ -107,6 +200,41 @@ fn the_clipboard_keys_in_a_focused_field_edit_its_text() {
         assert_eq!(a.selected(), 1, "{text}: the art stays");
         a.frame(vec![press(Key::Escape, Modifiers::NONE)]);
     }
+}
+
+/// A paste key into a focused field after a Copy whose formats could not be written: the field takes that copy's text,
+/// not the older text the paste event brought, and nothing, with the reason in the status bar, while another app holds
+/// the clipboard open. Other text is another app's copy and goes in.
+#[test]
+fn a_paste_key_into_a_focused_field_takes_a_failed_copy() {
+    use super::sysclip;
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    let cases = [("99", false, "25", ""), ("99", true, "37 pt", BUSY), ("12", false, "12", ""), ("12", true, "12", "")];
+    let pasted = cases.map(|(delivered, busy, ..)| {
+        let text = |text: &str| vec![(vectorcraft_engine::cmd::clipboard::TEXT, text.as_bytes().to_vec())];
+        let (mut app, board) = sysclip::app();
+        sysclip::copy_elsewhere(&board, text("99"));
+        sysclip::refuse_writes(&board, true);
+        let copied = app.run("text.create", json!({"x": 20, "y": 250, "text": "25"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [copied]})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        crate::background::wait_all(&mut app);
+        let mut a = App::over(app);
+        let (id, rect) = a.field("37 pt");
+        a.frame(vec![Event::PointerMoved(rect.center()), click(rect.center(), true)]);
+        a.frame(vec![click(rect.center(), false)]);
+        a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+        assert!(a.has_keyboard(id), "the field has the keyboard");
+        if delivered != "99" {
+            sysclip::copy_elsewhere(&board, text(delivered));
+        }
+        sysclip::set_busy(&board, busy);
+        a.app.status("");
+        a.frame(vec![Event::Paste(delivered.into())]);
+        assert_eq!(a.selected(), 1, "nothing is pasted onto the canvas");
+        (delivered, busy, a.field_text(id).unwrap_or_default().to_owned(), a.app.ui.status.clone())
+    });
+    assert_eq!(pasted, cases.map(|(delivered, busy, shown, status)| (delivered, busy, shown.to_owned(), status.to_owned())));
 }
 
 /// #8432: a click on a Document Info value copies the whole value and says so in the status bar, and
@@ -258,4 +386,98 @@ fn a_cut_left_to_the_labels_keeps_the_pieces_of_a_split_path_selected() {
     a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(objects(&a), 3, "two sides of the rectangle and the other rectangle remain");
     assert_eq!(a.selected(), 3, "all three are selected after Select All");
+}
+
+/// #8432: Copy or Cut with a Document Info value's text selected, by its keys or the menu bar's
+/// item, drops the formats an earlier Copy of the art has not written to the system clipboard yet,
+/// so they do not replace the copied value.
+#[test]
+fn panel_text_copied_before_the_art_formats_are_written_stays_on_the_clipboard() {
+    // `menu`: the menu bar's item (macOS) while the window does not have the keyboard, else the
+    // keys (Cmd+C, Cmd+X).
+    for (menu, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (id, event) = if cut { ("edit.cut", Event::Cut) } else { ("edit.copy", Event::Copy) };
+        let (app, board, hold) = super::sysclip::app_with_busy_worker("");
+        let mut a = App::bare(app);
+        super::sysclip::copy_rect(&mut a.app);
+        let out = show_document_info(&mut a);
+        // The rectangle's outline: 2 × (40 + 20).
+        let length = "120 pt";
+        select_label_text(&mut a, &out, length);
+        let copy = if menu {
+            a.focused = false;
+            let copy = a.menu(id);
+            a.focused = true;
+            // A fired command reaches the field in the next pass.
+            [copied(&copy), copied(&a.frame(vec![]))].concat()
+        } else {
+            copied(&clipboard_chord(&mut a, event).0)
+        };
+        assert_eq!(copy, [length], "{id} copies the selected value (menu: {menu})");
+        assert_eq!(a.selected(), 1, "{id} leaves the art (menu: {menu})");
+        drop(hold);
+        crate::background::wait_all(&mut a.app);
+        assert_eq!(super::sysclip::writes(&board), 0, "the art's formats were not written over it ({id}, menu: {menu})");
+    }
+}
+
+/// The centre of the text `label` painted last (in the topmost layer) in a frame's output; with
+/// `title`, the first one painted (the menu bar's).
+fn text_at(out: &egui::FullOutput, label: &str, title: bool) -> Pos2 {
+    let shapes = crate::tests_labels::text_shapes(out);
+    let label_matches = |(shape, _): &(&egui::epaint::TextShape, egui::emath::TSTransform)| shape.galley.text().trim() == label;
+    let found = if title { shapes.into_iter().find(label_matches) } else { shapes.into_iter().rev().find(label_matches) };
+    found
+        .map(|(shape, transform)| transform * Rect::from_min_size(shape.pos, shape.galley.size()).center())
+        .unwrap_or_else(|| panic!("no {label:?} painted"))
+}
+
+/// A click on `at` → the frame after it.
+fn click_at(a: &mut App, at: Pos2) -> egui::FullOutput {
+    a.frame(vec![Event::PointerMoved(at), click(at, true)]);
+    a.frame(vec![click(at, false)]);
+    a.frame(vec![])
+}
+
+/// The in-window menus' Select › All, Edit › Copy and Edit › Paste act on the text field that had the keyboard
+/// when the menu was opened (the click on the menu took it), and give it the keyboard back.
+#[test]
+fn the_in_window_edit_menu_acts_on_the_field_it_was_opened_from() {
+    let (app, board) = super::sysclip::app();
+    let mut a = App::over(app);
+    // Text on the system clipboard.
+    super::sysclip::copy_elsewhere(&board, vec![(vectorcraft_engine::cmd::clipboard::TEXT, b"42 pt".to_vec())]);
+    a.paste = Some("42 pt".into());
+    let (id, rect) = a.field("37 pt");
+    a.frame(vec![Event::PointerMoved(rect.center()), click(rect.center(), true)]);
+    a.frame(vec![click(rect.center(), false)]);
+    let out = a.frame(vec![press(Key::End, Modifiers::NONE)]);
+    let (edit, select) = (text_at(&out, "Edit", true), text_at(&out, "Select", true));
+    let menu = |a: &mut App, title: Pos2, item: &str| {
+        let out = click_at(a, title);
+        assert!(!a.has_keyboard(id), "the menu took the keyboard");
+        click_at(a, text_at(&out, item, false))
+    };
+    menu(&mut a, select, "All");
+    assert!(a.has_keyboard(id), "the field has the keyboard back");
+    assert_eq!(a.field_selection(id), Some((0, 5)), "Select All selected the field's text");
+    assert_eq!(a.selected(), 1, "not the art");
+    a.frame(vec![press(Key::End, Modifiers::NONE)]);
+    a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+    a.frame(vec![]);
+    let out = menu(&mut a, edit, "Copy");
+    assert_eq!(copied(&out), ["37 pt"], "Copy copied the field's text");
+    assert!(a.app.session.clipboard.is_empty(), "no art copied");
+    // Art on the app's clipboard (Paste is enabled): the field still takes the text.
+    a.app.run("edit.copy", json!({})).unwrap();
+    a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+    menu(&mut a, edit, "Paste");
+    // The field holds the pasted text, its unit painted after it.
+    assert!(a.field_text(id).is_some_and(|v| v.starts_with("42 pt")), "Paste pasted into the field: {:?}", a.field_text(id));
+    assert_eq!(a.selected(), 1, "nothing pasted on the canvas");
+    // With no field focused, the menu's Select All selects the art.
+    a.frame(vec![press(Key::Escape, Modifiers::NONE)]);
+    a.frame(vec![]);
+    menu(&mut a, select, "All");
+    assert_eq!(a.selected(), 2);
 }

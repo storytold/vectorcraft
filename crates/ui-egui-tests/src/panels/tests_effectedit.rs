@@ -2,13 +2,61 @@
 //! prefilled, rows drag (Alt copies), several fills/strokes select together, stroke notes, the
 //! chip's Shift-click, the thumbnail drag and the Properties fx button.
 
-use serde_json::json;
+use craft::ui::dialog::PromptChoice;
+use serde_json::{Value, json};
 
-use super::tests_appearance::{app_with_rect, click_row, drag_row, row_spot, run};
+use super::tests_appearance::{
+    answer_prompt, app_frame, app_with_rect, cancel_dialog, click_row, confirm_dialog, dialog_number, dialog_open, drag_row, row_spot, run,
+    set_dialog,
+};
 use super::*;
 use crate::tests::panel_harness::Panel;
 
 include!("../../../ui-egui/src/tests/support/panels/tests_effectedit.rs");
+
+#[test]
+fn an_effect_name_opens_its_dialog_prefilled_and_ok_edits_it_in_place() {
+    let mut app = app_with_rect();
+    run(&mut app, "effect.apply", json!({"effect": "distort.roughen", "params": {"size": 9}}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click_role("Roughen", craft::ui::contract::Role::LINK);
+    let mut app = panel.app();
+    assert!(dialog_open(&app), "the effect's dialog");
+    assert_eq!(dialog_number(&mut app, "size"), 9.0);
+    // The dialog previews; OK keeps the new value on the same effect as one undo step.
+    app_frame(&mut app);
+    set_dialog(&mut app, "size", json!(20));
+    confirm_dialog(&mut app);
+    let fx = effects(&app, None);
+    assert_eq!((fx.len(), fx[0].params["size"].clone()), (1, json!(20)));
+    assert!(!dialog_open(&app) && app.last_effect.is_none(), "an edit is not a new Last Effect");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effects(&app, None)[0].params["size"], json!(9));
+}
+
+#[test]
+fn choosing_an_applied_effect_asks_to_edit_it_or_add_another() {
+    let mut app = app_with_rect();
+    run(&mut app, "effect.apply", json!({"effect": "distort.roughen", "item": 0, "params": {"size": 9}}));
+    run(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+    // The active fill already has it: the question comes first; OK edits the applied one.
+    assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+    answer_prompt(&mut app, PromptChoice::Proceed);
+    assert_eq!(dialog_number(&mut app, "size"), 9.0);
+    confirm_dialog(&mut app);
+    assert_eq!(effects(&app, Some(0)).len(), 1);
+    assert!(effects(&app, None).is_empty());
+    // "Add New": a fresh dialog with the defaults, which adds a second one.
+    app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap();
+    answer_prompt(&mut app, PromptChoice::Alternate);
+    assert_eq!(dialog_number(&mut app, "size"), 5.0);
+    confirm_dialog(&mut app);
+    assert_eq!(effects(&app, Some(0)).len(), 2);
+    // Another list without it opens the dialog directly.
+    assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen", "item": null})).unwrap(), Value::Null);
+    assert!(dialog_open(&app));
+    cancel_dialog(&mut app);
+}
 
 /// "row reorder": a row dropped on a lower row moves below it; Alt at the release copies it into the
 /// stroke's effects, and the copy becomes the selected row.

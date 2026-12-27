@@ -1401,7 +1401,7 @@ impl ItemSource<RowKey> for StackRows {
 }
 
 /// The first subject's appearance owner, as the `Arc` the document holds.
-fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
+pub(crate) fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
     let st = app.session.active()?;
     // A selected type path lists as a path with its own fill and stroke.
     if st.selection.is_type_paths() {

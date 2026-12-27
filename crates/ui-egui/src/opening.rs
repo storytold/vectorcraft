@@ -696,5 +696,18 @@ fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hid
     }
 }
 
+/// Wait until every file being opened has been read, keeping each result for [`poll`].
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn wait_read(app: &mut VectorcraftApp) {
+    for p in &mut app.opening.pending {
+        let (tx, done) = std::sync::mpsc::channel();
+        // A reader that stopped without a result leaves the new channel closed too.
+        if let Ok(r) = p.done.recv() {
+            let _ = tx.send(r);
+        }
+        p.done = done;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

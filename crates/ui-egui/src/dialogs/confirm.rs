@@ -435,7 +435,7 @@ pub(crate) fn pump_missing_font(app: &mut VectorcraftApp, _ctx: &Context) {
 }
 
 /// The OK or Cancel confirmation open now, if one is: its message and detail as shown, and the command OK runs.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_question(app: &VectorcraftApp) -> Option<(String, String, String)> {
     app.dialogs()?.with(|host| {
         let question = host.get::<Question>()?;
@@ -459,7 +459,7 @@ pub(crate) fn open_message(app: &VectorcraftApp) -> Option<(String, String)> {
 }
 
 /// The files the question about replacing files names, while it is open.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
     app.dialogs()?.with(|host| host.get::<ReplaceFilesPrompt>().and_then(|q| q.0.tag_as::<ReplaceFiles>().map(|tag| tag.files.clone())))
 }

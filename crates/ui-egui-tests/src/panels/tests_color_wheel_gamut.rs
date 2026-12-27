@@ -5,8 +5,27 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 
 use super::color_wheel::{Settings, View};
+use super::tests_color_wheel::Panel;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
+
+include!("../../../ui-egui/src/tests/support/panels/tests_color_wheel_gamut.rs");
+
+/// In the wheel's square and in the box, Show Out-of-Gamut Colors changes what the panel draws,
+/// and turning it off again draws the panel as it was.
+#[test]
+fn the_setting_shades_the_wheel_and_the_box() {
+    for view in ["wheel", "box"] {
+        let mut p = Panel::new(app("#3366cc", view, false));
+        let off = p.fx.frame_shapes();
+        p.run("ui.colorWheel", json!({"gamut": true}));
+        let on = p.fx.frame_shapes();
+        // Compared without printing: a frame holds thousands of shapes.
+        assert!(on != off, "{view}: the shading is drawn");
+        p.run("ui.colorWheel", json!({"gamut": false}));
+        assert!(p.fx.frame_shapes() == off, "{view}: off draws no shading");
+    }
+}
 
 /// `ui.colorWheel {gamut}` sets the setting and keeps the others; a key set to null keeps its value
 /// while the other keys apply; a value that is not true or false is an error that changes nothing,
