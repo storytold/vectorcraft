@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Map, Value, json};
-use vectorcraft_addons::packaging::roles::ROLES_KEY;
+use vectorcraft_addons::packaging::roles::{ROLES_KEY, Role};
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -160,8 +160,12 @@ fn used_records(records: &Map<String, Value>, used: &Used, brushes: &[Brush], he
         }
         vectorcraft_brush::CURRENT_KEY => names(Res::Brush, Some(value)).then(|| value.clone()),
         vectorcraft_brush::SEED_NAMES => entries(value, &|name, _| used.has(Res::Brush, name)),
-        // A missing role takes a default name, which can be another role's swatch.
-        ROLES_KEY => value.as_object()?.values().any(|swatch| names(Res::Swatch, Some(swatch))).then(|| value.clone()),
+        // Dropping the table can give a used swatch a role by its default name.
+        ROLES_KEY => {
+            let table = value.as_object()?;
+            (table.values().any(|swatch| names(Res::Swatch, Some(swatch))) || Role::ALL.into_iter().any(|role| used.has(Res::Swatch, role.name())))
+                .then(|| value.clone())
+        }
         Document::SYMBOL_SET_DENSITY_KEY => entries(value, &|id, _| id.parse::<u64>().is_ok_and(|id| held.contains(&NodeId(id)))),
         perspective::DOC_KEY => Some(value.clone()),
         _ => None,
@@ -384,7 +388,19 @@ mod tests {
         let mut d = doc_of(vec![filled(2, Paint::None)]);
         d.unknown.remove(vectorcraft_brush::DOC_KEY);
         assert!(!vectorcraft_brush::library(&d).is_empty());
-        assert_eq!(vectorcraft_brush::library(&with_used_resources(d)), []);
+        assert!(vectorcraft_brush::library(&with_used_resources(d)).is_empty());
+    }
+
+    #[test]
+    fn only_the_used_default_brush_stays() {
+        let name = vectorcraft_brush::defaults().iter().find(|b| b.art().is_empty()).unwrap().name.as_str();
+        let mut n = open_path(2, Paint::None);
+        n.appearance.stroke_mut().unwrap().brush = Some(name.into());
+        let mut d = doc_of(vec![n]);
+        d.unknown.remove(vectorcraft_brush::DOC_KEY);
+
+        let d = with_used_resources(d);
+        assert_eq!(names(&vectorcraft_brush::library(&d), |b| &b.name), [name]);
     }
 
     #[test]
@@ -404,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_used_packaging_swatch_keeps_the_whole_role_table() {
-        use vectorcraft_addons::packaging::roles::{Role, RoleTable};
+        use vectorcraft_addons::packaging::roles::RoleTable;
 
         let table = json!({"cut": "Knife", "crease": "Cut", "partialCut": "Score", "perforation": "Perf"});
         for (fill, used) in [(linked("Cut"), true), (Paint::None, false)] {
@@ -418,6 +434,18 @@ mod tests {
                 assert_eq!(RoleTable::of(&d).role_of_swatch("Cut"), Some(Role::Crease));
             }
         }
+
+        let name = Role::Cut.name();
+        let mut d = doc_of(vec![filled(2, linked(name))]);
+        d.swatches.push(ink(name));
+        let table = json!({(Role::Cut.id()): "Knife"});
+        d.unknown.insert(ROLES_KEY.into(), table.clone());
+        let before = RoleTable::of(&d).role_of_swatch(name);
+        assert_eq!(before, None);
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown.get(ROLES_KEY), Some(&table));
+        assert_eq!(RoleTable::of(&d).role_of_swatch(name), before);
     }
 
     #[test]
@@ -480,6 +508,22 @@ mod tests {
         assert_eq!(names(&d.kinsoku_sets, |set| &set.name), ["Breaks"]);
         assert_eq!(names(&d.mojikumi_sets, |set| &set.name), ["Spacing"]);
         assert_eq!(names(&d.svg_filters, |filter| &filter.name), ["Shadow"]);
+    }
+
+    #[test]
+    fn normal_paragraph_style_keeps_the_sets_it_names() {
+        let text = TextObject::point(Point::ZERO, "Text", Default::default());
+        let mut d = doc_of(vec![Node::new(NodeId(2), NodeKind::Text(Box::new(text)))]);
+        let kinsoku = |name: &str| KinsokuSet { name: name.into(), ..Default::default() };
+        let mojikumi = |name: &str| MojikumiSet::new(name.into(), Mojikumi::None);
+        d.kinsoku_sets = vec![kinsoku("Breaks"), kinsoku("Unused")].into();
+        d.mojikumi_sets = vec![mojikumi("Spacing"), mojikumi("Unused")].into();
+        let attrs = Map::from_iter([("kinsoku_set".into(), json!({"name": "Breaks"})), ("mojikumi_set".into(), json!({"name": "Spacing"}))]);
+        d.para_styles = vec![TextStyleDef::new(NORMAL_PARA, attrs)].into();
+
+        let d = with_used_resources(d);
+        assert_eq!(names(&d.kinsoku_sets, |set| &set.name), ["Breaks"]);
+        assert_eq!(names(&d.mojikumi_sets, |set| &set.name), ["Spacing"]);
     }
 
     /// What the document's lists say about other objects goes with those objects.

@@ -1563,10 +1563,11 @@ the suite) keep the agent to the folders you give it:
   PDF files the JavaScript rule above lists, with `selectedOnly` and `document.exportSelection` the selected
   objects' document, with only the resources they use) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
-  pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
-  too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
-  linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
-  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
+  pattern, graph design and brush, used or not. The output is also refused if the carried document still has a
+  stored brush entry that does not read as a brush. A file of some objects leaves out that entry.
+  A file that also holds the art of placed documents is refused when a linked image in that art, including
+  the art of their brushes, symbols and patterns, is outside the read roots: a `.ai` or `.ait` file unless
+  `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
   `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
   in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
@@ -3612,7 +3613,8 @@ settings, the document's material and Repeater style lists and the data that plu
 are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets.export` and
 `document.exportForScreens` with `selection`,
 `layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
-editing. With `selectedOnly`, the file keeps the document's artboards and all its slices.
+editing. With `selectedOnly`, export starts with the document's artboards and all its slices. The format's
+artboard options apply the same way as for the whole document.
 
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or
