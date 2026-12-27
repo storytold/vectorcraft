@@ -94,6 +94,17 @@ fn named_as_built_in(name: &str) -> bool {
     NAMES.contains(&bare(name))
 }
 
+/// Whether `c` leaves a mark or a letter in a label: not a space, a control character or one of the
+/// characters that Unicode lists as ignored when they are shown (`Default_Ignorable_Code_Point`).
+fn shows(c: char) -> bool {
+    let ignored = matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}');
+    !ignored && !c.is_whitespace() && !c.is_control()
+}
+
 /// The tool of the installed plug-in whose name is `name` without the "(Plug-in)" at its end,
 /// whether or not the tool's label has it: every plug-in's tool was once listed that way, and
 /// scripts choose tools by name.
@@ -116,7 +127,7 @@ pub fn info(p: &Plugin) -> Option<&'static ToolInfo> {
     let icon = m.icon.as_deref().and_then(|i| plugin::ICONS.iter().copied().find(|k| *k == i)).or_else(|| plugin::ICONS.first().copied())?;
     let id = tool_id(&m.id);
     let name = display_name(&m.name);
-    let label = if name.trim().is_empty() {
+    let label = if !name.chars().any(shows) {
         id
     } else if named_as_built_in(&name) || name.starts_with(PREFIX) || name.ends_with(SUFFIX) {
         registry::intern(&format!("{name}{SUFFIX}"))
@@ -591,6 +602,20 @@ mod tests {
     fn every_group_a_plugin_may_join_is_a_toolbar_group() {
         for g in plugin::GROUPS {
             assert!(crate::TOOL_GROUPS.iter().any(|group| group.first().is_some_and(|t| t.id == *g)), "{g} starts a toolbar group");
+        }
+    }
+
+    /// A name of characters that leave no mark gives the id; one that also has letters stays.
+    #[test]
+    fn a_tool_whose_name_does_not_show_is_labeled_with_its_id() {
+        for (id, name, label) in [
+            ("tools.zerowidth", "\u{200B}\u{FEFF}", None),
+            ("tools.filler", "\u{3164} \u{2060}", None),
+            ("tools.joined", "Ko\u{200C}rbe", Some("Ko\u{200C}rbe")),
+        ] {
+            let p = install(&module::tool(&manifest(id, json!({"name": name})), &[]));
+            let tool = info(&p).unwrap();
+            assert_eq!(tool.label, label.unwrap_or(tool.id), "{id}");
         }
     }
 
