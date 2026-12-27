@@ -30545,7 +30545,7 @@ Commands:
   checking `points` against the paths would take more than 60,000,000 comparisons. These rules are VectorCraft's own.
   → `{ids, removed}`: the paths left of those trimmed, and the stretches removed.
 - `addon.pathtools.shape.create {center, kind?, width?, height?, rotation?, count?, a?, b?, radius?, sliceStart?,
-  sliceEnd?}` draws a parametric shape with the current paint, selected. `kind`: `rectangle`, `ellipse`, `polygon`
+  sliceEnd?, sliceOpen?}` draws a parametric shape with the current paint, selected. `kind`: `rectangle`, `ellipse`, `polygon`
   (default), `star`, `ring`, `arrow`, `cross`, `heart`, `gear` or `bubble` (a speech bubble). `width` and `height`
   are 0.01 to 16,384 pt (100); `rotation` is in degrees clockwise (0: upright, a polygon's first corner up); `count` is a polygon's sides, a star's
   points or a gear's teeth (3 to 1,000); `radius` rounds the corners (0 to 16,384 pt; no corner passes the middle of a
@@ -30557,7 +30557,10 @@ Commands:
   ellipse, polygon, star or ring as a slice: the angles are degrees clockwise from the shape's top, measured as if the
   shape were as high as it is wide (45° is a rectangle's top right corner), and the slice runs clockwise from the start
   to the end and back through the center; a ring's slice runs back along its hole. The same start and end leave the
-  whole shape, rounded corners are rounded before the cut, and the other kinds ignore both values. → `{id, shape}`.
+  whole shape, rounded corners are rounded before the cut, and the other kinds ignore both values. `sliceOpen: true`
+  (default false) leaves out the straight edges of a slice: the slice is an open path along the outline, and a ring's
+  slice is two open paths, one along its outside and one along its hole. A shape that is not cut as a slice keeps the
+  setting and is drawn whole. → `{id, shape}`.
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
   defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
   bounding box, measured using the box's stored angle, which may differ from the shape's rotation) and no `center`,
@@ -30573,7 +30576,7 @@ Commands:
   polygons with equal sides and corners (stretched along their own axes at most) parametric shapes with the same
   outline. → `{ids}` (those converted).
 - `addon.pathtools.shape.reverseSlice {ids?}` swaps `sliceStart` and `sliceEnd` of each selected parametric shape that
-  is cut as a slice, so it keeps the part the slice left out, as one undo step. Other objects are skipped; with no
+  is cut as a slice, so it keeps the part the slice left out, open or closed as it was, as one undo step. Other objects are skipped; with no
   sliced shape among them the command is refused. → `{ids}` (those reversed).
 - `addon.pathtools.shape.duplicateReverseSlice {ids?}` copies each selected parametric shape that is cut as a slice
   directly above itself and swaps the copy's `sliceStart` and `sliceEnd`, so the shape and its copy make up the whole

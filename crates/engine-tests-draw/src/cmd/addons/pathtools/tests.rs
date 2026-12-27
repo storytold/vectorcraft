@@ -689,6 +689,87 @@ fn slice_commands_use_the_selected_compound_member() {
     assert_eq!(shape_of(&s, copy).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
 }
 
+/// Whether object `id` is a parametric shape whose slice is drawn open.
+fn slice_open(s: &Session, id: NodeId) -> Option<bool> {
+    vectorcraft_tools::addons::parametric_shape::read_drawn(s.doc().unwrap().doc.node(id).unwrap()).map(|d| d.slice_open)
+}
+
+#[test]
+fn an_open_slice_leaves_out_the_straight_edges_and_stays_open() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90, "sliceOpen": true}),
+        )
+        .unwrap();
+    let id = id_of(&r);
+    assert_eq!(r["shape"]["sliceOpen"], json!(true));
+    let drawn = path(&s, id);
+    let [arc] = drawn.subpaths.as_slice() else { panic!("one open path: {drawn:?}") };
+    let ends = (arc.anchors[0].p, arc.anchors[arc.anchors.len() - 1].p);
+    assert!(!arc.closed && ends.0.distance(Point::new(200.0, 120.0)) < 1e-6 && ends.1.distance(Point::new(250.0, 150.0)) < 1e-6, "{ends:?}");
+    // Moving, resizing, reversing and duplicating keep it open.
+    let n = steps(&s);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 140})).unwrap();
+    s.execute("addon.pathtools.shape.reverseSlice", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(steps(&s), n + 3);
+    assert_eq!(slice_open(&s, id), Some(true));
+    let shape = shape_of(&s, id).unwrap();
+    assert_eq!((shape.width, shape.slice_start, shape.slice_end), (140.0, 90.0, 0.0));
+    let out = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({"ids": [id.0]})).unwrap();
+    let copy = NodeId(out["ids"][0].as_u64().unwrap());
+    assert_eq!(slice_open(&s, copy), Some(true));
+    assert!(!path(&s, copy).subpaths[0].closed);
+    // Off again: closed through the center. The same value makes no step.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": false})).unwrap();
+    assert!(path(&s, id).subpaths[0].closed);
+    let n = steps(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": false})).unwrap();
+    assert_eq!(steps(&s), n);
+    // Basic Shape makes the open copy whole, with its slice closed.
+    s.execute("addon.pathtools.shape.basicShape", &json!({"ids": [copy.0]})).unwrap();
+    assert_eq!((slice_open(&s, copy), path(&s, copy).anchor_count()), (Some(false), 4));
+    refuses(&mut s, "addon.pathtools.shape.set", &[json!({"id": id.0, "sliceOpen": "yes"}), json!({"id": id.0, "sliceOpen": null})]);
+}
+
+#[test]
+fn an_open_ring_slice_is_two_open_paths() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 0, "sliceEnd": 90, "sliceOpen": true}),
+        )
+        .unwrap();
+    let ring = path(&s, id_of(&r));
+    assert_eq!(ring.subpaths.iter().map(|sp| sp.closed).collect::<Vec<_>>(), [false, false]);
+}
+
+#[test]
+fn a_straight_open_slice_stays_a_shape_when_it_is_moved_turned_and_scaled() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "rectangle", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 330, "sliceEnd": 30, "sliceOpen": true}),
+        )
+        .unwrap();
+    let id = id_of(&r);
+    s.execute("object.move", &json!({"dx": 10, "dy": 20})).unwrap();
+    let shape = shape_of(&s, id).expect("moved, it is still the shape");
+    assert!(shape.center.distance(Point::new(210.0, 170.0)) < 1e-9, "{shape:?}");
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let shape = shape_of(&s, id).expect("turned and scaled, it is still the shape");
+    assert!((shape.width - 200.0).abs() < 1e-6 && (shape.height - 120.0).abs() < 1e-6, "{shape:?}");
+    // Made whole, it is the turned and scaled rectangle.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 0, "sliceEnd": 0})).unwrap();
+    let b = path(&s, id).bounds().unwrap();
+    assert!((b.width() - 120.0).abs() < 1e-6 && (b.height() - 200.0).abs() < 1e-6, "{b:?}");
+}
+
 #[test]
 fn duplicate_and_reverse_slice_adds_the_other_part_above_each_shape_in_one_step() {
     let mut s = session();

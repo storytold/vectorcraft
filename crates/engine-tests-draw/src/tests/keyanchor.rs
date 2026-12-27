@@ -1534,6 +1534,37 @@ fn changing_one_angle_of_a_sliced_ring_keeps_the_key_on_the_other_cut() {
 }
 
 #[test]
+fn opening_a_sliced_ring_keeps_the_key_on_its_hole() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    // The closed slice's last anchor, where its hole starts, is the last of the open one's second contour.
+    let last = pts(&s, id).len() - 1;
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, last]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, last]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": true})).unwrap();
+    assert_eq!(key_at(&s), at);
+    assert_eq!(key_anchor(&s).map(|(n, (contour, _))| (n, contour)), Some((id, 1)));
+}
+
+#[test]
+fn opening_a_slice_drops_a_key_on_its_center() {
+    let mut s = session();
+    let r = s.execute("addon.pathtools.shape.create", &json!({"kind": "ellipse", "center": [200, 150], "sliceStart": 0, "sliceEnd": 90})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": true})).unwrap();
+    assert_eq!(key_anchor(&s), None);
+}
+
+#[test]
 fn changing_a_sliced_polygons_side_count_keeps_the_key_on_its_top_corner() {
     let mut s = session();
     let r = s

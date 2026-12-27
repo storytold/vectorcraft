@@ -106,6 +106,7 @@ pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
+pub mod shape_data;
 pub mod shaper;
 pub mod slices;
 pub mod source_icc;
