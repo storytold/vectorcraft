@@ -38,6 +38,8 @@ craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-font-cmap = { workspace = true }
 craft-font-metrics = { workspace = true }
+craft-font-source = { workspace = true }
+craft-plist = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
 craft-texture = { workspace = true }

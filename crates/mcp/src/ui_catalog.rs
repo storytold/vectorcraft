@@ -138,7 +138,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
+        "{} opens Create Font. Import outlines from TTF, OTF, WOFF, WOFF2 or UFO into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     (
         "type.addSelectionAsCharacters",

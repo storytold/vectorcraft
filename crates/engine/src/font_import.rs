@@ -17,21 +17,35 @@ use skrifa::{
 use std::collections::BTreeMap;
 use vectorcraft_doc::{Appearance, Document, Node};
 
+mod source;
 mod woff2;
 
 pub const MAX_FONT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+/// The most characters and named glyphs in one import.
+pub const MAX_IMPORT_GLYPHS: usize = 256;
+/// The most characters of a UFO source that its coverage lists, as for the other fonts.
+const MAX_LISTED_CHARACTERS: usize = 131_072;
+/// The most path elements of one imported outline.
+const MAX_OUTLINE_ELEMENTS: usize = 32_000;
+/// The most path elements of all outlines in one import.
+const MAX_IMPORT_ELEMENTS: usize = 150_000;
 const CMD: &str = "document.importFontOutlines";
 const LIST_CMD: &str = "document.fontCollectionFaces";
 const COVERAGE_CMD: &str = "document.fontFileCoverage";
 const STANDALONE: &str = "Choose a standalone TTF, OTF, WOFF, or WOFF2 font.";
+const NO_FACE: &str = "The font file has no face at that index.";
 
-/// An immutable, bounded font selected for browsing its physical faces and nominal mappings.
-/// Browsing uses these bytes, and an inline outline import can use the same contents.
+/// An immutable, bounded font selected for browsing its physical faces, nominal mappings and named glyphs.
+/// Browsing uses the contents that were read once. An inline outline import uses the same bytes.
 #[derive(Clone)]
 pub struct FontOutlineBrowse {
     name: String,
     bytes: std::sync::Arc<Vec<u8>>,
     faces: Option<std::sync::Arc<Vec<craft_font_store::FontCollectionFace>>>,
+    /// The parsed UFO source, when the font is one.
+    source: Option<std::sync::Arc<source::ReadSource>>,
+    /// Where a UFO source was read from. An import reads it there again. A folder has no `bytes`.
+    source_path: Option<String>,
 }
 
 impl std::fmt::Debug for FontOutlineBrowse {
@@ -44,19 +58,24 @@ impl std::fmt::Debug for FontOutlineBrowse {
 #[derive(Clone)]
 pub struct FontOutlineCoverage {
     pub characters: std::sync::Arc<Vec<char>>,
+    /// The names of the glyphs without a character. Only a UFO source lists them.
+    pub glyphs: std::sync::Arc<Vec<String>>,
     pub partial: bool,
 }
 
 impl std::fmt::Debug for FontOutlineCoverage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FontOutlineCoverage").field("characters", &self.characters.len()).field("partial", &self.partial).finish()
+        f.debug_struct("FontOutlineCoverage")
+            .field("characters", &self.characters.len())
+            .field("glyphs", &self.glyphs.len())
+            .field("partial", &self.partial)
+            .finish()
     }
 }
 
 impl FontOutlineBrowse {
     /// Read a picked font with the same limit and file-or-inline input accepted by outline import.
     pub fn read(params: &Value) -> crate::Result<Self> {
-        let bytes = read_input(COVERAGE_CMD, params)?;
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -65,7 +84,16 @@ impl FontOutlineBrowse {
             })
             .unwrap_or("Font")
             .to_owned();
-        Self::from_captured(name, bytes)
+        if let Some(path) = source::folder(params) {
+            let source = source::read_folder(path).map_err(|error| bad(COVERAGE_CMD, error))?;
+            let source = Some(std::sync::Arc::new(source));
+            return Ok(Self { name, bytes: Default::default(), faces: None, source, source_path: Some(path.to_owned()) });
+        }
+        let mut font = Self::from_captured(name, read_input(COVERAGE_CMD, params)?)?;
+        if font.source.is_some() {
+            font.source_path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+        }
+        Ok(font)
     }
 
     /// Adopt bytes that the browser picker already read. Keep one snapshot without an inline encoding.
@@ -84,7 +112,13 @@ impl FontOutlineBrowse {
             .then(|| craft_font_store::list_collection_faces(&bytes))
             .transpose()
             .map_err(|e| bad(COVERAGE_CMD, e.to_string()))?;
-        Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces: faces.map(std::sync::Arc::new) })
+        let source = source::from_archive(&bytes).transpose().map_err(|error| bad(COVERAGE_CMD, error))?.map(std::sync::Arc::new);
+        Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces: faces.map(std::sync::Arc::new), source, source_path: None })
+    }
+
+    /// Whether the font is an editable UFO source.
+    pub fn is_source(&self) -> bool {
+        self.source.is_some()
     }
 
     pub fn name(&self) -> &str {
@@ -100,25 +134,45 @@ impl FontOutlineBrowse {
         self.faces.as_ref().map(|_| craft_font_store::sha256_hex(&self.bytes))
     }
 
+    /// The mapped characters of a face, and the glyphs without a character of a UFO source.
     pub fn coverage(&self, face_index: u32) -> crate::Result<FontOutlineCoverage> {
         if self.faces.as_ref().is_some_and(|faces| faces.get(face_index as usize).is_none_or(|face| face.sfnt_format.is_none())) {
             return Err(bad(COVERAGE_CMD, "Choose a supported face from the font collection."));
+        }
+        if let Some(source) = &self.source {
+            if face_index != 0 {
+                return Err(bad(COVERAGE_CMD, NO_FACE));
+            }
+            let (characters, partial) = source::characters(&source.font, MAX_LISTED_CHARACTERS);
+            return Ok(FontOutlineCoverage {
+                characters: std::sync::Arc::new(characters),
+                glyphs: std::sync::Arc::new(source::unencoded(&source.font)),
+                partial,
+            });
         }
         let coverage = craft_font_store::font_character_coverage(&self.bytes, face_index, MAX_FONT_IMPORT_BYTES)
             .map_err(|error| bad(COVERAGE_CMD, error.to_string()))?;
         Ok(FontOutlineCoverage {
             characters: std::sync::Arc::new(coverage.mappings.into_iter().map(|mapping| mapping.character).collect()),
+            glyphs: Default::default(),
             partial: coverage.coverage_partial,
         })
     }
 
-    /// Encode the captured bytes only when the user is ready to import selected outlines.
-    pub fn import_params(&self, face_index: u32, characters: &str) -> serde_json::Map<String, Value> {
-        let mut params = serde_json::Map::from_iter([
-            ("name".into(), json!(self.name)),
-            ("dataBase64".into(), json!(vectorcraft_format::base64_encode(&self.bytes))),
-            ("characters".into(), json!(characters)),
-        ]);
+    /// Encode the captured bytes only when the user is ready to import selected outlines. A UFO source from a path is
+    /// read there again. `glyphs` names the glyphs without a character.
+    pub fn import_params(&self, face_index: u32, characters: &str, glyphs: &[String]) -> serde_json::Map<String, Value> {
+        let mut params = match (&self.source_path, &self.source) {
+            (Some(path), Some(source)) => serde_json::Map::from_iter([("path".into(), json!(path)), ("sourceSha256".into(), json!(source.sha256))]),
+            _ => serde_json::Map::from_iter([
+                ("name".into(), json!(self.name)),
+                ("dataBase64".into(), json!(vectorcraft_format::base64_encode(&self.bytes))),
+            ]),
+        };
+        params.insert("characters".into(), json!(characters));
+        if !glyphs.is_empty() {
+            params.insert("glyphs".into(), json!(glyphs));
+        }
         if self.faces.is_some() {
             params.insert("faceIndex".into(), json!(face_index));
         }
@@ -144,7 +198,16 @@ pub(crate) fn coverage_query(_: &mut crate::Session, params: &Value) -> crate::R
     }
     let index = index.unwrap_or(0);
     let coverage = browse.coverage(index)?;
-    Ok(json!({"faceIndex": index, "characters": coverage.characters.iter().collect::<String>(), "coveragePartial": coverage.partial}))
+    let mut result = json!({
+        "faceIndex": index,
+        "characters": coverage.characters.iter().collect::<String>(),
+        "glyphs": coverage.glyphs.as_slice(),
+        "coveragePartial": coverage.partial,
+    });
+    if let Some(source) = &browse.source {
+        result["sourceSha256"] = json!(source.sha256);
+    }
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -155,7 +218,7 @@ struct Outline {
 
 impl Outline {
     fn accept(&mut self) -> bool {
-        self.truncated |= self.path.elements().len() >= 32_000;
+        self.truncated |= self.path.elements().len() >= MAX_OUTLINE_ELEMENTS;
         !self.truncated
     }
 }
@@ -192,6 +255,106 @@ impl OutlinePen for Outline {
     }
 }
 
+/// Checks that an import can draw `ch`, which `repeated` tells it already has.
+fn check_character(ch: char, repeated: bool) -> Result<(), String> {
+    if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') || repeated {
+        return Err(format!("Enter distinct characters with visible outlines.\nU+{:04X}", u32::from(ch)));
+    }
+    Ok(())
+}
+
+/// The contours of `outline` that enclose an area, and whether others were left out.
+fn visible_contours(outline: &BezPath) -> (BezPath, bool) {
+    let mut path = BezPath::new();
+    let mut removed = false;
+    for contour in outline.subpaths() {
+        if contour.bounding_box().is_zero_area() {
+            removed = true;
+        } else {
+            path.extend(contour.iter().copied());
+        }
+    }
+    (path, removed)
+}
+
+/// The part of the family name `name` that Create Font can store.
+fn family_name(name: &str) -> String {
+    let family: String = name.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == ' ' || *ch == '-').take(48).collect();
+    let family = family.trim();
+    if family.is_empty() { "Imported Font".into() } else { family.to_owned() }
+}
+
+/// The baseline nearest to `ascender` that keeps the center of every outline on its artboard. `centers` are heights in a
+/// font of 1,000 units per em.
+fn common_baseline(centers: impl Iterator<Item = f64>, ascender: f64) -> Result<u16, String> {
+    let (low, high) = centers.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), center| (low.min(center), high.max(center)));
+    let least = (high + 0.001).ceil().max(0.);
+    let most = (1000. + low - 0.001).floor().min(1000.);
+    if least > most {
+        return Err("Import a smaller character set with a common baseline.".into());
+    }
+    Ok(ascender.round().clamp(least, most) as u16)
+}
+
+/// A new drawing with rows of glyph artboards, 1,000 units high.
+struct GlyphSheet {
+    doc: Document,
+    template: vectorcraft_doc::Artboard,
+    layer: vectorcraft_doc::NodeId,
+    baseline: u16,
+    row_height: f64,
+    /// Where the next artboard goes.
+    next: craft_geom::Point,
+}
+
+impl GlyphSheet {
+    /// A drawing for outlines that are `height` units high together.
+    fn new(baseline: u16, height: f64) -> Result<Self, String> {
+        let mut doc = Document::new(600., 1000.);
+        let template = doc.artboards.pop().ok_or("The drawing has no artboard.")?;
+        let layer = doc.layers.first().ok_or("The drawing has no layer.")?.id;
+        Ok(Self { doc, template, layer, baseline, row_height: height.max(1000.) + 40., next: craft_geom::Point::ZERO })
+    }
+
+    /// Adds an artboard. `left` and `right` are how far its outline reaches past its sides.
+    fn board(&mut self, name: String, width: f64, left: f64, right: f64) -> Rect {
+        let index = self.doc.artboards.len();
+        if index.is_multiple_of(16) && index > 0 {
+            self.next = craft_geom::Point::new(0., self.next.y + self.row_height);
+        }
+        let x = self.next.x + left;
+        let mut board = self.template.clone();
+        board.id = (index + 1) as u32;
+        board.name = name;
+        board.rect = Rect::new(x, self.next.y, x + width, self.next.y + 1000.);
+        let rect = board.rect;
+        self.doc.artboards.push(board);
+        self.next.x = x + width + right + 40.;
+        rect
+    }
+
+    /// Places an outline in font units on the artboard at `rect`, moved `shift` units sideways.
+    fn font_to_artboard(&self, rect: Rect, shift: f64) -> Affine {
+        Affine::new([1., 0., 0., -1., rect.x0 + shift, rect.y0 + f64::from(self.baseline)])
+    }
+
+    /// Draws `path` on the artboard at `rect`. Returns the outline that an export reads there.
+    fn draw(&mut self, rect: Rect, path: BezPath) -> Result<BezPath, String> {
+        let extent = rect.union(path.control_box());
+        if [extent.x0, extent.x1, extent.y0, extent.y1].into_iter().any(|edge| !edge.is_finite() || edge.abs() > vectorcraft_doc::MAX_COORD) {
+            return Err("Import fewer glyphs to keep the drawing within the canvas limits.".into());
+        }
+        let path = PathData::from_bezpath(&path);
+        let drawn = artboard_to_font(rect, self.baseline, 1000. / rect.height()) * path.to_bezpath();
+        let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let appearance = Appearance::basic(fill, vectorcraft_color::Paint::None, 0.);
+        let node = Node::path(self.doc.alloc_id(), path, appearance);
+        let index = self.doc.children(Some(self.layer)).map_or(0, Vec::len);
+        self.doc.insert(Some(self.layer), index, node).map_err(|e| e.to_string())?;
+        Ok(drawn)
+    }
+}
+
 fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Result<Document, String> {
     let decoded = bytes.starts_with(b"wOFF").then(|| craft_font_store::decode_woff(bytes, MAX_FONT_IMPORT_BYTES)).transpose().map_err(|error| {
         if error == craft_font_store::WoffDecodeError::TooLarge {
@@ -210,14 +373,14 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
             let index = face_index.ok_or("Choose a face from the font collection.")?;
             // Direct imports and the face chooser accept the same bounded collection directories.
             let faces = craft_font_store::list_collection_faces(bytes).map_err(|error| error.to_string())?;
-            let face = faces.get(index as usize).ok_or("The font file has no face at that index.")?;
+            let face = faces.get(index as usize).ok_or(NO_FACE)?;
             if face.sfnt_format.is_none() {
                 return Err("The selected face has no supported TrueType or OpenType outlines.".into());
             }
             index
         }
         Some(b"OTTO" | b"\0\x01\0\0" | b"true") if face_index.unwrap_or(0) == 0 => 0,
-        Some(b"OTTO" | b"\0\x01\0\0" | b"true") => return Err("The font file has no face at that index.".into()),
+        Some(b"OTTO" | b"\0\x01\0\0" | b"true") => return Err(NO_FACE.into()),
         _ => return Err(STANDALONE.into()),
     };
     let face = ttf_parser::Face::parse(bytes, index).map_err(|e| e.to_string())?;
@@ -225,17 +388,13 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
     let true_type_bearings = font.table_directory().sfnt_version() != 0x4f54_544f;
     let outlines = font.outline_glyphs();
     let glyf_tables = font.loca(None).ok().zip(font.glyf().ok());
-    let family: String = face
+    let family = face
         .names()
         .into_iter()
         .find(|record| record.name_id == ttf_parser::name_id::FAMILY && record.is_unicode())
         .and_then(|record| record.to_string())
-        .unwrap_or_default()
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == ' ' || *ch == '-')
-        .take(48)
-        .collect();
-    let family = if family.trim().is_empty() { "Imported Font" } else { family.trim() };
+        .unwrap_or_default();
+    let family = family_name(&family);
     let mut glyphs = Vec::new();
     let mut metrics = BTreeMap::new();
     let mut upper = 0.0_f64;
@@ -243,9 +402,7 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
     let mut elements = 0;
     for ch in characters.chars() {
         vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-        if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') || metrics.contains_key(&ch) {
-            return Err(format!("Enter distinct characters with visible outlines.\nU+{:04X}", u32::from(ch)));
-        }
+        check_character(ch, metrics.contains_key(&ch))?;
         let id = face.glyph_index(ch).ok_or_else(|| format!("The font does not map this character.\n{ch}"))?;
         let glyph_id = GlyphId::new(u32::from(id.0));
         let mut outline = Outline::default();
@@ -255,18 +412,10 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
             .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut outline)
             .map_err(|_| format!("The font outline could not be read.\n{ch}"))?;
         elements += outline.path.elements().len();
-        if outline.truncated || elements > 150_000 {
+        if outline.truncated || elements > MAX_IMPORT_ELEMENTS {
             return Err("Import fewer or simpler glyphs.".into());
         }
-        let mut path = BezPath::new();
-        let mut removed_contour = false;
-        for contour in outline.path.subpaths() {
-            if contour.bounding_box().is_zero_area() {
-                removed_contour = true;
-            } else {
-                path.extend(contour.iter().copied());
-            }
-        }
+        let (path, removed_contour) = visible_contours(&outline.path);
         let bounds = path.bounding_box();
         if !bounds.is_finite() || bounds.is_zero_area() || !crate::font_design::has_fill(&path)? {
             return Err(format!("The font has no outline for this character.\n{ch}"));
@@ -293,24 +442,11 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
         glyphs.push((ch, path, bounds));
     }
     let scale = 1000. / f64::from(face.units_per_em());
-    let center_bounds = glyphs
-        .iter()
-        .map(|(_, _, bounds)| bounds.center().y * scale)
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), center| (low.min(center), high.max(center)));
-    let min_baseline = (center_bounds.1 + 0.001).ceil().max(0.);
-    let max_baseline = (1000. + center_bounds.0 - 0.001).floor().min(1000.);
-    if min_baseline > max_baseline {
-        return Err("Import a smaller character set with a common baseline.".into());
-    }
-    let baseline = (f64::from(face.ascender()) * scale).round().clamp(min_baseline, max_baseline) as u16;
-    let row_height = ((upper - lower) * scale).max(1000.) + 40.;
-    let mut doc = Document::new(600., 1000.);
-    let mut board = doc.artboards.pop().ok_or("The drawing has no artboard.")?;
-    let layer = doc.layers.first().ok_or("The drawing has no layer.")?.id;
-    let mut x = 0.;
-    let mut y = 0.;
+    let centers = glyphs.iter().map(|(_, _, bounds)| bounds.center().y * scale);
+    let baseline = common_baseline(centers, f64::from(face.ascender()) * scale)?;
+    let mut sheet = GlyphSheet::new(baseline, (upper - lower) * scale)?;
     let mut features = Features { true_type_bearings: Some(true_type_bearings), ..Features::default() };
-    for (index, (ch, mut path, bounds)) in glyphs.into_iter().enumerate() {
+    for (ch, mut path, bounds) in glyphs {
         let (advance, left) = metrics[&ch];
         let advance = (advance * scale).round();
         let left = (left * scale).round();
@@ -318,20 +454,9 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
         if !(0. ..=16000.).contains(&advance) || !(-16000. ..=16000.).contains(&left) || width > 16000. {
             return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{ch}"));
         }
-        if index % 16 == 0 && index > 0 {
-            x = 0.;
-            y += row_height;
-        }
-        board.id = (index + 1) as u32;
-        board.name = format!("U+{:04X}", u32::from(ch));
-        board.rect = Rect::new(x, y, x + width, y + 1000.);
-        path.apply_affine(Affine::new([scale, 0., 0., -scale, x + 20. - bounds.x0 * scale, y + f64::from(baseline)]));
-        let extent = board.rect.union(path.control_box());
-        if [extent.x0, extent.x1, extent.y0, extent.y1].into_iter().any(|edge| !edge.is_finite() || edge.abs() > vectorcraft_doc::MAX_COORD) {
-            return Err("Import fewer glyphs to keep the drawing within the canvas limits.".into());
-        }
-        let path = PathData::from_bezpath(&path);
-        let normalized = artboard_to_font(board.rect, baseline, 1000. / board.rect.height()) * path.to_bezpath();
+        let rect = sheet.board(format!("U+{:04X}", u32::from(ch)), width, 0., 0.);
+        path.apply_affine(Affine::new([scale, 0., 0., -scale, rect.x0 + 20. - bounds.x0 * scale, rect.y0 + f64::from(baseline)]));
+        let normalized = sheet.draw(rect, path)?;
         let bearing = left as i16;
         let positioned = if true_type_bearings {
             crate::font_design::outline(&normalized).and_then(|glyph| {
@@ -345,43 +470,69 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
             })
         };
         positioned.map_err(|error| format!("The imported glyph cannot be exported with its original metrics.\n{ch} {error}"))?;
-        doc.artboards.push(board.clone());
-        let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
-        let appearance = Appearance::basic(fill, vectorcraft_color::Paint::None, 0.);
-        let node = Node::path(doc.alloc_id(), path, appearance);
-        doc.insert(Some(layer), index, node).map_err(|e| e.to_string())?;
         features.glyph_metrics.insert(ch, GlyphMetrics { advance: advance as u16, left_bearing: left as i16 });
-        x += width + 40.;
     }
+    let mut doc = sheet.doc;
     doc.unknown.insert(KEY.into(), json!({"family": family, "baseline": baseline, "features": features}));
     Ok(doc)
 }
 
 pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {
     let fields = params.as_object().ok_or_else(|| bad(CMD, "Specify font import options."))?;
-    if fields.keys().any(|key| !matches!(key.as_str(), "path" | "name" | "dataBase64" | "characters" | "faceIndex" | "collectionSha256")) {
+    if fields.keys().any(|key| {
+        !matches!(key.as_str(), "path" | "name" | "dataBase64" | "characters" | "glyphs" | "faceIndex" | "collectionSha256" | "sourceSha256")
+    }) {
         return Err(bad(CMD, "Unknown font import option."));
     }
-    let characters = params
-        .get("characters")
-        .and_then(Value::as_str)
-        .filter(|s| s.chars().next().is_some() && s.chars().take(257).count() <= 256)
-        .ok_or_else(|| bad(CMD, "Enter 1 to 256 characters to import."))?;
+    let glyphs = glyph_names(params)?;
+    let characters = params.get("characters").map_or(Some(""), Value::as_str);
+    let characters = characters
+        .filter(|s| (1..=MAX_IMPORT_GLYPHS).contains(&(s.chars().take(MAX_IMPORT_GLYPHS + 1).count() + glyphs.len())))
+        .ok_or_else(|| {
+            bad(
+                CMD,
+                if glyphs.is_empty() { "Enter 1 to 256 characters to import." } else { "Choose 1 to 256 characters and named glyphs to import." },
+            )
+        })?;
     let face_index = params
         .get("faceIndex")
         .map(|value| value.as_u64().and_then(|index| u32::try_from(index).ok()).ok_or_else(|| bad(CMD, "Choose a nonnegative font face index.")))
         .transpose()?;
-    let bytes = read_input(CMD, params)?;
+    let source_hash =
+        params.get("sourceSha256").map(|value| value.as_str().ok_or_else(|| bad(CMD, "Supply the font source's SHA-256 as text."))).transpose()?;
+    let (bytes, source) = match source::folder(params) {
+        Some(path) => (Vec::new(), Some(source::read_folder(path))),
+        None => {
+            let bytes = read_input(CMD, params)?;
+            let source = source::from_archive(&bytes);
+            (bytes, source)
+        }
+    };
     if let Some(value) = params.get("collectionSha256") {
         let hash = value.as_str().ok_or_else(|| bad(CMD, "Supply the font collection's SHA-256."))?;
         if !bytes.starts_with(b"ttcf") || craft_font_store::sha256_hex(&bytes) != hash {
             return Err(bad(CMD, "The selected font collection changed. Choose it again."));
         }
     }
-    let doc = import_face(&bytes, characters, face_index).map_err(|e| bad(CMD, e))?;
+    let (doc, limitations) = match source {
+        Some(_) if face_index.unwrap_or(0) != 0 => return Err(bad(CMD, NO_FACE)),
+        Some(source) => {
+            let source = source.map_err(|error| bad(CMD, error))?;
+            if source_hash.is_some_and(|hash| hash != source.sha256.as_str()) {
+                return Err(bad(CMD, "The selected font source changed. Choose it again."));
+            }
+            (source::import(&source.font, characters, &glyphs), source::LIMITATIONS)
+        }
+        None if source_hash.is_some() => return Err(bad(CMD, "Supply sourceSha256 only for a UFO font source.")),
+        None if !glyphs.is_empty() => return Err(bad(CMD, "Choose glyphs by name only from a UFO font source.")),
+        None => (
+            import_face(&bytes, characters, face_index),
+            "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.",
+        ),
+    };
+    let doc = doc.map_err(|e| bad(CMD, e))?;
     let count = doc.artboards.len();
     let index = session.add_document(doc, None);
-    let limitations = "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.";
     if let Some(state) = session.active_mut() {
         state.mark_unsaved();
         if let Some(source) = params.get("path").and_then(Value::as_str) {
@@ -390,6 +541,15 @@ pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Re
         }
     }
     Ok(json!({"index": index, "glyphs": count, "warning": limitations}))
+}
+
+/// The distinct names in the `glyphs` list of an import.
+fn glyph_names(params: &Value) -> crate::Result<Vec<String>> {
+    let Some(value) = params.get("glyphs") else { return Ok(Vec::new()) };
+    let names = value.as_array().and_then(|names| names.iter().map(|name| name.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>());
+    names
+        .filter(|names| names.iter().collect::<std::collections::BTreeSet<_>>().len() == names.len())
+        .ok_or_else(|| bad(CMD, "Supply a list of distinct glyph names."))
 }
 
 /// A picker can ask whether the chosen file is a collection and list its faces before creating a drawing.
@@ -402,6 +562,9 @@ pub(crate) fn list_faces(_: &mut crate::Session, params: &Value) -> crate::Resul
     if let (Some(path), None, None) = (params.get("path").and_then(Value::as_str), params.get("name"), params.get("dataBase64")) {
         if path.trim().is_empty() {
             return Err(bad(LIST_CMD, "Choose a font file."));
+        }
+        if source::folder(params).is_some() {
+            return Ok(json!({"collection":false}));
         }
         if !fileio::read_file_head(path, 4)?.starts_with(b"ttcf") {
             return Ok(json!({"collection":false}));
@@ -483,7 +646,7 @@ mod tests {
         assert_eq!(query["faceIndex"], 1);
         assert_eq!(query["characters"], second_coverage.characters.iter().collect::<String>());
         assert_eq!(session.documents().len(), before);
-        let imported = session.execute(CMD, &snapshot.import_params(1, "B").into()).map_err(|error| error.to_string())?;
+        let imported = session.execute(CMD, &snapshot.import_params(1, "B", &[]).into()).map_err(|error| error.to_string())?;
         assert_eq!(imported["glyphs"], 1);
         assert_eq!(session.documents().len(), before + 1);
         let standalone = json!({"name":"First.ttf", "dataBase64":vectorcraft_format::base64_encode(&first)});
@@ -492,7 +655,7 @@ mod tests {
         let coverage = single.coverage(0).map_err(|error| error.to_string())?;
         assert!(coverage.characters.contains(&'A') && !coverage.characters.contains(&'B'));
         assert!(single.coverage(1).is_err());
-        assert!(single.import_params(0, "A").get("faceIndex").is_none());
+        assert!(single.import_params(0, "A", &[]).get("faceIndex").is_none());
         Ok(())
     }
 

@@ -21,6 +21,8 @@ craft-font-features = { git = "https://github.com/storytold/craft-libs", rev = "
 craft-font-color = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-font-metrics = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-font-cmap = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
+craft-font-source = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
+craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-font-cff2 = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 # The `.vectorcraft` envelope: its members, version, embedded images and the data after the JSON.
 craft-vectorcraft-format = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }

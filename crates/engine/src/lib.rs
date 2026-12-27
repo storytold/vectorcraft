@@ -8,8 +8,8 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use vectorcraft_font::{
-    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, metadata as font_metadata,
-    opentype as font_opentype, spacing as font_spacing,
+    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, kerning as font_kerning,
+    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing,
 };
 
 pub mod cmd;

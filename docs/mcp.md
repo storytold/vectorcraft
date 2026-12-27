@@ -146,9 +146,10 @@ The original artwork stays in place.
 In **Create Font**, open the **Features** tab and choose **Import Feature File**
 or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
 blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
-Each block in an import replaces that block's draft rules; omitted blocks and
-other font settings stay intact. Imported rules use glyphs mapped to artboards,
-and unsupported rules are refused. Export writes production glyph names.
+Each block in an import replaces that block's draft rules. A `kern` block also
+clears `features.kerningClasses`. Omitted blocks and other font settings stay
+intact. Imported rules use glyphs mapped to artboards, and unsupported rules
+are refused. Export writes production glyph names.
 
 Automation uses `document.importFontFeatures` with `source` text, `path`, or a
 file `name` and `dataBase64`. It returns the validated `features` and `pairs` for
@@ -515,7 +516,8 @@ The command returns the indices it renamed, whether the drawing changed, and the
 Open **Edit kerning pairs** on the **Kerning** tab to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
 for every combination of up to 64 mapped characters on each side. The
-editor adds or replaces those pairs in the list. The headless
+editor adds or replaces those pairs in the list. Use **Kerning classes** to
+save named classes of characters and the kerning between two of them. The headless
 `document.groupKerning` command accepts `left`, `right`,
 `adjustment`, and optional `pairs` and `sequence`. It returns the resulting
 pair list without changing the drawing. **Check** checks the current drawing and
@@ -650,10 +652,34 @@ metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
 color layers require separate authoring.
 
+Import also reads UFO 3 sources: a UFOZ archive of up to 32 MiB, or a UFO
+folder. In Create Font, choose a UFOZ archive like any other font, or use
+**Browse UFO font folder** on the desktop. The font browser lists the
+characters, and below them the glyphs that have a name and no character.
+A character gets a `U+` artboard, and a named glyph gets an artboard named
+`glyph:` and its name, as wide as its advance. A named glyph needs an advance
+above zero and an outline whose center lies inside that advance. The drawing
+keeps the family, the style, the font information, the vertical metrics, the
+advances and the kerning of the chosen characters. Kerning groups become
+kerning classes. A group that Create Font cannot store as a class becomes
+individual pairs. A glyph that only places other chosen characters becomes a component rule
+with an empty artboard. Scaled, rotated or mirrored components, components
+of glyphs that are not chosen, and recipes that Create Font cannot store
+become outlines. All values are scaled to 1,000 units per em, and the
+offsets in component rules are rounded to whole units. Import omits
+anchors, OpenType features, guidelines, images, other layers and the kerning
+of named glyphs. It skips contours of a single point. Any other open contour
+stops the import with the name of its glyph.
+
 `document.importFontOutlines` accepts `characters` and either a local
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+For a UFO source, `path` can also name the folder, and `glyphs` takes a list
+of the names of glyphs without a character. `characters` and `glyphs` hold 1
+to 256 together, and either can be left out. Pass the optional
+`sourceSha256` string from `document.fontFileCoverage` to reject a changed
+UFO source. Only UFO sources accept this option.
 For TTC or OTC, call `document.fontCollectionFaces` with the same file
 input. The result has `collection`, and for a collection, `sha256` and
 `faces` with each face's `index`, nullable `family` and `style`,
@@ -664,8 +690,13 @@ zero-based `faceIndex` to `document.importFontOutlines` and optionally
 Standalone fonts accept only index zero or an omitted index.
 `document.fontFileCoverage` accepts the same file input and `faceIndex`
 and returns `faceIndex`, a string of nominally mapped `characters` in
-code-point order, and `coveragePartial`. Choose a physical face index for
-collections. The query leaves all drawings and installed fonts alone.
+code-point order, `glyphs`, and `coveragePartial`. `glyphs` lists the names
+of the glyphs without a character in a UFO source, and is empty for other
+fonts. Only a UFO source returns `sourceSha256`. For an archive it is the
+SHA-256 of the archive bytes. For a folder it covers the names, lengths,
+and bytes of the files read, in the order the reader reads them. Choose a
+physical face index for collections. The query leaves all drawings and
+installed fonts alone.
 It lists up to 131,072 mappings, and `coveragePartial` reports when the
 mapping list is incomplete. A mapped character may have no visible outline.
 In Create Font, **Browse font characters** opens the selected font before
@@ -675,7 +706,9 @@ Import checks the actual outlines. Browser imports use the captured font
 contents, and native collection imports check that the selected collection
 has not changed. For a native standalone font, **Choose font for import**
 enters the selected characters and opens the existing font picker again.
-The user chooses which file to import. Cancel leaves the current drawing
+The user chooses which file to import. For a native UFO source,
+**Import selected glyphs** or **Import selected characters** reads the
+chosen archive or folder again, and stops if it changed. Cancel leaves the current drawing
 untouched. The existing typed-character import remains available.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
@@ -685,7 +718,7 @@ font collection is rejected, and so is a WOFF2 file that lists a table twice
 or gives a table a transform version the format does not define. A
 transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
 glyph bounds, and a font with short `loca` offsets keeps them.
-In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC** checks the chosen
+In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ** checks the chosen
 file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
@@ -919,6 +952,7 @@ with a ligature or alternate, enter the replacement character in the sample.
 | `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
 | `layers` | `A=B#FF0000+C@gradient` | COLR and CPAL draw B in red and then C with the gradient drawn on its artboard. The A outline is the monochrome fallback. Solid colors also accept `C#0066FF`. |
 | `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap or stylistic-set substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
+| `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. SVG and UFOZ keep the classes. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
 | `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
 
 For color layers, align the artboards and keep automatic margins off to

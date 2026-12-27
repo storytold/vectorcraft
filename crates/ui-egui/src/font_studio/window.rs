@@ -148,6 +148,8 @@ pub(super) struct Contents<'a> {
     pub(super) lang: crate::i18n::Lang,
     /// Whether preview jobs run inline.
     pub(super) manual_preview: bool,
+    /// Whether a folder dialog can open.
+    pub(super) picks_folders: bool,
     /// What the controls of the installed font show; `None` hides them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<install::Shown>,
@@ -465,11 +467,14 @@ impl Contents<'_> {
             Text::new(label).show(ui);
             let choosing = self.choosing();
             TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
-            if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
+            if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ")).enabled(!choosing).show(ui).clicked() {
                 self.asked.action = Some("import");
             }
             if Button::new(tr("Browse font characters")).enabled(!choosing).show(ui).clicked() {
                 self.asked.action = Some("browse");
+            }
+            if self.picks_folders && Button::new(tr("Browse UFO font folder")).enabled(!choosing).show(ui).clicked() {
+                self.asked.action = Some("browse-ufo");
             }
         });
     }
@@ -651,6 +656,7 @@ impl Contents<'_> {
                 *action = Some("kern-group");
             }
         });
+        changed |= kerning_classes::show(ui, s, &st.doc, lang);
         changed
     }
 
@@ -1249,7 +1255,7 @@ mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         settle(&mut panel);
         // The import runs while its button still scrolls into view.
-        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         settle(&mut panel);
         assert!(in_sight(&panel, "Enter 1 to 256 characters to import."));
