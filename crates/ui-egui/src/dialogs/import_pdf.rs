@@ -246,9 +246,11 @@ impl State {
         self.scope_of(app, self.file_scope.as_ref())
     }
 
-    /// The scope OK runs in: that of the file at [`Self::other_path`], else of `file`.
+    /// The scope OK runs in: that of the file at [`Self::other_path`], else of `file`, narrowed to what a
+    /// caller that set `path` to the same path again may read.
     fn ok_scope(&self, app: &VectorcraftApp) -> ScopeHandle {
-        if self.other_path().is_some() { self.scope_of(app, self.path_scope.as_ref()) } else { self.shown_scope(app) }
+        let named = self.scope_of(app, self.path_scope.as_ref());
+        if self.other_path().is_some() { named } else { self.shown_scope(app).run(|| named.within_current()) }
     }
 
     /// The Text choice given with the place, or picked or set in the dialog. `None` for one only shown:

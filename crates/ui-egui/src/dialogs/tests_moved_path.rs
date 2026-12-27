@@ -125,6 +125,23 @@ fn a_confined_ok_places_no_page_of_a_pdf_unlocked_outside_the_root() {
     assert!(!placed(&app));
 }
 
+/// A request that sets `path` to the path already shown limits a person's OK to its read root: a file read
+/// outside the root is refused, and one read inside it is placed.
+#[test]
+fn a_request_that_sets_the_same_path_limits_the_ok_to_its_root() {
+    for (read_from, places) in [("outside", false), ("in/a", true)] {
+        let folders = Folders::new("a.pdf", &two_pages(None));
+        folders.lead_to(read_from);
+        let mut app = app();
+        let path = folders.linked("a.pdf");
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
+        folders.lead_to("in/b");
+        confine(Some(&folders.roots), || host::set(&app, import_pdf::KIND, "path", json!(path)));
+        let r = host::confirm(&mut app, import_pdf::KIND);
+        assert_eq!((placed(&app), r.is_ok()), (places, places), "read from {read_from}: {r:?}");
+    }
+}
+
 /// The bytes count as those of the file that was opened, also when the path leads to another file only while
 /// that file is opened. Read by the path alone, the file they came from isn't known. A request's OK is refused
 /// for a file opened outside the read root and for an unknown one, and a person's OK places the bytes.
