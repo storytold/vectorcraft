@@ -14898,6 +14898,22 @@ fn type_with_a_painted_frame_in_an_opacity_mask_is_written_as_its_outlines() {
     same_picture(&back, &doc, "a painted frame");
 }
 
+#[test]
+fn outlined_type_in_a_mask_keeps_its_painted_contours() {
+    let mut doc = Document::new(200.0, 100.0);
+    let paint = vectorcraft_doc::CharStyle { stroke: solid(Color::BLACK), stroke_width: 4.0, ..style(30.0, Color::WHITE) };
+    let mut t = vectorcraft_text::test_fonts::crossed_type((65.0, 40.0).into(), false, paint).unwrap();
+    // The text document cannot hold mirrored point type, so the writer outlines it.
+    t.xf *= Affine::scale_non_uniform(-1.0, 1.0);
+    let text = text_node(&mut doc, t);
+    let masked = masked_square(&mut doc, text);
+    put(&mut doc, masked);
+    let painted = program(&doc);
+    assert!(!painted.contains("/AI11Text :"));
+    let _shapes = vectorcraft_effects::TypeOnOnePath::enter();
+    assert_eq!(program(&doc), painted);
+}
+
 /// An envelope whose opacity mask holds type opens live, with the type in its mask.
 #[test]
 fn an_envelope_with_type_in_its_opacity_mask_is_read_back_live() {

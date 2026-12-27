@@ -3163,8 +3163,10 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
                 }));
                 children.extend(surfaces.into_iter().map(with_later));
             } else {
-                let flat = Appearance { items: vec![own_art.flat_item(item)], ..Default::default() };
-                children.push(Arc::new(crate::group::shape_node(n.id, own_art.shape.path.clone(), rule, flat)));
+                let path = &own_art.shape.path;
+                let item = crate::geometry::with_part(own_art.flat_item(item), source.unwrap_or(item), path, &GeomContext { doc, ..own_art.ctx });
+                let flat = Appearance { items: vec![item], ..Default::default() };
+                children.push(Arc::new(crate::group::shape_node(n.id, path.clone(), rule, flat)));
             }
         }
         children.splice(0..0, shadows);

@@ -2102,6 +2102,11 @@ impl<const N: usize> Ramp<N> {
         Self { stops, ends }
     }
 
+    /// The bytes the ramp holds outside its own struct.
+    pub fn heap_bytes(&self) -> usize {
+        self.stops.capacity() * std::mem::size_of::<(f32, [f32; N])>() + self.ends.capacity() * std::mem::size_of::<(f32, usize)>()
+    }
+
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {

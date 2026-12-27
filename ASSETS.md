@@ -1375,6 +1375,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-twirl.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-type.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-type-area.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-type-break-path-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Break Path Text Apart, on a custom toolbar |
+| `assets/icons/dc-type-fit-to-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Fit Text to Path, on a custom toolbar |
 | `assets/icons/dc-type-path.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-type-path-angle-ticks.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a T inside a ring of ticks | MIT OR Apache-2.0 | View › Smart Guides › Angle Ticks for Type on a Path, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-type-path-center-bottom.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Type on a Path › Center on Bottom, on a custom toolbar |

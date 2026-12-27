@@ -5,6 +5,53 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint};
 
 include!("../tests/support/paint_preview/tests.rs");
 
+/// The chip of an outward contour goes round the shape's corners as the gradient does: round
+/// ones are farther from the shape than its sides are, and sharp ones as far as its sides.
+#[test]
+fn an_outward_contour_chip_shows_its_corners() {
+    use vectorcraft_color::{ContourCorners, ContourDirection, ContourGradient};
+    let chip = |direction, corners| {
+        let mut gp = paint(GradientKind::Contour, 0.0);
+        gp.contour = Some(ContourGradient { direction, corners, ..Default::default() });
+        let colors = gradient_chip_colors(&gp, 20.0, 20.0, 20, 20);
+        // Three points in from the left side at its middle, and from both sides of the corner.
+        (colors[10 * 21 + 3].r(), colors[3 * 21 + 3].r())
+    };
+    let (side, corner) = chip(ContourDirection::Outward, ContourCorners::Round);
+    assert!(corner + 20 < side, "round: {corner} at the corner, {side} at the side");
+    let (side, corner) = chip(ContourDirection::Outward, ContourCorners::Sharp);
+    assert_eq!(corner, side);
+    assert_eq!(chip(ContourDirection::Inward, ContourCorners::Sharp), chip(ContourDirection::Inward, ContourCorners::Round));
+}
+
+/// A chip of a radial gradient half as tall as it is wide is an ellipse too, and shows the focal point at the same
+/// place in it, whatever the size of the object the gradient lies on.
+#[test]
+fn radial_chip_keeps_the_aspect_and_the_focal_point() {
+    let at = |colors: &[Color32], i: usize, j: usize| colors[j * 5 + i].r();
+    let mut gp = paint(GradientKind::Radial, 0.0);
+    let c = craft_geom::kurbo::Point::new(50.0, 50.0);
+    let round = vectorcraft_color::GradientGeom { start: c, end: c + craft_geom::kurbo::Vec2::new(10.0, 0.0), aspect: 1.0, focal: None };
+    gp.geom = Some(round);
+    let circle = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+    let same = |a: u8, b: u8| a.abs_diff(b) <= 2;
+    assert!(same(at(&circle, 2, 1), at(&circle, 1, 2)), "{circle:?}");
+    gp.geom = Some(vectorcraft_color::GradientGeom { aspect: 0.5, ..round });
+    let ellipse = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+    assert!(same(at(&ellipse, 1, 2), at(&circle, 1, 2)), "as wide: {ellipse:?}");
+    // The edge of the ellipse is halfway up the chip, where the circle is halfway along.
+    assert!(same(at(&ellipse, 2, 1), at(&circle, 0, 2)), "half as tall: {ellipse:?}");
+    // On the grid of a 20 pt chip, whose rows miss the center, a very thin ellipse still shows its first color.
+    gp.geom = Some(vectorcraft_color::GradientGeom { aspect: 0.01, ..round });
+    let (cols, rows) = chip_grid(&gp.gradient, 20.0, 20.0);
+    let thin = gradient_chip_colors(&gp, 20.0, 20.0, cols, rows);
+    assert!(thin.iter().any(|c| c.r() > 60), "{thin:?}");
+    let focal = Some(c + craft_geom::kurbo::Vec2::new(5.0, 0.0));
+    gp.geom = Some(vectorcraft_color::GradientGeom { focal, ..round });
+    let off_center = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+    assert!(at(&off_center, 3, 2) > at(&off_center, 1, 2), "lighter near the focal point: {off_center:?}");
+}
+
 /// A gradient that repeats or reflects as many times as a chip has cells (8 on a 24-point chip)
 /// still shows its runs: the grid gets more cells than runs, so its points do not all sample
 /// the same place in a run.

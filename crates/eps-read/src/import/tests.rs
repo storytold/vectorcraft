@@ -258,6 +258,9 @@ fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
     let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
     let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
     assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // On the null device it shows as little as anything else there.
+    let on_null = read(&format!("gsave nulldevice {PATH} clip {PATH} clip grestore {DRAW}"));
+    assert_eq!(objects(&on_null.document).len(), 1, "the rectangle alone");
     // So it is when an open `save` keeps the state the `grestore` goes back to.
     let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
     let [path] = &objects(&kept.document)[..] else { panic!("one object") };
