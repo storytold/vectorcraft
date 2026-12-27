@@ -2290,6 +2290,16 @@ fn put_crop_object_last(all: &mut Vec<Vec<Node>>, orders: &[Vec<usize>]) {
     all.push(cropping);
 }
 
+/// Remove the strokes of the members' shapes `all` ([`remove_strokes`]). Member `front`, the one Crop
+/// crops to, keeps those that make its cropping shape ([`front_strokes`]).
+fn remove_member_strokes(all: &mut [Vec<Node>], front: Option<usize>) {
+    for (i, lv) in all.iter_mut().enumerate() {
+        let cropping = if front == Some(i) { front_strokes(lv) } else { vec![] };
+        remove_strokes(lv);
+        lv.extend(cropping);
+    }
+}
+
 /// Make the shapes of the object in front of `leaves` one shape, so that Crop takes the whole object
 /// as its cropping shape: type gives one for each run of its characters and more for its own fills
 /// and its frame, and a path without a fill one for each of its strokes that becomes a shape. Returns
@@ -2760,11 +2770,7 @@ fn pathfinder_pieces(
         // Crop crops to the front object of the member in front, also when that draws only strokes.
         let front = if op == PathfinderOp::Crop { all.iter().rposition(|lv| !lv.is_empty()) } else { None };
         if removes_strokes(op) {
-            for (i, lv) in all.iter_mut().enumerate() {
-                let cropping = if front == Some(i) { front_strokes(lv) } else { vec![] };
-                remove_strokes(lv);
-                lv.extend(cropping);
-            }
+            remove_member_strokes(&mut all, front);
         }
         // Remove Redundant Points: each result loses the anchors that don't change its shape.
         let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };

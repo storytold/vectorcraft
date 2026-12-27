@@ -23978,6 +23978,48 @@ fn a_pathfinder_effect_is_written_on_its_side_of_the_paint() {
     assert!(paths.iter().any(|(_, color)| color.to_rgb() == green.to_rgb()), "{paths:?}");
 }
 
+/// A Pathfinder effect listed after a drop shadow stays live. It is written and read back ahead of the
+/// shadow, with several in their order, hidden ones too, and the group still draws the same.
+#[test]
+fn a_pathfinder_effect_after_a_drop_shadow_stays_live() {
+    const SHADOW: &str = "stylize.dropShadow";
+    // The effects of the group, and those read back.
+    let cases: [(&[&str], &[&str]); _] = [
+        (&[SHADOW, "pathfinder.add"], &["pathfinder.add", SHADOW]),
+        (&[SHADOW, "pathfinder.intersect"], &["pathfinder.intersect", SHADOW]),
+        (&[SHADOW, "pathfinder.exclude"], &["pathfinder.exclude", SHADOW]),
+        (&[SHADOW, "pathfinder.subtract"], &["pathfinder.subtract", SHADOW]),
+        (&[SHADOW, "pathfinder.minusBack"], &["pathfinder.minusBack", SHADOW]),
+        (&[SHADOW, "pathfinder.crop"], &["pathfinder.crop", SHADOW]),
+        (&["pathfinder.divide", SHADOW, "pathfinder.trim", "pathfinder.add"], &["pathfinder.divide", "pathfinder.trim", "pathfinder.add", SHADOW]),
+        (&[SHADOW, "pathfinder.divide"], &["pathfinder.divide", SHADOW]),
+    ];
+    for (effects, read) in cases {
+        for visible in [true, false] {
+            let what = format!("{effects:?}, shown: {visible}");
+            let made = |id: &&str| vectorcraft_doc::Effect { visible: visible || *id == SHADOW, ..fx(id, serde_json::json!({})) };
+            let own = Appearance { effects: effects.iter().map(made).collect(), ..Appearance::default() };
+            let (n, warnings, _) = read_one(|doc| squares_with(doc, 0.0, own.effects.clone()));
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            let got: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+            let want: Vec<_> = read.iter().map(|id| (*id, visible || *id == SHADOW)).collect();
+            assert_eq!(got, want, "{what}");
+            assert!(writer::same_appearance(&n.appearance, &own), "{what}: {:?}", n.appearance);
+            assert_eq!(n.children().map(Vec::len), Some(2), "{what}");
+        }
+    }
+    // One that applies after the paint goes ahead of the shadow too.
+    let after_paint = fx("pathfinder.crop", serde_json::json!({"afterPaint": true}));
+    let (n, warnings, _) = read_one(|doc| squares_with(doc, 0.0, vec![drop_shadow(), after_paint.clone()]));
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let own = Appearance { effects: vec![after_paint, drop_shadow()], ..Appearance::default() };
+    assert_eq!(n.appearance.effects.first().map(|e| e.id.as_str()), Some("pathfinder.crop"));
+    assert!(writer::same_appearance(&n.appearance, &own), "{:?}", n.appearance);
+    // The order of two Pathfinder effects counts.
+    let of = |ids: [&str; 3]| Appearance { effects: ids.map(|id| fx(id, serde_json::json!({}))).into(), ..Appearance::default() };
+    assert!(!writer::same_appearance(&of([SHADOW, "pathfinder.divide", "pathfinder.add"]), &of([SHADOW, "pathfinder.add", "pathfinder.divide"])));
+}
+
 /// The pieces that the Pathfinder effects of group `g` leave.
 fn pieces_of(g: &Node) -> Vec<Arc<Node>> {
     vectorcraft_effects::pathfinder_children(None, g, None).unwrap()
