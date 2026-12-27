@@ -17,7 +17,7 @@
 //! PDF that carries an editor's copy of its art or a VectorCraft document, known once the file is
 //! unlocked), or from the `textAs` a place gives (`__textAsGiven`), or, for a PDF, from the
 //! `textAsDefault` a place gives, and OK keeps a PDF's choice there only when it was
-//! picked in the dialog or set with `ui.dialog.set` (`__textAsPicked`); a linked place shows the
+//! changed in the dialog or with `ui.dialog.set` (`__textAsPicked`); a linked place shows the
 //! file's own text, so placing linked leaves it as it is, and Outlines clears Import PDF Pages as
 //! Links) and
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
@@ -211,8 +211,8 @@ struct State {
     password_only: bool,
     linkable: bool,
     text_as_given: bool,
-    /// The Text choice was picked in the dialog or set with `ui.dialog.set`: OK keeps it in the
-    /// `pdfTextAs` preference.
+    /// The Text choice was changed in the dialog or with `ui.dialog.set`: OK keeps it in the
+    /// `pdfTextAs` preference. Picking or setting the one already shown does not count.
     text_as_picked: bool,
     /// The Text choice was set with `ui.dialog.set`, also to the one shown: it stays when the file is
     /// unlocked, and the file `path` is set to takes it.
