@@ -15405,8 +15405,10 @@ colour is taken; documents store them as `{"model": "lab", …}`. `swatch.new {c
 `swatch.edit {name, mode: "lab"}` defines a spot colour in Lab (Swatch Options' Lab mode). `swatch.spotOptions
 {useLab}` sets the document's Spot Colors options: with `true` (the default) Lab spot colours show and print from
 their Lab values and PDF export writes their Separation spaces, and the DeviceN space of an image in one of them
-alone, with a Lab alternate (where an image or a gradient in a spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or
-`Black` is written in that process ink, its space gets no Lab alternate); with `false` art linked to them
+alone, with a Lab alternate, and in an RGB document so is the space of a gradient, mesh or image that mixes only such
+colors (in a CMYK document it stays CMYK, in which the canvas mixes them; a spot swatch named exactly `Cyan`,
+`Magenta`, `Yellow` or `Black` prints on that process plate, and its spaces keep a CMYK alternate); with `false` art
+linked to them
 takes their working-CMYK equivalents and PDF uses a DeviceCMYK alternate. Without `useLab` it answers the current
 setting.
 

@@ -63,7 +63,9 @@ fn gradients_and_images_in_lab_spot_inks_have_a_lab_alternate() {
         rect(&mut both, gradient(coral(), sage()));
         let out = pdf(&both, settings);
         let written = text(&out);
-        assert!(written.contains("[/DeviceN[/Lab#20Coral/Lab#20Sage][/Lab<<"), "a gradient, {what}: {written}");
+        // A CMYK document's canvas mixes the two in CMYK, and so does the file.
+        let lab = written.contains("[/DeviceN[/Lab#20Coral/Lab#20Sage][/Lab<<");
+        assert_eq!(lab, mode == ColorMode::Rgb, "a gradient, {what}: {written}");
         for (name, want) in [("Lab Coral", CORAL), ("Lab Sage", SAGE)] {
             let color = reopened(&out, name);
             assert!(near(color, want), "a gradient, {what}: {name} is {color:?}");
@@ -72,7 +74,7 @@ fn gradients_and_images_in_lab_spot_inks_have_a_lab_alternate() {
 }
 
 /// The tint function that file `pdf` has for its one DeviceN space of two Lab inks, from the tints
-/// of the two to a color.
+/// of the two to a Lab or CMYK color.
 fn mix_of(pdf: Vec<u8>) -> impl Fn([f32; 2]) -> Color {
     let file = Pdf::new(Arc::new(pdf)).unwrap();
     let mut functions: Vec<Function> = file
@@ -85,8 +87,34 @@ fn mix_of(pdf: Vec<u8>) -> impl Fn([f32; 2]) -> Color {
     let mix = functions.remove(0);
     move |tints| {
         let out = mix.eval(tints.into_iter().collect()).unwrap();
-        let [l, a, b] = out.as_slice().try_into().unwrap();
-        Color::Lab { l, a, b }
+        match out[..] {
+            [l, a, b] => Color::Lab { l, a, b },
+            [c, m, y, k] => Color::cmyk(c, m, y, k),
+            _ => panic!("{} components", out.len()),
+        }
+    }
+}
+
+/// A CMYK document's canvas mixes two Lab inks in the CMYK amounts they separate to, and the file
+/// has the same amounts all along the gradient, with and without a profile for its CMYK colors.
+#[test]
+fn a_mix_of_lab_spot_inks_in_a_cmyk_document_has_the_canvas_inks() {
+    let mut d = doc(ColorMode::Cmyk);
+    rect(&mut d, gradient(coral(), sage()));
+    let Paint::Gradient(g) = gradient(coral(), sage()) else { panic!() };
+    let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).expect("two inks printed over each other");
+    assert!(shown.stops.len() > 2, "{:?}", shown.stops);
+    for settings in [json!({}), json!({"output": {"profiles": "all"}})] {
+        let color = mix_of(pdf(&d, settings.clone()));
+        for s in &shown.stops {
+            let written = color([1.0 - s.offset, s.offset]);
+            let (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) = (written, s.color) else {
+                panic!("at {}, {settings}: {written:?} and {:?}", s.offset, s.color)
+            };
+            // The file holds each ink's own amounts to 1/255.
+            let near = [c - c2, m - m2, y - y2, k - k2].iter().all(|v| v.abs() <= 0.005);
+            assert!(near, "at {}, {settings}: {written:?} is not {:?}", s.offset, s.color);
+        }
     }
 }
 
