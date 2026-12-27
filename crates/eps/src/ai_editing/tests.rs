@@ -2068,7 +2068,9 @@ fn counted() -> Vec<(&'static str, Document)> {
             put(&mut doc, held);
             doc
         }),
-        ("effects on a group of type, images and members with effects", grouped_members(|n| !image_with_effects(n))),
+        // Images with effects have a test of their own:
+        // [`the_writer_counts_a_group_of_images_with_effects_as_the_reader_reads_it`].
+        ("effects on a group of type, an image and members with effects", grouped_members(|n| !image_with_effects(n))),
         ("painted clips", painted_clips()),
         ("blend", blend_doc()),
         ("blends", blends_document()),
@@ -2250,23 +2252,96 @@ fn image_with_effects(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_)) && !n.appearance.effects.is_empty()
 }
 
-/// The writer counts a group with a drop shadow over images with effects as the reader reads them too.
-/// The effects of an image can be left out alone, which has the warning about effects and not the
-/// limit's. The images' pieces are many, so some of the limits are looked at.
+/// The live effects of the objects of `program`, read back, each with the kind of its object.
+fn effects_read(program: &[u8]) -> Vec<String> {
+    let (back, _) = crate::ai_alone(program).unwrap();
+    let mut effects = vec![];
+    back.layers[0].walk(&mut |n| {
+        let kind = match n.kind {
+            NodeKind::Group { .. } => "group",
+            NodeKind::Image(_) => "image",
+            _ => "other",
+        };
+        effects.extend(n.appearance.effects.iter().map(|e| format!("{kind} {}", e.id)));
+    });
+    effects
+}
+
+/// [`the_writer_counts_objects_as_the_reader_reads_them`] for a group with a drop shadow over all of
+/// [`effect_group_members`]: at every limit too low for it, the group loses at least its shadow, with
+/// the warnings about the limit and about effects. The pieces of its bent images are many and drawing
+/// them is slow, so limits 97 apart are looked at, and those on both sides of each change between two
+/// of them in what is read back or warned of.
 #[test]
 fn the_writer_counts_a_group_of_images_with_effects_as_the_reader_reads_it() {
     let objects = |out: &AiEditingOutput| crate::import::objects_read(&out.program).unwrap();
-    let warned = |out: &AiEditingOutput, about: &str| out.warnings.iter().any(|w| w == about);
-    let doc = grouped_members(image_with_effects);
+    let doc = grouped_members(|_| true);
     let all = export_ai_editing(&doc, &opts()).unwrap();
     let read = objects(&all);
-    assert!(read > 100 && !warned(&all, writer::OBJECT_LIMIT) && !warned(&all, writer::EFFECTS), "{read} objects, {:?}", all.warnings);
+    assert!(read > 1000 && !all.warnings.iter().any(|w| w == writer::OBJECT_LIMIT || w == writer::EFFECTS), "{read} objects, {:?}", all.warnings);
     assert_eq!(export_within(&doc, &opts(), read).unwrap().program, all.program);
-    for max in (0..read).filter(|max| max % 97 == 0 || max + 20 > read) {
+    let whole = effects_read(&all.program);
+    let look = |max: usize| {
         let out = export_within(&doc, &opts(), max).unwrap();
-        let left_out = warned(&out, writer::OBJECT_LIMIT) || warned(&out, writer::EFFECTS);
-        assert!(left_out, "art or effects are left out with room for {max} of {read} objects: {:?}", out.warnings);
+        for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+            assert!(out.warnings.iter().any(|w| w == warning), "room for {max} of {read} objects: {:?}", out.warnings);
+        }
         assert!(objects(&out) <= max, "{} objects read with room for {max}", objects(&out));
+        let effects = effects_read(&out.program);
+        assert!(effects.len() < whole.len(), "room for {max} of {read} objects: {effects:?}");
+        (effects, out.warnings)
+    };
+    let mut limits: Vec<usize> = (0..read).step_by(97).collect();
+    limits.push(read - 1);
+    let mut seen: HashMap<usize, _> = limits.iter().map(|&max| (max, look(max))).collect();
+    let mut spans: Vec<(usize, usize)> = limits.windows(2).map(|w| (w[0], w[1])).collect();
+    while let Some((low, high)) = spans.pop() {
+        if high - low > 1 && seen[&low] != seen[&high] {
+            let middle = usize::midpoint(low, high);
+            seen.insert(middle, look(middle));
+            spans.extend([(low, middle), (middle, high)]);
+        }
+    }
+}
+
+/// A group with a drop shadow over an image with effects of its own that lacks room for them has the
+/// object limit's warning beside the one about effects, at every limit too low for both, also where the
+/// images' effects are given up for a symbol that only the Symbols panel holds. Where only the limit on
+/// image data is too low, it has the warning about effects alone.
+#[test]
+fn a_shadowed_group_whose_image_lacks_room_for_its_effects_warns_of_the_object_limit() {
+    let moved = || fx("distort.transform", serde_json::json!({"moveH": 20.0}));
+    for (what, effects) in [("shadow", vec![drop_shadow()]), ("moved", vec![moved()]), ("both", vec![drop_shadow(), moved()])] {
+        let mut doc = photo_doc(|d| {
+            let photo = warped_photo(d, effects);
+            with_effects(group(d, vec![photo], false), &[drop_shadow()])
+        });
+        let squares = [5.0, 20.0].map(|x| square(&mut doc, Rect::new(x, 5.0, x + 10.0, 15.0), SKY));
+        let art = group(&mut doc, squares.to_vec(), false);
+        doc.symbols.push(Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(art) });
+        let warned = |out: &AiEditingOutput| [writer::OBJECT_LIMIT, writer::EFFECTS].map(|w| out.warnings.iter().any(|x| x == w));
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(warned(&all), [false; 2], "{what}: {:?}", all.warnings);
+        assert!(effects_read(&all.program).contains(&"group stylize.dropShadow".to_string()), "{what}");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        assert!(read > 8, "{what}: {read} objects");
+        let mut effects_alone = false;
+        for max in 0..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            assert!(warned(&out)[0], "{what}, room for {max} of {read}: {:?}", out.warnings);
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let photos = images_under(&back.layers[0]).len();
+            assert!(!effects_read(&out.program).iter().any(|e| e.starts_with("group")), "{what}, room for {max} of {read}");
+            assert!(warned(&out)[1] || photos == 0, "{what}, room for {max} of {read}: {:?}", out.warnings);
+            effects_alone |= photos == 1 && back.symbols.iter().any(|s| s.name == "Unused");
+        }
+        assert!(effects_alone, "{what}: at some limits the group loses effects and no art");
+        // The samples of the image once, and some bytes more.
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(8 * 8 * 3 + 10));
+        let out = export_ai_editing(&doc, &opts());
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let out = out.unwrap();
+        assert_eq!(warned(&out), [false, true], "{what}: {:?}", out.warnings);
     }
 }
 

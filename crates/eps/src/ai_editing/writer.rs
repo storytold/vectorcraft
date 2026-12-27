@@ -339,6 +339,26 @@ impl ImageEffects {
     }
 }
 
+/// Which images' effects were given up for the object limit ([`Writer::image_effects_crowd`]), and
+/// not for the limit on image data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ImagesCrowded {
+    /// Those of images with Transforms, or with a Warp and other effects ([`ImageEffects::shapes`]).
+    shapes: bool,
+    /// Those of images with shadows, glows, feathers and blurs alone.
+    raster: bool,
+}
+
+impl ImagesCrowded {
+    /// The same once `now` gives way to `fewer`, for the object limit with `objects`: what was given up
+    /// before was given up for the reason it had then.
+    pub(super) fn after(self, now: ImageEffects, fewer: ImageEffects, objects: bool) -> Self {
+        let shapes = if now.shapes() { objects } else { self.shapes };
+        let raster = if now == ImageEffects::None { self.raster } else { objects };
+        Self { shapes: shapes && !fewer.shapes(), raster: raster && fewer == ImageEffects::None }
+    }
+}
+
 /// Room within the object limit and the limit on image data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ImageRoom {
@@ -478,6 +498,8 @@ pub(super) struct Writer<'a> {
     depth_refusals: usize,
     /// Which images may keep their effects in an art style ([`Self::check_left`]).
     pub(super) image_effects: ImageEffects,
+    /// Which of the others may not for the object limit.
+    pub(super) images_crowded: ImagesCrowded,
     /// An image was written so with shadows, glows, feathers and blurs alone.
     image_effects_written: bool,
     /// An image was written so with Transforms, or with a Warp and such effects, another Warp or an
@@ -496,7 +518,7 @@ pub(super) struct Writer<'a> {
     image_effects_short: usize,
     definition_image_effects_short: usize,
     /// The same for the object limit alone.
-    image_effects_crowded: usize,
+    pub(super) image_effects_crowded: usize,
     definition_image_effects_crowded: usize,
     /// How many images with Transforms or a Warp also have shadows, glows, feathers or blurs that
     /// their drawn looks leave out, and how many of them are in the definitions written.
@@ -1162,6 +1184,7 @@ impl<'a> Writer<'a> {
             missing_anchors: 0,
             depth_refusals: 0,
             image_effects: ImageEffects::All,
+            images_crowded: ImagesCrowded::default(),
             image_effects_written: false,
             image_shapes_written: false,
             image_shapes: ImageRoom::default(),

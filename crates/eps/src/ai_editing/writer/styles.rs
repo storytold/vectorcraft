@@ -2710,7 +2710,9 @@ impl Writer<'_> {
     /// group of its drawn look and as itself ([`Self::style_image_bytes`]), or for all the document's
     /// images with such effects written so ([`Self::image_effects`]). One with Transforms, or with a Warp and
     /// such effects, a Transform, another Warp or an opacity mask, takes the checks it needs
-    /// ([`checks_of`]) and needs room as well ([`Self::shape_check_left`]).
+    /// ([`checks_of`]) and needs room as well ([`Self::shape_check_left`]). Without room for its objects
+    /// in a group being written with an art style, it costs the group the style
+    /// ([`Self::crowded_member`]).
     pub(super) fn check_left(&mut self, n: &Node, orig: &Node) -> bool {
         if let NodeKind::Image(im) = &orig.kind
             && live_effects_image(orig)
@@ -2720,14 +2722,17 @@ impl Writer<'_> {
                 return self.shape_check_left(n, orig, &shown);
             }
             if self.image_effects == ImageEffects::None {
+                self.crowded_member(orig, &shown, self.images_crowded.raster);
                 return false;
             }
             let Some(bytes) = self.style_image_bytes(orig, &shown) else { return false };
             let twice = ImageRoom { objects: 3, bytes: bytes.saturating_mul(2) };
             let past = self.payload_bytes.saturating_add(twice.bytes) > super::images::max_image_data();
-            if !past && self.has_room(twice.objects) {
+            let fits = self.has_room(twice.objects);
+            if !past && fits {
                 return true;
             }
+            self.crowded_member(orig, &shown, !fits);
             // Its opacity mask, whose room is estimated, may still have none then
             // ([`Self::image_effects_tried`]).
             if self.room_without_shapes(twice, ImageRoom::default()) {
@@ -3269,6 +3274,7 @@ impl Writer<'_> {
     /// other art. So is one in a graph written as a graph.
     fn shape_check_left(&mut self, n: &Node, orig: &Node, shown: &ImageObject) -> bool {
         if !self.image_effects.shapes() || (self.in_graph && self.hidden == 0) {
+            self.crowded_member(orig, shown, self.images_crowded.shapes);
             return false;
         }
         let Some((objects, images)) = look_size(n) else { return false };
@@ -3277,6 +3283,7 @@ impl Writer<'_> {
         let pieces = effects.iter().any(|e| e.visible && e.id.starts_with("warp.")) && !self.image_placed(shown);
         let copies = if pieces { warped_copies(orig) } else { images.saturating_add(1) };
         if !self.has_room(objects.saturating_add(2)) {
+            self.crowded_member(orig, shown, true);
             return false;
         }
         let Some(bytes) = self.style_image_bytes(orig, shown) else { return false };
@@ -3290,6 +3297,18 @@ impl Writer<'_> {
         self.drawn_warps += usize::from(!map_changes);
         self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
+    }
+
+    /// Image `orig` with live effects (`shown` its image object) isn't written with an art style, for
+    /// the object limit when it is `crowded`. As a member of a group being written with one, it costs
+    /// the group its own effects ([`Self::member_lost`]), which has the limit's warning, as where the
+    /// group's other members have no room. An image that is no member loses its effects alone, which
+    /// has the warning about effects ([`Self::effects`]). One that never has a style costs the group its
+    /// effects at any limit.
+    fn crowded_member(&mut self, orig: &Node, shown: &ImageObject, crowded: bool) {
+        if crowded && self.at_group() && self.style_image_bytes(orig, shown).is_some() {
+            self.warn(super::OBJECT_LIMIT);
+        }
     }
 
     /// What is left of the reader's checks of Transform's copies ([`crate::import::CopyChecks`]) once
@@ -5800,6 +5819,24 @@ mod tests {
             let kept = 1 + usize::from(defined);
             assert_eq!((w.image_shapes, w.shaped_effects_written, w.effects_left_out), (left, kept, kept), "defined: {defined}");
         }
+    }
+
+    /// Effects of images that are given up for one limit keep that reason when others are given up for
+    /// the other limit after them, and lose it once they are tried again.
+    #[test]
+    fn the_effects_of_images_keep_the_limit_they_were_given_up_for() {
+        use super::super::ImagesCrowded;
+        let (none, all) = (ImagesCrowded::default(), ImageEffects::All);
+        for (objects, then) in [(true, false), (false, true)] {
+            let first = none.after(all, ImageEffects::Raster, objects);
+            assert_eq!(first, ImagesCrowded { shapes: objects, raster: false });
+            let second = first.after(ImageEffects::Raster, ImageEffects::None, then);
+            assert_eq!(second, ImagesCrowded { shapes: objects, raster: then });
+        }
+        assert_eq!(none.after(all, ImageEffects::None, true), ImagesCrowded { shapes: true, raster: true });
+        let tried = none.after(all, ImageEffects::RasterTried(1), true);
+        assert_eq!(tried, ImagesCrowded { shapes: true, raster: false });
+        assert_eq!(tried.after(ImageEffects::RasterTried(1), ImageEffects::AllAgain, true), none);
     }
 
     /// An image without room for its shadow beside another image's Transform, for the limit on image

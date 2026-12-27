@@ -522,7 +522,7 @@ struct Written {
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let live = (keep_wraps, true, writer::ImageEffects::All);
+    let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
     let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default()));
     let (mut out, _) = out?;
@@ -580,8 +580,8 @@ fn weigh_warps(w: &mut Writer, unstyled_warps: bool, definition_styles: bool) {
 /// the shadow, glow, feather or blur of one, was left out for the limit on image data
 /// ([`Writer::image_effects_cut`]), or such an effect, other art or a panel's symbol, pattern or brush
 /// had no room ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`],
-/// [`Writer::image_effects_tried`]). At the object limit the graphs are written as their art first,
-/// which looks the same.
+/// [`Writer::image_effects_tried`]), with `crowded` for the object limit ([`Writer::images_crowded`]).
+/// At the object limit the graphs are written as their art first, which looks the same.
 ///
 /// Whether no art was left out for the limits on objects and image data comes with it, apart from the
 /// patterns only graphic styles use; false after such a retry. Graphic styles with pattern fills
@@ -596,7 +596,7 @@ fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
-    (keep_wraps, designs_live, image_effects): (bool, bool, writer::ImageEffects),
+    (keep_wraps, designs_live, image_effects, crowded): (bool, bool, writer::ImageEffects, writer::ImagesCrowded),
     eps_page: Option<Rect>,
     refused: &Refused,
 ) -> Result<(Written, bool), String> {
@@ -756,6 +756,7 @@ fn export_held_inner(
     w.max_objects = max_objects;
     w.warped_patterns = warped_patterns;
     w.image_effects = image_effects;
+    w.images_crowded = crowded;
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
@@ -799,19 +800,19 @@ fn export_held_inner(
     // Each retry lets go of this pass's image data before it writes its own.
     if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return retry((keep_wraps, designs_live, fewer));
+        return retry((keep_wraps, designs_live, fewer, crowded.after(image_effects, fewer, false)));
     }
     if w.designs_cut_art() {
         drop(w);
-        return retry((keep_wraps, false, image_effects));
+        return retry((keep_wraps, false, image_effects, crowded));
     }
     if let Some(fewer) = w.image_effects_crowd() {
         drop(w);
-        return retry((keep_wraps, designs_live, fewer));
+        return retry((keep_wraps, designs_live, fewer, crowded.after(image_effects, fewer, true)));
     }
     if w.wrapped_type_cut() {
         drop(w);
-        return retry((false, designs_live, image_effects));
+        return retry((false, designs_live, image_effects, crowded));
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -822,22 +823,23 @@ fn export_held_inner(
     w.palette(&mut palette);
     if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return retry((keep_wraps, designs_live, fewer));
+        return retry((keep_wraps, designs_live, fewer, crowded.after(image_effects, fewer, false)));
     }
     if w.designs_cut_art() {
         drop(w);
-        return retry((keep_wraps, false, image_effects));
+        return retry((keep_wraps, false, image_effects, crowded));
     }
     let fewer = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels());
+    let objects = fewer.is_some() || w.image_effects_crowded > 0;
     if let Some(fewer) = fewer.or_else(|| w.image_effects_tried()) {
         drop(w);
-        return retry((keep_wraps, designs_live, fewer));
+        return retry((keep_wraps, designs_live, fewer, crowded.after(image_effects, fewer, objects)));
     }
     let whole = !w.art_left_out();
     // The panel's styles with pattern fills: their patterns add definitions.
     let (late, past) = w.patterned_panel_styles();
     if let Some(refused) = refused.again(whole, late, past) {
-        let held = (keep_wraps, designs_live, image_effects);
+        let held = (keep_wraps, designs_live, image_effects, crowded);
         let (mut out, again_whole) = export_held_inner(source, o, max_objects, held, eps_page, &refused)?;
         if again_whole {
             // Why the styles refused are left out. Without the links to styles past the list, what is
