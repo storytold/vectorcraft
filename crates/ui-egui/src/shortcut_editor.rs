@@ -136,10 +136,45 @@ pub(crate) struct Snapshot {
     pub entries: Arc<[Entry]>,
 }
 
+/// The entries for the plug-ins installed and the scripts listed now: [`plugin_snapshot`] with the
+/// rows of File › Scripts ([`crate::scripts_menu::rows`]).
+pub(crate) fn snapshot() -> Arc<Snapshot> {
+    crate::scripts_menu::snapshot_with_rows(plugin_snapshot(), with_scripts)
+}
+
+/// `base` with an entry for each script of `rows` after its own. A script whose group and label
+/// another entry has shows its key ([`Entry::shows_key`]).
+fn with_scripts(base: &Snapshot, rows: &[crate::scripts_menu::ScriptRow]) -> Snapshot {
+    let scripts: Vec<Entry> = rows
+        .iter()
+        .map(|row| Entry {
+            key: row.command.key(),
+            label: row.label.clone(),
+            group: row.path.join(" › "),
+            is_tool: false,
+            shows_key: false,
+            english: None,
+        })
+        .collect();
+    let mut names: HashMap<String, usize> = HashMap::new();
+    for e in base.entries.iter().chain(&scripts) {
+        *names.entry(name_of(e, &e.group, &e.label)).or_default() += 1;
+    }
+    let shared = |e: &Entry| names.get(&name_of(e, &e.group, &e.label)).is_some_and(|n| *n > 1);
+    let scripts = scripts.into_iter().map(|e| Entry { shows_key: shared(&e), ..e });
+    Snapshot {
+        revision: base.revision,
+        lang: base.lang,
+        effects: base.effects.clone(),
+        filters: base.filters.clone(),
+        entries: base.entries.iter().cloned().chain(scripts).collect(),
+    }
+}
+
 /// The entries for the plug-ins installed now: rebuilt when a plug-in is installed or removed, so
 /// a live-effect or filter plug-in installed later has its row, and one removed has none, and when
 /// the UI language changes, so plug-in items show the plug-in's text in it.
-pub(crate) fn snapshot() -> Arc<Snapshot> {
+fn plugin_snapshot() -> Arc<Snapshot> {
     static LAST: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
     let lang = crate::i18n::current().code();
     let mut revision = menus::plugin_revision();
@@ -425,13 +460,15 @@ fn item_rows_on(target: Target) -> ItemRows {
     rows
 }
 
-/// Has the menu item that runs command `id` with `params` a row of its own ([`item_rows`])?
+/// Has the menu item that runs command `id` with `params` a row of its own ([`item_rows`])? So has a script of the
+/// Scripts folder, listed now or not ([`crate::scripts_menu::script_of`]).
 pub(crate) fn has_item_row(id: &str, params: &Value) -> bool {
-    !is_bare(params) && item_rows().has(id, params)
+    !is_bare(params) && (item_rows().has(id, params) || crate::scripts_menu::script_of(id, params).is_some())
 }
 
 /// What a key given to the row of the menu item that runs `id` with `params` runs: what a click on that item runs
-/// ([`menus::click_target`]). `None` for a command without such a row.
+/// ([`menus::click_target`]). `None` for a command without such a row, and for a script, whose key runs its command
+/// as it is.
 pub(crate) fn item_row_target(id: &str, params: &Value) -> Option<(String, Value)> {
     if !has_item_row(id, params) {
         return None;
@@ -598,26 +635,32 @@ fn opacity_preset_pattern() -> &'static str {
 
 /// Entry `e`'s label in the UI language, by its command or effect id first, as the menus name it. A
 /// plug-in's own name and its commands' labels, already in the UI language from the plug-in's
-/// translations, are not translated again.
+/// translations, are not translated again, and neither is a script's file name.
 fn shown_label(e: &Entry) -> Cow<'_, str> {
     if let Some(label) = composed_label(&e.key) {
         return Cow::Owned(label);
     }
-    let plugin = e.key.starts_with("plugin:")
-        || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
-        || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
-    if plugin {
-        return Cow::Borrowed(&e.label);
-    }
     // A key is `id` or `id {params}`, and an effect's is `effect:<effect id>`.
     let id = e.key.split(' ').next().unwrap_or(&e.key);
+    let own_name = e.key.starts_with("plugin:")
+        || id == crate::scripts_menu::COMMAND
+        || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
+        || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
+    if own_name {
+        return Cow::Borrowed(&e.label);
+    }
     Cow::Borrowed(crate::i18n::t_id(id.strip_prefix("effect:").unwrap_or(id), &e.label))
 }
 
 /// A menu path in the UI language, one segment at a time; a plug-in's name after Object › Plug-ins
-/// or Effect › Plug-ins stays as the plug-in gives it ([`crate::dialogs::plugin::translate_path`]).
+/// or Effect › Plug-ins stays as the plug-in gives it ([`crate::dialogs::plugin::translate_path`]),
+/// and the subfolders after File › Scripts keep their names.
 pub(crate) fn shown_group(group: &str) -> String {
-    crate::dialogs::plugin::translate_path(group, |s| tl!(s))
+    const SCRIPTS: &str = "File › Scripts";
+    match group.strip_prefix(SCRIPTS).and_then(|rest| rest.strip_prefix(" › ")) {
+        Some(folders) => format!("{} › {folders}", shown_group(SCRIPTS)),
+        None => crate::dialogs::plugin::translate_path(group, |s| tl!(s)),
+    }
 }
 
 /// How Keyboard Shortcuts names entry `e`: a tool by its label, the others after their menu, and
@@ -882,9 +925,10 @@ fn runs_without_params(params: &str) -> bool {
 
 /// Do `shortcuts.list` and [`export_sections`] list `e` under `keymap`? An entry that
 /// [`needs_a_value`] is listed only while the user has given it a shortcut that the keymap uses, in
-/// any context (a hold alone is none). The dialog's table lists more of them ([`in_table`]).
+/// any context (a hold alone is none). The dialog's table lists more of them ([`in_table`]). A script outside the
+/// automation read roots is left out ([`crate::scripts_menu::may_list`]).
 fn listed(keymap: &Keymap, e: &Entry) -> bool {
-    !needs_a_value(&e.key) || keymap.bindings(&command_of(&e.key)).iter().any(|b| !b.trigger.is_hold())
+    crate::scripts_menu::may_list(&e.key) && (!needs_a_value(&e.key) || keymap.bindings(&command_of(&e.key)).iter().any(|b| !b.trigger.is_hold()))
 }
 
 /// Does a shortcut for the entry `key` run nothing useful: the command [`needs_a_value`], no other command asks for it
@@ -1657,6 +1701,17 @@ fn dialog<'a>(keymap: &'a mut Keymap, sets: &'a mut Profiles, hold: &'a mut Hold
     ShortcutsDialog::new(keymap).sets(sets, &BUILTINS).holds(hold).options(options)
 }
 
+/// Moves Type tool copies and whole script paths in the dialog's keymap and saved sets.
+fn migrate_dialog_set(keymap: &mut Keymap, sets: &mut Profiles) {
+    let mut live = keymap.overrides().clone();
+    let copies = move_type_copies(&mut live, keymap.platform());
+    let scripts = move_script_paths(&mut live);
+    if copies || scripts {
+        clean_saved_sets(sets);
+        keymap.set_overrides(live);
+    }
+}
+
 /// Keyboard Shortcuts for this pass, while it is open: the review or the set waiting for it, the
 /// dialog, and what it reports.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -1704,14 +1759,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(text) = pending_import.take() {
         match dialog(keymap, sets, hold, &options).import_json(ui, state, &text) {
-            // The dialog took the file's set as it is: it and the saved set lose the Type tool's copies alike.
-            Ok(_) => {
-                let mut live = keymap.overrides().clone();
-                if move_type_copies(&mut live, keymap.platform()) {
-                    clean_saved_sets(sets);
-                    keymap.set_overrides(live);
-                }
-            }
+            Ok(_) => migrate_dialog_set(keymap, sets),
             Err(e) => state.show_error(e.to_string()),
         }
     }
@@ -1721,7 +1769,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         )))
     });
     read_keyed_value_commands(keymap);
+    let before_show = sets.active_name(&BUILTINS).to_string();
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
+    if sets.active_name(&BUILTINS) != before_show {
+        migrate_dialog_set(keymap, sets);
+    }
     // Keep Both of a newer default is written into the set. A set chosen or imported in this pass is pinned in the next.
     if matches!(outcome, Some(Outcome::Changed))
         && app.shortcuts_pinned.as_deref() == Some(sets.active_name(&BUILTINS))
@@ -1963,6 +2015,7 @@ fn keep_new_defaults(before: &Overrides, edited: &Overrides, snapshot: &Snapshot
 /// here, with the app's command scopes: this runs for the active set at startup and for each set selected later.
 /// Returns what the status bar says when the set was too full to migrate.
 pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> Option<&'static str> {
+    clean_script_paths(&mut app.ui.shortcut_sets);
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
     let mut overrides = active.clone();
     drop_clicks(&mut overrides, crate::keymap::platform());
@@ -2102,8 +2155,31 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     true
 }
 
-/// [`drop_clicks`] and [`move_type_copies`] for every user set in `sets`, as the settings load and
-/// after an import, so the set in use, the Keyboard Shortcuts dialog and `shortcuts.export` read the
+/// Moves each shortcut saved for a script by its whole path (`{path}`) to the script's row, unless the row has one
+/// ([`crate::scripts_menu::key_of_saved_path`]). Returns whether any moved.
+pub(crate) fn move_script_paths(overrides: &mut Overrides) -> bool {
+    let row_of = |(key, texts): (&str, &[String])| Some((key.to_string(), crate::scripts_menu::key_of_saved_path(key)?, texts.to_vec()));
+    let saved: Vec<(String, String, Vec<String>)> = overrides.iter().filter_map(row_of).collect();
+    for (key, row, texts) in &saved {
+        overrides.remove(key);
+        if overrides.get(row).is_none() {
+            let _ = overrides.insert(row.clone(), texts.clone());
+        }
+    }
+    !saved.is_empty()
+}
+
+/// [`clean_saved_sets`] when a set has a shortcut saved for a script by its whole path, which [`move_script_paths`]
+/// finds once the Scripts folder is known: after the settings load.
+pub(crate) fn clean_script_paths(sets: &mut Profiles) {
+    let has_path = |set: &Overrides| set.iter().any(|(key, _)| crate::scripts_menu::key_of_saved_path(key).is_some());
+    if sets.sets().values().any(has_path) {
+        clean_saved_sets(sets);
+    }
+}
+
+/// [`drop_clicks`], [`move_type_copies`] and [`move_script_paths`] for every user set in `sets`, as the settings load
+/// and after an import, so the set in use, the Keyboard Shortcuts dialog and `shortcuts.export` read the
 /// same bindings. The set in use stays in use.
 pub(crate) fn clean_saved_sets(sets: &mut Profiles) {
     // Built-in names first, so each name below is one `save_as` stores.
@@ -2118,7 +2194,8 @@ pub(crate) fn clean_saved_sets(sets: &mut Profiles) {
             // keymap drops, and no copy takes them.
             let clicks = drop_clicks(&mut overrides, platform);
             let copies = move_type_copies(&mut overrides, platform);
-            (copies || clicks).then(|| (name.clone(), overrides))
+            let scripts = move_script_paths(&mut overrides);
+            (copies || clicks || scripts).then(|| (name.clone(), overrides))
         })
         .collect();
     if cleaned.is_empty() {
@@ -2771,6 +2848,34 @@ mod tests {
         let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
         assert_eq!(keys(keymap.overrides()), want, "the dialog's Import…");
         assert_eq!(keys(app.ui.shortcut_sets.active_overrides(&BUILTINS)), want, "the set it saved");
+    }
+
+    #[test]
+    fn the_dialog_import_moves_a_scripts_whole_path_to_its_row() {
+        let (mut app, _) = app();
+        crate::testing::background::threaded(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("shortcut-dialog-script");
+        let path = dir.join("Draw.jsx");
+        std::fs::write(&path, "").unwrap();
+        app.session.attach_scripts_dir(dir.to_path_buf());
+        crate::scripts_menu::refresh(&app, &ctx);
+        crate::scripts_menu::finish();
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+
+        let saved = CommandRef::with_params(crate::scripts_menu::COMMAND, json!({ "path": path })).key();
+        let row = CommandRef::with_params(crate::scripts_menu::COMMAND, json!({ "script": "Draw.jsx" })).key();
+        let file = json!({"format": JSON_FORMAT, "version": 1, "name": "Studio", "overrides": {(&saved): "Shift+F11"}});
+        open(&mut app);
+        dialog_pass(&mut app, &ctx);
+        import_into_dialog(&mut app, "Studio.json", file.to_string().as_bytes()).unwrap();
+        dialog_pass(&mut app, &ctx);
+
+        let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+        for set in [keymap.overrides(), app.ui.shortcut_sets.active_overrides(&BUILTINS)] {
+            assert_eq!(set.get(&row), Some(&["Shift+F11".to_string()][..]));
+            assert!(set.get(&saved).is_none());
+        }
     }
 
     /// `entries` of command keys as a set, saved as `move_type_copies` leaves it.

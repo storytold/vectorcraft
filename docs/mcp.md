@@ -8725,14 +8725,22 @@ The rest of this section is VectorCraft's own rules:
   The file is read once for that check, and the text that read checked is the text that runs; its `#include` lines
   and `$.evalFile` read in the folder that read found. `script.run {path, installed: true}` runs a listed script the
   same way.
+- Each listed script has a row in Edit › Keyboard Shortcuts, under File › Scripts and its subfolders, and can be a
+  button of a toolbar made with New Toolbar. The menu item shows the script's shortcut. The shortcut and the button
+  name the script by its path below the `Scripts` folder, so they still apply when the settings folder moves and in an
+  exported shortcut set. A script whose file is renamed or removed keeps its row, its shortcut and its button; using
+  them runs nothing and shows `the script is no longer in the Scripts folder` in the status bar, and they run the
+  script again once a file with that path is back. Holding the shortcut's key down runs the script once. A script
+  whose saved id is longer than 256 bytes has no row and cannot be a button.
 - The web build has no Scripts folder, and neither has a run with `VECTORCRAFT_NO_PREFS` set.
 
 `script.listInstalled {}` returns the same listing: `{folder, scripts: [{path, label, folders}], truncated,
 unreadable}`, with the scripts in menu order and `folders` the labels of the subfolders a script is in. `folder` is
-`null` without a Scripts folder. `ui.runInstalledScript {path}` runs one of them by the `path` the listing gave, as
-its menu item does. Under `--automation-read-root`, `script.listInstalled` lists the folder only when the folder lies
-inside a read root, `ui.runInstalledScript` runs a script only when the script lies inside one, and `ui.menu.list`
-leaves out the listed scripts outside the read roots.
+`null` without a Scripts folder. `ui.runInstalledScript {path}` runs one of them by the `path` the listing gave, and
+`ui.runInstalledScript {script}` by its path below the folder with `/` between the folders (`Export/PNG.jsx`), which is
+what its menu item gives. Under `--automation-read-root`, `script.listInstalled` lists the folder only when the folder
+lies inside a read root, `ui.runInstalledScript` runs a script only when the script lies inside one, and
+`ui.menu.list`, `shortcuts.list` and `shortcuts.exportText` leave out the scripts outside the read roots.
 
 ```json
 {"name":"run_command","arguments":{"command":"script.listInstalled","params":{}}}
@@ -17809,6 +17817,11 @@ menu path and label, each shows its id after the name. `shortcuts.set {id: "plug
 path and label, with its id when the row shows it, and the key runs what a click on the item runs, `plugin.dialog
 {id}`. A removed plug-in's row goes away and its key runs nothing; its shortcut stays saved and applies again when a
 plug-in with the same id is installed.
+
+Each script of the Scripts folder is its own row under File › Scripts and its subfolders, named as its menu item is
+and with no default shortcut. Its id is `ui.runInstalledScript`, a space and the script's path below the folder as
+JSON: `ui.runInstalledScript {"script":"Export/PNG.jsx"}`. A script that is no longer in the folder keeps its row
+while it has a shortcut (see [Script engines](#script-engines)).
 
 `shortcuts.exportText {path?, format?, pageSize?}` saves the current set's shortcut list as a UTF-8 text file, as
 Edit › Keyboard Shortcuts › Export Text… does with the dialog's set as edited so far. The file starts with a "Keyboard

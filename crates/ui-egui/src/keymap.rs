@@ -9,7 +9,8 @@
 //! Type › Change Case item, is its command with its params (`type.changeCase {"case":"upper"}`), as
 //! [`CommandRef::key`] writes it. So is a setting's row on the Preferences tab
 //! (`ui.preferences.toggle {"key":"usePreciseCursors"}`) and on the While Held tab
-//! (`ui.whileHeld {"command":"view.smartGuides"}`). Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
+//! (`ui.whileHeld {"command":"view.smartGuides"}`), and so is a script of the Scripts folder, by its path below the
+//! folder (`ui.runInstalledScript {"script":"Export/PNG.jsx"}`). Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
 //! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
 use std::collections::HashSet;
@@ -157,10 +158,12 @@ fn in_known_scope(binding: &Binding) -> bool {
 /// `overrides` as the window's keymap takes them. Each Effect menu item's shortcut is under the
 /// command its item runs while the menu holds `effects`: a shortcut saved while a plug-in effect was
 /// missing, or while it had options it no longer has, stays that effect's. The Type tool's copies of
-/// app commands have no entry of their own ([`shortcut_editor::move_type_copies`]).
+/// app commands have no entry of their own ([`shortcut_editor::move_type_copies`]). A shortcut saved for
+/// a script by its whole path is the one of its row ([`shortcut_editor::move_script_paths`]).
 pub(crate) fn overrides_in_use(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
     let mut out = overrides.clone();
     shortcut_editor::move_type_copies(&mut out, platform());
+    shortcut_editor::move_script_paths(&mut out);
     for (k, texts) in overrides.iter() {
         let entry = entry_of_stored(k);
         if !entry.starts_with("effect:") {
@@ -254,10 +257,13 @@ pub fn paste_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform
 }
 
 /// Every listed entry as the crate sees it, in dispatch priority: commands (engine, then UI),
-/// panels, tools. Each tool is its own group: tools never cycle.
+/// panels, tools, then the scripts of the Scripts folder, so that no script takes the place of a
+/// command of the app in a full keymap. Each tool is its own group: tools never cycle.
 pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<CommandDef> {
     let rank = |e: &Entry| {
-        if e.is_tool {
+        if e.key.starts_with(crate::scripts_menu::COMMAND) {
+            3
+        } else if e.is_tool {
             2
         } else if e.key.starts_with("panel:") {
             1

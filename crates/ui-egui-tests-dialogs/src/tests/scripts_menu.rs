@@ -60,14 +60,14 @@ fn the_folders_scripts_are_listed_above_check_script_and_other_script() {
     assert_eq!(shape(&scripts()), FIXED, "before the first read");
     read(&app);
     assert_eq!(shape(&scripts()), FIXED, "an empty folder");
-    let draw = write(&dir, "Draw Two.jsx", DRAW);
+    write(&dir, "Draw Two.jsx", DRAW);
     write(&dir, "Export/All Artboards.js", "");
     write(&dir, "notes.txt", "");
     read(&app);
     let items = scripts();
     assert_eq!(shape(&items), format!("Draw Two, Export/[All Artboards], -, {FIXED}"));
     assert!(
-        matches!(&items[0], Node::Item(i) if i.command.id == scripts_menu::COMMAND && i.command.params == json!({ "path": draw })),
+        matches!(&items[0], Node::Item(i) if i.command.id == scripts_menu::COMMAND && i.command.params == json!({ "script": "Draw Two.jsx" })),
         "{:?}",
         items[0]
     );
@@ -107,14 +107,14 @@ fn a_script_runs_its_own_file_whatever_its_name_ends_with() {
     let dir = folder("names");
     let mut app = app(&dir);
     // A label that ends like a menu item that asks for its parameters first.
-    let dots = write(&dir, "Draw….js", DRAW);
+    write(&dir, "Draw….js", DRAW);
     write(&dir, "Draw.js", "vc.run('shape.rectangle', {x:0,y:0,width:1,height:1});");
     read(&app);
     let items = scripts();
     assert_eq!(shape(&items[..2]), "Draw, Draw…");
     let Node::Item(item) = &items[1] else { panic!("{:?}", items[1]) };
     let (label, id, p) = (item.label.as_str(), item.command.id.as_str(), &item.command.params);
-    assert_eq!(menus::click_target(label, id, p), (scripts_menu::COMMAND.to_string(), json!({ "path": dots })));
+    assert_eq!(menus::click_target(label, id, p), (scripts_menu::COMMAND.to_string(), json!({ "script": "Draw….js" })));
     menus::run_ui_command(&mut app, id, p).unwrap().unwrap();
     finish(&mut app);
     assert_eq!(objects(&app), 2, "the file the item names ran, not its neighbor");
@@ -269,14 +269,14 @@ fn a_menu_listing_under_a_read_root_leaves_out_scripts_outside_it() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine};
     let dir = folder("read-root");
     let app = app(&dir);
-    let path = write(&dir, "Export/All Artboards.js", "");
+    write(&dir, "Export/All Artboards.js", "");
     read(&app);
     let scripts = || menus::menu_entries(&app).into_iter().filter(|e| e.command.as_deref() == Some(scripts_menu::COMMAND)).collect::<Vec<_>>();
     let listed = scripts();
     assert_eq!(listed.len(), 1);
     assert_eq!(
         (&listed[0].path, &listed[0].label, &listed[0].params),
-        (&vec!["File".to_string(), "Scripts".into(), "Export".into()], &"All Artboards".to_string(), &json!({ "path": path }))
+        (&vec!["File".to_string(), "Scripts".into(), "Export".into()], &"All Artboards".to_string(), &json!({ "script": "Export/All Artboards.js" }))
     );
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -291,7 +291,7 @@ fn a_menu_listing_under_a_read_root_leaves_out_scripts_outside_it() {
 fn the_macos_menu_bar_lists_the_same_scripts_and_follows_a_new_listing() {
     let dir = folder("native");
     let app = app(&dir);
-    let path = write(&dir, "Export/All Artboards.js", "");
+    write(&dir, "Export/All Artboards.js", "");
     let before = scripts_menu::revision();
     scripts_menu::refresh(&app, &ctx());
     let noting = scripts_menu::revision();
@@ -307,7 +307,7 @@ fn the_macos_menu_bar_lists_the_same_scripts_and_follows_a_new_listing() {
     let [Node::Item(script)] = children.as_slice() else { panic!("{children:?}") };
     assert_eq!(
         (script.label.as_str(), script.command.id.as_str(), &script.command.params),
-        ("All Artboards", scripts_menu::COMMAND, &json!({ "path": path }))
+        ("All Artboards", scripts_menu::COMMAND, &json!({ "script": "Export/All Artboards.js" }))
     );
     assert!(script.enabled && script.shortcut.is_none());
     // A read that finds the same scripts changes nothing the menu bar would rebuild for.

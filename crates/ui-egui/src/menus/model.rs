@@ -821,7 +821,10 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     let in_use = crate::keymap::overrides_in_use(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
     if in_use != *app.shortcut_overrides {
         app.shortcut_overrides = std::sync::Arc::new(in_use);
+        crate::shortcut_editor::clean_script_paths(&mut app.ui.shortcut_sets);
     }
+    // A script with a shortcut or a button has a row in the catalog before the first listing and while its file is away.
+    crate::scripts_menu::note_saved(app);
     // The Symbols panel menu's states read the selection's instances from the walk this keeps.
     crate::panels::symbols::cache_instances(app);
     // The Glyphs panel menu's East Asian glyph forms read the faces that draw the selected text from the layout this keeps.
