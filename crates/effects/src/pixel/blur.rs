@@ -148,9 +148,9 @@ fn smart_grid(r: f64, samples: u32) -> (Vec<Vec2>, usize) {
     }
 }
 
-/// How far from a pixel Smart Blur's edge modes ([`smart_edges`]) read, in the units of `radius`:
-/// `radius`, and the box blur of the copy that a wide radius's offsets are read from.
-pub(super) fn edge_reach(radius: f64, samples: u32) -> f64 {
+/// How far from a pixel Smart Blur reads in every mode, in the units of `radius`: `radius`, and the
+/// box blur of the copy that a wide radius's offsets are read from ([`smart_grid`]).
+pub(super) fn smart_reach(radius: f64, samples: u32) -> f64 {
     radius + radius / (samples.clamp(3, 15) as f64 - 1.0)
 }
 

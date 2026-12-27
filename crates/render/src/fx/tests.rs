@@ -8690,7 +8690,7 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
 }
 
 #[test]
-fn the_window_before_a_narrow_blur_reaches_the_adjacent_pixel() {
+fn the_window_before_a_narrow_step_reaches_the_adjacent_pixel() {
     let view = Rect::new(0.0, 0.0, 10.0, 10.0);
     let whole = view.inflate(100.0, 100.0);
     let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
@@ -8699,6 +8699,8 @@ fn the_window_before_a_narrow_blur_reaches_the_adjacent_pixel() {
         ("blur.gaussian", json!({"radius": 0.5})),
         ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0.5})),
         ("sharpen.unsharpMask", json!({"radius": 0.1})),
+        // Mosaic Tiles blurs nothing, but lights each pixel by the ones above and below it.
+        ("texture.mosaicTiles", json!({})),
     ] {
         let after = fx(id, params);
         for px in [1.0, 4.0] {
@@ -8805,7 +8807,7 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
 }
 
 #[test]
-fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_blur() {
+fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_step() {
     use super::pixels::crop_budget;
     use super::raster::{split_window, view_margin, widest_pixel};
 
@@ -8829,6 +8831,13 @@ fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_blur() {
     let wide = drawn(side, margin, budget);
     assert!(wide > 4.0 && margin >= 3.0 * wide, "{margin} px around the view for pixels {wide} px wide");
 
+    // Mosaic Tiles lights each pixel by the ones above and below it, without a blur.
+    let tiles = Effect { id: "texture.mosaicTiles".into(), params: json!({}), visible: true };
+    let tiles = vectorcraft_effects::raster_effects(&vec![tiles; 3]);
+    let (margin, _) = view_margin(&tiles[..1], 1.0, 1.0, (2.0 * side, 2.0 * side), budget).unwrap();
+    let wide = drawn(2.0 * side, margin, budget);
+    assert!(wide > 8.0 && margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+
     // The pixels that Crosshatch looks across make the raster's wider than the reach of the blur.
     let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
     let mut chain = vectorcraft_effects::raster_effects(&vec![crosshatch; 7]);
@@ -8840,9 +8849,14 @@ fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_blur() {
     assert!(margin - hatching >= wide - 1e-6, "{margin} px with the blur and {hatching} px without, for a pixel {wide} px wide");
 
     let side = budget.sqrt() / 2.0;
+    // At full size too, a whole pixel for each step narrower than one, past the two spare ones.
     let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
-    assert_eq!(margin, 1.5 * 0.5 + 2.0);
-    assert_eq!(widest, 1.0);
+    assert_eq!((margin, widest), (3.0, 1.0));
+    let (margin, widest) = view_margin(&tiles, 1.0, 12.0, (side, side), budget).unwrap();
+    assert!((margin - 5.0).abs() < 1e-9 && widest == 1.0, "{margin} px around the view for three effects");
+    // Steps wider than a pixel add nothing.
+    let wide_blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 10.0, linear: false };
+    assert_eq!(view_margin([&wide_blur], 1.0, 1.0, (side, side), budget), Some((17.0, 1.0)));
 }
 
 /// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the

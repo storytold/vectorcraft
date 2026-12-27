@@ -133,61 +133,63 @@ impl RasterFx {
             _ => 0.0,
         }
     }
-    /// How far (document units) an effect that blurs what it reads looks. In a raster with wider
-    /// pixels it reads farther ([`Self::narrow_blur_extra`]). `None` for the other effects, and for those
-    /// that read anywhere in the object. The Brush Strokes filters and Glowing Edges count the
-    /// pixels they blur in [`Self::pixels_around`].
-    pub fn blur_reach(&self) -> Option<f64> {
+    /// How far (document units, along each axis of the raster) an effect looks that blurs what it reads
+    /// or takes something else from the pixels beside each pixel, with lines of the raster grid `line`
+    /// apart. In a raster with wider pixels it reads farther ([`Self::narrow_step_extra`]). `None` for
+    /// the effects that decide each pixel by itself, for those that read anywhere in the object, and
+    /// for those whose [`PixelFx::reach`] and [`Self::pixels_around`] hold all they read in pixels of
+    /// any size.
+    pub fn neighbor_reach(&self, line: f64) -> Option<f64> {
         let reach = match self {
             RasterFx::DropShadow { blur, .. }
             | RasterFx::OuterGlow { blur, .. }
             | RasterFx::Feather { radius: blur }
             | RasterFx::GaussianBlur { radius: blur, .. } => 1.5 * blur,
-            // The distance does not depend on the raster grid's lines.
             RasterFx::Pixel(
-                p @ (PixelFx::UnsharpMask { .. }
-                | PixelFx::DiffuseGlow { .. }
-                | PixelFx::ColoredPencil { .. }
-                | PixelFx::NeonGlow { .. }
-                | PixelFx::PosterEdges { .. }
-                | PixelFx::RoughPastels { .. }
-                | PixelFx::Underpainting { .. }
-                | PixelFx::Pointillize { .. }
-                | PixelFx::Patchwork { .. }
-                | PixelFx::StainedGlass { .. }
-                | PixelFx::Craquelure { .. }),
-            ) => p.reach(1.0)?,
-            _ => return None,
+                PixelFx::AccentedEdges { .. }
+                | PixelFx::AngledStrokes { .. }
+                | PixelFx::Crosshatch { .. }
+                | PixelFx::Spatter { .. }
+                | PixelFx::SprayedStrokes { .. }
+                | PixelFx::GlowingEdges { .. }
+                | PixelFx::Glass { .. }
+                | PixelFx::OceanRipple { .. }
+                | PixelFx::Crystallize { .. }
+                | PixelFx::Patchwork { .. },
+            ) => return None,
+            RasterFx::Pixel(p) => p.reach(line)?,
+            RasterFx::InnerGlow { .. } | RasterFx::Rasterize(_) => return None,
         };
         (reach > 0.0).then_some(reach)
     }
-    /// How far (document units) each step looks that an effect blurs with, one after another
-    /// ([`PixelFx::steps`]): [`Self::blur_reach`] alone when there is one. In a raster with wider
-    /// pixels each step reads its adjacent pixel instead.
-    pub fn blur_steps(&self) -> Vec<f64> {
-        let Some(reach) = self.blur_reach() else { return vec![] };
+    /// How far (document units) each step of an effect with a [`Self::neighbor_reach`] looks, one
+    /// after another ([`PixelFx::steps`]): that reach alone when there is one step. In a raster with
+    /// wider pixels each step reads its adjacent pixel instead.
+    pub fn neighbor_steps(&self, line: f64) -> Vec<f64> {
+        let Some(reach) = self.neighbor_reach(line) else { return vec![] };
         let steps = if let RasterFx::Pixel(p) = self { p.steps() } else { vec![] };
         if steps.is_empty() { vec![reach] } else { steps }
     }
-    /// How far beyond [`Self::blur_reach`] the effect reads, in document units, when pixels are `px`
-    /// units wide: from each of its [`Self::blur_steps`] to the adjacent pixel. Returns zero when the
-    /// effect has no applicable blur or each step already includes the adjacent pixel.
-    pub fn narrow_blur_extra(&self, px: f64) -> f64 {
-        self.blur_steps().iter().map(|step| (px - step).max(0.0)).sum()
+    /// How far beyond [`Self::neighbor_reach`] the effect reads on `grid`, in document units: from
+    /// each of its [`Self::neighbor_steps`] to the adjacent pixel. Returns zero when the effect has no
+    /// such steps or each step already includes the adjacent pixel.
+    pub fn narrow_step_extra(&self, grid: PixelGrid) -> f64 {
+        self.neighbor_steps(grid.line).iter().map(|step| (grid.px - step).max(0.0)).sum()
     }
-    /// [`Self::carries`] on `grid`, plus any extra reach from a narrow blur of an effect that carries
+    /// [`Self::carries`] on `grid`, plus any extra reach from the narrow steps of an effect that carries
     /// colors. For effects that look across a fixed number of pixels, also adds those pixels and one
     /// more for partial coverage at the art's edge.
     pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
         let (carries, pixels) = (self.carries(bounds), self.pixels_around());
-        let narrow = if carries > 0.0 { self.narrow_blur_extra(grid.px) } else { 0.0 };
+        let narrow = if carries > 0.0 { self.narrow_step_extra(grid) } else { 0.0 };
         carries + narrow + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
     }
     /// How far (document units) from what it paints this effect reads on `grid`: as far as it
     /// carries colors ([`Self::carries_on`]), or farther when it reads content whose colors it does
     /// not carry, as Feather does.
     pub fn reads_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
-        self.carries_on(bounds, grid).max(self.blur_reach().map_or(0.0, |reach| reach + self.narrow_blur_extra(grid.px)))
+        let around = |reach: f64| reach + self.narrow_step_extra(grid) + self.pixels_around() * grid.px;
+        self.carries_on(bounds, grid).max(self.neighbor_reach(grid.line).map_or(0.0, around))
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {

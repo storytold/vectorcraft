@@ -458,10 +458,14 @@ fn pencil_softness(width: f64) -> f64 {
     4.5 + 0.35 * width
 }
 
-/// How far (document units) Colored Pencil's steps look at pencil width `width`: the busy areas
-/// around a pixel, and the neighbors the lines are sharpened against.
-pub(super) fn colored_pencil_steps(width: f64) -> [f64; 2] {
-    [3.0 * pencil_softness(width.clamp(1.0, 24.0)), 1.0]
+/// How far (document units) Colored Pencil's steps look at pencil width `width`: the colors along a
+/// line, the busy areas around a pixel, and the neighbors the lines are sharpened against. The second
+/// time is for the color that a pixel there takes where the object doesn't cover it, and the last
+/// step for the color that a faint one takes ([`Art::grown`]).
+pub(super) fn colored_pencil_steps(width: f64) -> [f64; 7] {
+    let width = width.clamp(1.0, 24.0);
+    let busy = 3.0 * pencil_softness(width);
+    [PICK, busy, 1.0, PICK, busy, 1.0, pencil_far(width)]
 }
 
 /// How widely (document units) Colored Pencil reads around a pixel at pencil width `width`.
@@ -483,6 +487,13 @@ fn glow_far(size: f64) -> f64 {
 /// How far (document units) Neon Glow reads around a pixel at `size`.
 pub(super) fn neon_glow_reach(size: f64) -> f64 {
     grown_reach(glow_far(size))
+}
+
+/// How far (document units) Neon Glow's steps look at `size`: the softened tones, the color that a
+/// pixel there takes where the object doesn't cover it, and the one a faint pixel takes
+/// ([`Art::grown`]).
+pub(super) fn neon_glow_steps(size: f64) -> [f64; 3] {
+    [glow_far(size); 3]
 }
 
 /// Neon Glow: the object in grays with `colour` glowing in its light areas around darker ones. The
@@ -643,6 +654,12 @@ pub(super) fn poster_edges_reach(thickness: f64) -> f64 {
     (3.0 * poster_line(thickness) + 2.0).max(grown_reach(POSTER_FAR))
 }
 
+/// How far (document units) Poster Edges' steps look: the softened tones, the color that a pixel there
+/// takes where the object doesn't cover it, and the one a faint pixel takes ([`Art::grown`]).
+pub(super) fn poster_edges_steps() -> [f64; 3] {
+    [POSTER_FAR; 3]
+}
+
 /// The width (document units) of the windows Rough Pastels compares a color with.
 const AROUND: f64 = 9.0;
 
@@ -662,10 +679,10 @@ fn pastel_window() -> f64 {
     AROUND / 12f64.sqrt()
 }
 
-/// How far (document units) Rough Pastels' steps look: the mean colors, and how much the art strays
-/// from them.
-pub(super) fn rough_pastels_steps() -> [f64; 2] {
-    [3.0 * pastel_window(); 2]
+/// How far (document units) Rough Pastels' steps look at Stroke Length `length`: the mean colors, how
+/// much the art strays from them, and the color that a faint pixel takes ([`Art::grown`]).
+pub(super) fn rough_pastels_steps(length: f64) -> [f64; 3] {
+    [3.0 * pastel_window(), 3.0 * pastel_window(), drag_length(length)]
 }
 
 /// Rough Pastels: strokes `length` (0..40) long that drag the colors up to the right, those of the
