@@ -318,9 +318,9 @@ implementations.
 
 This closure rate measures these nine requests only. The headline breadth,
 depth and readiness figures below use different denominators. Breadth comes from the
-scored pass of 2026-12-23, depth and readiness from the one of 2026-12-27 across the
-complete feature-area table, and requests
-like these nine do not change them.
+scored pass of 2026-12-23. The 2026-12-27 depth score uses the full feature-area table.
+[Readiness](#ready-for-real-work) uses 16 areas with discounts for mainstream work and weighted
+dimensions for full Illustrator use. Requests like these nine do not change the scores.
 
 ### Current built-in inventory
 
@@ -458,7 +458,7 @@ Performance changes count as improvements to existing workflows.
 | Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | No missing feature is known |
 | Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | No missing feature is known |
 | Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, Middle Eastern leftovers |
-| Advanced type | Retype ranks installed fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded; Mojikumi Settings dialog and `.mjk` files |
+| Advanced type | Retype ranks loaded fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded; Mojikumi Settings dialog and `.mjk` files |
 | Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | Brush interpolation in blends |
 | Image Trace, graphs and image tools | Local tracing with photo presets and Paths and Corners controls | Mockup panel, preview of an untraced image in the web app |
 | Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Pathfinder Trap for freeform and contour gradients |
@@ -591,7 +591,7 @@ depth = Σ weight × score / Σ weight. "Done" follows the counting rule in
 | Symbols, blends, envelopes, Repeat, perspective | 5 | 97.5% | [Main gaps](#parity-area-symbols-blends-envelopes-repeat-perspective) | 3–7 | [Estimated](#parity-area-symbols-blends-envelopes-repeat-perspective-basis) |
 | Image Trace, graphs, image tools | 3 | 83.5% | [Main gaps](#parity-area-image-trace-graphs-image-tools) | 6–13 | [Estimated](#parity-area-image-trace-graphs-image-tools-basis) |
 | Live vector effects | 5 | 93.4% | [Main gaps](#parity-area-live-vector-effects) | 2–5 | [Measured count, estimated depth](#parity-area-live-vector-effects-basis) |
-| 3D and Materials (and Turntable) | 4 | 74% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
+| 3D and Materials | 4 | 74% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
 | Raster effects (Effect Gallery) | 4 | 70% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 4–10 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
 | Layers, artboards, document setup | 5 | 89.5% | [Main gaps](#parity-area-layers-artboards-document-setup) | 3–6 | [Estimated](#parity-area-layers-artboards-document-setup-basis) |
 | View & navigation | 3 | 87% | [Main gaps](#parity-area-view-navigation) | 5–9 | [Estimated](#parity-area-view-navigation-basis) |
@@ -750,7 +750,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - PDF gradients use process colors when they exceed the DeviceN limit of 8 inks in PDF 1.3 and 1.4 or 32 in later versions. Spot gradient images use process colors when the gradient mixes around the hue wheel, its curve exceeds 65,536 stops, or the image is in PDF/A, opacity mask art, a composite print job, or a gradient along or across a stroke. Gradients that mix spot ink with colors other than paper white lose the spot plate in PDF/A. In opacity mask art and composite print jobs, gradient shadings lose the spot plate when they have a color other than paper white that the file writes in RGB or Lab. The same rule applies to individual slices along or across a stroke.
 
-- SVG gradients: freeform gradients, and gradients that mix spot and process stops, are written as images or approximated stops
+- SVG writes freeform gradients as images or approximates them with simpler gradients. Vector gradients with mixed spot and process stops keep their stops in sRGB and lose their spot ink identities.
 
 <a id="parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis"></a>
 
@@ -1010,7 +1010,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 <a id="parity-area-3d-and-materials-and-turntable"></a>
 
-### 3D and Materials (and Turntable)
+### 3D and Materials
 
 **Main gaps**
 
@@ -1062,7 +1062,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- done before the 40% score of 2026-12-23: the Effect Gallery (its filter thumbnails and in-dialog preview, an original landscape drawing passed through each filter, [Filter Gallery overview](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html), `dialogs::effect_gallery::tests::gallery_shows_thumbnails_and_an_in_dialog_preview`; the gallery itself shipped in #2883, six categories, per-filter settings, ordered stack, live canvas preview, one undo step, `stack_ok_is_one_undo_step`, `stack_preview_is_one_interaction`);
+- done before the 40% score of 2026-12-23: the Effect Gallery (its filter thumbnails and in-dialog preview, an original landscape drawing passed through each filter, [Filter Gallery overview](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html), `dialogs::effect_gallery::tests::gallery_layout_puts_preview_folders_and_settings_side_by_side`; the gallery itself shipped in #2883, six categories, per-filter settings, ordered stack, live canvas preview, one undo step, `stack_ok_is_one_undo_step`, `stack_preview_is_one_interaction`);
 
 - measured count 57/57 (Artistic complete with Colored Pencil, Fresco, Paint Daubs, Palette Knife, Rough Pastels and Underpainting; Sketch complete with Torn Edges and Conté Crayon, `pixel::tests_sketch::conte_crayon_*`);
 
@@ -1088,7 +1088,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - history prunes removed indices while preserving valid multiselection;
 
-- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); a drag anywhere along an edge of the active artboard resizes it ([#14312](https://github.com/storytold/vectorcraft/pull/14312));
+- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); dragging across an edge of the active artboard from near it, away from handles, resizes that side unless a neighboring artboard or a modifier takes the press ([#14312](https://github.com/storytold/vectorcraft/pull/14312));
 
 - estimated;
 
@@ -1162,7 +1162,26 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - faults reported in the issue tracker, such as a wrong layer structure in some `.ai` files (#951), do not lower the score;
 
-- `.ai` save detail: the editing copy that Include Editing Data for Other Apps writes in a saved `.ai` (VectorCraft reopens the embedded VectorCraft document instead when it is current and readable, unless `document.open` chooses pages or sets `linkPages: true` or `editingData: false`) without live effects on objects other than paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports, and on qualifying type and images, and with live objects other than grouped column, stacked column, line, area, pie and scatter graphs, Objects on Path groups that qualify, envelopes, blends, symbols with their instances (except instances the writer writes as their art, with a warning; symbols keep their export type and 9-slice guides, the guides except those of a symbol whose art has no width, no height, brushed strokes or live effects that change its shape, which are left out with a warning, and a dynamic symbol instance that otherwise qualifies stays live with its parts' fill, stroke, opacity and blend changes, which other apps leave out; the writer keeps them for VectorCraft only when the instance's changes fit in 1 MiB, and fill and stroke changes to type, held as outlines, are not reproduced, and when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none) and gradient meshes (except meshes that mix two spot colors, meshes with a point in Registration, a Lab spot color or a Lab swatch's color that RGB can't show, meshes with more than 256 rows or columns, folded meshes mostly turned over, meshes the reader would open otherwise, meshes in pattern tiles, and meshes far from the region that a clipping object that isn't a path cuts them to, which are left out) the `.ai` reader opens with their settings and as they are drawn, the `.ai` reader reads back whole as their art (#868);
+- Include Editing Data for Other Apps writes an editing copy into the saved `.ai` file. VectorCraft reopens the
+  embedded VectorCraft document when it is current and readable, unless `document.open` chooses pages or sets
+  `linkPages: true` or `editingData: false`.
+  The editing copy keeps live effects on qualifying type and images. It also keeps them on paths, compound paths,
+  groups and, outside a large canvas, symbol instances, gradient meshes, blends, and envelopes when they have at most
+  one fill and one stroke, use the nonzero fill rule when filled, and have appearance and effects the art-style
+  writer supports.
+  The `.ai` reader reopens grouped column, stacked column, line, area, pie, and scatter graphs, qualifying Objects on
+  Path groups, envelopes, blends, symbols and their instances, and gradient meshes with their settings and drawn
+  appearance, subject to the limits below. Other live objects reopen as drawn art (#868).
+  The writer warns when it saves a symbol instance as drawn art. Symbols keep their export type and 9-slice guides.
+  The writer leaves out the guides with a warning if the symbol art has no width, no height, brushed strokes, or
+  live effects that change its shape. A qualifying dynamic symbol instance stays live with its parts' fill, stroke,
+  opacity, and blend changes in VectorCraft only, if the changes fit in 1 MiB. Fill and stroke changes to type held
+  as outlines are lost. If the copy leaves out an earlier part such as an empty path, a change can apply to a
+  different part or to none.
+  Meshes lose their settings if they mix two spot colors, have a point in Registration, a Lab spot color, or a Lab
+  swatch color outside the RGB gamut, have more than 256 rows or columns, are folded and mostly turned over, would
+  reopen with a different appearance, are in pattern tiles, or are far from the region cut out by a clipping
+  object other than a path;
 
 - limits that are not counted as gaps: DWG import in the web build and of R1.x and R2.x drawings (both say to save the drawing as DXF);
 
@@ -4631,7 +4650,7 @@ The public page has Retype find the matching fonts of text in a selected image a
 
 ## Retype panel (2026-11-18)
 
-The identify-fonts page has the Retype panel list ten matching fonts ordered by closeness, with five more on request, previews in one of three text sizes and the user's own sample text ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)). Window › Retype shows the Retype panel. Find Matching Fonts (`retype.find`, on `type.retypeFonts`) ranks fonts for selected outlines or readable lettering in placed images. It compares up to 96 loaded fonts, starting with the document's fonts, and can search installed fonts that are not loaded. Find more font matches adds five. The 96-font limit is VectorCraft's own. The order is VectorCraft's own: by how many shapes each font matches, then by how closely. The sample sizes (Small, Medium, Large) and the 100-character sample text limit are VectorCraft's own too. Each row shows a sample in the font, in the size the panel menu sets and with the text typed in the panel, and a click on a row sets the font on the selected live type. Tested in `crates/engine/src/cmd/retype_fonts_tests.rs` and `crates/ui-egui/src/panels/retype/tests.rs`. The Type menu, the context menu for eligible selections and the Properties panel's Quick Actions open the panel. It can filter by favorites (#13462). The remaining recognition gaps are listed in [Type advanced](#parity-area-type-advanced-cjk-spelling-touch-type-retype).
+The identify-fonts page has the Retype panel list ten matching fonts ordered by closeness, with five more on request, previews in one of three text sizes and the user's own sample text ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)). Window › Retype shows the Retype panel. Find Matching Fonts (`retype.find`, using `type.retypeScan`) scans selected outlines or readable lettering in placed images. It opens scan mode and first shows the font matches for the group with the largest border. Picking another group updates the list. It compares up to 96 loaded fonts, starting with the document's fonts, and can search installed fonts that are not loaded. Find more font matches adds five. The 96-font limit is VectorCraft's own. The order is VectorCraft's own: by how many shapes each font matches, then by how closely. The sample sizes (Small, Medium, Large) and the 100-character sample text limit are VectorCraft's own too. Each row shows a sample in the font, in the size the panel menu sets and with the text typed in the panel, and a click on a row sets the font on the selected live type. Tested in `crates/engine/src/cmd/retype_fonts_tests.rs` and `crates/ui-egui/src/panels/retype/tests.rs`. The Type menu, the context menu for eligible selections and the Properties panel's Quick Actions open the panel. It can filter by favorites (#13462). The remaining recognition gaps are listed in [Type advanced](#parity-area-type-advanced-cjk-spelling-touch-type-retype).
 
 ## Retype tracking (2026-11-19)
 
