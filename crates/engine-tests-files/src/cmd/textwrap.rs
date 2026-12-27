@@ -603,7 +603,8 @@ mod tests {
         let paint = apply(&mut s, &sources, "livePaint.make", &json!({})).unwrap();
         assert_eq!(above_type(&s), (vec![paint], vec![(paint, WRAP)]));
         let path = line(&mut s);
-        let group = run(&mut s, "object.objectsOnPath.attach", json!({"path": path, "ids": [sources[1]]}))["id"].as_u64().unwrap();
+        // Live Paint keeps its sources hidden, and `ids` takes no hidden object, so it is selected.
+        let group = apply(&mut s, &[sources[1]], "object.objectsOnPath.attach", &json!({ "path": path })).unwrap();
         assert_eq!(above_type(&s), (vec![paint, group], vec![(paint, WRAP), (sources[1], WRAP)]));
     }
 
