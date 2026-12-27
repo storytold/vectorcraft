@@ -533,7 +533,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.sponge",
             "Sponge…",
             ARTISTIC,
-            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of two tones, one lighter and one darker than its colours. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of two tones, one lighter and one darker than its colours, which a small brush evens out towards the middle first. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "definition": 12.0, "smoothness": 5.0}),
         ),
         r(

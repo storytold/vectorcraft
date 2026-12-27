@@ -160,8 +160,8 @@ image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not assert
   object, and Highlight Area widens the range of tones it lightens, as in Film Grain.
 - Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs in two tones, one a little
   lighter and one a little darker than the object's colours, in the same hue. Definition sets their contrast. A
-  larger Brush Size or Smoothness makes the blobs larger or simpler and keeps less detail. A small brush evens the
-  tones out towards the middle; a large one covers more of the dark colours with the darker tone, and leaves
+  larger Brush Size or Smoothness makes the blobs larger or simpler and keeps less detail. A small brush first evens
+  the colours out towards the middle, so both tones on black are lighter than it; a large one covers more of the dark colours with the darker tone, and leaves
   black and white cleaner.
 - Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders and
   dark flecks in the dark ones, larger as Brush Detail falls, the object's tones spread from black to white.

@@ -115,8 +115,8 @@ pub(super) fn smudge_stick(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     let (black_ink, bare) = (art.black_ink(), art.bare());
     art.set_tone(|k| {
         let own = f32::from(smudged[k]);
-        // The streaks put no coloured ink where there is none.
-        if bare[k] && smudged[k] == 255 {
+        // Clear pixels need no streaks, and the streaks put no coloured ink where there is none.
+        if px[k][3] == 0 || (bare[k] && smudged[k] == 255) {
             return own;
         }
         if black_ink { own + streak(k).max(0.0) } else { 0.8275 * own + streak(k) + lift(own) * intensity }
@@ -200,7 +200,7 @@ pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     // The least detailed washes leave out the flecks and the narrow light strokes.
     let fine = share(detail as f32, 1.0, 4.0);
     let flecks = watercolor_flecks(&art, &first, fine * (0.35 + 0.65 * tide));
-    let clear = art.centered_median(5.0);
+    let clear = (fine > 0.0).then(|| art.centered_median(5.0));
     let near = (tide > 0.0).then(|| Tide::new(&art, &first));
     let side = 6.05 - 0.15 * detail;
     art.dab(0.0, side, side + JUDGE);
@@ -208,7 +208,9 @@ pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     let radius = 2.84 - 0.06 * detail;
     let brush = art.disc(radius);
     art.colour = [0, 1, 2].map(|c| art.without_light(&art.colour[c], &brush));
-    light_strokes(&mut art, &clear, radius, fine);
+    if let Some(clear) = &clear {
+        light_strokes(&mut art, clear, radius, fine);
+    }
 
     let tone = art.tone();
     let beside = art.lightest(&tone, &art.neighbours(1.5));
@@ -228,7 +230,7 @@ pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
 /// `tone`, has marks narrower than 6 points that are darker still, at most as dark as `strength`.
 fn watercolor_flecks(art: &Canvas, tone: &[u8], strength: f32) -> Vec<f32> {
     // The darkening goes in the coloured inks: in the black one too, it would darken twice.
-    if art.black_ink() {
+    if art.black_ink() || strength <= 0.0 {
         return vec![0.0; tone.len()];
     }
     let tone = art.rank(tone, (3.0, 3.0), 0.5);
