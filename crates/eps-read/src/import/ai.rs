@@ -59,11 +59,13 @@ pub use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::MAX_COPY_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
+pub(crate) use envelope::{
+    ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
+};
 pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
     last_copy_shows, outline as envelope_outline, upright as envelope_upright, warps,
 };
-pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_KEPT, WarpedType, clipped_box, undrawn};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
 #[cfg(test)]

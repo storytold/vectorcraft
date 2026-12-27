@@ -389,11 +389,12 @@ impl Writer<'_> {
     }
 
     /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
-    /// masks' art, pattern tiles and art cut to a clipping object, and where the reader would open it
+    /// masks' art, pattern tiles and art cut to a clipping object (not on the `%_` lines of a group
+    /// with an art style, [`Writer::at_group`]), and where the reader would open it
     /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
     pub(super) fn envelope_record(&mut self, n: &Node) -> Option<Record> {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
-        if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
+        if (self.hidden > 0 && !self.at_group()) || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
             return None;
         }
         if !self.contents_read_back(content) {
@@ -402,10 +403,11 @@ impl Writer<'_> {
         record(n, content, kind, *fidelity, *editing, options, **frame)
     }
 
-    /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where none of
-    /// the reader's checks is left for it, type in it is written as its outlines, its contents hold a
-    /// live instance of a symbol painted with gradients it draws as their average color, or some of it
-    /// is left out for the object limit ([`Self::take_objects`]).
+    /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where the art
+    /// written since the record was made took the last of the reader's checks, type in it is written
+    /// as its outlines, its contents hold a live instance of a symbol painted with gradients it draws
+    /// as their average color, or some of it is left out for the object limit
+    /// ([`Self::take_objects`]).
     pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
         let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
         // Its check is taken before the definitions its contents need, whose art may take checks too.

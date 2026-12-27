@@ -309,6 +309,11 @@ impl ArtStyle {
         self.effects.iter().any(moves_outline)
     }
 
+    /// Are its effects ones that an envelope takes: none that moves its outline or is a Pathfinder?
+    pub fn reads_on_envelopes(&self) -> bool {
+        !self.pathfinder && !self.moves_outline()
+    }
+
     /// Does a fill or stroke of it paint with a pattern?
     pub fn patterned(&self) -> bool {
         self.simple_pattern_fill || self.pattern_stroke || self.items.iter().any(|item| matches!(item, StyleItem::Pattern { .. }))

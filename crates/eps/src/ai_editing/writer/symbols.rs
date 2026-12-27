@@ -967,6 +967,8 @@ impl Writer<'_> {
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
             // The art's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
+            // Nor is any of it a member of a group being written around the instance.
+            self.group_level.take(),
             // The styles that hold its type's patterns place them in this art's space.
             std::mem::take(&mut self.texts.links),
         );
@@ -1055,6 +1057,7 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
+            self.group_level,
             self.texts.links,
         ) = saved;
         self.doc = page_doc;
