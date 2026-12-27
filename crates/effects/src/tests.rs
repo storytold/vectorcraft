@@ -28,8 +28,15 @@ pub(crate) fn store_empty_files(d: &mut vectorcraft_doc::Document) {
     let mut keys = vec![];
     d.visit_placed(|_, p| keys.push(p.key.clone()));
     for key in keys {
-        d.images.entry(key).or_insert_with(|| vectorcraft_doc::ImageBlob::new("application/json", vec![]));
+        d.images.entry(key).or_insert_with(empty_file);
     }
+}
+
+/// The empty file of [`store_empty_files`], in one buffer: a document prepared for output finds a kept
+/// read only when it was made from the very buffer the document holds.
+pub(crate) fn empty_file() -> vectorcraft_doc::ImageBlob {
+    static EMPTY: std::sync::OnceLock<vectorcraft_doc::ImageBlob> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| vectorcraft_doc::ImageBlob::new("application/json", vec![])).clone()
 }
 
 fn fx(id: &str, params: Value) -> Effect {

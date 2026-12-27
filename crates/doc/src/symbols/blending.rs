@@ -611,9 +611,16 @@ mod tests {
         (p.clone(), Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p))))
     }
 
-    /// The file `p` reads as `file` showing `art`, from here on.
-    fn read_as(p: &PlacedDocument, file: Document, art: Node) {
-        prime(p, Arc::new(vec![]), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
+    /// The file `p` as the documents that show it hold it.
+    fn stored(p: &PlacedDocument) -> crate::ImageBlob {
+        crate::ImageBlob::new("application/json", p.key.as_bytes().to_vec())
+    }
+
+    /// The file `p`, which `d` holds, reads as `file` showing `art`, from here on.
+    fn read_as(d: &mut Document, p: &PlacedDocument, file: Document, art: Node) {
+        let blob = stored(p);
+        prime(p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
+        d.images.insert(p.key.clone(), blob);
     }
 
     /// Adds a brush named `name` with `art` in its field `field`: a Scatter brush for "art", and else a
@@ -648,11 +655,12 @@ mod tests {
             let mark = instance(&mut file, "Mark");
             let art = group(&mut file, vec![mark]);
             let (p, inside) = placed(&mut d, &format!("blending-inner {blend:?}"));
-            read_as(&p, file, art);
+            read_as(&mut d, &p, file, art);
             let mut outer = Document::new(10.0, 10.0);
+            outer.images.insert(p.key.clone(), stored(&p));
             let art = group(&mut outer, vec![inside.clone()]);
             let (p, around) = placed(&mut d, &format!("blending-outer {blend:?}"));
-            read_as(&p, outer, art);
+            read_as(&mut d, &p, outer, art);
             for (what, n) in [("a file", inside), ("a file in a file", around)] {
                 symbol(&mut d, what, vec![n.clone()]);
                 let shown = instance(&mut d, what);
@@ -683,7 +691,7 @@ mod tests {
         assert!(!n.blends_through_in(&prepared.symbol_boxes()), "nothing is drawn of a file that could not be read");
         let mut file = Document::new(10.0, 10.0);
         let art = square(&mut file, BlendMode::Normal);
-        read_as(&p, file, art);
+        read_as(&mut d, &p, file, art);
         assert!(!n.blends_through_in(&d.symbol_boxes()), "read");
     }
 
@@ -809,7 +817,7 @@ mod tests {
             assert_eq!([line.blends_through_in(&boxes), boxes.brush_tile_blends(&tile)], [blends; 2], "{what}");
             let mut d = Document::new(100.0, 100.0);
             let (p, shown) = placed(&mut d, &format!("blending-drawn-tiles {case}"));
-            read_as(&p, file.clone(), page);
+            read_as(&mut d, &p, file.clone(), page);
             assert!(shown.blends_through_in(&d.symbol_boxes()), "{what}, in a file, without the filter");
             assert_eq!(shown.blends_through_in(&d.symbol_boxes().with_drawn_tiles(drawn)), blends, "{what}, in a file");
         }
@@ -842,7 +850,7 @@ mod tests {
             let stamp = art(&mut d, own);
             brush(&mut d, "Brush", "art", &stamp);
             let (p, _) = placed(&mut d, &format!("blending-file-brush {n}"));
-            read_as(&p, file, page);
+            read_as(&mut d, &p, file, page);
             let mut line = brushed(&mut d, "Brush");
             line.appearance.stroke_mut().unwrap().brush_placement = Some(p.key.as_str().into());
             assert_eq!(line.blends_through_in(&d.symbol_boxes()), blends, "in the file {in_file}, with a pattern {pattern}, in the document {own}");
@@ -885,7 +893,8 @@ mod tests {
             let (p, inside) = placed(&mut file, &format!("blending-itself {blend:?}"));
             let last = square(&mut file, blend);
             let art = group(&mut file, vec![inside.clone(), last]);
-            read_as(&p, file, art);
+            file.images.insert(p.key.clone(), stored(&p));
+            read_as(&mut d, &p, file, art);
             let boxes = d.symbol_boxes();
             let objects = searched(|| assert_eq!(inside.blends_through_in(&boxes), blends, "a file, {blend:?}"));
             assert!((MAX_DEPTH..=3 * MAX_DEPTH).contains(&objects), "{objects} objects in a file, {blend:?}");
@@ -900,7 +909,7 @@ mod tests {
         let page = vec![square(&mut file, BlendMode::Normal), square(&mut file, BlendMode::Normal)];
         let art = group(&mut file, page);
         let (p, card) = placed(&mut d, "blending-many");
-        read_as(&p, file, art.clone());
+        read_as(&mut d, &p, file, art.clone());
         brush(&mut d, "Brush", "art", &art);
         let line = brushed(&mut d, "Brush");
         for n in [card, line] {
@@ -938,7 +947,7 @@ mod tests {
                 art.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(paint), ..Default::default() }];
             }
             let (p, n) = placed(&mut d, &format!("blending-overprint {what}"));
-            read_as(&p, file, art);
+            read_as(&mut d, &p, file, art);
             let found = [false, true, false].map(|on| n.blends_through_in(&d.symbol_boxes().with_darkened_files(on)));
             assert_eq!(found, [false, blends, false], "{what}");
 
@@ -1003,7 +1012,8 @@ mod tests {
             let stroke = line.appearance.stroke_mut().unwrap();
             (stroke.opacity, stroke.overprint) = (opacity, overprint);
             let (p, card) = placed(&mut d, &format!("blending-plate {n}"));
-            read_as(&p, d.clone(), line.clone());
+            let file = d.clone();
+            read_as(&mut d, &p, file, line.clone());
             let postscript = BrushPlate::postscript(|_| {}, DiscardWhite::new(false), Default::default());
             for (plate, blends) in [(None, false), (Some(postscript), false), (Some(BrushPlate::new(|_| {}, None)), overprint)] {
                 d.brush_plate = plate;

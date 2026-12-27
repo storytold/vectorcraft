@@ -1603,17 +1603,17 @@ fn place(d: &mut Document, p: &PlacedDocument, id: u64, (file, art): (Document, 
     Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p.clone())))
 }
 
-/// A placed document that shows a rectangle, read already.
-fn placed_document(id: u64, key: &str) -> Node {
+/// A placed document of `d` that shows a rectangle, read already.
+fn placed_document(d: &mut Document, id: u64, key: &str) -> Node {
     let art = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]);
-    place(&mut document(), &placement(key), id, (Document::new(0.0, 0.0), art))
+    place(d, &placement(key), id, (Document::new(0.0, 0.0), art))
 }
 
 /// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
 /// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
 /// one of them graded, an Intertwine with a raised part and a placed document that shows a rectangle,
-/// read already under `key`.
-fn live_sources(key: &str) -> Vec<(&'static str, Node)> {
+/// whose file `d` holds, read already under `key`.
+fn live_sources(d: &mut Document, key: &str) -> Vec<(&'static str, Node)> {
     let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
     let repeater = |clipped: bool, effects: Vec<Effect>| {
         let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
@@ -1642,7 +1642,7 @@ fn live_sources(key: &str) -> Vec<(&'static str, Node)> {
         ("envelope", Node::new(NodeId(20), envelope)),
         ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
         ("Intertwine", intertwine(20)),
-        ("placed document", placed_document(20, key)),
+        ("placed document", placed_document(d, 20, key)),
     ]
 }
 
@@ -1665,8 +1665,8 @@ fn faces(n: &Node) -> Vec<Rect> {
 /// order included, alone and in a group.
 #[test]
 fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
-    let d = document();
-    for (what, live) in live_sources("solid-live-source") {
+    let mut d = document();
+    for (what, live) in live_sources(&mut d, "solid-live-source") {
         let expanded = crate::expanded_live_group(Some(&d), &live);
         assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
         assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
@@ -2523,8 +2523,8 @@ fn a_placed_document_without_its_file_in_an_envelope_is_refused_by_name() {
 /// solid.
 #[test]
 fn the_crossed_box_of_a_placed_document_builds_no_solid() {
-    let d = document();
-    let n = with(placed_document(20, "solid-crossed"), EXTRUDE, json!({}));
+    let mut d = document();
+    let n = with(placed_document(&mut d, 20, "solid-crossed"), EXTRUDE, json!({}));
     assert!(solid_art_in(Some(&d), &n).is_some());
     let _crossed = vectorcraft_doc::placed_document::Crossed::set(true);
     assert!(solid_art_in(Some(&d), &n).is_none());
@@ -2624,13 +2624,13 @@ fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves(
 #[test]
 fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
     use vectorcraft_doc::Knockout;
-    let d = document();
+    let mut d = document();
+    let mut sources = live_sources(&mut d, "solid-baked-source");
     let knocking = |n: &Node, id: &str| {
         let mut n = with(n.clone(), id, json!({}));
         n.knockout = Knockout::On;
         crate::bake_appearance(Some(&d), &n).unwrap().knockout
     };
-    let mut sources = live_sources("solid-baked-source");
     sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
     let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
     for id in TYPES {
