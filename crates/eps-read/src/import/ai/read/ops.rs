@@ -1359,19 +1359,7 @@ impl<'a> Reader<'a> {
             // comes in is known once the slots are filled: an object around this one may still go
             // or stay, and a slot's story may be missing.
             let lost = type_copies > 1 || (type_copies == 1 && !draws_shown(look));
-            if lost {
-                let mut beside = vec![];
-                if type_copies == 1 {
-                    shown_type(look, &mut beside);
-                }
-                // Looks inside looks list the same slots again. Past the budget the type is kept
-                // without its list, and so is noted whatever is beside it.
-                match self.type_beside.checked_sub(beside.len()) {
-                    Some(left) => self.type_beside = left,
-                    None => beside = vec![],
-                }
-                self.type_left_plain.insert(object.id, beside);
-            }
+            self.type_left_plain.extend(lost.then(|| (object.id, type_beside(look, type_copies, &mut self.type_beside))));
             // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);
             self.dashed_type.extend(dashed.and_then(|ap| dashed_look(&object, look, ap, type_copies, style)));
@@ -1424,6 +1412,20 @@ impl<'a> Reader<'a> {
             self.drawn_looks += 1;
         }
     }
+}
+
+/// The type that `look`, the drawn look of a text object, shows beside the one copy of the object's own
+/// type that it had, taken off `room`. Empty when it had several of the `type_copies`. Looks inside looks
+/// list the same slots again: past the room the type is kept without its list, and so is noted whatever
+/// is beside it.
+fn type_beside(look: &Node, type_copies: usize, room: &mut usize) -> Vec<NodeId> {
+    let mut beside = vec![];
+    if type_copies == 1 {
+        shown_type(look, &mut beside);
+    }
+    let Some(left) = room.checked_sub(beside.len()) else { return vec![] };
+    *room = left;
+    beside
 }
 
 /// The own opacity mask of group `object` can be written on the group and on nothing in its drawn look

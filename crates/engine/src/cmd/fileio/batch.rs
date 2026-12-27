@@ -715,6 +715,49 @@ struct StepOptions {
     keep_shape_selection: bool,
 }
 
+/// Add to the `params` of step `id` the artboards it acts on when it names none, as [`run_steps`] says,
+/// with `artboard` the active one of the batch → is it a Fit to Artwork Bounds step that named none?
+fn name_artboards(s: &Session, id: &str, params: &mut Value, artboard: Option<u64>) -> bool {
+    let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id) {
+        Some("artboard")
+    } else {
+        crate::FIT_ACTIVE_ARTBOARD.contains(&id).then_some("index")
+    };
+    // A paste step that names its `artboards` keeps them; one that names neither key, while the
+    // Artboard tool is chosen with several artboards selected, pastes on those.
+    let names_artboards = id.starts_with("edit.pasteIn")
+        && (params.get("artboards").is_some() || (params.get("artboard").is_none() && !crate::cmd::edit::artboard_tool_picks(s).is_empty()));
+    // A Fit to Artwork Bounds step that names neither `index` nor `indices`, while the Artboard
+    // tool is chosen with two or more artboards selected, fits those.
+    let fit_unnamed = id == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none();
+    let fit_picks = if fit_unnamed { crate::cmd::edit::artboard_tool_picks(s) } else { Vec::new() };
+    if !fit_picks.is_empty()
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("indices".into(), json!(fit_picks));
+    }
+    if let Some(a) = artboard
+        && let Some(key) = key
+        && params.get(key).is_none()
+        && !(id == "artboard.fitToArt" && params.get("indices").is_some())
+        && !names_artboards
+        && let Some(last) = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1))
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert(key.into(), json!(usize::try_from(a).map_or(last, |a| a.min(last))));
+    }
+    // With neither, the step fits the command's default, the first artboard, named here so the
+    // journal records it.
+    if fit_unnamed
+        && params.get("index").is_none()
+        && params.get("indices").is_none()
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("index".into(), json!(0));
+    }
+    fit_unnamed
+}
+
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
@@ -765,43 +808,7 @@ fn run_steps(
         hook(Step::Prepare(s, &mut c));
         // `"params": null` reads as no params, so the artboards below can still be added.
         let mut params = c.get("params").filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
-        let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id.as_str()) {
-            Some("artboard")
-        } else {
-            crate::FIT_ACTIVE_ARTBOARD.contains(&id.as_str()).then_some("index")
-        };
-        // A paste step that names its `artboards` keeps them; one that names neither key, while the
-        // Artboard tool is chosen with several artboards selected, pastes on those.
-        let names_artboards = id.starts_with("edit.pasteIn")
-            && (params.get("artboards").is_some() || (params.get("artboard").is_none() && !crate::cmd::edit::artboard_tool_picks(s).is_empty()));
-        // A Fit to Artwork Bounds step that names neither `index` nor `indices`, while the Artboard
-        // tool is chosen with two or more artboards selected, fits those.
-        let fit_unnamed = id == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none();
-        let fit_picks = if fit_unnamed { crate::cmd::edit::artboard_tool_picks(s) } else { Vec::new() };
-        if !fit_picks.is_empty()
-            && let Some(o) = params.as_object_mut()
-        {
-            o.insert("indices".into(), json!(fit_picks));
-        }
-        if let Some(a) = artboard
-            && let Some(key) = key
-            && params.get(key).is_none()
-            && !(id == "artboard.fitToArt" && params.get("indices").is_some())
-            && !names_artboards
-            && let Some(last) = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1))
-            && let Some(o) = params.as_object_mut()
-        {
-            o.insert(key.into(), json!(usize::try_from(a).map_or(last, |a| a.min(last))));
-        }
-        // With neither, the step fits the command's default, the first artboard, named here so the
-        // journal records it.
-        if fit_unnamed
-            && params.get("index").is_none()
-            && params.get("indices").is_none()
-            && let Some(o) = params.as_object_mut()
-        {
-            o.insert("index".into(), json!(0));
-        }
+        let fit_unnamed = name_artboards(s, &id, &mut params, artboard);
         // The documents with an undo group open, held so that the step's first edit in one copies it.
         let start = s.active().map(|d| d.uid);
         let restores = restores_selection(&id);

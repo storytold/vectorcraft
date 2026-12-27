@@ -34543,7 +34543,7 @@ fn steps_drawn(nodes: &[Arc<Node>]) -> usize {
         vectorcraft_effects::expand_live_deep(None, n).walk(&mut |m| {
             count += usize::from(matches!(m.kind, NodeKind::Path { .. }));
             if let Some(mask) = &m.extras().mask {
-                count += steps_drawn(&[mask.art.clone()]);
+                count += steps_drawn(std::slice::from_ref(&mask.art));
             }
         });
     }
