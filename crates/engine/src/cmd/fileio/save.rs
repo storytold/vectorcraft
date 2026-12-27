@@ -1727,9 +1727,7 @@ impl SaveJob {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let ((limited, fallback), written) = stream_file(path, stream, |w| {
             let (limited, kept_lobes) = with_lobe_fallback(|| {
-                with_trim_inner_lobes(self.trim_inner_lobes, || {
-                    super::native::encode_to(cmd, f, &self.doc, &self.params, self.link_paths.base(), w)
-                })
+                with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &self.doc, &self.params, self.link_paths.base(), w))
             });
             Ok((limited?, kept_lobes))
         })?;

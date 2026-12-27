@@ -21,7 +21,7 @@ use super::{Arc, BlendMode, Document, Node, NodeId, NodeKind, Rect, ai};
 
 /// Why a file isn't read from its layers when the page's art can't stand for an instance of a symbol
 /// with type that the text document doesn't make.
-const SYMBOL_TYPE_UNREAD: &str = "a symbol holds type that its text document doesn't make";
+pub(crate) const SYMBOL_TYPE_UNREAD: &str = "a symbol holds type that its text document doesn't make";
 
 /// Why a file isn't read from its layers when type that shows on them is to come in as outlines.
 pub(super) const TYPE_AS_OUTLINES: &str = "its type is to come in as outlines, which only its page has";

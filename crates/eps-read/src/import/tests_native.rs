@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
-use crate::import::native::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
+use crate::import::native::{LAYERS_UNREAD, SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT};
 
 /// `data` as ASCII85, up to the `~>`.
 pub(super) fn ascii85(data: &[u8]) -> String {
@@ -3321,7 +3321,7 @@ fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art(
             let r = import(&eps(&page, &art)).unwrap();
             let d = &r.document;
             let e = crate::ai_alone(&private(&art)).err().unwrap_or_default();
-            assert!(e.contains("a symbol holds type that its text document doesn't make"), "{what}: {e}");
+            assert!(e.contains(SYMBOL_TYPE_UNREAD), "{what}: {e}");
             if !placed {
                 assert_eq!(names(d), ["Back", "Sign", "Spare", "Layer 1"], "{what}: {:?}", r.warnings);
                 assert_eq!([0, 1, 2].map(|i| kinds(&d.layers[i])), [const { Vec::<&str>::new() }; 3], "{what}: {:?}", r.warnings);

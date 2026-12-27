@@ -1809,6 +1809,7 @@ mod tests {
             &doc,
             format,
             &json!({"preview": false}),
+            LinkBase::default(),
             &check,
         );
         assert!(matches!(written, Err(crate::EngineError::Other(message)) if message == crate::EngineError::Cancelled.to_string()));
@@ -1820,7 +1821,7 @@ mod tests {
         let doc = Document::new(100.0, 100.0);
         let format = super::super::format("png").unwrap();
         let mut out = Vec::new();
-        assert!(encode_native_into(&mut out, &doc, format, &json!({})).is_err());
+        assert!(encode_native_into(&mut out, &doc, format, &json!({}), LinkBase::default()).is_err());
         assert!(out.is_empty());
     }
 
@@ -1870,6 +1871,7 @@ mod tests {
                 &doc,
                 format,
                 &json!({"preview": false}),
+                LinkBase::default(),
                 &check,
             );
             assert!(written.is_err_and(|e| e.to_string().contains("acknowledgeLoss")), "{from:?} to {to:?}");

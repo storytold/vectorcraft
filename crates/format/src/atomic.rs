@@ -929,7 +929,7 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
 /// `false` when it has not answered in time.
 #[cfg(unix)]
 pub fn parent_flushed(path: &Path) -> io::Result<bool> {
-    flush_parent(&resolve_link(path)?)
+    flush_parent(&resolve_link(path)?.target)
 }
 
 /// Writes flush no directory here, so there is none to wait for.
