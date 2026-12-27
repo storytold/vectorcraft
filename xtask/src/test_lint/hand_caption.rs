@@ -16,7 +16,7 @@ use super::flow::{arguments, path_start, receiver};
 use super::thread_spawn::ends_with_word;
 use super::{
     block_statement_close, enclosing_block, enclosing_open, is_ident, matching, name_at, norm, norm_words, skip_turbofish, skip_ws, split_args,
-    statement_end, words,
+    stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
 /// The captions in the masked code `m` that a `widget` draws right before their control. `src` is the source of
@@ -84,7 +84,7 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
     let code = &m[..matching(m, enclosing_block(m, new)?.0)?];
     let mut from = end + 1;
     loop {
-        from = skip_ws(code, from);
+        from = stamp_after_attrs(code, from, code.len());
         if from >= code.len() {
             return Some(false);
         }
@@ -146,7 +146,7 @@ fn place_name(argument: &[u8]) -> Option<String> {
 /// Whether the call with the `(` at `open` gives a control the `caption`: as the first argument of a
 /// constructor, as the argument of `.label(…)`, or after the `ui` of a function.
 fn gives_caption(m: &[u8], src: &[u8], open: usize, ui: &str, caption: &str) -> bool {
-    let head = m[..open].trim_ascii_end();
+    let head = turbofish_head(m[..open].trim_ascii_end());
     let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
     if name.is_empty() {
         return false;
@@ -225,6 +225,7 @@ mod tests {
             "Text::new(tl!(\"Name:\")).show(ui);\nTextField::new(tl!(\"Name:\"), bind).show(ui);",
             "Text::new(tl!(\"Name:\")).shade(Shade::Muted).show(ui);\nlet out = Select::new(tl!(\"Name\"), bind, &all).show(ui);",
             "Text::new(caption.to_owned()).show(ui);\nnumber_field(ui, caption, value, range).1",
+            "Text::new(caption).show(ui);\nnumber_field::<T>(ui, caption, value);",
             "craft::ui::Text::new(label.clone()).show(&mut *ui);\nif on { NumberField::length(&label, bind).show(ui); }",
             "Text::new(label).show(ui);\nlet before = *value;\nif before > 1 { log(before); }\nSlider::new(bind, 0..=1).label(label).show(ui);",
             "Text::new(Label::from(name.clone())).show(ui).response.id;\nsuper::select_row(ui, name, &all);",
@@ -249,6 +250,7 @@ mod tests {
         for body in [
             "Text::new(tl!(\"Enter a name.\")).show(ui);\nTextField::new(tl!(\"Name\"), bind).show(ui);",
             "Text::new(title).show(ui);\nui.separator();\nTextField::new(title, bind).show(ui);",
+            "Text::new(title).show(ui);\n#[cfg(windows)]\nif flag { ui.separator(); }\nTextField::new(title, bind).show(ui);",
             "Text::new(title).show(ui);\nlog::info(title);",
             "Text::new(title).show(ui);\nrows.push(String::from(title), ui);",
             "Row::new().show(ui, |ui, _| {\nText::new(a).show(ui);\n});\nTextField::new(a, bind).show(ui);",

@@ -66,7 +66,7 @@ struct Row {
 /// A function that keeps a direct call.
 struct Keep {
     file: &'static str,
-    /// Its name, after the type for a function of an `impl`: `App::status`.
+    /// Its name with any inline modules in the file and the type of its `impl`, such as `cpu::App::status`.
     function: &'static str,
     /// Why it does, or the item that moves it.
     why: &'static str,
@@ -403,9 +403,12 @@ fn direct_calls(rows: &[Row], path: &str, src: &str, preds: &[String]) -> Vec<Di
     found
 }
 
-/// The name of a function, after the type of the `impl` that it is in: `App::status`.
+/// The name of a function with its inline modules and the type of its `impl`.
 fn full_name(m: &[u8], own: &Callable) -> String {
-    type_around(m, own.span.0).map_or_else(|| own.name.clone(), |of| format!("{of}::{}", own.name))
+    let mut path = inline_modules(m, own.span.0);
+    path.extend(type_around(m, own.span.0));
+    path.push(own.name.clone());
+    path.join("::")
 }
 
 /// The innermost function that has `at` in its body.
@@ -708,15 +711,22 @@ mod tests {
         },
     ];
 
-    /// The row for layouts, with one older place in `form`.
+    /// The row for layouts, with two older places in `form`.
     const LAYOUT: &[Row] = &[Row {
-        calls: &["Text::new(caption) before its control", "egui::Grid::new", ".columns(_, _)", "egui::Ui::columns", "egui::Ui::columns_const"],
+        calls: &[
+            "Text::new(caption) before its control",
+            "egui::Grid::new",
+            ".columns(_, _)",
+            ".columns_const()",
+            "egui::Ui::columns",
+            "egui::Ui::columns_const",
+        ],
         within: &["crates/ui-egui/"],
         tests: false,
         instead: "`Field`",
         reason: "it lines up",
         keeps: &[],
-        older: &[Older { file: "crates/ui-egui/src/form.rs", function: "form", places: 1 }],
+        older: &[Older { file: "crates/ui-egui/src/form.rs", function: "form", places: 2 }],
     }];
 
     /// The line of each hit in `src` at `path`.
@@ -836,11 +846,11 @@ mod tests {
 
     #[test]
     fn a_layout_made_by_hand_is_found() {
-        let src = "use craft::ui::layout_components::Grid;\nfn form(ui: &mut Ui) {\n    egui::Grid::new(\"a\").show(ui, rows);\n    ui.columns(2, |cells| rows(cells));\n    Table::new(\"b\").columns(wide).show(ui);\n    Grid::new(&WIDTHS).show(ui, rows);\n    Text::new(name).show(ui);\n    TextField::new(name, bind).show(ui);\n    egui::Ui::columns(ui, 2, draw); egui::Ui::columns_const(ui, draw);\n}\n";
+        let src = "use craft::ui::layout_components::Grid;\nfn form(ui: &mut Ui) {\n    egui::Grid::new(\"a\").show(ui, rows);\n    ui.columns(2, |cells| rows(cells));\n    Table::new(\"b\").columns(wide).show(ui);\n    Grid::new(&WIDTHS).show(ui, rows);\n    Text::new(name).show(ui);\n    TextField::new(name, bind).show(ui);\n    egui::Ui::columns(ui, 2, draw); egui::Ui::columns_const(ui, draw);\n    ui.columns_const(draw);\n}\n";
         let found = |src: &str| direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", src, &[]).iter().map(|direct| direct.line).collect::<Vec<_>>();
-        assert_eq!(found(src), [7, 3, 4, 9, 9]);
+        assert_eq!(found(src), [7, 3, 4, 10, 9, 9]);
         let imported = src.replace("craft::ui::layout_components::Grid", "egui::Grid");
-        assert_eq!(found(&imported), [7, 3, 6, 4, 9, 9]);
+        assert_eq!(found(&imported), [7, 3, 6, 4, 10, 9, 9]);
     }
 
     #[test]
@@ -852,24 +862,29 @@ mod tests {
             );
             problems(LAYOUT, &direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", &src, &[]))
         };
-        assert_eq!(told(1), [""; 0]);
-        let more = told(2);
-        assert_eq!(more.len(), 3, "each place and how to keep one: {more:?}");
+        assert_eq!(told(2), [""; 0]);
+        let more = told(3);
+        assert_eq!(more.len(), 4, "each place and how to keep one: {more:?}");
         assert_eq!(
             more[1],
-            "crates/ui-egui/src/form.rs:4: [shared-method] in `form`: `Text::new(caption) before its control` (2 in this function, 1 of them older than the rule): use `Field`: it lines up"
+            "crates/ui-egui/src/form.rs:4: [shared-method] in `form`: `Text::new(caption) before its control` (3 in this function, 2 of them older than the rule): use `Field`: it lines up"
         );
+        let fewer = told(1);
+        assert_eq!(fewer.len(), 1, "{fewer:?}");
+        assert!(fewer[0].contains("has 1 of the 2 older places") && fewer[0].ends_with("lower its number to 1"), "{fewer:?}");
         let fewer = told(0);
         assert_eq!(fewer.len(), 1, "{fewer:?}");
         assert!(
-            fewer[0].contains("`form` of crates/ui-egui/src/form.rs has 0 of the 1 older places") && fewer[0].ends_with("remove its entry"),
+            fewer[0].contains("`form` of crates/ui-egui/src/form.rs has 0 of the 2 older places") && fewer[0].ends_with("remove its entry"),
             "{fewer:?}"
         );
-        let moved =
+        let method =
             "impl Panel {\n    fn form(ui: &mut Ui) {\n        Text::new(name).show(ui);\n        TextField::new(name, bind).show(ui);\n    }\n}\n";
-        let moved = problems(LAYOUT, &direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", moved, &[]));
+        let found = |src: &str| direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", src, &[]);
+        let moved = problems(LAYOUT, &found(method));
         assert_eq!(moved.len(), 3, "a function of a type is another function: {moved:?}");
         assert!(moved[0].contains("in `Panel::form`"), "{moved:?}");
+        assert_eq!(found(&format!("mod cpu {{\n{method}}}\n"))[0].function, "cpu::Panel::form");
     }
 
     #[test]

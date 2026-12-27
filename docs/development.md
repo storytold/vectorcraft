@@ -765,8 +765,10 @@ The rule follows the imports of the file and takes a scope from the closure of `
 |---|---|
 | `app.ui.status = …` in the interface | `app.status(…)`, which counts the message and clears the previous message's command warnings, print details, and reveal error |
 | `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
-| `Text::new(caption).show(ui)` right before the control with the same caption, in panels and dialogs | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
-| `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` in panels and dialogs | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
+| `Text::new(caption).show(ui)` right before the control with the same caption | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
+| `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
+
+The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
 To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`. List each path that a function has, because the rule does not follow a name that another file exports again.
 
@@ -774,7 +776,7 @@ The rule scans the whole repository and the normal run fails on every hit, inclu
 
 `older` of the row lists the places that were there before the row and still have to change, with their number in each function. Do not add to it. When a change removes such a place, lower the number, or remove the entry when no place is left; the rule reports a number that is too high.
 
-A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
+A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
