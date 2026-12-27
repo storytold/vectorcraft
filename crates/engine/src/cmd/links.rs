@@ -1681,13 +1681,15 @@ fn svg_link_key(stored: &str) -> bool {
 /// Imported links that have never been read use a key derived from the preview bytes and stored path.
 /// Callers may use this only for a file found at the original path.
 pub(super) fn unread_preview_key(link: &LinkInfo, preview: &[u8]) -> Option<String> {
-    (link.hash.is_none() && link.size.is_none() && Path::new(&link.path).is_absolute())
-        .then(|| format!("{}-{}", hash_bytes(preview), hash_bytes(link.path.as_bytes())))
+    (link.hash.is_none() && link.size.is_none()).then(|| format!("{}-{}", hash_bytes(preview), hash_bytes(link.path.as_bytes())))
 }
 
 /// Whether `key` is that of an image with `preview` whose `link` to the file at its path has never been
 /// read.
 fn is_unread_key(key: &str, link: &LinkInfo, preview: &[u8]) -> bool {
+    if !Path::new(&link.path).is_absolute() {
+        return false;
+    }
     unread_preview_key(link, preview).is_some_and(|preview_key| {
         let hash = hash_bytes(preview);
         matches_image_key(key, &preview_key)
@@ -1924,11 +1926,13 @@ fn install_read(d: &mut Document, ids: &[NodeId], read: Read, force: Option<Pres
                 || ids.iter().any(|id| matches!(stored(d, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))),
                 |g| g.document.is_some(),
             );
-            if convert {
-                show_as_images(d, ids, content);
+            let point_sizes = if convert {
                 link.page = None;
-            }
-            install(d, ids, (link, img), force, content)
+                show_as_images(d, ids, content)
+            } else {
+                BTreeMap::new()
+            };
+            install_with(d, ids, (Some(&link), img), force, content, &point_sizes, false)
         }
         Read::Document(link, src) => install_document(d, ids, &link, &src, force, content),
     }
@@ -2547,7 +2551,7 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     img.blob = readable_and_kept(img.blob, kept_unread(&bytes), false)?;
     let kept_colors = kept_colors.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
     let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).collect();
-    s.edit("Replace Image", |d, _| install_with(d, &ids, None, img, Some(Preserve::Fit), None, false))?;
+    s.edit("Replace Image", |d, _| install_with(d, &ids, (None, img), Some(Preserve::Fit), None, &BTreeMap::new(), false))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -2615,7 +2619,7 @@ pub(super) fn warped(path: &PathData, map: &Homography) -> Option<PathData> {
 /// with `also` (a file's path and the content shown), so do the images outside the layer tree that
 /// show that content.
 fn install(d: &mut Document, ids: &[NodeId], (link, img): FileRead, force: Option<Preserve>, also: Option<(&str, &str)>) -> Result<()> {
-    install_with(d, ids, Some(&link), img, force, also, false)
+    install_with(d, ids, (Some(&link), img), force, also, &BTreeMap::new(), false)
 }
 
 /// What Unembed (`unembed`) does with the clip `to` of an image whose clip group holding just it
@@ -2634,10 +2638,10 @@ fn unembed_clip(to: ClipTo, held: bool) -> ClipTo {
 fn install_with(
     d: &mut Document,
     ids: &[NodeId],
-    link: Option<&LinkInfo>,
-    img: RasterImage,
+    (link, img): (Option<&LinkInfo>, RasterImage),
     force: Option<Preserve>,
     also: Option<(&str, &str)>,
+    point_sizes: &BTreeMap<NodeId, (f64, f64)>,
     unembed: bool,
 ) -> Result<()> {
     let keep = |to: ClipTo, held: bool| if unembed { unembed_clip(to, held) } else { to };
@@ -2675,6 +2679,7 @@ fn install_with(
                     Some((pt, clip)) => (*pt, clip.as_ref()),
                     None => (super::place::pt_per_px(None), None),
                 };
+                let old_pt = point_sizes.get(&n.id).copied().unwrap_or(old_pt);
                 let (xf, c) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o);
                 clip = keep(clip_to(im.xf, old_clip, c, &img, xf, held), held.is_some());
                 (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
@@ -2700,7 +2705,8 @@ fn install_with(
         let Some(NodeKind::Image(im)) = d.node(*id).map(|n| &n.kind) else { continue };
         let o = PlacementOptions { preserve: force.unwrap_or(im.placement.preserve), ..im.placement };
         let size = |w: u32, h: u32| (w as f64, h as f64);
-        let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), file_pt(d, &im.key), size(img.width, img.height), new_pt, o);
+        let old_pt = point_sizes.get(id).copied().unwrap_or_else(|| file_pt(d, &im.key));
+        let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o);
         // Placement Options' clip, else the clipping path of a DCS file (read again with its
         // plates) or of a PSD or PSB file.
         let old_clip = d.images.get(&im.key).and_then(file_clip);
@@ -3282,12 +3288,15 @@ fn placed_image(p: &PlacedDocument, width: u32, height: u32, mut link: LinkInfo)
     Box::new(ImageObject { key: p.key.clone(), width, height, xf, link: Some(link), placement: p.placement, pixels: None })
 }
 
-/// Turns the placed documents into images in the same boxes before installing their plates.
-fn show_as_images(d: &mut Document, ids: &[NodeId], also: Option<(&str, &str)>) {
-    let convert = |n: &mut Node| {
+/// Turns placed documents into images in the same boxes and returns their points per pixel.
+fn show_as_images(d: &mut Document, ids: &[NodeId], also: Option<(&str, &str)>) -> BTreeMap<NodeId, (f64, f64)> {
+    let mut point_sizes = BTreeMap::new();
+    let mut convert = |n: &mut Node| {
         if let NodeKind::PlacedDocument(p) = &n.kind {
             let pixels = |points: f64| points.round().max(1.0) as u32;
-            n.kind = NodeKind::Image(placed_image(p, pixels(p.width), pixels(p.height), p.link.clone()));
+            let (w, h) = (pixels(p.width), pixels(p.height));
+            point_sizes.insert(n.id, (p.width / f64::from(w), p.height / f64::from(h)));
+            n.kind = NodeKind::Image(placed_image(p, w, h, p.link.clone()));
         }
     };
     let nested = nested_ids(d, ids);
@@ -3306,6 +3315,7 @@ fn show_as_images(d: &mut Document, ids: &[NodeId], also: Option<(&str, &str)>) 
             convert(n);
         }
     }
+    point_sizes
 }
 
 /// Whether the link has never been read and the objects show a preview.
@@ -3588,12 +3598,8 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
     match &was.kind {
         NodeKind::Image(im) if g.document.is_none() || unread => {
             let (Some(link), Some(blob)) = (im.link.clone(), read_blob(first, &im.key, false).cloned()) else { return false };
-            let also = Some((g.link.path.as_str(), g.key.as_str()));
-            if g.document.is_some() {
-                if !blob.is_separated() {
-                    return false;
-                }
-                show_as_images(d, &g.ids, also);
+            if g.document.is_some() && !blob.is_separated() {
+                return false;
             }
             let blob = ShownInks::in_document(d, g.own_profile).preview(blob);
             if im.key == g.key && g.document.is_none() {
@@ -3611,7 +3617,7 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 embedded_profile: None,
                 blob,
             };
-            install(d, &g.ids, (link, img), force, also).is_ok()
+            install_read(d, &g.ids, Read::Image((link, img)), force, Some(g)).is_ok()
         }
         NodeKind::PlacedDocument(p) if g.document.is_some() => {
             let Some(blob) = read_blob(first, &p.key, true).cloned() else { return false };
@@ -5496,7 +5502,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             editing_brush_art(d, |d| {
                 for (ids, read) in reads {
                     let Read::Image((_, img)) = read else { continue };
-                    install_with(d, &ids, None, img, Some(Preserve::Bounds), None, false)?;
+                    install_with(d, &ids, (None, img), Some(Preserve::Bounds), None, &BTreeMap::new(), false)?;
                 }
                 for id in &done {
                     if let Some(n) = d.stored_node_mut(*id)
@@ -5727,7 +5733,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Embedded image `id` of `d` links to the file written for it (`link`), whose image is `img`.
 fn unembed_as(d: &mut Document, id: NodeId, link: &LinkInfo, img: RasterImage) -> Result<()> {
-    install_with(d, &[id], Some(link), img, Some(Preserve::Bounds), None, true)?;
+    install_with(d, &[id], (Some(link), img), Some(Preserve::Bounds), None, &BTreeMap::new(), true)?;
     note_new_links(d, id);
     Ok(())
 }

@@ -1030,11 +1030,12 @@ fn update_and_relink_warn_of_a_swatch_kept_for_a_new_spot_plate() {
 #[test]
 fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let dir = temp_dir("legacy-named");
-    let named = dir.join("pic.eps").to_string_lossy().replace('\\', "/");
+    let named = "links/pic.eps";
+    std::fs::create_dir(dir.join("links")).unwrap();
     let program = format!(
-        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 50 30\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
+        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 51 31\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
          %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
-         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20 10 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
+         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20.25 10.25 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
          %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
     );
     let path = write(&dir, "poster.ai", program.as_bytes());
@@ -1043,10 +1044,15 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let node = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
     let id = node.id;
     assert_eq!(r["missingLinks"][0]["ids"], json!([id.0]), "{r}");
-    assert!(matches!(node.kind, NodeKind::PlacedDocument(_)));
+    assert!(matches!(&node.kind, NodeKind::PlacedDocument(p) if p.link.path == named));
+
+    let alternate = write(&dir, "pic.eps", &two_plates());
+    let r = s.execute("file.print", &json!({ "format": "postscript" })).unwrap();
+    assert!(r["warnings"].to_string().contains("placed document output as its preview"), "{r}");
+    std::fs::remove_file(alternate).unwrap();
 
     let incomplete = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
-    let eps = write(&dir, "pic.eps", incomplete);
+    let eps = write(&dir, named, incomplete);
     let r = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
     assert_eq!(r["missing"], json!([id.0]), "{r}");
     assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
@@ -1072,15 +1078,17 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let r = opened.execute("file.open", &json!({ "path": path })).unwrap();
     assert_eq!(r["missingLinks"], json!([]), "{r}");
     let open_id = opened.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
-    // At 200%, the 20 × 20 pt file makes a 40 × 40 pt box centered at (30, 80).
-    for (s, id, (top, bottom)) in [(&s, id.0, (70.0, 90.0)), (&relinked, relink_id, (60.0, 100.0)), (&opened, open_id, (70.0, 90.0))] {
+    // The 40.5 × 20.5 pt box and the relinked 40 × 40 pt box share the center (30.25, 79.75).
+    let bounds = (10.0, 69.5, 50.5, 90.0);
+    for (s, id, (left, top, right, bottom)) in [(&s, id.0, bounds), (&relinked, relink_id, (10.25, 59.75, 50.25, 99.75)), (&opened, open_id, bounds)]
+    {
         let image = image_of(s, &json!(id));
         let NodeKind::Image(im) = &image.kind else { not_an_image() };
         assert_eq!(im.link.as_ref().unwrap().page, None);
         let plates = s.doc().unwrap().doc.images[&im.key].separated().expect("its plates are kept");
         assert_eq!(plates.plates.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Cyan", "PANTONE 185 C"]);
         let b = image.geometric_bounds().unwrap();
-        assert!([b.x0 - 10.0, b.y0 - top, b.x1 - 50.0, b.y1 - bottom].iter().all(|v| v.abs() < 1e-6), "{b:?}");
+        assert!([b.x0 - left, b.y0 - top, b.x1 - right, b.y1 - bottom].iter().all(|v| v.abs() < 1e-6), "{b:?}");
     }
 }
 

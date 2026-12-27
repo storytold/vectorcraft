@@ -880,6 +880,11 @@ fn recover_placed(
             }
         }
         LoadedPlacedFile::Plates(read) => {
+            for note in super::dcs::swatch_notes(out, &read.1.blob.spot_plates()) {
+                if !warnings.contains(&note) {
+                    warnings.push(note);
+                }
+            }
             super::super::links::use_placed_plates(out.to_mut(), &p.key, *read);
             previews.remove(&p.key);
         }
