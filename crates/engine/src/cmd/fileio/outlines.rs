@@ -711,16 +711,27 @@ fn holds(doc: &Document, holder: NodeId, id: NodeId) -> bool {
 }
 
 /// Whether type `id` of `doc` is in a clipping path that paints as its type does, and paints there, shown
-/// or hidden. What it paints then becomes outlines of its own beside the region. Type in a clip group
-/// within the clipping path gives only its shape.
+/// or hidden. What it paints then becomes outlines of its own beside the region. Type in a clip group or
+/// layer within the clipping path gives only its shape, unless that object has fills or strokes of its
+/// own for which the clipping path paints it whole, with the type in it ([`Node::clip_paint`]).
 fn paints_beside_region(doc: &Document, id: NodeId) -> bool {
     let Clips::Part { holder, live: None } = clips_by(doc, id) else { return false };
     if !painted_clipping_piece(doc, id) || !doc.node(id).is_some_and(Node::paints_as_clip) {
         return false;
     }
     let around = doc.ancestry(id).unwrap_or_default();
-    let mut within = around.iter().skip_while(|a| **a != holder).skip(1);
-    !within.any(|a| doc.node(*a).is_some_and(Node::clips))
+    let within = around.iter().skip_while(|a| **a != holder).skip(1).filter(|a| **a != id);
+    let plain = |n: &Node| matches!(n.kind, NodeKind::Group { clip: false, .. });
+    let Some(whole) = within.filter_map(|a| doc.node(*a)).find(|n| !plain(n)) else { return true };
+    if whole.appearance.items.is_empty() {
+        return false;
+    }
+    let Some(paint) = doc.node(holder).and_then(Node::clipping_path).map(|clip| clip.clip_paint()) else { return false };
+    let mut painted = false;
+    for piece in paint.fill.iter().chain(&paint.stroke) {
+        piece.walk(&mut |n| painted |= n.id == id);
+    }
+    painted
 }
 
 /// Add the type of `n` and the objects in it to `out`, opacity masks left out. `around` tells what

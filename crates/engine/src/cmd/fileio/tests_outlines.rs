@@ -11,8 +11,8 @@ use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeKind, OpacityMask, PatternDef, PerspectiveAttachment, RepeatSpec,
-    Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, GraphDesign, InlineArt, LayerColor, Node, NodeKind, OpacityMask, PatternDef,
+    PerspectiveAttachment, RepeatSpec, StrokeLayer, Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
 };
 use vectorcraft_render::effects::{CROP_MARKS, EXTRUDE};
 use vectorcraft_render::{Rendered, Renderer};
@@ -248,30 +248,60 @@ fn stroked_type_that_paints_in_a_clipping_path_stays_type_where_its_stroke_would
     }
 }
 
-/// Stroked type that only clips a clip group within a painted clipping path paints nothing, so it becomes
-/// outlines in a scaled symbol, and the type that paints beside it stays type.
+/// Stroked type that clips a clip group within a painted clipping path, or is in a layer there, paints
+/// nothing, so it becomes outlines in a scaled symbol. Type in a plain group there, or in a clip group or
+/// layer with a stroke of its own that the clipping path paints, paints and stays type, as the stroked type
+/// beside it does. A stroke of no weight there does not paint beside type that has only a fill.
 #[test]
-fn stroked_type_that_clips_within_a_painted_clipping_path_becomes_outlines() {
-    let mut d = Document::new(200.0, 200.0);
-    let painting = stroked(label(&mut d, "H", (4.0, 40.0), Color::BLACK));
-    let mut inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
-    inner.set_clipping_path(true);
-    let (painting_id, inner_id) = (painting.id, inner.id);
-    let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
-    let mut within = group(&mut d, vec![inner, window]);
-    within.set_clips(true);
-    let mut clip = group(&mut d, vec![painting, within]);
-    clip.extras_mut().clip_pieces = true;
-    clip.set_clipping_path(true);
-    let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
-    let mut art = group(&mut d, vec![clip, block]);
-    art.set_clips(true);
-    let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
+fn stroked_type_that_only_clips_within_a_painted_clipping_path_becomes_outlines() {
+    for (what, own_stroke, beside_stroked, left) in [
+        ("clip group", None, true, [1, 0]),
+        ("layer", None, true, [1, 0]),
+        ("plain group", None, true, [1, 1]),
+        ("clip group", Some(1.0), true, [1, 1]),
+        ("layer", Some(1.0), true, [1, 1]),
+        ("clip group", Some(0.0), false, [0, 0]),
+        ("layer", Some(0.0), false, [0, 0]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut painting = label(&mut d, "H", (4.0, 40.0), Color::BLACK);
+        if beside_stroked {
+            painting = stroked(painting);
+        }
+        let mut inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
+        let (painting_id, inner_id) = (painting.id, inner.id);
+        let mut within = match what {
+            "clip group" => {
+                inner.set_clipping_path(true);
+                let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
+                let mut within = group(&mut d, vec![inner, window]);
+                within.set_clips(true);
+                within
+            }
+            "layer" => {
+                let mut within = Node::layer(d.alloc_id(), "Within", LayerColor::Preset(0));
+                within.children_mut().unwrap().push(Arc::new(inner));
+                within
+            }
+            _ => group(&mut d, vec![inner]),
+        };
+        if let Some(width) = own_stroke {
+            let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            within.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+        }
+        let mut clip = group(&mut d, vec![painting, within]);
+        clip.extras_mut().clip_pieces = true;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
 
-    let (out, warnings) = outlined(&d);
-    let left = [painting_id, inner_id].map(|id| count(&out, |n| is_type(n) && n.id == id));
-    assert_eq!(left, [1, 0]);
-    assert_eq!(warnings, [HELD]);
+        let (out, warnings) = outlined(&d);
+        let stayed = [painting_id, inner_id].map(|id| count(&out, |n| is_type(n) && n.id == id));
+        assert_eq!(stayed, left, "{what}, own stroke: {own_stroke:?}");
+        assert_eq!(warnings, if left == [0, 0] { vec![] } else { vec![HELD] }, "{what}, own stroke: {own_stroke:?}");
+    }
 }
 
 /// A group with type of two colors, painted by `ap`, whose fill or stroke at `row` has `effect`.
