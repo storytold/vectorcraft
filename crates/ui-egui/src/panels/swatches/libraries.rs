@@ -295,7 +295,7 @@ impl LibraryKind for SwatchLibraries {
         }
         if item(ui, tl!("Save Swatch Library…"), app.session.active().is_some(), None) {
             let names = deletable(app, &selected(app));
-            app.run("ui.saveSwatchLibrary", json!({ "names": names })).ok();
+            crate::panels::run_or_report(app, "ui.saveSwatchLibrary", json!({ "names": names }));
         }
     }
 }

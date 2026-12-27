@@ -243,6 +243,9 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
+//! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
+//! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -286,6 +289,7 @@ mod document_date;
 mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
+mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
 mod exact_rounding;
@@ -447,6 +451,7 @@ pub enum Rule {
     CountedRows,
     NameScanInLoop,
     PairedSearch,
+    DroppedRefusal,
 }
 
 impl Rule {
@@ -521,6 +526,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
+        Rule::DroppedRefusal,
     ];
 
     pub fn id(self) -> &'static str {
@@ -595,6 +601,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
+            Rule::DroppedRefusal => "dropped-refusal",
         }
     }
 
@@ -763,6 +770,9 @@ impl Rule {
             }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
+            }
+            Rule::DroppedRefusal => {
+                "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
         }
     }
@@ -3326,6 +3336,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
+    hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

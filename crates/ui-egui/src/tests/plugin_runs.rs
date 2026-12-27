@@ -441,12 +441,16 @@ fn on_the_web_an_install_check_that_ends_during_a_press_waits_for_the_release() 
     plugin_runs::poll(&mut app);
     fake.serve(0);
     fake.serve(1);
+    // As a command refused for want of a worker leaves it.
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    app.status(busy.clone());
     // The second frame finds the failure the first one kept.
     for _ in 0..2 {
         plugin_runs::poll(&mut app);
         assert!(registry::get(id).is_none(), "the install waits for the release");
         assert!(none_open(&app), "no dialog opens during the press");
         assert!(fake.worker(1).terminated.get(), "the failed check's worker ends");
+        assert_ne!(app.ui.status, busy, "a worker is free");
     }
     // The failed check's worker no longer counts: every other one can start.
     for _ in 1..plugin_runs::MAX_WORKERS {
@@ -488,6 +492,28 @@ fn on_the_web_checked_installs_ask_one_at_a_time() {
     answer_open(&mut app, false);
     plugin_runs::poll(&mut app);
     assert!(asks(&app).contains(second), "{}", asks(&app));
+}
+
+/// While install checks take every worker, a plug-in command is refused and the status line shows why. The refusal is
+/// cleared once a check ends, also when the module it checked then asks for approval.
+#[test]
+fn on_the_web_a_refusal_for_want_of_a_worker_clears_when_a_check_ends() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.fullworkers";
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read"]}}"#);
+    let module = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, TRIANGLE)).unwrap());
+    for _ in 0..plugin_runs::MAX_WORKERS {
+        app.run("ui.installPlugin", json!({"dataBase64": module})).unwrap();
+    }
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    assert_eq!(app.run(&format!("plugin.{id}.same"), json!({})).unwrap_err(), busy);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, busy, "every worker is still taken");
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(app.pending_plugin_install.is_some(), "the checked module asks for approval");
+    assert_ne!(app.ui.status, busy, "a worker is free");
 }
 
 /// Plug-in files picked together in File › Open on the web are checked one at a time: the second

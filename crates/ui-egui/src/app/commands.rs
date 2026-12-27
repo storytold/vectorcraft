@@ -449,8 +449,18 @@ impl VectorcraftApp {
         Ok(Some(vectorcraft_text::FontWait::current().waiting().enter()))
     }
 
+    /// Refuses command `id` before it runs: the status bar shows `error`, as it does for an engine command that
+    /// fails, also when the caller drops the result.
+    fn refuse(&mut self, id: &str, error: String) -> Result<Value, String> {
+        self.set_command_error(id, &error);
+        Err(error)
+    }
+
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
-        let _fonts = self.finish_fonts_for(id)?;
+        let _fonts = match self.finish_fonts_for(id) {
+            Ok(fonts) => fonts,
+            Err(e) => return self.refuse(id, e),
+        };
         if self.font_preview_owner.is_some() {
             if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
                 panels::character::check_panel_preview_text_range(self)?;
@@ -474,15 +484,11 @@ impl VectorcraftApp {
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
-            let e = vectorcraft_engine::EngineError::PluginBusy.to_string();
-            if id == "file.newProfiles.applyDefaults" {
-                self.set_profile_defaults_status(&e);
-            }
-            return Err(e);
+            return self.refuse(id, vectorcraft_engine::EngineError::PluginBusy.to_string());
         }
         // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
         if crate::plugin_runs::routes(self, id) {
-            return crate::plugin_runs::start_command(self, id, params);
+            return crate::plugin_runs::start_command(self, id, params).or_else(|e| self.refuse(id, e));
         }
         self.beacon.command(id);
         let touch_workspace = self.session.prefs.touch_workspace;
