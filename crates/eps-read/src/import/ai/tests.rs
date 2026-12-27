@@ -15522,6 +15522,7 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
     // A compound path whose hidden member is filled with a pattern the file doesn't have.
     let hidden_pattern =
         format!("*u\n1 Xw\n(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n0 Xw\n{}*U\n", rect_path(40.0, 0.0, 50.0, 10.0), square(20.0));
+    let deep = vectorcraft_doc::MAX_DEPTH - 4;
     // The file's data stays in comment lines, which start with one `%`.
     let hide =
         |own: &str| own.lines().map(|l| if l.starts_with('%') && own == placed { format!("{l}\n") } else { hidden_once(l) }).collect::<String>();
@@ -15554,8 +15555,14 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
         ("one whose mask is disabled", group(square(20.0)) + &mask(1, &instance("Absent", at)), true),
         ("one whose mask has an object that kept its drawn look", group(square(20.0)) + &mask(0, &styled), true),
         ("one whose mask has a hidden group with such an image", group(square(20.0)) + &mask(0, &format!("1 Xw\nu\n0 Xw\n{image}U\n0 Xw\n")), true),
-        // Painted type in linked areas doesn't clip the square, as it does in the file.
-        ("type used as a mask that doesn't clip", group(format!("q\n{}{}Q\n", linked_type("4"), square(20.0))), false),
+        // Painted type in linked areas clips the square, as it does in the file, and has outlines to paint.
+        ("painted linked type used as a mask", group(format!("q\n{}{}Q\n", linked_type("4"), square(20.0))), true),
+        // In groups nested this deep there is no room for the group that clips.
+        (
+            "type used as a mask that doesn't clip",
+            group(format!("{}q\n{}{}Q\n{}", "u\n".repeat(deep), linked_type("4"), square(20.0), "U\n".repeat(deep))),
+            false,
+        ),
         ("type with no story", group("/AI11Text :\n0 /FreeUndo ,\n;\n".into()), false),
         ("a group that type clips", format!("q\n{}{}Q\n", square(0.0), slot_object(4)), false),
     ] {
