@@ -462,6 +462,18 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks at `pos` with the keys `pressed` held at the press and `released` at the release.
+    pub fn click_at_changing(&mut self, pos: Pos2, pressed: Modifiers, released: Modifiers) {
+        let button = |pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        self.fixture.hold(pressed);
+        self.frame_with(vec![Event::PointerMoved(pos)]);
+        self.frame_with(vec![button(true, pressed)]);
+        self.fixture.hold(released);
+        self.frame_with(vec![button(false, released)]);
+        self.fixture.hold(Modifiers::NONE);
+        self.after();
+    }
+
     /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
     pub fn press_at_next_frame(&mut self, pos: Pos2) {
         self.frame_with(vec![
@@ -1072,6 +1084,11 @@ impl Panel {
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
     pub fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {
         self.fixture.tree().toggled_of(self.look(name).node)
+    }
+
+    /// [`Panel::toggled`] for the control of `role` named `name`, where controls of other roles share the name.
+    pub fn toggled_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<craft::behavior::Mixed<bool>> {
+        self.fixture.tree().toggled_of(self.look_role(name, role).node)
     }
 
     /// The selected state of the control of `role` named `name`, where nodes of other roles share the name (a list

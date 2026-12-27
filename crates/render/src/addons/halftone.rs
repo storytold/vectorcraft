@@ -141,9 +141,21 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     let placed = shown_resources(doc, &nodes);
     let doc = placed.as_deref().unwrap_or(doc);
     let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
+    if vectorcraft_effects::render_allowance::is_active() {
+        let (width, height) = region_pixels(region, scale);
+        let display_passes = 1 + u64::from(Renderer::blends_in_cmyk(doc, &RenderOptions::default()));
+        let passes = if ht.mono { display_passes } else { 2 } + u64::from(outline.is_some()) * display_passes;
+        let pixels = (u64::from(width) * u64::from(height)).saturating_mul(passes);
+        if !vectorcraft_effects::render_allowance::take_image(pixels) {
+            return None;
+        }
+    }
     let only_strokes = art.is_empty();
     let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
     let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
+    if vectorcraft_effects::render_allowance::refused() {
+        return None;
+    }
     if let Some(outline) = &outline {
         samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
     }
@@ -152,10 +164,19 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
 
 /// The document whose resources `nodes` are read with, when they show a placed document. Taking the
 /// white strokes out of a live object replaces the placed documents in it with the art of their
-/// files, which draws with the files' images, patterns and symbols.
+/// files, which draws with the files' images, patterns and symbols. Those files are read again first
+/// where the active color settings need it ([`crate::live::refresh_placed_files`]).
 fn shown_resources(doc: &Document, nodes: &[Node]) -> Option<Arc<Document>> {
+    if doc.images.is_empty() {
+        return None;
+    }
     let symbols = doc.symbol_boxes();
-    nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
+    let shown: Vec<&Node> = nodes.iter().filter(|n| crate::effects::shows_placed_document(&symbols, n)).collect();
+    if shown.is_empty() {
+        return None;
+    }
+    crate::live::refresh_placed_files(&symbols, shown);
+    symbols.placed_resources()
 }
 
 /// Where the inverted dots of a halftone lie ([`inverted_paper`]).
@@ -296,7 +317,8 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let ht = Halftone::of(n)?;
     // Strict evaluation must see any outline failure in the source. Its dots may omit partial
     // outlines the canvas draws, so they cannot replace the shared result.
-    if vectorcraft_effects::requires_complete_outlines() {
+    // Limited sampling must also count nested work without sharing incomplete dots.
+    if vectorcraft_effects::requires_complete_outlines() || vectorcraft_effects::render_allowance::is_active() {
         return make(doc, n, &ht, draft);
     }
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
@@ -362,6 +384,9 @@ pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
     let _export = crate::placed_document::LayerMode::EXPORT.enter();
     let _all = crate::view_items::ViewItems::measure_all();
     let b = crate::brush_fx::with_brush_art(|| crate::drawn_bounds(doc, object));
+    if vectorcraft_effects::render_allowance::refused() {
+        return b;
+    }
     SOURCES.with_borrow_mut(|s| {
         if s.kept.len() == MOST_SOURCES {
             s.kept.pop_front();
@@ -423,6 +448,7 @@ fn make_dots(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Nod
     let (object, mut group) = split(n);
     let bounds = source_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
+    ht.count_work(region, scale);
     let read = read(doc, vec![object], ht, region, scale, draft)?;
     if read.uncut {
         add_uncut_strokes(1);

@@ -121,9 +121,9 @@ pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'sta
 }
 
 /// Object › Plug-ins › Path Precision Tools.
-pub fn menu(show_centerline: bool) -> Vec<Node> {
+pub fn menu() -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
-    let mut items = vec![
+    vec![
         tool("Anchor Eraser Brush", anchor_eraser::ID),
         tool("Extend Path Tool", extend_path::ID),
         tool("Measure & Inspect Tool", measure_inspect::ID),
@@ -148,15 +148,8 @@ pub fn menu(show_centerline: bool) -> Vec<Node> {
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
-    ];
-    if show_centerline {
-        items.push(cp(
-            "Centerline…",
-            CENTERLINE,
-            json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false }),
-        ));
-    }
-    items
+        cp("Centerline…", CENTERLINE, json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false })),
+    ]
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.

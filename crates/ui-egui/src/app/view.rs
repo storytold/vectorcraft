@@ -471,15 +471,16 @@ impl VectorcraftApp {
 }
 
 impl VectorcraftApp {
-    /// The selection's bounding box, rotated with rotated objects, around what the canvas shows
-    /// ([`Session::shown_box`]); with
+    /// The selection's bounding box, rotated with rotated objects unless Keep Bounding Box Square to
+    /// the Page is on, around what the canvas shows ([`Session::shown_box`]); with
     /// anchors selected with Direct Selection, the box around them and any whole objects, square to the page, which
     /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
         let measure = self.session.bounds_measure();
-        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        let measured_for = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        let key = (measured_for, self.session.prefs.bounding_box_stays_square);
         if let Some((k, b)) = self.canvas.selection_box
             && k == key
         {
@@ -491,6 +492,26 @@ impl VectorcraftApp {
         };
         self.canvas.selection_box = Some((key, b));
         b
+    }
+
+    /// The angle the selected objects keep after a rotation, which the Rotate fields show and set: that
+    /// of [`Self::selection_box`], also while Keep Bounding Box Square to the Page draws the box square
+    /// to the page.
+    pub(crate) fn selection_angle(&mut self) -> f64 {
+        if !self.session.prefs.bounding_box_stays_square {
+            return self.selection_box().map_or(0.0, |b| b.angle);
+        }
+        let Some(st) = self.session.active() else { return 0.0 };
+        let key = (st.uid, st.revision);
+        if let Some((k, angle)) = self.canvas.selection_angle
+            && k == key
+        {
+            return angle;
+        }
+        let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
+        let angle = st.selection.box_angle(&shown);
+        self.canvas.selection_angle = Some((key, angle));
+        angle
     }
 
     /// The selection's page-aligned box for X, Y, W and H and the Info panel. Its reference

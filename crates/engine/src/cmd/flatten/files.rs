@@ -8,8 +8,9 @@ use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
+use super::analysis::OutlineOutput;
 use super::apply::{paints_stroke, stroked};
-use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
+use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Rect, Result, effects};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
 
@@ -71,6 +72,13 @@ pub(super) struct Files {
     stay: HashSet<NodeId>,
     /// How many more objects the files' art may make.
     left: u64,
+    /// What was done to art of the opened files that nested too deep, each once.
+    nested: Vec<String>,
+    /// A file's art nested too deep, even if its placed document's frame does not show on the pages.
+    pub(super) nested_anywhere: bool,
+    /// When pages are set, `nested` reports only files whose placed document's frame shows on those pages.
+    /// With `None`, `nested` reports files regardless of where the frame shows.
+    pub(super) pages: Option<Vec<Rect>>,
 }
 
 impl Files {
@@ -83,7 +91,37 @@ impl Files {
             opened: HashMap::new(),
             stay: HashSet::new(),
             left: MAX_EXPAND_NODES as u64,
+            nested: vec![],
+            nested_anywhere: false,
+            pages: None,
         }
+    }
+
+    /// What was done to art of the opened files that nested too deep, each once.
+    pub(super) fn into_nested(self) -> Vec<String> {
+        self.nested
+    }
+
+    /// Adds `notes` about the file's art. When pages are set, its placed document's frame must show on one of them.
+    fn note_nested(&mut self, d: &mut Document, id: NodeId, placed: Option<Node>, notes: Vec<String>) -> Result<()> {
+        self.nested_anywhere |= !notes.is_empty();
+        if !notes.iter().any(|note| !self.nested.contains(note)) {
+            return Ok(());
+        }
+        if let Some((pages, placed)) = self.pages.as_deref().zip(placed) {
+            let opened = std::mem::replace(d.node_mut(id).ok_or(EngineError::NoNode(id))?, placed);
+            let shows = d.is_visible(id) && d.node(id).is_some_and(|n| !OutlineOutput::new(pages, d, id).misses_with_masks(d, n));
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = opened;
+            if !shows {
+                return Ok(());
+            }
+        }
+        for note in notes {
+            if !self.nested.contains(&note) {
+                self.nested.push(note);
+            }
+        }
+        Ok(())
     }
 
     /// Whether `id` is art of a file that took the place of its placed document.
@@ -297,7 +335,9 @@ impl Files {
     /// that stays takes nothing off the limit.
     pub(super) fn open(&mut self, d: &mut Document, id: NodeId, file: Option<NodeId>) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
-        let Some(NodeKind::PlacedDocument(p)) = d.node(id).map(|n| n.kind.clone()) else { return Ok(()) };
+        let Some(n) = d.node(id) else { return Ok(()) };
+        let NodeKind::PlacedDocument(p) = &n.kind else { return Ok(()) };
+        let p = p.clone();
         let Some(read) = d.read_placed_file(&p) else {
             self.stay.insert(id);
             return Ok(());
@@ -306,7 +346,11 @@ impl Files {
         // The box that the art gets counts too.
         let made = read.art.count_with_masks() as u64 + if boxed { box_nodes(&p, &read) } else { 0 };
         let left = self.left.checked_sub(made).ok_or_else(too_many)?;
-        if expand_read(d, id, &read, boxed, C)? {
+        // The art left out draws no more once the file is opened.
+        let placed = self.pages.is_some().then(|| n.clone());
+        let mut notes = vec![];
+        if expand_read(d, id, &read, boxed, &mut notes, C)? {
+            self.note_nested(d, id, placed, notes)?;
             self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
@@ -422,15 +466,15 @@ pub(crate) fn live_instance_warning(text: bool, strokes: bool) -> Option<String>
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Point, Rect, shapes};
+    use craft_geom::{Affine, Point, shapes};
     use serde_json::json;
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Symbol, TextObject, TextRun};
 
     use super::super::FlattenOptions;
-    use super::super::apply::{LeftArt, apply, plan};
+    use super::super::apply::{Applied, apply, plan};
     use super::*;
-    use crate::tests_links::{Folder, session, write};
+    use crate::tests_links::{BLUE, Folder, RED, near, session, write};
 
     /// Art past the limit of one flattening is refused before the document changes.
     #[test]
@@ -524,6 +568,47 @@ mod tests {
         (Document::clone(&s.doc().unwrap().doc), NodeId(id))
     }
 
+    /// The parts of a placed document never knock each other out, so the art that takes its place
+    /// draws as it did with Knockout Group On, and neutral in a knockout group.
+    #[test]
+    fn an_opened_file_with_a_knockout_group_draws_the_same() {
+        use vectorcraft_doc::Knockout;
+        let dir = Folder::new("flatten-files-knockout");
+        let src = dir.file("overlap.vectorcraft");
+        let mut file = Document::new(100.0, 50.0);
+        file.title = "flatten-files-knockout".into();
+        for (i, (x, [r, g, b])) in [(10.0, RED), (40.0, BLUE)].into_iter().enumerate() {
+            let look = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb8(r, g, b)), Paint::None, 0.0);
+            let mut n = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(x, 5.0, x + 50.0, 45.0)), look);
+            n.opacity = 0.5;
+            file.insert(Some(file.layers[0].id), i, n).unwrap();
+        }
+        write(&src, &vectorcraft_format::save_file(&file));
+        // Where the squares overlap, and the blue one alone.
+        let shown = |d: &Document| {
+            let image = vectorcraft_render::Renderer::new().render_region(d, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true);
+            [200, 230].map(|x| {
+                let [r, g, b, _] = image.pixel(x, 150);
+                [r, g, b]
+            })
+        };
+        for grouped in [false, true] {
+            let mut s = session();
+            let id = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+            let holder = if grouped { s.execute("object.group", &json!({"ids": [id]})).unwrap()["id"].as_u64().unwrap() } else { id };
+            s.execute("transparency.set", &json!({"ids": [holder], "knockout": "on"})).unwrap();
+            let mut d = Document::clone(&s.doc().unwrap().doc);
+            let before = shown(&d);
+            assert!(!near(before[0], before[1]), "in a knockout group: {grouped}: the red square shows through: {before:?}");
+            Files::new().open(&mut d, NodeId(id), None).unwrap();
+            let art = d.node(NodeId(id)).unwrap();
+            assert_eq!((art.kind_label(), art.knockout), ("Clip Group", Knockout::Off), "in a knockout group: {grouped}");
+            for (got, want) in shown(&d).into_iter().zip(before) {
+                assert!(near(got, want), "in a knockout group: {grouped}: {got:?}, want {want:?}");
+            }
+        }
+    }
+
     /// A file that is read when the flattening is planned and can't be read when it is applied
     /// leaves its placed document linked, and the count of those that stay has it.
     #[test]
@@ -534,10 +619,10 @@ mod tests {
         let plan = plan(&d, &[id], &o, true, None).unwrap();
         assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
         d.images.clear();
-        let mut left = LeftArt::default();
-        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut left).unwrap();
+        let mut applied = Applied::default();
+        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut applied).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
-        assert_eq!((left.unread, left.live.len()), (1, 0));
+        assert_eq!((applied.unread, applied.live.len()), (1, 0));
     }
 
     /// A Pathfinder effect on a placed document does nothing. The art that takes its place leaves the

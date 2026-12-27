@@ -609,7 +609,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
         // to edit (`paint.freeform.setPoint` refuses it), so its stops are edited below.
         Paint::Gradient(g) if super::gradient::edits_points(app, g) => {
             // Like stops: without a selected point, the first.
-            let f = super::gradient::shown_points(g);
+            let f = super::gradient::shown_proxy_points(app, g);
             let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
         }

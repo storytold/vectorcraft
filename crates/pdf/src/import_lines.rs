@@ -328,7 +328,8 @@ fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer, replaces
 /// knockout group, whatever the text knockout (PDF Reference 1.7, section 7.6.3, "Special
 /// Path-Painting Considerations"), and so are the glyphs of a text object with text knockout on.
 fn stroke_replaces_fill(below: &LineFacts, above: &LineFacts) -> bool {
-    above.fill_stroke || (above.knockout_object.is_some() && above.knockout_object == below.knockout_object)
+    (above.fill_stroke.is_some() && above.fill_stroke == below.fill_stroke)
+        || (above.knockout_object.is_some() && above.knockout_object == below.knockout_object)
 }
 
 /// Does type `t` draw glyphs that are images or layers of their own, whatever their characters'

@@ -463,6 +463,18 @@ fn control_native_export_refuses_a_linked_javascript_file_outside_the_read_root(
         assert!(e.contains("a linked JavaScript file is outside the read roots"), "{method} {params}: {r}");
         assert!(!e.contains("menu.js") && !e.contains(&s(base.clone())), "{method} {params}: {r}");
     }
+    // A selection is written on its own artboard, so the artboard options leave nothing out of it.
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    for name in ["s.pdf", "s.ai"] {
+        for (key, value) in [("range", json!("2")), ("useArtboards", json!(false))] {
+            let mut p = json!({"path": out(name), "exportSelection": true});
+            p[key] = value;
+            let r = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": p}));
+            let e = r["error"].as_str().unwrap_or_default();
+            assert!(e.contains("a linked JavaScript file is outside the read roots"), "{name}, {key}: {r}");
+        }
+    }
     assert_eq!(std::fs::read_dir(base.join("out")).unwrap().count(), 0, "nothing written");
     let r = request(&mut app, &tx, "app.export", json!({"path": out("b.pdf"), "preserveEditing": false, "wait": true}));
     assert_eq!(r["ok"], true, "{r}");

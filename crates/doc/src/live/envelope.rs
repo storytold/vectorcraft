@@ -1,4 +1,4 @@
-use super::expand::{Hooks, Outliner, Warper, map_node, placement_size, reserve_placement_work};
+use super::expand::{Hooks, Outliner, Tiles, Warper, map_node, placement_size, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use crate::pattern::MaskScope;
@@ -574,7 +574,7 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             // A clipping path that paints strokes over the clip edge, as in `Node::visual_bounds`.
-            let clip = children.first()?;
+            let (clip, _) = crate::split_clipping_path(children)?;
             let stroked = stroked && matches!(clip.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
             let measure = |n: &Arc<Node>| content_box_in(n, stroked, to, typed, blank_type_box);
             if stroked {
@@ -1054,6 +1054,12 @@ pub(super) fn expand_envelope(
         prepaid: None,
         hidden: false,
         scope: MaskScope::default(),
+        tiles: Tiles::None,
+        knocks_out: false,
+        plane: None,
+        mask_plane: None,
+        member_mask_plane: None,
+        baked: false,
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
