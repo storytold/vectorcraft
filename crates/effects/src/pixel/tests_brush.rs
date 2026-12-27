@@ -70,6 +70,34 @@ const RISING: (isize, isize) = (1, -1);
 const FALLING: (isize, isize) = (1, 1);
 
 #[test]
+fn smear_prefilter_softens_gradually_as_samples_get_farther_apart() {
+    let sigma = brushstrokes::smear_prefilter_sigma;
+    for gap in [0.0, 0.5, 1.0] {
+        assert_eq!(sigma(gap), 0.0);
+    }
+    let near = sigma(1.0001);
+    assert!(near > 0.0 && near < 0.01);
+    let (medium, wide) = (sigma(2.0), sigma(100.0));
+    assert!(near < medium && medium < wide);
+    assert!((wide - 50.0).abs() < 0.01);
+}
+
+#[test]
+fn smeared_colors_change_gradually_through_a_one_pixel_sample_gap() {
+    let (w, h) = (40, 9);
+    let src = image(w, h, |_, y| gray(if y == h / 2 { 255 } else { 0 }));
+    let place = pixelate::Place::new(&space(w, h), w, h).unwrap();
+    let center = place.at(w / 2, h / 2);
+    let dir = StrokeDirection::Horizontal.along();
+    // A horizontal stroke along the white row has 16 samples and zero shift.
+    let color = |gap: f64| brushstrokes::Smear::new(&src, w, h, &place, 15.0 * gap).stroke(0, center, dir, 0.0);
+    let (below, above) = (color(0.999), color(1.001));
+    for (a, b) in below.into_iter().zip(above) {
+        assert!((a - b).abs() < 0.01, "{below:?} and {above:?}");
+    }
+}
+
+#[test]
 fn flat_color_stays_flat_up_to_the_edge() {
     let (w, h) = (40, 32);
     let src = image(w, h, |_, _| [120, 90, 60, 255]);

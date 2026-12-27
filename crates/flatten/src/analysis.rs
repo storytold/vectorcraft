@@ -2754,8 +2754,25 @@ pub(super) fn effects_grid(fx: &[effects::RasterFx], bounds: Rect, grid: effects
 /// How far each of the effects `fx` on art over `bounds`, drawn on `grid`, carries what it runs on
 /// ([`effects::RasterFx::carries_on`]).
 pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
+    each_effect(fx, bounds, grid, effects::RasterFx::carries_on)
+}
+
+/// How far each of the effects `fx` on art over `bounds`, drawn on `grid`, reads around what it
+/// paints ([`effects::RasterFx::reads_on`]).
+fn effects_reads(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
+    each_effect(fx, bounds, grid, effects::RasterFx::reads_on)
+}
+
+/// `far` of each of the effects `fx` on art over `bounds`, drawn on `grid`: with what the ones
+/// before it paint, and the pixels it runs on.
+fn each_effect(
+    fx: &[effects::RasterFx],
+    bounds: Rect,
+    grid: effects::PixelGrid,
+    far: impl Fn(&effects::RasterFx, Rect, effects::PixelGrid) -> f64,
+) -> Vec<f64> {
     let grid = effects_pixels(fx, bounds, grid);
-    fx.iter().enumerate().map(|(i, one)| one.carries_on(effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
+    fx.iter().enumerate().map(|(i, one)| far(one, effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
 }
 
 /// How far the raster effects of the group or layer `n`, drawn on `grid`, and those of its fills and
@@ -2789,11 +2806,14 @@ pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect
     let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), whole, grid);
     let before = |shown: Rect, fx: &[Effect], bounds: Rect, grid: effects::PixelGrid| {
         let fx = effects::raster_effects_of(fx, n.id.0);
-        let carries = effects_carry(&fx, bounds, grid);
-        fx.iter().zip(carries).rev().fold(shown, |shown, (fx, carries)| {
+        let reads = effects_reads(&fx, bounds, grid);
+        fx.iter().zip(reads).rev().fold(shown, |shown, (fx, reads)| {
             shown.union(match fx {
-                effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
-                _ => shown.inflate(carries, carries),
+                effects::RasterFx::DropShadow { dx, dy, .. } => {
+                    let reach = reads - dx.abs().max(dy.abs());
+                    (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(reach, reach)
+                }
+                _ => shown.inflate(reads, reads),
             })
         })
     };
@@ -3291,6 +3311,42 @@ mod tests {
         let source = effects_source(&n, page, (page, page), effects::PixelGrid { px: 3.0, line: 1.0 });
         let far = 7.0 + 7.5 * std::f64::consts::SQRT_2;
         assert!((source.x0 + far).abs() < 1e-9 && (source.y1 - 10.0 - far).abs() < 1e-9, "{source:?}");
+    }
+
+    #[test]
+    fn the_source_of_a_narrow_shadow_reaches_the_adjacent_pixel() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        let grid = effects::PixelGrid { px: 3.0, line: 1.0 };
+        let shifted = page - craft_geom::Vec2::new(8.0, -12.0);
+        for (blur, reach) in [(0.5, grid.px), (4.0, 6.0)] {
+            n.appearance.effects =
+                vec![Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": -12, "blur": blur}), visible: true }];
+            let source = effects_source(&n, page, (page, page), grid);
+            assert_eq!(source, page.union(shifted.inflate(reach, reach)));
+        }
+    }
+
+    /// Feather and Unsharp Mask paint nothing past the art, but read what lies around it: the
+    /// adjacent pixel at least.
+    #[test]
+    fn the_source_of_an_effect_that_only_reads_around_the_art_holds_what_it_reads() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        for (id, radius, px, reach) in [
+            ("stylize.feather", 0.5, 1.0, 1.0),
+            ("stylize.feather", 4.0, 1.0, 6.0),
+            ("sharpen.unsharpMask", 0.5, 1.0, 1.5),
+            ("sharpen.unsharpMask", 0.5, 4.0, 4.0),
+        ] {
+            let grid = effects::PixelGrid { px, line: 1.0 };
+            n.appearance.effects = vec![Effect { id: id.into(), params: serde_json::json!({"radius": radius}), visible: true }];
+            let source = effects_source(&n, page, (page, page), grid);
+            assert_eq!(source, page.inflate(reach, reach), "{id} with radius {radius} on {px} pt pixels");
+            // Feather takes no colors from there.
+            let carries = effects_carry(&effects::raster_effects(&n.appearance.effects), page, grid);
+            assert_eq!(carries, [if id == "stylize.feather" { 0.0 } else { reach }], "{id} with radius {radius} on {px} pt pixels");
+        }
     }
 
     /// The renderer filters what a member's blurs and a fill's paint past the object too, so the
