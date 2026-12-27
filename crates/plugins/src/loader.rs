@@ -32,7 +32,8 @@ use crate::{Error, Result};
 /// passed [`LOAD_DEADLINE`].
 pub const MAX_WORKERS: usize = 4;
 
-/// How long one job may take; one that takes longer fails as not finished.
+/// How long one job may take; one that takes longer fails as not finished. A test build gives it
+/// `steady::LOAD_DEADLINE`.
 pub const LOAD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How often a wait looks at the deadlines while no job finishes.
@@ -143,10 +144,20 @@ impl<T: Send + 'static> Loads<T> {
         Self::deferred_on(jobs, std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_WORKERS))
     }
 
-    /// [`Loads::deferred`] on `workers` threads (at least one).
+    /// [`Loads::deferred`] on `workers` threads (at least one). In a test build each job may take
+    /// `steady::LOAD_DEADLINE`.
     pub(crate) fn deferred_on(jobs: Vec<Job<T>>, workers: usize) -> Self {
+        let deadline = LOAD_DEADLINE;
+        #[cfg(any(test, feature = "test-steady"))]
+        let deadline = deadline.max(crate::steady::LOAD_DEADLINE);
         let origin = Instant::now();
-        Self::with(jobs, workers, LOAD_DEADLINE, Arc::new(move || origin.elapsed()))
+        let clock = move || {
+            let now = Instant::now();
+            #[cfg(any(test, feature = "test-steady"))]
+            let now = now + crate::steady::time_passed();
+            now.duration_since(origin)
+        };
+        Self::with(jobs, workers, deadline, Arc::new(clock))
     }
 
     /// Starts the jobs, unless they started already.
@@ -569,6 +580,30 @@ mod tests {
         let out = loads.wait();
         assert!(matches!(&out[0], Err(Error::Failed(m)) if m.contains("did not finish")), "{:?}", out[0]);
         assert_eq!(out[1], Ok(1));
+    }
+
+    /// In a test build a load that takes half a minute, far longer than the app gives it, still
+    /// finishes, so a loaded machine doesn't leave out a plug-in that another test needs. It still
+    /// fails once the longer time has passed.
+    #[test]
+    fn a_test_build_gives_a_load_time_on_a_loaded_machine() {
+        use crate::steady::{LOAD_DEADLINE, with_time_passed};
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap();
+        let stuck: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let (started, starts) = sync_channel(1);
+        let (go, held_until) = mpsc::channel();
+        let mut loads = Loads::deferred_on(vec![held(0, started, held_until)], 1);
+        // Bound after `loads`, so a failing assertion lets the held job return first.
+        let release = go;
+        loads.stuck_threads = stuck;
+        loads.begin();
+        assert_eq!(loads.pool.lock().workers, 1, "the thread that holds the job started");
+        starts.recv().unwrap();
+        assert!(!with_time_passed(millis(LOAD_DEADLINE / 2), || loads.poll()), "the job still has time");
+        assert!(with_time_passed(millis(LOAD_DEADLINE), || loads.poll()), "the job's time has passed");
+        release.send(()).unwrap();
+        let out = loads.wait();
+        assert!(matches!(out.as_slice(), [Err(Error::Failed(m))] if m.contains("did not finish")), "{out:?}");
     }
 
     /// Workers that replace stuck ones stop at twice the workers started: with one worker and two
