@@ -1611,7 +1611,7 @@ locked dimension loses its link when the art it measures is removed.
 
 A patch sent during an interaction (a drag) applies beneath it and records no undo step: undoing the drag keeps it. It
 also leaves out what the drag changed, and reports that as skipped, without a `keep`. A patch that gives the points of a
-blend's spine other numbers ends a drag of that spine without keeping the drag.
+blend's spine other numbers ends a tool's drag of that spine without keeping the drag.
 
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command

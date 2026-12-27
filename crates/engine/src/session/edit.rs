@@ -1585,8 +1585,8 @@ impl Session {
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
     /// and so does one with anchors or segments selected on a path the command changed in more
-    /// than a move, and a drag of points of a mesh it added lines to or removed lines from. A
-    /// document the command left an interaction of its own on keeps that one.
+    /// than a move, a drag of points of a mesh it added lines to or removed lines from, and a drag
+    /// on a blend's spine whose points it numbered anew ([`spine_drag_renumbered`]). A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     /// The Type tool's range in threaded type goes to the same characters in the document on show afterwards: its story
     /// positions are measured in the document the command left when the command moved the range, and a dialog's live

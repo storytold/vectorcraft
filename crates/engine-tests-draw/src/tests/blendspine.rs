@@ -372,6 +372,53 @@ fn a_patch_that_renumbers_the_spine_beneath_a_drag_ends_it() {
     }
 }
 
+/// A patch leaves out a blend that the drag's preview has changed, so the spine keeps its numbers and the drag goes on.
+#[test]
+fn a_patch_of_a_blend_that_the_drag_has_changed_is_skipped_and_the_drag_goes_on() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "directSelection");
+    let at = on_second_segment(&s, g);
+    let depth = s.doc().unwrap().history.undo.len();
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    let patch = reverse_spine_patch(&mut s, g, None);
+    let reply = s.execute("document.patch", &patch).unwrap();
+    assert_eq!(reply["skipped"], json!([g.0]));
+    assert!(s.doc().unwrap().interaction.is_some());
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    let landed = on_second_segment(&s, g);
+    assert!(landed.y > at.y + 10.0, "the drag moved the segment: {landed:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1);
+}
+
+/// A second press during an Anchor Point drag holds the spine of another blend while the preview still names the
+/// first one. A command that adds a point to the first spine ends the drag, so its preview edits nothing there.
+#[test]
+fn a_command_that_renumbers_the_previewed_spine_ends_the_drag_after_a_press_on_another_blend() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "anchorPoint");
+    let keys = [0, 100].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 300, "width": 10, "height": 10})).unwrap()));
+    let other = make_blend(&mut s, keys[0], keys[1]);
+    s.execute("select.set", &json!({"ids": [g.0, other.0]})).unwrap();
+    let at = on_second_segment(&s, g);
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    let second = Point::new(30.0, 305.0);
+    point_below(&mut s, PointerKind::Down, second, 0.0);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the first drag's preview is open");
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none(), "the command ends the drag");
+    let after = spec(&s, g);
+    assert_eq!(after.spine.as_ref().unwrap().subpaths[0].anchors.len(), 4);
+    point_below(&mut s, PointerKind::Up, second, 0.0);
+    assert_eq!(spec(&s, g), after);
+}
+
 /// An Anchor Point drag whose last preview was refused still holds its segment by number, so a command that adds a
 /// spine point before it ends the drag.
 #[test]
