@@ -902,6 +902,34 @@ fn pathfinder_effect_on_a_group_renders_live_and_expands() {
     assert!((ch[0].geometric_bounds().unwrap().width() - 50.0).abs() < 1e-6);
 }
 
+/// Expand Appearance gives the shapes the canvas draws for a clip group in a group with a Pathfinder
+/// effect: Trim takes what the clip shows, and Add the whole art.
+#[test]
+fn expanding_a_pathfinder_effect_takes_a_clip_group_as_the_canvas_does() {
+    for (effect, right) in [("pathfinder.trim", 150.0), ("pathfinder.add", 200.0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut rect = |width: f64| s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": width, "height": 100})).unwrap()["id"].clone();
+        // The rectangle on top becomes the clipping path.
+        let ids = [rect(100.0), rect(50.0)];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect})).unwrap();
+        let drawn = |s: &Session| {
+            let doc = s.doc().unwrap().doc.clone();
+            let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+            [125, 175].map(|x| img.pixel(x, 150)[3] > 0)
+        };
+        assert_eq!(drawn(&s), [true, right > 175.0], "{effect}");
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(drawn(&s), [true, right > 175.0], "{effect}, expanded");
+        let id = s.doc().unwrap().selection.objects[0];
+        let bounds = node(&s, id).geometric_bounds().unwrap();
+        assert!((bounds.x0 - 100.0).abs() < 0.05 && (bounds.x1 - right).abs() < 0.05, "{effect}: {bounds:?}");
+    }
+}
+
 /// A Pathfinder effect on an object that isn't a group draws nothing, and Expand Appearance keeps
 /// it that way: the pieces of a path with a fill and a stroke, of its copies and of type are not
 /// combined, and an open path keeps its arrowhead.
