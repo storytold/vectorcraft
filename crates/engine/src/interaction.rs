@@ -536,7 +536,9 @@ pub(crate) struct BatchStash {
     /// The current step noted a new-art paint choice or kept it during a character edit.
     pub(crate) noted: bool,
     pub(crate) chosen: Option<Option<crate::cmd::newart::NewArtSource>>,
-    /// The documents its steps closed or replaced (Revert).
+    /// The documents open when it started ([`crate::DocState::uid`]).
+    open: Vec<u64>,
+    /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
@@ -544,6 +546,37 @@ pub(crate) struct BatchStash {
     /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
     /// Otherwise only the last paint of the batch does, as it ends.
     pub(crate) remembers_each_paint: bool,
+}
+
+impl BatchStash {
+    /// The stash of a batch that starts with `docs` open.
+    pub(crate) fn of(docs: &[crate::DocState]) -> Self {
+        Self { open: docs.iter().map(|st| st.uid).collect(), ..Self::default() }
+    }
+
+    /// Keeps `st`, which a step closed or replaced. An error does not bring back a document the batch opened itself, so
+    /// that one is let go: an `action.batch` step can open and close thousands of files.
+    pub(crate) fn keep(&mut self, st: crate::DocState) {
+        if self.open.contains(&st.uid) {
+            self.docs.push(st);
+        }
+    }
+
+    /// Adds what a batch that ran as a step of this one kept. What its last step noted of the paint defaults is what
+    /// the step of this one noted.
+    pub(crate) fn include(&mut self, step: Self) {
+        self.noted = step.noted;
+        self.characters_edited = step.characters_edited;
+        if step.chosen.is_some() {
+            self.chosen = step.chosen;
+        }
+        for st in step.docs {
+            self.keep(st);
+        }
+        if self.journal.is_none() {
+            self.journal = step.journal;
+        }
+    }
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
