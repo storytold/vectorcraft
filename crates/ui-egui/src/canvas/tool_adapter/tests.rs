@@ -369,6 +369,11 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     step(&mut app, false, vec![]);
     step(&mut app, false, moved(21.0));
     assert_eq!(guides(&mut app), 1, "Presentation Mode skipped hoverEnd");
+    step(&mut app, false, vec![egui::Event::PointerMoved(elsewhere), button(elsewhere, true)]);
+    assert_eq!(guides(&mut app), 0, "the pointer left with a button held");
+    step(&mut app, false, vec![button(elsewhere, false)]);
+    step(&mut app, false, moved(24.0));
+    assert_eq!(guides(&mut app), 1, "the held button skipped hoverEnd");
     app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();
 }
 
