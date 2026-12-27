@@ -411,17 +411,17 @@ fn a_plot_read_apart_from_the_session_is_made_smaller_with_every_page() {
     let dir = vectorcraft_testkit::TempDir::new("place-plot");
     let path = dir.join("pages.plt");
     let room = Rect::new(0.0, 0.0, 1000.0, 1000.0);
-    let read = |s: &Session| {
+    let read_then_removed = |s: &Session| {
         std::fs::write(&path, &pages).unwrap();
         let read = s.prepare_place(&json!({"path": path.to_str().unwrap()})).unwrap().read().unwrap();
         std::fs::remove_file(&path).unwrap();
         read
     };
     let mut s = session();
-    let reply = s.place_read(read(&s).shrunk_into(room).unwrap()).unwrap();
+    let reply = s.place_read(read_then_removed(&s).shrunk_into(room).unwrap()).unwrap();
     assert_eq!(node(&s, &reply["ids"][0]).children().unwrap().len(), 57);
     let token = crate::cancel::CancelToken::new();
-    let read = read(&s);
+    let read = read_then_removed(&s);
     token.cancel();
     let canceled = crate::cancel::scope(&token, None, || read.shrunk_into(room));
     assert!(matches!(canceled, Err(EngineError::Cancelled)));
