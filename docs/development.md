@@ -1108,7 +1108,9 @@ before editing, targets the current editable insertion context (Paste Remembers 
 not reroute a drag into a matching source layer), and uses the existing
 lossless paste resource pipeline: groups, editable paths/type, images, symbols and patterns
 travel together. A compound path's member dragged without the others arrives as an ordinary path,
-and all its members arrive as the compound path, as Copy takes them. Same-name conflicting swatches are added under unique names to preserve
+and all its members arrive as the compound path unless a compound path is isolated in the source document,
+in which case the members arrive as separate paths, just as with Copy.
+Same-name conflicting swatches are added under unique names to preserve
 source colours; pattern fills/strokes translate with the dropped artwork to preserve their alignment. The target receives one Undo/Redo step. Invalid or closed sources fail before
 editing. Existing artwork-to-panel drags retain their original behavior.
 

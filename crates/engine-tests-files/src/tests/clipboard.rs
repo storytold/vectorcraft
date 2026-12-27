@@ -2820,6 +2820,25 @@ fn an_artwork_drop_takes_the_members_of_a_compound_path_as_a_copy_does() {
     assert_eq!(*s.documents()[0].doc, source);
 }
 
+#[test]
+fn an_artwork_drop_keeps_the_members_of_an_isolated_compound_path_separate() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+    let uid = s.doc().unwrap().uid;
+
+    new_doc(&mut s);
+    assert_ne!(s.doc().unwrap().uid, uid);
+    assert_eq!(s.documents()[0].isolation, Some(compound));
+    s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": [a, b], "grab": [0, 0], "at": [5, 5]})).unwrap();
+
+    let placed = doc(&s).layers[0].children().unwrap();
+    assert_eq!(placed.len(), 2);
+    assert!(placed.iter().all(|node| matches!(node.kind, NodeKind::Path { .. })));
+}
+
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
 #[test]
 fn artwork_drop_keeps_the_stacking_order_of_the_source() {
