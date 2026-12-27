@@ -185,6 +185,60 @@ fn a_straight_edge_drawn_both_ways_moves_with_the_corners_at_its_ends() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
 }
 
+/// With the corners at both ends of an edge selected in every shape there, a drag of the edge moves them
+/// all in one undo step and keeps them selected, and a click selects the edge alone: with Direct
+/// Selection in the pressed shape, with Shared Points in both.
+#[test]
+fn an_edge_between_selected_corners_moves_everything_selected() {
+    for (tool, shapes_picked) in [("directSelection", 1), ("sharedPoints", 2)] {
+        let (mut s, ids) = map();
+        s.select_tool(tool, view()).unwrap();
+        drag(&mut s, (190.0, 90.0), (210.0, 210.0));
+        let corners = [vec![(0, 1), (0, 2)], vec![(0, 0), (0, 3)], vec![(0, 1)]];
+        assert_eq!(picked(&s, &ids), corners, "{tool}: the marquee");
+        let (before, undo) = (document(&s), undo_len(&s));
+        drag(&mut s, (200.0, 150.0), (220.0, 150.0));
+        for (id, i, y) in [(ids[0], 1, 100.0), (ids[0], 2, 200.0), (ids[1], 0, 100.0), (ids[1], 3, 200.0), (ids[2], 1, 200.0)] {
+            near(anchor(&s, id, i).p, (220.0, y));
+        }
+        assert_eq!(picked(&s, &ids), corners, "{tool}: the drag");
+        assert_eq!(undo_len(&s), undo + 1, "{tool}: one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(document(&s), before, "{tool}");
+
+        ready(&mut s);
+        s.select_tool(tool, view()).unwrap();
+        drag(&mut s, (190.0, 90.0), (210.0, 210.0));
+        click(&mut s, (200.0, 150.0), Mods::default());
+        assert_eq!(s.doc().unwrap().selection.segments.len(), shapes_picked, "{tool}: the click");
+        assert!(picked(&s, &ids[2..])[0].is_empty(), "{tool}: the corner of the shape below");
+    }
+}
+
+/// A drag of a curved edge whose two ends are selected in both shapes bends the pressed curve alone with
+/// Direct Selection.
+#[test]
+fn a_curve_between_selected_corners_still_bends_alone() {
+    let mut s = session();
+    let left = shape(
+        &mut s,
+        json!([{"x": 100, "y": 100}, {"x": 200, "y": 100, "out": [240, 130]}, {"x": 200, "y": 200, "in": [240, 170]}, {"x": 100, "y": 200}]),
+    );
+    let right = shape(
+        &mut s,
+        json!([{"x": 200, "y": 100, "in": [240, 130]}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [240, 170]}]),
+    );
+    ready(&mut s);
+    s.select_tool("directSelection", view()).unwrap();
+    drag(&mut s, (190.0, 90.0), (210.0, 210.0));
+    assert_eq!(picked(&s, &[left, right]), [[(0, 1), (0, 2)], [(0, 0), (0, 3)]]);
+    drag(&mut s, (222.5, 124.0625), (242.5, 124.0625));
+    assert!(anchor(&s, right, 0).h_in.x > 245.0, "the pressed curve, in the shape above, bends");
+    near(anchor(&s, right, 0).p, (200.0, 100.0));
+    near(anchor(&s, left, 1).h_out, (240.0, 130.0));
+    near(anchor(&s, left, 1).p, (200.0, 100.0));
+}
+
 /// A curved edge two shapes share, pressed off its middle, bends alike in both, so it stays one
 /// curve; its ends stay.
 #[test]
@@ -263,6 +317,21 @@ fn a_shift_click_toggles_a_shared_corner_in_every_shape() {
     assert_eq!(picked(&s, &ids), [vec![(0, 0), (0, 2)], vec![(0, 3)], vec![(0, 1)]]);
     click(&mut s, (200.0, 200.0), shift);
     assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![], vec![]]);
+}
+
+/// A Shift-click on a selected shared corner deselects it in every shape, also when another edge of one
+/// of them is picked.
+#[test]
+fn a_shift_click_takes_out_a_shared_corner_beside_a_picked_edge() {
+    let (mut s, ids) = map();
+    click(&mut s, (200.0, 100.0), Mods::default());
+    assert_eq!(picked(&s, &ids), [vec![(0, 1)], vec![(0, 0)], vec![]]);
+    // The edge of each square away from the corner.
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 2]], "mode": "add"}));
+    run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 1]], "mode": "add"}));
+    click(&mut s, (200.0, 100.0), Mods { shift: true, ..Mods::default() });
+    let left = picked(&s, &ids);
+    assert!(!left[0].contains(&(0, 1)) && !left[1].contains(&(0, 0)), "{left:?}");
 }
 
 /// With the shapes selected whole, a Shift-click on their shared corner deselects it in each and

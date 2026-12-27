@@ -1,6 +1,7 @@
 use super::bounds::{drawn_bounds, outlined_for_rows};
 use super::brush_reach::brush_art_bounds_before_raster;
 use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, Rect, SymbolBoxes, Vec2, effects};
+use crate::view_items::ViewItems;
 
 fn visible(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible)
@@ -265,10 +266,23 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 /// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
 /// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
 /// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
-/// the miter limit around the strokes in its art.
+/// the miter limit around the strokes in its art. The image has room for the letters it draws on whole
+/// pixels ([`effects::with_letters_room`]).
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let drawn = drawn_bounds(&symbols.unmeasured(), n);
-    craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))
+    let b = craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))?;
+    Some(effects::with_letters_room(symbols, n, b, &ViewItems::leave_out))
+}
+
+/// `b`, the [`drawn_bounds`] of `n`, with the room that the image of its Rasterize effect has for the
+/// letters it draws on whole pixels, as [`rasterize_bounds`] gives it. `b` itself when they need none.
+pub(super) fn with_letters_room(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
+    if !effects::fits_letters(n) {
+        return b;
+    }
+    let image = brush_art_bounds_before_raster(symbols, n).map_or(b, |brushed| b.union(brushed));
+    let grown = effects::with_letters_room(symbols, n, image, &ViewItems::leave_out);
+    if grown == image { b } else { grown }
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

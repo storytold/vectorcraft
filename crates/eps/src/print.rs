@@ -4,14 +4,15 @@
 //! page into, the flatness, and film negatives.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
 use kurbo::{Shape, Vec2};
+use vectorcraft_doc::ink_names::{NameLimit, shortened_name_warnings};
 use vectorcraft_doc::{Document, Node};
 
-use crate::colorants::Colorants;
+use crate::colorants::{Colorants, shortened_warnings};
 use crate::scene::{Page, Scene};
 use crate::{EpsOptions, EpsOutput, Level, comments, ps};
 
@@ -193,6 +194,30 @@ fn to_binary(program: &str) -> (Vec<u8>, bool) {
     (out, any)
 }
 
+/// The page comment that names the ink of a plate.
+const PLATE_COLOR: &str = "%%PlateColor: ";
+
+/// What [`PLATE_COLOR`] calls the ink of each plate of `pages`, by the ink's name: the name as it is,
+/// or as a string when it is too long for the line, has characters outside printable ASCII or starts
+/// as a string does. A string too long for the line is shortened, to a name of its own
+/// ([`NameLimit::shortened`]). Warnings cover the shortened labels of the inks printed by `order`.
+fn plate_colors<'a>(pages: &[PrintPage<'a>], order: &[usize]) -> (HashMap<&'a str, String>, Vec<String>) {
+    let room = ps::MAX_LINE - PLATE_COLOR.len();
+    let plain = |name: &str| name.len() <= room && !name.starts_with('(') && name.bytes().all(|b| (b' '..=b'~').contains(&b));
+    let names = || pages.iter().filter_map(|p| p.ink).map(|(name, _, _)| name);
+    let limit = NameLimit { bytes: usize::MAX, escaped: room - 2 };
+    let shortened = limit.shortened(names());
+    let value = |name: &str| if plain(name) { name.to_string() } else { ps::string(shortened.get(name).map_or(name, String::as_str)) };
+    let colors = names().map(|name| (name, value(name))).collect();
+    let mut seen = HashSet::new();
+    let printed = order.iter().filter_map(|&i| pages.get(i)?.ink).map(|(name, _, _)| name);
+    let changes = printed.filter(|&name| !plain(name)).filter_map(|name| Some((name, shortened.get(name)?)));
+    let changes = changes.filter(|&(name, _)| seen.insert(name));
+    let comments = "PostScript's plate comments";
+    let warnings = shortened_name_warnings(changes, comments, |_| format!("a line of {comments} holds"));
+    (colors, warnings)
+}
+
 /// Every number of `a` finite?
 fn finite(a: Affine) -> bool {
     a.as_coeffs().iter().all(|v| v.is_finite())
@@ -200,8 +225,9 @@ fn finite(a: Affine) -> bool {
 
 /// The program that draws sheet `p` (its page setup and content, without the DSC page comment),
 /// and what its walks found. Its type is shown through the job's `fonts`; the page setup defines
-/// the fonts it shows, except the ones a Complete job defines in its setup.
-fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Result<(String, Vec<Page>), String> {
+/// the fonts it shows, except the ones a Complete job defines in its setup. `plates`: the
+/// [`plate_colors`] of the job.
+fn sheet(p: &PrintPage, job: &PrintJob, plates: &HashMap<&str, String>, fonts: Option<&RefCell<FontJob>>) -> Result<(String, Vec<Page>), String> {
     let (w, h) = p.size;
     let r = p.area;
     if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite())) {
@@ -221,7 +247,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // The output device makes the plates of a page it separates.
     let composite = p.ink.is_none() && !in_rip;
     let scene = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).on_composite(composite).in_rip(in_rip);
-    let art = scene.separating_cmyk_images(in_rip && job.separate_cmyk_images).with_fonts(fonts).run();
+    let art = scene.separating_cmyk_images(in_rip && job.separate_cmyk_images).with_fonts(fonts).placed_by(p.view * p.place).run();
     // The marks' area: the drawing space the page shows (within the tile).
     let paper = Rect::new(0.0, 0.0, w, h);
     let shown = if p.view.determinant().abs() > 1e-12 { p.view.inverse().transform_rect_bbox(paper) } else { paper };
@@ -230,7 +256,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // the copies show.
     let shown = moves.iter().map(|m| shown - *m).reduce(|a, b| a.union(b)).unwrap_or(shown);
     let marks_opts = opts(shown);
-    let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).on_composite(composite).in_rip(in_rip).with_fonts(fonts).run_node(m));
+    let marks = |m| Scene::new(p.doc, &marks_opts).on_composite(composite).in_rip(in_rip).with_fonts(fonts).placed_by(p.view).run_node(m);
+    let marks = p.marks.map(marks);
     // A canceled read of an image's plates, or one without the memory for them, leaves the art
     // unfinished.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
@@ -245,9 +272,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     let mut s = String::with_capacity(art.body.len() + art.setup.len() + 1024);
     let (wi, hi) = (w.ceil() as i64, h.ceil() as i64);
     let _ = writeln!(s, "%%PageBoundingBox: 0 0 {wi} {hi}");
-    if let Some((name, _, _)) = p.ink {
-        // A line break would end the comment and the rest would run as PostScript.
-        let _ = writeln!(s, "%%PlateColor: {}", name.replace(['\r', '\n'], " "));
+    if let Some(color) = p.ink.and_then(|(name, _, _)| plates.get(name)) {
+        let _ = writeln!(s, "{PLATE_COLOR}{color}");
     }
     s.push_str("%%BeginPageSetup\n");
     let colorants = Colorants::new(p.doc);
@@ -293,14 +319,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         s.push_str("Q\n");
     }
     // The request names every ink of an in-RIP page; any other page has the inks of its art and marks.
-    let mut spots: Vec<&str> = inks.iter().filter(|i| i.spot).map(|i| i.name.as_str()).collect();
-    if !in_rip {
-        let mut listed = HashSet::new();
-        spots.extend(std::iter::once(&art).chain(marks.as_ref()).flat_map(|page| &page.spots).map(String::as_str).filter(|n| listed.insert(*n)));
-    }
-    let shortened = colorants.shortened_warnings(spots.into_iter());
     let mut art = art;
-    art.warnings.extend(shortened);
+    art.shortened.extend(colorants.shortened_names(inks.iter().filter(|i| i.spot).map(|i| i.name.as_str())));
     let mut found = vec![art];
     if let Some(marks) = marks {
         // The marks' spot colour spaces are defined after the art is drawn: names may be reused.
@@ -318,7 +338,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         found.push(marks);
     }
     s.push_str("Q\nend\nshowpage\n%%PageTrailer\n");
-    Ok((s, found))
+    Ok((ps::fold_lines(s), found))
 }
 
 /// Write the sheets `pages` in `order` (indices into `pages`; copies repeat them) as one
@@ -360,10 +380,14 @@ fn print_inner(
     }
     let mut drawn = vec![String::new(); pages.len()];
     let mut custom: Vec<(String, [f32; 4])> = vec![];
-    let mut warnings: Vec<String> = vec![];
     let mut has_image_arrays = false;
+    let (plates, mut warnings) = plate_colors(pages, order);
     let fonts = (job.fonts != PrintFonts::Outlines).then(|| RefCell::new(FontJob::new(job.fonts)));
     let mut used = UsedGlyphs::new();
+    // The inks of all sheets, each once and in the order they are met, since the warnings list only
+    // some of them.
+    let mut shortened: Vec<(String, String)> = vec![];
+    let mut listed = HashSet::new();
     // Only the sheets `order` prints are drawn: the fonts, warnings and colors of the others stay
     // out of the file.
     let mut printed = vec![false; pages.len()];
@@ -388,12 +412,13 @@ fn print_inner(
         for i in sheets {
             let (Some(p), Some(slot)) = (pages.get(i), drawn.get_mut(i)) else { continue };
             vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-            let (s, found) = sheet(&PrintPage { doc, ..p.clone() }, job, fonts.as_ref())?;
+            let (s, found) = sheet(&PrintPage { doc, ..p.clone() }, job, &plates, fonts.as_ref())?;
             for (face, gids) in used_glyphs(&found) {
                 used.entry(face).or_default().extend(gids);
             }
             for page in found {
                 has_image_arrays |= page.has_image_arrays;
+                shortened.extend(page.shortened.into_iter().filter(|ink| listed.insert(ink.clone())));
                 for c in page.custom {
                     if !custom.iter().any(|(n, _)| *n == c.0) {
                         custom.push(c);
@@ -409,6 +434,7 @@ fn print_inner(
             vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
         }
     }
+    warnings.extend(shortened_warnings(&shortened));
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     // A Complete job defines every glyph of each face it shows once, before the first page.
     let (mut setup, mut setting_notes, mut resources) = (String::new(), vec![], vec![]);

@@ -1787,8 +1787,9 @@ fn quick_pen_arrows_choose_an_arc_side_with_nudge_and_shortcut_fallbacks() {
     bind(&mut app, "view.rulers", "Up");
     key_frame(&mut app, &ctx, vec![]);
     let rows = app.run("shortcuts.list", json!({"query": "view.rulers"})).unwrap();
-    assert_eq!(rows[0]["id"], "view.rulers");
-    assert_eq!(rows[0]["overridden"], true);
+    // Another row shows the rulers while its key is held.
+    let row = rows.as_array().unwrap().iter().find(|row| row["id"] == "view.rulers").expect("the command's own row");
+    assert_eq!(row["overridden"], true);
     let rulers = app.ui.view.rulers;
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::NONE));
     assert_ne!(app.ui.view.rulers, rulers, "the reassigned key toggled rulers");

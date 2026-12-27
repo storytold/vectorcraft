@@ -122,18 +122,6 @@ fn in_mockup(d: &Document, id: NodeId, target: NodeId) -> bool {
     d.ancestry(id).is_some_and(|ids| ids.contains(&target))
 }
 
-/// Whether `p` names a photo, Mockup or replacement artwork. The handler checks the supplied ids
-/// and resolves the Mockup from the selection when `id` is omitted.
-pub(crate) fn names_its_target(id: &str, p: &Value) -> bool {
-    let names = |key| p.get(key).is_some_and(|v| !v.is_null());
-    match id {
-        "object.mockup.make" => names("photo"),
-        "object.mockup.replaceArtwork" => names("id") || names("ids"),
-        "object.mockup.release" => names("id"),
-        _ => false,
-    }
-}
-
 /// The Mockup `p`'s `id` names or is in, else the selected one.
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     if let Some(id) = p.get("id") {

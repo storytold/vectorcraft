@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+
 use craft_geom::Shape as _;
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -312,6 +314,174 @@ fn clicking_a_segment_selects_its_endpoint_anchors_in_the_document() {
     assert!(overlay.selection.anchors.is_empty(), "the overlay represents the click as a segment selection");
 }
 
+/// The view the marks are drawn in below: it shows the document's points unchanged.
+fn unchanged_view() -> CanvasView {
+    CanvasView::new(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0)), Point::new(500.0, 500.0), 1.0)
+}
+
+/// The two ends and the color of every heavy line the marks of `app`'s selection draw: the selected segments.
+fn marked_segments(app: &VectorcraftApp) -> Vec<([(f32, f32); 2], egui::epaint::ColorMode)> {
+    marked_segments_in(app, unchanged_view().rect)
+}
+
+/// [`marked_segments`] on a canvas of `rect`.
+fn marked_segments_in(app: &VectorcraftApp, rect: Rect) -> Vec<([(f32, f32); 2], egui::epaint::ColorMode)> {
+    let (anchors, view, look) = (marks(app), unchanged_view(), mark_look(20.0));
+    let mut shapes = Vec::new();
+    for set in mark_sets(&anchors) {
+        mark_shapes(&mut shapes, &set, &view, rect, &look, None);
+    }
+    let end = |at: &egui::Pos2| (at.x.round(), at.y.round());
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Path(path) if path.stroke.width == look.thick => {
+                Some(([end(path.points.first()?), end(path.points.last()?)], path.stroke.color.clone()))
+            }
+            Shape::LineSegment { points, stroke } if stroke.width == look.thick => {
+                Some((points.each_ref().map(end), egui::epaint::ColorMode::Solid(stroke.color)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every selected segment is marked in its own layer's color: a curved one, a straight one and the one that closes a
+/// path, on two paths at once. A segment toggled out of the selection loses its mark and the others keep theirs.
+#[test]
+fn every_selected_segment_is_marked() {
+    let (mut app, curve) = canvas_app();
+    let layer = app.run("layer.new", json!({"name": "Other"})).unwrap()["id"].clone();
+    app.run("layer.setProps", json!({"id": layer, "color": "#ff00aa"})).unwrap();
+    let triangle = id_of(&app.run("path.create", json!({"d": "M200 200 L260 200 L230 250 Z"})).unwrap());
+    app.select_tool("directSelection");
+    let solid = |app: &VectorcraftApp, id| egui::epaint::ColorMode::Solid(c32(app.session.active().unwrap().doc.layer_color(id)));
+    let (first, second) = (solid(&app, curve), solid(&app, triangle));
+    assert_ne!(first, second, "the layers have different colors");
+
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0], [0, 2]]})).unwrap();
+    let on_curve = [([(40.0, 40.0), (110.0, 40.0)], first.clone()), ([(180.0, 40.0), (180.0, 90.0)], first)];
+    assert_eq!(marked_segments(&app), on_curve, "two segments of one path");
+
+    app.run("select.segments", json!({"id": triangle.0, "segments": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    let on_triangle = [([(260.0, 200.0), (230.0, 250.0)], second.clone()), ([(230.0, 250.0), (200.0, 200.0)], second)];
+    assert_eq!(marked_segments(&app), [on_curve.clone(), on_triangle.clone()].concat(), "and two of another path");
+
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0]], "mode": "toggle"})).unwrap();
+    assert_eq!(marked_segments(&app), [&on_curve[1..], &on_triangle[..]].concat(), "one taken out again");
+}
+
+/// Selected segments off the canvas draw no line, and one that crosses the canvas with both ends off it does.
+#[test]
+fn selected_segments_off_the_canvas_draw_no_line() {
+    let mut app = blank();
+    let frame = id_of(&app.run("path.create", json!({"d": "M100 200 L700 200 L700 600 L100 600 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.segments", json!({"id": frame.0, "segments": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
+    assert_eq!(marked_segments(&app).len(), 4, "the whole path is on the canvas");
+    let canvas = Rect::from_min_max(egui::pos2(300.0, 100.0), egui::pos2(500.0, 300.0));
+    let drawn: Vec<_> = marked_segments_in(&app, canvas).into_iter().map(|(ends, _)| ends).collect();
+    assert_eq!(drawn, [[(100.0, 200.0), (700.0, 200.0)]], "only the top segment crosses it");
+
+    // Both anchors lie above the canvas and the curve bows down into it.
+    let bow = id_of(&app.run("path.create", json!({"d": "M300 50 C300 250 500 250 500 50"})).unwrap());
+    app.run("select.segments", json!({"id": bow.0, "segments": [[0, 0]]})).unwrap();
+    assert_eq!(marked_segments_in(&app, canvas).len(), 1, "the curve reaches the canvas");
+}
+
+/// A selected segment's direction handle whose end lies off the canvas is drawn while its line crosses the canvas, on
+/// every selected path.
+#[test]
+fn a_segments_handle_line_that_crosses_the_canvas_draws() {
+    let mut app = blank();
+    let [a, b] =
+        ["M100 100 C400 100 400 300 100 300", "M100 150 C400 150 400 350 100 350"].map(|d| id_of(&app.run("path.create", json!({"d": d})).unwrap()));
+    app.select_tool("directSelection");
+    app.session.prefs.show_handles_multiple_anchors = true;
+    app.run("select.segments", json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
+    app.run("select.segments", json!({"id": b.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    let canvas = Rect::from_min_max(egui::pos2(50.0, 50.0), egui::pos2(200.0, 200.0));
+    let (_, dots) = squares_and_dots_in(&app, &mark_look(20.0), canvas);
+    let ends: BTreeSet<_> = dots.iter().map(|dot| (dot.center.x.round() as i32, dot.center.y.round() as i32)).collect();
+    assert_eq!(ends, BTreeSet::from([(400, 100), (400, 150)]), "the handles of the two lower anchors stay off the canvas");
+}
+
+/// An anchor selected beside a segment of the same path draws filled, as the segment's ends do.
+#[test]
+fn an_anchor_selected_beside_a_segment_draws_filled() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 2]], "mode": "add"})).unwrap();
+    let color = c32(app.session.active().unwrap().doc.layer_color(curve));
+    let (squares, _) = squares_and_dots(&app, &mark_look(20.0));
+    let filled: BTreeSet<_> = squares
+        .iter()
+        .filter(|square| square.fill == color)
+        .map(|square| (square.rect.center().x.round() as i32, square.rect.center().y.round() as i32))
+        .collect();
+    assert_eq!(filled, BTreeSet::from([(40, 40), (180, 40), (180, 90)]), "the anchor and the segment's two ends, not (110, 40)");
+}
+
+/// Shift-clicks with Direct Selection add segments of the same path and of another one, each with its mark, and a
+/// Shift-click on a selected segment takes it out.
+#[test]
+fn shift_clicked_segments_are_all_marked() {
+    let (mut app, curve) = canvas_app();
+    let triangle = id_of(&app.run("path.create", json!({"d": "M200 200 L260 200 L230 250 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let click = |app: &mut VectorcraftApp, x: f64, y: f64, modifiers: egui::Modifiers| {
+        let pos = view.to_screen(Point::new(x, y));
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+            canvas_frame(app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), event]);
+        }
+    };
+    let marked = |app: &VectorcraftApp| marked_segments(app).into_iter().map(|(ends, _)| ends).collect::<Vec<_>>();
+    let (arch, side, top) = ([(40.0, 40.0), (110.0, 40.0)], [(180.0, 40.0), (180.0, 90.0)], [(200.0, 200.0), (260.0, 200.0)]);
+
+    click(&mut app, 180.0, 65.0, egui::Modifiers::NONE);
+    assert_eq!(marked(&app), [side]);
+    click(&mut app, 75.0, 17.5, egui::Modifiers::SHIFT);
+    assert_eq!(marked(&app), [arch, side], "a second segment of the path");
+    click(&mut app, 230.0, 200.0, egui::Modifiers::SHIFT);
+    assert_eq!(marked(&app), [arch, side, top], "and one of another path");
+    click(&mut app, 75.0, 17.5, egui::Modifiers::SHIFT);
+    assert_eq!(marked(&app), [side, top], "the second one taken out");
+    let segments = &app.session.active().unwrap().selection.segments;
+    assert_eq!((segments[&curve].len(), segments[&triangle].len()), (1, 1), "the marks are the selection's segments");
+}
+
+/// Every selected segment shows its own two direction handles, also on a second path. With Show Handles When Multiple
+/// Anchors Are Selected off, a segment and an anchor of another path show none, as more than one point is selected.
+#[test]
+fn every_selected_segment_shows_its_handles() {
+    let (mut app, curve) = canvas_app();
+    let other = id_of(&app.run("path.create", json!({"d": "M40 140 C60 110 90 110 110 140 C130 170 160 170 180 140"})).unwrap());
+    app.select_tool("directSelection");
+    app.session.prefs.show_handles_multiple_anchors = true;
+    let look = mark_look(20.0);
+    let ends = |app: &VectorcraftApp| -> BTreeSet<(i32, i32)> {
+        squares_and_dots(app, &look).1.iter().map(|dot| (dot.center.x.round() as i32, dot.center.y.round() as i32)).collect()
+    };
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0], [0, 1]]})).unwrap();
+    assert_eq!(marks(&app).plain[0].anchor_count(), 3, "the anchor two segments share is marked once");
+    app.run("select.segments", json!({"id": other.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    assert_eq!(ends(&app), BTreeSet::from([(60, 10), (90, 10), (130, 70), (160, 70), (60, 110), (90, 110)]));
+
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0]]})).unwrap();
+    app.run("select.anchors", json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    let shown = ends(&app);
+    assert!(shown.is_superset(&BTreeSet::from([(60, 10), (90, 10), (60, 110)])), "the segment's and the anchor's handles: {shown:?}");
+    app.session.prefs.show_handles_multiple_anchors = false;
+    let shown = ends(&app);
+    assert!(shown.is_empty(), "more than one point is selected: {shown:?}");
+}
+
 /// The instance's outline comes from its symbol's art, which is not part of the instance's node.
 #[test]
 fn an_edit_of_a_symbol_outlines_its_instance_again() {
@@ -506,7 +676,7 @@ fn a_selected_linked_image_is_crossed_and_an_embedded_one_is_not() {
         let key = outlines(&app, st).into_iter().find_map(|o| o.key).unwrap();
         assert_eq!(key.elements(), frame_of(corners(&app, id)).as_slice(), "the key object's outline of {id:?}");
         assert_eq!(
-            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default()).unwrap().path.elements(),
+            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default(), false).unwrap().path.elements(),
             frame_of(corners(&app, id)).as_slice(),
             "the hover outline of {id:?}"
         );
@@ -539,6 +709,21 @@ fn the_overlay_limit_counts_crossing_lines_only_where_they_are_drawn() {
     assert!(!too_many_anchors(&embedded, all) && !too_many_marks(&embedded, all), "embedded images");
 }
 
+/// Every line of point type counts toward the most points an outline is drawn for, as each shows its baseline.
+#[test]
+fn the_baselines_of_point_type_count_toward_the_outline_limit() {
+    let lines = |count: usize| {
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "a", Default::default());
+        t.cached_baselines = vec![(Point::ZERO, Point::new(10.0, 0.0)); count];
+        vectorcraft_doc::Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+    };
+    let all = ViewHides::default();
+    assert!(!too_many_anchors([&lines(2)], all));
+    let long = lines(OVERLAY_MAX_ANCHORS / 2 + 1);
+    assert!(too_many_anchors([&long], all) && too_many_marks([&long], all));
+    assert!(!too_many_to_mark_anchors([&long], all), "a baseline has no anchor squares or handles");
+}
+
 /// A selected group outlines, marks and crosses only the members the canvas draws: a hidden member and a linked image
 /// in a hidden group inside it leave no outline, anchors or crossing lines, in the selection's marks and in the hover
 /// outline. Hiding them shows the same as deleting them.
@@ -564,7 +749,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app), false).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -597,7 +782,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         let st = app.session.active().unwrap();
         let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app), false).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -831,7 +1016,7 @@ fn hovered(app: &VectorcraftApp, still: bool) -> bool {
 #[test]
 fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
     let cache = HoverOutlineCache::default();
-    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden };
+    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden, baselines: false };
     let builds = std::cell::Cell::new(0);
     let build = || {
         builds.set(builds.get() + 1);
@@ -1206,6 +1391,99 @@ fn type_tools_outline_the_path_the_click_uses_without_smart_guides() {
     assert!(shown(&mut app, above, NO_KEYS).is_some(), "the tool changed and the pointer did not move");
 }
 
+/// The type `id` of the active document.
+fn type_of(app: &VectorcraftApp, id: NodeId) -> &vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t,
+        _ => panic!("type"),
+    }
+}
+
+/// The straight segments of `path` from side to side (`across`) or from top to bottom that lie inside its box, not on
+/// its edge.
+fn lines_inside(path: &BezPath, across: bool) -> usize {
+    let b = path.bounding_box();
+    let inside = |v: f64, from: f64, to: f64| v > from + 0.5 && v < to - 0.5;
+    path.segments()
+        .filter(|s| match s {
+            craft_geom::kurbo::PathSeg::Line(l) if across => (l.p0.y - l.p1.y).abs() < 0.01 && inside(l.p0.y, b.y0, b.y1),
+            craft_geom::kurbo::PathSeg::Line(l) => (l.p0.x - l.p1.x).abs() < 0.01 && inside(l.p0.x, b.x0, b.x1),
+            _ => false,
+        })
+        .count()
+}
+
+/// A Type tool shows every baseline of the point type under the pointer, as the Selection tool does, also when the type
+/// is in a group. The options that turn off the selection tools' highlight do not turn it off.
+#[test]
+fn a_type_tool_shows_the_baselines_of_the_point_type_a_click_edits() {
+    let mut app = blank();
+    let id = id_of(&app.run("text.create", json!({"x": 100, "y": 100, "text": "First line\nSecond line", "size": 24})).unwrap());
+    let dot = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap());
+    let over = Point::new(110.0, 95.0);
+    app.ui.view.smart_guides = false;
+    app.session.prefs.object_highlighting = false;
+    for grouped in [false, true] {
+        if grouped {
+            app.run("select.set", json!({"ids": [id.0, dot.0]})).unwrap();
+            app.run("object.group", json!({})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("type");
+        let (shown, arrow) = hover_target(&mut app, "type", over, NO_KEYS, 1.0, false).expect("the type under the pointer");
+        assert!(arrow.is_none(), "the click makes no type along a path");
+        let heights: Vec<f64> = shown.path.segments().map(|s| s.bounding_box().center().y).collect();
+        assert_eq!(heights.len(), 2, "a line under each line of type");
+        assert!((heights[0] - 100.0).abs() < 0.5 && heights[1] > heights[0] + 12.0, "at the type's origin and a line below: {heights:?}");
+        let st = app.session.active().unwrap();
+        let selection = outline_of(&HoverOutlineCache::default(), st, id, ViewHides::default(), false).unwrap();
+        assert_eq!(shown.path, selection.path, "as with the Selection tool");
+        assert!(outline_box(&mut app, Point::new(110.0, 250.0), NO_KEYS).is_none(), "the click there makes new type");
+    }
+}
+
+/// Over area type, a Type tool shows the frame and a baseline for every line, turned with the type. The Selection tool's
+/// outline of the same type, kept from a hover before it, is the frame alone. Locked type shows nothing.
+#[test]
+fn a_type_tool_shows_every_baseline_of_area_type_in_its_frame() {
+    let mut app = blank();
+    let text = "Several words that fill more than one line of the frame";
+    let made = app.run("text.create", json!({"x": 100, "y": 100, "text": text, "size": 12, "area": {"width": 120, "height": 90}}));
+    let id = id_of(&made.unwrap());
+    let lines = type_of(&app, id).baselines().count();
+    assert!(lines > 1, "the text wraps");
+    for turned in [false, true] {
+        if turned {
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            app.run("object.rotate", json!({"angle": 90})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("type");
+        let st = app.session.active().unwrap();
+        let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box();
+        let frame = outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(&app), false).unwrap().path;
+        assert_eq!(lines_inside(&frame, !turned), 0, "the frame alone");
+        let (shown, _) = hover_target(&mut app, "type", over.center(), NO_KEYS, 1.0, true).expect("a click in the frame edits the type");
+        assert!(same_box(Some(shown.path.bounding_box()), over), "the frame around the lines");
+        assert_eq!(lines_inside(&shown.path, !turned), lines, "a line under each line of type");
+    }
+    let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box().center();
+    app.run("object.lock", json!({"ids": [id.0]})).unwrap();
+    assert!(outline_box(&mut app, over, NO_KEYS).is_none(), "locked type is not edited");
+}
+
+/// Over type on a path, a Type tool shows the path, which the letters stand on, and no arrow.
+#[test]
+fn a_type_tool_shows_the_path_of_type_on_a_path() {
+    let (mut app, upper, _) = two_lines();
+    app.run("text.createInPath", json!({"path": upper.0, "mode": "onPath", "text": "Along the line", "at": [100, 100]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("type");
+    let (shown, arrow) = hover_target(&mut app, "type", Point::new(104.0, 97.0), NO_KEYS, 1.0, true).expect("the type on the path");
+    assert!(same_box(Some(shown.path.bounding_box()), rect(100.0, 100.0, 300.0, 100.0)), "{:?}", shown.path.bounding_box());
+    assert!(arrow.is_none(), "the click edits the type there");
+}
+
 /// On the canvas, the outline shows with the pointer near a path, is found once while the pointer rests and again after
 /// an edit, and goes when the pointer leaves the path or the canvas.
 #[test]
@@ -1328,7 +1606,9 @@ fn anchor_marks_skip_invisible_outlines_and_keep_the_selected_segment() {
     assert!(selected_path.iter().all(|shape| !matches!(shape, Shape::Path(path) if path.stroke.width <= 0.0)));
 
     app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 0)].into_iter().collect());
-    assert!(shapes(&app).iter().any(|shape| matches!(shape, Shape::Path(path) if path.stroke.width == look.thick)));
+    let segment = shapes(&app);
+    assert!(segment.iter().any(|shape| matches!(shape, Shape::Path(path) if path.stroke.width == look.thick)));
+    assert!(segment.iter().all(|shape| !matches!(shape, Shape::Path(path) if path.stroke.width <= 0.0)));
 }
 
 /// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
@@ -2301,7 +2581,7 @@ fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
     assert!(seen(&app).iter().any(|o| o.2.is_some_and(|r| is_box(r, drawn))), "the key object's outline");
     let key_anchor = dots(&app, app.session.active().unwrap()).key_anchor.unwrap().0;
     assert!(key_anchor.distance(Point::new(260.0, 280.0)) < 1e-6, "{key_anchor:?}");
-    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app)).unwrap();
+    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app), false).unwrap();
     assert!(is_box(hovered.path.bounding_box(), drawn), "{:?}", hovered.path.bounding_box());
 
     app.run("select.set", json!({"ids": [blend.0]})).unwrap();

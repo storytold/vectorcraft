@@ -268,6 +268,8 @@ struct ActiveDrag {
     /// The current drag position (preview target); set on the first `drag_to`.
     at: Option<Point>,
     moved: bool,
+    /// The pointer went as far from the press as a drag has to go: it is no click, wherever it ends.
+    dragged: bool,
     /// The picked points, when the drag moves several of them by its offset; empty when it moves
     /// `grab` alone to the pointer.
     many: MeshPoints,
@@ -276,8 +278,8 @@ struct ActiveDrag {
 }
 
 impl ActiveDrag {
-    fn is_click(&self, cx: &ToolContext, select_group_objects: bool) -> bool {
-        if select_group_objects { !self.moved } else { self.at.is_none_or(|at| at.distance(self.start) < cx.tol(3.0)) }
+    fn is_click(&self, select_group_objects: bool) -> bool {
+        if select_group_objects { !self.moved } else { !self.dragged }
     }
 }
 
@@ -381,7 +383,7 @@ impl MeshEdit {
         let Some(offset) = handles.get(h).filter(|h| h.hypot() > 1e-6) else { return vec![] };
         let origin = q + *offset;
         let outline_handle = matches!(points, EditPoints::Outline(_));
-        self.start(ActiveDrag { grab, start: p, origin, offset: Vec2::ZERO, at: None, moved: false, many: vec![], outline_handle })
+        self.start(ActiveDrag { grab, start: p, origin, offset: Vec2::ZERO, at: None, moved: false, dragged: false, many: vec![], outline_handle })
     }
 
     /// Carries the drag a press began to the mesh as it is `now`, when the press also resized it
@@ -437,7 +439,7 @@ impl MeshEdit {
             _ => p,
         };
         let many = if count == 1 && keys.len() == 1 { vec![] } else { many };
-        self.start(ActiveDrag { grab, start: p, origin, offset: Vec2::ZERO, at: None, moved: false, many, outline_handle: false })
+        self.start(ActiveDrag { grab, start: p, origin, offset: Vec2::ZERO, at: None, moved: false, dragged: false, many, outline_handle: false })
     }
 
     fn start(&mut self, d: ActiveDrag) -> Vec<Action> {
@@ -450,6 +452,12 @@ impl MeshEdit {
     /// an outline's smooth anchor moves without turning the other one.
     pub fn drag_to(&mut self, cx: &ToolContext, p: Point, alt: bool) -> Option<Vec<Action>> {
         let d = self.drag.as_mut()?;
+        d.dragged |= p.distance(d.start) >= cx.tol(3.0);
+        // While it may still be a click that picks fewer points, nothing moves.
+        let select_group_objects = self.select_group_objects && d.many.len() > 1;
+        if self.click.is_some() && !select_group_objects && !d.dragged {
+            return Some(vec![]);
+        }
         d.at = Some(p);
         d.moved |= p != d.start;
         if !d.many.is_empty() {
@@ -468,12 +476,12 @@ impl MeshEdit {
 
     /// End a drag (`None` when nothing was being dragged). A click on one of several picked
     /// points picks it alone.
-    pub fn release(&mut self, cx: &ToolContext) -> Option<Vec<Action>> {
+    pub fn release(&mut self) -> Option<Vec<Action>> {
         self.lost_click = None;
         let d = self.drag.take()?;
         let select_group_objects = self.select_group_objects && d.many.len() > 1;
         if let Some((id, points)) = self.click.take()
-            && d.is_click(cx, select_group_objects)
+            && d.is_click(select_group_objects)
         {
             if select_group_objects {
                 return Some(vec![Action::CommitMeshClick { id, points }]);
@@ -703,7 +711,7 @@ mod tests {
         edit.press_points(&c, &[e], e, &[0], Point::new(100.0, 100.0), false);
         edit.keep(Arc::new([(e, 1)].into()));
         edit.keep(picked);
-        assert_eq!(edit.release(&c), Some(vec![Action::Commit]));
+        assert_eq!(edit.release(), Some(vec![Action::Commit]));
         assert_eq!(edit.options()["meshPoints"], json!([{"id": e.0, "index": 0}]));
     }
 
@@ -1169,6 +1177,56 @@ mod tests {
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
         assert_eq!(out, vec![Action::Exec("select.set".into(), json!({"ids": [m.0]})), Action::Begin("Move Mesh Points".into())]);
         assert_eq!(picked(&t), set(&[(100.0, 100.0), (150.0, 100.0), (100.0, 150.0), (150.0, 150.0)]));
+    }
+
+    /// A Direct Selection drag of a mesh line or patch whose points are all picked moves every picked
+    /// point, and a click on it picks its points alone.
+    #[test]
+    fn a_drag_of_a_mesh_line_between_picked_points_moves_them_all() {
+        let (d, m) = doc_with_mesh();
+        let mut s = Selection::default();
+        s.set([m]);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        // The points of the two upper rows.
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 90.0, 90.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 210.0, 160.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 210.0, 160.0));
+        let six = picked(&t);
+        assert_eq!(six.len(), 6);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 150.0));
+        assert_eq!(
+            t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 135.0, 155.0)),
+            vec![Action::Preview("object.mesh.movePoints".into(), json!({"id": m.0, "points": six, "dx": 10.0, "dy": 5.0}))]
+        );
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 135.0, 155.0));
+        assert_eq!(picked(&t), six, "still picked after the drag");
+        // A drag that comes back to where it began is still a drag.
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 150.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 135.0, 155.0));
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 126.0, 150.0)).len(), 1, "a preview near the press");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 126.0, 150.0));
+        assert_eq!(picked(&t), six, "still picked after a drag that came back");
+        // A click whose pointer slips a little moves nothing.
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 150.0));
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 126.0, 150.0)).is_empty());
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 126.0, 150.0));
+        let grid = grid_of(d.node(m).unwrap()).unwrap();
+        let mut ends = [(100.0, 150.0), (150.0, 150.0)].map(|(x, y)| grid.point_near(Point::new(x, y), 1.0).unwrap());
+        ends.sort();
+        assert_eq!(picked(&t), ends);
+        // A patch whose four points are picked among the six, the same way.
+        t.set_option("meshPoints", &json!(six.iter().map(|i| json!({"id": m.0, "index": i})).collect::<Vec<_>>()));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 135.0, 130.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 135.0, 130.0));
+        assert_eq!(picked(&t), six, "a drag of the patch");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 125.0, 125.0));
+        let mut four = [(100.0, 100.0), (150.0, 100.0), (100.0, 150.0), (150.0, 150.0)].map(|(x, y)| grid.point_near(Point::new(x, y), 1.0).unwrap());
+        four.sort();
+        assert_eq!(picked(&t), four, "a click in the patch");
     }
 
     /// Direct Selection's Shift-marquee that picks the first points of a mesh inside a selected
