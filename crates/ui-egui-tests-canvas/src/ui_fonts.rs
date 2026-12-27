@@ -103,10 +103,10 @@ mod tests {
             crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |_, ui| {
                 ui.ctx().fonts(|fonts| {
                     let chain = &fonts.definitions().families[&egui::FontFamily::Proportional];
-                    let index = |family: &str| {
-                        chain.iter().position(|face| face.starts_with(family)).unwrap_or_else(|| panic!("missing {family} in {chain:?}"))
-                    };
-                    assert!(index(preferred) < index(alternate), "expected {preferred} before {alternate} in {chain:?}");
+                    let index = |family: &str| chain.iter().position(|face| face.starts_with(family));
+                    let first = index(preferred).unwrap_or_else(|| panic!("missing {preferred} in {chain:?}"));
+                    // A face that is still packed is asked for after the listed ones.
+                    assert!(index(alternate).is_none_or(|other| first < other), "expected {preferred} before {alternate} in {chain:?}");
                 });
             });
         }
