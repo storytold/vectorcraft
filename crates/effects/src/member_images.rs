@@ -18,7 +18,7 @@ use craft_geom::{Affine, Vec2};
 use serde_json::json;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::live::undoing_failed_work;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeId, NodeKind};
 
 use crate::GeomContext;
 use crate::distort::TransformOptions;
@@ -650,7 +650,9 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) ->
         }
         _ => {}
     }
-    leaf.extras_mut().image_marks = None;
+    // The raster effects of a stroke still cut to the outline of what it paints.
+    let cuts_to_stroke = crate::cuts_to_stroke(n);
+    leaf.extras_mut().image_marks = cuts_to_stroke.then(|| Box::new(ImageMarks { cuts_to_stroke, ..Default::default() }));
     let look = Rc::new(Look { inner, effects, items: leaf.appearance.items.clone() });
     let inside = look.inside();
     let place = |map: Affine| {
@@ -1013,6 +1015,20 @@ mod tests {
         let mut around = 0;
         art.walk(&mut |c| around += usize::from(ids(c) == ["stylize.dropShadow"]));
         assert_eq!(around, 1);
+    }
+
+    /// The image of a stroke whose Rasterize effect makes a clipping mask is cut to the outline of the
+    /// stroke in a group with geometry effects too. That of a fill is cut to the path.
+    #[test]
+    fn a_groups_transform_keeps_the_image_of_a_stroke_cut_to_the_stroke() {
+        for (item, cut) in [(stroke(), true), (fill(), false)] {
+            let list = vec![fx(crate::RASTERIZE, json!({"clippingMask": true})), transform(json!({"rotate": 90}))];
+            let art = drawn_container(None, &group(json!({"rotate": 90}), vec![], item, list)).unwrap();
+            let made = paths(&art);
+            let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
+            assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
+            assert_eq!(crate::cuts_to_stroke(image), cut);
+        }
     }
 
     /// Each copy that the group's Transform effect makes of a member has the member's image, turned with it.
