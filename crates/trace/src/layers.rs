@@ -1367,21 +1367,38 @@ pub(crate) fn parallel_map_at_most<T: Sync, R: Send>(at_a_time: usize, items: &[
     if threads <= 1 {
         return items.iter().map(f).collect();
     }
+    map_on_workers(threads, |_| std::thread::Builder::new(), items, f)
+}
+
+/// `f` of each of `items`, in order, on up to `threads` threads, the `k`th made by `worker(k)`. The threads that start
+/// share all the items, and this thread works through them when none starts.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn map_on_workers<T: Sync, R: Send>(
+    threads: usize,
+    worker: impl Fn(usize) -> std::thread::Builder,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut mine = vec![];
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(i) else { break };
-                        mine.push((i, f(item)));
-                    }
-                    mine
-                })
+            .filter_map(|k| {
+                worker(k)
+                    .spawn_scoped(s, || {
+                        let mut mine = vec![];
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(i) else { break };
+                            mine.push((i, f(item)));
+                        }
+                        mine
+                    })
+                    .ok()
             })
             .collect();
+        if workers.is_empty() {
+            return items.iter().map(&f).enumerate().collect();
+        }
         // A worker's panic goes on in this thread, as if it had run here (the engine's guard
         // reports it).
         workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()

@@ -878,6 +878,10 @@ pub struct UiState {
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// `status` and `status_sets` in the last frame with no work in progress, or `None` once a command failed since.
+    /// While work runs, the status bar shows only a message set since that frame. Not saved.
+    #[serde(skip)]
+    pub status_before_work: Option<(String, u64)>,
     /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
     /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
     #[serde(skip)]
@@ -1912,6 +1916,7 @@ impl Default for UiState {
             status: String::new(),
             palette_start_failed: None,
             status_sets: 0,
+            status_before_work: None,
             script_print_failures: 0,
             script_print_failure_notes: Vec::new(),
             script_print_receipt: None,

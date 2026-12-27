@@ -106,6 +106,26 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(n.extras(), &NodeExtras::default());
 }
 
+/// A copy of a node has the node's own value of every field, with each switch on by itself, and
+/// shares the appearance and the children.
+#[test]
+fn a_copied_node_keeps_every_field() {
+    let mut n = Node::group(NodeId(5), vec![Arc::new(Node::group(NodeId(6), vec![]))]);
+    n.name = Some("art".into());
+    n.opacity = 0.25;
+    n.blend = BlendMode::Multiply;
+    n.knockout = Knockout::On;
+    n.bbox_angle = 30.0;
+    n.extras_mut().series_index = Some(2);
+    for on in 0..4 {
+        (n.visible, n.locked, n.isolate, n.knockout_shape) = (on == 0, on == 1, on == 2, on == 3);
+        let copy = n.clone();
+        assert_eq!(copy, n);
+        assert!(crate::Shared::ptr_eq(&copy.appearance, &n.appearance));
+        assert!(Arc::ptr_eq(&copy.children().unwrap()[0], &n.children().unwrap()[0]));
+    }
+}
+
 /// An image that shows its inks through the profile its file embeds is saved and read back that
 /// way; an image saved without the field, or with it false, shows them through the working
 /// profile, and the field is not read for other objects.
@@ -2264,6 +2284,27 @@ fn clipping_type_parts_keep_only_their_own_source_paints() {
     assert!(stroked.fill.is_none() && stroked.fill_plate_source.is_none());
     assert_eq!(filled.fill_plate_source.as_deref(), Some(&fill));
     assert_eq!(stroked.stroke_plate_source.as_deref(), Some(&stroke));
+}
+
+/// The fill and stroke of type that clips have none of its visible Pathfinder effects, whether the type is
+/// marked as a clipping path or clips as the first member: they would combine its letters once the paint is
+/// art of its own. The other effects and the mark stay.
+#[test]
+fn the_paint_of_clipping_type_leaves_out_its_pathfinder_effects() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (fill, stroke) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    let style = crate::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "HO", style))));
+    let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+    n.appearance.effects = vec![effect("pathfinder.add", true), kept[0].clone(), kept[1].clone()];
+    for marked in [false, true] {
+        n.set_clipping_path(marked);
+        let paint = n.clip_paint();
+        for part in [paint.fill.unwrap(), paint.stroke.unwrap()] {
+            assert_eq!(part.appearance.effects, kept, "marked: {marked}");
+            assert_eq!(part.is_clipping_path(), marked);
+        }
+    }
 }
 
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,

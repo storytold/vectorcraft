@@ -2974,6 +2974,22 @@ fn abutting_regions_share_one_curve_along_their_edge() {
     assert!(shared >= 12, "{shared} shared curves");
 }
 
+/// Threads that the system does not start leave no item out: the ones that start take them all, and the calling thread
+/// does when none starts.
+#[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
+#[test]
+fn items_of_threads_that_do_not_start_are_still_mapped() {
+    use std::thread::{Builder, current};
+    let caller = current().id();
+    let items: Vec<usize> = (0..40).collect();
+    for started in [0, 2] {
+        // (No system has room for a stack this large.)
+        let worker = |k: usize| if k < started { Builder::new() } else { Builder::new().stack_size(1 << 62) };
+        let mapped = crate::layers::map_on_workers(4, worker, &items, |i| (i * i, current().id() == caller));
+        assert_eq!(mapped, items.iter().map(|i| (i * i, started == 0)).collect::<Vec<_>>(), "{started} of 4 threads start");
+    }
+}
+
 #[test]
 fn layers_traced_a_few_at_a_time_come_out_the_same() {
     let items: Vec<usize> = (0..40).collect();

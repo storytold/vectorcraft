@@ -256,6 +256,11 @@ pub fn edits_anchors(id: &str) -> bool {
     )
 }
 
+/// Whether the tool can start a drag on a selected segment's direction handle. Pen takes the press with Alt.
+pub fn drags_segment_handles(id: &str) -> bool {
+    matches!(id, "directSelection" | crate::shared::ID | "pen" | "anchorPoint" | crate::addons::smart_pen::ID)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -136,6 +136,28 @@ fn insert_is_on_at_the_type_tools_caret_with_other_art_selected() {
     assert_eq!(t.plain_text(), "Po-int");
 }
 
+/// Insert given objects is on for the type among them, not for the Type tool's caret, and an empty `ids`
+/// names no object, for Type on a Path Options too: the selection does not stand in for it.
+#[test]
+fn insert_and_path_options_are_checked_against_the_ids_given() {
+    let (mut s, art) = doc_with_art();
+    let refused = |s: &mut Session, id: &str, p: Value| match s.execute(id, &p) {
+        Err(EngineError::Disabled(of, why)) => (of, why),
+        r => panic!("{id} {p}: {r:?}"),
+    };
+    select(&mut s, &[art.on_path]);
+    for (id, p) in [("type.pathOptions", json!({"ids": [], "spacing": 5})), ("type.insert", json!({"ids": [], "text": "-"}))] {
+        assert_eq!(refused(&mut s, id, p).0, id);
+    }
+    select(&mut s, &[art.rect]);
+    s.select_tool("type", Default::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": art.point, "anchor": 2, "caret": 2}));
+    let before = s.doc().unwrap().doc.clone();
+    assert_eq!(refused(&mut s, "type.insert", json!({"text": "-", "ids": [art.rect]})), ("type.insert".into(), NO_TEXT.into()));
+    assert!(s.doc().unwrap().doc == before, "nothing is inserted at the caret");
+    s.execute("type.insert", &json!({"text": "-", "ids": [art.area]})).unwrap();
+}
+
 /// Threaded Text › Create needs frames and closed paths only, with at least one frame.
 #[test]
 fn threaded_text_create_needs_a_selection_it_can_thread() {

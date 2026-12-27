@@ -268,7 +268,8 @@ defaults when none are saved. They mark heights only. A glyph's side bearings
 and fitted margins have no guide. No guides show while the artboards
 are hidden, in **Trim View** or **Presentation Mode**, or when the font settings
 or the names of the glyph artboards cannot be used for a font. In the last case
-the status bar gives the reason. `view.fontMetricGuides {}` turns the guides on
+the status bar gives the reason, which stays while any drawing on screen has
+such a problem, until a newer message replaces it. `view.fontMetricGuides {}` turns the guides on
 or off and returns the new state. It is a view setting: it is not saved in the
 document and makes no undo step.
 
@@ -9041,6 +9042,11 @@ selected group or compound path the same way, so the anchors given leave the sel
 `openGroups: false` leaves the group selected. `select.magicWand` with mode `subtract` also takes matching objects out
 of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
 group leaves that object selected.
+With mode `set` or `replace`, `select.anchorsMany` takes `directionHandles: true`: Direct Selection then shows and drags the
+handles of the listed anchors, and the ones of the anchors next to them that face them, until the selection changes, also
+with `showHandlesMultipleAnchors` off. It has no effect when a listed object is not a path, is hidden or is
+locked, or when `replace` leaves an object or a guide selected that is not listed. With another mode or with `segments` it is
+an error.
 With mode `replace`, `select.anchorsMany` selects exactly the listed anchors that exist on each listed, already selected path.
 An item may also give `segments`, `[[subpath, segment]…]`: they are selected with their endpoints. A listed path is
 deselected if its item gives no segments and none of its listed anchors exist. Unselected paths are left alone. A segment
@@ -15699,7 +15705,13 @@ selection (both ends of one, closing it); anything else is refused. `path.conver
 Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
 pieces or rotates a closed path's, so the widths stay in place. The preference `scissorsCutWidthProfile` is stored but no
 longer read. With the Anchor Point tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
-`mods.shift` on later `drag` events pulls out handles at 45° steps round the anchor (General › Constrain Angle). `path.split`,
+`mods.shift` on later `drag` events pulls out handles at 45° steps around the anchor (General › Constrain Angle). While
+`mods.space` is set on `drag` events that shape an anchor's handles, the anchor moves with the handles shaped so far, as far
+as the pointer. Releasing Shift drops the angle constraint, including while Space is held. Later `drag` events without
+Space shape the handles from the moved anchor. The tool sends the move as `at: [x, y]`,
+an optional param of `path.convertAnchor` and `path.setHandle`: the anchor goes there, its handles with it, before they are
+shaped. Omit `at` or pass `null` to leave the anchor in place. Each coordinate must be finite and within 1e9 pt of
+the origin, and the edit must fit the document's canvas. `path.split`,
 at an anchor or at `segment` and `t`, leaves the first anchor of the piece after the cut selected alone, and a Direct
 Selection press on two anchors on top of each other takes the selected one. The paths that `path.cutAtAnchors` and
 `path.split` make keep the source path's fill and stroke settings (weight, paint, caps, joins, dashes, width profile,
@@ -15743,7 +15755,14 @@ does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `poin
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
 path by its control points when one of them has an x or y that is infinite or larger in size than `f64::MAX / 16`
 (about 1.1e307), so an edit that leaves such a path selected, `path.create` included, fails with "result would exceed
-the canvas (coordinates out of range)".
+the canvas (coordinates out of range)". `path.moveAnchor`, `path.moveHandles`, `path.setHandle`, `path.convertAnchor`,
+`path.removeAnchor`, `path.reshapeSegment`, `path.reshape`, `path.smoothRegion`, `addon.pen.togglePoint`,
+`addon.pen.segment`, `addon.pen.reshape`, `addon.pathtools.extend`, `addon.pathtools.slideAnchor`,
+`addon.pathtools.cornerSet`, `addon.pathtools.cornerRemove`, `addon.pathtools.erase` and `addon.pathtools.mergeEdge`
+make this check on the paths they edit whether or not they are selected. `addon.pathtools.smooth`, `addon.pathtools.corner`,
+`addon.pathtools.equalize`, `addon.pathtools.setAnchor`, `addon.pathtools.close`, `addon.pathtools.removeKeepShape` and
+`addon.pathtools.addPoints` make it on the paths inside a selected clipping group too. With Keep Shared Points Together on,
+the edits that move shared points along also check the paths those points are on.
 `path.curvatureEdit`, `path.removeAnchor`, `path.convertAnchor`, `path.reshapeSegment`, `path.split`,
 `path.setHandle`, `path.moveAnchor` and `path.insertAnchor` edit subpath 0 when `subpath` is absent or null, and refuse a `subpath` that
 is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a whole number"); `path.split` refuses such
@@ -16999,10 +17018,12 @@ two panels' flips and the Transform panel's Scale by Percentage use the referenc
 with Use Registration Point for Symbol on and one symbol instance selected, the symbol's registration point.
 `ui.transform.flipHorizontal` and `ui.transform.flipVertical` take `basis: "page"` (the default) or `"box"`, which acts
 along the box at its kept angle, about the panel's reference point on that box.
-The Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the tool is
-the line drawn on the page.
+A Scale tool drag, and the Reflect tool's default axis and Shift steps, follow the page's axes too. Without a click that sets
+the reference point, both tools act about the center of the selection's bounds square to the page, with the selected guides
+that can be edited, or of the anchors selected with Direct Selection and any objects selected whole with them, also for a
+drag with Alt or the backquote key.
 
-A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
+A Shear tool drag acts along the box: it slides the art along the box's width or its height, whichever is nearer
 the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
 Selection, shear along the page's axes. With anchors selected, a drag released with Alt copies the whole objects, and
 one with the backquote key held transforms only their pattern tiles; both act along the box. `object.shear` and the
@@ -17010,8 +17031,8 @@ Shear dialog do not follow the box: their `axis` is a line on the page.
 
 The preference `boundingBoxStaysSquare` (General › Keep Bounding Box Square to the Page, off by default) keeps the
 bounding box square to the page after a rotation. With it on, the bounding box and its handles, the panels' reference
-point, and the Selection, Free Transform, Scale, Reflect and Shear tools go by the selection's bounds on the page, for one object
-or several. A side handle then changes the width or the height on the page, which slants a turned object. Objects keep the
+point, and the Selection, Free Transform and Shear tools go by the selection's bounds on the page, for one object
+or several, as the Scale and Reflect tools do with it on or off. A side handle then changes the width or the height on the page, which slants a turned object. Objects keep the
 angle of their bounding box, so turning the preference off shows the turned boxes again, and changing the preference
 makes no undo step. The Rotate fields still show the kept angle, and a value typed there turns the object to that angle. Object ›
 Transform › Rotate Bounding Box… and Reset Bounding Box change the kept angle, `document.inspect` reports it, and
@@ -17900,8 +17921,9 @@ the on/off preferences about selecting, drawing, type, guides, slices and the cl
 drag, and gets its own value back when the key is let go. It also goes back when the window loses the keyboard, a dialog
 opens, or, for Outline, another view becomes active. Key repeats do nothing, and when two keys hold one setting it
 goes back with the last of them. A setting that a command, a menu or a dialog changes while its key is down keeps that
-change. The inverted value is not saved, adds no undo step and is not recorded in an action. While type is edited, a
-letter types its character. A While Held row takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.
+change. A command that is refused leaves the setting inverted until the key is let go. The inverted value is not saved,
+adds no undo step and is not recorded in an action. While type is edited, a letter types its character. A While Held row
+takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.
 `shortcuts.import` and Import Shortcut Set refuse any set that gives a While Held row a hold or double-press shortcut.
 When another row has a hold shortcut on the same key, the key waits as for any command, so give a While Held row a key
 without one. While Trim View is on, the key of the Guides or the Grid row changes nothing and gives an error; turn Trim
@@ -18559,9 +18581,16 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.
-- `showHandlesMultipleAnchors` (on by default): off, Direct Selection (and the Anchor Point tool, and the Pen with Alt)
-  shows and drags direction handles only while a single anchor is selected. On, the handles of the direct-selected
-  anchors, or of every anchor of a path selected as a whole, show and drag. `handleStyle` (`solid`, `hollow`, `large`) draws their ends (desktop app).
+- `showHandlesMultipleAnchors` (off by default): off, Direct Selection (and the Anchor Point tool, and the Pen with Alt)
+  shows and drags an anchor's direction handles only while no other point is selected, and all the handles of type on a
+  path while only that type is selected. On, the handles of the
+  direct-selected anchors, or of every anchor of a path selected as a whole, show and drag. With a direct-selected
+  anchor's handles, the ones of the anchors next to it that face it show and drag too. A selected segment shows and
+  drags its own two handles, on or off. `select.object.directionHandles` selects every anchor of the selected paths in
+  place of the anchors selected before, so `object.nudge` then moves them all. It shows all handles of those paths and
+  lets you drag them, even with the preference off, until the selection changes or an edit such as `path.removeAnchor`
+  leaves one of the paths selected as a whole. `handleStyle` (`solid`, `hollow`,
+  `large`) draws their ends (desktop app).
 - `interpolateControlPoints` (General › Interpolate Control Points When Moving Anchors, also the Interpolate switch in
   the Control bar while anchor points are selected, off by default): the default of the `interpolate` param of `path.moveAnchors` (a Direct Selection drag), `object.nudge` (the arrow keys),
   `object.move`, `object.transform` and `object.transformAgain`. It applies when they move direct-selected anchors
@@ -18784,7 +18813,9 @@ modifier key, scroll or pinch puts the card away),
 main panels, dialogs and effect dialogs, each as "Setting, in Window", and choosing one runs the command that opens its window; a search
 lists each window or Preferences page once, as the window itself or as the setting that matches best),
 `anchorSize` (1–7), `highlightNearestScissorsCut` (off by default: while hovering with the Scissors tool, the
-nearest point a click could cut is highlighted even while the pointer is not on it), `gridColor`, `gridStyle`, `gridsInBack`, `guideColor`, `guideStyle`, `showPixelGrid` (on by
+nearest point a click could cut is highlighted even while the pointer is not on it),
+`hideAnchorsWithSelectionAndShapeTools` (on by default: with the Selection, Rectangle, Rounded Rectangle, Ellipse,
+Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show), `gridColor`, `gridStyle`, `gridsInBack`, `guideColor`, `guideStyle`, `showPixelGrid` (on by
 default: in View › Pixel Preview at 600% zoom and above, a line at every document pixel over the art),
 `recentFontsCount`, `antiAliasedArtwork` (on by default; off, the canvas draws the art with hard edges — a pixel is
 painted when the art covers at least half of it — while raster effects and pattern tiles stay smooth; exports keep
@@ -25462,8 +25493,8 @@ of a thread goes into the symbol, the copy of the last frame keeps the text it h
 With the Selection tool, a single selected point or area type object shows the type widget: a small circle beside
 the middle of its bounding box's right side, hollow on point type and filled on area type. Double-clicking it runs
 `type.convertToAreaType` (point type gets a frame around its text, which keeps its place and doesn't rewrap) or
-`type.convertToPointType` (soft line wraps become line breaks, and the hyphens of hyphenated words
-become text), the same commands as the Type menu's Convert To Area Type and Convert To Point Type. Either keeps
+`type.convertToPointType` (soft line wraps become line breaks, also the one before text that does not fit the frame,
+and the hyphens of hyphenated words become text), the same commands as the Type menu's Convert To Area Type and Convert To Point Type. Either keeps
 the text and its styles and is one undo step; `ids` picks the objects
 (default: the selection). A frame of threaded text that `type.convertToPointType` converts leaves its thread with the
 text it holds, and the story flows through the other frames without that text; a thread left with one frame is no
@@ -29354,8 +29385,16 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 Replace Spine also gives each key a point on it. A point put inside a curved segment shortens the handles at the
 segment's ends and keeps the curve: with `proportional` the factor comes from the handle as displayed and applies to
 the shortened handles, and with `proportional` or `link` a handle already where it is displayed records no undo step.
-That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, it shapes both
-segments that meet there. Moving a key moves its end of the spine.
+That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` or `convertAnchor` on that point,
+it shapes both segments that meet there. `at: [x, y]` in `convertAnchor`, and in
+`moveAnchor` with `handle`, first moves the point there with its handles and the key on it. At the first point of a closed
+spine, `at` moves the start and leaves the end and last key in place. With `at` and `handle: "in"`, the incoming
+handle on the end shares the edited start's handle position. A retracted handle stays on its own point. With
+`handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. When `to: "smooth"` without `x` and `y`
+finds no direction there (a spine with only one other point), each end curves into its own segment and takes its direction
+from a handle of the point beside it, and stays as it is when that point has no handles. An edit that would take the blend's keys
+or its spine past the canvas is refused, whether the blend is selected or not. The steps between the keys are not checked,
+so they can reach past it. Moving a key moves its end of the spine.
 A geometry effect (Transform, for example) of a blend, or of a group or layer round it, moves the art but not the spine.
 While the blend or one of its keys is selected, a Direct Selection press (`pointer_gesture`) takes a spine point where
 the spine is. Otherwise it takes one of such a blend only where the effect draws the blend frontmost under the pointer,

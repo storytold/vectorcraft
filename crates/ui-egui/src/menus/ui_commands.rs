@@ -448,7 +448,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "pointOptions.showHandles",
         "Show Handles When Multiple Anchors Are Selected",
         "",
-        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected: off, Direct Selection, the Anchor Point tool and the Pen with Alt show direction handles only while a single anchor is selected → true when on",
+        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (showHandlesMultipleAnchors, false by default): off, Direct Selection, the Anchor Point tool and the Pen with Alt show only the direction handles of selected segments, and those of an anchor selected on its own with the ones that face it → true when on",
     ),
     (
         "pointOptions.deleteKeepsPathsJoined",

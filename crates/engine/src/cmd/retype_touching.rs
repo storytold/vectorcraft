@@ -1203,6 +1203,8 @@ pub(super) struct Separated {
     conversion_faces: HashMap<usize, u32>,
     /// The IDs of letters cut from a part.
     split_letters: HashSet<NodeId>,
+    /// The pieces before whose letters all lie outside the area.
+    pub(super) outside: Vec<usize>,
 }
 
 impl Separated {
@@ -1241,6 +1243,7 @@ pub(super) fn separated(pieces: Vec<Piece>, read: Vec<Touching>, area: Option<Re
         matches: vec![],
         conversion_faces: HashMap::new(),
         split_letters: HashSet::new(),
+        outside: vec![],
     };
     for (i, pc) in pieces.into_iter().enumerate() {
         let Some(Touching { mut letters, conversion_face, .. }) = read.remove(&i) else {
@@ -1253,6 +1256,9 @@ pub(super) fn separated(pieces: Vec<Piece>, read: Vec<Touching>, area: Option<Re
         let split = letters.len() > 1;
         if split {
             letters.retain(|letter| area.is_none_or(|area| area.contains(letter.path.bounding_box().center())));
+            if letters.is_empty() {
+                out.outside.push(i);
+            }
         }
         for (k, letter) in letters.into_iter().enumerate() {
             let id = NodeId(next);

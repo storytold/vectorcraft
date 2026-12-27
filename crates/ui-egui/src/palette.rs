@@ -155,12 +155,15 @@ impl Draft {
             let name = format!("{path} › {label}");
             return if self.keyed { format!("{name} ({})", self.id) } else { name };
         }
-        // A built-in effect's label translates by its effect id first, as the Effect menu's does. A
-        // filter or live-effect plug-in's name and submenu are the ones its translations give in `lang`.
-        let label = match self.id.strip_prefix("effect:") {
-            _ if !self.translates => crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str()),
-            Some(effect) => crate::i18n::tr_id(lang, effect, &self.label),
-            None => crate::i18n::tr(lang, &self.label),
+        let label = if let Some(id) = self.id.strip_prefix("tool:") {
+            vectorcraft_tools::tool_info(id).map(|tool| crate::i18n::tool_name(lang, tool)).unwrap_or(std::borrow::Cow::Borrowed(self.label.as_str()))
+        } else {
+            // Effects and filters use the same names as their menu items.
+            std::borrow::Cow::Borrowed(match self.id.strip_prefix("effect:") {
+                _ if !self.translates => crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str()),
+                Some(effect) => crate::i18n::tr_id(lang, effect, &self.label),
+                None => crate::i18n::tr(lang, &self.label),
+            })
         };
         let path = match self.translates {
             true => std::borrow::Cow::Borrowed(self.path.as_str()),
@@ -543,7 +546,7 @@ fn tool_home(app: &VectorcraftApp, tool: &str) -> String {
     let lang = crate::i18n::current();
     let place = |name: &str, shown: Option<&str>| match shown.filter(|s| *s != tool).and_then(vectorcraft_tools::tool_info) {
         // The tool goes in first, so a toolbar named with a placeholder keeps its name.
-        Some(t) => crate::i18n::fmt(tl!("{toolbar}, in the {tool} group"), &[("tool", crate::i18n::tr(lang, t.label)), ("toolbar", name)]),
+        Some(t) => crate::i18n::fmt(tl!("{toolbar}, in the {tool} group"), &[("tool", &crate::i18n::tool_name(lang, t)), ("toolbar", name)]),
         None => name.to_string(),
     };
     // Tab hides every toolbar with the panels, as the main window's shell left it.

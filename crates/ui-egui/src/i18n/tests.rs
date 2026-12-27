@@ -20,6 +20,85 @@ fn in_language_puts_the_outer_language_back() {
 }
 
 #[test]
+fn a_plugins_tool_keeps_its_name_and_is_told_from_a_built_in_one() {
+    let shown = |code: &str, id, label| tool_name(lang(code), &tool(id, label));
+    assert_eq!(shown("fr", "star", "Star Tool"), "Outil Étoile");
+    assert_ne!(tr(lang("fr"), "Save"), "Save", "the app translates this word");
+    assert_eq!(shown("fr", "plugin.a", "Save"), "Save");
+    assert_eq!(shown("fr", "plugin.a", "outil étoile"), marked("fr", "outil étoile"));
+    assert_eq!(shown("es", "plugin.a", "Outil Étoile"), "Outil Étoile");
+}
+
+/// `name` with the marker of a plug-in's tool, as the language `code` words it.
+fn marked(code: &str, name: &str) -> String {
+    fmt(tr(lang(code), "{name} (Plug-in)"), &[("name", name)])
+}
+
+fn tool(id: &'static str, label: &'static str) -> vectorcraft_tools::ToolInfo {
+    vectorcraft_tools::ToolInfo { id, label, shortcut: None, icon: "star" }
+}
+
+#[test]
+fn the_status_bar_shortens_only_built_in_tool_names() {
+    assert_eq!(status_tool_name(Lang::EN, &tool("star", "Star Tool")), "Star");
+    assert_eq!(status_tool_name(Lang::EN, &tool("plugin.a", "Trail Tool")), "Trail Tool");
+}
+
+#[test]
+fn the_plugin_marker_can_move_before_the_name() {
+    let rows = "\t{name} (Plug-in)\tErweiterung: {name}\n\tStar Tool\tSternwerkzeug";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    assert_eq!(tool_name_in(&catalog, de, &tool("plugin.a", "Sternwerkzeug")), "Erweiterung: Sternwerkzeug");
+    assert_eq!(tool_name_in(&catalog, de, &tool("plugin.a", "Star (Plug-in)")), "Erweiterung: Star");
+}
+
+#[test]
+fn palette_and_retained_help_results_show_the_toolbar_tool_name() {
+    if !crate::testing::in_own_process("i18n::tests::palette_and_retained_help_results_show_the_toolbar_tool_name") {
+        return;
+    }
+    use serde_json::json;
+    use vectorcraft_plugins::permissions::{Grant, GrantToken};
+    use vectorcraft_plugins::{Limits, Plugin, registry};
+
+    let id = "test.tool-labels";
+    let manifest = json!({
+        "id": id, "name": "Outil Étoile", "version": "1.0.0", "abi": 1, "api": 8, "kind": "tool",
+        "toolGroup": "rectangle", "permissions": ["ui.tool"],
+    });
+    let bytes = wat::parse_str(vectorcraft_plugins::wat::tool(&manifest.to_string(), &[("down", "{}")])).unwrap();
+    let plugin = Plugin::load(&bytes, Limits::default()).unwrap();
+    registry::grant(GrantToken::after_engine_approval(Grant {
+        id: id.into(),
+        hash: plugin.hash().into(),
+        permissions: plugin.manifest().permissions(),
+    }));
+    registry::install(plugin).unwrap();
+
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    let id = vectorcraft_tools::plugin_tool::tool_id(id);
+    let hit_label = |results: &serde_json::Value| {
+        results["results"].as_array().unwrap().iter().find(|hit| hit["kind"] == "tool" && hit["id"] == id).unwrap()["label"].clone()
+    };
+    let found = in_language(Lang::EN, || app.run("help.discover.search", json!({"query": id})).unwrap());
+    assert_eq!(hit_label(&found), "Outil Étoile");
+    in_language(lang("fr"), || {
+        let retained = app.run("help.discover", json!({})).unwrap();
+        let want = marked("fr", "Outil Étoile");
+        assert_eq!(hit_label(&retained), want);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let result = crate::palette::button_text(&mut app, ui, &format!("tool:{id}")).unwrap();
+            assert_eq!(result.label, want);
+        });
+        output.textures_delta.clear();
+    });
+}
+
+#[test]
 fn compensation_warning_translates_alone_and_in_an_open_summary() {
     let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
     let translated = "CMYK compensation warning in the test locale.";

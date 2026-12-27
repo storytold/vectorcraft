@@ -179,7 +179,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
     let held = crate::canvas::held_mods(ctx);
     let lang = crate::i18n::current();
     let busy = busy_labels(app);
-    let message = busy.is_empty().then(|| {
+    let message = message_shows(&app.ui, &busy).then(|| {
         let notes = status_notes(&app.ui);
         (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
     });
@@ -261,7 +261,7 @@ fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
 
 /// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
 /// Show menu, the readouts, Stop, the background-work progress and last the message, so a narrow bar elides the message
-/// before anything else.
+/// before anything else. While work runs, the message shows only when it was set since.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A replay audit's run of the body checks a replay: it is not a run of the pass.
     #[cfg(test)]
@@ -343,10 +343,11 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
                 0 => format!("{label}\u{2026}"),
                 more => format!("{label}\u{2026} (+{more})"),
             };
-            // The message's rule, so the work shows where the message was.
+            // The message's rule, so the work shows where the message was. A new message follows it after its own.
             Divider::vertical().show(ui);
             StatusProgress::new(text, None).show(ui);
-        } else {
+        }
+        if message_shows(&app.ui, &busy) {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
@@ -678,8 +679,7 @@ pub(crate) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
 }
 
 /// What the bar shows as work in progress: the running script, then background jobs, the saves and exports queued
-/// behind them, opens and places. The first
-/// names the progress; the rest are counted.
+/// behind them, opens, drawings being converted and places. The first names the progress; the rest are counted.
 fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
     app.session
         .script_running()
@@ -688,8 +688,32 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
         .chain(app.background.queued_labels())
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
+        .chain(app.opening.converting.iter().map(|c| c.label.as_str()))
         .chain(app.placing.pending.iter().map(|p| p.busy_label()))
         .collect()
+}
+
+/// Is the status message still the one from before the work ([`crate::state::UiState::status_before_work`])?
+fn same_status(ui: &crate::state::UiState) -> bool {
+    ui.status_before_work.as_ref().is_some_and(|(before, sets)| *before == ui.status && *sets == ui.status_sets)
+}
+
+/// Keeps the status message of a frame with no work in progress, so that [`message_shows`] can tell a message set
+/// while work runs from it. The window calls it in each frame, also while the status bar is hidden.
+pub(crate) fn note_status_before_work(app: &mut VectorcraftApp) {
+    if busy_labels(app).is_empty() && !same_status(&app.ui) {
+        app.ui.status_before_work = Some((app.ui.status.clone(), app.ui.status_sets));
+    }
+}
+
+/// Does the bar show the status message while the work of `busy` ([`busy_labels`]) runs? Without work it always does.
+/// With work, only a message set since the last frame without work, as a refused command's, and not the line of one of
+/// the jobs ("Saving Poster.vectorcraft…"), which the progress shows or counts. A result that came in the same frame as
+/// the work began has not been shown yet, so it shows.
+fn message_shows(ui: &crate::state::UiState, busy: &[&str]) -> bool {
+    let new = !same_status(ui);
+    let job_line = ui.status.strip_suffix('\u{2026}').is_some_and(|line| busy.contains(&line));
+    busy.is_empty() || (new && !job_line)
 }
 
 /// An entry of the Zoom Presets menu beside the status bar's zoom field.
@@ -806,13 +830,9 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
     match app.ui.status_bar_show {
         StatusBarShow::CurrentTool => {
             let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
-                .map(|t| {
-                    // The catalog keys carry the full label ("Selection Tool"); only English drops the suffix.
-                    let shown = tl!(t.label);
-                    if crate::i18n::current() == crate::i18n::Lang::EN { shown.trim_end_matches(" Tool") } else { shown }
-                })
-                .unwrap_or("");
-            (tool.to_string(), None)
+                .map(|t| crate::i18n::status_tool_name(crate::i18n::current(), t).into_owned())
+                .unwrap_or_default();
+            (tool, None)
         }
         StatusBarShow::ArtboardName => {
             let name = st.and_then(|d| {
@@ -1095,6 +1115,7 @@ mod tests {
         use craft::ui::runtime::env::WindowKey;
         use craft::ui::shell::AppShell;
         let ctx = ui.ctx().clone();
+        note_status_before_work(app);
         let _ = AppShell::new(WindowKey::main())
             .status(true, |app| status_version(app, &ctx), |ui, _, app: &mut VectorcraftApp| status_bar(app, ui))
             .body(|_, _, _| {})
@@ -1738,6 +1759,54 @@ mod tests {
             })
             .count();
         assert_eq!(outlines, 0, "the status bar's Zoom field draws no outline");
+    }
+
+    /// While a script runs, the message from before it leaves the bar to the progress, and the refusal of a command that
+    /// came meanwhile shows after the progress, also once later frames replay the bar.
+    #[test]
+    fn a_command_refused_while_a_script_runs_shows_after_the_progress() {
+        let mut panel = settled_status_bar();
+        let left = |panel: &Panel, start: &str| panel.texts().into_iter().find(|(text, _)| text.starts_with(start)).map(|(_, rect)| rect.left());
+        panel.app().status("Ran earlier.js");
+        panel.frame();
+        panel.frame();
+        assert!(left(&panel, "Ran earlier.js").is_some(), "{:?}", panel.texts());
+        panel.app().session.script_frames = true;
+        panel.app().run("script.run", json!({"source": "1", "name": "later.js"})).unwrap();
+        assert!(panel.app().session.script_running());
+        panel.frame();
+        panel.frame();
+        assert!(left(&panel, "Running a script").is_some(), "{:?}", panel.texts());
+        assert_eq!(left(&panel, "Ran earlier.js"), None, "the message is from before the script");
+        let refused = panel.app().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap_err();
+        assert_eq!(refused, vectorcraft_engine::SCRIPT_BUSY);
+        for _ in 0..3 {
+            panel.frame();
+            let (progress, message) = (left(&panel, "Running a script"), left(&panel, "a script is running"));
+            assert!(progress.is_some() && message > progress, "{progress:?}, {message:?}: {:?}", panel.texts());
+        }
+    }
+
+    /// A message from before a script is told from a new one also when the window drew no status bar, and an error that
+    /// repeats the message from before the script is new.
+    #[test]
+    fn a_message_from_before_a_script_is_known_while_the_status_bar_is_hidden() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.ui.status_bar = false;
+        let fails = |app: &mut VectorcraftApp| app.run("document.node", json!({"id": 999_999})).unwrap_err();
+        let error = fails(&mut app);
+        assert_eq!(app.ui.status, error);
+        let ctx = crate::testing::ui_context();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput { screen_rect, ..Default::default() });
+        assert_eq!(app.ui.status, error);
+        app.session.script_frames = true;
+        app.run("script.run", json!({"source": "1", "name": "later.js"})).unwrap();
+        assert!(app.session.script_running());
+        assert!(!message_shows(&app.ui, &busy_labels(&app)), "the message is from before the script");
+        assert_eq!(fails(&mut app), error, "a query runs during a script");
+        assert!(message_shows(&app.ui, &busy_labels(&app)), "the error is new");
     }
 
     #[test]

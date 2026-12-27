@@ -148,7 +148,7 @@ mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
-mod typemenu;
+pub(crate) mod typemenu;
 pub(crate) mod typepath;
 mod unused;
 mod variablecmds;

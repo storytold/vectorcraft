@@ -1474,6 +1474,11 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     {
         return;
     }
+    // The frame replaces the one the failure was about, also when the canvas has moved on from this frame's view. A
+    // deferred frame of the view that failed leaves it given up.
+    if app.ui.status == RENDER_FAILED && !app.canvas.worker.as_ref().is_some_and(crate::render_worker::Worker::gave_any_up) {
+        app.status("");
+    }
     report_contour_fallback(app, done.key.doc, done.contour_fallback);
     report_no_inks(app, ctx, done.key.doc, done.no_inks);
     upload(app, ctx, done.img, done.key.pixel.is_some());
@@ -2420,6 +2425,42 @@ mod tests {
                 fixture.finish(12.0);
                 assert_eq!(fixture.app.canvas.key.as_ref().map(|k| (k.zoom, k.cx)), Some((2.0, 200.0)));
                 assert!(fixture.picture.as_ref() != Some(&before), "the next view shows");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
+            }
+        });
+    }
+
+    /// After a failed view, the frame of the next view takes the failure from the status bar also when
+    /// the canvas has gone on to a third view by the time it is done.
+    #[test]
+    fn a_frame_of_a_view_left_behind_clears_the_render_failure() {
+        with_default_colors(|| {
+            for (newer_message, deferred) in [(None, false), (None, true), (Some("A newer message"), false)] {
+                let mut fixture = OverWorkerFrame::new(12.0);
+                fixture.app.status("");
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                for _ in 0..2 {
+                    let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+                    fixture.completed.fail(job.key).unwrap();
+                    fixture.frame(12.0);
+                }
+                assert_eq!(fixture.app.ui.status, RENDER_FAILED);
+                if let Some(message) = newer_message {
+                    fixture.app.status(message);
+                }
+                fixture.look_at(2.0, Point::new(210.0, 150.0));
+                fixture.frame(12.0);
+                let job = fixture.jobs.try_recv().expect("the worker is asked for the next view");
+                let mut renderer = vectorcraft_render::Renderer::new();
+                renderer.threads = 0;
+                let done = crate::render_worker::render(&mut renderer, &mut None, job);
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(RENDER_FAILED), "nothing new shows yet");
+
+                fixture.look_at(2.0, Point::new(200.0, 150.0));
+                fixture.completed.send(crate::render_worker::Done { deferred, ..done }).unwrap();
+                fixture.frame(12.0);
+                assert_eq!(fixture.app.canvas.key.as_ref().map(|key| key.cx), Some(210.0), "the view left behind shows");
                 assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
             }
         });

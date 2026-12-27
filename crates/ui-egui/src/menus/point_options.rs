@@ -27,7 +27,7 @@ pub(crate) static OPTIONS: [PointOption; 4] = [
         id: "pointOptions.showHandles",
         label: "Show Handles When Multiple Anchors Are Selected",
         tip: tl_later!(
-            "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected. The Anchor Point tool and the Pen tool with Alt/Option follow this setting too."
+            "Shows direction handles when more than one anchor is selected; off, only the handles of selected segments show, and those of an anchor selected on its own with the ones that face it. The Anchor Point tool and the Pen tool with Alt/Option follow this setting too."
         ),
         key: "showHandlesMultipleAnchors",
         on: |prefs| prefs.show_handles_multiple_anchors,

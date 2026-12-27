@@ -451,8 +451,18 @@ impl VectorcraftApp {
         Ok(Some(vectorcraft_text::FontWait::current().waiting().enter()))
     }
 
+    /// Refuses command `id` before it runs: the status bar shows `error`, as it does for an engine command that
+    /// fails, also when the caller drops the result.
+    fn refuse(&mut self, id: &str, error: String) -> Result<Value, String> {
+        self.set_command_error(id, &error);
+        Err(error)
+    }
+
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
-        let _fonts = self.finish_fonts_for(id)?;
+        let _fonts = match self.finish_fonts_for(id) {
+            Ok(fonts) => fonts,
+            Err(e) => return self.refuse(id, e),
+        };
         if self.font_preview_owner.is_some() {
             if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
                 panels::character::check_panel_preview_text_range(self)?;
@@ -476,15 +486,11 @@ impl VectorcraftApp {
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
-            let e = vectorcraft_engine::EngineError::PluginBusy.to_string();
-            if id == "file.newProfiles.applyDefaults" {
-                self.set_profile_defaults_status(&e);
-            }
-            return Err(e);
+            return self.refuse(id, vectorcraft_engine::EngineError::PluginBusy.to_string());
         }
         // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
         if crate::plugin_runs::routes(self, id) {
-            return crate::plugin_runs::start_command(self, id, params);
+            return crate::plugin_runs::start_command(self, id, params).or_else(|e| self.refuse(id, e));
         }
         self.beacon.command(id);
         let touch_workspace = self.session.prefs.touch_workspace;
@@ -504,7 +510,10 @@ impl VectorcraftApp {
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
-        let result = self.run_now(id, params, for_download, saving_draft);
+        let mut ended = Vec::new();
+        let result = self.run_now(id, params, for_download, saving_draft, &mut ended);
+        // A refused command changed no setting, so the keys that are still down keep inverting theirs.
+        crate::shortcuts::switches::after_command(self, &ended, result.is_err());
         self.note_clipboard_import();
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
@@ -601,8 +610,8 @@ impl VectorcraftApp {
         panels::actions::after_recorded_command(self, result)
     }
 
-    /// [`Self::run_command`]'s work.
-    fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool) -> Result<Value, String> {
+    /// [`Self::run_command`]'s work. `ended` receives the held shortcuts that end for the command.
+    fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool, ended: &mut Vec<String>) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
         // Save validates its parameters before it can apply a draft. In debug builds, validate
         // the app's other calls here too (#1442). Saved steps keep their historical keys.
@@ -615,7 +624,7 @@ impl VectorcraftApp {
             }
             return Err(e);
         }
-        crate::shortcuts::switches::before_command(self, id, &params);
+        *ended = crate::shortcuts::switches::before_command(self, id, &params);
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
@@ -684,10 +693,7 @@ impl VectorcraftApp {
             // A Paste the user gives decodes a bitmap off the UI thread ([`placing::adopt_for_paste`]),
             // and runs with these params once it is decoded.
             match placing::adopt_for_paste(self, id, &params) {
-                Err(e) => {
-                    self.ui.status = e.clone();
-                    return Err(e);
-                }
+                Err(e) => return self.refuse(id, e),
                 Ok(Some(started)) => return Ok(started),
                 Ok(None) => {}
             }
@@ -878,6 +884,8 @@ impl VectorcraftApp {
             self.set_profile_defaults_status(error);
         } else {
             self.ui.status = error.to_string();
+            // New also when it repeats the message from before the work in progress.
+            self.ui.status_before_work = None;
             self.ui.profile_defaults_warning = None;
             if id == "script.run" {
                 crate::script_runs::keep_failure_name(self);

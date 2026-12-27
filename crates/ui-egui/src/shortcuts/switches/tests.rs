@@ -240,6 +240,35 @@ fn a_batch_that_sets_a_held_preference_keeps_the_change() {
     assert_eq!(app.session.prefs.select_inside_unfilled_shapes, !own);
 }
 
+/// A command that is refused changes no setting: the key that is still down keeps inverting its own, and its release
+/// puts it back.
+#[test]
+fn a_refused_command_leaves_the_hold() {
+    let key = "selectInsideUnfilledShapes";
+    let preference = held_preference(key);
+    let set = json!({"key": key, "value": "maybe"});
+    for (row, command, params) in [
+        (&preference, "prefs.set", set.clone()),
+        (&preference, "prefs.set", json!({"values": {key: true, "noSuchPreference": 1}})),
+        (&preference, "command.batch", json!({"commands": [{"command": "prefs.set", "params": set}]})),
+        (&preference, "prefs.reset", json!({"category": "No such category"})),
+        (&held_view("view.smartGuides"), menus::snapping_presets::COMMAND, json!({"preset": "No such preset"})),
+    ] {
+        let (mut app, ctx) = app_with_f(row);
+        let value = |app: &VectorcraftApp| (app.session.prefs.select_inside_unfilled_shapes, app.ui.view.smart_guides);
+        let own = value(&app);
+        press_f(&mut app, &ctx);
+        let held = value(&app);
+        assert_ne!(held, own);
+        app.run(command, params.clone()).unwrap_err();
+        assert_eq!(value(&app), held, "{command} {params}");
+        frame(&mut app, &ctx, vec![], true);
+        assert_eq!(value(&app), held, "{command} {params}: the next pass");
+        release_f(&mut app, &ctx);
+        assert_eq!(value(&app), own, "{command} {params}: the release");
+    }
+}
+
 /// After its hold ended early, a key that is still down changes nothing, nor does its release.
 #[test]
 fn a_hold_that_ended_early_stays_over_until_its_keys_are_let_go() {

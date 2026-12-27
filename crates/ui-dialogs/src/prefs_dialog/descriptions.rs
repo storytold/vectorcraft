@@ -131,7 +131,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     (
         "boundingBoxStaysSquare",
-        "The bounding box and its handles stay square to the page after you rotate an object, and the Scale and Reflect tools act along the page. Turn this off to see the rotated boxes again.",
+        "The bounding box and its handles stay square to the page after you rotate an object, and the Shear tool acts along the page. Turn this off to see the rotated boxes again.",
     ),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),
@@ -298,7 +298,11 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "showHandlesMultipleAnchors",
-        "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
+        "Shows direction handles when more than one anchor is selected; off, only the handles of selected segments show, and those of an anchor selected on its own with the ones that face it.",
+    ),
+    (
+        "hideAnchorsWithSelectionAndShapeTools",
+        "With the Selection, Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show.",
     ),
     ("hideCornerWidgetAbove", "Corner widgets hide on corners whose angle is greater than this many degrees."),
     ("penRubberBand", "The Pen tool previews the next segment from the last anchor to the pointer before you click."),

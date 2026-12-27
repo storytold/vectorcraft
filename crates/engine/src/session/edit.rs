@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use craft_geom::Affine;
 
@@ -27,7 +27,7 @@ pub(crate) enum EditValidation<'a> {
     },
 }
 
-/// One callback identifies an unselected object to check, and the other validates the edit.
+/// One callback identifies the unselected objects to check, and the other validates the edit.
 struct EditChecks<U, V> {
     unselected: U,
     validate: V,
@@ -728,13 +728,13 @@ impl Session {
         .map(|(value, _, _)| value)
     }
 
-    /// Like an ordinary edit, also validating an edited but unselected object, identified by
-    /// the returned value. Check it after all geometry refreshes and before keeping the edit.
-    pub(crate) fn edit_with_unselected_geometry<T>(
+    /// Like an ordinary edit, also validating edited objects that need not be selected, identified by
+    /// the returned value. Check them after all geometry refreshes and before keeping the edit.
+    pub(crate) fn edit_with_unselected_geometry<T, I: IntoIterator<Item = NodeId>>(
         &mut self,
         label: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-        unselected: impl FnOnce(&T) -> Option<crate::NodeId>,
+        unselected: impl FnOnce(&T) -> I,
     ) -> Result<T> {
         self.revealing(|s| {
             s.edit_unwatched(
@@ -892,17 +892,14 @@ impl Session {
 
     /// `trimmed` is `Some` for an edit that trims the selection: Global Edit passes the change on
     /// from the selection `f` leaves only, and the listed objects are checked for in-range geometry.
-    fn edit_unwatched<T>(
+    fn edit_unwatched<T, I: IntoIterator<Item = NodeId>>(
         &mut self,
         label: &str,
         rename: Option<(&str, &str)>,
         trimmed: Option<&[NodeId]>,
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
-        EditChecks { unselected, validate, keep_peer_profiles }: EditChecks<
-            impl FnOnce(&T) -> Option<NodeId>,
-            impl Fn(EditValidation<'_>) -> Result<()>,
-        >,
+        EditChecks { unselected, validate, keep_peer_profiles }: EditChecks<impl FnOnce(&T) -> I, impl Fn(EditValidation<'_>) -> Result<()>>,
     ) -> Result<(T, Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -957,7 +954,18 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             (spread, snapped) = (settled.spread, settled.snapped);
-            if !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id])) {
+            // Each object is measured once, however many of its points the edit names, and `settle`
+            // has measured the selected ones.
+            let mut edited: BTreeSet<NodeId> = unselected(&v).into_iter().collect();
+            if !edited.is_empty() {
+                for id in &st.selection.objects {
+                    edited.remove(id);
+                    if edited.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if !objects_in_range(&st.doc, &Vec::from_iter(edited)) {
                 return Err(out_of_range());
             }
             validate(EditValidation::BeforeCommit {
@@ -1263,7 +1271,12 @@ impl Session {
         let before = st.selection.objects.clone();
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };
+        let marked = st.selection.direction_handles.then(|| st.selection.clone());
         f(&st.doc, &mut st.selection);
+        // Selecting what is selected already keeps the handles that Direction Handles shows.
+        if let Some(marked) = &marked {
+            st.selection.keep_direction_handles(marked);
+        }
         if follow_layer {
             st.selection.pen_endpoint.0 = None;
         }
@@ -3157,6 +3170,7 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
         })
         .collect();
     for id in recut {
+        selection.direction_handles = false;
         selection.objects.retain(|o| *o != id);
         selection.anchors.remove(&id);
         selection.segments.remove(&id);
@@ -3334,7 +3348,11 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             })
             .collect();
         if !anchors.is_empty() {
-            steps.push(("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" })));
+            let mut params = json!({ "items": anchors, "mode": "replace" });
+            if selection.direction_handles {
+                params["directionHandles"] = json!(true);
+            }
+            steps.push(("select.anchorsMany".into(), params));
         }
     }
     if selects_objects {

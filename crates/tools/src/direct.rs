@@ -38,7 +38,8 @@
 //! Direct Selection also deletes a segment with Cmd/Ctrl+Alt-click and straightens it with
 //! Shift+Alt-click on a curve. Straight edges keep their Shift+Alt selection gesture.
 //! Direct Selection also edits a blend's spine: drag its points (Shift-click and, on a selected
-//! blend, the marquee pick several, which drag together; a key object on a point moves with it),
+//! blend, the marquee pick several, which drag together, and which the arrow keys nudge while
+//! only that blend is selected; a key object on a point moves with it),
 //! drag its segments (a straight one moves its two points, a curved one bends) and, once a
 //! point is clicked, its handles; and the points of selected gradient meshes
 //! and of mesh and warp envelopes, and the anchors of a top object envelope's outline, and their
@@ -90,7 +91,9 @@ use vectorcraft_doc::hit::{
     selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
 use vectorcraft_doc::segment_length::segment_length;
-use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides};
+use vectorcraft_doc::{
+    AnchorRef, Dash, Document, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides,
+};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -104,7 +107,7 @@ use crate::select::{
     selection_bounds, unselected_center_at,
 };
 use crate::shared::{self, SharedAnchors, SharedSegment, TakenAlong};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn, marks};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
 #[derive(Clone, Debug)]
@@ -678,6 +681,37 @@ impl DirectSelectionTool {
             return None;
         }
         self.mesh.nudge(cx, key, mods, &|id| cx.selection.contains(id))
+    }
+
+    /// An arrow key's nudge of the picked points of the selected blend's spine: the blend and the
+    /// params of `object.blend.spine.moveAnchor`. `None` when more than that blend is selected
+    /// (another object, anchors or a ruler guide), and the arrow keys then move the selection.
+    /// `None` with Alt too, which nudges a copy of the selection.
+    fn spine_nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<(NodeId, Value)> {
+        if mods.alt || !matches!(self.state, State::Idle) {
+            return None;
+        }
+        let d = cx.arrow_nudge(key, mods)?;
+        let (id, anchor) = self.spine?;
+        let alone = cx.selection.objects == [id] && cx.selection.anchors.is_empty() && cx.selection.guides.is_empty();
+        if !alone || !cx.editable_in_isolation()(id) {
+            return None;
+        }
+        let from = spine_anchor(cx, (id, anchor))?.p;
+        Some((id, self.move_spine_params(cx, id, anchor, from + d)))
+    }
+
+    /// The params of `object.blend.spine.moveAnchor` moving point `anchor` of blend `id`'s spine to
+    /// `to`, with the other picked points.
+    fn move_spine_params(&self, cx: &ToolContext, id: NodeId, anchor: usize, to: Point) -> Value {
+        let mut params = json!({"id": id.0, "anchor": anchor, "x": to.x, "y": to.y});
+        let spine = spine_path(cx, id);
+        let count = spine.as_ref().and_then(|sp| sp.subpaths.first()).map_or(0, |sp| sp.anchors.len());
+        let with: Vec<usize> = self.spine_more.iter().copied().filter(|a| *a < count).collect();
+        if !with.is_empty() {
+            params["with"] = json!(with);
+        }
+        params
     }
 
     /// Is `key` the E that Group Selection takes while a marquee is being dragged? Direct
@@ -1343,33 +1377,183 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     })
 }
 
-/// The anchors whose direction handles show, and drag, with the tools that edit anchors
-/// ([`crate::catalog::edits_anchors`]): the direct-selected anchors of a path, every anchor of a
-/// path selected as a whole. Selection & Anchor Display → Show handles when multiple anchors are
-/// selected off, none while more than one anchor is selected.
-fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+/// The most anchors whose direction handles show and drag ([`handles_shown`]). The canvas's marks
+/// of the selected paths have the same limit ([`marked_anchors`]).
+pub const MAX_MARKED_ANCHORS: usize = 20_000;
+
+/// The selected anchors of the selected paths, and of selected type's paths, as (object, subpath,
+/// anchor, the anchor as drawn): the direct-selected anchors of a path, every anchor of a path
+/// selected as a whole. None when there are more than [`MAX_MARKED_ANCHORS`]. The canvas marks
+/// these on a selection with too many points to mark whole, and the anchors of [`handles_shown`].
+pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
-    for &id in &cx.selection.objects {
-        let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { continue };
-        let shown = cx.selection.partial(id);
-        v.extend(pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai)))).map(|(si, ai, a)| {
-            let mut a = *a;
-            if let Some(sp) = pd.subpaths.get(si) {
-                let (inside, outside) = cx.selection.handle_sides(id, si, ai, sp);
-                if !inside {
-                    a.h_in = a.p;
-                }
-                if !outside {
-                    a.h_out = a.p;
-                }
-            }
-            (id, si, ai, a)
-        }));
-    }
-    if !cx.handles_multiple && v.len() > 1 {
-        v.clear();
+    for &id in &selection.objects {
+        let Some(pd) = drawn::drawn_part(doc, id, handle_path) else { continue };
+        let shown = selection.partial(id);
+        // The picked anchors are looked up, so that a few of a long path do not take a pass over all of it.
+        let every = shown.is_none().then(|| pd.anchors()).into_iter().flatten();
+        let named = shown.into_iter().flatten().filter_map(|&(si, ai)| Some((si, ai, pd.subpaths.get(si)?.anchors.get(ai)?)));
+        let picked = every.chain(named);
+        // One past the limit is enough to know that there are too many.
+        v.extend(picked.take(MAX_MARKED_ANCHORS + 1 - v.len()).map(|(si, ai, a)| (id, si, ai, *a)));
+        if v.len() > MAX_MARKED_ANCHORS {
+            return vec![];
+        }
     }
     v
+}
+
+/// The anchors whose direction handles show, and drag, with the tools that edit anchors
+/// ([`crate::catalog::edits_anchors`]), a handle that does not show drawn back into its anchor. A
+/// selected segment shows the two handles that shape it. A direct-selected anchor shows its own and
+/// the facing ones of the anchors next to it, and a path selected as a whole shows all of them.
+/// Selection & Anchor Display → Show handles when multiple anchors are selected off, only the
+/// segments' show while several points are selected ([`several_points_selected`]).
+fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+    handles_shown(cx.doc, cx.selection, cx.handles_multiple || !several_points_selected(cx.doc, cx.selection))
+}
+
+/// The anchors of [`handle_anchors`], as (object, subpath, anchor, the anchor as drawn); `of_anchors`
+/// is whether selected anchors show their handles, and not only selected segments. None when there
+/// are more than [`MAX_MARKED_ANCHORS`].
+pub fn handles_shown(doc: &Document, selection: &Selection, of_anchors: bool) -> Vec<(NodeId, usize, usize, Anchor)> {
+    let mut v = vec![];
+    for &id in &selection.objects {
+        if !of_anchors && !selection.segments.contains_key(&id) {
+            continue;
+        }
+        let Some(pd) = drawn::drawn_part(doc, id, handle_path) else { continue };
+        // The anchors near what is picked are looked up, so that a few of a long path do not take a pass over all of it.
+        let near = near_picked(selection, id, &pd);
+        let every = near.is_none().then(|| pd.anchors()).into_iter().flatten();
+        let named = near.iter().flatten().filter_map(|&(si, ai)| Some((si, ai, pd.subpaths.get(si)?.anchors.get(ai)?)));
+        for (si, ai, a) in every.chain(named) {
+            let Some(sp) = pd.subpaths.get(si) else { continue };
+            let (inside, outside) = shown_sides(selection, id, si, ai, sp, of_anchors);
+            if !inside && !outside {
+                continue;
+            }
+            let mut a = *a;
+            if !inside {
+                a.h_in = a.p;
+            }
+            if !outside {
+                a.h_out = a.p;
+            }
+            v.push((id, si, ai, a));
+            if v.len() > MAX_MARKED_ANCHORS {
+                return vec![];
+            }
+        }
+    }
+    v
+}
+
+/// The anchors of `pd`, the path of selected object `id`, that can show a handle ([`shown_sides`]): the ends of its
+/// selected segments, or its direct-selected anchors and the ones next to them. `None` for a path selected as a whole.
+fn near_picked(selection: &Selection, id: NodeId, pd: &PathData) -> Option<BTreeSet<AnchorRef>> {
+    let segments = selection.segments.get(&id);
+    if segments.is_none() && selection.partial(id).is_none() {
+        return None;
+    }
+    let count = |si: usize| pd.subpaths.get(si).map_or(0, |sp| sp.anchors.len());
+    let mut near = BTreeSet::new();
+    let mut add = |si: usize, ai: usize, before: bool| {
+        let n = count(si);
+        if ai < n {
+            near.extend([(si, ai), (si, (ai + 1) % n)]);
+            if before {
+                near.insert((si, (ai + n - 1) % n));
+            }
+        }
+    };
+    match segments {
+        Some(segments) => segments.iter().for_each(|&(si, seg)| add(si, seg, false)),
+        None => selection.partial(id).into_iter().flatten().for_each(|&(si, ai)| add(si, ai, true)),
+    }
+    Some(near)
+}
+
+/// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si` of selected object `id`,
+/// show, by the rule of [`handle_anchors`]; `of_anchors` is whether selected anchors show theirs.
+fn shown_sides(selection: &Selection, id: NodeId, si: usize, ai: usize, sp: &craft_geom::SubPath, of_anchors: bool) -> (bool, bool) {
+    if selection.segments.contains_key(&id) {
+        return selection.handle_sides(id, si, ai, sp);
+    }
+    if !of_anchors {
+        return (false, false);
+    }
+    selection.partial(id).map_or((true, true), |picked| sides_beside(picked, si, ai, sp))
+}
+
+/// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si`, show for the `picked`
+/// anchors: both of a picked one, and the one that faces a picked anchor next to it.
+fn sides_beside(picked: &BTreeSet<AnchorRef>, si: usize, ai: usize, sp: &craft_geom::SubPath) -> (bool, bool) {
+    if picked.contains(&(si, ai)) {
+        return (true, true);
+    }
+    let n = sp.anchors.len();
+    let before = sp.has_segment(ai, false) && picked.contains(&(si, (ai + n - 1) % n));
+    let after = sp.has_segment(ai, true) && picked.contains(&(si, (ai + 1) % n));
+    (before, after)
+}
+
+/// Whether more than one point is selected on the paths whose direction handles show, type on a
+/// path's included: a selected segment, two direct-selected anchors, or a path of several anchors
+/// selected as a whole. Type on a path selected on its own counts as one point, as a press on one
+/// of its anchors selects all of them. The canvas and the tools read it for Selection & Anchor
+/// Display → Show handles when multiple anchors are selected. Direction Handles makes selected
+/// anchors show their handles unless there is a segment selection.
+pub fn several_points_selected(doc: &vectorcraft_doc::Document, selection: &Selection) -> bool {
+    if selection.segments.values().any(|segments| !segments.is_empty()) {
+        return true;
+    }
+    if selection.direction_handles {
+        return false;
+    }
+    if let [id] = selection.objects[..]
+        && doc.node(id).is_some_and(is_path_type)
+    {
+        return false;
+    }
+    let mut points = 0;
+    selection.objects.iter().any(|&id| {
+        let path = match doc.node(id).map(|n| (n, &n.kind)) {
+            Some((_, NodeKind::Path { path, .. })) => path,
+            Some((n, NodeKind::Text(t))) if is_path_type(n) => match &t.kind {
+                vectorcraft_doc::TextKind::OnPath { path, .. } => path,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let exists = |&&(si, ai): &&AnchorRef| path.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len());
+        points += match selection.partial(id) {
+            Some(picked) => picked.iter().filter(exists).take(2).count(),
+            None => path.anchors().take(2).count(),
+        };
+        points > 1
+    })
+}
+
+/// Draw the direction handles of the anchor being shaped, on a path or type on a path, that do not
+/// show for the selection ([`handle_anchors`]): while several points are selected, or when the path
+/// is not selected itself, as inside a selected compound path. Blend spines have their own overlays.
+pub(crate) fn show_shaped_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, si: usize, ai: usize) {
+    let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { return };
+    let Some(sp) = pd.subpaths.get(si) else { return };
+    let Some(a) = sp.anchors.get(ai) else { return };
+    let (show_in, show_out) = if cx.selection.contains(id) {
+        shown_sides(cx.selection, id, si, ai, sp, cx.handles_multiple || !several_points_selected(cx.doc, cx.selection))
+    } else {
+        (false, false)
+    };
+    let color = cx.doc.layer_color(id);
+    for (h, shown) in [(a.h_in, show_in), (a.h_out, show_out)] {
+        if !shown && h.distance(a.p) > 1e-6 {
+            out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
+            out.push(Overlay::Handle { p: h, color });
+        }
+    }
 }
 
 /// The path whose direction handles Direct Selection shows and drags on `n` once it is selected:
@@ -1431,6 +1615,7 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
 /// subpath, anchor, is_out). The canvas paints the anchors of the selected objects over the
 /// handle ends, so an end with one of those anchors that [`hit_anchor`] picks no farther from
 /// `p` is left to the anchor; a press nearer to the end than to that anchor still takes the end.
+/// Anchors that the canvas does not mark leave the end to the press ([`shown_path_anchors`]).
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
     hit_handle_over(cx, p, tol, || picked_anchor_owners(cx))
 }
@@ -1459,14 +1644,32 @@ pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl
     (!selected_anchor_within(cx, p, d, owners())).then_some(handle)
 }
 
-/// Whether an anchor of one of `owners` that is selected (a member of a selected group included)
-/// and that no clipping mask hides lies no farther than `d` from `p`.
+/// The anchors of paths that the canvas marks when the selection has too many points for it to mark
+/// them all ([`marked_anchors`] and [`handle_anchors`], as (path, subpath, anchor)). None when it
+/// marks every anchor.
+fn shown_path_anchors(cx: &ToolContext) -> Option<HashSet<(NodeId, usize, usize)>> {
+    let hides = marks::ViewHides { templates: cx.hide_templates, guides: !cx.guides_visible };
+    let selected = cx.selection.objects.iter().filter_map(|&id| cx.doc.node(id));
+    marks::over_limit(selected, |_| 0, hides, MAX_MARKED_ANCHORS).then(|| {
+        let marked = marked_anchors(cx.doc, cx.selection).into_iter().chain(handle_anchors(cx));
+        marked.map(|(id, si, ai, _)| (id, si, ai)).collect()
+    })
+}
+
+/// Whether an anchor of one of `owners` that is selected (a member of a selected group included),
+/// that the canvas or the tool marks ([`shown_path_anchors`]) and that no clipping mask hides lies
+/// no farther than `d` from `p`.
 fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>) -> bool {
     let selected = in_selection_all(cx);
     let masks = Masks::new(cx);
+    // Counted only once an anchor lies within reach.
+    let shown = LazyCell::new(|| shown_path_anchors(cx));
     owners.into_iter().filter(|id| selected.contains(id)).any(|id| {
         let shows = masks.show(id);
-        drawn_editable_path(cx, id).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d && shows(a.p)))
+        // The tools mark the anchors of type themselves, however many points are selected.
+        let by_tool = !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }));
+        let marked = |si, ai| by_tool || (*shown).as_ref().is_none_or(|set| set.contains(&(id, si, ai)));
+        drawn_editable_path(cx, id).is_some_and(|pd| pd.anchors().any(|(si, ai, a)| a.p.distance(p) <= d && shows(a.p) && marked(si, ai)))
     })
 }
 
@@ -2037,7 +2240,8 @@ impl Tool for DirectSelectionTool {
     /// goes back and the tool waits for the next press (#1743).
     /// With Group Selection, E during a marquee drag makes the marquee select only the objects
     /// entirely inside it, whole, and E pressed again makes it select what it selects by default.
-    /// The arrow keys nudge picked mesh points and selected frame anchors of area type.
+    /// The arrow keys nudge picked mesh points, selected frame anchors of area type and the picked
+    /// points of a blend's spine while only that blend is selected.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
         let cx = &self.context(cx);
         // Up and Down while a corner widget is pressed: the corners' kind (#2898).
@@ -2053,6 +2257,14 @@ impl Tool for DirectSelectionTool {
             // The guides keep to the page's axes, as `object.nudge` moves them.
             let guides = ToolContext { constrain_angle: 0.0, ..*cx }.arrow_nudge(key, mods).unwrap_or(d);
             return vec![Action::Exec("text.reshapeArea".into(), picked_frame_params(cx, &items, d, guides)), Action::Notify(FRAME_PICKED.into())];
+        }
+        if let Some((id, params)) = self.spine_nudge(cx, key, mods) {
+            self.hover = None;
+            self.spine_pin = None;
+            self.remember_spine_pin(cx, id, true);
+            let mut out = vec![Action::Exec("object.blend.spine.moveAnchor".into(), params)];
+            out.extend(self.spine_pin_notification());
+            return out;
         }
         if self.claims_letter(key)
             && let State::Marquee { enclosed, .. } = &mut self.state
@@ -2096,11 +2308,16 @@ impl Tool for DirectSelectionTool {
         }
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
+        self.claims_key_with(cx, key, Mods::default())
+    }
+    /// Alt with an arrow key copies the selection, so picked spine points leave it to the window.
+    fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> bool {
         let cx = &self.context(cx);
         (matches!(self.state, State::Corner(_)) && matches!(key, ToolKey::Up | ToolKey::Down))
             || self.claims_letter(key)
             || self.mesh_nudge(cx, key, Mods::default()).is_some()
             || self.frame_nudge(cx, key, Mods::default()).is_some()
+            || self.spine_nudge(cx, key, mods).is_some()
             || (key == ToolKey::Escape
                 && (cx.selection.key_anchor.is_some() || !matches!(self.state, State::Idle) || !self.picked_handles(cx).is_empty()))
     }
@@ -2210,7 +2427,7 @@ impl Tool for DirectSelectionTool {
                     && let Some((out, origin)) = hit_spine_handle(cx, sel, p, point)
                 {
                     self.state = State::SpineHandle { id: sel.0, anchor: sel.1, out, origin };
-                    self.remember_spine_pin(cx, sel.0);
+                    self.remember_spine_pin(cx, sel.0, false);
                     return vec![Action::Begin("Reshape Spine".into())];
                 }
                 let held = self.spine.take().filter(|(id, _)| cx.selection.contains(*id));
@@ -2362,17 +2579,10 @@ impl Tool for DirectSelectionTool {
                     }
                     out.push(Action::Begin("Reshape Spine".into()));
                     self.state = State::SpinePoint { id, anchor, from, start, began: true };
-                    self.remember_spine_pin(cx, id);
+                    self.remember_spine_pin(cx, id, true);
                 }
                 let q = from + move_delta(start, p, ev.mods.shift, cx.constrain_angle);
-                let mut params = json!({"id": id.0, "anchor": anchor, "x": q.x, "y": q.y});
-                let spine = spine_path(cx, id);
-                let count = spine.as_ref().and_then(|sp| sp.subpaths.first()).map_or(0, |sp| sp.anchors.len());
-                let with: Vec<usize> = self.spine_more.iter().copied().filter(|a| *a < count).collect();
-                if !with.is_empty() {
-                    params["with"] = json!(with);
-                }
-                out.push(Action::Preview("object.blend.spine.moveAnchor".into(), params));
+                out.push(Action::Preview("object.blend.spine.moveAnchor".into(), self.move_spine_params(cx, id, anchor, q)));
                 out
             }
             (PointerKind::Drag, State::SpineSegment { id, seg, t, start, began }) => {
@@ -2383,7 +2593,7 @@ impl Tool for DirectSelectionTool {
                     }
                     out.push(Action::Begin("Reshape Spine".into()));
                     self.state = State::SpineSegment { id, seg, t, start, began: true };
-                    self.remember_spine_pin(cx, id);
+                    self.remember_spine_pin(cx, id, false);
                 }
                 let d = p - start;
                 out.push(Action::Preview(
@@ -3014,14 +3224,15 @@ impl DirectSelectionTool {
         self.spine_pin.as_ref().map(|_| Action::Notify("blendSpinePinned".into()))
     }
 
-    /// Remember how pinning changes the picked spine points for this gesture.
-    fn remember_spine_pin(&mut self, cx: &ToolContext, id: NodeId) {
+    /// Remember how pinning changes the picked spine points for this gesture or arrow key.
+    /// `moves_points`: it moves the picked points, and not a handle or a segment's curve.
+    fn remember_spine_pin(&mut self, cx: &ToolContext, id: NodeId, moves_points: bool) {
         if self.spine.is_some_and(|(held, _)| held == id)
             && let Some(NodeKind::Blend { children, spec }) = cx.doc.node(id).map(|n| &n.kind)
             && let Some(edit) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec)
             && edit.path.subpaths.first().is_some_and(|pinned| pinned.anchors.len() != edit.displayed.anchors.len())
         {
-            self.spine_pin = Some(SpinePin { id, edit, moves_points: matches!(self.state, State::SpinePoint { .. }) });
+            self.spine_pin = Some(SpinePin { id, edit, moves_points });
         }
     }
 
@@ -3526,7 +3737,7 @@ impl DirectSelectionTool {
             if drag.space {
                 // Resume at the accepted handle even when it was snapped away from the pointer.
                 drag.offset = drag.handle - drag.last;
-                self.handle_snap = HandleSnap::default();
+                self.handle_snap.reset_at(drag.translated.then_some(drag.at));
                 self.snapped = false;
                 self.guides.clear();
             }

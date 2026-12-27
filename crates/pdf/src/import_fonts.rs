@@ -200,8 +200,10 @@ impl FileFontGlyphs {
     }
 
     /// The fonts built from gathered glyphs, stored under their content keys. Only text that
-    /// actually references one admits a runtime face, before it is respaced.
-    pub fn keep(self, images: &mut HashMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+    /// actually references one admits a runtime face, before it is respaced. Each font has a PostScript
+    /// name of its own, so that a PDF saved with them opens with as many.
+    pub fn keep(mut self, images: &mut HashMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+        vectorcraft_text::separate_file_font_names(self.fonts.iter_mut().map(|f| &mut f.info));
         let mut kept = HashMap::new();
         for f in self.fonts {
             let Some(bytes) = build_merged_file_font(&f.info, &f.others, &f.glyphs, &f.ligatures) else { continue };
@@ -292,6 +294,41 @@ mod tests {
             assert_eq!(face.postscript_name(), "F-Regular");
             assert_eq!(face.merged_postscript_names(), want);
             assert_eq!("abc".chars().filter(|c| face.covers(*c)).collect::<String>(), "abc");
+        }
+    }
+
+    /// Fonts without a PostScript name keep names that no other font of the file has, also where their
+    /// families and styles or the file's name for another font spell the same, and those that spell
+    /// apart keep a readable one. Read again, the names give as many fonts.
+    #[test]
+    fn fonts_without_a_name_share_none_with_another_font_of_the_file() {
+        use kurbo::Shape;
+        for (fonts, readable) in [
+            ([("Nova Text", "Regular", ""), ("NovaText", "Regular", "NovaText-Regular")], 1),
+            ([("A-B", "C", ""), ("A", "B-C", "")], 1),
+            ([("Nova Text", "Regular", ""), ("NovaText", "Regular", "")], 1),
+            ([("Nova Text", "Regular", ""), ("Nova Text", "Bold", "")], 2),
+        ] {
+            let mut g = FileFontGlyphs::default();
+            for (family, style, postscript) in fonts {
+                let font = g.font(family, style, || FileFontInfo {
+                    family: family.into(),
+                    style: style.into(),
+                    postscript: postscript.into(),
+                    ..Default::default()
+                });
+                g.add(font, FileGlyph { ch: 'a', outline: kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1), advance: 500.0 });
+            }
+            let mut images = HashMap::new();
+            let kept = g.keep(&mut images);
+            let names = fonts.map(|(family, style, _)| {
+                let key = &kept[&(family.to_string(), style.to_string())];
+                vectorcraft_text::FontDb::with_font_dirs(vec![]).keep_file_font(&images[key]).unwrap().postscript_name()
+            });
+            let families = crate::import_text::Families::of(&[]);
+            let [a, b] = names.each_ref().map(|name| families.resolve(name, None, false));
+            assert!((&a.0, &a.1) != (&b.0, &b.1), "{names:?}");
+            assert_eq!(names.iter().filter(|name| !name.starts_with("Font")).count(), readable, "{names:?}");
         }
     }
 
