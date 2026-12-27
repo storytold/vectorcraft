@@ -18510,6 +18510,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
   single path, image, mesh or placed file, a live blend (its keys, #6618) or a repeat (its source art, #5054) (not type,
   envelopes or symbol instances); off, it no longer does.
+- `showClippedArtInIsolation` (General › Show Clipped Art in Isolation Mode, off by default; the desktop and web apps):
+  on, while a clip group, a clipping layer or an object in one is isolated, the canvas shows the isolated art outside the
+  clipping paths at half opacity over the page, and outlines those paths in the layer's color. Off, that art stays
+  hidden. On or off, the selection tools click it there. Art in a live object, a compound shape or an Image Trace
+  object, or in a group or layer with an effect other than a shadow, glow, feather or Gaussian blur, stays hidden. Outline
+  mode, which hides none of the art, exports and print do not change.
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
   outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup

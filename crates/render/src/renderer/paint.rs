@@ -865,7 +865,7 @@ pub(crate) const CROP_ELEMENTS: usize = 1024;
 const CUT_TOLERANCE: f64 = 0.05;
 
 /// The clipping tolerance in document units, based on the view's largest stretch.
-fn cut_tolerance(f: &Frame) -> f64 {
+pub(super) fn cut_tolerance(f: &Frame) -> f64 {
     let [a, b, c, d, _, _] = f.view.as_coeffs();
     // The largest singular value of the linear part.
     let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;

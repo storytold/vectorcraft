@@ -84,6 +84,13 @@ pub(super) fn changed_pixels(
     if opts.mask_view.is_some() {
         return None;
     }
+    // The art shown outside a clipping path reaches past the bounds of its clip group, which the
+    // changes are measured by.
+    if (!std::ptr::eq(std::sync::Arc::as_ptr(shown), doc) || shown_key.placed != key.placed)
+        && (opts.shows_clipped_art(shown) || opts.shows_clipped_art(doc))
+    {
+        return None;
+    }
     let (interacting, dragging) = if starting { (shown_key.interacting, shown_key.dragging) } else { (key.interacting, key.dragging) };
     let same_view = *shown_key == CacheKey { revision: shown_key.revision, placed: shown_key.placed, interacting, dragging, ..key.clone() };
     // A frame waiting to render whole (copied pixels, stacks left for later or an image without its
@@ -1275,6 +1282,7 @@ pub(super) fn cache_key(
         pixel,
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
+        clipped_art: st.isolation.is_some() && app.session.prefs.show_clipped_art_in_isolation,
         // Appearance of Black › On Screen: Display All Blacks as Rich Black.
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
@@ -1610,6 +1618,9 @@ pub(super) fn frame_options(
         smooth_shrunk_images: key.pixel.is_none(),
         // Isolation mode: the art around the isolated group or layer is dimmed (#833).
         isolated: key.isolated.map(vectorcraft_doc::NodeId),
+        // General › Show Clipped Art in Isolation Mode.
+        clipped_art_in_isolation: key.clipped_art,
+        clipped_art_outlines: key.clipped_art,
         // Images far smaller on screen than they are sample their mip levels (#1244).
         image_mips: true,
         // An image whose pixels can't be decoded shows as a crossed box, and the status message
@@ -1644,7 +1655,8 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let (w, h) = frame_size(view.rect.size(), ppp);
     let smooth = smooth_images(&app.session.prefs, pixel.is_some());
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, [0; 3], 0));
-    let opts = frame_options(app, &key, st.shown_mask(), smooth);
+    let mut opts = frame_options(app, &key, st.shown_mask(), smooth);
+    opts.clipped_art_outlines = false;
     let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
     let point = matrix * at;
     if !Rect::new(0.0, 0.0, f64::from(w), f64::from(h)).contains(point) {

@@ -716,7 +716,7 @@ impl Renderer {
 
     /// The region that the clipping path `a` of a clip group clips to in frame `f`: its type clips
     /// where the frame draws it.
-    fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+    pub(super) fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         self.clip_on_grid(f.doc, a, (f.opts.anti_alias == AntiAlias::Type).then_some((f.view, AntiAlias::Type)))
     }
 

@@ -11,6 +11,7 @@ mod blend;
 mod changed;
 mod charstroke;
 mod clip;
+mod clipped_art;
 mod cmykblend;
 mod colorize;
 mod colrglyphs;

@@ -59,6 +59,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "trimInnerStrokeLobes",
                     "transformAgainFollowsHistory",
                     "doubleClickToIsolate",
+                    "showClippedArtInIsolation",
                     "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",
                     "openPathfinderOptions",

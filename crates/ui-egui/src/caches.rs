@@ -686,6 +686,9 @@ pub struct CacheKey {
     pub smooth_images: bool,
     /// Isolation mode's group or layer ([`vectorcraft_render::RenderOptions::isolated`]).
     pub isolated: Option<u64>,
+    /// General › Show Clipped Art in Isolation Mode, while something is isolated
+    /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
+    pub clipped_art: bool,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,
