@@ -432,14 +432,14 @@ pub(crate) fn given_file(app: &mut VectorcraftApp, p: &Value) -> Option<GivenFil
 
 /// The bytes of the file at `path` that a place asks about before it starts, and the file's stamp from
 /// just before they were read: those of [`Placing::bytes_next`] when it holds that file, else read
-/// through the app's services. `None` when the file can't be read.
-pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Option<(Arc<Vec<u8>>, Option<SourceStamp>)> {
+/// through the app's services.
+pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u8>>, Option<SourceStamp>), String> {
     if let Some(file) = app.placing.bytes_next.as_ref().filter(|file| file.path == path) {
-        return Some((Arc::clone(&file.bytes), file.stamp));
+        return Ok((Arc::clone(&file.bytes), file.stamp));
     }
-    let read = app.services.read.as_ref()?;
+    let read = app.services.read.as_ref().ok_or("no file reader")?;
     let stamp = SourceFile::stamp_of(path);
-    Some((fileio::share_file(read(path).ok()?), stamp))
+    Ok((fileio::share_file(read(path)?), stamp))
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off

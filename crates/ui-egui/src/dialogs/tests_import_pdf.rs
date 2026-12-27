@@ -329,7 +329,8 @@ fn a_password_protected_pdf_asks_for_its_password() {
     io::open_bytes(&mut app, "locked.pdf", &bytes, None).unwrap();
     assert_eq!(field(&app, "__locked"), true);
     set(&mut app, "password", json!("nope"));
-    confirm(&mut app).unwrap();
+    let refusal = confirm(&mut app).unwrap_err();
+    assert!(refusal.contains("password is wrong"), "{refusal}");
     assert_eq!(field(&app, "__locked"), true, "a wrong password leaves it locked");
     assert!(is_open(&app));
     assert_eq!(app.session.documents().len(), 1, "nothing opened");
@@ -989,28 +990,90 @@ fn ok_shows_the_converted_pdf_tab_for_its_new_path() {
     assert_eq!(link_statuses(&mut app).len(), 1);
 }
 
-/// Links set for a file whose pages can't be linked leave the tab converted from it as the one to show.
+/// Links set for a file whose pages can't be linked, or that has none, leave the tab converted from it as the
+/// one to show.
 #[test]
 fn ok_shows_the_converted_tab_of_a_file_that_opens_without_the_links_set() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-unlinked-tab");
-    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    let read = dir.join("read.pdf").to_string_lossy().into_owned();
     std::fs::write(&read, pages_to_width(200.0)).unwrap();
-    // It opens as the art of its editing data, which holds every page.
-    write_dated(&other, &two_pages(true, None), 1_700_000_000);
+    // The first opens as the art of its editing data, which holds every page.
+    for (name, bytes) in [("other.ai", two_pages(true, None)), ("other.png", crate::testing::clipboard::blue_png())] {
+        let other = dir.join(name).to_string_lossy().into_owned();
+        write_dated(&other, &bytes, 1_700_000_000);
+        let mut app = app_with_files();
+        io::open_path(&mut app, &other).unwrap();
+        let converted = app.session.active().unwrap();
+        assert_eq!(converted.converted_from().unwrap().path, other);
+        let uid = converted.uid;
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        let documents = app.session.documents().len();
+        io::open_path(&mut app, &read).unwrap();
+        set(&mut app, "linkPages", json!(true));
+        set(&mut app, "path", json!(other));
+        confirm(&mut app).unwrap();
+        crate::opening::poll(&mut app);
+        assert_eq!(app.session.documents().len(), documents, "{name}");
+        assert_eq!(app.session.active().unwrap().uid, uid, "{name}");
+    }
+}
+
+/// A locked place's pages stay within the read root of the request that set `path`, once a person has unlocked
+/// that file: a link that leads outside it by then is refused, and one that stays inside is placed.
+#[cfg(unix)]
+#[test]
+fn an_unlocked_place_keeps_the_root_its_path_was_set_in() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-unlocked-scope");
+    let [read, link] = ["read.pdf", "in/linked.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    for name in ["in/a.pdf", "outside.pdf"] {
+        std::fs::write(dir.join(name), other_locked_pages()).unwrap();
+    }
+    let lead_to = |name: &str| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.join(name), &link).unwrap();
+    };
+    let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap().unwrap();
+    for (leads_to, taken) in [("outside.pdf", false), ("in/a.pdf", true)] {
+        lead_to("in/a.pdf");
+        let mut app = app_with_files();
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+        confine(Some(&roots), || set(&mut app, "path", json!(link)));
+        set(&mut app, "password", json!("second"));
+        confirm(&mut app).unwrap();
+        assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(3)));
+        lead_to(leads_to);
+        let r = confirm(&mut app);
+        assert_eq!(is_open(&app), !taken, "leads to {leads_to}: {r:?}");
+        match r {
+            Ok(()) => assert!(taken),
+            Err(e) => assert!(!taken && e.contains("outside the read root"), "{e}"),
+        }
+    }
+}
+
+/// A path set after a file was unlocked is read in the scope it was set in, not in that of the unlocked file.
+#[test]
+fn a_path_set_after_unlocking_is_read_in_its_own_scope() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-second-scope");
+    let read = dir.join("read.pdf").to_string_lossy().into_owned();
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
     let mut app = app_with_files();
-    io::open_path(&mut app, &other).unwrap();
-    let converted = app.session.active().unwrap();
-    assert_eq!(converted.converted_from().unwrap().path, other);
-    let uid = converted.uid;
-    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
-    let documents = app.session.documents().len();
-    io::open_path(&mut app, &read).unwrap();
-    set(&mut app, "linkPages", json!(true));
-    set(&mut app, "path", json!(other));
-    confirm(&mut app).unwrap();
-    crate::opening::poll(&mut app);
-    assert_eq!(app.session.documents().len(), documents);
-    assert_eq!(app.session.active().unwrap().uid, uid);
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+    set(&mut app, "password", json!("second"));
+    for (folder, bytes, placed) in [("one", other_locked_pages(), false), ("two", pages_to_width(300.0), true)] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        let path = dir.join(folder).join("a.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        let roots = AutomationRoots::new(&[&dir.join(folder)], &[]).unwrap();
+        confine(roots.as_ref(), || set(&mut app, "path", json!(path.to_string_lossy())));
+        confirm(&mut app).unwrap();
+        assert_eq!(is_open(&app), !placed, "{folder}");
+        assert_eq!(app.session.doc().unwrap().selection.objects.is_empty(), !placed, "{folder}");
+    }
 }
 
 /// The password given with a new `path` is the new file's: the locked file the dialog read need not take
@@ -1041,23 +1104,241 @@ fn ok_opens_a_locked_file_its_path_was_set_to_with_the_password_given() {
     crate::opening::tests::with_threads(|| open(true));
 }
 
+/// Three pages, the last 700 pt wide, that open with the password `second`.
+fn other_locked_pages() -> Vec<u8> {
+    let page = |width: f64| PdfPage::new(width, 100.0, "0 g 0 0 20 20 re f");
+    pdf(&[page(120.0), page(240.0), page(700.0)], Some("second"))
+}
+
+/// A place whose locked dialog has its `path` set to another file asks for that file's password, then shows its
+/// pages and places the one picked, as it was when it was unlocked.
 #[test]
-fn placing_a_locked_pdf_with_a_changed_path_shows_pages_after_unlocking() {
+fn placing_a_locked_pdf_with_a_changed_path_unlocks_the_file_set() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-locked");
     let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
-    std::fs::write(&read, two_pages(false, Some("pw"))).unwrap();
-    let pages = [PdfPage::new(120.0, 100.0, "0 g 0 0 20 20 re f"), PdfPage::new(240.0, 100.0, "0 g 0 0 30 30 re f")];
-    std::fs::write(&other, pdf(&pages, Some("pw"))).unwrap();
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, other_locked_pages()).unwrap();
     let mut app = app_with_files();
     crate::place::run_for_user(&mut app, &json!({"path": read, "link": false, "showImportOptions": true})).unwrap();
     assert_eq!(field(&app, "__locked"), json!(true));
     set(&mut app, "path", json!(other));
-    set(&mut app, "password", json!("pw"));
+    set(&mut app, "password", json!("first"));
+    let refusal = confirm(&mut app).unwrap_err();
+    assert!(refusal.contains("password is wrong"), "{refusal}");
+    assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(true), json!(0)));
+    set(&mut app, "password", json!("second"));
+    let (ctx, id) = (ctx(&app), dialog_id(&app).unwrap());
+    app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+    assert!(try_set(&app, "cropTo", json!("bounding")).is_err(), "no value changes while OK waits");
     confirm(&mut app).unwrap();
+    assert_eq!(field(&app, "cropTo"), json!("crop"));
+    assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(3)));
+    assert_eq!((field(&app, "name"), field(&app, "path")), (json!(other), json!(other)));
+    assert!(app.session.active().unwrap().selection.objects.is_empty(), "nothing is placed yet");
+    set(&mut app, "page", json!(3));
+    std::fs::write(&other, pages_to_width(400.0)).unwrap();
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(placed_width(&mut app), 700.0);
+}
+
+/// With Show Import Options off, the first page of the file `path` was set to is placed once its password is given.
+#[test]
+fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-password-only");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, other_locked_pages()).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false, "showImportOptions": false})).unwrap();
+    assert_eq!(field(&app, "__passwordOnly"), json!(true));
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("second"));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(placed_width(&mut app), 120.0);
+}
+
+/// A file without a password that a locked place's `path` was set to shows its pages, and its page stays linked: the
+/// password typed is not used.
+#[test]
+fn a_locked_place_set_to_a_file_without_a_password_places_it_linked() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-unlocked");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, pages_to_width(700.0)).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("first"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "pageCount"), field(&app, "password")), (json!(false), json!(2), json!("")));
+    set(&mut app, "page", json!(2));
+    confirm(&mut app).unwrap();
+    assert_eq!(placed_width(&mut app), 700.0);
+    let st = app.session.active().unwrap();
+    let placed = st.doc.node(st.selection.objects[0]).unwrap();
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+}
+
+fn locked_place_set_to_postscript_ai(dir: &vectorcraft_testkit::TempDir) -> VectorcraftApp {
+    let [read, other] = ["read.pdf", "legacy.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    let ps = b"%!PS-Adobe-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
+    std::fs::write(&other, ps).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    assert_eq!(field(&app, "__locked"), json!(true));
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("first"));
+    app
+}
+
+/// A PostScript `.ai` file has no pages to pick: a locked place whose `path` was set to one places it, linked, at once.
+#[test]
+fn a_locked_place_set_to_a_postscript_ai_places_it() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-postscript");
+    let mut app = locked_place_set_to_postscript_ai(&dir);
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    let st = app.session.active().unwrap();
+    let placed = st.doc.node(st.selection.objects[0]).unwrap();
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+}
+
+#[test]
+fn a_locked_place_set_to_a_postscript_ai_stays_locked_when_placement_is_refused() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-postscript-refused");
+    let mut app = locked_place_set_to_postscript_ai(&dir);
+    set(&mut app, "cropTo", json!("trim"));
+    let refusal = confirm(&mut app).unwrap_err();
+    assert!(refusal.contains("only PDF pages have art, trim, bleed and media boxes"), "{refusal}");
     assert!(is_open(&app));
-    assert_eq!(field(&app, "__locked"), json!(false));
-    assert_eq!(field(&app, "pageCount"), json!(2));
-    assert!(app.session.active().unwrap().selection.objects.is_empty());
+    assert_eq!(field(&app, "__locked"), json!(true));
+}
+
+/// A `path` a locked place can't use is refused and the file the dialog read stays: with its path back, its own
+/// password unlocks it without reading it again.
+#[test]
+fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-refused");
+    let [read, svg, txt, missing, damaged, notice] =
+        ["read.pdf", "art.svg", "art.txt", "missing.pdf", "damaged.ai", "notice.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>"#).unwrap();
+    std::fs::write(&txt, two_pages(false, None)).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+    std::fs::write(&damaged, b"%PDF-1.7\n").unwrap();
+    // The page is only a notice, and the editing data it stands for doesn't read.
+    let page = "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET";
+    std::fs::write(&notice, ai::ai(b"%AI12_CompressedData not zlib", page)).unwrap();
+    for (path, reason) in
+        [(&svg, Some("not a PDF")), (&txt, Some("not a PDF")), (&missing, None), (&damaged, None), (&notice, Some("its editing data can't be read"))]
+    {
+        set(&mut app, "path", json!(path));
+        set(&mut app, "password", json!("first"));
+        let refusal = confirm(&mut app).unwrap_err();
+        assert!(reason.is_none_or(|reason| refusal.contains(reason)), "{path}: {refusal}");
+        assert_eq!(field(&app, "__locked"), json!(true), "{path}");
+    }
+    std::fs::remove_file(&read).unwrap();
+    set(&mut app, "path", json!(read));
+    set(&mut app, "password", json!("first"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(2)));
+}
+
+/// One page with art is enough for a `.ai` a locked place's `path` was set to: the page beside a notice can be
+/// picked, although no page states a box for its art.
+#[test]
+fn a_locked_place_takes_a_file_with_a_notice_beside_a_page_of_art() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-notice");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    let page = |width: f64, content: &str| PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: "/PieceInfo << /Editor << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(width, 100.0, content)
+    };
+    let notice = page(100.0, "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET");
+    std::fs::write(&other, pdf(&[notice, page(300.0, "0 g 0 0 300 100 re f")], None)).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("first"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(2)));
+    set(&mut app, "page", json!(2));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app), "the page is placed");
+}
+
+/// A prefix read rejects other content even when the extension suggests PDF or AI.
+#[test]
+fn a_locked_place_reads_only_the_start_of_a_file_that_is_not_a_pdf() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-head");
+    let [read, other, svg, fake_pdf, fake_ai] =
+        ["read.pdf", "other.pdf", "art.svg", "fake.pdf", "fake.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, other_locked_pages()).unwrap();
+    std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>"#).unwrap();
+    for path in [&fake_pdf, &fake_ai] {
+        std::fs::write(path, [b'x'; 8192]).unwrap();
+    }
+    let mut app = app_with_files();
+    let whole = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let reads = std::rc::Rc::clone(&whole);
+    app.services.read = Some(Box::new(move |path: &str| {
+        reads.borrow_mut().push(path.to_string());
+        std::fs::read(path).map_err(|e| e.to_string())
+    }));
+    app.services.read_head = Some(Box::new(|path: &str, max: usize| {
+        let mut bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        bytes.truncate(max);
+        Ok(bytes)
+    }));
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+    whole.borrow_mut().clear();
+    for path in [&svg, &fake_pdf, &fake_ai] {
+        set(&mut app, "path", json!(path));
+        let refusal = confirm(&mut app).unwrap_err();
+        assert!(whole.borrow().is_empty(), "{path}: read the whole file");
+        assert!(refusal.contains("not a PDF"), "{path}: {refusal}");
+    }
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("second"));
+    confirm(&mut app).unwrap();
+    assert_eq!(field(&app, "pageCount"), json!(3));
+    assert_eq!(*whole.borrow(), [other]);
+}
+
+/// The Text choice of a locked place starts again for the file its `path` was set to: from the preference for a PDF,
+/// from Editable for a `.ai` file. One set in the dialog stays, also when it is the one shown.
+#[test]
+fn a_locked_place_starts_the_text_choice_of_the_file_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-text");
+    let [plain, ai] = ["plain.pdf", "art.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    for path in [&plain, &ai] {
+        std::fs::write(path, text_pdf(2, false, Some("pw"))).unwrap();
+    }
+    for (read, other, picked, expected) in [
+        (&ai, &plain, None, "outlines"),
+        (&plain, &ai, None, "text"),
+        (&plain, &ai, Some(["text", "outlines"]), "outlines"),
+        (&ai, &plain, Some(["text", "text"]), "text"),
+    ] {
+        let mut app = app_with_files();
+        set_pdf_text(&mut app, "outlines");
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+        for choice in picked.into_iter().flatten() {
+            set(&mut app, "textAs", json!(choice));
+        }
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("pw"));
+        confirm(&mut app).unwrap();
+        assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(false), json!(expected)), "{read} to {other}, picked {picked:?}");
+    }
 }
 
 /// A `path` that spells the file the dialog read another way is read when OK opens it, as any other path is.

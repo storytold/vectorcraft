@@ -383,13 +383,24 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// art of its own: `document.open`'s `linkPages` refuses the notice that a `.ai` or `.ait` saved without PDF
 /// compatibility shows instead ([`linked_pages`]). A page that may be that notice is imported to tell.
 pub fn pages_hold_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, pages: Option<&[usize]>) -> bool {
-    let options = LoadOptions::default();
-    let holds_art = |page: usize| !opened.may_be_placeholder(Some(&[page])) || opened_page_document(bytes, opened, page, &options).is_ok();
+    let holds_art = |page: usize| page_holds_art(bytes, opened, page);
     super::load::editing_only_attachment(opened).is_none()
         && match pages {
             Some(pages) => pages.iter().copied().all(holds_art),
             None => (0..opened.page_count()).all(holds_art),
         }
+}
+
+/// Whether a page of the PDF `bytes`, read as `opened`, holds art of its own ([`pages_hold_art`]).
+pub fn any_page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened) -> bool {
+    // The boxes of every page are looked at before any page is imported.
+    super::load::editing_only_attachment(opened).is_none()
+        && (!opened.may_be_placeholder(None) || (0..opened.page_count()).any(|page| page_holds_art(bytes, opened, page)))
+}
+
+/// Whether page `page` (0-based) shows art, as far as its boxes tell or else its import.
+fn page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize) -> bool {
+    !opened.may_be_placeholder(Some(&[page])) || opened_page_document(bytes, opened, page, &LoadOptions::default()).is_ok()
 }
 
 /// `document.open` with `linkPages`: the pages `o` picks of the PDF (or PDF-compatible `.ai` or

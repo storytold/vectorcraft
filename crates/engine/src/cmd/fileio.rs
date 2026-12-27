@@ -139,7 +139,7 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
+pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
 pub use psdcomps::{CompChoice as PsdCompChoice, LayerComp as PsdLayerComp, comps as psd_layer_comps};
 pub(crate) use psdlayers::import_active as psd_layers;

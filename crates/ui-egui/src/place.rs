@@ -248,17 +248,26 @@ fn place_file(app: &mut VectorcraftApp, p: &Value, mut read: Read) -> Result<Val
             read = Read::ForUser { dropped: true };
         }
     }
-    // The OK of import options a click of the place cursor asked for places within the roots the
-    // cursor was loaded in. A caller with roots of its own places within those.
-    let Some(token) = p.get(ASKED) else { return place_file_in(app, p, read) };
+    within_asked_roots(app, p, |app| place_file_in(app, p, read))
+}
+
+/// Runs `run` for the OK of the import options asked for with the params `p`. When a click of the
+/// place cursor asked for them ([`ASKED`]), it runs within the roots the cursor was loaded in, or
+/// within the caller's own when it has some; an error once that cursor is no longer loaded.
+pub(crate) fn within_asked_roots<T>(
+    app: &mut VectorcraftApp,
+    p: &Value,
+    run: impl FnOnce(&mut VectorcraftApp) -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(token) = p.get(ASKED) else { return run(app) };
     forget_older_queue(app);
     let Some(roots) = app.place.asked.as_ref().filter(|(t, _)| Some(*t) == token.as_u64()).map(|(_, r)| r.clone()) else {
         return Err("the place cursor that asked for these import options is no longer loaded".into());
     };
     if vectorcraft_engine::file_access::current().is_some() {
-        return place_file_in(app, p, read);
+        return run(app);
     }
-    vectorcraft_engine::file_access::confine(Some(&roots), || place_file_in(app, p, read))
+    vectorcraft_engine::file_access::confine(Some(&roots), || run(app))
 }
 
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
