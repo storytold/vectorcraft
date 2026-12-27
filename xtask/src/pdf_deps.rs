@@ -29,6 +29,13 @@ fn source(rev: &str) -> String {
 }
 
 pub fn run(root: &Path) -> Result<(), String> {
+    validate(&resolved(root)?)?;
+    println!("PDF and SVG: shared crate, patched backends and patched usvg match their pinned sources");
+    Ok(())
+}
+
+/// `cargo metadata` with every package that `Cargo.lock` resolves.
+pub fn resolved(root: &Path) -> Result<Value, String> {
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .current_dir(root)
         .args(["metadata", "--locked", "--format-version", "1"])
@@ -37,10 +44,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("cargo metadata: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    let metadata: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
-    validate(&metadata)?;
-    println!("PDF and SVG: shared crate, patched backends and patched usvg match their pinned sources");
-    Ok(())
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))
 }
 
 fn validate(metadata: &Value) -> Result<(), String> {
