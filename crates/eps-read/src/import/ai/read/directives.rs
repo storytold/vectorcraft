@@ -89,11 +89,16 @@ impl<'a> Reader<'a> {
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
                 self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.type_state.own_file |= creator.starts_with(b"VectorCraft ");
                 self.crops_are_artboards = super::document::crops_are_artboards(creator);
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
                 self.straight_previews = self.illustrator_creator;
+                return Ok(());
+            }
+            if let Some(v) = bytes.strip_prefix(b"%DocumentSuppliedResources:") {
+                self.type_state.own_file |= v.trim_ascii().strip_prefix(b"procset ") == Some(crate::legacy_ai::PROCSET.as_bytes());
                 return Ok(());
             }
             if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
@@ -1335,10 +1340,11 @@ impl<'a> Reader<'a> {
     /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs and the
     /// swatch names of gradient mesh points ([`Reader::take_back_budgets`] takes back what is left; only
     /// a kept definition commits its mesh link bytes), with the scale to compare the outlines at and the
-    /// patterns and spot inks kept from placed PDFs.
+    /// patterns and spot inks kept from placed PDFs, and whether VectorCraft wrote the file's type.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
+        sub.type_state.own_file = self.type_state.own_file;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;

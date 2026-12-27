@@ -2914,10 +2914,12 @@ fn insert_aki_is_warned_as_left_out_of_text() {
     assert!((spaced - plain - 20.0).abs() < 0.05, "{plain} {spaced}");
 }
 
-/// Standard Vertical Roman Alignment is written as `Tv` and Tate-chu-yoko in horizontal type as a
-/// Kumi block recorded for later use, `TY` (§15.3.4), each where it changes: the marks read back
-/// on the same characters, a block is closed before its text object ends, and type with neither
-/// mark has neither operator.
+/// Standard Vertical Roman Alignment is written as `TV` and Tate-chu-yoko in horizontal type as a
+/// Kumi block recorded for later use, `TY` (§15.3.4). A text object with the alignment mark on
+/// some characters also writes `1 TV` before characters without it that come first. The marks read
+/// back on the same characters, and a block closes before its text object ends. Type with neither
+/// mark has neither operator. A file with the mark as `1 Tv`, as VectorCraft wrote it before, still
+/// opens as horizontal type with the mark.
 #[test]
 fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     use vectorcraft_doc::{TextObject, TextRun};
@@ -2940,7 +2942,9 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
     let text = String::from_utf8(out.bytes.clone()).unwrap();
     assert_eq!((text.matches("1 TY\n").count(), text.matches("0 TY\n").count()), (2, 2), "{text}");
-    assert_eq!((text.matches("1 Tv\n").count(), text.matches("0 Tv\n").count()), (1, 1), "{text}");
+    assert_eq!((text.matches("0 TV\n").count(), text.matches("1 TV\n").count()), (1, 2), "{text}");
+    assert!(text.find("1 TV\n").unwrap() < text.find("(A) Tx\n").unwrap(), "{text}");
+    assert!(!text.contains(" Tv\n"), "{text}");
     // The last block ends before its text object does.
     assert!(text.contains("(34) Tx\n0 TY\nTO\n"), "{text}");
     let read = texts(&crate::import(&out.bytes).unwrap().document);
@@ -2956,15 +2960,21 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
         out
     };
     let s = |x: &str| x.to_string();
-    assert_eq!(
-        flags(&read[0].1),
-        [(s("A"), false, false), (s("12"), true, false), (s("b"), false, true), (s("c"), true, true), (s("34"), true, false)]
-    );
+    let marks = [(s("A"), false, false), (s("12"), true, false), (s("b"), false, true), (s("c"), true, true), (s("34"), true, false)];
+    assert_eq!(flags(&read[0].1), marks);
     assert_eq!(flags(&read[1].1), [(s("D"), false, false)]);
+    let before = text.replacen("1 TV\n", "", 1).replace("0 TV\n", "1 Tv\n").replace("1 TV\n", "0 Tv\n").replace("/TV {pop} bd", "/Tv {pop} bd");
+    // The procedure set's name in the header is enough to know such a file by.
+    let no_creator = before.replace("%%Creator: VectorCraft ", "%%Creator: other ");
+    assert_ne!(no_creator, before);
+    for file in [&before, &no_creator] {
+        let read = texts(&crate::import(file.as_bytes()).unwrap().document);
+        assert_eq!((flags(&read[0].1).as_slice(), read[0].1.vertical, read[1].1.vertical), (&marks[..], false, false));
+    }
 
     // Type with neither mark has neither operator.
     let text = String::from_utf8(write(&typed()).bytes).unwrap();
-    assert!(!text.contains(" Tv\n") && !text.contains(" TY\n"), "{text}");
+    assert!(!text.contains(" TV\n") && !text.contains(" TY\n"), "{text}");
 }
 
 /// A legacy `.ai` text path holds the path and where the type starts on it, and no Align to Path

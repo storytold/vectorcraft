@@ -145,8 +145,9 @@ pub(super) struct Writer<'a> {
     in_hidden: bool,
     /// The fonts type is set in.
     pub(super) fonts: Vec<Font>,
-    /// The Standard Vertical Roman Alignment the last `Tv` set (it lasts into later text objects).
-    roman: bool,
+    /// The Standard Vertical Roman Alignment set by the last `TV`. It lasts into later text objects.
+    /// `None` means no `TV` has been written yet.
+    roman: Option<bool>,
     /// The operand of the last `Tg` ([`bind_repeat`]), 0 before one (it lasts into later text objects).
     bound: u8,
     /// The paragraph settings the last operators set (they last into later text objects).
@@ -221,7 +222,7 @@ impl<'a> Writer<'a> {
             hidden_art: vec![],
             in_hidden: false,
             fonts: vec![],
-            roman: false,
+            roman: None,
             bound: 0,
             settings: ParaSettings::default(),
             language: 0,
@@ -1421,6 +1422,8 @@ impl<'a> Writer<'a> {
             self.line(&if sp.closed { op.to_string() } else { op.to_ascii_uppercase() });
         }
         self.line("TP");
+        // Empty runs never reach char_style. A run with a paragraph break does.
+        let needs_initial_roman = self.roman.is_none() && t.runs.iter().any(|run| run.style.standard_vertical_roman && !run.text.is_empty());
         let mut para = 0usize;
         let mut para_start = true;
         // The attributes of the paragraph written last: paragraphs may share them.
@@ -1442,7 +1445,7 @@ impl<'a> Writer<'a> {
                     self.paragraph(p, last.replace(p));
                     para_start = false;
                 }
-                self.char_style(&run.style, t.para_at(para), &font, run_japanese);
+                self.char_style(&run.style, t.para_at(para), &font, run_japanese, needs_initial_roman);
                 // Whether the font the last `Tf` set is the Japanese form.
                 let mut japanese = run_japanese;
                 // The space before a line's first character, kerning before it (§15.4.6.1).
@@ -1499,7 +1502,7 @@ impl<'a> Writer<'a> {
         {
             let p = t.para_at(para);
             self.paragraph(p, last);
-            self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)));
+            self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)), needs_initial_roman);
         }
         if self.kumi {
             self.line("0 TY");
@@ -1590,11 +1593,12 @@ impl<'a> Writer<'a> {
     }
 
     /// A run's character attributes and paint style: `Tr`, its fill and stroke, `Tf`, `Ts`, `Tz`,
-    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `Tv`, `TY` and
+    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `TV`, `TY` and
     /// `XL` where Standard Vertical Roman Alignment, Tate-chu-yoko or the language changes (a language
-    /// without a number is written as the default one). `japanese`: the font `font` ([`font_of`]) is
-    /// set in its Japanese form.
-    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool) {
+    /// without a number is written as the default one). A text object with the alignment mark on
+    /// some characters also writes `1 TV` before characters without it that come first.
+    /// When `japanese` is true, `font` ([`font_of`]) is set in its Japanese form.
+    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool, needs_initial_roman: bool) {
         let fill = !st.fill.is_none();
         let stroke = st.has_stroke();
         let render = match (fill, stroke) {
@@ -1625,9 +1629,10 @@ impl<'a> Writer<'a> {
         let leading = st.leading.unwrap_or_else(|| p.justification.auto_leading_for(st.size));
         ps::push_nums(&mut self.body, &[finite(leading, size * 1.2), finite(p.space_before, 0.0)]);
         self.line("Tl");
-        if st.standard_vertical_roman != self.roman {
-            self.roman = st.standard_vertical_roman;
-            self.line(if self.roman { "1 Tv" } else { "0 Tv" });
+        let roman = st.standard_vertical_roman;
+        if self.roman != Some(roman) && (roman || self.roman.is_some() || needs_initial_roman) {
+            self.roman = Some(roman);
+            self.line(if roman { "0 TV" } else { "1 TV" });
         }
         if st.tate_chu_yoko != self.kumi {
             self.kumi = st.tate_chu_yoko;
