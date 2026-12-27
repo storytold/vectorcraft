@@ -942,7 +942,22 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         let mut s = h.session.borrow_mut();
         let uid = s.active().map(|st| st.uid);
         if let Some(st) = uid.and_then(|uid| s.document_mut(uid)) {
-            st.selection.keep_direction_handles(before);
+            let selection = &mut st.selection;
+            if selection.objects == before.objects {
+                // `select.anchorsMany` selects a path as a whole when it is given all the anchors.
+                for (id, picked) in &before.anchors {
+                    let whole = !selection.anchors.contains_key(id)
+                        && st
+                            .doc
+                            .node(*id)
+                            .and_then(|n| n.path_data())
+                            .is_some_and(|p| p.anchors().map(|(p, k, _)| (p, k)).eq(picked.iter().copied()));
+                    if whole {
+                        selection.anchors.insert(*id, picked.clone());
+                    }
+                }
+            }
+            selection.keep_direction_handles(before);
         }
     }
     Ok(())
