@@ -2784,7 +2784,10 @@ fn type_row_split(appearance: &Appearance) -> (usize, usize) {
     (below.iter().rposition(raster).map_or(0, |i| i + 1), above.iter().position(raster).unwrap_or(above.len()))
 }
 
+/// Whether the outlines that the rows `under` and `over` of type `t` copy fit within the limit, and in
+/// the room for copies as `fits` finds it.
 fn type_row_outlines_fit(
+    fits: fn(usize) -> bool,
     t: &TextObject,
     db: &vectorcraft_text::FontDb,
     layout: &vectorcraft_text::TextLayout,
@@ -2801,7 +2804,7 @@ fn type_row_outlines_fit(
         .chain(bars.iter().map(|(_, bar)| bar.elements().len()))
         .fold(0, usize::saturating_add);
     let copied = elements.saturating_mul(pieces);
-    copied <= crate::distort::MAX_COPY_ANCHORS && vectorcraft_doc::live::copies_fit(copied)
+    copied <= crate::distort::MAX_COPY_ANCHORS && fits(copied)
 }
 
 /// Whether separating the type's painted rows fits within the copied outline limit.
@@ -2815,7 +2818,7 @@ pub fn type_row_split_fits(doc: &Document, n: &Node) -> bool {
     let t = doc.inline_resolved(t);
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, &t);
-    type_row_outlines_fit(&t, db, &layout, &below[..from], &above[to..])
+    type_row_outlines_fit(vectorcraft_doc::live::copies_fit, &t, db, &layout, &below[..from], &above[to..])
 }
 
 /// Type `n` as a group, under its transparency and object effects, in which each of its own fills and
@@ -2839,7 +2842,8 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
         let t = doc.inline_resolved(t);
         let db = vectorcraft_text::FontDb::global();
         let layout = vectorcraft_text::layout(db, &t);
-        if !type_row_outlines_fit(&t, db, &layout, &below[..from], &above[to..]) {
+        let take = |copied| vectorcraft_doc::live::EffectCopies::default().take(copied);
+        if !type_row_outlines_fit(take, &t, db, &layout, &below[..from], &above[to..]) {
             return None;
         }
         let reserve = |_: usize| Ok::<_, Infallible>(());
@@ -6093,7 +6097,7 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 /// on the object or on a fill, which takes the object's stroke, and with several fills and strokes that
 /// the object's own Transform effect copies, which each copy paints together.
 pub fn item_image_group(n: &Node) -> Option<Node> {
-    let (around, pieces) = item_pieces(n)?;
+    let (around, pieces) = item_image_pieces(n)?;
     let mut group = Node::group(n.id, pieces.finish()?);
     group.appearance.effects = around;
     Some(dressed_keeping_effects(group, n))
@@ -6106,13 +6110,13 @@ pub(crate) fn item_images(n: &Node) -> Vec<(usize, Arc<Node>)> {
     if !places_item_images(n) {
         return vec![];
     }
-    let Some((_, pieces)) = item_pieces(n) else { return vec![] };
+    let Some((_, pieces)) = item_image_pieces(n) else { return vec![] };
     let images = pieces.images.iter().filter_map(|(at, member)| Some((*at, pieces.made.get(*member)?.clone())));
     images.collect()
 }
 
 /// The raster effects of `n` around the members of its [`item_image_group`], and those members.
-fn item_pieces(n: &Node) -> Option<(Vec<Effect>, ItemPieces<'_>)> {
+fn item_image_pieces(n: &Node) -> Option<(Vec<Effect>, ItemPieces<'_>)> {
     let leaf = matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
     if !leaf || !has_item_image(n) || n.projection().is_some() || places_no_image(n) || crate::has_plugin_effect(n) {
         return None;

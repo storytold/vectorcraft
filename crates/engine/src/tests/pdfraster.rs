@@ -1171,10 +1171,6 @@ fn on_white() -> Effect {
     Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white", "addAround": 10.0}), visible: true }
 }
 
-fn effect(id: &str, params: serde_json::Value) -> Effect {
-    Effect { id: id.into(), params, visible: true }
-}
-
 /// What a clipping path paints with raster effects reads back from PDF as the canvas draws it, and the
 /// art stays clipped to the path, whether or not the path is marked as a clipping path.
 #[test]

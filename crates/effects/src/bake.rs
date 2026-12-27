@@ -2769,7 +2769,7 @@ pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
         return None;
     }
     if has_crop_marks(n) {
-        return crop_marks_art(n);
+        return crop_marks_art(Some(d), n);
     }
     let _place = AtPlace::enter(n);
     let counting = COUNTING.replace(true);

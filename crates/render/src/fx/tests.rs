@@ -8165,7 +8165,7 @@ fn a_clipping_mask_after_feather_clips_the_kept_image_under_a_shadow_as_the_firs
             let pixels = r.render(&d, 24, 4, Affine::translate((-20.0, -40.0)), &opts).pixels;
             PIXEL_CONTENT_BUDGET.set(whole);
             let made = r.snapped_clips.used_in(r.stamp);
-            let ends: Vec<f64> = made.filter_map(|(_, region, _)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0).y1)).collect();
+            let ends: Vec<f64> = made.filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0).y1)).collect();
             (pixels, ends)
         });
         // An H stands on its baseline, so the lowest region ends where Feather put the letters.
