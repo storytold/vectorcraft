@@ -118,6 +118,27 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A request can't name a file outside the read root in Import PDF, which a person's OK would then open.
+#[test]
+fn a_request_names_no_pdf_outside_the_read_root_to_open() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let (mut app, tx, base) = confined("import-pdf-path");
+    let pages = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], None);
+    let [read, other, outside] = ["in/read.pdf", "in/other.pdf", "outside/c.pdf"].map(|name| s(base.join(name)));
+    for path in [&read, &other, &outside] {
+        std::fs::write(path, &pages).unwrap();
+    }
+    crate::io::open_path(&mut app, &read).unwrap();
+    let name = |path: &str| json!({"field": "path", "value": path});
+    let r = request(&mut app, &tx, "ui.dialog.set", name(&outside));
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["path"], json!(read));
+    let r = request(&mut app, &tx, "ui.dialog.set", name(&other));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["path"], json!(other));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path

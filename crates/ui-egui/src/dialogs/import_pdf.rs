@@ -358,8 +358,13 @@ impl State {
                 self.text_as = picked;
             }
             "password" => self.password = text()?.to_string(),
-            // OK reads the file then named, after checking it against the caller's roots.
-            "path" => self.path = Some(text()?.to_string()),
+            // OK reads the file then named, after checking it against the roots of the caller that gives it. The
+            // roots of the caller that names it can be narrower, so it is checked here too.
+            "path" => {
+                let path = text()?;
+                vectorcraft_engine::file_access::check_read(path)?;
+                self.path = Some(path.to_string());
+            }
             _ => return Err(format!("no field {field}")),
         }
         Ok(())
@@ -882,23 +887,23 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
 }
 
 /// Checks that `document.open` with `p` opens `bytes`, the file of format id `format` that the dialog's
-/// `path` was set to. Whether its pages can open linked: not when it opens as the document it carries, when
-/// it has no pages to link, or when the PDF text preference makes its text outlines and the box for links was
-/// left as it was.
-fn other_can_link(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes: &Arc<Vec<u8>>, p: &Value) -> Result<bool, String> {
+/// `path` was set to. Whether its pages open linked, as [`State::links_on`] asks: not when it opens as the
+/// document it carries, when one of the pages picked has no art to link, or when the PDF text preference makes
+/// its text outlines and the box for links was left as it was.
+fn other_links(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes: &Arc<Vec<u8>>, p: &Value) -> Result<bool, String> {
     // A range selects PDF pages even when the file carries editing data.
     let range = p["pages"].as_str();
-    let check_range = |count: usize| range.map_or(Ok(()), |range| parse_pages(range, count).map(|_| ()).map_err(|e| e.to_string()));
+    let pages_of = |count: usize| range.map(|range| parse_pages(range, count)).transpose().map_err(|e| e.to_string());
     let options = || fileio::LoadOptions::from_params("document.open", p).map_err(|e| e.to_string());
     let opened = match vectorcraft_pdf::open_shared_pdf(bytes, s.password().as_deref()) {
         Ok(opened) => opened,
         // PostScript artwork opens whole, as one page.
-        Err(PdfError::PostScript) if format != "pdf" => return check_range(1).map(|()| false),
+        Err(PdfError::PostScript) if format != "pdf" => return pages_of(1).map(|_| false),
         Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
         // The PDF part is damaged: the file opens only from editing data that reads.
         Err(e) => return fileio::check_opens_without_pdf_part(bytes, &options()?, e).map(|()| false).map_err(|e| e.to_string()),
     };
-    check_range(opened.page_count())?;
+    let pages = pages_of(opened.page_count())?;
     fileio::check_opens_placeholder(path, bytes, &opened, &options()?).map_err(|e| e.to_string())?;
     let prefers_outlines = s.link_pages.is_none()
         && !s.text_as_picked
@@ -910,7 +915,8 @@ fn other_can_link(app: &VectorcraftApp, s: &State, path: &str, format: &str, byt
         .text_as_for(format, fileio::carries_copy(&opened))
             == TextAs::Outlines;
     let as_document = range.is_none() && opens_as_document(format, &opened, p["cropTo"] == CropTo::Crop.id());
-    Ok(!prefers_outlines && !as_document && fileio::pages_can_link(path, bytes) && fileio::pages_hold_art(path, &opened))
+    let can_link = s.links_on() && !prefers_outlines && !as_document && fileio::pages_can_link(path, bytes);
+    Ok(can_link && fileio::pages_hold_art(bytes, &opened, pages.as_deref()))
 }
 
 /// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
@@ -973,7 +979,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             let Some(format) = fileio::detect(path, &bytes).filter(|f| matches!(f.id, "pdf" | "ai" | "ait")) else {
                 return Err("the file is not a PDF or .ai file".into());
             };
-            links = other_can_link(app, s, path, format.id, &bytes, &p)? && links;
+            links = other_links(app, s, path, format.id, &bytes, &p)?;
             (name, file) = (path, bytes);
         }
         if links {

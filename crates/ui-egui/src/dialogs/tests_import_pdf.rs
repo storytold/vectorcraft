@@ -741,6 +741,9 @@ fn ok_opens_a_replacement_with_a_placeholder_page_only_from_its_editing_data() {
     let art = format!("0 0 0 1 k\n{}f\n", ai::rect(10.0, 10.0, 30.0, 30.0));
     let readable = ai::editing_data(200.0, 100.0, &ai::layer("Editing data", &art)).into_bytes();
     let unreadable = b"%AI12_CompressedData not zlib".to_vec();
+    // This data decodes, and its layer has no end.
+    let layer = ai::layer("Editing data", &art);
+    let cut_off = ai::editing_data(200.0, 100.0, layer.split("LB\n").next().unwrap()).into_bytes();
     let notice = "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET";
     let open = |background: bool, other: &str, opens: bool| {
         let case = format!("{other}: background {background}");
@@ -761,9 +764,12 @@ fn ok_opens_a_replacement_with_a_placeholder_page_only_from_its_editing_data() {
             assert!(app.opening.pending.is_empty(), "{case}");
         }
     };
-    for (name, private, page, opens) in
-        [("readable.ai", &readable, notice, true), ("unreadable.ai", &unreadable, notice, false), ("art.ai", &unreadable, "0 g 0 0 10 10 re f", true)]
-    {
+    for (name, private, page, opens) in [
+        ("readable.ai", &readable, notice, true),
+        ("unreadable.ai", &unreadable, notice, false),
+        ("cut-off.ai", &cut_off, notice, false),
+        ("art.ai", &unreadable, "0 g 0 0 10 10 re f", true),
+    ] {
         let other = dir.join(name).to_string_lossy().into_owned();
         std::fs::write(&other, ai::ai(private, page)).unwrap();
         open(false, &other, opens);
@@ -772,7 +778,8 @@ fn ok_opens_a_replacement_with_a_placeholder_page_only_from_its_editing_data() {
 }
 
 /// Only the pages picked tell whether a `.ai` has art to open: a notice is refused although the page after
-/// it states a box for its art, and that page opens.
+/// it states a box for its art, and that page opens linked. Picked together, the two open without links, since a
+/// notice can't be linked.
 #[test]
 fn ok_refuses_a_range_of_a_replacements_placeholder_page() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-placeholder-range");
@@ -786,18 +793,23 @@ fn ok_refuses_a_range_of_a_replacements_placeholder_page() {
     };
     let art = PdfPage { art: Some([0.0, 0.0, 100.0, 100.0]), entries: entries.into(), ..PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f") };
     std::fs::write(&other, pdf(&[notice, art], None)).unwrap();
-    for (range, opens) in [("1", false), ("2", true)] {
+    for (range, linked) in [("1", None), ("2", Some(true)), ("1-2", Some(false))] {
+        let opens = linked.is_some();
         let mut app = app_with_files();
         let documents = app.session.documents().len();
         io::open_path(&mut app, &read).unwrap();
         set(&mut app, "allPages", json!(false));
         set(&mut app, "range", json!(range));
+        set(&mut app, "linkPages", json!(true));
         set(&mut app, "path", json!(other));
         let answer = confirm(&mut app);
         assert_eq!(answer.is_ok(), opens, "page {range}: {answer:?}");
         assert!(opens || answer.unwrap_err().contains("only a placeholder page"), "page {range}");
         assert_eq!(is_open(&app), !opens, "page {range}");
         assert_eq!(app.session.documents().len(), documents + usize::from(opens), "page {range}");
+        if let Some(linked) = linked {
+            assert_eq!(placed_pages(&app).contains(&true), linked, "page {range}");
+        }
     }
 }
 
