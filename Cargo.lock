@@ -9448,6 +9448,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "egui_kittest",
  "getrandom 0.4.3",
  "image",
  "krilla",
@@ -10680,7 +10681,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "vectorcraft-ui-egui-tests"
+name = "vectorcraft-ui-egui-tests-canvas"
+version = "0.25.3"
+dependencies = [
+ "craft",
+ "craft-geom",
+ "craft-image-codecs",
+ "egui",
+ "egui_kittest",
+ "image",
+ "serde_json",
+ "tempfile",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "vectorcraft-ui-egui",
+ "wat",
+]
+
+[[package]]
+name = "vectorcraft-ui-egui-tests-dialogs"
 version = "0.25.3"
 dependencies = [
  "craft",
@@ -10691,10 +10721,8 @@ dependencies = [
  "egui_kittest",
  "image",
  "log",
- "serde",
  "serde_json",
  "tempfile",
- "toml",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -10702,10 +10730,38 @@ dependencies = [
  "vectorcraft-engine",
  "vectorcraft-eps",
  "vectorcraft-format",
+ "vectorcraft-freehand",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
  "vectorcraft-svg",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "vectorcraft-ui-egui",
+ "wat",
+]
+
+[[package]]
+name = "vectorcraft-ui-egui-tests-panels"
+version = "0.25.3"
+dependencies = [
+ "craft",
+ "craft-geom",
+ "craft-image-codecs",
+ "egui",
+ "egui_kittest",
+ "image",
+ "serde_json",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine",
+ "vectorcraft-format",
+ "vectorcraft-freehand",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
  "vectorcraft-tools",

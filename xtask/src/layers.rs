@@ -77,7 +77,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-tests-paint", Class::Testkit),
     ("engine-tests-files", Class::Testkit),
     ("engine-tests-session", Class::Testkit),
-    ("ui-egui-tests", Class::Testkit),
+    ("ui-egui-tests-canvas", Class::Testkit),
+    ("ui-egui-tests-dialogs", Class::Testkit),
+    ("ui-egui-tests-panels", Class::Testkit),
     ("eps-read", Class::Layer(3)),
     ("zip", Class::Layer(1)),
     ("font", Class::Layer(4)),
@@ -132,8 +134,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["import", "flatten"],
     // Dialogs that reach the app through a trait, which the egui front end implements.
     &["ui-dialogs", "ui-egui"],
-    // The crate of the interface tests that need only its public items.
-    &["ui-egui", "ui-egui-tests"],
+    // The crates of the interface tests that need only its public items.
+    &["ui-egui", "ui-egui-tests-canvas"],
+    &["ui-egui", "ui-egui-tests-dialogs"],
+    &["ui-egui", "ui-egui-tests-panels"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -420,8 +424,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_interfaces_test_crate_uses_it_from_a_test_crate() {
-        assert!(check(&[c("vectorcraft-ui-egui-tests", &[("vectorcraft-ui-egui", Dev, true)])]).is_empty());
+    fn only_the_interfaces_test_crates_use_it_from_a_test_crate() {
+        for area in ["canvas", "dialogs", "panels"] {
+            assert!(check(&[c(&format!("vectorcraft-ui-egui-tests-{area}"), &[("vectorcraft-ui-egui", Dev, true)])]).is_empty(), "{area}");
+        }
         assert!(!check(&[c("vectorcraft-engine-tests-draw", &[("vectorcraft-ui-egui", Dev, true)])]).is_empty());
     }
 
@@ -432,13 +438,13 @@ mod tests {
             harness_in_a_product(&serde_json::from_str(&meta).unwrap()).unwrap()
         };
         let dep = |kind: &str, features: &str| format!(r#"{{"name":"vectorcraft-ui-egui","kind":{kind},"rename":null,"features":[{features}]}}"#);
-        assert_eq!(found("vectorcraft-ui-egui-tests", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0]);
+        assert_eq!(found("vectorcraft-ui-egui-tests-panels", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0]);
         assert_eq!(found("vectorcraft", &dep("null", r#""bundled-fonts""#), r#"{"default":["vectorcraft-ui-egui/bundled-fonts"]}"#), [""; 0]);
         assert_eq!(found("vectorcraft", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0], "an app's own tests");
         let shown = "vectorcraft: only a dev-dependency may turn on the feature `testing` of vectorcraft-ui-egui, which is for tests";
         assert_eq!(found("vectorcraft", &dep("null", r#""testing""#), "{}"), [shown]);
         assert_eq!(found("vectorcraft", &dep(r#""build""#, r#""testing""#), "{}"), [shown], "a build dependency");
-        assert_eq!(found("vectorcraft-ui-egui-tests", &dep("null", r#""testing""#), "{}").len(), 1, "a normal dependency");
+        assert_eq!(found("vectorcraft-ui-egui-tests-panels", &dep("null", r#""testing""#), "{}").len(), 1, "a normal dependency");
         for list in [r#""vectorcraft-ui-egui/testing""#, r#""vectorcraft-ui-egui?/testing""#] {
             let shown = "vectorcraft-web: its feature `full` turns on the feature `testing` of vectorcraft-ui-egui, which is for tests";
             assert_eq!(found("vectorcraft-web", &dep("null", ""), &format!(r#"{{"full":[{list}]}}"#)), [shown], "{list}");

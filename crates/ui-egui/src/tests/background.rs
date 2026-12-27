@@ -1,15 +1,13 @@
 //! Background Save and Background Export: the file is written from a snapshot off the UI thread,
 //! and the document counts as saved as of that snapshot.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::json;
 use vectorcraft_engine::Session;
 
+pub(crate) use crate::testing::background::*;
 use crate::{Services, VectorcraftApp, background, io};
-
-include!("../tests/support/tests/background.rs");
 
 /// Background Save's Cancel (`file.cancelSave`): a save canceled before it replaces its file writes
 /// nothing, and its document keeps its file, format and modified state, with no recent file noted
