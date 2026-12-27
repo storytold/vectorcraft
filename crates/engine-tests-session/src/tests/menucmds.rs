@@ -3584,6 +3584,32 @@ fn select_direction_handles_selects_all_anchors() {
 }
 
 #[test]
+fn direction_handles_drag_with_the_default_preference_until_the_selection_is_replaced() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = session();
+    let anchors = json!([{"x": 100, "y": 300, "out": [100, 200]}, {"x": 300, "y": 300, "in": [300, 200]}]);
+    let id = id_of(&s.execute("path.create", &json!({"anchors": anchors})).unwrap());
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, ..Default::default() };
+    s.select_tool("directSelection", view).unwrap();
+    assert!(!s.prefs.show_handles_multiple_anchors);
+
+    let drag = |s: &mut Session, x| {
+        for (kind, x) in [(PointerKind::Down, x), (PointerKind::Drag, x + 40.0), (PointerKind::Up, x + 40.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        node(s, id).path_data().unwrap().subpaths[0].anchors[0].h_out.x
+    };
+
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    s.execute("select.object.directionHandles", &json!({})).unwrap();
+    let moved = drag(&mut s, 100.0);
+    assert!(moved > 120.0);
+    sel(&mut s, &[id]);
+    assert_eq!(drag(&mut s, moved), moved);
+}
+
+#[test]
 fn direction_handles_leave_out_hidden_and_locked_paths() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
@@ -3614,6 +3640,7 @@ fn direction_handles_select_many_paths_in_groups_and_layers_in_paint_order() {
         want.add(id);
         want.anchors.insert(id, (0..4).map(|i| (0, i)).collect());
     }
+    want.direction_handles = true;
     want.new_art = st.selection.new_art.clone();
     assert_eq!(st.selection.objects.len(), paths.len());
     assert_eq!(st.selection, want);

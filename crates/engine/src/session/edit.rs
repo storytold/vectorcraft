@@ -3150,6 +3150,7 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
         })
         .collect();
     for id in recut {
+        selection.direction_handles = false;
         selection.objects.retain(|o| *o != id);
         selection.anchors.remove(&id);
         selection.segments.remove(&id);

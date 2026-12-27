@@ -624,6 +624,7 @@ impl Document {
                 continue;
             }
             self.retain_guides(sel, |g| g.id != Some(id));
+            sel.direction_handles = false;
             sel.objects.push(path);
             paths.push(path);
         }

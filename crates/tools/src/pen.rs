@@ -777,6 +777,11 @@ impl Tool for PenTool {
         }
         // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
         let mut o = crate::direct::type_path_overlays(cx);
+        if self.dragged
+            && let Some(Place { path: Some(id), subpath: Some(si), closing: true, .. }) = self.drag
+        {
+            crate::direct::show_shaped_handles(&mut o, cx, id, si, 0);
+        }
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Drawing);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()

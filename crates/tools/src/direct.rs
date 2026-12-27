@@ -1307,10 +1307,14 @@ fn sides_beside(picked: &BTreeSet<AnchorRef>, si: usize, ai: usize, sp: &craft_g
 /// path's included: a selected segment, two direct-selected anchors, or a path of several anchors
 /// selected as a whole. Type on a path selected on its own counts as one point, as a press on one
 /// of its anchors selects all of them. The canvas and the tools read it for Selection & Anchor
-/// Display → Show handles when multiple anchors are selected.
+/// Display → Show handles when multiple anchors are selected. Direction Handles makes selected
+/// anchors show their handles unless there is a segment selection.
 pub fn several_points_selected(doc: &vectorcraft_doc::Document, selection: &Selection) -> bool {
     if selection.segments.values().any(|segments| !segments.is_empty()) {
         return true;
+    }
+    if selection.direction_handles {
+        return false;
     }
     if let [id] = selection.objects[..]
         && doc.node(id).is_some_and(is_path_type)
@@ -1334,6 +1338,24 @@ pub fn several_points_selected(doc: &vectorcraft_doc::Document, selection: &Sele
         };
         points > 1
     })
+}
+
+/// Draw the shaped anchor's handles that the canvas hides while several points are selected.
+/// Type paths and blend spines have their own overlays.
+pub(crate) fn show_shaped_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, si: usize, ai: usize) {
+    if cx.handles_multiple || !several_points_selected(cx.doc, cx.selection) {
+        return;
+    }
+    let Some(sp) = drawn::subpath(cx.doc, id, si) else { return };
+    let Some(a) = sp.anchors.get(ai) else { return };
+    let (show_in, show_out) = if cx.selection.segments.contains_key(&id) { cx.selection.handle_sides(id, si, ai, &sp) } else { (false, false) };
+    let color = cx.doc.layer_color(id);
+    for (h, shown) in [(a.h_in, show_in), (a.h_out, show_out)] {
+        if !shown && h.distance(a.p) > 1e-6 {
+            out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
+            out.push(Overlay::Handle { p: h, color });
+        }
+    }
 }
 
 /// The path whose direction handles Direct Selection shows and drags on `n` once it is selected:

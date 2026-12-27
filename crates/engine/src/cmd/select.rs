@@ -1181,6 +1181,7 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let endpoints = endpoints?;
     s.select(|d, sel| {
+        sel.direction_handles = false;
         if mode == "set" {
             sel.clear();
             if !refs.is_empty() {
@@ -1402,6 +1403,7 @@ pub(super) fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<
     if items.is_empty() {
         return;
     }
+    sel.direction_handles = false;
     let mut members = Members::of(sel);
     for (id, refs) in items {
         let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());

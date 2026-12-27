@@ -419,6 +419,7 @@ pub(crate) struct SelectionRecord {
 /// slices, ruler guides, object of a symbol instance's art, object on a path, or type paths.
 pub(crate) fn objects_only(sel: &Selection) -> bool {
     sel.anchors.is_empty()
+        && !sel.direction_handles
         && sel.segments.is_empty()
         && sel.key.is_none()
         && sel.target.is_none()

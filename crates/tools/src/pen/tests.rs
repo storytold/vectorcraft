@@ -1477,6 +1477,45 @@ fn a_drag_from_the_first_anchor_always_closes() {
     assert!(!t.busy() && t.active(&c).is_none(), "the path is done");
 }
 
+#[test]
+fn pen_and_smart_pen_show_only_the_first_anchors_handles_during_a_closing_drag() {
+    use crate::addons::smart_pen::SmartPenTool;
+
+    let first = Point::new(100.0, 300.0);
+    let last = Point::new(200.0, 400.0);
+    let drag = Point::new(130.0, 260.0);
+    let incoming = first - (drag - first);
+    let mut subpath = craft_geom::SubPath::polyline(&[first, Point::new(200.0, 300.0), last], false);
+    subpath.anchors.get_mut(1).unwrap().h_out = Point::new(220.0, 320.0);
+    let (d, id, s) = drawing(subpath);
+    let p = paint();
+    let mut smart = SmartPenTool::default();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        smart.pointer(&plain(&d, &s, &p), &PointerEvent::new(kind, last.x, last.y));
+    }
+    let pen = PenTool { drawing: true, ..PenTool::default() };
+    for mut tool in [Box::new(pen) as Box<dyn Tool>, Box::new(smart)] {
+        let mut d = d.clone();
+        let c = plain(&d, &s, &p);
+        let down = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, first.x, first.y));
+        assert!(down.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.close" || cmd == "addon.pen.close")));
+        d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].closed = true;
+        let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, drag.x, drag.y));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.close")));
+        // Apply the closing preview before asking for overlays.
+        d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap().h_in = incoming;
+        let c = ToolContext { handles_multiple: false, ..plain(&d, &s, &p) };
+        let color = d.layer_color(id);
+        let handles = |cx: &ToolContext| {
+            tool.overlays(cx).into_iter().filter(|o| matches!(o, Overlay::Handle { .. } | Overlay::Line { .. })).collect::<Vec<_>>()
+        };
+        assert_eq!(handles(&c), [Overlay::Line { a: first, b: incoming, color, dashed: false }, Overlay::Handle { p: incoming, color }]);
+        assert!(handles(&ToolContext { handles_multiple: true, ..plain(&d, &s, &p) }).is_empty());
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Up, drag.x, drag.y));
+        assert!(tool.overlays(&c).iter().all(|o| !matches!(o, Overlay::Handle { .. })));
+    }
+}
+
 /// #6634: on a smooth first anchor the closing drag turns the outgoing handle in line with the
 /// incoming one; Alt pressed mid-drag sends the outgoing handle where the drag had turned it.
 #[test]

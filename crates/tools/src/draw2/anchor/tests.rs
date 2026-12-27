@@ -22,6 +22,35 @@ fn anchor_point_tool_shows_its_caret_and_reshape_over_segments() {
     assert_eq!(t.cursor(&cx, Point::new(150.0, 140.0), none), Cursor::ReshapeSegment);
 }
 
+#[test]
+fn anchor_point_and_pen_with_alt_show_only_the_anchor_being_converted() {
+    let (mut d, id) = doc_with_rect();
+    let path = d.node_mut(id).unwrap().path_data_mut().unwrap();
+    let at = path.subpaths[0].anchors[0].p;
+    let other = path.anchor_mut(0, 1).unwrap();
+    other.h_out = other.p + craft_geom::Vec2::new(10.0, 20.0);
+    let end = at + craft_geom::Vec2::new(20.0, 30.0);
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let p = paint();
+    let tools: [(Box<dyn Tool>, bool); 2] = [(Box::new(AnchorTool::new("anchorPoint")), false), (Box::new(crate::pen::PenTool::default()), true)];
+    for (mut tool, alt) in tools {
+        let mut d = d.clone();
+        let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        let mods = Mods { alt, ..Mods::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, end.x, end.y).with_mods(mods));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.convertAnchor")));
+        // Apply the conversion preview before asking for overlays.
+        let anchor = Anchor::smooth(at, end);
+        *d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap() = anchor;
+        let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        let handles =
+            tool.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect::<Vec<_>>();
+        assert_eq!(handles, [anchor.h_in, anchor.h_out]);
+    }
+}
+
 /// Selected three-anchor blend spine; the end anchors stay pinned to the
 /// centres of the two key objects.
 fn blend_spine_doc(smooth: bool) -> (vectorcraft_doc::Document, NodeId, Selection) {

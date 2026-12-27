@@ -35,6 +35,10 @@ pub struct Selection {
     /// `objects` with no entry here is fully selected; `segments` distinguishes segment picks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    /// Whether Direction Handles selected these anchors and made their handles visible regardless
+    /// of the multiple-anchor handle preference.
+    #[serde(skip)]
+    pub direction_handles: bool,
     /// The endpoint selected by the Pen when it appended an anchor.
     #[serde(skip)]
     pub pen_endpoint: PenEndpoint,
@@ -129,6 +133,7 @@ impl Selection {
     /// Keep the selected objects and guides while clearing individual point and segment picks.
     pub fn clear_path_picks(&mut self) {
         self.anchors.clear();
+        self.direction_handles = false;
         self.segments.clear();
         self.key_anchor = None;
         self.pen_endpoint.0 = None;
@@ -222,6 +227,7 @@ impl Selection {
         self.objects.extend(ids.into_iter().filter(|id| seen.insert(*id)));
     }
     pub fn add(&mut self, id: NodeId) {
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -232,6 +238,7 @@ impl Selection {
         }
     }
     pub fn remove(&mut self, id: NodeId) {
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -292,6 +299,9 @@ impl Selection {
     /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
     /// edit renumbered its anchors. If the path was selected, it stays selected whole.
     pub fn select_path_whole(&mut self, id: NodeId) {
+        if self.anchors.contains_key(&id) {
+            self.direction_handles = false;
+        }
         self.anchors.remove(&id);
         self.segments.remove(&id);
         if self.pen_endpoint.0.is_some_and(|(path, _)| path == id) {
@@ -362,6 +372,7 @@ impl Selection {
         if ids.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -493,6 +504,7 @@ impl Selection {
         if ids.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -639,7 +651,11 @@ impl Selection {
         let mut found = doc.index_paths(ids);
         // A ruler guide is selected in `guides` only, never as an object, an anchor or the key.
         found.retain(|_, p| !doc.node_at(p).is_some_and(|n| n.is_ruler_guide()));
+        let previous_count = self.objects.len();
         self.objects.retain(|id| found.contains_key(id));
+        if self.objects.len() != previous_count {
+            self.direction_handles = false;
+        }
         // A type path stays selected while its type is and still has a type path outside
         // perspective, and while the selected objects are all type paths.
         // Share the membership set with segment pruning when several paths have selected
@@ -707,6 +723,9 @@ impl Selection {
                 .take(2)
                 .count()
         };
+        if self.direction_handles && (self.objects.is_empty() || points() == 0) {
+            self.direction_handles = false;
+        }
         let anchor_kept = self.key_anchor.is_some_and(|(id, (si, ai))| {
             self.objects.contains(&id)
                 && !self.segments.contains_key(&id)
@@ -790,6 +809,7 @@ impl Selection {
         if gone.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         if self.symbol_part.as_ref().is_some_and(|sp| gone.contains(&sp.instance)) {

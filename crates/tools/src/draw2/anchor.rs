@@ -1214,6 +1214,9 @@ impl Tool for AnchorTool {
             // These tools edit selected type on a path's path, whose anchors the canvas leaves out.
             out.extend(crate::direct::type_path_overlays(cx));
         }
+        if let State::Convert { id, si, ai, began: true, .. } = self.state {
+            crate::direct::show_shaped_handles(&mut out, cx, id, si, ai);
+        }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
         }

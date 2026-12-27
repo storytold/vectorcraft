@@ -632,6 +632,9 @@ impl Tool for SmartPenTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
+        if let Some(Press { dragged: true, what: Target::Close { id, si, .. }, .. }) = &self.press {
+            crate::direct::show_shaped_handles(&mut o, cx, *id, *si, 0);
+        }
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.press.is_none()
             && let (Some((id, _, sp)), Some(h)) = (self.active(cx), self.hover)
