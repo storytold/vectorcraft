@@ -121,6 +121,19 @@ fn paint_that_only_touches_the_bounds_keeps_the_paper() {
     assert_eq!(painted, clear);
 }
 
+/// Paint in a pixel that the bounds only just reach hides no more paper than lies in the pixel.
+#[test]
+fn a_pixel_at_the_edge_of_the_bounds_counts_by_its_part_inside() {
+    let (w, h) = (12, 20);
+    let src = image(w, h, |x, _| if x == 5 { [0; 4] } else { grey(130) });
+    let toned = |width: f64| {
+        let bounds = PixelSpace { center: Point::new(6.0, 10.0), size: Vec2::new(width, 20.0), ..space(w, h) };
+        tone(&applied("artistic.watercolor", json!({}), &src, w, h, &bounds), w, 0)
+    };
+    assert!(toned(10.0) < 130);
+    assert_eq!(toned(10.1), toned(10.0));
+}
+
 #[test]
 fn a_singular_placement_counts_no_paper() {
     let (w, h) = (20, 20);

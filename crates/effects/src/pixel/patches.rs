@@ -71,14 +71,15 @@ impl Canvas {
         // count no paper.
         let paper = Place::new(space, w, h).filter(|_| space.size.is_finite()).map_or(0, |place| {
             let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
-            // Pixels that overlap the bounds count. Faint ones count as much as they cover.
-            let (half, slack) = (0.5 * space.size, 0.5 * space.px);
-            let counts = |k: usize| {
+            // A pixel counts as far as it lies inside the bounds, and a faint one no more than it covers.
+            let (half, reach) = (0.5 * space.size, 0.5 * space.px);
+            let overlap = |at: f64, half: f64| (((at + reach).min(half) - (at - reach).max(-half)) / space.px).clamp(0.0, 1.0);
+            let within = |k: usize| {
                 let q = place.at(k % w, k / w);
-                q.x.abs() < half.x + slack && q.y.abs() < half.y + slack
+                overlap(q.x, half.x) * overlap(q.y, half.y)
             };
             let part = |a: u8| if a >= FAINT { 1.0 } else { f64::from(a) / 255.0 };
-            let painted: f64 = alpha.iter().enumerate().filter(|(k, a)| **a > 0 && counts(*k)).map(|(_, a)| part(*a)).sum();
+            let painted: f64 = alpha.iter().enumerate().filter(|(_, a)| **a > 0).map(|(k, a)| part(*a).min(within(k))).sum();
             (inside - painted).clamp(0.0, 1e15) as u64
         });
         let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels, paper };
