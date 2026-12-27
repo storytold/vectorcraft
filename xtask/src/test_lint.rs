@@ -330,6 +330,7 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+pub mod icons;
 mod inexact_turn;
 mod last_by_name;
 mod link_time;
