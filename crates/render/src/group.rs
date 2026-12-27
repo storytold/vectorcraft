@@ -391,8 +391,14 @@ impl Renderer {
                     ctx.fill_rect(&Rect::new(at.0, at.1, at.0 + r.w as f64, at.1 + r.h as f64));
                 }
                 ctx.pop_layer();
-                push(ctx, BlendMode::new(Mix::Normal, Compose::Plus));
+                // The clip cuts the content before it is added. A layer that has both a clip and this mode
+                // adds the whole content, which ends at full alpha, and mixes that sum with what was
+                // there by the clip's coverage: too little alpha is left at the clip's edges.
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
+                push(ctx, BlendMode::new(Mix::Normal, Compose::SrcOver));
                 draw_pixmap(ctx, Arc::new(masked(content)), at);
+                ctx.pop_layer();
             }
             // A blend mode applies to the group as an object of its own: take the backdrop's share
             // out of the content (it needs the content's own coverage), then blend the rest.

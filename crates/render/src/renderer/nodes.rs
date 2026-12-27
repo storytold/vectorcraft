@@ -2201,12 +2201,12 @@ impl Renderer {
         if pieces.is_empty() || f.patch_rejected() {
             return;
         }
-        let layer = |ctx: &mut RenderContext, compose: Compose| {
+        let layer = |ctx: &mut RenderContext, clip: Option<&BezPath>, compose: Compose| {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));
-            ctx.push_layer(outline, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+            ctx.push_layer(clip, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
         };
-        layer(ctx, Compose::DestOut);
+        layer(ctx, outline, Compose::DestOut);
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
         // One after the other, as they are painted below: in a pixel that two pieces cover in part, one
         // path of both would erase the sum of what they cover, which is more than they paint there.
@@ -2214,7 +2214,12 @@ impl Renderer {
             ctx.fill_path(&shape.to_bezpath());
         }
         ctx.pop_layer();
-        layer(ctx, Compose::Plus);
+        // The outline cuts the pieces before they are added, as a clip does in
+        // [`Self::group_offscreen`].
+        layer(ctx, None, Compose::Plus);
+        if outline.is_some() {
+            layer(ctx, outline, Compose::SrcOver);
+        }
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
@@ -2223,6 +2228,9 @@ impl Renderer {
         }
         self.in_warp_run = outer;
         self.nested -= 1;
+        if outline.is_some() {
+            ctx.pop_layer();
+        }
         ctx.pop_layer();
     }
 
