@@ -1004,7 +1004,7 @@ impl Renderer {
                     if base > 0.0 && eff >= base {
                         self.draw_layer_node(ctx, f, n);
                     } else {
-                        let blends = self.blends_through(f.symbols, n);
+                        let blends = self.blends_through(f.symbols, n) || self.object_composite(f, n).1 != vectorcraft_color::BlendMode::Normal;
                         let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, blends, ..Default::default() };
                         self.group(ctx, f, comp, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
                     }

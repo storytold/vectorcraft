@@ -223,6 +223,31 @@ fn template_layer_preserves_inner_blend_mode() {
     assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "multiply through template group: {r} {g} {b}");
 }
 
+/// A dimmed template layer whose own blend mode is non-Normal blends against the art below it
+/// instead of over transparency.
+#[test]
+fn template_layer_preserves_own_blend_mode() {
+    let mut d = Document::new(100.0, 100.0);
+    let bg = d.layers[0].id;
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let bg_sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red);
+    d.insert(Some(bg), 0, bg_sq).unwrap();
+    let tpl = d.add_layer(Some("Template"));
+    {
+        let layer = d.node_mut(tpl).unwrap();
+        layer.blend = vectorcraft_color::BlendMode::Multiply;
+        if let NodeKind::Layer { template, dim_images, .. } = &mut layer.kind {
+            (*template, *dim_images) = (true, Some(50));
+        }
+    }
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), blue);
+    d.insert(Some(tpl), 0, sq).unwrap();
+    // Red (255,0,0) multiplied by Blue (0,0,255) is Black (0,0,0); dimmed to 50% over Red is (~128,0,0), not purple (~128,0,128).
+    let [r, g, b, _] = render(&d, false).pixel(30, 30);
+    assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "own multiply through template dimming group: {r} {g} {b}");
+}
+
 /// In Outline view a template layer still draws in Preview, dimmed, so its picture can be traced;
 /// the layer above it draws in outline (#1486).
 #[test]
