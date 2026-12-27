@@ -127,7 +127,7 @@ impl Writer<'_> {
     /// The `<text>`/`<tspan>` properties of a character style. `space`: the text's layout bounds
     /// and the map from text space to user space, which character gradients resolve against
     /// (as on the canvas). `lines`: how the canvas draws the underline and strikethrough.
-    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine), lines: Option<DecorationMetrics>) -> Props {
+    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine), lines: Option<DecorationMetrics>, separate: bool) -> Props {
         let decimals = self.decimals;
         // Only presentation attributes take a bare number (in user units). Written as CSS, a
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
@@ -166,7 +166,7 @@ impl Writer<'_> {
             self.stroke_props(&layer, layer.width, Some(layer.paint_bounds(bounds)), &mut p);
         }
         self.xf = saved;
-        p.extend(css::type_props(st, &face, lines, &len));
+        p.extend(css::type_props(st, &face, lines, &len, separate));
         p
     }
 
@@ -686,11 +686,12 @@ impl Writer<'_> {
         let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
         let outer_xf = self.outer_xf;
         self.outer_xf = outer_xf * self.xf * t.xf;
-        let mut base_props = self.char_props(&first.style, space, None);
+        let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
+        let mut base_props = self.char_props(&first.style, space, None, separate);
         // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
         // when the base style comes from a decorated run after an empty run or inline graphic.
         base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
-        let base = TextBase { props: base_props, space, anchored: uniform.is_some() };
+        let base = TextBase { props: base_props, space, separate, anchored: uniform.is_some() };
         let mut props = base.props.clone();
         if let Some((a, _)) = uniform {
             props.push(("text-anchor", a.into()));
@@ -756,7 +757,8 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         let Some(first_line) = lines.first() else { return };
         let Some(first) = first_line.segs.first().and_then(|seg| drawn.runs.get(seg.run)) else { return };
-        let mut base_props = self.char_props(&first.style, space, None);
+        let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
+        let mut base_props = self.char_props(&first.style, space, None, separate);
         base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base_props.clone();
         if rtl {
@@ -767,7 +769,7 @@ impl Writer<'_> {
         if uniform && first_line.anchor != "start" {
             props.push(("text-anchor", first_line.anchor.into()));
         }
-        let base = TextBase { props: base_props, space, anchored: true };
+        let base = TextBase { props: base_props, space, separate, anchored: true };
         let mut s = self.text_tag(n, t, props, Some(first_line.at));
         for line in lines {
             let (x, y) = line.at;
@@ -896,7 +898,7 @@ impl Writer<'_> {
                 attrs.push_str(&format!(" rotate=\"{}\"", self.num(-st.rotation)));
             }
             self.note_sources(&st.fill, &st.fill_source_inks);
-            let mut diff = run_diff(&base.props, self.char_props(st, base.space, seg.decoration_metrics(st)));
+            let mut diff = run_diff(&base.props, self.char_props(st, base.space, seg.decoration_metrics(st), base.separate));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
             write_run_language(&mut attrs, st);
@@ -1088,7 +1090,8 @@ impl Writer<'_> {
             return;
         };
         // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
-        let mut base = self.char_props(&first_run.style, space, None);
+        let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
+        let mut base = self.char_props(&first_run.style, space, None, separate);
         // As for straight text, decorations belong to individual runs, not their ancestor.
         base.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base.clone();
@@ -1143,7 +1146,7 @@ impl Writer<'_> {
         let mut shift = 0.0;
         for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
-            let mut diff = run_diff(&base, self.char_props(&run.style, space, None));
+            let mut diff = run_diff(&base, self.char_props(&run.style, space, None, separate));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
             write_run_language(&mut a, &run.style);
@@ -1374,6 +1377,8 @@ struct TextBase {
     props: Props,
     /// The text's layout bounds and the map from text space to user space (character paints).
     space: (Rect, Affine),
+    /// Whether the source layout disables ligatures.
+    separate: bool,
     /// Lines anchored at their centre or right end (`text-anchor`), positioned once each.
     anchored: bool,
 }

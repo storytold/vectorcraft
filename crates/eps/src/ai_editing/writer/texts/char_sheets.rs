@@ -297,7 +297,7 @@ impl TextDoc {
         // The font record holds Variable Font settings, as a run's does. The reader takes none from
         // it, so they count as lost above, but a style over this one writes its font with them.
         kept.font_axes = style.font_axes.clone();
-        let V::Dict(mut own) = self.char_features(&kept, scale) else { return (kept, vec![], false) };
+        let V::Dict(mut own) = self.char_features(&kept, false, scale) else { return (kept, vec![], false) };
         own.extend(unset(&own));
         own.retain(|(k, _)| sets(&attrs, *k) && (*k != 63 || !beside_none));
         own.sort_by_key(|(k, _)| *k);
@@ -314,8 +314,8 @@ fn weight<'a>(value: impl Fn(u32) -> Option<&'a V>) -> Option<V> {
 
 /// The attributes of a run or style with the attributes `features` that `TextDoc::char_features`
 /// leaves out of them, at the values type without their keys has: upright (10), the font's own
-/// kerning (11), the default language, English: USA (38), no aki added (49, 50) and Overprint Stroke
-/// off (60).
+/// kerning with proportional widths for East Asian type (11), the default language, English: USA
+/// (38), no aki added (49, 50) and Overprint Stroke off (60).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
     [(10, V::Small(0.0)), (11, V::Int(1)), (38, V::Int(0)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
         .into_iter()

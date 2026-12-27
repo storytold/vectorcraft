@@ -16,7 +16,8 @@
 //! The other names here (the sets' lists, a resource and its kind, a font record's version, the
 //! styles' name, parent and features, a Kinsoku set's name and data, a Mojikumi set's name, a
 //! frame's point, curve, first baseline and path options, the runs and their kerning, a strike's
-//! kind and origin, the tab stops and the paints) are VectorCraft's own reading of the format,
+//! kind and origin, a segment's mapping of its characters, a glyph strike's adjustments, the tab
+//! stops and the paints) are VectorCraft's own reading of the format,
 //! matched to the numbers the reader already uses.
 //!
 //! Only the keys the text document's reader looks at, and the dictionaries on the way to them, are
@@ -72,6 +73,10 @@ enum Kind {
     FrameRef,
     Strike,
     Transform,
+    Mapping,
+    Translation,
+    GlyphAdjustments,
+    GlyphAdjustment,
     CharFeatures,
     ParaFeatures,
     TabStops,
@@ -158,9 +163,9 @@ const PARA_FEATURES: [Key; 26] = [
     ("ParagraphDirection", "33", Kind::Other),
 ];
 
-/// The keys of a strike of the layout. A glyph strike has no children; its own keys start at 5. Its
-/// glyph data (key 21) has no name here: the public list above does not name it, and the files
-/// checked do not write it by name.
+/// The keys of a strike of the layout. A segment (`S`) also maps its characters to its glyphs. A
+/// glyph strike has no children; its own keys start at 5. Its glyph data (key 21) has no name here:
+/// the public list above does not name it, and the files checked do not write it by name.
 const STRIKE: [Key; 5] = [
     ("StreamTag", "99", Kind::Other),
     ("Transform", "0", Kind::Transform),
@@ -168,7 +173,21 @@ const STRIKE: [Key; 5] = [
     ("ChildProcession", "5", Kind::Other),
     ("Children", "6", Kind::Strike),
 ];
-const GLYPH_STRIKE: [Key; 3] = [("StreamTag", "99", Kind::Other), ("Transform", "0", Kind::Transform), ("Bounds", "1", Kind::Other)];
+const SEGMENT: [Key; 6] = [
+    ("StreamTag", "99", Kind::Other),
+    ("Transform", "0", Kind::Transform),
+    ("Bounds", "1", Kind::Other),
+    ("ChildProcession", "5", Kind::Other),
+    ("Children", "6", Kind::Strike),
+    ("Mapping", "15", Kind::Mapping),
+];
+const GLYPH_STRIKE: [Key; 5] = [
+    ("StreamTag", "99", Kind::Other),
+    ("Transform", "0", Kind::Transform),
+    ("Bounds", "1", Kind::Other),
+    ("Glyphs", "5", Kind::Other),
+    ("GlyphAdjustments", "6", Kind::GlyphAdjustments),
+];
 
 /// The long names of the strikes' kinds, with the short ones later versions write.
 const STRIKE_KINDS: [(&str, &str); 6] =
@@ -249,8 +268,18 @@ impl Kind {
             K::View => &[("Frames", "0", K::FrameRef), ("Strikes", "2", K::Strike)],
             K::FrameRef => &[("Resource", "0", K::Other)],
             K::Strike if matches!(tag, Some("GlyphStrike" | "G")) => &GLYPH_STRIKE,
+            K::Strike if matches!(tag, Some("Segment" | "S")) => &SEGMENT,
             K::Strike => &STRIKE,
             K::Transform => &[("Origin", "0", K::Other)],
+            K::Mapping => &[("CharacterCount", "0", K::Other), ("Translations", "1", K::Translation), ("GlyphCount", "2", K::Other)],
+            K::Translation => &[("Translation", "0", K::Other), ("Index", "1", K::Other), ("Count", "2", K::Other)],
+            K::GlyphAdjustments => &[("Data", "0", K::GlyphAdjustment), ("RunLengths", "1", K::Other)],
+            K::GlyphAdjustment => &[
+                ("BackFixed", "3", K::Other),
+                ("FixedAdvance", "4", K::Other),
+                ("ContainsAutoTsume", "6", K::Other),
+                ("BackFixedKern", "7", K::Other),
+            ],
             K::CharFeatures => &CHAR_FEATURES,
             K::ParaFeatures => &PARA_FEATURES,
             K::TabStops => &[("TabStops", "0", K::TabStop)],
@@ -351,11 +380,29 @@ mod tests {
              /1 << /1 [ << /0 << /0 (Hi) /5 << /0 [ << /0 << /0 << /6 1 >> >> /1 2 >> ] >> \
              /6 << /0 [ << /0 << /0 << /5 0 /6 << /1 9.0 /11 0 >> >> >> /1 2 >> ] >> >> \
              /1 << /0 [ << /0 0 >> ] /2 [ << /99 /F /0 << /0 [ 1.0 2.0 ] >> \
-             /6 [ << /99 /L /Leading 14.4 /6 [ << /99 /G /Glyphs [ 1 2 ] >> ] >> ] >> ] >> >> ] >>",
+             /6 [ << /99 /L /Leading 14.4 /6 [ << /99 /G /5 [ 1 2 ] >> ] >> ] >> ] >> >> ] >>",
         );
-        // A character style's `Leading` is its key 5; a line's and a glyph's keys the reader doesn't
-        // look at keep their names.
+        // A character style's `Leading` is its key 5 and a glyph strike's `Glyphs` its own; a line's
+        // keys the reader doesn't look at keep their names.
         assert_eq!(numbered(named), numbered_form);
+    }
+
+    /// A segment's counts and its glyphs' adjustments take the numbers the reader looks them up by.
+    /// Key 15 names nothing in the other strikes.
+    #[test]
+    fn a_segments_counts_and_glyph_adjustments_by_name_are_numbered() {
+        let doc = numbered(parse(
+            "/DocumentObjects << /TextObjects [ << /View << /Strikes [ << /StreamTag /LineStrike /Mapping 3 /Children [ << /StreamTag /Segment \
+             /Mapping << /CharacterCount 5 /Translations [ << /Translation 2 /Index 4 /Count 2 >> ] /GlyphCount 1 >> \
+             /Children [ << /StreamTag /GlyphStrike /Glyphs [ 4 5 ] /GlyphAdjustments << \
+             /Data [ << /BackFixed 1.5 /BackFixedKern 0.5 >> << /FixedAdvance 9 >> << /ContainsAutoTsume true >> ] /RunLengths [ 1 1 3 ] >> >> ] \
+             >> ] >> ] >> >> ] >>",
+        ));
+        let want = parse(
+            "/1 << /1 [ << /1 << /2 [ << /99 /L /Mapping 3 /6 [ << /99 /S /15 << /0 5 /1 [ << /0 2 /1 4 /2 2 >> ] /2 1 >> \
+             /6 [ << /99 /G /5 [ 4 5 ] /6 << /0 [ << /3 1.5 /7 0.5 >> << /4 9 >> << /6 true >> ] /1 [ 1 1 3 ] >> >> ] >> ] >> ] >> >> ] >>",
+        );
+        assert_eq!(doc, want);
     }
 
     /// The Mojikumi sets and a paragraph's set take the numbers the reader looks them up by: key 3

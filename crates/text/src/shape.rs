@@ -16,7 +16,7 @@ use skrifa::charmap::Charmap;
 use skrifa::instance::Size;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
-use vectorcraft_doc::{CharStyle, Digits, InlineArt, TextRun};
+use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacing, TextRun};
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
@@ -690,7 +690,8 @@ pub(crate) fn is_hangul(c: char) -> bool {
     c.script() == Script::Hangul
 }
 
-pub(crate) fn is_cjk(c: char) -> bool {
+/// Is `c` an East Asian character: an ideograph, kana, Hangul, or their punctuation and width forms?
+pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
 }
 
@@ -769,11 +770,11 @@ pub(crate) fn shape_range(
     levels: &[Level],
     out: &mut Vec<SGlyph>,
 ) {
-    shape_runs(db, text, range, runs, inlines, &[], feats, levels, out);
+    shape_runs(db, text, range, runs, inlines, &[], feats, None, levels, out);
 }
 
 /// [`shape_range`] with `faces`, parallel to `runs`, holding the face of each run
-/// ([`run_face`]).
+/// ([`run_face`]), and the spacing `source` the text's file set it with, while it is in use.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_runs(
     db: &FontDb,
@@ -783,6 +784,7 @@ pub(crate) fn shape_runs(
     inlines: &[Option<&InlineArt>],
     faces: &RunFaces,
     feats: &OtFeatures,
+    source: Option<&SourceSpacing>,
     levels: &[Level],
     out: &mut Vec<SGlyph>,
 ) {
@@ -894,7 +896,7 @@ pub(crate) fn shape_runs(
         o.sort_by_key(|g| g.byte);
     }
     if !feats.vertical {
-        optical_pairs(db, text, out.get_mut(output_start..).unwrap_or_default(), runs);
+        optical_pairs(db, text, out.get_mut(output_start..).unwrap_or_default(), runs, faces, source.and_then(|s| s.optical.as_ref()));
     }
 }
 
@@ -1180,12 +1182,48 @@ fn optical_spaces(c: char) -> bool {
         && !matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}')
 }
 
+fn source_optical_face(db: &FontDb, faces: &RunFaces, run: usize, st: &CharStyle) -> Option<u32> {
+    let face = run_face(db, faces, run, st)?;
+    let id = face.id();
+    if st.file_font_id == Some(id) {
+        return Some(id);
+    }
+    if st.font_version.as_deref().is_some_and(|version| version != face.version) {
+        return None;
+    }
+    let own = match &st.font_postscript {
+        Some(name) => face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name)),
+        None => db.resolve(&st.font_family, &st.font_style).is_some_and(|(_, m)| m == crate::FontMatch::Exact),
+    };
+    own.then_some(id)
+}
+
 /// Move each Optical pair part of the way toward the face's own stem spacing (see
 /// [`reference_gap`] and [`profile_correction`]), measured at 24 overlapping vertical slices. The
 /// mean avoids a single narrow tip deciding the entire pair, and the depth limit caps how much an
 /// open side counts as space. Missing ink gives zero correction.
-fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<usize>, &CharStyle)]) {
+///
+/// Left-to-right pairs drawn in their own fonts take the space the text's file has after the first
+/// character (`source`) in place of a measured one. In a substitute font that space fits other
+/// shapes, so the pair is measured. `faces` holds the runs' faces, as in [`shape_runs`].
+fn optical_pairs(
+    db: &FontDb,
+    text: &str,
+    glyphs: &mut [SGlyph],
+    runs: &[(Range<usize>, &CharStyle)],
+    faces: &RunFaces,
+    source: Option<&OpticalSpacing>,
+) {
     let mut cache = HashMap::new();
+    // The face of each run met so far, when its font is here.
+    let mut own_faces: HashMap<usize, Option<u32>> = HashMap::new();
+    let mut in_own_font = |glyph: &SGlyph| {
+        let own = own_faces.entry(glyph.run).or_insert_with(|| {
+            let (_, st) = runs.get(glyph.run)?;
+            source_optical_face(db, faces, glyph.run, st)
+        });
+        *own == Some(glyph.face.id())
+    };
     let mut corrections: HashMap<([u64; 15], OpticalCase), Option<f64>> = HashMap::new();
     let mut references: HashMap<(u32, OpticalCase), Option<f64>> = HashMap::new();
     // The Insert Aki and Tsume a cluster's last glyph holds do not make a mark its base.
@@ -1208,6 +1246,24 @@ fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<
             continue;
         }
         if owner.kerning.is_some() {
+            continue;
+        }
+        // A ligature has the space after the last of its characters.
+        let retained_advance = source
+            .filter(|_| !a.level.is_rtl())
+            .and_then(|source| {
+                let (last, _) = text.get(a.byte..b.byte)?.char_indices().next_back()?;
+                source.after(a.byte + last)
+            })
+            .map(|space| a.adv + space / 1000.0 * a.spacing_em)
+            .filter(|adv| adv.is_finite());
+        if let Some(advance) = retained_advance
+            && in_own_font(a)
+            && in_own_font(b)
+        {
+            if let Some(glyph) = glyphs.get_mut(i) {
+                glyph.adv = advance;
+            }
             continue;
         }
         let mut start = i;

@@ -56,6 +56,10 @@ pub struct OtFeatures {
     /// characters, with none of its layout tables: the Standard composers. Set per paragraph by
     /// layout from the paragraph's composer, not by a style.
     pub unshaped_complex: bool,
+    /// Suppress optional ligatures (`liga`, `clig`, `dlig`), whatever a style's
+    /// own features ask for. Set by layout for type whose file sets it so
+    /// ([`vectorcraft_doc::SourceSpacing::separate`]).
+    pub separate: bool,
 }
 
 /// The largest value a `tag=N` feature takes: a font's glyph ids are 16 bits, so is an alternate's
@@ -106,6 +110,7 @@ impl Default for OtFeatures {
             extra_values: [0; EXTRA_FEATURES.len()],
             swash_value: 0,
             unshaped_complex: false,
+            separate: false,
         }
     }
 }
@@ -180,6 +185,7 @@ impl OtFeatures {
             extra_values: [0; EXTRA_FEATURES.len()],
             swash_value: 0,
             unshaped_complex: false,
+            separate: false,
         };
         change(&mut off);
         change(&mut on);
@@ -328,8 +334,8 @@ impl OtFeatures {
         let listed = st.features.get(..MAX_STYLE_FEATURES).unwrap_or(&st.features);
         let mut own = self.with_tags(listed.iter().map(String::as_str));
         let (standard, discretionary) = if retained { Self::file_ligature_settings(listed) } else { (None, None) };
-        own.ligatures = standard.unwrap_or(own.ligatures);
-        own.discretionary_ligatures = discretionary.unwrap_or(own.discretionary_ligatures);
+        own.ligatures = !self.separate && standard.unwrap_or(own.ligatures);
+        own.discretionary_ligatures = !self.separate && discretionary.unwrap_or(own.discretionary_ligatures);
         let explicit = explicit_ligatures(listed) || standard == Some(true);
         (own, explicit)
     }

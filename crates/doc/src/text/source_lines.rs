@@ -35,7 +35,7 @@ impl SourceLines {
 
 /// `style` without what only paints its characters or names it: what is left decides their widths
 /// and where a line may break.
-fn setting(style: &CharStyle) -> CharStyle {
+pub(super) fn setting(style: &CharStyle) -> CharStyle {
     let plain = CharStyle::default();
     CharStyle {
         fill: plain.fill,

@@ -10,7 +10,7 @@ use unicode_bidi::{BidiInfo, Level};
 use vectorcraft_doc::text::{Kashida, ListAlign};
 use vectorcraft_doc::{
     Burasagari, CharStyle, HyphenationOptions, InlineArt, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection, ParaStyle,
-    PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, TextKind, TextObject,
+    PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, SourceSpacing, TextKind, TextObject,
 };
 
 use crate::GlyphBend;
@@ -224,6 +224,8 @@ struct Ctx<'a> {
     /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
     /// multiples of ([`TextObject::whole_widths`]).
     whole_widths: Option<f64>,
+    /// The spacing the type's file set its characters with, while it is in use.
+    source_spacing: Option<&'a SourceSpacing>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
     /// set after), so that a combining mark shaped into the same cluster turns with it.
@@ -330,8 +332,9 @@ impl Ctx<'_> {
         let mut v = Vec::with_capacity(r.len());
         let levels = bidi.map_or(&[][..], |b| &b.levels);
         let standard = !self.opts.composer.unwrap_or(para.composer).shapes_complex_scripts();
-        let feats = OtFeatures { unshaped_complex: standard, ..self.opts.features };
-        shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, levels, &mut v);
+        let separate = self.opts.features.separate || self.source_spacing.is_some_and(|s| s.separate);
+        let feats = OtFeatures { unshaped_complex: standard, separate, ..self.opts.features };
+        shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, self.source_spacing, levels, &mut v);
         self.finish_shaping(&mut v, |g| self.style_at(g.byte));
         v
     }
@@ -942,6 +945,7 @@ mod emit_kashida_mark_last {
             opts: &opts,
             vertical: false,
             whole_widths: None,
+            source_spacing: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
@@ -1019,6 +1023,7 @@ mod emit_kashida_mark_last {
             opts: &opts,
             vertical: false,
             whole_widths: None,
+            source_spacing: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),

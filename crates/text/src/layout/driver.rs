@@ -484,6 +484,14 @@ fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) ->
     } else {
         t
     };
+    // Nor is type spaced as its file set it once its text or what shapes it was edited.
+    let spaced;
+    let t = if t.source_spacing.is_some() && t.source_spacing_in_use().is_none() {
+        spaced = TextObject { source_spacing: None, ..t.clone() };
+        &spaced
+    } else {
+        t
+    };
     // Keep the verified faces alive throughout fitting and resolve their height references too.
     let file = in_file_fonts(db, t);
     let t = file.as_ref().map_or(t, |(text, _)| text);
@@ -792,6 +800,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         opts,
         vertical,
         whole_widths: t.whole_widths(),
+        source_spacing: t.source_spacing.as_deref(),
         upright_cluster: None,
         tcy_block: None,
         out: TextLayout::default(),

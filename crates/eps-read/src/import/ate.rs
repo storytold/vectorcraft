@@ -32,8 +32,8 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
-    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
-    TextStyleDef,
+    Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject,
+    TextRun, TextStyleDef,
 };
 
 use super::ai::TypePaint;
@@ -677,6 +677,9 @@ pub(super) struct Story {
     lines: Vec<(f64, f64)>,
     /// Where the first frame's lines end ([`laid_out_lines`]).
     laid_out: Vec<(usize, bool)>,
+    /// How the first frame's lines set the story's characters beside each other; `None` when they
+    /// don't hold all of it ([`glyph_spacing`]).
+    spacing: Option<GlyphSpacing>,
     /// The frames the story flows through, in order.
     frames: Vec<FrameKind>,
     /// `(characters, paragraph)` in order.
@@ -833,22 +836,27 @@ pub fn justification_percent(share: f64) -> f64 {
 enum AutoKerning {
     /// 0: none. The characters are spaced by their widths, as with a Kerning of 0.
     Off,
-    /// 1, no key or any other value: the font's own pairs.
+    /// 1, no key or any other value: the font's own pairs, and the font's proportional widths for
+    /// East Asian characters ([`CharStyle::proportional_metrics`]).
     #[default]
     Metrics,
     /// 2: from the shapes of the characters ([`CharStyle::optical_kerning`]).
     Optical,
+    /// 3: the font's own pairs for Roman type only. East Asian characters keep their full widths.
+    Roman,
 }
 
 /// The automatic kerning key 11 of a character style (`v`) gives. The scripting reference numbers
 /// the methods 0 none, 1 automatic, 2 optical and 3 metrics for Roman type only
 /// (<https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf>,
-/// page 255). VectorCraft has no Roman-only method, so 3 is read as the font's own kerning. A key
-/// the run itself carries wins over its styles' even when it is not one of these.
+/// page 255). The lines that files hold for Japanese type with automatic kerning are as wide as the
+/// font's proportional widths make them. A key the run itself carries wins over its styles' even
+/// when it is not one of these.
 fn auto_kerning(v: Option<&Val>) -> AutoKerning {
     match v.and_then(Val::num) {
         Some(0.0) => AutoKerning::Off,
         Some(2.0) => AutoKerning::Optical,
+        Some(3.0) => AutoKerning::Roman,
         _ => AutoKerning::Metrics,
     }
 }
@@ -1392,7 +1400,7 @@ impl Texts {
             vec![],
             None,
         );
-        let mut laid_out = vec![];
+        let (mut laid_out, mut spacing) = (vec![], None);
         if let Some(f) = view.get("2").and_then(|l| find_node(l, "F")) {
             // Vertical type on a path turns its glyphs across the path: their matrices don't give
             // the spacing.
@@ -1409,6 +1417,9 @@ impl Texts {
             let mut found = vec![];
             find_nodes(f, "L", &mut found);
             laid_out = laid_out_lines(&found, &text);
+            if frames.len() == 1 && !vertical {
+                spacing = glyph_spacing(&found, &text);
+            }
             for l in found {
                 // [`Story::line_starts`] pairs these with the text's lines by index, so a line with a
                 // segment still counts when an offset of either can't be read: that offset is zero.
@@ -1438,7 +1449,20 @@ impl Texts {
         let paras: Vec<(usize, Para)> = para_runs.iter().map(|(n, run)| (*n, bounded(self.para(*run)))).collect();
         let runs = self.char_runs(&entries("6")?, &para_runs, text.chars().count());
         let kerns = manual_kerning(s.get("0")?.get("8"));
-        Some(Story { text, anchor, lines, laid_out, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
+        Some(Story {
+            text,
+            anchor,
+            lines,
+            laid_out,
+            spacing,
+            frames,
+            paras,
+            runs,
+            kerns,
+            path_spacing,
+            vertical,
+            tabs_left_out: tabs_left_out.into(),
+        })
     }
 
     /// A paragraph run is a direct sheet index or a dictionary of its own attributes (key 5)
@@ -1737,6 +1761,154 @@ fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
     }
     out
 }
+
+/// How the lines of a story's layout set its characters beside each other ([`glyph_spacing`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct GlyphSpacing {
+    /// No glyph joins multiple letters into a ligature.
+    separate: bool,
+    /// The spacing adjustments after characters, in order.
+    spaces: Vec<LaidSpace>,
+}
+
+/// The adjustment after a character of a layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LaidSpace {
+    /// The character's place in the story.
+    char: usize,
+    adjustment: SpacingAdjustment,
+}
+
+/// The spacing the layout records, in text document units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpacingAdjustment {
+    Fixed(f64),
+    Kerning(f64),
+    Unknown,
+}
+
+/// The characters, by their place among the `held` ones of segment `mapping` (its key 15), that each
+/// of its `glyphs` glyphs draws, and whether one of them is a ligature. A list at key 1 has the
+/// characters that aren't drawn with one glyph each, by their place (key 1): with key 0 at 1, key 2
+/// characters are one glyph, and at 2 the character is key 2 glyphs (a letter and the hyphen its line
+/// ends with, or a tab). None when the counts don't agree.
+fn drawn_chars(mapping: &Val, held: &[char], glyphs: usize) -> Option<(Vec<usize>, bool)> {
+    let whole = |v: Option<&Val>| v.and_then(Val::num).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as usize);
+    let mut others = mapping.get("1").map(Val::list).unwrap_or_default().iter().peekable();
+    let (mut out, mut ligature) = (Vec::with_capacity(held.len().min(glyphs)), false);
+    let mut char = 0;
+    while char < held.len() {
+        let other = others.next_if(|other| whole(other.get("1")) == Some(char));
+        let (drawn, chars) = match other {
+            None => (1, 1),
+            Some(other) => match (whole(other.get("0"))?, whole(other.get("2"))?) {
+                (1, chars) if chars > 0 => (1, chars),
+                (2, drawn) => (drawn, 1),
+                _ => return None,
+            },
+        };
+        let end = char.checked_add(chars)?;
+        let cluster = held.get(char..end)?;
+        ligature |= cluster.iter().skip(1).any(|&c| !vectorcraft_text::is_mark(c));
+        char = end;
+        if drawn > glyphs - out.len() {
+            return None;
+        }
+        out.extend(std::iter::repeat_n(char - 1, drawn));
+    }
+    (out.len() == glyphs && others.next().is_none()).then_some((out, ligature))
+}
+
+/// Append the adjustments that follow the last glyph drawn by a character.
+fn strike_spaces(g: &Val, glyphs: std::ops::Range<usize>, drawn: &[usize], from: usize, out: &mut Vec<LaidSpace>) -> Option<()> {
+    let adjustments = g.get("6");
+    let part = |key: &str| adjustments.and_then(|a| a.get(key)).map(Val::list).unwrap_or_default();
+    let (values, lengths) = (part("0"), part("1"));
+    if values.len() != lengths.len() {
+        return None;
+    }
+    let mut at = glyphs.start;
+    for (adjustment, run) in values.iter().zip(lengths) {
+        let run = run.num().filter(|n| *n >= 0.0 && n.fract() == 0.0)? as usize;
+        let next = at.checked_add(run).filter(|&end| end <= glyphs.end)?;
+        if let Some(adjustment) = spacing_adjustment(adjustment) {
+            let last = |i: &usize| drawn.get(*i) != drawn.get(*i + 1);
+            let after = (at..next).filter(last).filter_map(|i| drawn.get(i));
+            out.extend(after.map(|char| LaidSpace { char: from + char, adjustment }));
+        }
+        at = next;
+    }
+    Some(())
+}
+
+fn spacing_adjustment(adjustment: &Val) -> Option<SpacingAdjustment> {
+    let space = |key: &str| adjustment.get(key).and_then(Val::num);
+    if let Some(kerning) = space("7") {
+        return Some(SpacingAdjustment::Kerning(kerning));
+    }
+    if adjustment.get("4").is_some() {
+        return None;
+    }
+    if matches!(adjustment.get("6"), Some(Val::Bool(true))) {
+        return Some(SpacingAdjustment::Unknown);
+    }
+    space("3").map(SpacingAdjustment::Fixed)
+}
+
+/// The spacing that the lines `found` (a frame's `L` nodes) set the story's `text` with.
+/// Each glyph strike (`G`) of a segment (`S`) lists its glyphs at key 5, or, in later versions, at
+/// key 0 of key 21, and what moves the next glyph at key 6: runs of glyphs (key 1) of one adjustment
+/// each (key 0). Its key 3 is a fixed space, and key 7 the share of it that is kerning, in later
+/// versions. A set width (key 4, a tab) isn't kerning, and a key 3 with automatic tightening in it
+/// (key 6) doesn't tell the kerning. None when the lines don't hold the whole story or their counts
+/// don't agree.
+fn glyph_spacing(found: &[&Val], text: &str) -> Option<GlyphSpacing> {
+    let mut out = GlyphSpacing { separate: true, spaces: vec![] };
+    let chars: Vec<_> = text.chars().collect();
+    let mut from = 0usize;
+    for line in found.iter().filter_map(|line| line.get("6")) {
+        let line_start = from;
+        for seg in line.list().iter().filter(|c| c.is_node("S")) {
+            let mapping = seg.get("15")?;
+            let held = mapping.get("0").and_then(Val::num).filter(|n| *n >= 1.0 && n.fract() == 0.0)? as usize;
+            let end = from.checked_add(held)?;
+            let segment = chars.get(from..end)?;
+            let strikes = || seg.get("6").map(Val::list).unwrap_or_default().iter().filter(|c| c.is_node("G"));
+            let glyphs = |g: &Val| {
+                let listed = g.get("5").map_or(0, |l| l.list().len());
+                if listed > 0 { listed } else { g.get("21").and_then(|d| d.get("0")).map_or(0, |l| l.list().len()) }
+            };
+            let (drawn, ligature) = drawn_chars(mapping, segment, strikes().map(glyphs).sum())?;
+            out.separate &= !ligature;
+            let mut first = 0;
+            for g in strikes() {
+                let end = first + glyphs(g);
+                strike_spaces(g, first..end, &drawn, from, &mut out.spaces)?;
+                first = end;
+            }
+            from = end;
+        }
+        // The line's last character has no next glyph to kern against. Only key 7 tells
+        // its Optical kerning separately from any other spacing the line end carries.
+        if from > line_start && from < chars.len() {
+            let char = from - 1;
+            let unknown = LaidSpace { char, adjustment: SpacingAdjustment::Unknown };
+            if let Some(last) = out.spaces.last_mut().filter(|space| space.char == char) {
+                if !matches!(last.adjustment, SpacingAdjustment::Kerning(_)) {
+                    *last = unknown;
+                }
+            } else {
+                out.spaces.push(unknown);
+            }
+        }
+    }
+    (from == chars.len() && from > 0).then_some(out)
+}
+
+/// Letters that fonts commonly join by default, each with the one before it. Type without any keeps
+/// no note that its file draws them apart: a font's OpenType ligatures form in the file too, and
+/// only those of a font's other tables, or of a substitute font, could differ.
+const LIGATURE_PAIRS: [&str; 12] = ["ff", "fi", "fl", "fj", "fb", "fh", "fk", "ft", "Th", "ct", "st", "sp"];
 
 /// A point of the canvas (y down) in the units of the art (y up), given the centre `template` of
 /// the file's template box.
@@ -2421,6 +2593,7 @@ impl Story {
             anchor: (0.0, 0.0),
             lines: vec![],
             laid_out: vec![],
+            spacing: None,
             frames: vec![],
             paras: vec![],
             runs: vec![],
@@ -2668,18 +2841,23 @@ impl Story {
         // document, so it keeps its pattern and swatch, whose copies are only names.
         let flows = threaded && !self.is_blank();
         let gradients = making.gradients && !threaded;
-        let style = |st: &Style| char_style(st, scale, to_text, |p| !flows && (gradients || !p.is_gradient()));
+        // Automatic kerning sets East Asian characters on their proportional widths; a run without any
+        // has nothing to set on them.
+        let style = |st: &Style, text: &str| CharStyle {
+            proportional_metrics: st.auto_kerning == AutoKerning::Metrics && text.chars().any(vectorcraft_text::is_cjk),
+            ..char_style(st, scale, to_text, |p| !flows && (gradients || !p.is_gradient()))
+        };
         for (n, st) in &self.runs {
             let to = from.saturating_add(*n).min(chars.len());
-            kerns.split(&chars, from, to, || style(st), &mut runs);
+            kerns.split(&chars, from, to, |text| style(st, text), &mut runs);
             from = to;
         }
         if from < chars.len() {
             let last = self.runs.last().map(|r| &r.1)?;
-            kerns.split(&chars, from, chars.len(), || style(last), &mut runs);
+            kerns.split(&chars, from, chars.len(), |text| style(last, text), &mut runs);
         }
         let first = self.runs.first().map(|r| &r.1)?;
-        let mut t = TextObject::point(Point::ZERO, "", if runs.is_empty() { style(first) } else { CharStyle::default() });
+        let mut t = TextObject::point(Point::ZERO, "", if runs.is_empty() { style(first, "") } else { CharStyle::default() });
         if !runs.is_empty() {
             t.runs = runs;
         }
@@ -2704,6 +2882,7 @@ impl Story {
         t.kind = kind;
         t.xf = xf;
         self.keep_lines(&mut t);
+        self.keep_spacing(&mut t);
         Some(Node::new(id, NodeKind::Text(Box::new(t))))
     }
 
@@ -2731,6 +2910,72 @@ impl Story {
         if wraps {
             t.keep_source_lines(ends, hyphens);
         }
+    }
+
+    /// Keep the spacing the file set type `t` with ([`vectorcraft_doc::SourceSpacing`]), when it is
+    /// one frame's: the Optical kerning after its characters, and that it has no ligatures where a
+    /// font may form one.
+    fn keep_spacing(&self, t: &mut TextObject) {
+        let ([_], Some(spacing)) = (self.frames.as_slice(), &self.spacing) else { return };
+        let text = t.plain_text();
+        let separate = spacing.separate && LIGATURE_PAIRS.iter().any(|pair| text.contains(pair));
+        t.keep_source_spacing(self.optical_spaces(&spacing.spaces, &text), separate);
+    }
+
+    /// The Optical kerning that the layout's `spaces` hold after the characters of the story's plain
+    /// text `text`. `None` without Optical kerning, and when a run of it is set in a way its spaces
+    /// aren't shares of its size alone (another Horizontal Scale, small capitals, a position, Insert
+    /// Aki): the type is measured as other type is.
+    fn optical_spaces(&self, spaces: &[LaidSpace], text: &str) -> Option<OpticalSpacing> {
+        let optical = |s: &Style| s.auto_kerning == AutoKerning::Optical;
+        let measured = |s: &Style| {
+            s.size > 0.0 && s.h_scale == 1.0 && s.caps != 1 && s.position == CharPosition::Normal && s.aki_left == 0.0 && s.aki_right == 0.0
+        };
+        if !self.runs.iter().any(|(_, s)| optical(s)) || self.runs.iter().any(|(_, s)| optical(s) && !measured(s)) {
+            return None;
+        }
+        // The run each character is in, and its manual kerning, which stands in for the Optical.
+        let mut runs = self.runs.iter().scan(0usize, |end, (n, style)| {
+            *end = end.saturating_add(*n);
+            Some((*end, style))
+        });
+        let mut kerns = self.kerns.iter().scan(0usize, |end, (n, kern)| {
+            *end = end.saturating_add(*n);
+            Some((*end, kern))
+        });
+        let (mut run, mut kern) = (runs.next(), kerns.next());
+        let (_, last_style) = self.runs.last()?;
+        // In the order of their characters. The `\r` that ends the story isn't in the text.
+        let mut spaces = spaces.iter().peekable();
+        let mut out = OpticalSpacing::default();
+        let mut chars = text.char_indices().enumerate().peekable();
+        while let Some((at, (byte, _))) = chars.next() {
+            let space = spaces.next_if(|space| space.char == at);
+            while run.is_some_and(|(end, _)| end <= at) {
+                run = runs.next();
+            }
+            while kern.is_some_and(|(end, _)| end <= at) {
+                kern = kerns.next();
+            }
+            let style = run.map_or(last_style, |(_, style)| style);
+            if !optical(style) {
+                continue;
+            }
+            let manual = kern.is_some_and(|(_, k)| k.is_some());
+            let share = match (manual, space.map(|s| s.adjustment)) {
+                (true, _) | (_, Some(SpacingAdjustment::Unknown)) => None,
+                (_, Some(SpacingAdjustment::Kerning(space))) => Some(space / style.size * 1000.0),
+                (_, Some(SpacingAdjustment::Fixed(space))) => Some(space / style.size * 1000.0 - style.tracking),
+                (_, None) => continue,
+            };
+            let share = share.map(|s| (s * 1000.0).round() / 1000.0).filter(|s| s.abs() < OpticalSpacing::MAX_ABS);
+            match share {
+                Some(s) if s != 0.0 => out.spaces.push((byte, s)),
+                None if chars.peek().is_some() => out.unknown.push(byte),
+                _ => {}
+            }
+        }
+        Some(out)
     }
 
     /// Flips type on a path (`node`, made from frame `frame`) when its frame keeps Flip on. The
@@ -2917,9 +3162,9 @@ impl<'a> Kerns<'a> {
     }
 
     /// Push the characters `from..to` of `chars` (`from` no earlier than any before) onto `out`,
-    /// each in a style `style` makes, as a text run for each manual kerning they have. Characters
-    /// without one keep the style's own kerning.
-    fn split(&mut self, chars: &[char], from: usize, to: usize, style: impl Fn() -> CharStyle, out: &mut Vec<TextRun>) {
+    /// each in the style `style` makes for them, as a text run for each manual kerning they have.
+    /// Characters without one keep the style's own kerning.
+    fn split(&mut self, chars: &[char], from: usize, to: usize, style: impl Fn(&str) -> CharStyle, out: &mut Vec<TextRun>) {
         let mut at = from;
         while at < to {
             while let Some((n, _)) = self.runs.get(self.at)
@@ -2934,7 +3179,7 @@ impl<'a> Kerns<'a> {
             };
             let piece: String = chars.get(at..end).unwrap_or_default().iter().collect();
             if !piece.is_empty() {
-                let style = style();
+                let style = style(&piece);
                 out.push(TextRun::new(piece, CharStyle { kerning: kerning.or(style.kerning), ..style }));
             }
             at = end;
@@ -5733,6 +5978,7 @@ mod tests {
             anchor: (0.0, 0.0),
             lines: ys.iter().map(|y| (0.0, *y)).collect(),
             laid_out: vec![],
+            spacing: None,
             frames: vec![FrameKind::Point([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])],
             paras,
             runs: vec![(
@@ -6244,6 +6490,180 @@ mod tests {
         assert_eq!(kept("Caf\u{e9}s openings\rto\r", &lines, area()), Some((vec![7, 12, 16, 18], vec![12])));
         assert_eq!(kept("one\rtwo\r", &[(4, false), (8, false)], area()), None);
         assert_eq!(kept("one two\r", &[(4, false), (8, false)], FrameKind::Point(NO_MATRIX)), None);
+    }
+
+    /// A line of the layout with one segment: its counts, and its glyph strike's other keys.
+    fn laid_line(counts: &str, glyphs: &str) -> Val {
+        read(format!("/99 /L /6 [ << /99 /S /15 << {counts} >> /6 [ << /99 /G {glyphs} >> ] >> ]").as_bytes()).unwrap()
+    }
+
+    /// The spaces of a layout go to the characters they follow, past a tab of three glyphs and a
+    /// hyphen the line adds. A tab's width is skipped, and tightening alone leaves kerning unknown.
+    #[test]
+    fn a_layouts_spaces_follow_its_characters() {
+        use SpacingAdjustment::{Fixed, Kerning, Unknown};
+        let spacing = |lines: &[Val], text: &str| glyph_spacing(&lines.iter().collect::<Vec<_>>(), text);
+        let space = |char, adjustment| LaidSpace { char, adjustment };
+        // "A", a tab, "VA" and a hyphen, then "V\r".
+        let first = laid_line(
+            "/0 4 /1 [ << /0 2 /1 1 /2 3 >> << /0 2 /1 3 /2 2 >> ] /2 1",
+            "/5 [ 9 3 3 3 9 9 9 ] /6 << /0 [ << /3 -1.5 >> << /4 30 >> << /3 0.25 /7 0.125 >> << >> ] /1 [ 1 3 1 2 ] >>",
+        );
+        let second = laid_line("/0 2", "/21 << /0 [ 9 3 ] >> /6 << /0 [ << /3 2 /6 true >> << /3 1 >> ] /1 [ 1 1 ] >>");
+        let whole = spacing(&[first.clone(), second.clone()], "A\tVAV\r").unwrap();
+        assert!(whole.separate);
+        assert_eq!(whole.spaces, [space(0, Fixed(-1.5)), space(2, Kerning(0.125)), space(3, Unknown), space(4, Unknown), space(5, Fixed(1.0))]);
+        // The kerning by itself counts at 0 too, and beside tightening the fixed space also has.
+        let kerned = laid_line("/0 2", "/5 [ 9 9 ] /6 << /0 [ << /3 2 /7 0 >> << /3 1 /6 true /7 0.5 >> ] /1 [ 1 1 ] >>");
+        assert_eq!(spacing(&[kerned], "AV").unwrap().spaces, [space(0, Kerning(0.0)), space(1, Kerning(0.5))]);
+        // Two characters drawn with one glyph.
+        let ligature = spacing(&[laid_line("/0 4 /1 [ << /0 1 /1 1 /2 2 >> ]", "/5 [ 9 9 9 ] /6 << /0 [ << /3 1 >> ] /1 [ 2 ] >>")], "Afin").unwrap();
+        assert!(!ligature.separate);
+        assert_eq!(ligature.spaces, [space(0, Fixed(1.0)), space(2, Fixed(1.0))]);
+        // Lines that hold part of the story, more than it, or other glyphs than they count.
+        assert_eq!(spacing(&[first.clone()], "A\tVAV\r"), None);
+        assert_eq!(spacing(&[first, second], "A\tVAV"), None);
+        assert_eq!(spacing(&[laid_line("/0 3", "/5 [ 9 9 ]")], "AVA"), None);
+        assert_eq!(spacing(&[laid_line("/0 2 /1 [ << /0 2 /1 0 /2 1000000000 >> ]", "/5 [ 9 9 ]")], "AV"), None);
+        for malformed in ["/5 [ 9 9 ] /6 << /0 [ << /7 1 >> << /7 2 >> ] /1 [ 1 ] >>", "/5 [ 9 9 ] /6 << /0 [ << /7 1 >> ] /1 [ 1000000000 ] >>"] {
+            assert_eq!(spacing(&[laid_line("/0 2", malformed)], "AV"), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn optical_kerning_at_line_ends_needs_its_own_adjustment() {
+        let first = read(
+            b"/99 /L /6 [ << /99 /S /15 << /0 1 >> /6 [ << /99 /G /5 [ 9 ] >> ] >> \
+              << /99 /S /15 << /0 2 >> /6 [ << /99 /G /5 [ 9 9 ] /6 << /0 [ << >> << /3 1 >> ] /1 [ 1 1 ] >> >> ] >> ]",
+        )
+        .unwrap();
+        let second = laid_line("/0 1", "/5 [ 9 ] /6 << /0 [ << /3 2 /7 0.5 >> ] /1 [ 1 ] >>");
+        let third = laid_line("/0 1", "/5 [ 9 ]");
+        let last = laid_line("/0 2", "/5 [ 9 3 ]");
+        let text = "ÉVAVAX\r";
+        let spacing = glyph_spacing(&[&first, &second, &third, &last], text).unwrap();
+        let mut s = story(text, &[0.0], &Para::default());
+        s.runs[0].1.auto_kerning = AutoKerning::Optical;
+        s.runs[0].1.size = 20.0;
+        let plain = text.strip_suffix('\r').unwrap();
+        let optical = s.optical_spaces(&spacing.spaces, plain).unwrap();
+        assert_eq!(optical.unknown, [3, 5]);
+        assert_eq!([0, 2, 3, 4, 5, 6].map(|byte| optical.after(byte)), [Some(0.0), Some(0.0), None, Some(25.0), None, Some(0.0)]);
+        // The penultimate line end also has manual kerning, as does the last printable letter.
+        s.kerns = vec![(4, None), (2, Some(30.0)), (1, None)];
+        assert_eq!(s.optical_spaces(&spacing.spaces, plain), Some(optical));
+    }
+
+    #[test]
+    fn optical_kerning_uses_the_last_style_after_the_runs_end() {
+        let mut s = story("XAVA\r", &[0.0], &Para::default());
+        let first = s.runs[0].1.clone();
+        let last = Style { auto_kerning: AutoKerning::Optical, size: 20.0, tracking: 20.0, ..first.clone() };
+        s.runs = vec![(1, first), (1, last)];
+        s.spacing = Some(GlyphSpacing { separate: true, spaces: vec![LaidSpace { char: 2, adjustment: SpacingAdjustment::Fixed(1.0) }] });
+        let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+        let NodeKind::Text(t) = node.kind else { panic!("not text") };
+        let optical = t.source_spacing_in_use().and_then(|s| s.optical.as_ref()).unwrap();
+        assert_eq!(optical.after(2), Some(30.0));
+    }
+
+    #[test]
+    fn a_glyph_with_combining_marks_does_not_indicate_a_ligature() {
+        let line = laid_line("/0 5 /1 [ << /0 1 /1 0 /2 3 >> ]", "/5 [ 9 9 9 ]");
+        assert!(glyph_spacing(&[&line], "e\u{301}\u{323}fi").unwrap().separate);
+        assert!(!glyph_spacing(&[&line], "ffifi").unwrap().separate);
+    }
+
+    /// Optical kerning keeps the file's spaces, as shares of the size and without the tracking they
+    /// hold. Manual kerning and tightening alone leave the Optical kerning unknown.
+    #[test]
+    fn type_keeps_the_optical_kerning_and_separate_letters_of_its_file() {
+        use SpacingAdjustment::{Fixed, Kerning, Unknown};
+        let read_type = |text: &str, spaces: Vec<LaidSpace>, edit: fn(&mut Story)| {
+            let mut s = story(text, &[0.0], &Para::default());
+            s.runs[0].1 = Style { auto_kerning: AutoKerning::Optical, size: 20.0, ..s.runs[0].1.clone() };
+            s.spacing = Some(GlyphSpacing { separate: true, spaces });
+            edit(&mut s);
+            let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not text") };
+            t.source_spacing_in_use().map(|s| (s.optical.clone(), s.separate))
+        };
+        let space = |char, adjustment| LaidSpace { char, adjustment };
+        let spaces = || vec![space(0, Fixed(-1.242)), space(1, Kerning(-1.0)), space(2, Fixed(0.1)), space(3, Fixed(0.5))];
+        let optical = |spaces: &[(usize, f64)], unknown: &[usize]| Some(OpticalSpacing { spaces: spaces.to_vec(), unknown: unknown.to_vec() });
+        // The É takes two bytes, and the last space is after the `\r` that ends the story.
+        assert_eq!(read_type("ÉVA\r", spaces(), |_| {}), Some((optical(&[(0, -62.1), (2, -50.0), (3, 5.0)], &[]), false)));
+        // A tracking of 100 is 2 of each space that isn't the kerning alone.
+        let tracked = read_type("ÉVA\r", spaces(), |s| s.runs[0].1.tracking = 100.0);
+        assert_eq!(tracked, Some((optical(&[(0, -162.1), (2, -50.0), (3, -95.0)], &[]), false)));
+        let manual = read_type("ÉVA\r", spaces(), |s| s.kerns = vec![(1, None), (1, Some(30.0)), (2, None)]);
+        assert_eq!(manual, Some((optical(&[(0, -62.1), (3, 5.0)], &[2]), false)));
+        let tightened = read_type("ÉVAfi\r", vec![space(0, Unknown), space(2, Unknown)], |s| {
+            s.kerns = vec![(1, None), (1, Some(30.0)), (1, Some(50.0)), (3, None)];
+        });
+        let (spacing, separate) = tightened.unwrap();
+        assert!(separate);
+        let spacing = spacing.unwrap();
+        assert_eq!(spacing.unknown, [0, 2, 3]);
+        assert_eq!([0, 2, 3, 4].map(|byte| spacing.after(byte)), [None, None, None, Some(0.0)]);
+        let out_of_range = read_type("ÉVA\r", vec![space(1, Kerning(f64::MAX))], |_| {});
+        assert_eq!(out_of_range, Some((optical(&[], &[2]), false)));
+        assert_eq!(read_type("ÉVA\r", spaces(), |s| s.runs[0].1.h_scale = 0.5), None);
+        assert_eq!(read_type("ÉVA\r", spaces(), |s| s.runs[0].1.auto_kerning = AutoKerning::Metrics), None);
+        // A layout without spaces gives that the type has none.
+        assert_eq!(read_type("office\r", vec![], |_| {}), Some((optical(&[], &[]), true)));
+        assert_eq!(read_type("office\r", vec![], |s| s.runs[0].1.auto_kerning = AutoKerning::Metrics), Some((None, true)));
+        let joined = read_type("office\r", vec![], |s| s.spacing = Some(GlyphSpacing::default()));
+        assert_eq!(joined, Some((optical(&[], &[]), false)));
+        // A thread's first frame doesn't tell which characters the others have.
+        assert_eq!(read_type("office\r", vec![], |s| s.frames.push(FrameKind::Point(NO_MATRIX))), None);
+    }
+
+    /// Automatic kerning (key 11 at 1, or no key) sets East Asian characters on their proportional
+    /// widths. The other methods don't, and a run of other characters has nothing to set.
+    #[test]
+    fn automatic_kerning_sets_east_asian_characters_on_their_proportional_widths() {
+        let read_run = |text: &str, key: Option<f64>| {
+            let mut s = story(text, &[0.0], &Para::default());
+            s.runs[0].1.auto_kerning = auto_kerning(key.map(Val::Num).as_ref());
+            let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not text") };
+            let [run] = t.runs.as_slice() else { panic!("one run: {:?}", t.runs) };
+            (run.style.proportional_metrics, run.style.kerning, run.style.optical_kerning)
+        };
+        for (key, read) in [
+            (None, (true, None, false)),
+            (Some(1.0), (true, None, false)),
+            (Some(0.0), (false, Some(0.0), false)),
+            (Some(2.0), (false, None, true)),
+            (Some(3.0), (false, None, false)),
+        ] {
+            assert_eq!(read_run("「かな」\r", key), read, "{key:?}");
+        }
+        assert_eq!(read_run("Kana\r", Some(1.0)), (false, None, false));
+    }
+
+    /// A document written by name (version 11) keeps its lines' ends and spaces as one written by
+    /// number does.
+    #[test]
+    fn a_layout_written_by_name_ends_its_lines_and_spaces_its_type() {
+        let texts = Texts::read(
+            crate::import::tests_native::native_with_text(
+                "",
+                "/DocumentResources << /FontSet << /Resources [ ] >> /TextFrameSet << /Resources [ << /Resource << /Point [ 0 0 ] \
+                 /Data << /Type 0 >> >> >> ] >> >> /DocumentObjects << /OriginalNormalStyleFeatures << /FontSize 12 >> /TextObjects [ << /Model << /Text (AVA\\r) /StyleRun << /RunArray [ << /RunData << /StyleSheet << \
+                 /Features << /FontSize 20 /AutoKern 2 >> >> >> /Length 4 >> ] >> >> /View << /Frames [ << /Resource 0 >> ] \
+                 /Strikes [ << /StreamTag /FrameStrike /Children [ << /StreamTag /LineStrike /Children [ << /StreamTag /Segment \
+                 /Mapping << /CharacterCount 4 /GlyphCount 0 >> /Children [ << /StreamTag /GlyphStrike /Glyphs [ 1 2 1 3 ] \
+                 /GlyphAdjustments << /Data [ << /BackFixed -1.242 >> << >> ] /RunLengths [ 1 3 ] >> >> ] >> ] >> ] >> ] >> >> ] >>",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let story = texts.story(0).unwrap();
+        assert_eq!(story.laid_out, [(4, false)]);
+        let spaces = vec![LaidSpace { char: 0, adjustment: SpacingAdjustment::Fixed(-1.242) }];
+        assert_eq!(story.spacing, Some(GlyphSpacing { separate: true, spaces }));
     }
 
     /// A `\x03` ends a line inside its paragraph: it comes in as a forced line break, and the

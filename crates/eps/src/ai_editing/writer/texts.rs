@@ -1113,6 +1113,18 @@ fn eight_decimals(v: f64) -> f64 {
     (v * 1e8).round() / 1e8
 }
 
+/// Has `text` characters that automatic kerning sets on their proportional widths?
+fn has_east_asian(text: &str) -> bool {
+    text.chars().any(vectorcraft_text::is_cjk)
+}
+
+/// Does key 11 of a run of `text` in style `st` hold its Proportional Metrics? Only automatic
+/// kerning by the font's own pairs sets East Asian characters on their proportional widths, and
+/// other characters have none to keep.
+fn holds_proportional_metrics(st: &CharStyle, text: &str) -> bool {
+    st.proportional_metrics && !st.optical_kerning && st.kerning != Some(0.0) && has_east_asian(text)
+}
+
 /// The manual kerning of characters in style `st` that key 8 of their story's text holds, as the
 /// reader's `manual_kerning` reads it, in thousandths of an em. `None` for automatic kerning, for a
 /// value the reader doesn't read, and for a 0 without optical kerning, which key 11 of the run holds
@@ -1384,9 +1396,9 @@ fn loses(
         Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
         other => other.clone(),
     };
-    let mut run_lost = |s: &CharStyle| {
+    let run_lost = |r: &TextRun| {
         // What draws nothing isn't lost.
-        let s = drawn(s.clone());
+        let s = drawn(r.style.clone());
         let style_name = s.style_name.clone().filter(|name| char_styles.holds(name));
         // A Lab color is written as RGB, unless an art style holds it with its link.
         let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
@@ -1394,6 +1406,7 @@ fn loses(
             // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
+            proportional_metrics: holds_proportional_metrics(&s, &r.text),
             overprint_fill: s.overprint_fill,
             // Not part of the look, so losing it isn't reported.
             new_type: s.new_type,
@@ -1420,7 +1433,7 @@ fn loses(
     };
     let area = AreaOptions::default();
     let text = t.plain_text();
-    t.runs.iter().any(|r| run_lost(&r.style))
+    t.runs.iter().any(run_lost)
         || kerning_past_reader(&t.runs)
         || stored_paras(t).iter().any(para_lost)
         || text.split('\n').enumerate().any(text_lost)
@@ -2045,10 +2058,10 @@ impl TextDoc {
         i as i64
     }
 
-    /// The character attributes of a run in style `st` (its patterns placed in the document,
-    /// [`placed_run`]), at `scale` (document points to a unit of the text document), as the
-    /// reader's `Texts::style` reads them.
-    fn char_features(&mut self, st: &CharStyle, scale: f64) -> V {
+    /// The character attributes of a run in style `st` (its patterns placed in the
+    /// document, [`placed_run`]), at `scale` (document points to a unit of the text document), as the
+    /// reader's `Texts::style` reads them. `east_asian` says whether the run contains East Asian text.
+    fn char_features(&mut self, st: &CharStyle, east_asian: bool, scale: f64) -> V {
         let font = self.font(st);
         let num = |v: f64, d: f64| if v.is_finite() { v } else { d };
         // Sizes to eight decimals: the reader reads a size of 0 as none.
@@ -2070,12 +2083,14 @@ impl TextDoc {
         if turn != 0.0 {
             d.push((10, real(turn)));
         }
-        // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
-        // font's own, except where the run's style sets one ([`char_sheets::unset`]). Manual kerning is
-        // in key 8 of the story's text ([`kern_runs`]).
+        // The automatic kerning, as the reader reads key 11: 0 none, 2 optical, 3 the font's own with
+        // East Asian characters on their full widths. No key is the font's own with those characters
+        // on their proportional widths, except where the run's style sets one
+        // ([`char_sheets::unset`]). Manual kerning is in key 8 of the story's text ([`kern_runs`]).
         match st.kerning {
             _ if st.optical_kerning => d.push((11, V::Int(2))),
             Some(0.0) => d.push((11, V::Int(0))),
+            _ if !st.proportional_metrics && east_asian => d.push((11, V::Int(3))),
             _ => {}
         }
         let caps = if st.all_caps {
@@ -2269,8 +2284,9 @@ impl TextDoc {
                 piece.push('\r');
             }
             text.push_str(&piece);
+            let east_asian = has_east_asian(&r.text);
             for (i, (n, sheet)) in self.paragraph_stretches(t, &piece, &mut para).into_iter().enumerate() {
-                let features = self.char_features(&r.style, scale);
+                let features = self.char_features(&r.style, east_asian, scale);
                 let run = self.char_sheets.run(r.style.style_name.as_deref(), features, sheet);
                 match char_runs.last_mut() {
                     // One run where it keeps the same attributes in both paragraphs.
@@ -2285,7 +2301,7 @@ impl TextDoc {
             text.push('\r');
             let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
             self.lost |= held_kerning(&style).is_some();
-            let features = self.char_features(&style, scale);
+            let features = self.char_features(&style, false, scale);
             let sheet = self.para_sheets.place(t.para_at(0));
             char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features, sheet), 1));
         }

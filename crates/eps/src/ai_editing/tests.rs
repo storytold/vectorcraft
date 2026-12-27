@@ -11243,6 +11243,45 @@ fn kerning_turned_off_or_optical_comes_back() {
     }
 }
 
+/// Proportional Metrics of East Asian type with automatic kerning comes back on or off: on, the run
+/// writes no kerning method, and off, the method that kerns Roman type alone (3). It can't be written
+/// beside another method or for other characters, which is reported.
+#[test]
+fn proportional_metrics_of_east_asian_type_comes_back() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let on = CharStyle { proportional_metrics: true, ..style(14.0, Color::BLACK) };
+    let off = style(14.0, Color::BLACK);
+    let kerned = |st: &CharStyle, kerning: f64| CharStyle { kerning: Some(kerning), ..st.clone() };
+    let optical = CharStyle { optical_kerning: true, ..on.clone() };
+    // The text and its style, the method written, and whether it comes back as it was.
+    for (text, st, method, kept) in [
+        ("かな", on.clone(), None, true),
+        ("かな", off.clone(), Some(3), true),
+        ("かな", kerned(&on, 40.0), None, true),
+        ("かな", kerned(&off, 40.0), Some(3), true),
+        ("かな", kerned(&off, 0.0), Some(0), true),
+        ("かな", kerned(&on, 0.0), Some(0), false),
+        ("かな", optical, Some(2), false),
+        ("Kana", off, None, true),
+        ("Kana", on, None, false),
+    ] {
+        let case = format!("{text} {:?} {} {}", st.kerning, st.optical_kerning, st.proportional_metrics);
+        let doc = one_text(TextObject::point(craft_geom::Point::new(20.0, 40.0), text, st.clone()));
+        let want: &[&str] = if kept { &[] } else { &[writer::TYPE_ATTRIBUTES] };
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, want, "{case}");
+        // A paragraph's keys 11 and 12 are its hyphenation.
+        let decoded = text_document(&program(&doc)).replace("/11 3 /12 3 ", "");
+        let methods: Vec<i32> = (0..4).filter(|m| decoded.contains(&format!("/11 {m} "))).collect();
+        assert_eq!(methods, Vec::from_iter(method), "{case}: {decoded}");
+        let back = only_text(&read_back(&doc)).runs[0].style.clone();
+        assert_eq!(
+            (back.proportional_metrics, back.kerning, back.optical_kerning),
+            (st.proportional_metrics && kept, st.kerning, st.optical_kerning),
+            "{case}"
+        );
+    }
+}
+
 /// A document of one text object `t` on its first layer.
 fn one_text(t: vectorcraft_doc::TextObject) -> Document {
     let mut doc = Document::new(300.0, 200.0);

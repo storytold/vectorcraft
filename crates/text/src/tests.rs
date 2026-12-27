@@ -1,7 +1,7 @@
 use super::*;
 use craft_geom::PathData;
 use kurbo::{Affine, Shape};
-use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
+use vectorcraft_doc::{CharStyle, Justify, OpticalSpacing, TextKind, TextRun};
 
 mod aki;
 mod alternates;
@@ -844,6 +844,91 @@ fn area_alignment_and_justify() {
     assert!(l.lines[n - 1].x1 < frame.x1 - 1.0, "last line not justified");
     let l = layout(db(), &area("Wide", style(12.0), frame, Justify::JustifyAll));
     assert!((l.lines[0].x1 - frame.x1).abs() < 1e-6);
+}
+
+/// Optical type takes the spaces its file gives after its characters, at any size and beside its
+/// tracking, until it is edited. In a font that isn't here it is measured as other type is.
+#[test]
+fn optical_type_keeps_its_files_spaces_until_it_is_edited() {
+    let optical = |size: f64| CharStyle { optical_kerning: true, ..style(size) };
+    let advances = |t: &TextObject| layout(db(), t).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    // The space each letter of `t` has after it beyond its own width, in thousandths of an em.
+    let spaces = |t: &TextObject, size: f64| -> Vec<f64> {
+        let own = advances(&point("AVA", CharStyle { kerning: Some(0.0), ..style(size) }));
+        let set = advances(t);
+        assert_eq!((set.len(), own.len()), (3, 3));
+        set.iter().zip(own).map(|(set, own)| ((set - own) / size * 1e6).round() / 1e3).collect()
+    };
+    let given = |spaces: &[(usize, f64)], unknown: &[usize]| Some(OpticalSpacing { spaces: spaces.to_vec(), unknown: unknown.to_vec() });
+    let mut t = point("AVA", optical(20.0));
+    let measured = spaces(&t, 20.0);
+    assert!(measured[0] != 0.0 && measured[0] != -30.0, "the test needs other spaces than the font's own: {measured:?}");
+    t.keep_source_spacing(given(&[(0, -30.0), (2, 7.0)], &[]), false);
+    assert_eq!(spaces(&t, 20.0), [-30.0, 0.0, 0.0], "the last letter has no pair");
+    // A file that gives no spaces has none, and a pair with manual kerning in the file is measured
+    // once that is taken off.
+    let mut unspaced = t.clone();
+    unspaced.keep_source_spacing(given(&[], &[]), false);
+    assert_eq!(spaces(&unspaced, 20.0), [0.0, 0.0, 0.0]);
+    let mut unkerned = t.clone();
+    for input in [given(&[(0, -30.0)], &[1]), given(&[(0, -30.0), (1, f64::MAX)], &[])] {
+        unkerned.keep_source_spacing(input, false);
+        assert_eq!(spaces(&unkerned, 20.0), [-30.0, measured[1], 0.0]);
+    }
+    let mut larger = t.clone();
+    larger.runs[0].style.size = 50.0;
+    larger.runs[0].style.tracking = 100.0;
+    assert_eq!(spaces(&larger, 50.0), [70.0, 100.0, 100.0]);
+    let mut scaled = t.clone();
+    scaled.xf = Affine::scale_non_uniform(4.0, 2.0);
+    assert!(scaled.scale_text_attributes());
+    assert!(scaled.source_spacing_in_use().is_some(), "its scale takes its spaces along");
+    // Another run of the same letters, and a font or a style of one that isn't here.
+    let mut edited = t.clone();
+    edited.runs[0].text = "VAV".into();
+    assert_eq!(advances(&edited), advances(&point("VAV", optical(20.0))));
+    for (family, face) in [("No Such Font", "Regular"), ("Source Sans 3", "Fraktur")] {
+        let mut substituted = point("AVA", CharStyle { font_family: family.into(), font_style: face.into(), ..optical(20.0) });
+        let plain = advances(&substituted);
+        substituted.keep_source_spacing(given(&[(0, -30.0)], &[]), false);
+        assert_eq!(advances(&substituted), plain, "{family} {face}");
+    }
+    // An exact family and style can still resolve to a different face than the file names.
+    let face = db().style_face(&optical(20.0)).unwrap();
+    let own_name = face.postscript_names().into_iter().next().unwrap().to_ascii_lowercase();
+    for (name, expected) in [("MissingTestFace-Regular", measured.as_slice()), (own_name.as_str(), [-30.0, 0.0, 0.0].as_slice())] {
+        let mut named = point("AVA", CharStyle { font_postscript: Some(name.into()), ..optical(20.0) });
+        named.keep_source_spacing(given(&[(0, -30.0)], &[]), false);
+        assert_eq!(spaces(&named, 20.0), expected, "{name}");
+    }
+    for (version, expected) in [("MissingTestFontVersion", measured.as_slice()), (face.version.as_str(), [-30.0, 0.0, 0.0].as_slice())] {
+        let mut versioned = point("AVA", CharStyle { font_version: Some(version.into()), ..optical(20.0) });
+        versioned.keep_source_spacing(given(&[(0, -30.0)], &[]), false);
+        assert_eq!(spaces(&versioned, 20.0), expected, "{version}");
+    }
+    // A ligature has the space after its last letter, and one within it is not used.
+    let mut ligature = point("fin", CharStyle { optical_kerning: true, ..serif(20.0) });
+    ligature.keep_source_spacing(given(&[], &[]), false);
+    let own = advances(&ligature);
+    ligature.keep_source_spacing(given(&[(0, 90.0), (1, 40.0)], &[]), false);
+    let set = advances(&ligature);
+    assert_eq!((own.len(), set.len()), (2, 2));
+    assert!((set[0] - own[0] - 0.8).abs() < 1e-6 && (set[1] - own[1]).abs() < 1e-6, "{own:?} {set:?}");
+}
+
+/// Type whose file draws a glyph for each letter forms no ligature, even one its style asks for.
+#[test]
+fn type_its_file_sets_letter_by_letter_forms_no_ligatures() {
+    for features in [vec![], vec!["liga".to_string(), "dlig".to_string()]] {
+        let mut t = point("fi", CharStyle { features, ..serif(20.0) });
+        assert_eq!(layout(db(), &t).glyphs.len(), 1);
+        let opts = LayoutOptions { features: OtFeatures { separate: true, ..OtFeatures::default() }, ..LayoutOptions::default() };
+        assert_eq!(layout_with(db(), &t, &opts).glyphs.len(), 2);
+        t.keep_source_spacing(None, true);
+        assert_eq!(layout(db(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+        t.runs[0].text = "fit".into();
+        assert_eq!(layout(db(), &t).glyphs.len(), 2, "the ligature forms once the text is edited");
+    }
 }
 
 /// Area type in a frame `width` wide that keeps the lines `ends` and `hyphens` of its file.
