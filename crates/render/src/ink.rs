@@ -462,16 +462,20 @@ type Cached<T> = Mutex<Vec<(Arc<Cms>, Arc<T>, u64)>>;
 /// don't make them again and again.
 const KEPT_TABLES: usize = 4;
 
-/// The last table generation handed out: images made with a table are cached under its
-/// generation (see [`crate::images`]), and none is ever reused.
+/// The last generation handed out: images made with a table are cached under its generation (see
+/// [`crate::images`]), and none is ever given to other colour settings or another profile.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// A conversion keeps its identity while its CMS is alive, even if a bounded LUT cache
 /// evicts its tables. Derived pixels must remain addressable after such an eviction.
 pub(crate) fn conversion_identity() -> u64 {
+    identity_of(&cms::active())
+}
+
+/// [`conversion_identity`] of `cms`.
+fn identity_of(cms: &Arc<Cms>) -> u64 {
     static OWNERS: Mutex<Vec<(Weak<Cms>, u64)>> = Mutex::new(Vec::new());
-    let cms = cms::active();
-    let owner = Arc::downgrade(&cms);
+    let owner = Arc::downgrade(cms);
     let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     owners.retain(|(c, _)| c.strong_count() > 0);
     if let Some((_, id)) = owners.iter().find(|(c, _)| c.ptr_eq(&owner)) {
@@ -487,7 +491,8 @@ static DISPLAY: Cached<InkLut> = Mutex::new(Vec::new());
 static SEPARATE: Cached<[ProofLut; 2]> = Mutex::new(Vec::new());
 
 /// The table in `slot` for the active colour settings, built by `build` when none is kept for
-/// them, and its generation.
+/// them, and its generation ([`identity_of`] those settings): a table built again for the same
+/// settings gives the same pixels, so it keeps its generation.
 fn cached<T>(slot: &Cached<T>, build: impl FnOnce(&Cms) -> T) -> (Arc<T>, u64) {
     let cms = cms::active();
     let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,7 +500,7 @@ fn cached<T>(slot: &Cached<T>, build: impl FnOnce(&Cms) -> T) -> (Arc<T>, u64) {
         return (t.clone(), *g);
     }
     let t = Arc::new(build(&cms));
-    let g = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    let g = identity_of(&cms);
     if s.len() >= KEPT_TABLES {
         s.remove(0);
     }
@@ -1622,16 +1627,33 @@ mod tests {
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 2), "{got:?} vs {want:?}");
     }
 
+    /// Documents drawn in turn through their own settings each keep their table. One made again,
+    /// after the tables of other settings took its place, keeps its generation, so images made with
+    /// the first one are found under the same keys.
     #[test]
-    fn tables_of_two_color_settings_are_kept_side_by_side() {
-        // Two documents drawn in turn through their own settings each keep their tables.
-        let settings = || Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
-        let (a, b) = (settings(), settings());
-        let tables = |c: &Arc<Cms>| cms::with_active(c.clone(), || (display_lut().1, separation().1));
-        let (first_a, first_b) = (tables(&a), tables(&b));
-        assert_ne!(first_a, first_b, "each settings get their own tables");
-        assert_eq!(tables(&a), first_a, "the first settings' tables are not made again");
-        assert_eq!(tables(&b), first_b, "the second settings' tables are not made again");
+    fn tables_of_color_settings_are_kept_side_by_side_and_keep_their_generations() {
+        // Tables of this test alone, each the number of tables made so far.
+        let slot: Cached<usize> = Mutex::new(Vec::new());
+        let made = std::cell::Cell::new(0);
+        let table = |c: &Arc<Cms>| {
+            cms::with_active(c.clone(), || {
+                let (table, generation) = cached(&slot, |_| {
+                    made.set(made.get() + 1);
+                    made.get()
+                });
+                (*table, generation)
+            })
+        };
+        let settings: Vec<_> = (0..=KEPT_TABLES).map(|_| Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap())).collect();
+        let (a, b) = (&settings[0], &settings[1]);
+        let (first_a, first_b) = (table(a), table(b));
+        assert_eq!((first_a.0, first_b.0), (1, 2), "each settings get their own table");
+        assert_ne!(first_a.1, first_b.1);
+        assert_eq!((table(a), table(b)), (first_a, first_b), "neither is made again");
+        for other in &settings[2..] {
+            table(other);
+        }
+        assert_eq!(table(a), (KEPT_TABLES + 2, first_a.1), "made again, with its generation");
     }
 
     #[test]

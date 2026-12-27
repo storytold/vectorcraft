@@ -1405,7 +1405,7 @@ mod tests {
         let held = u64::from(samples) / 2 * 3;
         assert!(u64::from(samples) > vectorcraft_doc::MAX_RASTER_ALLOC);
         assert_eq!(blob.inks_memory(), Some(held));
-        let fits = |limit, room| vectorcraft_doc::with_max_raster_alloc(limit, || with_decode_room(room, || crate::blobs::deep_inks_fit(&blob)));
+        let fits = |limit, room| vectorcraft_doc::with_max_raster_alloc(limit, || with_decode_room(room, || crate::blobs::deep_inks_fit(&blob, 2)));
         assert!(fits(held, held));
         assert!(!fits(held, held - 1));
         assert!(!fits(held - 1, u64::MAX));
