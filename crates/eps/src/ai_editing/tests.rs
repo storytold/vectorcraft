@@ -10043,8 +10043,8 @@ fn bunri_kinshi_comes_back_with_or_without_a_pair() {
 }
 
 /// Each paragraph's Roman Hanging Punctuation, Kurikaeshi Moji Shori and Single-line or Every-line
-/// Composer come back, and nothing is reported. The Standard and Balanced Composers come back as the
-/// one of those two that breaks lines as they do, and are reported.
+/// Composer come back, and nothing is reported. The Standard and Balanced Composers are reported, and
+/// come back as the Single-line Composer when they break one line at a time, else as the Every-line one.
 #[test]
 fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
     use vectorcraft_doc::{Composer, ParaStyle};

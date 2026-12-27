@@ -2721,7 +2721,8 @@ impl Story {
     }
 
     /// Keep the lines the file laid area type `t` out in ([`vectorcraft_doc::SourceLines`]), when it
-    /// is one frame's and some line of it ends inside a paragraph.
+    /// is one frame's and some line of it ends inside a paragraph, or its frame isn't an upright box:
+    /// where a line of a paragraph of its own goes there depends on the file's layout too.
     fn keep_lines(&self, t: &mut TextObject) {
         if !matches!(self.frames.as_slice(), [FrameKind::Area(..)]) {
             return;
@@ -2741,7 +2742,7 @@ impl Story {
             }
         }
         ends.dedup();
-        if wraps {
+        if wraps || (!ends.is_empty() && t.in_shaped_frame()) {
             t.keep_source_lines(ends, hyphens);
         }
     }
@@ -2876,20 +2877,23 @@ impl Story {
         if (want - first.baseline).abs() <= SAME || !min.is_finite() {
             return false;
         }
-        if min <= 0.0 {
-            // A shaped frame can drop the line laid out here by more than its first baseline: the
-            // file's is tried at its own distance from the frame's top, and kept if the line goes there.
-            let top = match &probe.kind {
-                TextKind::Area { frame } if !t.vertical => frame.bounds().map(|b| b.y0),
-                _ => None,
-            };
-            let Some(from_top) = top.map(|top| want - top).filter(|v| v.is_finite() && *v > 0.0) else { return false };
-            (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, from_top);
+        // A shaped frame can drop the line below its first baseline to where it has room, so the two
+        // differ by more than the file's line moves: the file's distance from the frame's top is
+        // taken when the line goes there with it.
+        if !t.vertical
+            && let TextKind::Area { frame } = &probe.kind
+            && let Some(top) = frame.bounds().map(|b| b.y0)
+            && (first.baseline - top - first.first_baseline).abs() > 1e-6
+            && want - top > 0.0
+        {
+            (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, want - top);
             let tried = vectorcraft_text::layout(db, &probe);
-            if !tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= SAME) {
-                return false;
+            if tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= SAME) {
+                min = want - top;
             }
-            min = from_top;
+        }
+        if min <= 0.0 {
+            return false;
         }
         t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
         t.area.first_baseline_min = min;
@@ -6315,7 +6319,7 @@ mod tests {
     }
 
     /// Area type keeps the breaks inside its paragraphs, in the bytes of its text; type of paragraphs
-    /// of a line each, and point type, has none to keep.
+    /// of a line each in an upright box, and point type, has none to keep.
     #[test]
     fn area_type_keeps_the_lines_its_file_laid_out() {
         let kept = |text: &str, laid_out: &[(usize, bool)], frame: FrameKind| {
@@ -6332,6 +6336,9 @@ mod tests {
         assert_eq!(kept("Caf\u{e9}s openings\rto\r", &lines, area()), Some((vec![7, 12, 16, 18], vec![12])));
         assert_eq!(kept("one\rtwo\r", &[(4, false), (8, false)], area()), None);
         assert_eq!(kept("one two\r", &[(4, false), (8, false)], FrameKind::Point(NO_MATRIX)), None);
+        // In a round frame a line of its own is kept too.
+        let round = FrameKind::Area(circle(), AreaFrame::default(), NO_MATRIX);
+        assert_eq!(kept("one\r", &[(4, false)], round), Some((vec![3], vec![])));
     }
 
     /// A `\x03` ends a line inside its paragraph: it comes in as a forced line break, and the
@@ -6376,7 +6383,8 @@ mod tests {
     }
 
     /// The file sets three lines in a frame whose third line's descent passes its bottom: the frame
-    /// grows from its bottom so the third shows. Only when the story's one frame is area type.
+    /// grows from its bottom so the third shows. The story's first frame has to be area type, and in a
+    /// threaded story the frame takes no text the file has in the next one.
     #[test]
     fn the_last_lines_the_file_sets_in_its_frame_show() {
         let db = vectorcraft_text::FontDb::global();

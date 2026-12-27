@@ -2245,4 +2245,14 @@ fn area_type_from_a_file_keeps_its_lines_through_saving_and_an_edit() {
     let t = imported_frame(doc, id);
     assert!(t.source_lines_in_use().is_none(), "its text isn't the file's any more");
     assert_eq!(ends(t)[..lines.len() - 1], lines[..lines.len() - 1]);
+
+    // Type set in the Every-line Composer stays so, though the Single-line one finds its breaks.
+    let mut every = Document::clone(doc);
+    let Some(NodeKind::Text(t)) = every.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+    t.runs[0].text = TEXT.into();
+    t.para.composer = Composer::EveryLine;
+    t.keep_source_lines(lines.clone(), vec![]);
+    open(&mut s, "every.vectorcraft", &vectorcraft_format::save(&every, false), json!({})).unwrap();
+    let t = imported_frame(&s.doc().unwrap().doc, id);
+    assert_eq!((t.para.composer, ends(t)), (Composer::EveryLine, lines));
 }

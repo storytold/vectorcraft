@@ -213,7 +213,7 @@ const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
 /// The breaks of left-to-right paragraph `pr` (glyphs `sg`, the first `marker` its list marker's)
 /// as its file laid it out in `lines`: the glyph each line ends before and whether a hyphen ends
 /// it, as [`compose_para`] gives them. None, so that the paragraph is composed, when the file has no
-/// break in it, a break falls inside a glyph, or the lines don't suit the room there is here: one
+/// break in it (one line where every line is as wide), a break falls inside a glyph, or the lines don't suit the room there is here: one
 /// runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
 /// word would have fit (an object it wraps round in the file is hidden or was moved). A line is as
 /// wide as it is set: a justified one with its spacing closed as far as `flex` lets it, an aligned
@@ -237,7 +237,13 @@ pub(super) fn source_breaks(
     let mut sim = pen.clone();
     sim.keep_lines(true);
     let mut placed = true;
-    for (byte, hyphenated) in lines.within(pr.start, pr.end)? {
+    let found: Vec<(usize, bool)> = match lines.within(pr.start, pr.end) {
+        Some(found) => found.collect(),
+        // A paragraph of one line has no break, but where the line goes depends on the frame's shape.
+        None if !constant_width(pen.regions) && lines.one_line(pr.start, pr.end) => vec![(pr.end, false)],
+        None => return None,
+    };
+    for (byte, hyphenated) in found {
         let from = out.last().map_or(0, |&(end, _)| end);
         let end = marker + sg.get(marker..)?.partition_point(|g| g.byte < byte);
         if end <= from || sg.get(end).map_or(pr.end, |g| g.byte) != byte {

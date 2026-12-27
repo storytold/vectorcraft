@@ -31,6 +31,13 @@ impl SourceLines {
         let ends = ends.iter().take_while(move |&&end| !std::mem::replace(&mut past, end >= to));
         Some(ends.map(move |&end| (end.min(to), self.hyphens.binary_search(&end).is_ok())))
     }
+
+    /// Are the plain text's bytes `from..to` (a paragraph without its `\n`) one line of the file's?
+    pub fn one_line(&self, from: usize, to: usize) -> bool {
+        let at = self.ends.partition_point(|&end| end <= from);
+        let starts = from == 0 || at.checked_sub(1).and_then(|k| self.ends.get(k)) == Some(&from);
+        starts && self.ends.get(at).is_some_and(|&end| end == to || end == to + 1)
+    }
 }
 
 /// `style` without what only paints its characters or names it: what is left decides their widths
@@ -138,6 +145,11 @@ impl TextObject {
         let setting = (self.optical_margin, self.system_layout, self.fractional_widths, self.dynamic_text);
         parts.push(serde_json::to_string(&(cells, setting)).ok()?);
         Some(text_hash(parts.iter().map(String::as_str)))
+    }
+
+    /// Is this area type in a frame that isn't an upright box, so that its lines differ in width?
+    pub fn in_shaped_frame(&self) -> bool {
+        matches!(&self.kind, TextKind::Area { frame } if !frame_shape(frame).starts_with("box "))
     }
 
     /// Keep the lines the type's file laid it out in: `ends` and `hyphens` as [`SourceLines`] has

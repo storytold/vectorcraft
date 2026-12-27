@@ -1021,6 +1021,11 @@ fn a_round_frame_keeps_the_files_lines_from_its_top() {
     for (line, want) in laid.lines.iter().zip(&baselines) {
         assert!((line.baseline - want).abs() < 1e-6, "{} for {want}", line.baseline);
     }
+    // A heading of one line stands at the top too, whatever follows it.
+    t.runs[0].text = "nnn\nnnn".into();
+    t.keep_source_lines(vec![4, 7], vec![]);
+    let heading = layout(db(), &t).lines.first().map(|l| (l.end, l.baseline));
+    assert!(heading.is_some_and(|(end, b)| end == 3 && (b - 8.6).abs() < 1e-6), "{heading:?}");
 }
 
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its
