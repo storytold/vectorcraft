@@ -375,9 +375,7 @@ fn an_opacity_on_a_design_copy_in_a_series_is_not_kept() {
     assert!(spec(&s, id).series_paints.first().is_none_or(|p| p.fill_opacity.is_none()));
 }
 
-/// A generated area-text design cannot be restored as an editable frame by a recorded gradient replay.
-#[test]
-fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_history() {
+fn generated_area_text_design() -> (Session, NodeId) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let frame = NodeId(
@@ -400,6 +398,13 @@ fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_hist
         found.expect("the generated design copy retains its area-text frame")
     };
     assert!(s.doc().unwrap().doc.is_graph_design_art(generated));
+    (s, generated)
+}
+
+/// A generated area-text design cannot be restored as an editable frame by a recorded gradient replay.
+#[test]
+fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_history() {
+    let (mut s, generated) = generated_area_text_design();
     s.execute("select.typePath", &json!({"ids": [generated.0]})).unwrap();
 
     let defaults = format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors));
@@ -409,6 +414,21 @@ fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_hist
     assert!(err.contains("exactly one selected text frame"), "{err}");
     assert_eq!(format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors)), defaults);
     assert_eq!(s.doc().unwrap().doc.node(generated).unwrap().appearance, appearance);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn gradient_edits_skip_characters_of_generated_design_art() {
+    let (mut s, generated) = generated_area_text_design();
+    s.execute("select.set", &json!({"ids": [generated.0]})).unwrap();
+    s.select_tool("type", crate::ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": generated.0, "start": 0, "end": 2}));
+    assert_eq!(s.proxy_text_selection(), Some((generated, 0, 2, false)));
+    let before = s.doc().unwrap().doc.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let edited = s.execute("paint.editGradient", &json!({"kind": "linear", "stroke": false})).unwrap();
+    assert_eq!(edited["ids"], json!([]));
+    assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
 
@@ -8046,7 +8066,7 @@ fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
     same(&moved, &columns(&s, id), "after a move");
     // A scale along the graph's own axes scales its plot along them (the scaled labels may take another share of it).
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    s.execute("object.scale", &json!({"sx": 150, "sy": 100})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "basis": "box"})).unwrap();
     s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
     let scaled = spec(&s, id).rect;
     assert!((scaled.width() - 1.5 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{rect:?} became {scaled:?}");
@@ -8993,6 +9013,114 @@ fn stroke_and_gradient_edits_on_a_labels_characters_are_kept_for_its_kind() {
     assert_eq!((st.stroke_width, st.stroke_cap), (3.0, vectorcraft_doc::LineCap::Round));
     assert!(matches!(&st.fill, Paint::Gradient(g) if g.geom.is_none()), "{:?}", st.fill);
     assert_eq!(label_run_style(&s, id, "Axes", "Q1"), category, "the category labels are left as they were");
+}
+
+/// A gradient edit of some of a label's characters is not kept for its kind, also when it leaves all of the label's
+/// characters alike. One of the label's whole text is.
+#[test]
+fn a_gradient_edit_of_part_of_a_label_is_not_kept_for_its_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    s.execute("paint.setFill", &json!({"ids": [q2.0], "gradient": {"kind": "linear"}})).unwrap();
+    let kept = spec(&s, id).label_styles;
+    assert!(kept.categories.is_some(), "the paint of the whole label is kept");
+    let radial = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial);
+    s.select_tool("type", crate::ViewInfo::default()).unwrap();
+    for (start, end) in [(0, 1), (1, 2)] {
+        s.set_tool_option("textSelection", &json!({"id": q2.0, "start": start, "end": end}));
+        s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": false})).unwrap();
+        assert_eq!(spec(&s, id).label_styles, kept, "characters {start}..{end}");
+    }
+    let NodeKind::Text(t) = label_node(&s, id, "Axes", "Q2").kind else { panic!("Q2 is not type") };
+    let fills: Vec<&Paint> = t.runs.iter().map(|r| &r.style.fill).collect();
+    assert!(radial(fills[0]) && fills.iter().all(|f| *f == fills[0]), "both edits leave the characters alike: {fills:?}");
+    s.set_tool_option("textSelection", &json!({"id": q2.0, "start": 0, "end": 2}));
+    s.execute("paint.editGradient", &json!({"reverse": true, "stroke": false})).unwrap();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    label_looks(&mut s, id);
+    let q1 = label_run_style(&s, id, "Axes", "Q1").fill;
+    assert!(radial(&q1), "an edit of the whole text is kept: {q1:?}");
+}
+
+/// A gradient given to a label's whole text is kept for its kind, also when edits of its parts already gave it to every
+/// character. A kept stroke has a weight.
+#[test]
+fn a_gradient_given_to_a_whole_label_again_is_kept_for_its_kind() {
+    for stroke in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        s.select_tool("type", crate::ViewInfo::default()).unwrap();
+        let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+        let edit = |s: &mut Session, start: usize, end: usize| {
+            s.set_tool_option("textSelection", &json!({"id": q2.0, "start": start, "end": end}));
+            s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": stroke})).unwrap();
+        };
+        edit(&mut s, 0, 1);
+        edit(&mut s, 1, 2);
+        assert_eq!(spec(&s, id).label_styles.categories, None, "stroke {stroke}: the parts are not kept");
+        let before = steps(&s);
+        // A stop the gradient does not have: the edit changes nothing, on the label or on the graph.
+        s.set_tool_option("textSelection", &json!({"id": q2.0, "start": 0, "end": 2}));
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(q2).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("Q2 is not type") };
+        t.cached_bounds = None;
+        s.execute("paint.editGradient", &json!({"stop": {"index": 99, "color": "#ff0000"}, "stroke": stroke})).unwrap();
+        assert_eq!((spec(&s, id).label_styles.categories, steps(&s)), (None, before), "stroke {stroke}: nothing to keep");
+        edit(&mut s, 0, 2);
+        assert_eq!(steps(&s), before + 1, "stroke {stroke}: the graph keeps it in one undo step");
+        edit(&mut s, 0, 2);
+        assert_eq!(steps(&s), before + 1, "stroke {stroke}: the graph already keeps it");
+        s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+        label_looks(&mut s, id);
+        let q1 = label_run_style(&s, id, "Axes", "Q1");
+        let paint = if stroke { &q1.stroke } else { &q1.fill };
+        assert!(matches!(paint, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial), "stroke {stroke}: {paint:?}");
+        assert!(!stroke || q1.stroke_width > 0.0, "the kept stroke has a weight");
+    }
+}
+
+/// A gradient stroke given to a whole label keeps the weight the label shows when its kind keeps none, and leaves the
+/// weight the kind keeps alone.
+#[test]
+fn a_gradient_stroke_of_a_whole_label_is_kept_with_a_weight() {
+    // The label's scale, the weight its kind keeps before the edit, and the one after it.
+    every_case([(1.0, None, 2.0), (2.0, None, 2.0), (1.0, Some(5.0), 5.0)], |(scale, kind, kept)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        if let Some(weight) = kind {
+            s.execute("paint.setStroke", &json!({"ids": [q2.0], "color": "#ff0000"})).unwrap();
+            s.execute("stroke.set", &json!({"ids": [q2.0], "weight": weight})).unwrap();
+        }
+        if *scale != 1.0 {
+            s.execute("select.set", &json!({"ids": [q2.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": scale * 100.0, "sy": scale * 100.0})).unwrap();
+        }
+        // The label shows a 2 pt stroke weight, whatever its scale.
+        s.edit("Weight", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(q2).unwrap().kind else { panic!("Q2 is not type") };
+            for run in &mut t.runs {
+                run.style.stroke_width = 2.0 / scale;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.select_tool("type", crate::ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": q2.0, "start": 0, "end": 2}));
+        s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": true})).unwrap();
+        s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+        label_looks(&mut s, id);
+        for label in ["Q1", "Q2"] {
+            let style = label_run_style(&s, id, "Axes", label);
+            assert!(matches!(style.stroke, Paint::Gradient(_)), "{label}: {:?}", style.stroke);
+            assert!((style.stroke_width - kept).abs() < 1e-9, "{label}: {}", style.stroke_width);
+        }
+    });
 }
 
 /// `stroke.set`, `stroke.weightUp` and `stroke.weightDown` given the whole graph are kept for every kind of label.
@@ -10331,6 +10459,52 @@ fn paragraph_formats_are_kept_when_the_graph_is_drawn_again() {
     assert!(s.execute("text.setFormat", &json!({"wordSpacing": {"min": 90}})).is_err());
     let kept = spec(&s, col).label_styles.values_para.unwrap();
     assert_eq!(kept.justification.word_spacing, [60.0, 70.0, 80.0]);
+}
+
+/// An edit of a style that a graph's labels are in also changes the formats the graph keeps for them,
+/// so drawing the graph again brings back neither the style's old attributes nor its old name.
+#[test]
+fn labels_keep_an_edit_of_their_styles_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = s.execute("text.create", &json!({"x": 500, "y": 500, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {"space_before": 2.0}, "charAttrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": source})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [label.0], "apply": picks})).unwrap();
+    let look = |s: &Session, text: &str| {
+        let label = text_id(s, id, "Axes", text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        (t.para.style_name.clone(), t.para.space_before, t.runs[0].style.tracking)
+    };
+    let redrawn = |s: &mut Session, first: &str, wide: (Option<&str>, f64, f64), plain: (Option<&str>, f64, f64)| {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first}\nQ2,5,4\nQ3,-1,6")})).unwrap();
+        for (text, (style, space, tracking)) in [("4", wide), ("0", wide), ("Q1", plain)] {
+            assert_eq!(look(s, text), (style.map(str::to_string), space, tracking), "{text} with {first}");
+        }
+    };
+    let edit = json!({"name": "Wide", "to": "Wider", "attrs": {"space_before": 5.0}, "charAttrs": {"tracking": 60.0}});
+    s.execute("paraStyle.edit", &edit).unwrap();
+    redrawn(&mut s, "4,2", (Some("Wider"), 5.0, 60.0), (None, 0.0, 0.0));
+    // The Normal character style reaches the labels that no other style gives the attribute.
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"tracking": 15.0}})).unwrap();
+    redrawn(&mut s, "3,2", (Some("Wider"), 5.0, 60.0), (None, 0.0, 15.0));
+    s.execute("paraStyle.rename", &json!({"name": "Wider", "to": "Widest"})).unwrap();
+    redrawn(&mut s, "4,2", (Some("Widest"), 5.0, 60.0), (None, 0.0, 15.0));
+    s.execute("paraStyle.delete", &json!({"name": "Widest"})).unwrap();
+    redrawn(&mut s, "3,2", (None, 5.0, 60.0), (None, 0.0, 15.0));
+    // A pie still colors the labels in its wedges itself, and keeps the other attributes.
+    let pie = make(&mut s, "pie", ",a,b\nP,1,1");
+    s.execute("graph.setType", &json!({"id": pie.0, "pieLegend": "wedges"})).unwrap();
+    let attrs = json!({"baseline_shift": 3.0, "fill": Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    s.execute("graph.setData", &json!({"id": pie.0, "rows": [[2, 1]]})).unwrap();
+    let n = s.doc().unwrap().doc.node(pie).unwrap().clone();
+    let NodeKind::Text(t) = &group(&n, "Legend").children().unwrap()[0].kind else { panic!("not text") };
+    let st = &t.runs[0].style;
+    assert_eq!((st.fill.color().unwrap().to_hex(), st.baseline_shift), ("#ffffff".into(), 3.0), "on the black wedge");
 }
 
 #[test]

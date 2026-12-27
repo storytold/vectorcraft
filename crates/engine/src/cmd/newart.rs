@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set New Art Appearance",
             [],
             None,
-            "{fill?: {color?, none?, swatch?, tint?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
+            "{fill?: {color?, none?, swatch?, tint?, pattern?, patternMatrix?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
             always,
             set_new_art
         ),
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The most dash and gap lengths `appearance.setNewArt` takes.
 const MAX_DASHES: usize = 64;
 /// The settings a `fill` or `stroke` paint of `appearance.setNewArt` takes.
-const PAINT_KEYS: [&str; 6] = ["color", "none", "swatch", "tint", "gradient", "keepModel"];
+const PAINT_KEYS: [&str; 8] = ["color", "none", "swatch", "tint", "pattern", "patternMatrix", "gradient", "keepModel"];
 /// The largest dash, gap or dash offset `appearance.setNewArt` takes, in points.
 const MAX_DASH_LENGTH: f64 = 1_000_000.0;
 
@@ -128,7 +128,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
     let paint = |key: &str, fill: bool| -> Result<Option<Paint>> {
         let Some(v) = p.get(key) else { return Ok(None) };
         if !v.is_object() {
-            return Err(bad(C, format!("{key} must be a paint object (color, none, swatch or gradient), got {v}")));
+            return Err(bad(C, format!("{key} must be a paint object (color, none, swatch, pattern or gradient), got {v}")));
         }
         if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !PAINT_KEYS.contains(&k.as_str()))) {
             return Err(bad(C, format!("{key}: unknown setting `{k}` (a paint takes {})", PAINT_KEYS.join(", "))));
@@ -140,7 +140,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         if v.get("tint").is_some() && v.get("swatch").and_then(Value::as_str).is_none_or(pattern_only) {
             return Err(bad(C, format!("{key}: `tint` goes with a global or spot `swatch`")));
         }
-        let given = super::paint::paint_from(s, v)?.ok_or_else(|| bad(C, format!("{key}: give color, none, swatch or gradient")))?;
+        let given = super::paint::paint_from(s, v)?.ok_or_else(|| bad(C, format!("{key}: give color, none, swatch, pattern or gradient")))?;
         if !fill && matches!(&given, Paint::Gradient(g) if g.gradient.dither) && v.get("swatch").and_then(Value::as_str).is_none() {
             return Err(bad(C, "`dither` applies to gradient fills"));
         }
@@ -542,10 +542,11 @@ impl Session {
     /// After each command: with New Art Has Basic Appearance off, new art takes the appearance of
     /// the first selected object (so the last selection's once nothing is selected). Not while the
     /// Live Paint Bucket is the active tool: the fill and stroke are the colors it paints with. Nor
-    /// after a command that changed only them (`defaultsOnly`), unless a later step of a batch
-    /// changed what new art would take ([`Session::new_art_source`]). While the Shape Builder is
-    /// active, the fill it paints with stays ([`Session::tool_paints`]). A weight that Undo gave
-    /// back ([`Session::give_weight_back`]) stays beside the rest of the look Undo restored.
+    /// after a command that changed only them (`defaultsOnly`) or edited selected characters,
+    /// unless a later step of a batch changed what new art would take
+    /// ([`Session::new_art_source`]). While the Shape Builder is active, the fill it paints with
+    /// stays ([`Session::tool_paints`]). A weight that Undo gave back
+    /// ([`Session::give_weight_back`]) stays beside the rest of the look Undo restored.
     pub(crate) fn inherit_new_art(&mut self) {
         let (fill, stroke) = (self.tool_paints(false), self.tool_paints(true));
         if self.prefs.new_art_basic || (fill && stroke) {
@@ -559,6 +560,9 @@ impl Session {
         // the dashes, profile and arrowheads that a zero-length segment cannot paint.
         if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
             return;
+        }
+        if let Some(stash) = &mut self.batch_stash {
+            stash.chosen = None;
         }
         let before = self.paint.clone();
         let given_back =

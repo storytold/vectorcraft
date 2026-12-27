@@ -63,7 +63,7 @@ impl Measure<'_> {
         if crate::has_revolve(n) || crate::has_solid(n) || crate::addons::halftone::has_halftone(n) {
             return None;
         }
-        if let Some(art) = crate::crop_marks_art(n) {
+        if let Some(art) = crate::crop_marks_art(Some(self.doc), n) {
             return self.object(&art);
         }
         let doc = Some(self.doc);
@@ -118,7 +118,7 @@ impl Measure<'_> {
             };
         };
         if art.clips() {
-            let Some(paint) = members.first().map(|clip| clip.clip_paint()) else { return Some(None) };
+            let Some(paint) = art.clipping_path().map(|clip| clip.clip_paint()) else { return Some(None) };
             return [paint.background, paint.fill, paint.stroke]
                 .into_iter()
                 .flatten()

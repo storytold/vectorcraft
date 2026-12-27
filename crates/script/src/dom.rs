@@ -3,6 +3,7 @@
 
 pub mod colors;
 pub mod matrix;
+pub mod patterns;
 pub mod print_options;
 pub mod save_options;
 

@@ -227,6 +227,19 @@ fn blue_yellow(method: vectorcraft_color::GradientMethod, dither: bool) -> Paint
     Paint::Gradient(Box::new(GradientPaint::new(g)))
 }
 
+/// Gradients drawn as a grid that differ only in the curve of their midpoints don't share it.
+#[test]
+fn a_dithered_gradient_follows_its_own_midpoint_curve() {
+    use vectorcraft_color::MidpointCurve::{Smooth, Straight};
+    for curve in [Straight, Smooth] {
+        let Paint::Gradient(mut g) = blue_yellow(vectorcraft_color::GradientMethod::Classic, true) else { panic!("a gradient") };
+        (g.gradient.stops[0].midpoint, g.gradient.midpoints) = (0.8, curve);
+        let want = g.gradient.sample((W / 2) as f32 / W as f32).0.to_rgb()[0] * 255.0;
+        let got = render(&doc(Paint::Gradient(g), Paint::None), Affine::IDENTITY).pixel(W / 2, 20)[0];
+        assert!((f32::from(got) - want).abs() < 6.0, "{curve:?}: {got} is not {want}");
+    }
+}
+
 #[test]
 fn a_dithered_perceptual_gradient_is_the_perceptual_mix_with_noise() {
     use vectorcraft_color::GradientMethod::{Classic, Perceptual};

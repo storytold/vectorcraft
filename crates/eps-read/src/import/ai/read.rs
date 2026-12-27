@@ -167,10 +167,12 @@ use super::super::graphics::HAIRLINE;
 use super::lex::{Lexer, Tok};
 use super::obj::{self, NameEncoding, Obj, V};
 use super::paint::{self, Global, GradientDef, Instance, Named, ShownNames};
+use super::type_paint::{FilePaints, TypePaint};
 use crate::ps;
 
 mod art;
 mod assets;
+mod compound_looks;
 mod containers;
 mod directives;
 mod document;
@@ -182,6 +184,7 @@ mod member_looks;
 mod on_path;
 mod ops;
 mod perspective;
+mod placed_pdf;
 mod raster;
 mod trace;
 mod types;
@@ -193,7 +196,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{slot_frame, slot_of};
+pub(crate) use document::{free_swatch_name, link_copies, linked_styles, slot_frame, slot_of};
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
@@ -204,11 +207,15 @@ pub(crate) use on_path::on_path_measured;
 pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style,
+    read_parsed_style, read_style_list,
+};
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
+pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub(crate) use types::default_black;
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
@@ -226,7 +233,13 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-// The `.ai` writer defines symbols as this reader keeps them.
+// The version 7 `.ai` writer writes the tab stops and hyphenation languages this reader reads.
+pub(crate) use directives::cut_to_tile;
+pub use legacy_text::{
+    HYPHENATION_LANGUAGES, MAX_SIZE as MAX_LEGACY_SIZE, MAX_STORY_TABS as MAX_LEGACY_STORY_TABS, MAX_TAB_POSITION as MAX_LEGACY_TAB_POSITION,
+    MAX_TABS as MAX_LEGACY_TABS,
+};
+// The `.ai` writer defines symbols and patterns as this reader keeps them.
 pub use directives::symbol_art_member;
 pub use types::MAX_SYMBOLS;
 // The `.ai` writer writes the Asset Export collection within these.
@@ -258,19 +271,24 @@ pub struct Structure {
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
     /// ([`super::frames::object_frame`]), by their slot's id: in art space (y up), and in the symbol's
-    /// space (y down) for a text object of a symbol's art. `None` for one that can't be read.
+    /// space (y down) for a text object of a symbol's art or in the pattern's (y up) for one of a
+    /// pattern's. `None` for one that can't be read.
     pub slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// The clipping groups whose type clips them, by the group's id: the text slot of that type,
     /// the group's last object ([`Reader::end_container`]). Once the slot holds its type, the type
     /// clips the group ([`clip_by_type`]).
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
-    /// document's coordinates): the page draws Illustrator's rendering of those styles there.
-    pub restyled: Vec<Rect>,
+    /// document's coordinates), by the object: the page draws Illustrator's rendering of those styles
+    /// there.
+    pub restyled: Vec<(NodeId, Rect)>,
+    /// The visible symbol instances read with their art style, whose drawn look may hold the instance:
+    /// their boxes, measured once their symbols' type is made, are left out as [`Self::restyled`] is.
+    pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
-    /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the
-    /// image's pixels.
-    pub placeholders: Vec<Rect>,
+    /// document's coordinates), by the image. A PostScript page doesn't draw them there; a PDF part
+    /// draws the image's pixels.
+    pub placeholders: Vec<(NodeId, Rect)>,
     /// Placed files whose pixels the file puts at another point too: their image's id and the
     /// move, in its pixels, that places them there (the corner of the box they are written with,
     /// in place of the canvas point of art space's origin).
@@ -290,13 +308,16 @@ pub struct Structure {
     /// The text frames (story and frame) that the key objects of blends held which came in as their
     /// drawn steps before their type was read.
     pub frames_of_left_keys: Vec<(u32, usize)>,
+    /// The drawn steps of the live blends of the layers and the symbols whose step count can change
+    /// where the document is drawn at another scale than it was read at.
+    pub drawn_steps: super::blend::DrawnSteps,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
-    /// of the art style that gives each: the styles that are one paint, a pattern this read,
-    /// placed in art space, or a color linked to its swatch at its tint (see
+    /// of the art style that gives each: the styles that are one paint, a pattern this read or a
+    /// gradient, placed in art space, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
-    pub text_paints: HashMap<String, Paint>,
+    pub text_paints: HashMap<String, Arc<TypePaint>>,
     /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies
     /// of a font apart for type whose font record keeps no version (see
     /// `ate::Texts::with_page_widths`): none until the importer sets them.
@@ -328,9 +349,10 @@ pub struct Structure {
     pub bindings_skipped: usize,
     /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
     /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
-    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or whose gradients mix a spot ink with another
-    /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
-    /// mixed inks. Only the notes of the file's own page report them.
+    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or that has gradients mixing a spot ink with
+    /// another ink and a spot ink that isn't kept (their stops may be unlinked), or a placed file that
+    /// shows only its preview, which may lack mixed inks. Only the notes of the file's own page
+    /// report them.
     pub mixed_inks: bool,
     /// The live graphs with labels of the text document whose styles the records customize: once the slots
     /// hold their type, the importer gives the graphs those styles ([`settle_label_styles`]).
@@ -471,8 +493,10 @@ impl<'a> Reader<'a> {
     /// Check no more objects against their drawn looks: each one that would be checked keeps its look. Nor find any more
     /// areas that compound paths with type clip to.
     fn make_no_checks(&mut self) {
-        (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
-        (self.look_comparisons, self.member_looks.left, self.type_cut_work) = (0, 0, 0);
+        (self.envelope_checks, self.dash_checks, self.move_checks, self.copy_checks) = Default::default();
+        (self.look_comparisons, self.member_looks.left, self.member_looks.paint_left, self.type_cut_work) = (0, 0, 0, 0);
+        self.brush_checks = super::brush::ChecksLeft::NONE;
+        self.outlines = ops::OutlineChecks::default();
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when
@@ -555,6 +579,35 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
     read.map_err(|unread| unread.error)
 }
 
+/// Returns a map from shortened PostScript spot ink names to full names. Returns an empty map for
+/// another program's data and `None` when we leave out custom colors because the list fills up or
+/// we cannot read a name.
+#[inline(never)]
+pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap<String, String>> {
+    let header = Reader::header_of(data, names);
+    if !header.symbols_own_size {
+        return Some(HashMap::new());
+    }
+    if header.custom_colors_left_out {
+        return None;
+    }
+    let inks = header.custom_colors.iter().map(|n| n.name.as_str());
+    Some(crate::ink_names::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
+}
+
+/// The spot inks that the header of the editing data `data` lists, when VectorCraft wrote it: those
+/// that tint another swatch too, whose palette swatches are plain colors. With them, whether that is
+/// all of them: not when we leave out custom colors because the list fills up or we cannot read a
+/// name. Empty and complete for another program's data.
+#[inline(never)]
+pub(crate) fn listed_inks(data: &[u8], names: NameEncoding) -> (HashSet<String>, bool) {
+    let header = Reader::header_of(data, names);
+    if !header.symbols_own_size {
+        return (HashSet::new(), true);
+    }
+    (header.custom_colors.into_iter().map(|n| n.name).collect(), !header.custom_colors_left_out)
+}
+
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't, and the version that decides whether crop areas are artboards when the editing data has
@@ -562,7 +615,12 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| {
-        let header = Reader::header_of(ps, names);
+        let mut header = Reader::header_of(ps, names);
+        if !header.custom_colors.is_empty()
+            && let Some(shortened) = shortened_inks(data, names)
+        {
+            header.custom_colors.retain(|n| !shortened.contains_key(&n.name));
+        }
         let mut read = Reader::read_whole(|| {
             let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
             r.large_canvas = large_canvas.then_some(1.0);
@@ -788,8 +846,8 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             // A palette's names are those of the palette kept, as the palette reads them.
             _ if skip.is_some() || palette_at.is_some() || section.is_some_and(|s| !s.3 && s.0 != "BeginSymbol") => continue,
             Tok::Str(s) | Tok::Hex(s) if std::mem::take(&mut head) => {
-                let text = decoder.paint_bytes(s);
-                if !text.contains('\n') {
+                let text = decoder.paint_bytes(s, obj::ReadAs::PATTERN);
+                if obj::paint_shown_whole(&text) {
                     names.reserve(&text);
                 }
             }
@@ -807,7 +865,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             colors.token(t.tok);
         }
     }
-    colors.gradients.iter().filter(|n| !n.contains('\n')).for_each(|n| names.reserve(n));
+    colors.gradients.iter().filter(|n| obj::paint_shown_whole(n)).for_each(|n| names.reserve(n));
     let palette = palette.map(|p| super::palette::palette(p, &mut decoder)).unwrap_or_default();
     if palette.is_empty() {
         for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
@@ -832,6 +890,8 @@ struct BrushesKept {
     read: (usize, usize),
     /// Which of [`Reader::brush_drafts`] are kept as brushes.
     kept: Vec<bool>,
+    /// Which of them an object has opened with: these stay kept, whatever is read after.
+    taken: Vec<std::cell::Cell<bool>>,
     /// What is worked out about the sections of [`Reader::brush_art`] that brushes use, by name, each
     /// once ([`super::brush::note_art`]): a section that replaces another takes the other's out.
     art: HashMap<String, super::brush::BrushArt>,
@@ -865,6 +925,8 @@ struct Reader<'a> {
     author: Option<String>,
     /// The custom colors the header's `%%CMYKCustomColor` and `%%RGBCustomColor` define.
     custom_colors: Vec<Named>,
+    /// The reader leaves out a header custom color because the list fills up or it cannot read a name.
+    custom_colors_left_out: bool,
     /// The last header comment defined custom colors (CMYK when true), which a `%%+` line continues.
     custom_more: Option<bool>,
     /// The header ended (`%%EndComments`).
@@ -915,6 +977,9 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
+    /// An envelope's plugin `XP` was just read: the envelope, or the drawn art it stays, is the last
+    /// child of the innermost frame, and its style marker ([`Reader::style_marker`]) may follow.
+    envelope_ended: bool,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
@@ -978,6 +1043,9 @@ struct Reader<'a> {
     warnings: Vec<String>,
     /// Objects read as their drawn look (several fills or strokes, effects, brushes).
     drawn_looks: usize,
+    /// The objects on `%_` lines read as their drawn look: counted in [`Reader::drawn_looks`] once an
+    /// object around them comes in as itself with them in it.
+    inner_looks: HashSet<NodeId>,
     /// The objects read as their drawn look in the art of [`Reader::brush_art`], by name: counted in
     /// [`Reader::drawn_looks`] once a brush that is kept uses the art.
     brush_art_looks: HashMap<String, usize>,
@@ -995,6 +1063,16 @@ struct Reader<'a> {
     blend_budget: usize,
     /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
     typed_blends: Vec<super::blend::TypedBlend>,
+    /// [`Structure::drawn_steps`].
+    drawn_steps: super::blend::DrawnSteps,
+    /// Those of the blends in symbols that a symbol's art can't have ([`Reader::define_symbol`]): the scale
+    /// the file declares may still come, also after its layers.
+    barred_steps: super::blend::DrawnSteps,
+    /// The objects copied for the steps the blends of the symbols make themselves
+    /// ([`super::blend::StepRoom::copies`]).
+    step_copies: Vec<(NodeId, NodeId)>,
+    /// The document's names of the symbols read that hold a blend that kept its drawn steps.
+    symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
     blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
@@ -1022,6 +1100,11 @@ struct Reader<'a> {
     /// How many more objects whose strokes have dashes aligned to corners or one centered width
     /// array this import may draw to check ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// What this import may still spend checking paths drawn with their brushes.
+    brush_checks: super::brush::ChecksLeft,
+    /// What this import may still spend on comparing the outlines that Zig Zag and Pucker & Bloat
+    /// draw with the drawn looks', and what the compared objects draw.
+    outlines: ops::OutlineChecks,
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
@@ -1033,9 +1116,16 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// The patterns and spot inks of the placed PDFs read. `None` for a reader that doesn't keep
+    /// them: what a placed PDF paints with a pattern is unpainted, and the colors of its spot inks
+    /// aren't linked.
+    placed_parts: Option<placed_pdf::PlacedParts>,
     /// How many more objects with a Transform that makes copies this import may draw to check, and
     /// how much those may hold ([`super::CopyChecks`]).
     copy_checks: super::CopyChecks,
+    /// How much more this import may check objects whose effect moves more than their outline
+    /// ([`super::MAX_MOVE_CHECKS`]).
+    move_checks: usize,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1043,6 +1133,9 @@ struct Reader<'a> {
     /// The color mode is that of another document, until the header gives one: reading stops at a
     /// header that gives the other mode ([`document::read_definitions`]).
     mode_assumed: bool,
+    /// Whether a pattern was left out because its tile holds type, which only the import of a file's
+    /// layers makes ([`Self::defs_only`]).
+    typed_tile_left_out: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The place of each of `warped_type`, by its slot's id.
@@ -1058,6 +1151,13 @@ struct Reader<'a> {
     /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
     /// objects read ([`MAX_NODES`]).
     looks_room: usize,
+    /// The drawn looks of parts of compound paths on the layers that came in with their appearance, by the
+    /// parts' ids, for the compound path to be compared with when it ends ([`Reader::take_parts_look`]).
+    /// Each took one of the import's checks. Those of parts that no compound path took go unused.
+    part_looks: BTreeMap<NodeId, compound_looks::PartLook>,
+    /// The last compound path in an opacity mask that its parts' looks took the place of, until the marker of
+    /// an object with a drawn look of its own ([`Reader::put_compound_back`]).
+    replaced_compound: Option<compound_looks::Replaced>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -1090,6 +1190,27 @@ struct Reader<'a> {
     clip_fills: HashSet<NodeId>,
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
+    /// How many times, so far, the art had something that didn't come in with its own outline:
+    /// something that isn't read, an object that kept its drawn look, a placed file, a blend or an
+    /// envelope that didn't come in live (or did in a compound path), another plug-in's group, type used
+    /// as a mask that doesn't clip, or paths beside type that lost an opacity mask. A hidden one, one in
+    /// a hidden group and one in a disabled opacity mask don't count, except such an envelope, such type
+    /// and an operator the reader doesn't know beside a hidden object. One that a clipping path clips
+    /// does: it is missing where it shows. [`Frame::unread`] has only what isn't read, by
+    /// the object on the layer that holds it, for the page's art to take that object's place.
+    skipped: usize,
+    /// How many of those, so far, are left out of the art and in no [`Frame::unread`]: images, a
+    /// placed PDF's art, type with no story, an opacity mask that isn't read whole, and the unread
+    /// pattern of a hidden member of a compound path. A mask with one of them in its art isn't read
+    /// whole.
+    left_out: usize,
+    /// The groups (compound paths, clipping groups and text that was never updated too) with
+    /// something [`Self::skipped`] in them, at any depth, and those that are such a thing
+    /// themselves (a placed PDF's art, the drawn art of a blend or an envelope, another plug-in's
+    /// group), that have an opacity mask that is on and isn't read whole, or that type will clip
+    /// ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
+    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]).
+    partly_read: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
     /// space. [`Reader::finish`] makes the ruler guides among them guides of their layer.
     ruler_guides: HashMap<NodeId, (Point, Point)>,
@@ -1146,9 +1267,11 @@ struct Reader<'a> {
     /// The swatches (`%AI5_BeginPalette`).
     palette: super::palette::Palette,
     /// See [`Structure::restyled`].
-    restyled: Vec<Rect>,
+    restyled: Vec<(NodeId, Rect)>,
+    /// See [`Structure::restyled_instances`].
+    restyled_instances: Vec<NodeId>,
     /// See [`Structure::placeholders`].
-    placeholders: Vec<Rect>,
+    placeholders: Vec<(NodeId, Rect)>,
     /// See [`Structure::placed_elsewhere`].
     placed_elsewhere: Vec<(NodeId, Affine)>,
     /// See [`Structure::placed_pages`].
@@ -1156,8 +1279,6 @@ struct Reader<'a> {
     /// See [`Structure::placed_eps`].
     placed_eps: Vec<PlacedEps>,
     unread_elsewhere: Vec<(NodeId, Rect)>,
-    /// CMYK samples converted, by value.
-    cmyk_cache: HashMap<[u8; 4], [u8; 3]>,
     /// A `/ForeignObject`'s `/Data`: its PDF as ASCII85 in comment lines, until the object closes.
     foreign_data: Option<Vec<u8>>,
     /// The page ended: what follows isn't art.
@@ -1189,12 +1310,28 @@ struct Reader<'a> {
     /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
     /// ([`Self::layer_mask`]).
     referred_groups: HashSet<NodeId>,
+    /// The groups that stand for a layer's art or for a sublayer, as their marks say, while they may be
+    /// Objects on Path groups ([`Self::waits_for_records`]).
+    waiting_groups: HashMap<NodeId, LayerMark>,
+    /// The transparency that each legacy text object in a compound path was painted with, or was given after the text that
+    /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a
+    /// group, the group's ([`Self::group_masked`]).
+    type_looks: HashMap<NodeId, types::PartState>,
+    /// The groups made for a second opacity mask of such a text object ([`Self::group_masked`]): each stands for the type in
+    /// it, also once it has a transparency from a container.
+    masked_types: HashSet<NodeId>,
+    /// The legacy text objects that are a whole compound clipping path each ([`Self::type_compound`]).
+    type_compounds: HashSet<NodeId>,
+    /// The clipping paths and clipping text objects in text that was never updated that were painted with a transparency
+    /// carried over from before it, and how many such texts it was set in ([`Self::note_carried_look`]).
+    carried_looks: HashMap<NodeId, usize>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
     /// doesn't clip, the type and the path's fill.
     type_paints: HashMap<NodeId, containers::TypePaint>,
-    /// The paths of each compound path that is a group with type that doesn't clip, by the group's id, while no
-    /// transparency was written after it ([`Self::replace_paths_transparency`]).
+    /// The paths of each compound path that is a group with type that doesn't clip, and the type painted
+    /// with their transparency, by the group's id, while no transparency was written after it
+    /// ([`Self::replace_paths_transparency`]).
     paths_beside_type: HashMap<NodeId, containers::PathStates>,
     /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
     paths_undo: Option<(NodeId, containers::PathStates)>,
@@ -1250,6 +1387,9 @@ struct Reader<'a> {
     page_art: bool,
     /// The declared `%AI24_LargeCanvasScale` (1 without one), applied or not.
     canvas_scale: f64,
+    /// The scale the file declares, looked for once when its first definition is read
+    /// ([`Reader::scale_for_definitions`]).
+    definitions_scale: Option<f64>,
     /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
     symbols_own_size: bool,
     /// [`Structure::symbol_guides`].
@@ -1318,7 +1458,8 @@ struct Reader<'a> {
     /// The brush art sections read so far, repeated names included.
     brush_art_sections: usize,
     /// Whether this reader reads a brush's art, where a stroke with one centered width array keeps
-    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]).
+    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]), and so does
+    /// an object checked for what its effect moves ([`super::MAX_MOVE_CHECKS`]).
     in_brush_art: bool,
     /// What the brushes and brush art read so far give a brushed stroke.
     brushes_kept: BrushesKept,
@@ -1436,6 +1577,7 @@ impl<'a> Reader<'a> {
             active_board: None,
             author: None,
             custom_colors: Vec::new(),
+            custom_colors_left_out: false,
             custom_more: None,
             header_done: false,
             variables: VariableRead::default(),
@@ -1461,6 +1603,7 @@ impl<'a> Reader<'a> {
             place: None,
             foreign_data: None,
             after_object: false,
+            envelope_ended: false,
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
@@ -1493,6 +1636,7 @@ impl<'a> Reader<'a> {
             cmyk_header: false,
             warnings: Vec::new(),
             drawn_looks: 0,
+            inner_looks: HashSet::new(),
             brush_art_looks: HashMap::new(),
             pattern_looks: HashMap::new(),
             hidden_ids: HashSet::new(),
@@ -1500,6 +1644,10 @@ impl<'a> Reader<'a> {
             blend_record: None,
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
+            drawn_steps: Default::default(),
+            barred_steps: Default::default(),
+            step_copies: vec![],
+            symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
@@ -1510,13 +1658,18 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            brush_checks: super::brush::ChecksLeft::all(),
+            outlines: ops::OutlineChecks::new(),
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
+            placed_parts: Some(placed_pdf::PlacedParts::default()),
             copy_checks: super::CopyChecks::ALL,
+            move_checks: super::MAX_MOVE_CHECKS,
             defs_only: false,
             mode_assumed: false,
+            typed_tile_left_out: false,
             warped_type: Vec::new(),
             warped_slots: HashMap::new(),
             dashed_type: Vec::new(),
@@ -1525,10 +1678,15 @@ impl<'a> Reader<'a> {
             looks_room: types::MAX_NODES,
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
+            part_looks: BTreeMap::new(),
+            replaced_compound: None,
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
             looks: HashSet::new(),
+            skipped: 0,
+            left_out: 0,
+            partly_read: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
@@ -1551,6 +1709,7 @@ impl<'a> Reader<'a> {
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
+            restyled_instances: vec![],
             placeholders: vec![],
             placed_elsewhere: vec![],
             placed_pages: vec![],
@@ -1564,7 +1723,6 @@ impl<'a> Reader<'a> {
             left_out_shared: types::SharedIn::default(),
             cmyk_black_set: false,
             rgb_black_set: false,
-            cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,
             slot_names: HashMap::new(),
@@ -1577,6 +1735,11 @@ impl<'a> Reader<'a> {
             linked_clips: HashMap::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),
+            waiting_groups: HashMap::new(),
+            type_looks: HashMap::new(),
+            masked_types: HashSet::new(),
+            type_compounds: HashSet::new(),
+            carried_looks: HashMap::new(),
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),
             paths_undo: None,
@@ -1600,6 +1763,7 @@ impl<'a> Reader<'a> {
             large_canvas: None,
             page_art: false,
             canvas_scale: 1.0,
+            definitions_scale: None,
             symbols_own_size: false,
             symbol_guides: vec![],
             illustrator_creator: false,

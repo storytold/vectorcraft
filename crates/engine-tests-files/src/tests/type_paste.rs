@@ -429,6 +429,27 @@ fn the_style_of_a_paragraph_that_joins_another_is_not_added() {
     assert!(names.contains(&"Body") && !names.contains(&"Head"), "{names:?}");
 }
 
+/// After a paste over the end of a paragraph, the characters that move into it follow the character
+/// attributes of that paragraph's style. The pasted ones keep their own.
+#[test]
+fn a_paste_leaves_the_rest_in_the_paragraph_style_it_joins() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = text(&mut s, "X");
+    run(&mut s, "text.setRangeStyle", json!({"id": from.0, "start": 0, "end": 1, "size": 20}));
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    let into = text(&mut s, "One\nTwo");
+    run(&mut s, "text.setRangeStyle", json!({"id": into.0, "start": 0, "end": 7, "size": 12}));
+    run(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 36.0}}));
+    run(&mut s, "paraStyle.apply", json!({"name": "Body", "id": into.0, "start": 0, "end": 3}));
+    let sizes = |s: &Session| text_of(s, into).runs.iter().map(|r| (r.text.clone(), r.style.size)).collect::<Vec<_>>();
+    let set = |text: &str, size: f64| (text.to_string(), size);
+    assert_eq!(sizes(&s), [set("One\n", 36.0), set("Two", 12.0)]);
+    run(&mut s, "text.paste", json!({"id": into.0, "start": 1, "end": 5}));
+    assert_eq!(sizes(&s), [set("O", 36.0), set("X", 20.0), set("wo", 36.0)]);
+}
+
 /// Two threaded frames, the first one line high, with the story `story`.
 fn threaded_with(s: &mut Session, story: &str) -> (NodeId, NodeId) {
     let mut area = |x: f64, width: f64, height: f64, text: &str| {

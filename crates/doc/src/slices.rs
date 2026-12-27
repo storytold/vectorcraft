@@ -293,21 +293,18 @@ impl Document {
     }
     /// The slices as laid out, numbered left to right, top to bottom: the user and object slices
     /// and the auto slices filling the rest of the region (the artboards with Clip to Artboard on,
-    /// else the visible art and the slices). Empty while the document has no user or object slice.
-    pub fn slice_layout(&self) -> Vec<SliceArea> {
-        self.slice_layout_with(|| None)
-    }
-    /// [`Self::slice_layout`] where the visible art also takes up `drawn`, such as the reach of brush
-    /// art, which this crate does not measure. `drawn` is called only when the art sizes the region.
-    pub fn slice_layout_with(&self, drawn: impl FnOnce() -> Option<Rect>) -> Vec<SliceArea> {
+    /// else the art and the slices). Empty while the document has no user or object slice.
+    ///
+    /// `art` measures what the document's art draws, brush art and effects included, which this crate
+    /// can't: `vectorcraft_render::encode::slice_layout` passes the measure web output uses. It is
+    /// called only when the art sets the region, and it does not move the user and object slices.
+    pub fn slice_layout(&self, art: impl FnOnce(&Document) -> Option<Rect>) -> Vec<SliceArea> {
         let cut = self.cut_slices();
         if cut.is_empty() {
             return vec![];
         }
-        let region = if self.slices_clip_to_artboard { self.slice_clip() } else { None }.or_else(|| {
-            let art = craft_geom::union_opt(self.art_bounds(), drawn());
-            cut.iter().fold(art, |acc, (_, _, r)| craft_geom::union_opt(acc, Some(*r)))
-        });
+        let region = if self.slices_clip_to_artboard { self.slice_clip() } else { None }
+            .or_else(|| cut.iter().fold(art(self), |acc, (_, _, r)| craft_geom::union_opt(acc, Some(*r))));
         let rects: Vec<Rect> = cut.iter().map(|(_, _, r)| *r).collect();
         let autos = region.map(|g| auto_slices(g, &rects)).unwrap_or_default();
         let mut out: Vec<SliceArea> = cut

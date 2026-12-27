@@ -243,7 +243,7 @@ pub fn text_in_font(d: &Document, id: NodeId, font: &FontChoice, protect: bool) 
         changed |= set;
     }
     if changed {
-        super::threads::reflow(d, &mut copy);
+        super::fileio::reflow_edited_threads(d, &mut copy);
     }
     let node = copy.node_arc(id)?.clone();
     let bounds = comparison_bounds(&copy, &node, text_of(&copy, id)?);

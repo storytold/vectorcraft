@@ -8,6 +8,8 @@ use vectorcraft_plugins::wat as tpl;
 
 use crate::*;
 
+mod geometry_limit;
+
 include!("support/shared/plugins.rs");
 include!("support/plugins.rs");
 

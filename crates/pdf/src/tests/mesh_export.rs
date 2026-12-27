@@ -366,6 +366,36 @@ fn mesh_ink_shadings_keep_their_corner_tints() {
     }
 }
 
+/// A mesh with one RGB or Lab point among points of a spot ink is a DeviceN shading of that ink
+/// and process inks, with a warning; in a PDF/A file it is a shading in process colors.
+#[test]
+fn a_spot_mesh_with_an_rgb_or_lab_point_keeps_its_ink() {
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        for standard in [Standard::None, Standard::PdfA2b] {
+            let mut d = doc(|_, _| Color::WHITE, 1.0);
+            let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+            d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+            let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+            let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+            for p in &mut m.points[1..] {
+                p.set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+            }
+            m.points[0].set_paint(&Paint::solid(other));
+            let mut options = PdfOptions::uncompressed();
+            options.settings.standard = standard;
+            let report = export_with_report(&d, &options).unwrap();
+            let text = String::from_utf8_lossy(&report.bytes);
+            let what = format!("{other:?}, {standard:?}: {:?}", report.warnings);
+            assert!(text.contains("/ShadingType 6"), "{what}");
+            let keeps = standard == Standard::None;
+            assert_eq!(text.contains("/Gold]"), keeps, "a DeviceN space that ends in Gold: {what}");
+            assert_eq!(text.contains("/DeviceN"), keeps, "{what}");
+            assert_eq!(report.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), keeps, "{what}");
+            assert_eq!(report.warnings.iter().any(|w| w.contains("without the spot ink in PDF/A files")), !keeps, "{what}");
+        }
+    }
+}
+
 /// A colorant set that PDF cannot encode falls back with a warning, while a small set shades.
 #[test]
 fn mesh_ink_shadings_reject_too_many_colorants() {

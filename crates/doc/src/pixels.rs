@@ -463,7 +463,7 @@ impl ImageBlob {
             return gray(false, false);
         }
         use image::{ExtendedColorType as E, ImageDecoder as _};
-        let reader = image::ImageReader::new(Cursor::new(self.bytes.as_slice())).with_guessed_format().ok()?;
+        let reader = image::ImageReader::new(crate::cmyk::shown_image(&self.bytes)?).with_guessed_format().ok()?;
         match reader.into_decoder().ok()?.original_color_type() {
             E::L1 => gray(true, false),
             E::La1 => gray(true, true),
@@ -523,7 +523,7 @@ impl ImageBlob {
     /// The width and height in pixels the image's file says it has; `None` for data that isn't an
     /// image the decoder reads. Reads only its header.
     pub fn pixel_size(&self) -> Option<(u32, u32)> {
-        image::ImageReader::new(Cursor::new(self.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions().ok()
+        image::ImageReader::new(crate::cmyk::shown_image(&self.bytes)?).with_guessed_format().ok()?.into_dimensions().ok()
     }
 
     /// Whether the image's file is a PNG that stores palette indices (an indexed-color image).
@@ -557,8 +557,11 @@ impl ImageBlob {
 
     /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their
     /// embedded ICC profile before averaging. Tells a transparent area from an image that can't
-    /// be decoded.
+    /// be decoded. The image isn't decoded for a point outside it.
     pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> ImageObjectSample {
+        if !within_object(x, y, object) {
+            return ImageObjectSample::Empty;
+        }
         let Some(img) = self.decoded(true) else { return ImageObjectSample::Unavailable };
         sample_object_pixels(&img, x, y, object, size).map_or(ImageObjectSample::Empty, ImageObjectSample::Color)
     }
@@ -668,6 +671,12 @@ impl ImageBlob {
 }
 
 type CachedImage = (Arc<image::RgbaImage>, Option<Arc<Vec<u8>>>, ProfileKind);
+
+/// Whether (`x`, `y`) lies on an image object of `object` (width, height) pixels, in its pixel space.
+pub(crate) fn within_object(x: f64, y: f64, object: (u32, u32)) -> bool {
+    let within = |v: f64, side: u32| (0.0..f64::from(side.max(1))).contains(&v);
+    within(x, object.0) && within(y, object.1)
+}
 
 fn sample_object_pixels(img: &image::RgbaImage, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
     let scale = |n: u32, of: u32| f64::from(n) / f64::from(of.max(1));
@@ -1026,6 +1035,9 @@ mod tests {
         assert_eq!(b.sample_object_srgb(-1.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "outside the image");
         let unreadable = ImageBlob::png(b"not an image".to_vec());
         assert_eq!(unreadable.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Unavailable);
+        for (x, y) in [(-0.5, 1.0), (1.0, -0.5), (4.0, 1.0), (1.0, 2.0)] {
+            assert_eq!(unreadable.sample_object_srgb(x, y, (4, 2), 1), ImageObjectSample::Empty, "not decoded for a point outside: {x}, {y}");
+        }
     }
 
     #[test]
