@@ -53,7 +53,7 @@ measures a different set of features.
 
 | Audience | Ready % | Opus 5.5 agent hours to ~95% (one agent) | With 4–6 agents | Work that dominates |
 |---|---:|---:|---:|---|
-| **Full Illustrator** (ready for real work; decides the stage) | **~75%** (70–80%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem |
+| **Full Illustrator** (ready for real work; decides the stage) | **~75%** (70–80%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](docs/target-app-parity.md#feature-areas) has lower ones. |
 | **Mainstream illustrator** | **~71%** (66–76%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
 | **Essentials user** | **~77%** (72–82%) | **~60–105 h** | ~25–45 h | launch and stability on Windows (20–35 h), the Windows print crashes (#8021, #9261), help articles and onboarding (8–15 h), basic QA (10–15 h), Shape Builder depth (4–8 h; #937's reproduced case is fixed, unconfirmed on the reporter's file), UI polish |
 
