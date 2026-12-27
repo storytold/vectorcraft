@@ -384,8 +384,10 @@ pub struct Prefs {
     pub numbers_without_units_are_points: bool,
     /// Smaller Steps for X, Y, W and H in Large Units (VectorCraft's own, off by default): X, Y, W and H in the
     /// Transform panel, the Properties panel, the Control bar and Crop Image step by 0.1 in Inches, Centimeters,
-    /// Feet, Feet & Inches, Yards and Meters. Off, they step by one whole unit. Ruler guides' X and Y
-    /// and Artboard Options always step by the smaller amount.
+    /// Feet, Feet & Inches, Yards and Meters. Off, they step by one whole unit.
+    /// The X and Y fields of selected ruler guides and the length fields in Artboard Options
+    /// use the displayed unit's step with this preference on or off. They step by 0.1 in Inches,
+    /// Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
     pub transform_unit_steps: bool,
     pub dimension_options_per_document: bool,
     pub identify_objects_by: String,

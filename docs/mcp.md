@@ -19689,8 +19689,9 @@ With `transformUnitSteps` on (Units › Smaller Steps for X, Y, W and H in Large
 of X, Y, W and H is 0.1 in a document in Inches, Centimeters, Feet, Feet & Inches, Yards or Meters, and 1 in the other
 units. With it off, the step is 1 in every unit. The arrow keys, the wheel and a drag on the label use the step, and
 an arrow key or a wheel notch goes to the next multiple of it (3.04 cm to 3.1 cm). The preference applies to the
-Transform panel, the Properties panel, the Control bar, the Artboard tool's fields and Crop Image's box. X and Y of
-selected ruler guides and the lengths in the Artboard Options dialog always use the smaller step.
+Transform panel, the Properties panel, the Control bar, the Artboard tool's fields and Crop Image's box. The X and Y fields of selected
+ruler guides and the length fields in the Artboard Options dialog use the displayed unit's step with this preference
+on or off. They step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
 Command params are in points either way. `identifyObjectsBy` (`objectName` by default, or `xmlId`) sets how Layers,
 Variables and Layer Options show and edit object names: Object Name keeps free text; XML ID shows AI-style XML ids
 (`My Rect #2` as `My_Rect__x23_2`) and `layer.setProps` / rename require a valid XML ID (letter, underscore or colon
