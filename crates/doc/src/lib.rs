@@ -39,6 +39,7 @@ pub mod hit;
 mod id_index;
 pub mod image_quad;
 pub use id_index::{path_copies, path_lookups, tree_walks};
+pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
@@ -131,9 +132,9 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
-    normalize_profile_start, stroke_width_in_range,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, MeshCorner,
+    MeshInks, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range, with_mesh_inks,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -622,6 +623,10 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     inline_cycles: inline::InlineCycles,
+    /// The sizes that the inline graphics of a copy for output keep
+    /// ([`Document::keep_inline_sizes_of`]), never saved.
+    #[serde(skip)]
+    kept_inline_sizes: inline::KeptInlineSizes,
     /// Art kept elsewhere in the document's data (the art of the stored brushes, which
     /// `vectorcraft-brush` reads from [`Self::unknown`]) while it is set here, each root with the
     /// `owner` the Links panel names for it, so the stored-art lookups ([`StoredRoot::Mounted`])

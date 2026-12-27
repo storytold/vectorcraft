@@ -1010,6 +1010,41 @@ fn artboards_of_different_sizes_keep_their_names_and_places() {
     assert_eq!(bounds, Rect::new(50.0, 50.0, 590.0, 100.0));
 }
 
+/// The PDF part of a file shortens the names of its spot inks that are past 127 bytes. A file that
+/// comes in as its PDF part, here because the page has another size than the artboard, has each ink
+/// once, under the full name the editing data gives, and its art links to it.
+#[test]
+fn spot_inks_of_a_pdf_part_take_their_full_names_from_the_editing_data() {
+    let stem = "v".repeat(127);
+    let full = [format!("{stem}A"), format!("{stem}B")];
+    let short = [stem.clone(), format!("{} 2", "v".repeat(115))];
+    let inked = |size: (f64, f64), names: &[String; 2]| {
+        let mut doc = Document::new(size.0, size.1);
+        doc.swatches.extend(names.each_ref().map(|name| Swatch { name: name.clone(), paint: solid(GOLD), global: true, spot: true }));
+        let layer = doc.layers[0].id;
+        for (y, name) in [(10.0, &names[0]), (50.0, &names[1])] {
+            let rect = shapes::rectangle(Rect::new(10.0, y, 60.0, y + 30.0));
+            let rect = Node::path(doc.alloc_id(), rect, Appearance::basic(linked(name, GOLD, 1.0), Paint::None, 0.0));
+            doc.insert(Some(layer), usize::MAX, rect).unwrap();
+        }
+        doc
+    };
+    let (p, _) = private_data(&inked((200.0, 100.0), &full), &opts()).unwrap();
+    let (read, notes, layers) = crate::layered_ai(&p.data, inked((300.0, 250.0), &short), vec![], false, false, 1.0).unwrap();
+    assert!(!layers, "{notes:?}");
+    let inks: Vec<&str> = read.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+    assert_eq!(inks, full.each_ref().map(String::as_str), "{notes:?}");
+    let mut links = vec![];
+    for layer in &read.layers {
+        vectorcraft_doc::swatches::visit_node_paints(layer, &mut |paint| {
+            if let Paint::Solid { swatch: Some(name), .. } = paint {
+                links.push(name.clone());
+            }
+        });
+    }
+    assert_eq!(links, full, "{notes:?}");
+}
+
 /// An artboard larger than the canvas (20,000 points square): the data is written on a large
 /// canvas, at 1/10 of the size, so the artboard lies on the canvas; read beside a page of the
 /// artboard's size in points, it comes back at its size.
@@ -1305,6 +1340,54 @@ fn dotted_strokes_are_written_as_their_dots_with_a_warning() {
     let text = program(&doc);
     assert!(!text.contains("[0 10] 0 d"), "{text}");
     assert!(text.matches("\nf\n").count() >= 5, "a filled dot for each dash: {text}");
+}
+
+/// A longer author, title or ink name goes on in `%%+` lines, and the reader joins them.
+#[test]
+fn long_authors_titles_and_ink_names_go_on_in_header_lines_of_255_characters() {
+    let long = |start: &str| format!("{start}{}end", " Zo\u{eb} (R&D) \\".repeat(40));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.metadata.author = long("Author");
+    let ink = |name: String| Swatch { name, paint: solid(Color::cmyk(0.25, 0.5, 0.75, 0.125)), global: true, spot: true };
+    doc.swatches.extend([ink(long("First")), ink(long("Second"))]);
+    let options = AiEditingOptions { title: long("Title"), ..opts() };
+    let program = String::from_utf8(export_ai_editing(&doc, &options).unwrap().program).unwrap().replace("\r\n", "\n");
+    let (header, _) = program.split_once("%%EndComments\n").unwrap();
+    let past: Vec<&str> = header.lines().filter(|l| l.len() > 255).collect();
+    assert_eq!(past, Vec::<&str>::new());
+    let whole = header.replace("\n%%+ ", "");
+    let written = |start: &str| format!("({start}{}end)", r" Zo\303\253 \(R&D\) \\".repeat(40));
+    let [first, second] = [written("First"), written("Second")];
+    for comment in [
+        format!("%%For: {} ()\n", written("Author")),
+        format!("%%Title: {}\n", written("Title")),
+        format!("%%DocumentCustomColors: {first}{second}\n"),
+        format!("%%CMYKCustomColor: 0.25 0.5 0.75 0.125 {first}0.25 0.5 0.75 0.125 {second}\n"),
+    ] {
+        assert!(whole.contains(&comment), "missing {comment:?} in\n{header}");
+    }
+    let read = read_back(&doc);
+    assert_eq!(read.metadata.author, doc.metadata.author);
+    for name in [long("First"), long("Second")] {
+        assert_eq!(read.swatch(&name).map(|s| s.spot), Some(true), "{name}");
+    }
+}
+
+/// `%AI5_OpenViewLayers` has a digit for each layer: a line holds those of 234.
+#[test]
+fn the_views_of_more_layers_than_a_line_holds_are_left_out() {
+    for (layers, written) in [(234, true), (235, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        while doc.layers.len() < layers {
+            let layer = Node::layer(doc.alloc_id(), "More", LayerColor::Preset(1));
+            doc.layers.push(Arc::new(layer));
+        }
+        let text = program(&doc);
+        assert!(text.contains(&format!("%AI5_NumLayers: {layers}\n")), "{text}");
+        let views = format!("%AI5_OpenViewLayers: {}\n", "7".repeat(layers));
+        assert_eq!(text.contains(&views), written, "{layers} layers");
+        assert_eq!(text.contains("%AI5_OpenViewLayers"), written, "{layers} layers");
+    }
 }
 
 #[test]
@@ -2395,6 +2478,48 @@ fn dressed(doc: &mut Document, look: Option<serde_json::Value>, drawn: bool) -> 
         Some(params) => art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }),
     }
     art
+}
+
+/// Type that shows a symbol inline keeps the size of the graphic when a live effect in the symbol's
+/// art is baked.
+#[test]
+fn inline_graphics_keep_their_size_when_symbol_art_is_baked() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let params = serde_json::json!({"moveH": 30});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    doc.symbols.push(Symbol { name: "Moved".into(), art: Arc::new(art), dynamic: false });
+    let live = Rect::new(0.0, 0.0, 10.0, 10.0);
+    assert_eq!(doc.inline_art_bounds("Moved"), Some(live));
+
+    let baked = baked_art(&doc).unwrap();
+    let moved = baked.symbol_art_bounds("Moved").unwrap();
+    assert!((moved.x0 - 30.0).abs() < 1e-6, "{moved:?}");
+    assert_eq!(baked.inline_art_bounds("Moved"), Some(live));
+}
+
+/// Type that shows a symbol inline keeps the size of the graphic when the template sublayer of a blend
+/// in the symbol's art is left out, because an effect on an instance reads the symbol.
+#[test]
+fn inline_graphics_keep_their_size_when_a_blend_loses_its_template_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut key = dressed(&mut doc, None, true);
+    key.appearance = Default::default();
+    let other = square(&mut doc, Rect::new(10.0, 40.0, 30.0, 60.0), Color::BLACK);
+    let blend = NodeKind::Blend { children: vec![Arc::new(key), Arc::new(other)], spec: Default::default() };
+    let art = Arc::new(Node::new(doc.alloc_id(), blend));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+    let mut read = instance(&mut doc, "S", Affine::IDENTITY);
+    let params = serde_json::json!({"moveH": 5});
+    read.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    doc.insert(Some(doc.layers[0].id), 0, read).unwrap();
+    let whole = Some(Rect::new(10.0, 10.0, 80.0, 60.0));
+    assert_eq!(doc.inline_art_bounds("S"), whole);
+
+    let baked = baked(&doc).unwrap();
+    assert_eq!(baked.symbol_art_bounds("S"), Some(Rect::new(10.0, 10.0, 30.0, 60.0)), "without the template sublayer");
+    assert_eq!(baked.inline_art_bounds("S"), whole);
 }
 
 /// The boxes of the paths in `n` that print, in order, to a hundredth of a point, and the layers

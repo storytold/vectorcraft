@@ -2142,7 +2142,9 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     if !holds {
         return None;
     }
-    let mut out = doc.with_placed_art().into_owned();
+    let mounted = doc.with_placed_art();
+    let mut out = Document::clone(&mounted);
+    out.keep_inline_sizes_of(&mounted);
     inks_for(&mut out, report.which);
     let mut changed = false;
     report.knocked_out = doc.page_knockout;
@@ -2242,7 +2244,8 @@ pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
 
 /// [`flatten_raster_effects`] for a print job with the settings `set`. Where the job separates, the
 /// images of art whose spot inks all print on plates of their own keep those inks whatever the
-/// blending modes in it ([`spots::Spots::for_plates`]).
+/// blending modes in it ([`spots::Spots::for_plates`]), and the pieces of gradient meshes keep the
+/// inks they mix ([`vectorcraft_pdf::keeping_mesh_inks`]).
 pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::PrintSettings) -> Option<Document> {
     flatten_raster_effects_noting(doc, Some(set)).0
 }
@@ -2257,12 +2260,16 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
-    match masked {
+    let run = || match masked {
         Some((masked, names)) => {
             report.mask_definitions = names;
             flatten_noting(&masked, &mut report)
         }
         None => flatten_noting(doc, &mut report),
+    };
+    match print {
+        Some(set) => vectorcraft_pdf::keeping_mesh_inks(doc, set, run),
+        None => run(),
     }
 }
 
@@ -2339,6 +2346,10 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let baked = effects::bake_document(doc);
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
+    // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
+    // inline keeps its layout. The art of placed files is mounted by now, and only staging, which
+    // keeps the sizes itself, has changed the art of symbols.
+    out.keep_inline_sizes_of(src);
     inks_for(&mut out, which);
     report.knocked_out = doc.page_knockout;
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
@@ -2744,6 +2755,47 @@ mod tests {
             std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]).visible = false;
             assert!(super::drawn_before_images(&d, &group).is_none());
         }
+    }
+
+    /// The image of a symbol's shadow reaches past the symbol's art. Type that shows the symbol inline
+    /// is still written with the layout it has in the document, so a clip group whose clipping path is
+    /// that type is clipped where the letters are written.
+    #[test]
+    fn clipping_type_with_a_shadowed_inline_symbol_clips_where_its_letters_are_written() {
+        use std::sync::Arc;
+
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, InlineArt, Node, Symbol, TextObject, TextRun};
+        use vectorcraft_render::effects::clip_outline;
+
+        let mut doc = Document::new(200.0, 100.0);
+        let square = |doc: &mut Document, r: Rect| Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::default_art());
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 12, "y": 8, "blur": 0}), visible: true });
+        doc.symbols.push(Symbol { dynamic: false, name: "Shadowed".into(), art: Arc::new(art) });
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "A", style.clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Shadowed"), style.clone()));
+        text.runs.push(TextRun::new("B", style));
+        let clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let id = clip.id;
+        let covered = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0));
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(covered)], clip: true });
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group).unwrap();
+        doc.resolve_inline_art();
+
+        let flat = super::flatten_raster_effects(&doc).unwrap();
+        let art_box = |d: &Document| d.symbol_art_bounds("Shadowed").unwrap();
+        assert!(art_box(&flat).x1 > art_box(&doc).x1 + 1.0, "the image of the shadow reaches past the art");
+        let written = flat.node(id).unwrap();
+        let NodeKind::Text(t) = &written.kind else { panic!("the clipping path is still type") };
+        // The writers lay the letters out through this.
+        let letters = Node { kind: NodeKind::Text(Box::new(flat.inline_resolved(t).into_owned())), ..written.clone() };
+        let drawn = clip_outline(&letters).unwrap();
+        let region = clip_outline(written).unwrap();
+        assert!(!region.0.elements().is_empty());
+        assert_eq!(region, drawn);
     }
 
     /// The groups that stand in for a symbol instance while its raster effects become images and
