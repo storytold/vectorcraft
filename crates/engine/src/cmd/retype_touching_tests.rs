@@ -337,7 +337,7 @@ fn area_keeps_only_split_letters_centered_inside_it() {
     let part = Rect::new(0.0, 0.0, 20.0, 10.0).to_path(0.1);
     let area = Rect::new(9.0, -1.0, 21.0, 11.0);
     assert!(area.contains(part.bounding_box().center()));
-    let pieces = vec![piece(0, left.clone()), piece(1, part), piece(2, left.clone())];
+    let pieces = vec![piece(0, left.clone()), piece(1, part.clone()), piece(2, left.clone())];
     let letter = |path| Letter { path, matches: vec![n_match(face.clone())] };
     let read = vec![
         Touching { piece: 1, letters: vec![letter(left.clone()), letter(right.clone())], conversion_face: face.id() },
@@ -347,6 +347,11 @@ fn area_keeps_only_split_letters_centered_inside_it() {
     assert_eq!(out.from, [0, 1, 2]);
     assert_eq!(out.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&left, &right, &left]);
     assert_eq!(out.matches.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, true]);
+    assert!(out.outside.is_empty(), "each part keeps a letter");
+    // An area around the middle of the part, between the centers of its letters.
+    let read = vec![Touching { piece: 1, letters: vec![letter(left.clone()), letter(right)], conversion_face: face.id() }];
+    let out = separated(vec![piece(0, left), piece(1, part)], read, Some(Rect::new(9.0, -1.0, 11.0, 11.0)));
+    assert_eq!((out.from, out.outside), (vec![0], vec![1]));
 }
 
 #[test]

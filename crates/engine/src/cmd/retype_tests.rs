@@ -1194,7 +1194,9 @@ fn outlines_cut_short_take_what_the_other_ink_leaves() {
         let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
         super::match_shapes(&db, d, (pieces, false, vec![]), &asked, Some(handed), false).unwrap()
     };
-    let used = |m: &super::Matched| NEAR_WORK - m.indexes[0].near_work_left();
+    // What the first index leaves is shared out with those of the other ink.
+    let left_in_all = |m: &super::Matched| m.indexes.iter().chain(&m.other.indexes).map(|ix| ix.near_work_left()).sum::<u64>();
+    let used = |m: &super::Matched| NEAR_WORK - m.other.used - left_in_all(m);
     let left = |m: &super::Matched| m.pieces.iter().zip(&m.found).filter(|(pc, parts)| pc.image.is_none() && parts.is_empty()).count();
 
     // What each outline takes, and what the letters in the two inks take.
@@ -1244,6 +1246,20 @@ fn the_second_comparison_stays_within_what_the_other_ink_leaves() {
     let rest = NEAR_WORK - used - cost;
     let share = rest / 3;
     assert_eq!(left(used, &[used, 5]), [rest - share - 5, share, 5]);
+}
+
+#[test]
+fn the_comparisons_are_shared_out_with_no_outline_to_compare_again() {
+    use vectorcraft_text::retype::{NEAR_WORK, RetypeIndex};
+    let index = |work| RetypeIndex::default().with_near_work(work);
+    let indexes = [index(NEAR_WORK)];
+    let used = NEAR_WORK / 2;
+    let other = super::inks::OtherInk { used, indexes: vec![index(used), index(5)], ..Default::default() };
+    let (votes, limited) = super::retry_cut(&[], &[], &mut [], &mut Default::default(), &indexes, &other, 1.0).unwrap();
+    assert!(votes.is_none() && !limited, "no outline is compared");
+    let left: Vec<u64> = indexes.iter().chain(&other.indexes).map(RetypeIndex::near_work_left).collect();
+    let share = (NEAR_WORK - used) / 3;
+    assert_eq!(left, [NEAR_WORK - used - share - 5, share, 5]);
 }
 
 #[test]

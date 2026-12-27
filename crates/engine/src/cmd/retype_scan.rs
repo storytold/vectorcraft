@@ -405,7 +405,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let area = area_param(p)?;
     let script = script_param(C, p)?;
     let search_installed = super::installed::wanted(C, p)?;
-    let RankedPieces { pieces, from, mut ranked, installed: found, limited } = ranked_selection(s, db, script, search_installed, area)?;
+    let RankedPieces { pieces, from, mut ranked, installed: found, limited, .. } = ranked_selection(s, db, script, search_installed, area)?;
     ranked.retain(Ranked::listed);
     ranked.sort_by(|a, b| {
         let of = |r: &Ranked| (r.hits().len(), r.hits().iter().map(|h| h.residual).sum::<f64>() / r.hits().len().max(1) as f64);

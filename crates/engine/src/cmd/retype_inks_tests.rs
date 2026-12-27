@@ -391,6 +391,32 @@ fn a_similar_font_search_compares_the_letters_in_the_other_ink() {
     assert_eq!(compared(&s, None), (0, 5), "the drawing is no lettering");
 }
 
+/// A marquee over a banner and the middle of two united outlined letters, but not over the middle of
+/// either: the search for similar fonts takes their outline, as it does with no light word there.
+#[test]
+fn a_similar_font_search_takes_an_outline_whose_letters_lie_beside_the_marquee() {
+    use super::super::similar::SimilarSearch;
+    let mut s = session();
+    let page = banner(&mut s);
+    let (image, xf) = placed_image(&mut s, &page.encode_png());
+    let area = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height)));
+    let two = touching::tests::touching("do", 36.0);
+    let ink = two.bounding_box();
+    let two = Affine::translate(area.center().to_vec2())
+        * Affine::scale(5.0 * area.width() / ink.width())
+        * Affine::translate(-ink.center().to_vec2())
+        * two;
+    let id = s.execute("path.create", &json!({"d": two.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [image, id]})).unwrap();
+    let corners = json!([area.x0, area.y0, area.x1, area.y1]);
+    let scan = s.execute("type.retypeScan", &json!({"installed": false, "area": corners})).unwrap();
+    let (pieces, _) = SimilarSearch::prepare_in(&s, Some(area), &[]).unwrap().pieces(FontDb::global()).unwrap();
+    let traced = pieces.iter().filter(|pc| pc.image.is_some()).count();
+    assert_eq!(scan["shapes"], json!(traced), "the outline's letters are not in the marquee: {scan}");
+    assert_eq!(pieces.iter().filter(|pc| pc.other.is_some()).count(), 4, "the light word");
+    assert_eq!(pieces.iter().filter(|pc| pc.id == NodeId(id)).count(), 1, "the outline of the two letters");
+}
+
 #[test]
 fn an_image_with_one_ink_has_no_letters_in_the_other() {
     let mut s = session();
