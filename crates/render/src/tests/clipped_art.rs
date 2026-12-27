@@ -198,6 +198,44 @@ fn a_multiply_child_in_a_normal_clip_group_darkens_the_backdrop_outside_the_mask
     assert_eq!(shown.pixel(50, 50), hidden.pixel(50, 50), "inside the mask the art draws once");
 }
 
+/// A Multiply clip group in a group that isolates blending does not multiply with the art below
+/// that group, inside or outside the mask.
+#[test]
+fn the_art_outside_the_mask_does_not_blend_past_a_group_that_isolates_blending() {
+    let mut d = Document::new(100.0, 100.0);
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let backdrop = rect(&mut d, page, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let art = rect(&mut d, page, Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+    let mut group = clip_group(&mut d, Rect::new(30.0, 10.0, 70.0, 90.0), vec![art]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    let id = group.id;
+    let mut parent = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    parent.isolate = true;
+    for n in [backdrop, parent] {
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    }
+    let opts = |shown| RenderOptions { background: Some([255; 4]), isolated: Some(id), clipped_art_in_isolation: shown, ..Default::default() };
+    let pixel = |shown| Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts(shown)).pixel(10, 50);
+    let (off, on) = (pixel(false), pixel(true));
+    assert!(on[1] > off[1].saturating_add(30), "green shows over the dimmed red: {off:?} without the art, {on:?} with it");
+}
+
+/// In a view that lies inside the mask, the art is not drawn a second time.
+#[test]
+fn a_view_inside_the_mask_draws_no_art_outside_it() {
+    let (d, group, _) = clipped_band();
+    let view = Affine::translate((-150.0, -150.0)) * Affine::scale(4.0);
+    let render = |shown| {
+        let opts = RenderOptions { isolated: Some(group), clipped_art_in_isolation: shown, ..Default::default() };
+        crate::OFFSCREEN_PIXELS.with(|n| n.set(0));
+        let frame = Renderer::new().render(&d, 100, 100, view, &opts);
+        (frame.pixels, crate::OFFSCREEN_PIXELS.with(|n| n.get()))
+    };
+    let ((hidden, before), (shown, after)) = (render(false), render(true));
+    assert!(hidden == shown);
+    assert!(after - before <= 10_000, "only the coverage of the mask is drawn: {before}, {after}");
+}
+
 /// Only an isolated object with a clipping path on it or around it can show more art.
 #[test]
 fn clipped_art_shows_only_with_a_clipping_path_around_the_isolated_object() {

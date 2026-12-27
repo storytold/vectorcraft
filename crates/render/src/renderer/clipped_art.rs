@@ -23,7 +23,8 @@ struct ClippedArt<'d> {
     clips: Vec<&'d Arc<Node>>,
     /// The opacity of the isolated layer or group and of those it is in, multiplied.
     opacity: f32,
-    /// The blend mode of the innermost of them that has one other than Normal.
+    /// The blend mode of the innermost of them that has one other than Normal and is in no container
+    /// that isolates blending.
     blend: vectorcraft_color::BlendMode,
     /// Whether a container on the path isolates blending.
     isolates_blending: bool,
@@ -77,6 +78,9 @@ impl Renderer {
         let bounds = self.bounds_of_all(f, &found.art);
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return };
         let mut coverage = self.outside_coverage(&sub, r, regions);
+        if coverage.iter().all(|&c| c == 0) {
+            return;
+        }
         for mask in &found.masks {
             let Some(values) = self.object_mask_values(&sub, mask, r.w, r.h) else { return };
             for (c, v) in coverage.iter_mut().zip(values) {
@@ -168,10 +172,10 @@ impl Renderer {
             }
             found.clips.extend(own);
             found.opacity *= node.opacity.clamp(0.0, 1.0);
-            found.isolates_blending |= node.isolate;
-            if node.blend != vectorcraft_color::BlendMode::Normal {
+            if node.blend != vectorcraft_color::BlendMode::Normal && !found.isolates_blending {
                 found.blend = node.blend;
             }
+            found.isolates_blending |= node.isolate;
             found.masks.extend(node.extras().mask.as_deref().filter(|m| !m.disabled));
             found.knockout = node.knocks_out(found.knockout);
             if let NodeKind::Layer { dim_images: Some(p), .. } = &node.kind
