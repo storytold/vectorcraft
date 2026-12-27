@@ -40,12 +40,33 @@ pub struct SymbolOverride {
     /// The object's blending mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend: Option<BlendMode>,
+    /// The override is a tint, how far (0..1) `fill` mixes into every solid paint of the object and
+    /// the objects in it, as an instance's fill stains its art ([`stain`]), and nothing else. It goes on
+    /// before the other overrides, leaves out the objects with a tint of their own, and changes nothing
+    /// when `fill` has no color. The object was a nested instance that the override stained, and its
+    /// art took its place ([`follow_expanded`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f32>,
 }
 
 impl SymbolOverride {
     /// Does this override change nothing?
     pub fn is_empty(&self) -> bool {
         self.fill.is_none() && self.stroke.is_none() && self.opacity.is_none() && self.blend.is_none()
+    }
+
+    /// Whether it gives the object a fill or stroke. A tint only changes the colors of paints the art
+    /// has, so it changes no box.
+    pub(crate) fn paints(&self) -> bool {
+        self.tint.is_none() && (self.fill.is_some() || self.stroke.is_some())
+    }
+
+    /// Put a tint on object `n`, leaving out the objects in it that `kept` names by their paths from
+    /// `n`, in order. `plate`: the fill before a separation plate replaced it.
+    fn apply_tint(&self, n: &mut Node, plate: Option<&Paint>, kept: &[&[u32]]) {
+        let (Some(amount), Some(fill)) = (self.tint.filter(|a| *a > 0.0), &self.fill) else { return };
+        let source = plate.filter(|p| p.color().is_some()).unwrap_or(fill);
+        tint_node_paint(n, fill, &None, amount, Some(source), plate == Some(fill), kept);
     }
 
     /// Whether path or compound path `n` has a visible fill or stroke with a blend mode other than
@@ -107,6 +128,9 @@ impl SymbolOverride {
 
     /// Put this override's changes on object `n`.
     fn apply(&self, n: &mut Node, plate_fill: Option<&Paint>, plate_stroke: Option<&Paint>) {
+        if self.tint.is_some() {
+            return self.apply_tint(n, plate_fill, &[]);
+        }
         if let NodeKind::Text(t) = &mut n.kind {
             self.apply_text(t, plate_fill, plate_stroke);
         } else {
@@ -273,7 +297,7 @@ pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reac
     apply(&mut changed, overrides);
     let changed = place(changed);
     let drawn = crate::symbols::pruned_drawn_art(&changed).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
-    if !overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) {
+    if !overrides.iter().any(SymbolOverride::paints) {
         return drawn.max(reach(&changed, &[&changed]));
     }
     let plain = place(art.clone());
@@ -329,7 +353,7 @@ pub(crate) fn groups_shown_by_paint(
     may_copy: &dyn Fn() -> bool,
 ) -> Option<Vec<Node>> {
     let mut groups: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
-    for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.paints()) {
         if let Some(at) = turned_on_by(art, &o.path) {
             groups.entry(at).or_default().push(o);
         }
@@ -387,7 +411,7 @@ struct ContainerPaints<'a> {
 impl<'a> ContainerPaints<'a> {
     fn new(overrides: &'a [SymbolOverride]) -> Self {
         let mut by_path: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
-        for o in overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+        for o in overrides.iter().filter(|o| o.paints()) {
             by_path.entry(&o.path).or_default().push(o);
         }
         Self { overrides: by_path, painted: BTreeMap::new() }
@@ -466,7 +490,7 @@ pub(crate) fn parts_widened_by_paint(
 ) -> Option<Vec<Node>> {
     let mut painted = ContainerPaints::new(&inst.extras().symbol_overrides);
     let mut parts: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
-    for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.paints()) {
         if let Some(at) = widened_by(art, &o.path) {
             parts.entry(at).or_default().push(o);
         }
@@ -543,7 +567,7 @@ impl TypeReach {
 /// groups that the overrides paint, which adds to that of the groups in the art.
 pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f64, f64, f64, f64) {
     let (mut groups, mut objects, mut characters, mut brush) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.paints()) {
         let Some((_, source)) = visible_path(art, &o.path) else { continue };
         if matches!(source.kind, NodeKind::Text(_)) {
             let contour = [&o.fill, &o.stroke].into_iter().flatten().map(Paint::contour_outset).fold(0.0, f64::max);
@@ -597,7 +621,7 @@ pub(crate) type PaintKey = Vec<(Vec<u32>, [Option<PaintExtent>; 2])>;
 /// The [`PaintKey`] of `overrides`.
 pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
     let extent = |p: &Option<Paint>| p.as_ref().map(PaintExtent::of);
-    overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
+    overrides.iter().filter(|o| o.paints()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
 }
 
 /// What tells the overrides of two instances apart when the reach of the effects in their art is
@@ -618,11 +642,55 @@ impl ReachPaints {
 }
 
 fn apply_with_plate_paints(art: &mut Node, overrides: &[SymbolOverride], plate_fills: &[Option<Paint>], plate_strokes: &[Option<Paint>]) {
-    for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
+    fn plate(paints: &[Option<Paint>], i: usize) -> Option<&Paint> {
+        paints.get(i)?.as_ref()
+    }
+    let named = || overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH);
+    let mut tinted: Vec<&[u32]> = overrides.iter().filter(|o| o.tint.is_some()).map(|o| o.path.as_slice()).collect();
+    tinted.sort_unstable();
+    for (i, o) in named().filter(|(_, o)| o.tint.is_some()) {
         if let Some(n) = part_mut(art, &o.path) {
-            o.apply(n, plate_fills.get(i).and_then(Option::as_ref), plate_strokes.get(i).and_then(Option::as_ref));
+            // The paths past the object's own come right after it in order.
+            let past = tinted.partition_point(|path| *path <= o.path.as_slice());
+            let kept: Vec<&[u32]> = tinted[past..].iter().map_while(|path| path.strip_prefix(o.path.as_slice())).collect();
+            o.apply_tint(n, plate(plate_fills, i), &kept);
         }
     }
+    for (i, o) in named().filter(|(_, o)| o.tint.is_none()) {
+        if let Some(n) = part_mut(art, &o.path) {
+            o.apply(n, plate(plate_fills, i), plate(plate_strokes, i));
+        }
+    }
+}
+
+/// The overrides of an instance follow its symbol's art when the art of `inst`, a nested instance at
+/// `path` in it, takes the place of `inst`, as Delete Symbol and Expand place it. A fill of that
+/// nested instance stained its art, so it becomes a tint of the art, and a fill that stained nothing
+/// and a stroke go: on the art they would paint its top fill and stroke. A tint around the nested
+/// instance reached only the instance's own fill, so art that fill did not stain is kept out of it.
+pub fn follow_expanded(overrides: &mut Vec<SymbolOverride>, path: &[u32], inst: &Node) {
+    let holds = |o: &&SymbolOverride| o.tint.is_some() && o.path.len() < path.len() && path.starts_with(&o.path);
+    let around = overrides.iter().filter(holds).max_by_key(|o| o.path.len()).cloned();
+    if around.is_none() && !overrides.iter().any(|o| o.path == path && (o.fill.is_some() || o.stroke.is_some())) {
+        return;
+    }
+    let mut shown = inst.clone();
+    if let Some(around) = &around {
+        around.apply_tint(&mut shown, None, &[]);
+    }
+    for o in overrides.iter_mut().filter(|o| o.path == path) {
+        o.apply(&mut shown, None, None);
+        (o.fill, o.stroke, o.tint) = (None, None, None);
+    }
+    overrides.retain(|o| !o.is_empty());
+    // A Repeater color replaces the paints of the art, stained or not.
+    let stained = stain(&shown).filter(|_| inst.extras().repeater_color.is_none());
+    let (fill, amount) = match stained {
+        Some((_, amount)) => (shown.appearance.fill_paint(), amount),
+        None if around.is_some() => (Paint::None, 0.0),
+        None => return,
+    };
+    overrides.push(SymbolOverride { path: path.to_vec(), fill: Some(fill), tint: Some(amount), ..Default::default() });
 }
 
 /// Symbol art `art` as every instance draws it: its root is visible, whatever the root's own
@@ -890,14 +958,23 @@ fn mixed_sources(
 
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
-    tint_node_paint(n, &Paint::solid(*color), &None, amount, None, false);
+    tint_node_paint(n, &Paint::solid(*color), &None, amount, None, false, &[]);
 }
 
 /// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
 /// kept source paints mix towards: they become that paint itself, with its
 /// swatch, under a full stain. With `own_ink`, a full stain also keeps the swatch on visible
-/// solid paints so they can be separated afterward.
-fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>, own_ink: bool) {
+/// solid paints so they can be separated afterward. The objects that `kept` names by their paths of
+/// child indices from `n`, in order, keep their paints.
+fn tint_node_paint(
+    n: &mut Node,
+    stain: &Paint,
+    stain_sources: &crate::PaintSources,
+    amount: f32,
+    plate_stain: Option<&Paint>,
+    own_ink: bool,
+    kept: &[&[u32]],
+) {
     let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
     let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
@@ -934,8 +1011,12 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
         }
     }
     if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
-            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain, own_ink);
+        for (i, c) in (0_u32..).zip(ch.iter_mut()) {
+            let from = kept.partition_point(|path| path.first() < Some(&i));
+            let inside: Vec<&[u32]> = kept[from..].iter().map_while(|path| path.strip_prefix(&[i])).collect();
+            if !inside.iter().any(|path| path.is_empty()) {
+                tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain, own_ink, &inside);
+            }
         }
     }
 }
@@ -1033,7 +1114,7 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
         let plate_stain = inst.extras().plate_stain.as_deref();
         let own_ink = plate_stain == Some(&fill.paint);
         let source_stain = plate_stain.filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
-        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain), own_ink);
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain), own_ink, &[]);
     }
     if let Some(color) = inst.extras().repeater_color.as_deref() {
         // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
@@ -1066,7 +1147,7 @@ pub fn art_effects(n: &Node) -> Vec<Effect> {
 pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride]) -> bool {
     overrides.iter().any(|o| {
         let blends = o.blend.is_some_and(|b| b != BlendMode::Normal);
-        let paints = [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
+        let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
         if !(blends || paints) || o.path.len() > MAX_PATH_DEPTH {
             return false;
         }
@@ -1596,6 +1677,36 @@ mod tests {
         let measure = |n: &Node| n.transform_bounds_in(&d.symbol_boxes().with_exact_geometry(), frame, true).unwrap();
         let (kept, wide) = (measure(&plain), measure(&scaled));
         assert!(wide.union(kept) == wide && wide.width() > kept.width() + 4.0, "{kept:?} {wide:?}");
+    }
+
+    /// A tint colors every solid paint of its object and of the objects in it, leaves out those with a
+    /// tint of their own, and goes on before the other overrides, whatever their order. A file keeps it.
+    #[test]
+    fn a_tint_colors_the_paints_of_an_object_and_leaves_out_kept_ones() {
+        let solid = |r, g, b| Paint::solid(Color::rgb(r, g, b));
+        let (red, green, blue) = (solid(1.0, 0.0, 0.0), solid(0.0, 1.0, 0.0), solid(0.0, 0.0, 1.0));
+        let painted = |id: u64| {
+            let mut n = Node::clone(&square(id));
+            n.appearance = Appearance::basic(blue.clone(), green.clone(), 2.0).into();
+            Arc::new(n)
+        };
+        let mut art = Node::group(NodeId(1), vec![painted(2), Arc::new(Node::group(NodeId(3), vec![painted(4), painted(5)]))]);
+        let overrides = [
+            SymbolOverride { path: vec![0], fill: Some(green.clone()), ..Default::default() },
+            SymbolOverride { path: vec![], fill: Some(red.clone()), tint: Some(1.0), ..Default::default() },
+            SymbolOverride { path: vec![1, 1], fill: Some(Paint::None), tint: Some(0.0), ..Default::default() },
+        ];
+        assert!(paint_key(&overrides[1..]).is_empty(), "a tint changes no box");
+        let read: Vec<SymbolOverride> = serde_json::from_str(&serde_json::to_string(&overrides).unwrap()).unwrap();
+        assert_eq!(read, overrides);
+        apply(&mut art, &read);
+        let paints = |path: &[u32]| {
+            let ap = &part(&art, path).unwrap().appearance;
+            (ap.fill_paint(), ap.stroke().unwrap().paint.clone())
+        };
+        assert_eq!(paints(&[0]), (green.clone(), red.clone()), "its own fill goes over the tint");
+        assert_eq!(paints(&[1, 0]), (red.clone(), red));
+        assert_eq!(paints(&[1, 1]), (blue, green), "the kept object");
     }
 
     #[test]

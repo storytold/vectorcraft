@@ -656,12 +656,33 @@ fn take_costs(left: &mut u64, mut costs: impl Iterator<Item = u64>) -> Result<()
 }
 
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
-/// locked instance's art stays hidden or locked, and the art keeps the instance's text wrap. Returns
-/// each replaced instance's id with its art's id. Fails before any edit when the instances together
+/// locked instance's art stays hidden or locked, and the art keeps the instance's text wrap. While a
+/// dynamic symbol is edited, the art in it takes the instance's id. Returns each replaced instance's
+/// id with its art's id. Fails before any edit when the instances together
 /// would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine
 /// group can't be intertwined, naming command `cmd`.
 fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     break_links_within(d, ids, &mut (MAX_EXPAND_NODES as u64), cmd)
+}
+
+/// Replace instance `id` with its art as [`break_links`] does. Returns the art's id, or `None` when
+/// `id` stays as it is.
+fn break_link(d: &mut Document, id: NodeId) -> Result<Option<NodeId>> {
+    let Some(inst) = d.node(id).cloned() else { return Ok(None) };
+    let Some(mut art) = expanded_instance(d, &inst) else { return Ok(None) };
+    let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+    // The changes that the symbol's instances make to this one follow to its art by its id.
+    if in_edited_dynamic_art(d, id) {
+        art = with_own_look_inside(art, &inst);
+        art.id = id;
+    }
+    take_instance_wrap(&mut art, &inst);
+    art.visible &= inst.visible;
+    art.locked |= inst.locked;
+    let made = art.id;
+    d.remove(id)?;
+    d.insert(par, idx, art)?;
+    Ok(Some(made))
 }
 
 /// [`break_links`] for a command that may still make `left` objects, which the art made here is
@@ -670,16 +691,9 @@ fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &st
     take_costs(left, ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))?;
     let mut out = vec![];
     for id in ids {
-        let Some(inst) = d.node(*id).cloned() else { continue };
-        let Some(mut art) = expanded_instance(d, &inst) else { continue };
-        let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
-        take_instance_wrap(&mut art, &inst);
-        art.visible &= inst.visible;
-        art.locked |= inst.locked;
-        let aid = art.id;
-        d.remove(*id)?;
-        d.insert(par, idx, art)?;
-        out.push((*id, aid));
+        if let Some(art) = break_link(d, *id)? {
+            out.push((*id, art));
+        }
     }
     let made: Vec<NodeId> = out.iter().map(|(_, art)| *art).collect();
     crate::cmd::intertwine::check_placed(d, &made, cmd)?;
@@ -699,7 +713,7 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
     }
     let mut any = false;
     for id in ids {
-        any |= expand_in_place(d, id)?;
+        any |= if in_edited_dynamic_art(d, id) { break_link(d, id)?.is_some() } else { expand_in_place(d, id)? };
     }
     Ok(any)
 }
@@ -1048,6 +1062,30 @@ fn list_without_instances(d: &mut Document, list: Vec<Arc<Node>>, take: &mut Tak
         .collect()
 }
 
+/// `art`, the expanded art of instance `inst` in a dynamic symbol's art, to take the changes other
+/// instances make to `inst`. A changed opacity or blending mode of `inst` adds to the art's own, so
+/// that art keeps its own inside a group. (Compositing of `inst` itself has made that group already.)
+/// Art that is an instance goes inside a group too: a changed fill of `inst` is not that instance's.
+fn with_own_look_inside(mut art: Node, inst: &Node) -> Node {
+    let normal = vectorcraft_color::BlendMode::Normal;
+    let composited = inst.opacity >= 1.0 && inst.blend == normal && (art.opacity < 1.0 || art.blend != normal);
+    if !composited && !matches!(art.kind, NodeKind::SymbolInstance { .. }) {
+        return art;
+    }
+    let wrap = art.extras_mut().wrap.take();
+    let mut group = Node::group(inst.id, vec![Arc::new(art)]);
+    group.extras_mut().wrap = wrap;
+    group.bbox_angle = inst.bbox_angle;
+    group
+}
+
+/// Is object `id` in the art of a dynamic symbol that is being edited?
+fn in_edited_dynamic_art(d: &Document, id: NodeId) -> bool {
+    d.symbol_edit
+        .as_ref()
+        .is_some_and(|e| d.symbols.iter().any(|sym| sym.name == e.symbol && sym.dynamic) && d.ancestry(id).is_some_and(|a| a.contains(&e.layer)))
+}
+
 /// `n` with its instances of `names` expanded or taken out ([`take_from_stored_art`]); `None` when
 /// `n` itself goes. An instance whose art can't be placed stays. The art takes the instance's id, so
 /// what names the instance, such as an appearance change to it, follows to the art.
@@ -1063,14 +1101,8 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<N
             return None;
         }
         let Some(mut art) = expanded_instance(d, &n) else { return Some(n) };
-        // A changed opacity or blending mode of the instance adds to the art's own, so that art keeps
-        // its own inside a group. (Compositing of the instance itself has made that group already.)
-        let normal = vectorcraft_color::BlendMode::Normal;
-        if take.in_dynamic && n.opacity >= 1.0 && n.blend == normal && (art.opacity < 1.0 || art.blend != normal) {
-            let wrap = art.extras_mut().wrap.take();
-            art = Node::group(n.id, vec![Arc::new(art)]);
-            art.extras_mut().wrap = wrap;
-            art.bbox_angle = n.bbox_angle;
+        if take.in_dynamic {
+            art = with_own_look_inside(art, &n);
         }
         take_instance_wrap(&mut art, &n);
         art.visible &= n.visible;

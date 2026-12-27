@@ -297,6 +297,10 @@ fn changes_kept(
     held: Affine,
     version: AiVersion,
 ) -> Option<MovedPaths> {
+    // A tint goes on every paint in its object, and the definition can hold some of those as other art.
+    if overrides.iter().any(|o| o.tint.is_some()) {
+        return None;
+    }
     let mut moved = vec![];
     for (at, o) in overrides.iter().enumerate() {
         let (n, path) = kept_part(art, &o.path, !o.is_empty(), omissions, version)?;

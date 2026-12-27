@@ -11,7 +11,7 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
@@ -502,6 +502,44 @@ fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), 
     });
 }
 
+/// The symbol instances of a symbol's art whose own art took their place, under their ids, in an edit
+/// of that art, each with its path in the art before it. `old`, `new` and `root_kept` are those of
+/// [`follow_paths`].
+fn expanded_instances(old: (&[Arc<Node>], bool), new: &[Arc<Node>], root_kept: bool) -> Vec<(Vec<u32>, Arc<Node>)> {
+    fn collect(nodes: &[Arc<Node>], at: &mut Vec<u32>, out: &mut Vec<(Vec<u32>, Arc<Node>)>) {
+        for (i, n) in (0_u32..).zip(nodes) {
+            at.push(i);
+            match &n.kind {
+                NodeKind::SymbolInstance { .. } => out.push((at.clone(), n.clone())),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => collect(n.children().map_or(&[], Vec::as_slice), at, out),
+                _ => {}
+            }
+            at.pop();
+        }
+    }
+    let mut found = vec![];
+    collect(old.0, &mut vec![], &mut found);
+    if found.is_empty() {
+        return found;
+    }
+    let mut art = HashSet::new();
+    for n in new {
+        n.walk(&mut |m| {
+            if !matches!(m.kind, NodeKind::SymbolInstance { .. }) {
+                art.insert(m.id);
+            }
+        });
+    }
+    found.retain(|(_, n)| root_kept || art.contains(&n.id));
+    if !old.1 {
+        // The one object is the art's root.
+        for (path, _) in &mut found {
+            path.remove(0);
+        }
+    }
+    found
+}
+
 /// Whether `n` or its subtree (opacity masks included) holds an instance of one of the symbols
 /// `names` with appearance changes.
 fn holds_changed_instance(n: &Node, names: &[String]) -> bool {
@@ -547,11 +585,12 @@ pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects
 /// through an edit of the editing layer (see [`follow_paths`]), and keep only the changes the art
-/// still draws ([`fit_parts`]). That covers the instances on the layers and in the art of the
-/// document's other symbols, graph designs, pattern tiles (the tiles pattern editing's Cancel puts
-/// back included) and brushes, opacity-mask art included. The editing layer holds no instance of
-/// the symbol, since [`sync`] refuses one. The instances of the symbol's variants and the variants'
-/// replaced nested instances follow the objects too.
+/// still draws ([`fit_parts`]). A fill on a nested instance that the edit expanded becomes a tint of
+/// its art ([`vectorcraft_doc::symbol_overrides::follow_expanded`]). That covers the instances on the
+/// layers and in the art of the document's other symbols, graph designs, pattern tiles (the tiles
+/// pattern editing's Cancel puts back included) and brushes, opacity-mask art included.
+/// The editing layer holds no instance of the symbol, since [`sync`] refuses one. The instances of the
+/// symbol's variants and the variants' replaced nested instances follow the objects too.
 fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool), root_kept: bool) {
     for (variant, mut v) in d.symbol_variants().into_iter().filter(|(_, v)| v.of == name) {
         let before = v.swaps.clone();
@@ -567,7 +606,11 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
     let names = d.symbol_family(name);
     let art = d.symbols.iter().find(|s| s.name == name).filter(|s| s.dynamic).map(|s| s.art.clone());
+    let expanded = expanded_instances(old, new.0, root_kept);
     let mut follow = |o: &mut Vec<SymbolOverride>| {
+        for (path, inst) in &expanded {
+            vectorcraft_doc::symbol_overrides::follow_expanded(o, path, inst);
+        }
         follow_paths(o, old, new, root_kept);
         match &art {
             Some(art) => fit_parts(o, art),

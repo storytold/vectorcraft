@@ -4,6 +4,7 @@
 //! ([`vectorcraft_doc::symbol_overrides`]); editing the symbol keeps those whose object is still
 //! there and draws them ([`fit_overrides`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use vectorcraft_color::BlendMode;
@@ -86,24 +87,48 @@ pub(crate) fn selected_paint_part(s: &Session) -> Result<Option<(NodeId, Vec<u32
 
 /// Change instance `id`'s own appearance for the object at `path` of its art by `f`, as one undo
 /// step named `label`; nothing is recorded when the change leaves it as it was. Replies how many
-/// objects the instance changes.
+/// objects the instance changes. A tint of the object ([`SymbolOverride::tint`]) stays under it.
 pub(crate) fn edit_part(s: &mut Session, id: NodeId, path: &[u32], label: &str, f: impl FnOnce(&mut SymbolOverride)) -> Result<usize> {
+    edit_part_and_tint(s, id, path, label, false, f)
+}
+
+/// The change `list` holds for the object at `path`, a tint left out; an empty one when it has none.
+fn own_change(list: &[SymbolOverride], path: &[u32]) -> SymbolOverride {
+    let own = list.iter().find(|o| o.path == path && o.tint.is_none());
+    own.cloned().unwrap_or_else(|| SymbolOverride { path: path.to_vec(), ..Default::default() })
+}
+
+/// How many objects the changes `list` name: a tint and the object's own change name one.
+fn objects_changed(list: &[SymbolOverride]) -> usize {
+    list.iter().map(|o| o.path.as_slice()).collect::<HashSet<_>>().len()
+}
+
+/// [`edit_part`], which also takes the object's tint back when `untint` is true, with the tints of its
+/// color that instances inside it took from it when they were expanded.
+fn edit_part_and_tint(s: &mut Session, id: NodeId, path: &[u32], label: &str, untint: bool, f: impl FnOnce(&mut SymbolOverride)) -> Result<usize> {
     let list = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?.extras().symbol_overrides.clone();
-    let old = list.iter().find(|o| o.path == path).cloned().unwrap_or_else(|| SymbolOverride { path: path.to_vec(), ..Default::default() });
+    let old = own_change(&list, path);
     let mut new = old.clone();
     f(&mut new);
-    if new == old {
-        return Ok(list.len());
+    let color = |o: &SymbolOverride| o.fill.as_ref().and_then(vectorcraft_color::Paint::color);
+    let taken = list.iter().find(|o| untint && o.path == path && o.tint.is_some());
+    if new == old && taken.is_none() {
+        return Ok(objects_changed(&list));
     }
+    let goes = |o: &SymbolOverride| match taken {
+        _ if o.tint.is_none() => o.path == path,
+        Some(tint) => o.path == path || (o.path.starts_with(path) && color(o).is_some() && color(o) == color(tint)),
+        None => false,
+    };
     s.edit(label, |d, _| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         let mut e = n.extras_mut();
         let list = &mut e.symbol_overrides;
-        list.retain(|o| o.path != path);
+        list.retain(|o| !goes(o));
         if !new.is_empty() {
             list.push(new);
         }
-        Ok(list.len())
+        Ok(objects_changed(list))
     })
 }
 
@@ -212,10 +237,11 @@ fn stains(f: &vectorcraft_color::Paint) -> bool {
 
 /// Keep the appearance changes `overrides` that name an object of `art` (a symbol's new art), each
 /// without a fill or stroke that object does not draw ([`paint_refusal`], [`stains`]); a change
-/// left with nothing in it is dropped.
+/// left with nothing in it is dropped. A tint stays on every kind of object: it colors the paints
+/// in it.
 pub(crate) fn fit_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
     symbol_overrides::retain_parts(overrides, art);
-    for o in overrides.iter_mut() {
+    for o in overrides.iter_mut().filter(|o| o.tint.is_none()) {
         let Some(n) = symbol_overrides::part(art, &o.path) else { continue };
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
         if paint_refusal(n, "fill", FIT).is_some() || (instance && o.fill.as_ref().is_some_and(|f| !stains(f))) {
@@ -294,10 +320,12 @@ pub(super) fn symbol_instance_set_appearance(s: &mut Session, p: &Value) -> Resu
     let path = path_param(p, &art, C)?;
     check_paint_kinds(p, &art, &path, C)?;
     let d = &s.doc()?.doc;
-    let old = d.node(id).and_then(|n| n.extras().symbol_overrides.iter().find(|o| o.path == path).cloned());
-    let new = changed(s, p, &art, old.unwrap_or_else(|| SymbolOverride { path: path.clone(), ..Default::default() }), C)?;
+    let old = own_change(&d.node(id).ok_or(EngineError::NoNode(id))?.extras().symbol_overrides, &path);
+    let new = changed(s, p, &art, old, C)?;
     solid_fill_check(p, &art, &path, new.fill.as_ref(), C)?;
-    let count = edit_part(s, id, &path, "Symbol Instance Appearance", |o| *o = new)?;
+    // A null fill takes a tint back too.
+    let untint = p.get("fill").is_some_and(Value::is_null);
+    let count = edit_part_and_tint(s, id, &path, "Symbol Instance Appearance", untint, |o| *o = new)?;
     Ok(json!({ "id": id.0, "overrides": count }))
 }
 
