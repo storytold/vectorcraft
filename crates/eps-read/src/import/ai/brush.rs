@@ -940,7 +940,8 @@ impl Drawn {
 /// The estimated reshaping work ([`reshaping_work`]) comes off `left` only if it fits. The remaining
 /// budget covers the [`art_weight`] of the reshaped object for each fill and stroke, the weight of
 /// the brush's art, and the estimated cost of drawing the stroke ([`vectorcraft_brush::draw_count`]).
-/// A Calligraphic brush pays for what it draws, with a minimum of one eighth of the estimate.
+/// A Calligraphic brush pays for what it draws, with a minimum of one eighth of the estimate. A count
+/// that stops takes the work it did ([`vectorcraft_brush::CountStopped`]).
 /// Returns `None` when the budget is insufficient, the object is unsupported, an effect is Scribble
 /// or a Transform with copies, or `brush` cannot supply a stroke's brush.
 pub(super) fn as_drawn<'a>(
@@ -997,10 +998,12 @@ pub(super) fn as_drawn<'a>(
                 return None;
             }
             let brush = finished(draft.clone(), sections)?;
-            let Some(work) = vectorcraft_brush::draw_count(&brush, &outline, stroke, *left) else {
-                // Counting that far is work too, though far less of it than drawing.
-                *left -= *left / 32;
-                return None;
+            let work = match vectorcraft_brush::draw_count(&brush, &outline, stroke, *left) {
+                Ok(work) => work,
+                Err(stopped) => {
+                    *left = left.saturating_sub(stopped.used);
+                    return None;
+                }
             };
             let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &outline, stroke);
             *left -= match &draft.kind {
