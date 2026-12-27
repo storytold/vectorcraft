@@ -240,7 +240,7 @@ impl Folder {
 
     /// The bytes of the `assets/fonts` file `name` (one of [`list::BUNDLED_FONTS`]) when its face can
     /// be read (see [`Folder::face`]).
-    #[cfg_attr(any(not(feature = "bundled-fonts"), embedded_fonts), allow(dead_code))]
+    #[cfg_attr(not(feature = "bundled-fonts"), allow(dead_code))]
     pub(crate) fn bundled(&'static self, name: &str) -> Option<&'static [u8]> {
         self.face(&list::bundled_path(name), 0)
     }
@@ -468,7 +468,7 @@ mod tests {
         let mut faces = Vec::new();
         for _ in 0..2 {
             let db = crate::FontDb::with_font_dirs(Vec::new());
-            db.load_bundled_file(data, &mut faces, folder);
+            db.load_bundled_file(crate::craft_fonts::StaticFont::File(data), &mut faces, folder);
         }
         assert!(faces.is_empty());
         assert_eq!(folder.warnings(), [format!("font folder: {} has unreadable font data", dir.join(path).display())]);

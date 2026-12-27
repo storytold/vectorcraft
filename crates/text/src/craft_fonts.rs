@@ -5,36 +5,97 @@
 //! it is empty and that text falls back to the installed system fonts. Release builds always set it. See `build.rs`.
 //! Desktop builds read those faces from the font folder installed beside the program
 //! (`font_folder.rs`) and embed only the tab-title face; web builds embed BIZ UDPGothic Regular.
+//! The program stores the fonts compiled into it deflated ([`PACKED_FONTS`]) and unpacks each in
+//! memory once, when its glyphs are first used.
 
 use std::sync::LazyLock;
 
-pub use craft_fonts_build::EmbeddedFace;
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts_build::ServedFace;
+pub use craft_fonts_build::{EmbeddedFace, PackedFace};
+use craft_fonts_build::{PackedFont, UnpackError};
 
-/// The craft-fonts faces compiled in: the tab-title face on the desktop, BIZ UDPGothic Regular on
-/// the web.
-static EMBEDDED: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
+/// The craft-fonts faces compiled in, deflated: the tab-title face on the desktop, BIZ UDPGothic
+/// Regular on the web, and every face in a build made with `VECTORCRAFT_EMBED_FONTS=1`.
+pub static PACKED_FONTS: &[PackedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
-/// The craft-fonts faces of the build (empty unless built with `CRAFT_FONTS_DIR`): on the desktop,
-/// those of the font folder in manifest order, then the tab-title face. The first use finds the
-/// folder and maps its craft-fonts files; a file the folder lacks leaves its faces out.
-pub static CRAFT_FONTS: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
+/// The `assets/fonts` faces compiled in, deflated: Source Sans 3 Regular first. Empty without the
+/// `bundled-fonts` feature.
+pub(crate) static BUNDLED_FONTS: &[PackedFace] = include!(concat!(env!("OUT_DIR"), "/bundled_fonts.rs"));
+
+/// The craft-fonts faces of the font folder, in manifest order, with the bytes of their mapped
+/// files; none on the web and in a build that compiles every face in. The first use finds the folder
+/// and maps its craft-fonts files; a file the folder lacks leaves its faces out.
+pub static FOLDER_FONTS: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
     #[cfg(not(target_arch = "wasm32"))]
-    let mut faces = crate::font_folder::FOLDER.craft_faces();
+    return crate::font_folder::FOLDER.craft_faces();
     #[cfg(target_arch = "wasm32")]
-    let mut faces = Vec::new();
-    faces.extend_from_slice(EMBEDDED);
-    faces
+    Vec::new()
 });
 
-/// The bundled Inter Regular, as a fallback face of the interface's font stack: it draws the Latin,
-/// Greek and Cyrillic letters and the symbols (▲ ▼) that the framework's subset of Inter leaves out.
-/// Empty without the `bundled-fonts` feature, and on the desktop when the font folder lacks it.
+/// The names, scripts and roles of the craft-fonts faces of the build (empty unless built with
+/// `CRAFT_FONTS_DIR`): [`FOLDER_FONTS`], then [`PACKED_FONTS`]. The `bytes` of a packed face are
+/// empty here; [`with_bytes`] unpacks them.
+pub static CRAFT_FONTS: LazyLock<Vec<EmbeddedFace>> =
+    LazyLock::new(|| FOLDER_FONTS.iter().copied().chain(PACKED_FONTS.iter().map(PackedFace::described)).collect());
+
+/// The font file of `face`, one of [`CRAFT_FONTS`].
+pub(crate) fn font_of(face: &EmbeddedFace) -> StaticFont {
+    let same = |packed: &&PackedFace| (packed.family, packed.style, packed.index) == (face.family, face.style, face.index);
+    match PACKED_FONTS.iter().find(same) {
+        Some(packed) if face.bytes.is_empty() => StaticFont::Packed(&packed.font),
+        _ => StaticFont::File(face.bytes),
+    }
+}
+
+/// `face`, one of [`CRAFT_FONTS`], with the bytes of its font file, unpacked now if it is packed. They
+/// stay empty when a packed file is damaged.
+pub fn with_bytes(face: &EmbeddedFace) -> EmbeddedFace {
+    EmbeddedFace { bytes: font_of(face).bytes().unwrap_or_default(), ..*face }
+}
+
+/// A font file in the program or its font folder.
+#[derive(Clone, Copy)]
+pub(crate) enum StaticFont {
+    /// The file's bytes.
+    File(&'static [u8]),
+    /// A file stored deflated, unpacked once and kept.
+    Packed(&'static PackedFont),
+}
+
+impl StaticFont {
+    /// A font with the file's names, metrics, axes and character map. Reading it unpacks nothing: a
+    /// packed file's outlines, layout and glyph metrics are left empty in it.
+    pub(crate) fn metadata(self) -> &'static [u8] {
+        match self {
+            Self::File(bytes) => bytes,
+            Self::Packed(font) => font.metadata(),
+        }
+    }
+
+    /// The file's bytes, unpacked now if they have not been.
+    pub(crate) fn bytes(self) -> Result<&'static [u8], UnpackError> {
+        match self {
+            Self::File(bytes) => Ok(bytes),
+            Self::Packed(font) => font.bytes(),
+        }
+    }
+}
+
+/// The bundled Inter Regular of the font folder, as a fallback face of the interface's font stack: it
+/// draws the Latin, Greek and Cyrillic letters and the symbols (▲ ▼) that the framework's subset of
+/// Inter leaves out. Empty without the `bundled-fonts` feature, when the font folder lacks it, and in
+/// a build that compiles it in ([`packed_interface_faces`]).
 pub static INTERFACE_FACES: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
     let inter = |bytes| EmbeddedFace { family: "Inter", style: "Regular", scripts: &["Latn", "Grek", "Cyrl"], index: 0, bytes, role: None };
     crate::fontdb::inter_regular().map(inter).into_iter().collect()
 });
+
+/// The bundled Inter Regular in a build that compiles it in, for the same use as [`INTERFACE_FACES`].
+pub fn packed_interface_faces() -> &'static [PackedFace] {
+    let inter = BUNDLED_FONTS.iter().find(|face| (face.family, face.style) == ("Inter", "Regular"));
+    inter.map(std::slice::from_ref).unwrap_or_default()
+}
 
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
 /// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless

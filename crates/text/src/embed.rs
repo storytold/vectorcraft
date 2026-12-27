@@ -56,7 +56,7 @@ const OS2: Tag = Tag::new(b"OS/2");
 impl FontFace {
     /// What the face's licence allows (a face without an `OS/2` table states no restriction).
     pub fn embedding(&self) -> Embedding {
-        self.skrifa().and_then(|f| f.os2().ok()).map_or(Embedding::Subset, |os2| Embedding::from_fs_type(os2.fs_type()))
+        self.metadata().and_then(|f| f.os2().ok()).map_or(Embedding::Subset, |os2| Embedding::from_fs_type(os2.fs_type()))
     }
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows

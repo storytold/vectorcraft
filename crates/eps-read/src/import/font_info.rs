@@ -41,6 +41,6 @@ pub(super) fn entries(font: &str) -> Dict {
 
 /// The metrics of `face`'s font, in its units (a variable font's at its default settings).
 fn metrics(face: &FontFace) -> Option<skrifa::metrics::Metrics> {
-    let font = FontRef::from_index(face.file_data(), face.face_index()).ok()?;
+    let font = FontRef::from_index(face.metadata_data(), face.face_index()).ok()?;
     Some(font.metrics(Size::unscaled(), LocationRef::default()))
 }

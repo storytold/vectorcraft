@@ -2392,7 +2392,7 @@ fn proportional_metrics_kern_the_glyphs_they_respace() {
         return;
     };
     let db = FontDb::with_font_dirs(vec![]);
-    db.add_font(noto.bytes.to_vec());
+    db.add_font(crate::craft_fonts::with_bytes(noto).bytes.to_vec());
     let lay = |pm: bool, kerning: Option<f64>| {
         let s = CharStyle { font_family: "Noto Sans CJK SC".into(), ..st(pm, kerning) };
         layout(&db, &vertical_styled("「カタカナ」とトップ、ヤッホー。", s)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()

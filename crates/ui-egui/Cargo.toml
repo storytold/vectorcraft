@@ -25,6 +25,8 @@ testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugi
 [dependencies]
 craft = { workspace = true, features = [
     "ui",
+    # The framework's stack uses egui's own default faces, which egui's `default_fonts` below embeds already.
+    "ui-egui_fonts",
     "artcraft-ui",
     "automation",
     "cms",

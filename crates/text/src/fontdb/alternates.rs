@@ -50,7 +50,7 @@ impl FontFace {
     /// not map `c`, has no `GSUB` table, or the table cannot be read; glyph ids past the face's
     /// glyph count are left out.
     pub fn alternates(&self, c: char) -> Vec<GlyphAlternate> {
-        let Some(default) = self.skrifa().and_then(|f| f.charmap().map(c)).map(|g| g.to_u32()) else { return vec![] };
+        let Some(default) = self.metadata().and_then(|f| f.charmap().map(c)).map(|g| g.to_u32()) else { return vec![] };
         listed(&self.substitutions(default), default)
     }
 
@@ -101,7 +101,7 @@ impl FontFace {
 
     /// How many glyphs the face has (its `maxp` table; 0 when it can't be read).
     pub fn glyph_count(&self) -> u32 {
-        self.skrifa().and_then(|f| f.maxp().ok()).map_or(0, |m| u32::from(m.num_glyphs()))
+        self.metadata().and_then(|f| f.maxp().ok()).map_or(0, |m| u32::from(m.num_glyphs()))
     }
 
     /// Does this face draw `choice` for character `c`? It does when the choice is for `c`, names

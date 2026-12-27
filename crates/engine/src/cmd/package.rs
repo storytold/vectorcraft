@@ -333,6 +333,9 @@ impl<'a> Collector<'a> {
         }
 
         let data = f.file_data();
+        if data.is_empty() {
+            return Err("its font file can't be read");
+        }
         // The hash narrows the search. Matching bytes share one copy.
         let copies = self.font_entries.entry(hash_bytes(data)).or_default();
         let index = match copies.iter().copied().find(|&i| self.entries[i].1.as_slice() == data) {

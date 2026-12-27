@@ -3,6 +3,7 @@ use vectorcraft_ui_egui::configure_ui_fonts;
 
 mod tests {
     use craft::ui::fonts::{FontRef, Sample, UiFonts, assert_covers, missing_glyphs};
+    use vectorcraft_text::craft_fonts::with_bytes;
 
     use super::*;
 
@@ -21,7 +22,7 @@ mod tests {
             .filter(|f| {
                 vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Laoo") && w.family == f.family && w.style == f.style)
             })
-            .copied()
+            .map(with_bytes)
             .collect();
         assert!(!served.is_empty(), "the web serves a Lao face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("lo", "Lao", "ພາສາລາວ ເປີດ ບັນທຶກ ໄຟລ໌")]);
@@ -41,7 +42,7 @@ mod tests {
             .filter(|f| {
                 vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Hebr") && w.family == f.family && w.style == f.style)
             })
-            .copied()
+            .map(with_bytes)
             .collect();
         assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "Hebrew", HEBREW)]);

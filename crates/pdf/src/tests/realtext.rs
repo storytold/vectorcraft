@@ -1053,7 +1053,7 @@ fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
         return;
     };
     let postscript = |f: &vectorcraft_text::EmbeddedFace| {
-        let font = skrifa::FontRef::from_index(f.bytes, f.index).unwrap();
+        let font = skrifa::FontRef::from_index(vectorcraft_text::craft_fonts::with_bytes(f).bytes, f.index).unwrap();
         font.localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME).english_or_first().unwrap().to_string()
     };
     let d = doc(vec![

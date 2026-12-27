@@ -208,6 +208,13 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
+- `build.rs` stores the fonts it compiles into the program deflated: `vectorcraft_text::PACKED_FONTS`
+  has the craft-fonts faces and `craft_fonts::BUNDLED_FONTS` the `assets/fonts` ones. Each font's names,
+  metrics, axes and character map stay uncompressed, so listing fonts and finding the one that has a
+  character unpack nothing. The program unpacks a font in memory once, when text is first drawn in it
+  or a file embeds it, and keeps it until it quits. In `CRAFT_FONTS` the `bytes` of these faces are
+  empty; `craft_fonts::with_bytes` unpacks them. The language-name face is stored as it is, and so
+  are the files of the font folder.
 - The tests that CI's groups and shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
