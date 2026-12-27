@@ -1066,6 +1066,7 @@ fn list_without_instances(d: &mut Document, list: Vec<Arc<Node>>, take: &mut Tak
 /// instances make to `inst`. A changed opacity or blending mode of `inst` adds to the art's own, so
 /// that art keeps its own inside a group. (Compositing of `inst` itself has made that group already.)
 /// Art that is an instance goes inside a group too: a changed fill of `inst` is not that instance's.
+/// The group takes part in a compound shape as `inst` did.
 fn with_own_look_inside(mut art: Node, inst: &Node) -> Node {
     let normal = vectorcraft_color::BlendMode::Normal;
     let composited = inst.opacity >= 1.0 && inst.blend == normal && (art.opacity < 1.0 || art.blend != normal);
@@ -1075,6 +1076,7 @@ fn with_own_look_inside(mut art: Node, inst: &Node) -> Node {
     let wrap = art.extras_mut().wrap.take();
     let mut group = Node::group(inst.id, vec![Arc::new(art)]);
     group.extras_mut().wrap = wrap;
+    group.take_shape_mode(inst);
     group.bbox_angle = inst.bbox_angle;
     group
 }

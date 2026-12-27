@@ -47,6 +47,10 @@ pub struct SymbolOverride {
     /// art took its place ([`follow_expanded`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint: Option<f32>,
+    /// The tint came from the tint around the object, not from a fill given to the object itself, so
+    /// it goes when that one is taken back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tint_inherited: bool,
 }
 
 impl SymbolOverride {
@@ -674,13 +678,14 @@ pub fn follow_expanded(overrides: &mut Vec<SymbolOverride>, path: &[u32], inst: 
     if around.is_none() && !overrides.iter().any(|o| o.path == path && (o.fill.is_some() || o.stroke.is_some())) {
         return;
     }
+    let own_fill = overrides.iter().any(|o| o.path == path && o.fill.is_some() && !o.tint_inherited);
     let mut shown = inst.clone();
     if let Some(around) = &around {
         around.apply_tint(&mut shown, None, &[]);
     }
     for o in overrides.iter_mut().filter(|o| o.path == path) {
         o.apply(&mut shown, None, None);
-        (o.fill, o.stroke, o.tint) = (None, None, None);
+        (o.fill, o.stroke, o.tint, o.tint_inherited) = (None, None, None, false);
     }
     overrides.retain(|o| !o.is_empty());
     // A Repeater color replaces the paints of the art, stained or not.
@@ -690,7 +695,9 @@ pub fn follow_expanded(overrides: &mut Vec<SymbolOverride>, path: &[u32], inst: 
         None if around.is_some() => (Paint::None, 0.0),
         None => return,
     };
-    overrides.push(SymbolOverride { path: path.to_vec(), fill: Some(fill), tint: Some(amount), ..Default::default() });
+    // A tint of 0 keeps art out of the tint around it, and gives nothing to art inside it.
+    let tint_inherited = !own_fill && amount > 0.0 && around.is_some_and(|o| o.tint.is_some_and(|t| t > 0.0));
+    overrides.push(SymbolOverride { path: path.to_vec(), fill: Some(fill), tint: Some(amount), tint_inherited, ..Default::default() });
 }
 
 /// Symbol art `art` as every instance draws it: its root is visible, whatever the root's own

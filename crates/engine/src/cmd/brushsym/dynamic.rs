@@ -103,22 +103,26 @@ fn objects_changed(list: &[SymbolOverride]) -> usize {
     list.iter().map(|o| o.path.as_slice()).collect::<HashSet<_>>().len()
 }
 
-/// [`edit_part`], which also takes the object's tint back when `untint` is true, with the tints of its
-/// color that instances inside it took from it when they were expanded.
+/// [`edit_part`], which also takes the object's tint back when `untint` is true, with the tints that
+/// instances inside it took from it when they were expanded. A tint that came from a fill of the inner
+/// instance's own stays, and so do the tints taken from that one.
 fn edit_part_and_tint(s: &mut Session, id: NodeId, path: &[u32], label: &str, untint: bool, f: impl FnOnce(&mut SymbolOverride)) -> Result<usize> {
     let list = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?.extras().symbol_overrides.clone();
     let old = own_change(&list, path);
     let mut new = old.clone();
     f(&mut new);
-    let color = |o: &SymbolOverride| o.fill.as_ref().and_then(vectorcraft_color::Paint::color);
-    let taken = list.iter().find(|o| untint && o.path == path && o.tint.is_some());
-    if new == old && taken.is_none() {
+    let taken = untint && list.iter().any(|o| o.path == path && o.tint.is_some());
+    if new == old && !taken {
         return Ok(objects_changed(&list));
     }
-    let goes = |o: &SymbolOverride| match taken {
-        _ if o.tint.is_none() => o.path == path,
-        Some(tint) => o.path == path || (o.path.starts_with(path) && color(o).is_some() && color(o) == color(tint)),
-        None => false,
+    let inside = |inner: &[u32], outer: &[u32]| inner.len() > outer.len() && inner.starts_with(outer);
+    let own_tints: HashSet<&[u32]> = list.iter().filter(|o| o.tint.is_some() && !o.tint_inherited).map(|o| o.path.as_slice()).collect();
+    let goes = |o: &SymbolOverride| {
+        if o.path == path {
+            return o.tint.is_none() || taken;
+        }
+        let mut between = (path.len() + 1..o.path.len()).filter_map(|depth| o.path.get(..depth));
+        taken && o.tint_inherited && inside(&o.path, path) && !between.any(|outer| own_tints.contains(outer))
     };
     s.edit(label, |d, _| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;

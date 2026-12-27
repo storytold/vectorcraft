@@ -2566,6 +2566,48 @@ fn deleting_a_symbol_that_only_holds_an_instance_keeps_the_tint_off_its_art() {
     }
 }
 
+/// A nested instance with a fill of its own keeps it as its tint when the tint around it, of the same
+/// color, is taken back.
+#[test]
+fn taking_a_tint_back_keeps_an_inner_tint_of_the_same_color() {
+    let mut s = session();
+    let inst = tinted_two_levels_deep(&mut s);
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    assert_ne!(pixel(&s, 20, 30), RED, "the tint does not reach the art of Core");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0, 0], "fill": "#ff0000"})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Core"})).unwrap();
+    assert_eq!((pixel(&s, 20, 30), pixel(&s, 80, 30)), (RED, RED), "both strokes are tinted");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0], "fill": null})).unwrap();
+    assert_ne!(pixel(&s, 80, 30), RED, "null takes the outer tint back");
+    assert_eq!(pixel(&s, 20, 30), RED, "the inner object keeps its own tint");
+}
+
+/// A nested instance that subtracts from a compound shape still does when its symbol, whose art is only
+/// an instance, is deleted.
+#[test]
+fn deleting_a_nested_symbol_keeps_its_mode_in_a_compound_shape() {
+    let mut s = session();
+    let (back, front) = (square(&mut s, 10.0), square(&mut s, 30.0));
+    let core = id(&s.execute("symbol.new", &json!({"name": "Core", "ids": [front.0]})).unwrap());
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [core.0]})).unwrap());
+    let shape = id(&s.execute("object.group", &json!({"ids": [back.0, dot.0]})).unwrap());
+    s.edit("Compound", |d, _| {
+        d.node_mut(dot).ok_or(EngineError::NoNode(dot))?.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let n = d.node_mut(shape).ok_or(EngineError::NoNode(shape))?;
+        n.extras_mut().compound_shape = true;
+        n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("symbol.new", &json!({"name": "Card", "ids": [shape.0], "type": "dynamic"})).unwrap();
+    let before = page(&s);
+    assert_eq!(pixel(&s, 20, 30), RED, "the back square");
+    assert_ne!(pixel(&s, 40, 30), RED, "the front square is cut out");
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    assert_ne!(pixel(&s, 40, 30), RED, "the front square is still cut out");
+    assert!(page(&s) == before, "the page looks the same");
+}
+
 /// A tint leaves gradients and patterns alone, and so does the expanded art. A fill of none or a
 /// gradient on a nested instance draws nothing, and takes nothing off the expanded art.
 #[test]
