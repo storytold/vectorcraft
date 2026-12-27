@@ -30792,6 +30792,10 @@ fn same_appearance_tells_appearances_apart() {
     let mut other = base();
     other.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
     assert!(same(&other, &base()));
+    // A Feather is written as its radius alone, and one that is read has the wide fade.
+    let feathered = |params| Appearance { effects: vec![fx("stylize.feather", params)], ..base() };
+    assert!(same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 4.0}))));
+    assert!(!same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 5.0}))));
     // A width profile draws unless the stroke's brush doesn't follow it.
     let profiled = |brush: Option<&str>, follows: bool, profile: bool| {
         let mut st = StrokeLayer::new(black_fill(), 4.0);

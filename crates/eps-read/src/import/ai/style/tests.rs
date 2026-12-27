@@ -210,7 +210,8 @@ fn a_feather_reads_its_radius() {
     // GUARDS: Feather was looked for under another name and key, so the files' Feather kept the drawn look.
     let style = effect_style("Adobe Fuzzy Mask", "14 /Real (Radius) ,\n");
     let feather = only_effect(&style);
-    assert_eq!((feather.id.as_str(), feather.params["radius"].as_f64()), ("stylize.feather", Some(14.0)));
+    // It fades as the drawn looks in the files do.
+    assert_eq!((feather.id.as_str(), &feather.params), ("stylize.feather", &json!({"radius": 14.0, "wide": true})));
     assert!(style.simple);
     for other in ["14 /Real (radius) ,\n", "", "-1 /Real (Radius) ,\n"] {
         assert!(!effect_style("Adobe Fuzzy Mask", other).plain, "{other}");

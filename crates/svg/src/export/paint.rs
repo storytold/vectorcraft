@@ -1381,7 +1381,28 @@ impl Writer<'_> {
                         flood(color, *opacity)
                     )
                 }
-                RasterFx::Feather { radius } => format!(
+                // The wide fade: a rise from the outline, from a blur that is half there, times the blurred
+                // silhouette over the part of its range that the canvas uses. The silhouette is solid
+                // (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
+                RasterFx::Feather { radius, wide: true } => {
+                    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
+                    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+                        format!(
+                            "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
+                            sd(2.0 * sigma),
+                            fmt_num(slope, 4),
+                            fmt_num(intercept, 4)
+                        )
+                    };
+                    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
+                    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+                    let solid =
+                        "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
+                    format!(
+                        "{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>"
+                    )
+                }
+                RasterFx::Feather { radius, .. } => format!(
                     "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
                     sd(*radius)
                 ),

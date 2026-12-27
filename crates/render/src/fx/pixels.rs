@@ -1685,11 +1685,14 @@ impl Renderer {
                     let blur = if *linear { effects::pixel::gaussian_rgba_linear } else { effects::pixel::gaussian_rgba };
                     blur(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px)
                 }
-                RasterFx::Feather { radius } => {
+                RasterFx::Feather { radius, wide } => {
                     let art = art.as_ref().filter(|_| image_outline.is_none());
-                    effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
-                    if let Some((g, rule)) = outline {
-                        self.feather_pixels(pm, frame, (g, rule), art, radius / space.px);
+                    // The wide fade leaves the art itself sharp. Without an outline to fade, Feather blurs.
+                    if !*wide || outline.is_none() {
+                        effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
+                    }
+                    if let Some(outline) = outline {
+                        self.feather_pixels(pm, frame, outline, art, (radius / space.px, *wide));
                     }
                 }
                 RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
@@ -1959,13 +1962,22 @@ impl Renderer {
     /// pixels inside it, by each pixel's distance from the outline. The blurred content alone is
     /// still half opaque on the outline, so clipping it there left a hard edge (#9761). A grid too
     /// large to measure is clipped to `g`. `art` is the content at full opacity before the blur, when
-    /// it can leave parts of `g` clear, which are then outside the silhouette too.
-    fn feather_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, (g, rule): (&BezPath, FillRule), art: Option<&Pixmap>, radius: f64) {
+    /// it can leave parts of `g` clear, which are then outside the silhouette too. A `wide` fade is
+    /// [`effects::pixel::wide_feather_fade`]'s.
+    fn feather_pixels(
+        &mut self,
+        pm: &mut vello_cpu::Pixmap,
+        frame: &Frame,
+        (g, rule): (&BezPath, FillRule),
+        art: Option<&Pixmap>,
+        (radius, wide): (f64, bool),
+    ) {
         let mask = self.silhouette(pm, frame, g, rule);
         let clip: Vec<u8> = mask.data().iter().map(|c| c.a).collect();
         let mut coverage = clip.clone();
         for (c, p) in coverage.iter_mut().zip(art.into_iter().flat_map(|art| art.data())) {
-            *c = (*c).min(p.a);
+            // The wide fade blurs the coverage, so faint art covers as much of it as opaque art.
+            *c = if wide && p.a > 0 { *c } else { (*c).min(p.a) };
         }
         let (w, h) = (pm.width() as usize, pm.height() as usize);
         // Below half scale the grid's margin is under a pixel, so an outline near the grid's edge
@@ -1982,7 +1994,8 @@ impl Renderer {
             let at = (y + t) * pw + l;
             padded[at..at + w].copy_from_slice(row);
         }
-        let fade = effects::pixel::feather_fade(&padded, pw, h + t + b, radius)
+        let measure = if wide { effects::pixel::wide_feather_fade } else { effects::pixel::feather_fade };
+        let fade = measure(&padded, pw, h + t + b, radius)
             .map(|fade| fade.chunks_exact(pw).skip(t).take(h).flat_map(|row| row[l..l + w].to_vec()).collect::<Vec<u8>>())
             .unwrap_or(clip);
         scale_pixels(pm, fade);

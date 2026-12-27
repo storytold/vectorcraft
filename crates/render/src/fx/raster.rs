@@ -1115,7 +1115,9 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
+        // A blur's three boxes reach three σ together.
+        RasterFx::Feather { radius, wide: true } => Some(3.0 * crate::effects::pixel::WIDE_FEATHER_BLUR * radius),
+        RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
         _ => Some(0.0),

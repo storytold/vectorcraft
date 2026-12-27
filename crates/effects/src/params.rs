@@ -289,6 +289,9 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
     if id == "blur.gaussian" && switch("linear") {
         return Err("`linear` must be true or false".into());
     }
+    if id == "stylize.feather" && switch("wide") {
+        return Err("`wide` must be true or false".into());
+    }
     Ok(())
 }
 

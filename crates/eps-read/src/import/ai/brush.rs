@@ -783,7 +783,7 @@ fn checks_effects(effects: &[Effect], art: bool) -> bool {
 pub(super) fn refuses_outline_effects(effects: &[Effect], checked: bool) -> bool {
     checked
         && vectorcraft_effects::raster_effects(effects).iter().any(|e| match e {
-            vectorcraft_effects::RasterFx::Feather { radius } => *radius > 0.0,
+            vectorcraft_effects::RasterFx::Feather { radius, .. } => *radius > 0.0,
             vectorcraft_effects::RasterFx::InnerGlow { opacity, .. } => *opacity != 0.0,
             _ => false,
         })

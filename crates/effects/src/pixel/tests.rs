@@ -3599,6 +3599,42 @@ fn artistic_filters_look_the_same_at_any_resolution() {
     }
 }
 
+/// Feather's wide fade is clear on the outline and full past the radius. At one depth a corner keeps
+/// less than a straight side, and the inside of a notch keeps more.
+#[test]
+fn a_wide_feather_fade_follows_the_outline_around_each_pixel() {
+    // A square from 10 to 130, without its quarter from 70 on.
+    let (w, radius) = (140, 20.0);
+    let inside = |x: usize, y: usize| (10..130).contains(&x) && (10..130).contains(&y) && !(x >= 70 && y >= 70);
+    let coverage: Vec<u8> = (0..w * w).map(|i| if inside(i % w, i / w) { 255 } else { 0 }).collect();
+    let fade = wide_feather_fade(&coverage, w, w, radius).unwrap();
+    let at = |x: usize, y: usize| u32::from(fade[y * w + x]);
+    let side: Vec<u32> = (9..45).map(|x| at(x, 50)).collect();
+    assert_eq!(side[0], 0, "outside: {side:?}");
+    assert!(side[1] < 15, "the first pixel inside is nearly clear: {side:?}");
+    assert_eq!(side[30], 255, "one and a half radii in: {side:?}");
+    assert!(side.windows(2).all(|p| p[0] <= p[1]), "it rises all the way in: {side:?}");
+    // Ten pixels from the left side, from both sides of the corner, and from the notch's corner.
+    let (straight, corner, notch) = (at(19, 50), at(19, 19), at(62, 62));
+    assert!(corner * 3 < straight * 2, "corner {corner}, side {straight}");
+    assert!(notch * 5 > straight * 6, "notch {notch}, side {straight}");
+    // Reject a mask of the wrong size, a grid without pixels, and a grid whose pixel count overflows.
+    assert!(wide_feather_fade(&coverage, w, w - 1, radius).is_none());
+    assert!(wide_feather_fade(&[], 0, 0, radius).is_none());
+    assert!(wide_feather_fade(&[], usize::MAX, 2, radius).is_none());
+}
+
+#[test]
+fn a_subpixel_wide_feather_fade_preserves_thin_art() {
+    let (w, h, radius) = (5, 5, 0.1);
+    let mut coverage = [0; 25];
+    coverage[11..14].fill(64);
+
+    let wide = wide_feather_fade(&coverage, w, h, radius).unwrap();
+    assert!(wide[11..14].iter().all(|&fade| fade > 0));
+    assert_eq!(wide, feather_fade(&coverage, w, h, radius).unwrap());
+}
+
 #[test]
 fn palette_knife_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("artistic.paletteKnife", json!({})), PixelFx::PaletteKnife { stroke_size: 25.0, stroke_detail: 3.0, softness: 0.0 });

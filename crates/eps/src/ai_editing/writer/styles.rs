@@ -5274,7 +5274,8 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
 /// settings, and the reader gives every one it reads the newest map, so a warp saved before the
 /// version existed is written with its settings as before. An object whose Free Distort would draw
-/// another way is told apart by [`distorts_apart`]. A Pathfinder effect's Pathfinder Options are the
+/// another way is told apart by [`distorts_apart`]. A Feather's `wide` is left out too: the file holds
+/// its radius alone, and the reader gives every one it reads the wide fade. A Pathfinder effect's Pathfinder Options are the
 /// ones it draws with, the defaults where it holds none, and no Divide and Outline Will Remove
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
 /// written for it, which [`near`] compares exactly: precisions a few thousandths of a point apart are
@@ -5293,6 +5294,11 @@ fn normalized_params(e: &Effect) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
+    }
+    if e.id == "stylize.feather"
+        && let Value::Object(m) = &mut p
+    {
+        m.remove("wide");
     }
     if let Some(m) = word(&p, "mode") {
         p["mode"] = Value::String(m);

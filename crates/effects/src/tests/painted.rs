@@ -1084,6 +1084,7 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("adjust.levels", json!({"channel": "cyan"}), "channel"),
         ("blur.radial", json!({"centerX": 1.5}), "centerX"),
         ("blur.gaussian", json!({"linear": 1}), "linear"),
+        ("stylize.feather", json!({"wide": 1}), "wide"),
         ("pixelate.colorHalftone", json!({"channel1": 400.0}), "channel1"),
         ("distort.twist", json!({"angle": 4000.0}), "angle"),
         ("distort.freeDistort", json!({"version": 2}), "version"),

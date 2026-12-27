@@ -1623,7 +1623,12 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
             Some(("stylize.outerGlow", params))
         })(),
         // https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/feather-object-edges.html
-        FEATHER => s.only(&["Radius"], &[]).then(|| s.real("Radius", 0.0..=1000.0)).flatten().map(|r| ("stylize.feather", json!({"radius": r}))),
+        // The drawn looks in the files have the wide fade.
+        FEATHER => s
+            .only(&["Radius"], &[])
+            .then(|| s.real("Radius", 0.0..=1000.0))
+            .flatten()
+            .map(|r| ("stylize.feather", json!({"radius": r, "wide": true}))),
         ROUND_CORNERS => {
             s.only(&["radius"], &[]).then(|| s.real("radius", 0.0..=1e4)).flatten().map(|r| ("stylize.roundCorners", json!({"radius": r})))
         }

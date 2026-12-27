@@ -2801,9 +2801,10 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 /// Clear shadows and glows add no paint. A box inside another is left out.
 /// Each clip, each shadow stack and each stage unites neighbors from left to right when it has more
 /// than 16 boxes. A [`SideBudget`] limits the boxes and the work of all pieces together.
-/// Feather blurs and clips the content to the outline. A zero-radius Feather runs only in a stage
-/// with a positive-radius Feather or Gaussian Blur, a pixel filter, or a preceding Rasterize
-/// and no shadows or glows in the stage.
+/// For content with an outline, Feather clips to the outline and blurs only with the standard fade.
+/// For content without an outline, Feather blurs with either fade. A zero-radius Feather runs only
+/// in a stage with a positive-radius Feather or Gaussian Blur, a pixel filter, or a preceding
+/// Rasterize and no shadows or glows in the stage.
 /// Rasterize puts the stage's paint on a grid from the corner of the whole art. Smooth edges keep
 /// every pixel the paint touches, and so do hard edges after another effect. A first Rasterize with
 /// hard edges keeps the pixels whose centers the object covers.
@@ -2998,15 +2999,18 @@ impl SideStage {
 
         let pixel_path = (follows_rasterize && stack.iter().all(|fx| super::raster::content_changing(&fx)))
             || stack.iter().any(|fx| {
-                matches!(fx, RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
+                matches!(fx, RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
                     || matches!(fx, RasterFx::Pixel(_))
             });
         let mut stage = Self::default();
         for fx in stack {
             match fx {
                 RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0 => stage.below.push(fx.clone()),
-                RasterFx::Feather { radius } if pixel_path => {
-                    stage.spread += 1.5 * radius;
+                RasterFx::Feather { radius, wide } if pixel_path => {
+                    // The wide fade doesn't blur the art it clips to the outline.
+                    if !(*wide && has_outline) {
+                        stage.spread += 1.5 * radius;
+                    }
                     if has_outline {
                         stage.feather_spreads.push(std::mem::take(&mut stage.spread));
                     }
@@ -4979,6 +4983,28 @@ mod tests {
         }
     }
 
+    /// A Feather with the wide fade paints the part of a piece inside the outline and nothing beside
+    /// it, where the other fade spreads the piece first. Without an outline the wide fade spreads too.
+    #[test]
+    fn a_wide_feather_spreads_only_content_without_an_outline() {
+        let piece = Rect::new(50.0, 50.0, 150.0, 60.0);
+        let painted = |wide: bool, outline: Option<Rect>| {
+            let reach = SideReach {
+                stages: vec![SideStage::new(&[effects::RasterFx::Feather { radius: 4.0, wide }], false, outline.is_some())],
+                outline: outline.map(|r| SideOutline::new(vec![r])),
+                filled: vec![],
+                line: 1.0,
+            };
+            reach.of(&[piece], &SideBudget::default()).into_iter().reduce(|a, b| a.union(b)).unwrap()
+        };
+        let outline = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(painted(true, Some(outline)), piece.intersect(outline));
+        let spread = painted(false, Some(outline));
+        assert!(spread.y0 < piece.y0 && spread.y1 > piece.y1 && spread.x1 == outline.x1, "{spread:?}");
+        let free = painted(true, None);
+        assert!(free.x0 < piece.x0 && free.x1 > piece.x1 && free.y0 < piece.y0 && free.y1 > piece.y1, "{free:?}");
+    }
+
     /// Many pieces under as many nested contours, with two Feathers and a masked Rasterize: the
     /// boxes that are kept and the contours that are compared stay within the budget, and the boxes
     /// of each piece hold what an unlimited measure gives. The parts that fill the outline draw on
@@ -4988,7 +5014,7 @@ mod tests {
         const PIECES: usize = 100;
         let nested = |i: usize| Rect::new(0.0, 0.0, 400.0, 400.0).inflate(-(i as f64) / 2.0, -(i as f64) / 2.0);
         let contours: Vec<_> = (0..PIECES).map(nested).collect();
-        let feather = effects::RasterFx::Feather { radius: 4.0 };
+        let feather = effects::RasterFx::Feather { radius: 4.0, wide: false };
         let stage = |follows: bool| SideStage { masked: !follows, ..SideStage::new(&[feather.clone(), feather.clone()], follows, true) };
         let reach = SideReach {
             stages: vec![stage(false), stage(true)],

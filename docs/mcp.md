@@ -4843,11 +4843,11 @@ switch), is refused the same way:
 
 A key the effect has a default for takes a value of its default's type. A key only the `params` text names takes the
 type the effect reads: the earlier 3D `perspective`, `lightAzimuth` and `lightElevation` and Scribble's `variation` are
-numbers, an Outline Stroke's `width` is a number and a Gaussian Blur's `linear` is true or false. A number written as
-text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
-default. The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's parameters take the
-types its manifest gives them. A step of `command.batch` gets the same error, and the document and its undo history
-stay as they were:
+numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear` and a Feather's `wide` are true or
+false. A number written as text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a
+key left out keeps its default. The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's
+parameters take the types its manifest gives them. A step of `command.batch` gets the same error, and the document and
+its undo history stay as they were:
 
 ```json
 {"id": "effect.apply", "params": {"effect": "path.outlineStroke", "params": {"width": "10 pt"}}}

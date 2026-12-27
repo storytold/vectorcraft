@@ -1509,11 +1509,17 @@ pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
     px[end..].fill([0; 4]);
 }
 
-/// Feather's fade over `coverage`, a `w` × `h` mask of how much of each pixel the shape covers:
-/// how much of each pixel's art to keep, by how far inside the shape it is, eased from none on the
-/// outline to all of it `radius` pixels in, and none outside. The art already holds the coverage,
-/// so the fade doesn't. `None` when the grid is too small or too large to measure.
-pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
+/// The blur of the silhouette in Feather's wide fade ([`wide_feather_fade`]): its σ in radii.
+pub const WIDE_FEATHER_BLUR: f64 = 1.07;
+/// The blurred silhouette coverage at which its multiplier is zero, before the depth factor.
+pub const WIDE_FEATHER_CLEAR: f64 = 0.29;
+/// The increase above [`WIDE_FEATHER_CLEAR`] at which the blurred silhouette multiplier reaches one.
+pub const WIDE_FEATHER_RANGE: f64 = 0.572;
+
+/// How many pixels inside the shape each pixel of `coverage` lies, a `w` × `h` mask of how much of
+/// each pixel the shape covers; `None` for a pixel outside it. No depths when the grid is too small
+/// or too large to measure.
+fn depths(coverage: &[u8], w: usize, h: usize) -> Option<impl Iterator<Item = Option<f64>>> {
     if coverage.len() != w.checked_mul(h)? {
         return None;
     }
@@ -1521,21 +1527,49 @@ pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<
     // it covers, so a silhouette thinner than a pixel keeps its ink.
     let outside: Vec<bool> = coverage.iter().map(|&a| a == 0).collect();
     let d2 = vectorcraft_trace::squared_distances(&outside, w, h)?;
+    Some(coverage.iter().zip(d2).map(|(&a, d2)| {
+        // The covered part of the pixel ends its coverage past the edge of the nearest clear
+        // pixel, whose centre is a pixel away; it fades as the middle of that part does.
+        let cover = f64::from(a) / 255.0;
+        (a != 0).then(|| f64::from(d2).sqrt() - 1.0 + cover / 2.0)
+    }))
+}
+
+/// Feather's fade over `coverage`, a `w` × `h` mask of how much of each pixel the shape covers:
+/// how much of each pixel's art to keep, by how far inside the shape it is, eased from none on the
+/// outline to all of it `radius` pixels in, and none outside. The art already holds the coverage,
+/// so the fade doesn't. `None` when the grid is too small or too large to measure.
+pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
     let radius = radius.max(0.5);
-    Some(
-        coverage
-            .iter()
-            .zip(d2)
-            .map(|(&a, d2)| {
-                // The covered part of the pixel ends its coverage past the edge of the nearest clear
-                // pixel, whose centre is a pixel away; it fades as the middle of that part does.
-                let cover = f64::from(a) / 255.0;
-                let depth = f64::from(d2).sqrt() - 1.0 + cover / 2.0;
-                let t = (depth / radius).clamp(0.0, 1.0);
-                if a == 0 { 0 } else { (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8 }
-            })
-            .collect(),
-    )
+    let fade = |depth: f64| {
+        let t = (depth / radius).clamp(0.0, 1.0);
+        (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8
+    };
+    Some(depths(coverage, w, h)?.map(|depth| depth.map_or(0, fade)).collect())
+}
+
+/// Feather's wide fade over `coverage`, as [`feather_fade`] takes and gives it: none of the art is
+/// kept on the outline, and it rises fastest there. A blur of the silhouette is multiplied in, so
+/// corners and narrow parts keep less than a straight side does at the same depth, and the inside of
+/// a notch keeps more. A straight side keeps all of the art about 1.2 `radius` in. The curve
+/// approximates the soft masks that `.ai` files store for Feather. For a `radius` under half a
+/// pixel, [`feather_fade`] preserves partially covered pixels without the silhouette multiplier.
+pub fn wide_feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
+    /// How deep the rise from the outline goes, in radii.
+    const DEPTH: f64 = 0.87;
+
+    if radius < 0.5 {
+        return feather_fade(coverage, w, h, radius);
+    }
+    let depths = depths(coverage, w, h)?;
+    let mut soft: Vec<Px16> = coverage.iter().map(|&a| [0, 0, 0, u16::from(a) * 257]).collect();
+    gaussian(&mut soft, w, WIDE_FEATHER_BLUR * radius);
+    let fade = |depth: f64, soft: u16| {
+        let t = (depth / (DEPTH * radius)).clamp(0.0, 1.0);
+        let around = ((f64::from(soft) / 65535.0 - WIDE_FEATHER_CLEAR) / WIDE_FEATHER_RANGE).max(0.0);
+        (255.0 * (t * (2.0 - t) * around).min(1.0)).round() as u8
+    };
+    Some(depths.zip(&soft).map(|(depth, soft)| depth.map_or(0, |depth| fade(depth, soft[3]))).collect())
 }
 
 /// Gaussian-blur `data`, `w` × `h` premultiplied RGBA8 pixels, in place (σ = `sigma` pixels). Does

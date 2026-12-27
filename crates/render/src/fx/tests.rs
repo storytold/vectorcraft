@@ -1775,6 +1775,85 @@ fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
     assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
 }
 
+/// Feather's wide fade is clear at the outline and full past its radius, keeps less in a corner than
+/// beside a straight side, and is the same in a raster cropped to the view.
+#[test]
+fn a_wide_feather_fades_corners_more_than_sides_in_and_out_of_a_crop() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let doc =
+        |radius: f64| doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, vec![("stylize.feather", json!({"radius": radius, "wide": true}))]);
+    let feather = render(&doc(10.0));
+    let row: Vec<u32> = (20..=50).map(|x| lum(feather.pixel(x, 50))).collect();
+    assert!(row[0] > WHITE * 9 / 10, "the pixel on the outline is nearly clear: {row:?}");
+    assert!(row[15] < WHITE / 20, "one and a half radii in, the object is solid: {row:?}");
+    assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
+    let (side, corner) = (lum(feather.pixel(30, 50)), lum(feather.pixel(30, 30)));
+    assert!(corner > side + WHITE / 10, "a radius in from a side {side}, from both sides of a corner {corner}");
+
+    let (d, opts) = (doc(4.0), RenderOptions { background: None, artboards: false, ..Default::default() });
+    let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    // The raster of the whole square takes more pixels than this, and that of the view less.
+    let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
+    let cropped = Renderer::new().render(&d, 20, 20, Affine::translate((-20.0, -40.0)), &opts);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    for (x, y) in (0..20).flat_map(|x| (0..20).map(move |y| (x, y))) {
+        let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 20, y + 40)[3]);
+        assert!(seen.abs_diff(all) <= 1, "({x}, {y}): {seen} in the crop and {all} in the whole raster");
+    }
+}
+
+/// Feather's wide fade keeps the edge between a fill and its stroke sharp past the fade, where the
+/// other fade blurs the two together.
+#[test]
+fn a_wide_feather_leaves_the_art_inside_it_sharp() {
+    let beside = |effects: Vec<(&str, serde_json::Value)>| {
+        let mut d = doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, effects);
+        let id = d.layers[0].children().unwrap()[0].id;
+        // The stroke reaches from 10 to 30, and the fill shows from there.
+        d.node_mut(id)
+            .unwrap()
+            .appearance
+            .items
+            .push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 20.0)));
+        let img = render(&d);
+        [img.pixel(29, 50), img.pixel(30, 50)]
+    };
+    let plain = beside(vec![]);
+    assert_eq!(plain, [[255, 0, 0, 255], [0, 0, 0, 255]]);
+    assert_eq!(beside(vec![("stylize.feather", json!({"radius": 4, "wide": true}))]), plain);
+    assert_ne!(beside(vec![("stylize.feather", json!({"radius": 4}))]), plain);
+}
+
+/// A group of a symbol instance has no outline to fade from, so both fades blur its art alike.
+#[test]
+fn a_wide_feather_blurs_art_without_an_outline() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = Document::new(100.0, 100.0);
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    // The group draws its symbol instance, which contributes no path to the group's outline.
+    let group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let id = group.id;
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let sharp = render(&d);
+    let mut feather = |wide| {
+        d.node_mut(id).unwrap().appearance.effects =
+            vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 8, "wide": wide}), visible: true }];
+        render(&d)
+    };
+    let plain = feather(false);
+    let wide = feather(true);
+    let edge = lum(plain.pixel(30, 50));
+    assert!(lum(sharp.pixel(30, 50)) < edge && edge < WHITE, "Feather softens the square's edge: {edge}");
+    assert_eq!(wide.pixels, plain.pixels);
+}
+
 /// Feather on a stroke that scatters a clip group fades a faint patch of the art as it fades an
 /// opaque one, also where the raster is cropped to a view that leaves the opaque patch out.
 #[test]
@@ -1799,29 +1878,31 @@ fn feather_fades_faint_brush_art_like_opaque_art_in_and_out_of_a_crop() {
     lib.push(vectorcraft_brush::Brush { name: "Patches".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
     vectorcraft_brush::store(&mut d, &lib);
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-    let st = ap.stroke_mut().unwrap();
-    st.brush = Some("Patches".into());
-    st.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 4}), visible: true });
-    // As long as the art is wide, so one copy lies at the middle of the line: the opaque patch is at
-    // x 60 to 90 pt and the faint one at 110 to 140 pt, both at y 30 to 70 pt.
+    ap.stroke_mut().unwrap().brush = Some("Patches".into());
+    // The line is as long as the art is wide, so one copy lies at the middle. The opaque patch is
+    // at x 60 to 90 pt and the faint one at 110 to 140 pt, both at y 30 to 70 pt.
     let line = Node::path(d.alloc_id(), shapes::line(Point::new(60.0, 50.0), Point::new(140.0, 50.0)), ap);
+    let id = line.id;
     d.insert(Some(d.layers[0].id), 0, line).unwrap();
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
 
-    let whole = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
-    assert!(whole.pixel(75, 50)[3] > 250, "the opaque patch is solid in the middle: {:?}", whole.pixel(75, 50));
-    for x in 60..90 {
-        let (opaque, faint) = (whole.pixel(x, 50)[3], whole.pixel(x + 50, 50)[3]);
-        assert!((f64::from(opaque) / 4.0 - f64::from(faint)).abs() <= 2.0, "x {x}: {opaque} and {faint}");
-    }
+    for (fade, params) in [("plain", json!({"radius": 4})), ("wide", json!({"radius": 4, "wide": true}))] {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().effects = vec![Effect { id: "stylize.feather".into(), params, visible: true }];
+        let whole = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
+        assert!(whole.pixel(75, 50)[3] > 250, "{fade}: the opaque patch is solid in the middle: {:?}", whole.pixel(75, 50));
+        for x in 60..90 {
+            let (opaque, faint) = (whole.pixel(x, 50)[3], whole.pixel(x + 50, 50)[3]);
+            assert!((f64::from(opaque) / 4.0 - f64::from(faint)).abs() <= 2.0, "{fade}, x {x}: {opaque} and {faint}");
+        }
 
-    // The raster of all of the art takes more pixels than this, and that of the view less.
-    let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
-    let cropped = Renderer::new().render(&d, 40, 50, Affine::translate((-105.0, -25.0)), &opts);
-    PIXEL_CONTENT_BUDGET.set(budget);
-    for (x, y) in (0..40).flat_map(|x| (0..50).map(move |y| (x, y))) {
-        let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 105, y + 25)[3]);
-        assert!(seen.abs_diff(all) <= 1, "({x}, {y}): {seen} in the crop and {all} in the whole raster");
+        // The pixel budget fits the cropped raster at full resolution.
+        let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
+        let cropped = Renderer::new().render(&d, 40, 50, Affine::translate((-105.0, -25.0)), &opts);
+        PIXEL_CONTENT_BUDGET.set(budget);
+        for (x, y) in (0..40).flat_map(|x| (0..50).map(move |y| (x, y))) {
+            let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 105, y + 25)[3]);
+            assert!(seen.abs_diff(all) <= 1, "{fade}, ({x}, {y}): {seen} in the crop and {all} in the whole raster");
+        }
     }
 }
 
