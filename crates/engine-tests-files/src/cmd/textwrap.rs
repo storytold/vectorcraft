@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(lines(&s, t), plain);
     }
 
-    const WRAP:vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: false };
+    const WRAP: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: false };
     const OTHER: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 2.0, invert: false };
     const INVERTED: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: true };
 

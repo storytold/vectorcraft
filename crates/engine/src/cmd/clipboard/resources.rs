@@ -3663,7 +3663,7 @@ mod tests {
         src.char_styles = vec![body(10), body(20)].into();
         let mut d = Document::new(100.0, 100.0);
         for added in [true, false] {
-            let loaded = import_text_styles(&src, &mut d, true, false).unwrap();
+            let (loaded, _) = import_text_styles(&src, &mut d, true, false).unwrap();
             let loaded: Vec<(&str, bool)> = loaded.iter().map(|s| (s.name.as_str(), s.added)).collect();
             assert_eq!(loaded, [("Body", added), ("Body 2", added)]);
         }

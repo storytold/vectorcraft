@@ -2232,7 +2232,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let mut r = super::edit::place_clip(s, &clip, center)?;
             r["kind"] = json!("graphic");
             if flows_between_layers {
-                r["warning"] = json!(layers::FLOWS_BETWEEN_LAYERS);
+                Imported::warn(&[layers::FLOWS_BETWEEN_LAYERS.to_string()], &mut r);
             }
             Ok(r)
         }

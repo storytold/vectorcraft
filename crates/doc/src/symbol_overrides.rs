@@ -489,7 +489,7 @@ pub(crate) fn parts_widened_by_paint(
         n.visible = true;
         for o in overrides {
             if let Some(changed) = part_mut(&mut n, &o.path[at.len()..]) {
-                o.apply(changed, None);
+                o.apply(changed, None, None);
             }
         }
         let n = crate::symbols::without_hidden_members(&n, true).unwrap_or(n);
