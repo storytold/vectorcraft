@@ -613,6 +613,7 @@ impl VectorcraftApp {
             }
             return Err(e);
         }
+        crate::shortcuts::switches::before_command(self, id, &params);
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.

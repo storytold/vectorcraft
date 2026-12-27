@@ -14,17 +14,22 @@ use crate::VectorcraftApp;
 mod held_tool;
 mod labels;
 mod presentation;
+pub(crate) mod switches;
 
 pub(crate) use held_tool::{HeldTool, note_tool_use};
 pub(crate) use labels::{leave_to_labels, run_left_by_labels};
 pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
+pub(crate) use switches::end as end_held_switches;
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
 /// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    if fired.phase == FirePhase::Repeat && fired.command.id == switches::TOGGLE {
+        return;
+    }
     // Alt alone types characters (Option on macOS), so it counts with the plain keys. So does a chord with AltGr held.
     if let Some(right_alt) = &app.canvas.typed_first_text
         && fired.source == FireSource::Key
@@ -36,6 +41,11 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
     // hold of its key.
     if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
+        return;
+    }
+    // A key that inverts a setting while it is held acts at once, during a drag too.
+    if fired.command.id == switches::WHILE_HELD && matches!(fired.source, FireSource::Key) {
+        switches::run_held(app, ctx, fired);
         return;
     }
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
@@ -334,8 +344,10 @@ pub(crate) fn engine_id(id: &str) -> Option<&'static str> {
     }
 }
 
-/// Once per pass: the returns of held tools that a gesture or a dialog deferred.
+/// Once per pass: the returns of held tools that a gesture or a dialog deferred, and those of the settings that held
+/// keys invert.
 pub(crate) fn follow_holds(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    switches::follow(app, ctx);
     held_tool::follow(app, ctx);
 }
 

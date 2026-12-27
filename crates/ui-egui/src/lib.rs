@@ -519,6 +519,8 @@ pub struct VectorcraftApp {
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,
+    /// The settings that held keys invert, with the value each goes back to ([`shortcuts::switches`]).
+    pub(crate) held_switches: shortcuts::switches::HeldSwitches,
 }
 
 impl VectorcraftApp {

@@ -357,6 +357,8 @@ pub(crate) fn document_bar_on(ui: &UiState) -> bool {
 /// restored if Touch was entered automatically. Each switch keeps the layout it leaves and brings
 /// back the one it returns to as it was left, as Window › Workspace does.
 pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
+    // The workspace a switch leaves keeps its own rulers setting, not the one a held key shows.
+    crate::shortcuts::end_held_switches(app);
     // A pending `prefs.reset` applies to the workspace it was run in.
     crate::prefs_dialog::apply_prefs_resets(app);
     let auto = app.session.prefs.touch_workspace && touch_screen;
@@ -873,6 +875,10 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 /// after it, which may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
+    if !changes.is_empty() {
+        // A workspace the script saves keeps the rulers setting itself, not the one a held key shows.
+        crate::shortcuts::end_held_switches(app);
+    }
     let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
     app.session.report_script_workspace_error(&error);
     app.status(error.clone());
