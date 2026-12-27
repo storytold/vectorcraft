@@ -10,9 +10,10 @@ use std::sync::{Arc, Weak};
 use image::{ImageBuffer, Rgba};
 use serde_json::Value;
 use vectorcraft_color::Color;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_engine_base::Result;
-use vectorcraft_engine_base::params::{bad, hex_with_alpha, number_or, switch_or, text_param};
+use vectorcraft_engine_base::params::{bad, number_or, switch_or, text_param};
 use vectorcraft_import::load::MAX_RASTER_ALLOC;
 use vectorcraft_import::ppi;
 

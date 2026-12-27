@@ -84,11 +84,3 @@ pub fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
     }
     Some(out)
 }
-
-/// Is `s` a hex color with an alpha part: eight or four hex digits, with or without the `#`?
-/// `Color::from_hex` reads `#rrggbbaa` as `#rrggbb`, without the alpha.
-pub fn hex_with_alpha(s: &str) -> bool {
-    let s = s.trim();
-    let h = s.strip_prefix('#').unwrap_or(s);
-    matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
-}

@@ -738,6 +738,13 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   reach the crate's counters and private items through the `test-access` feature of
   `vectorcraft-addons`, which only dev-dependencies turn on. After a change to a command, run the
   engine's tests; after a change to `crates/addons`, run both.
+- The readers of plain text, RTF and Word files are in `crates/text-import`, and a test that needs no
+  session goes beside its reader there. The engine places their text and pictures
+  (`crates/engine/src/cmd/place.rs`, `crates/engine/src/cmd/place/pictures.rs`) and gives them its
+  readers of EMF, WMF and PICT files (`vectorcraft_text_import::pictures::Readers`). Most
+  tests that place or open such a file are in `crates/engine-tests-files/src/tests/textimport.rs`,
+  `crates/engine-tests-files/src/tests/textimport/` and
+  `crates/engine-tests-files/src/tests/docx_pictures.rs`.
 - The library tests of `vectorcraft-ui-egui` that use only its public items are in
   `crates/ui-egui-tests`, in files with the same paths. The harness that both crates use (the app in a
   window of its own, the panel harness, scripted file pickers, key frames and painted text) is in
