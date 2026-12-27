@@ -536,6 +536,11 @@ fn effects_are_written_in_the_listed_order() {
     assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some("blur(3px)")));
     let r = rule(vec![blur(), shadow()]);
     assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (None, Some(format!("blur(3px) {cast}").as_str())));
+    let mut zero_blur = blur();
+    zero_blur.params["radius"] = 0.into();
+    let r = rule(vec![zero_blur, shadow()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some("blur(0)")));
+    assert!(r.unsupported.is_none(), "{r:?}");
     let r = rule(vec![shadow(), blur(), shadow(), blur()]);
     assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some(format!("blur(3px) {cast} blur(3px)").as_str())));
     assert!(r.unsupported.is_none(), "{r:?}");

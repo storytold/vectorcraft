@@ -1019,8 +1019,9 @@ fn reads_backdrop_within(n: &Node, left: &Cell<usize>) -> bool {
         return false;
     }
     let blends = |fx: &[Effect]| {
+        let fx = effects::raster_effects(fx);
         let blends = |fx: &effects::RasterFx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal);
-        effects::beside_pixels(&effects::raster_effects(fx)).iter().any(blends)
+        effects::beside_pixels(&fx).iter().any(blends) || effects::inner_glow_over_soft_paint(&fx)
     };
     // The pieces of a compound path don't paint.
     let walks_members = n.children().is_some() && !matches!(n.kind, NodeKind::Compound { .. });
@@ -9100,8 +9101,19 @@ mod tests {
         let (mut doc, ids) = layers(&[0.0, 20.0]);
         let [(_, below), (_, above)] = ids[..] else { panic!("two layers") };
         let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "multiply"}), visible: true };
-        doc.node_mut(above).unwrap().appearance.effects.push(shadow);
+        doc.node_mut(above).unwrap().appearance.effects.push(shadow.clone());
         assert_eq!(flat(&doc, &[below, above]), [vec![below, above]], "the blend mode of a shadow");
+
+        let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 4}), visible: true };
+        let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "opacity": 75}), visible: true };
+        for (case, stack, want) in [
+            ("blur then glow", vec![blur.clone(), glow], vec![below, above]),
+            ("shadow then blur", vec![shadow.clone(), blur.clone()], vec![above]),
+            ("blur then shadow", vec![blur, shadow], vec![below, above]),
+        ] {
+            doc.node_mut(above).unwrap().appearance.effects = stack;
+            assert_eq!(flat(&doc, &[below, above]), [want], "{case}");
+        }
 
         // The top square overlaps the bottom one alone, under a layer that doesn't print.
         let (mut doc, ids) = layers(&[0.0, 10.0, 45.0, -20.0]);

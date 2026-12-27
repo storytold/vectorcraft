@@ -2804,8 +2804,9 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 /// Each clip, each shadow stack and each stage unites neighbors from left to right when it has more
 /// than 16 boxes. A [`SideBudget`] limits the boxes and the work of all pieces together.
 /// Feather blurs and clips the content to the outline, or stays within what earlier effects painted.
-/// A zero-radius Feather runs only in a stage with a positive-radius Feather, a pixel filter, or a
-/// preceding Rasterize and no shadows or glows in the stage.
+/// A zero-radius Feather runs only when its stage draws on pixels. A stage draws on pixels when it
+/// contains a positive-radius Feather or Gaussian Blur, contains a pixel filter, or follows
+/// Rasterize and contains only pixel effects.
 /// Rasterize puts the stage's paint on a grid from the corner of the whole art. Smooth edges keep
 /// every pixel the paint touches, and so do hard edges after another effect. A first Rasterize with
 /// hard edges keeps the pixels whose centers the object covers.

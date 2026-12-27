@@ -403,7 +403,7 @@ fn the_tiles_of_a_picture_draw_an_effect_on_one_grid() {
 
 /// What earlier effects paint is kept only as far as the view needs it when all of it is over the
 /// budget. An Inner Glow around it doesn't take the edge of that part for an edge of the art, and
-/// shadows in it still fall from one another.
+/// shadows in it still fall from one another. Panning matches a fresh render of the new view.
 #[test]
 fn effects_after_others_draw_the_same_from_a_part_of_what_those_painted() {
     use super::pixels::PIXEL_CONTENT_BUDGET;
@@ -420,14 +420,19 @@ fn effects_after_others_draw_the_same_from_a_part_of_what_those_painted() {
     ] {
         let d = doc_with(Rect::new(14.0, 40.0, 34.0, 60.0), Color::BLACK, effects);
         let view = Affine::scale(10.0) * Affine::translate((-corner.0, -corner.1));
-        let draw = || Renderer::new().render(&d, 100, 100, view, &opts);
-        let whole = draw();
+        let draw = |r: &mut Renderer, view| r.render(&d, 100, 100, view, &opts);
+        let whole = draw(&mut Renderer::new(), view);
         let kept = PIXEL_CONTENT_BUDGET.replace(budget);
-        let part = draw();
+        let mut renderer = Renderer::new();
+        let part = draw(&mut renderer, view);
+        let panned = view * Affine::translate((-2.0, 0.0));
+        let second = draw(&mut renderer, panned);
+        let fresh = draw(&mut Renderer::new(), panned);
         PIXEL_CONTENT_BUDGET.set(kept);
         assert!(whole.pixel(50, 50)[0] < 20, "{name}: the view shows ink");
         let apart = whole.pixels.iter().zip(&part.pixels).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(apart <= Some(6), "{name}: {apart:?}");
+        assert!(second.pixels == fresh.pixels, "{name}: the panned view matches a fresh render");
     }
 }
 

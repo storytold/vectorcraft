@@ -1119,6 +1119,21 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
 }
 
 #[test]
+fn pdf_keeps_the_blend_mode_of_a_fill_with_a_blurred_shadow() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let (mut d, mut n) = over_blue_square(false);
+    let fill = n.appearance.fill_mut().unwrap();
+    fill.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut shadow = shadow();
+    shadow.params["mode"] = json!("normal");
+    fill.effects = vec![shadow, blur()];
+    add(&mut d, n);
+    let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+    assert!(!pdf.warnings.iter().any(|w| w == BLENDS_LOST), "{:?}", pdf.warnings);
+}
+
+#[test]
 fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
     for case in 0..8 {
         let (stroke, layer, whole) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);

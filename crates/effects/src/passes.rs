@@ -6,6 +6,7 @@
 //! works on what the effects listed before it painted.
 
 use craft_geom::Rect;
+use vectorcraft_color::BlendMode;
 
 use crate::pixel::{PixelFx, SmartBlurMode};
 use crate::raster::RasterFx;
@@ -56,7 +57,8 @@ impl Tail {
 /// there on draw in one pass around what those before it paint. 0 when one pass draws them all.
 /// `painted` when the art before `fx` has the silhouette that other effects painted
 /// ([`paints_silhouette`]). An inner glow there follows the alpha of what it falls on, which an inner
-/// glow before it can raise, so it is a pass of its own.
+/// glow before it can raise, so it is a pass of its own. The caller splits the list at Rasterize
+/// boundaries before calling this function.
 pub fn last_pass(painted: bool, fx: &[RasterFx]) -> usize {
     let mut tail = Tail::Empty;
     let mut start = 0;
@@ -81,13 +83,12 @@ fn glows_inside(fx: &RasterFx) -> bool {
     matches!(fx, RasterFx::InnerGlow { opacity, .. } if *opacity > 0.0)
 }
 
-/// Whether what `fx` leaves of art no longer has the outline of that art: a shadow, glow or blur
-/// paints past it, and Feather fades it.
+/// Whether `fx` changes the art's silhouette by spreading, fading, or clearing pixels.
 fn reshapes(fx: &RasterFx) -> bool {
     match fx {
         RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
         RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
-        RasterFx::Pixel(PixelFx::Svg(_)) => true,
+        RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::DeInterlace { .. }) => true,
         // It draws in black and white within the art's coverage.
         RasterFx::Pixel(PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. }) => false,
         RasterFx::Pixel(p) => p.outset(Rect::new(0.0, 0.0, 100.0, 100.0)) > 0.0,
@@ -110,6 +111,15 @@ pub fn paints_silhouette(painted: bool, fx: &[RasterFx]) -> bool {
 pub fn beside_pixels(fx: &[RasterFx]) -> &[RasterFx] {
     let start = fx.iter().rposition(crate::changes_pixels).map_or(0, |i| i + 1);
     fx.get(start..).unwrap_or_default()
+}
+
+/// Whether an Inner Glow with a blend mode other than Normal draws beside the pixels and follows
+/// a silhouette changed by earlier effects.
+pub fn inner_glow_over_soft_paint(fx: &[RasterFx]) -> bool {
+    let beside = beside_pixels(fx);
+    let start = fx.len() - beside.len();
+    let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    beside.iter().rposition(blends).is_some_and(|i| paints_silhouette(false, &fx[..start + i]))
 }
 
 /// Whether drawing `fx` draws the art again: for a shadow or an outer glow, and for an inner glow that
@@ -173,6 +183,7 @@ mod tests {
             // What cuts to a silhouette that the effect before it changed.
             (&[BLUR, FEATHER], 1),
             (&[BLUR, INNER], 1),
+            (&["video.deinterlace", INNER], 1),
             (&[FEATHER, FEATHER], 1),
             (&[BLUR, SHARPEN, FEATHER], 1),
             // The last pass alone.

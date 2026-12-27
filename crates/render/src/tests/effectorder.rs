@@ -216,6 +216,22 @@ fn a_list_of_effects_draws_as_nested_groups_with_one_effect_each() {
     }
 }
 
+/// Feather fades the edge made by Blur and transparent Rasterize.
+#[test]
+fn feather_fades_the_art_after_blur_and_transparent_rasterize() {
+    let rasterize = fx("rasterize", json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72}));
+    let mut effects = vec![blur(), rasterize];
+    let rasterized = render(&doc_with(with_effects(square(), effects.clone())));
+    effects.push(feather());
+    let feathered = render(&doc_with(with_effects(square(), effects)));
+    let middle = feathered.pixel(24, 50)[0];
+    let fringe = feathered.pixel(13, 50)[0];
+    let before = rasterized.pixel(13, 50)[0];
+    assert!(before < rasterized.pixel(5, 50)[0], "the blurred paint reaches outside the square");
+    assert!(middle < fringe, "the middle keeps more ink than the fringe");
+    assert!(fringe > before, "Feather fades the paint outside the square");
+}
+
 /// A view of the shadow alone, with the art that casts it outside, shows what the whole page does,
 /// and so does the page drawn again from the rasters that a renderer keeps.
 #[test]

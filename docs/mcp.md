@@ -23870,8 +23870,9 @@ the 3D asset's Format is picked in Asset Export, with USDA first; the file layou
 selected objects (or `ids`) with, one rule per object, as Window › CSS Properties shows it: a rectangle's or ellipse's
 fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its stroke as `border`, its corners as
 `border-radius`; type's font, `color`, spacing and alignment; opacity, blend mode, shadows and glows (`box-shadow`,
-`text-shadow`) and blur (`filter`, with `drop-shadow()` for a shadow or outer glow listed after a blur; the glow is approximate, with `unsupported`). An inner glow
-listed after a shadow, a glow or a blur is left out with `unsupported`. Layers and plain groups stand for what they hold. Properties SVG export writes too
+`text-shadow`) and blur (`filter`, with `drop-shadow()` for a shadow or outer glow listed after a blur with a positive radius).
+The outer glow is approximate and marked `unsupported`. An inner glow after an effect that paints past the art or fades it is
+left out and marked `unsupported`. Layers and plain groups stand for what they hold. Properties SVG export writes too
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has

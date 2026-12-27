@@ -1314,12 +1314,14 @@ pub(crate) fn loses_blend(n: &Node) -> bool {
 }
 
 /// [`loses_blend`] for an image of `n` that takes the blend mode of its one fill or stroke
-/// ([`row_blend`]): that mode is not lost, and what other effects paint with modes of their own is.
+/// ([`row_blend`]). The image keeps that mode. Shadows and glows drawn beside the pixels can lose
+/// their separate blending.
 pub(crate) fn image_loses_blend(n: &Node) -> bool {
     if row_blend(n).is_none() {
         return loses_blend(n);
     }
-    effects::pixels_blend(n) != BlendMode::Normal || mixes_blends(n) || loses_inner_glow(n)
+    let beside = |i: &AppearanceItem| effects::beside_pixels(&effects::raster_effects(i.effects())).iter().any(effects::paints_with_mode);
+    effects::pixels_blend(n) != BlendMode::Normal || n.appearance.items.iter().filter(|i| effects::paints(i)).any(beside) || loses_inner_glow(n)
 }
 
 /// Does shadow or outer glow `fx` paint with a blend mode?
@@ -1347,9 +1349,6 @@ fn loses_inner_glow(n: &Node) -> bool {
 fn inner_glow_blends(n: &Node) -> bool {
     let mode_glow = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
     let blends = |fx: &[RasterFx]| effects::beside_pixels(fx).iter().any(mode_glow);
-    // The effects before such a glow can leave it soft edges, a shadow or a glow to paint on.
-    let over_soft_paint =
-        |fx: &[RasterFx]| fx.iter().rposition(mode_glow).and_then(|at| fx.get(..at)).is_some_and(|before| effects::paints_silhouette(false, before));
     let see_through = |paint: &Paint| matches!(paint, Paint::Pattern { .. }) || effects::opaque_paint(paint).1.is_some();
     let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
     // A positive blur or Feather radius leaves the fill or stroke translucent along its edges.
@@ -1357,7 +1356,7 @@ fn inner_glow_blends(n: &Node) -> bool {
         |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0));
     let own = effects::raster_effects(&n.appearance.effects);
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) && blends(&own) {
-        let soft = over_soft_paint(&own);
+        let soft = effects::inner_glow_over_soft_paint(&own);
         // An opaque fill with hard edges covers all that the glow paints on, unless an effect of the
         // object changed them, and a stroke does not.
         let covers_glow = |i: &AppearanceItem| !soft && i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
@@ -1372,7 +1371,7 @@ fn inner_glow_blends(n: &Node) -> bool {
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
             let fx = effects::raster_effects(i.effects());
-            effects::paints(i) && blends(&fx) && (translucent(i) || over_soft_paint(&fx))
+            effects::paints(i) && blends(&fx) && (translucent(i) || effects::inner_glow_over_soft_paint(&fx))
         })
 }
 

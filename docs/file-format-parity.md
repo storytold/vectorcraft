@@ -272,8 +272,8 @@ private editing data. VectorCraft:
   a Warp and an image with Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
   in all for a single Warp), 32 at most. The image's opacity mask is neither bent nor moved. A random Transform is applied
   to the drawn art. A Gaussian Blur may be listed before Transforms that scale the width and the height by the same
-  percentage or have Transform Objects off. A Gaussian
-  Blur together with a shadow or a glow, or listed before a Feather, a Warp, any other Transform, one that makes copies
+  percentage or have Transform Objects off. Gaussian Blur, shadows, glows, and Feather are kept in their listed order.
+  A Gaussian Blur listed before a Warp, any other Transform, one that makes copies
   of an image with a linked opacity mask, or Transforms that scale it past the largest radius (1000 pt), is left out with
   the image's other effects, and so is a Gaussian Blur in linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an
   ink with transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of
