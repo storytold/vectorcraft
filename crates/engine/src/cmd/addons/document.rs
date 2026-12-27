@@ -108,19 +108,16 @@ fn free_name(folder: &str, base: &str, ext: &str, taken: impl Fn(&str) -> bool) 
         .find(|path| !taken(path))
 }
 
-/// Checks whether the name is taken. If only the folder can be written, any existing directory
-/// entry takes the name. If the folder cannot be written, the name counts as free without looking
-/// up the entry.
+/// Checks whether the name is taken. If the path can be written, it takes the name when it
+/// exists. Otherwise, any directory entry in a writable parent folder takes the name. If neither
+/// can be written, the name counts as free without looking up the entry.
 fn is_taken(path: &str) -> bool {
     let may_write = |path: &str| crate::file_access::check_write_unguarded(path).is_ok();
     let at = std::path::Path::new(path);
-    if !at.parent().is_some_and(|folder| may_write(&folder.to_string_lossy())) {
-        return false;
-    }
     if may_write(path) {
         return at.exists();
     }
-    std::fs::symlink_metadata(at).is_ok()
+    at.parent().is_some_and(|folder| may_write(&folder.to_string_lossy())) && std::fs::symlink_metadata(at).is_ok()
 }
 
 fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {

@@ -515,7 +515,7 @@ fn copy_one(from: &Path, dir: &Path, total: &mut u64) -> std::result::Result<sup
         return Err(TOO_MUCH.into());
     }
     let create = |to: &Path| create_copy(&font.file, to, fork.as_deref());
-    match super::fileio::copy_new(from, dir, create, |to, m| same_file(&font.file, to, m.len(), len, fork.as_deref())) {
+    match super::fileio::copy_new(from, dir, |_| true, create, |to, m| same_file(&font.file, to, m.len(), len, fork.as_deref())) {
         Ok(Some(Placed::Copied(to))) => {
             *total += len;
             Ok(Placed::Copied(to))

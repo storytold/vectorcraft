@@ -4508,7 +4508,11 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     let same = |to: &Path, m: &std::fs::Metadata| {
         m.len() == bytes.len() as u64 && crate::file_access::check_read(&to.to_string_lossy()).is_ok() && std::fs::read(to).is_ok_and(|b| b == bytes)
     };
-    match fileio::copy_new(source, dir, create, same) {
+    let may_look = |to: &Path| {
+        crate::file_access::check_write_unguarded(&dir.to_string_lossy()).is_ok()
+            || crate::file_access::check_write_unguarded(&to.to_string_lossy()).is_ok()
+    };
+    match fileio::copy_new(source, dir, may_look, create, same) {
         Ok(Some(fileio::Placed::Copied(to))) => Ok((to.to_string_lossy().into_owned(), true)),
         Ok(Some(fileio::Placed::Kept(to))) => Ok((to.to_string_lossy().into_owned(), false)),
         Ok(None) => Err(EngineError::Other(format!("every numbered name for {name} is taken in the document's folder"))),
@@ -5816,7 +5820,7 @@ fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
         crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
-    match fileio::copy_new(Path::new(name), Path::new(dir), create, |_, _| false) {
+    match fileio::copy_new(Path::new(name), Path::new(dir), |_| true, create, |_, _| false) {
         Ok(Some(fileio::Placed::Copied(to) | fileio::Placed::Kept(to))) => Ok(to.to_string_lossy().into_owned()),
         Ok(None) => Err(EngineError::Other(format!("every numbered name for {name} is taken in that folder"))),
         Err(e) => Err(EngineError::Other(format!("{dir}: {e}"))),

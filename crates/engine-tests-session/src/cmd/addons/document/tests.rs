@@ -168,6 +168,30 @@ fn a_file_held_by_a_script_for_writing_takes_a_name() {
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "kept");
 }
 
+#[test]
+fn a_script_granted_only_the_first_copy_does_not_replace_it() {
+    use vectorcraft_engine_base::file_access::{ScriptGate, ScriptScope, check_write_unguarded, with_script_gate};
+
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-file-grant");
+    let folder = dir.as_path();
+    let mut s = session();
+    let p = json!({"folder": folder, "time": TIME, "format": "svg"});
+    let first = stamp(&mut s, p.clone()).unwrap()["path"].as_str().unwrap().to_owned();
+    std::fs::write(&first, b"kept").unwrap();
+    let mut write = ScriptScope::default();
+    write.add_file(Path::new(&first).canonicalize().unwrap());
+    let gate = ScriptGate { read: ScriptScope::default(), write, documents: vec![], held: vec![], linked: Default::default(), also: None };
+    let next = with_script_gate(gate, || {
+        assert!(check_write_unguarded(&first).is_ok());
+        assert!(check_write_unguarded(&folder.to_string_lossy()).is_err());
+        stamp(&mut s, p)
+    });
+    if let Ok(next) = next {
+        assert_ne!(next["path"].as_str().unwrap(), first);
+    }
+    assert_eq!(std::fs::read(&first).unwrap(), b"kept");
+}
+
 fn enabled_without_document() -> bool {
     Session::new().commands().into_iter().find(|c| c.id == "addon.document.saveTimestampedCopy").unwrap().enabled
 }

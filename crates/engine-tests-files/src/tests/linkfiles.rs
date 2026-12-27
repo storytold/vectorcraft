@@ -425,6 +425,28 @@ fn a_copy_stays_inside_the_write_root() {
 }
 
 #[test]
+fn a_refused_copy_folder_gives_the_same_error_when_the_name_is_taken() {
+    let (_dir, root) = folder("refused-copy-folder");
+    let mut s = session_for(&root);
+    let original = root.join("orig/photo.png");
+    write(&original, &png(4, 4, RED));
+    let id = placed(&mut s, &original);
+    let doc = root.join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    s.execute("document.save", &json!({"path": doc.join("poster.vectorcraft")})).unwrap();
+    let found = root.join("found/photo.png");
+    let bytes = png(4, 4, BLUE);
+    write(&found, &bytes);
+    let roots = crate::file_access::AutomationRoots::new(&[&root], &[&root.join("found")]).unwrap();
+    let params = json!({"ids": [id], "path": found, "copy": true});
+    let refused = |s: &mut Session| crate::file_access::confine(roots.as_ref(), || s.execute("links.relink", &params)).unwrap_err().to_string();
+    let free = refused(&mut s);
+    assert!(free.contains("outside the write root"), "{free}");
+    write(&doc.join("photo.png"), &bytes);
+    assert_eq!(refused(&mut s), free);
+}
+
+#[test]
 fn junk_search_params_never_fail_internally() {
     let (_dir, root) = folder("junk");
     let mut s = session_for(&root);

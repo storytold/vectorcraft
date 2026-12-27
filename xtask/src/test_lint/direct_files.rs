@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{
-    File, MAX_FILE, cfg_requires_test, cfgs_at, in_regions, is_scanned, item_at, matching, name_at, parallel, read_small, skip_turbofish, skip_ws,
-    words,
+    CI_TARGETS, File, MAX_FILE, PLATFORM_TARGETS, cfg_requires_test, cfg_value_in_build, cfgs_at, in_regions, is_scanned, item_at, matching, name_at,
+    parallel, read_small, skip_turbofish, skip_ws, words,
 };
 
 /// What a problem asks for.
@@ -88,7 +88,11 @@ const DIRECT: &[Direct<'_>] = &[
         &[("save_template", 1), ("template_bytes", 2), ("template_files", 1)],
         "the metadata templates in the app's own folder",
     ),
-    ("crates/engine/src/cmd/fileio/access.rs", &[("copy_new", 1)], "only looks whether a name is taken; `create` checks the path it writes"),
+    (
+        "crates/engine/src/cmd/fileio/access.rs",
+        &[("copy_new", 1)],
+        "`may_look` authorizes the lookup. Callers check writes or use the app's own Fonts folder.",
+    ),
     ("crates/engine/src/cmd/fileio/access.rs", &[("hash_file_from_metadata", 1)], "the caller has the metadata from `file_metadata`, which checks"),
     ("crates/engine/src/cmd/fileio/access.rs", &[("metadata_of_written", 1)], "the file was just written"),
     ("crates/engine/src/cmd/fileio/action_batch.rs", &[("create", 1), ("check_unchanged", 2)], "the caller checks the path of the error log"),
@@ -109,7 +113,6 @@ const DIRECT: &[Direct<'_>] = &[
     ),
     ("crates/engine/src/cmd/fileio/dxfimport.rs", &[("existing_file_identity", 2)], "compares the files of external references"),
     ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 3)], "compares destinations; each write checks its path"),
-    ("crates/engine/src/cmd/fileio/export_names.rs", &[("write_image_again", 1)], "looks for a file that may be written and not read"),
     (
         "crates/engine/src/cmd/fileio/load.rs",
         &[("file_identity", 2), ("real_file", 3)],
@@ -273,7 +276,7 @@ fn unchecked(file: &File) -> BTreeMap<String, Vec<usize>> {
         function.map_or((&b""[..], 0), |&(name, _, open, _)| (name, open))
     };
     let checks: Vec<(usize, bool)> = CHECKS.iter().flat_map(|&(name, writes)| called(m, name).map(move |(at, _)| (at, writes))).collect();
-    // Whether the check is in each build that has the call, and allows what the call does.
+    // The check must cover every build with the call and allow the kind of access the call makes.
     let covers = |&(check, for_writing): &(usize, bool), at: usize, body: usize| {
         let (from, to) = name_at(m, at);
         let writes = WRITES.iter().any(|name| name.as_bytes() == &m[from..to]);
@@ -281,7 +284,17 @@ fn unchecked(file: &File) -> BTreeMap<String, Vec<usize>> {
         check < at
             && around(check).1 == body
             && (for_writing || !writes)
-            && cfgs_at(&file.cfgs, check).iter().all(|(pred, _, _)| cfgs.iter().any(|cfg| cfg.0 == *pred))
+            && cfgs_at(&file.cfgs, check).iter().all(|(pred, _, _)| {
+                if cfgs.iter().any(|cfg| cfg.0 == *pred) {
+                    return true;
+                }
+                let mut targets = CI_TARGETS
+                    .iter()
+                    .chain(PLATFORM_TARGETS.iter().map(|(_, target)| target))
+                    .filter(|target| cfgs.iter().all(|(call, _, _)| cfg_value_in_build(call, target, false) != Some(false)));
+                let holds = |target| cfg_value_in_build(pred, target, false) == Some(true);
+                targets.next().is_some_and(|first| holds(first) && targets.all(holds))
+            })
     };
     let own: Vec<(usize, usize)> = called(m, "unconfined").filter_map(|(_, open)| Some((open, matching(m, open)?))).collect();
     let mut found = BTreeMap::<String, Vec<usize>>::new();
@@ -363,6 +376,16 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_scanned_file_is_named_in_the_error() {
+        let root = tempfile::tempdir().unwrap();
+        for prefix in CRATES {
+            let path = format!("{prefix}missing.rs");
+            let error = check(root.path(), &[LIST.to_owned(), path.clone()]).unwrap_err();
+            assert!(error.starts_with(&format!("{path}: cannot be read")), "{error}");
+        }
+    }
+
+    #[test]
     fn a_direct_call_is_found_however_it_is_written() {
         for body in [
             "std::fs::read(p);",
@@ -412,6 +435,17 @@ mod tests {
     fn a_write_needs_a_check_for_writing() {
         assert_eq!(in_function("check_read(p)?;\nfs::write(p, b);\nFile::create(p);"), 2);
         assert_eq!(in_function("check_write(p)?;\nfs::write(p, b);\nfs::metadata(p);"), 0);
+    }
+
+    #[test]
+    fn a_check_can_cover_a_call_with_a_different_cfg_predicate() {
+        let unix = "#[cfg(unix)]";
+        let macos = r#"#[cfg(target_os = "macos")]"#;
+        let wasm = r#"#[cfg(target_arch = "wasm32")]"#;
+        let unchecked = |check, call| in_function(&format!("{check}\ncheck_read(p)?;\n{call}\nfs::read(p);"));
+        assert_eq!(unchecked(unix, macos), 0);
+        assert_eq!(unchecked(macos, unix), 1);
+        assert_eq!(unchecked(unix, wasm), 1);
     }
 
     #[test]

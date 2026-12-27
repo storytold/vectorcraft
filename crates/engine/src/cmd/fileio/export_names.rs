@@ -238,11 +238,12 @@ pub(super) fn note_image(path: &str, bytes: &[u8]) {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn note_image(_: &str, _: &[u8]) {}
 
-/// Runs `f` with the write-again flag set when the file at `path` has the size of `bytes`,
-/// cannot be read, and the batch's last noted write to it is of `bytes`.
+/// Runs `f` with the write-again flag set when the file at `path` can be written, has the size of
+/// `bytes`, cannot be read, and the batch's last noted write to it is of `bytes`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_image_again<T>(path: &str, bytes: &[u8], f: impl FnOnce() -> T) -> T {
-    let again = std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+    let again = crate::file_access::check_write_unguarded(path).is_ok()
+        && std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
         && (super::may_read(path).is_err() || std::fs::File::open(path).is_err())
         && crate::file_access::wrote_contents(path, bytes);
     crate::file_access::writing_again(again, f)
