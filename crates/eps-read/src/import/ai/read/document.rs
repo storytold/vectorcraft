@@ -1881,12 +1881,16 @@ impl<'a> Reader<'a> {
     /// Art space → where the art being read goes: the document, or while a pattern's definition is
     /// read, the pattern's space (y down). A symbol's definition is written in the symbol's space,
     /// except an envelope's contents in its dictionary (its `AIDeformArtKey` block), which are in the
-    /// canvas's space, y down (in the symbol's space in a file without a template box).
+    /// canvas's space, y down (in the symbol's space in a file without a template box). A definition
+    /// in the form of versions 10 to 13 is written in art space
+    /// ([`SymbolHead::art_space`](super::types::SymbolHead::art_space)), and the symbol's space is the
+    /// canvas's, where its instances' `TransformMatrix` takes the art from.
     pub(crate) fn space(&mut self) -> Affine {
         if self.pattern.is_some() {
             FLIP
-        } else if self.symbol.is_some() {
+        } else if let Some(head) = &self.symbol {
             match self.canvas_origin() {
+                Some(o) if head.art_space => Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]),
                 Some(o) if !self.envelope_blocks.is_empty() => Affine::translate(-o.to_vec2()),
                 _ => Affine::IDENTITY,
             }
@@ -2788,6 +2792,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            says_hidden: self.says_hidden,
             symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,

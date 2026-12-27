@@ -648,6 +648,9 @@ pub(super) struct PatternHead {
 /// What a reader of a symbol's definition has read of the symbol besides its art.
 #[derive(Debug, Default)]
 pub(super) struct SymbolHead {
+    /// Its art is written in art space (y up), as `%AI10_BeginSymbol` starts it, not in the
+    /// symbol's own space ([`super::Reader::space`]).
+    pub(super) art_space: bool,
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     /// Its export type is Graphic ([`crate::symbol_guides`]).

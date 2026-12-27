@@ -7199,6 +7199,42 @@ fn placed_pages_of_one_file_keep_images_of_their_own() {
     assert!(keys.iter().all(|k| r.doc.images.contains_key(k)) && r.doc.images.len() == 2, "{keys:?}");
 }
 
+/// A placed file's preview has straight alpha in the data of the app the format comes from, and colors
+/// multiplied by their alpha in other data.
+#[test]
+fn a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels() {
+    let preview = [&b"2 1 8 32 17 "[..], &[128, 30, 60, 120, 9, 59, 118, 194]].concat();
+    let data = placed(true, "[5 0 0 -5 0 200]", "a.png", Some(&preview), "");
+    let at = data.windows(15).position(|w| w == b"%%Creator: test").unwrap();
+    for (creator, want) in [
+        ("%%Creator: Adobe Illustrator(R) 24.0", [[30, 60, 120, 128], [59, 118, 194, 9]]),
+        ("%%Creator: test", [[59, 119, 239, 128], [255, 255, 255, 9]]),
+    ] {
+        let mut data = data.clone();
+        data.splice(at..at + 15, creator.bytes());
+        let (img, _) = pixels(&read(&data).unwrap().doc);
+        assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], want, "{creator}");
+    }
+    // Editing data without a creator line has the creator of the program around it.
+    let mut inner = data;
+    inner.drain(at..at + 16);
+    let outer = b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator(R) 24.0\n%%EndComments\n";
+    let (img, _) = pixels(&super::read_beside(&inner, true, outer, false, NameEncoding::default()).unwrap().doc);
+    assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], [[30, 60, 120, 128], [59, 118, 194, 9]]);
+
+    let tile = "%AI3_BeginPattern: (Placed Artwork)\n(Placed Artwork) 0 0 40 40\n%AI5_BeginPlace\n%%FileType: 1\n\
+                [1 0 0 -1 0 40] 0 0 40 40 4 4 0\n(tile.png)`\n%%IncludeFile:tile.png\n\
+                %AI26_BeginPlacedObjectPreview\n1 1 4 32 17 \x40\x0f\x1e\x3c\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\nE\n%AI3_EndPattern\n";
+    let source = stream(&format!("{tile}{}", layer(""))).replacen("%%Creator: test", "%%Creator: Adobe Illustrator(R) 24.0", 1);
+    let doc = read(source.as_bytes()).unwrap().doc;
+    assert!(doc.pattern("Placed Artwork").is_some());
+    let mut images = vec![];
+    doc.visit_images(|_, im| images.push(im));
+    let [im] = images.as_slice() else { panic!("expected one pattern image") };
+    let blob = &doc.images[&im.key];
+    assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8(), [15, 30, 60, 64]);
+}
+
 #[test]
 fn placed_files_are_linked_images_showing_their_preview() {
     // A 2×1 preview (premultiplied ARGB, a padded row) of a file of 4×2 pixels.
@@ -11876,6 +11912,80 @@ fn an_instance_placed_on_the_canvas_by_an_older_file_stays_live() {
     let defs = symbols(&symbol("Dot", &dot(), 5));
     let e = read(stream(&format!("{defs}{}", layer(&older("Dot", [1.0, 0.0, 0.0, 1.0, 8111.0, 8192.0])))).as_bytes());
     assert!(e.is_err_and(|e| e.contains("symbols")));
+}
+
+/// Files of versions 10 to 13 define a symbol with `%AI10_BeginSymbol` and its art in art space (y
+/// up): its paths, a gradient's matrix and the frame of its type come in as those of the same
+/// symbol in the newer form, and its instance lands in the same place. Without a template box the
+/// art can't be placed, so the symbol isn't kept.
+#[test]
+fn a_symbol_defined_in_art_space_comes_in_as_one_defined_in_its_own_space() {
+    // The template box's center is (100.5, 50.5): art space's origin is at canvas (8091, 8242).
+    let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
+    let art_at = |at: &dyn Fn(f64, f64) -> String| {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| format!("{} m\n{} L\n{} L\n{} L\n", at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0));
+        // The gradient's matrix is in art space in both forms.
+        let gradient = "Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n10 0 0 10 -8096 8242 Xm\nf\n0 BB\n";
+        let frame = rect(-1.0, -2.0, 1.0, 1.0);
+        let typed = format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n3 /StoryIndex ,\n/Art :\nX=\n{frame}n\nX+\n; /ConfiningPath ,\n;\n");
+        format!("{RED}{}f\n{}{gradient}{typed}", rect(-2.0, -3.0, 2.0, 1.0), rect(-5.0, 1.0, 5.0, 3.0))
+    };
+    let newer = symbol("Mark", &art_at(&|x, y| format!("{x} {y}")), 5);
+    let older = symbol("Mark", &art_at(&|x, y| format!("{} {}", x - 8091.0, 8242.0 - y)), 5).replace("%AI14_BeginSymbol", "%AI10_BeginSymbol");
+    let on_canvas = "/SymbolInstance :\n(Mark) /SymbolRef ,\n1 0 0 1 8111 8192 /TransformMatrix\n;\n";
+    let file = |definition: &str, instance: &str| read_ok(&format!("{template}{GRADIENT_G}{}{}", symbols(definition), layer(instance)));
+    let (newer, older_read) = (file(&newer, &instance("Mark", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])), file(&older, on_canvas));
+    for (what, r) in [("newer", &newer), ("older", &older_read)] {
+        assert!(r.unread.is_empty() && r.warnings.is_empty(), "{what}: {:?} {:?}", r.unread, r.warnings);
+        assert_eq!(r.doc.symbols.len(), 1, "{what}");
+        let a = art(&r.doc);
+        assert!(matches!(a[0].kind, NodeKind::SymbolInstance { .. }), "{what}: {a:#?}");
+        assert_eq!(instance_box(&r.doc, &a[0]), Rect::new(15.0, 47.0, 25.0, 53.0), "{what}");
+        let frames: Vec<Rect> = r.slot_frames.values().flatten().map(kurbo::Shape::bounding_box).collect();
+        assert_eq!(frames, [Rect::new(-1.0, -2.0, 1.0, 1.0)], "{what}");
+    }
+    assert_eq!(older_read.doc.symbols[0].art, newer.doc.symbols[0].art);
+
+    let r = read_ok(&format!("{GRADIENT_G}{}{}", symbols(&older), layer(&dot())));
+    assert!(r.doc.symbols.is_empty(), "{:?}", r.doc.symbols);
+}
+
+/// A layer's art starts from the default transparency: an object that writes none of its own, as a
+/// placed file does, doesn't take that of the last object of the layer before it. VectorCraft's data
+/// leaves out an `Xy` that the layer before set, so there the state goes on.
+#[test]
+fn a_layers_first_object_does_not_take_the_transparency_of_the_layer_before() {
+    let faded = format!("{}1 0.5 1 1 1 Xy\n", instance("Dot", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+    let placed = "%AI5_BeginPlace\n%%FileType: 1\n[5 0 0 -5 0 200] 10 20 14 22 4 4 0\n(a.png)`\n%%IncludeFile:a.png\n\
+                  %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let file = stream(&format!("{}{}{}", symbols(&symbol("Dot", &dot(), 5)), layer(&faded), layer(placed)));
+    let own = file.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+    let look = |n: &Node| (n.opacity, n.blend, n.knockout_shape);
+    let faded = (0.5, BlendMode::Multiply, true);
+    let plain = (1.0, BlendMode::Normal, false);
+    for (what, data, want) in [("another program's", &file, plain), ("VectorCraft's", &own, faded)] {
+        let doc = read(data.as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}")).doc;
+        let [first, second] = doc.layers.as_slice() else { panic!("{what}: {:#?}", doc.layers) };
+        assert_eq!(look(&first.children().unwrap()[0]), faded, "{what}: the instance");
+        let image = &second.children().unwrap()[0];
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{what}: {:?}", image.kind);
+        assert_eq!(look(image), want, "{what}: the placed file");
+    }
+}
+
+/// Data below format 6 that has no `Xw` doesn't say which objects are hidden.
+#[test]
+fn only_older_data_without_a_hidden_state_does_not_say_what_is_hidden() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 4.0, 4.0));
+    let said = |format: &str, art: &str| {
+        let data = stream(&layer7("L", art)).replacen("%AI5_FileFormat 14.0", format, 1);
+        read(data.as_bytes()).unwrap_or_else(|e| panic!("{format}: {e}")).says_hidden
+    };
+    assert!(!said("%AI5_FileFormat 5.0", &square));
+    assert!(said("%AI5_FileFormat 5.0", &format!("0 Xw\n{square}")), "with an `Xw`");
+    assert!(said("%AI5_FileFormat 6.0", &square), "a format that has `Xw`");
+    assert!(said("%AI5_FileFormat x", &square), "a format that isn't a number");
+    assert!(said("%AI5_FileFormat NaN", &square), "a format that parses as NaN");
 }
 
 #[test]

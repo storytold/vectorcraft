@@ -250,12 +250,13 @@ impl<'a> Reader<'a> {
         let index = |key: &str| o.nums(key).first().copied().filter(|v| (0.0..f64::from(u32::MAX)).contains(v)).map(|v| v as u32);
         let (story, frame) = (index("StoryIndex").filter(|_| !look), index("FrameIndex").unwrap_or(0));
         // Type in a symbol's art is kept as a slot that the import fills from the text document
-        // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
-        // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
-        // is moved off the canvas's space (an envelope's) or one without a template box to place it
-        // is left out. A look's type leaves the symbol out only when its slot is still there at the
-        // end of the definition (`define_symbol`), as `style_marker` may yet take it out.
-        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+        // (`fill_symbol_type`), in symbol space, the canvas's. Type whose story isn't known, a
+        // threaded frame after the first, type in an envelope's contents, which are moved off that
+        // space, or type without a template box to place it is left out. A look's type leaves the
+        // symbol out only when its slot is still there at the end of the definition
+        // (`define_symbol`), as `style_marker` may yet take it out.
+        let placed = self.canvas_origin().is_some() && self.envelope_blocks.is_empty();
+        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || !placed) {
             self.left_out_of_symbol();
         }
         // So is type in a pattern's tile and in the opacity masks there (`take_tile_type`), in the
@@ -285,7 +286,10 @@ impl<'a> Reader<'a> {
         if story.is_some()
             && let Some(frame) = object_frame(o, self.lex.slice(start, self.lex.offset()))
         {
-            self.slot_frames.insert(n.id, frame);
+            // A frame in a symbol's art is kept in the symbol's space.
+            let in_art_space = self.symbol.as_ref().is_some_and(|head| head.art_space);
+            let to_symbol = if in_art_space { self.space() } else { Affine::IDENTITY };
+            self.slot_frames.insert(n.id, frame.map(|path| to_symbol * path));
         }
         // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
         // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
@@ -803,8 +807,9 @@ impl<'a> Reader<'a> {
         let mut to_doc = self.space();
         // In a pattern's definition a gradient's `Xm` and `Bm` are written y down about the canvas point of art space's
         // origin, as the file's PDF part draws them; in a symbol's, as the instances in its art are, an envelope's
-        // contents' included (which `space` moves alone).
-        if (self.pattern.is_some() || self.symbol.is_some())
+        // contents' included (which `space` moves alone). `space` has that turn already for a symbol whose art is
+        // in art space.
+        if (self.pattern.is_some() || self.symbol.as_ref().is_some_and(|head| !head.art_space))
             && i.has_matrix()
             && let Some(t) = self.template
         {
@@ -1636,9 +1641,9 @@ pub(super) fn element_name(o: &Obj) -> Option<String> {
 }
 
 /// A placed file's preview as a PNG, with its size: `w h rowBytes 32 n ` (each number followed by
-/// a space), then `h` rows of `rowBytes` bytes, premultiplied ARGB. `None` when it isn't that, is
-/// larger than [`MAX_PIXELS`] or is cut short.
-pub(super) fn preview_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+/// a space), then `h` rows of `rowBytes` bytes, ARGB with `straight` alpha or with colors multiplied
+/// by it. `None` when it isn't that, is larger than [`MAX_PIXELS`] or is cut short.
+pub(super) fn preview_png(data: &[u8], straight: bool) -> Option<(Vec<u8>, u32, u32)> {
     // A placed file's copy on `%_` lines has its header on one too: `%_512 256 2048 32 17 `.
     let data = data.trim_ascii_start();
     let mut rest = data.strip_prefix(b"%_").unwrap_or(data);
@@ -1660,8 +1665,12 @@ pub(super) fn preview_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut rgba = Vec::with_capacity(w * h * 4);
     for line in rest.chunks(row).take(h) {
         for &[a, r, g, b] in line.get(..w * 4)?.as_chunks::<4>().0 {
-            let straight = |c: u8| if a == 0 { 0 } else { (u32::from(c) * 255 / u32::from(a)).min(255) as u8 };
-            rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+            let color = |c: u8| match a {
+                _ if straight => c,
+                0 => 0,
+                _ => (u32::from(c) * 255 / u32::from(a)).min(255) as u8,
+            };
+            rgba.extend_from_slice(&[color(r), color(g), color(b), a]);
         }
     }
     let raw =

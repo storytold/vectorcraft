@@ -188,7 +188,7 @@ impl Difference {
     }
 
     /// Is it too much for the layers to be used? `reflow` as in [`Self::weighed`].
-    fn refused(&self, reflow: bool) -> bool {
+    pub(super) fn refused(&self, reflow: bool) -> bool {
         self.weighed(reflow) > MAX_DIFFERENCE || self.solid > MAX_SOLID_DIFFERENCE
     }
 
@@ -1734,7 +1734,17 @@ mod tests {
     fn frame_of<'a>(page: &'a Document, areas: &[Rect]) -> Frame<'a> {
         let first = areas[0];
         let more = areas[1..].iter().map(|r| (*r, *r)).collect();
-        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more, non_printing: false, lines: HashMap::new() }
+        Frame {
+            page,
+            page_rect: first,
+            rect: first,
+            whole: false,
+            pages: vec![],
+            more,
+            non_printing: false,
+            says_hidden: true,
+            lines: HashMap::new(),
+        }
     }
 
     /// Type on a template layer, or at 0% opacity by the layer around it, isn't on the page: a
