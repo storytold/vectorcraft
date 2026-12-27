@@ -81,7 +81,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((_, entries)) = &app.whats_new.listed else { return };
     let prefs = app.session.prefs.to_json();
     let is_on = |id: &str| prefs.get(feature(id)?.shows.setting()?)?.as_bool();
-    let out = WhatsNewDialog::new(entries).opened(Bind::bound(&mut app.whats_new.open)).settings(is_on).show(ui);
+    // Without an id scope of its own, the list would start afresh when a dialog drawn before it opens or closes.
+    let open = &mut app.whats_new.open;
+    let out = ui.push_id("whats new", |ui| WhatsNewDialog::new(entries).opened(Bind::bound(open)).settings(is_on).show(ui)).inner;
     let done = match (out.set, out.show_me) {
         (Some((id, on)), _) => feature(&id).and_then(|feature| feature.shows.setting()).map(|key| prefs_dialog::set_by_command(app, key, on)),
         (None, Some(id)) => feature(&id).map(|feature| show_me(app, feature.shows).map(|_| ())),
@@ -109,6 +111,8 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
             show_me(app, Shows::Panel(panel))
         }
         Shows::Tool(id) => {
+            // The tool works in the drawing, which the Home screen covers.
+            app.ui.home = None;
             app.run("tool.select", json!({"tool": id}))?;
             let located = app.run("learn.locateTool", json!({"tool": id}))?;
             panels::learn::locate::show_status_reason(app, &located);

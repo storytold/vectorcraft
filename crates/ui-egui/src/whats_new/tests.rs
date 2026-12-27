@@ -82,26 +82,68 @@ fn show_me_closes_the_list_and_opens_the_feature() {
     assert!(panel_docking::visible(&app, panels::path_length::ID));
 }
 
-/// The list closes in the pass that opens Preferences, and Preferences still scrolls to the setting.
+/// The list is drawn before Preferences. Preferences stays scrolled to its setting when the list closes.
 #[test]
-fn show_me_scrolls_preferences_to_the_setting() {
+fn preferences_stays_at_its_setting_when_the_list_closes() {
     crate::i18n::set_current(Lang::EN);
     let mut app = app();
     app.run(COMMAND, json!({})).expect("the command opens the list");
+    prefs_dialog::open_at(&mut app, "rotationLevelGuides").expect("Preferences opens");
     let mut panel = Panel::showing(app, |app, ui| {
         show(app, ui);
         prefs_dialog::show(app, ui);
     });
     panel.exact_window(vec2(900.0, 1400.0));
-    for _ in 0..4 {
-        panel.frame();
-    }
-    panel.click(&format!("Show Me: {GUIDES}"));
     for _ in 0..60 {
         panel.frame();
     }
-    assert!(panel.app().prefs.is_some());
-    assert!(panel.in_view(GUIDES), "the row is in view");
+    // The list names the feature too, so the row is found by its role.
+    let row_in_view = |panel: &Panel| panel.seen_rect_role(GUIDES, Role::CHECK_BOX).is_some_and(|rect| rect.is_positive());
+    assert!(row_in_view(&panel), "Preferences scrolls to the row");
+    panel.app().whats_new.open = false;
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(row_in_view(&panel), "the row stays in view");
+}
+
+/// The Home screen covers the drawing, where the tool works.
+#[test]
+fn show_me_for_a_tool_leaves_the_home_screen() {
+    let mut app = app();
+    app.run("app.home", json!({})).expect("the Home screen shows");
+    assert!(app.ui.home.is_some());
+    assert!(show_me(&mut app, Shows::Tool("eyedropper")).is_ok());
+    assert!(app.ui.home.is_none());
+    assert_eq!(app.session.tool_id(), "eyedropper");
+}
+
+/// A dialog drawn before the list that opens while the list is open leaves the list where the user scrolled it.
+#[test]
+fn a_dialog_that_opens_beside_the_list_leaves_its_scroll_position() {
+    crate::i18n::set_current(Lang::EN);
+    let mut app = app();
+    app.run(COMMAND, json!({})).expect("the command opens the list");
+    let mut panel = Panel::showing(app, |app, ui| {
+        font_studio::show(app, ui);
+        show(app, ui);
+    });
+    panel.exact_window(vec2(900.0, 700.0));
+    for _ in 0..4 {
+        panel.frame();
+    }
+    let last = "Show Me: Artboard and Panel Options";
+    assert!(!panel.in_view(last));
+    panel.key(egui::Key::End, egui::Modifiers::NONE);
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(last), "End scrolls to the last entry");
+    font_studio::open_at(&mut panel.app(), font_studio::SettingsTab::Kerning);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(panel.in_view(last), "the list stays at its end");
 }
 
 /// The buttons of the feature show in the panel only while its setting is on, so Show Me opens Preferences until then.
