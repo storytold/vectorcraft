@@ -3331,7 +3331,7 @@ pub(crate) fn drag_numbers(
 /// rectangle or sets a gradient does not, nor does one that moves the objects in `ids`.
 fn edits_picked_points(cmd: &str, params: &Value) -> bool {
     match cmd {
-        "path.moveAnchors" | "object.setLiveShape" => true,
+        "path.moveAnchors" => true,
         "object.transform" | "object.move" | "object.nudge" => params.get("ids").is_none_or(Value::is_null),
         _ => false,
     }
@@ -3349,16 +3349,22 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
     let items = |key| params.get(key).and_then(Value::as_array).into_iter().flatten();
     let targets = || cmd::named_ids(params).ok().flatten().unwrap_or_else(|| selection.objects.clone());
     match cmd {
-        "object.setLiveShape" | "addon.pathtools.cornerSet" | "addon.pathtools.cornerRemove" => {
-            let live_shape = cmd == "object.setLiveShape";
-            let key = if live_shape { "corners" } else { "anchors" };
+        // Without explicit corners, the selected anchors of a target pick them.
+        "object.setLiveShape" => {
+            let picked = |id: &NodeId| selection.anchors.contains_key(id);
             if has(params, "items") {
-                return items("items").filter(|p| has(p, key) || (!live_shape && has(params, key))).filter_map(id).collect();
+                return items("items").filter_map(|p| id(p).filter(|id| has(p, "corners") || picked(id))).collect();
             }
-            if !has(params, key) {
+            return targets().into_iter().filter(|id| has(params, "corners") || picked(id)).collect();
+        }
+        "addon.pathtools.cornerSet" | "addon.pathtools.cornerRemove" => {
+            if has(params, "items") {
+                return items("items").filter(|p| has(p, "anchors") || has(params, "anchors")).filter_map(id).collect();
+            }
+            if !has(params, "anchors") {
                 return vec![];
             }
-            return if live_shape { targets() } else { vectorcraft_addons::pathtools::paths_under(doc, &targets()) };
+            return vectorcraft_addons::pathtools::paths_under(doc, &targets());
         }
         "path.moveHandles" => return items("handles").filter_map(id).collect(),
         "text.reshapeArea" if has(params, "items") => return items("items").filter_map(id).collect(),

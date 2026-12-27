@@ -2088,7 +2088,8 @@ impl Session {
     fn tool_key_now(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> Result<Vec<UiRequest>> {
         // A key acts on the text on show: a panel field's preview is kept first as its own undo step.
         if self.field_preview_open() {
-            if self.ended_gesture && self.pointer_held {
+            // Escape during a gesture that a command already ended leaves the preview open.
+            if key == ToolKey::Escape && self.ended_gesture && self.pointer_held {
                 return Ok(vec![]);
             }
             self.commit_interaction()?;
