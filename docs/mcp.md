@@ -3225,6 +3225,29 @@ warning says so. `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
+A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
+a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
+the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
+raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
+A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
+(`icons.svg#leaf`). The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
+inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
+goes through at most four files. Those in an object or group whose own `display` is `none` aren't. An SVG opened by `path` is told from a file
+beside it with the same text. With `dataBase64` or pasted text the path isn't known, so the first linked file in the
+SVG's folder with the same text counts as the SVG itself, and a link in it that leads back to itself is left out. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
+the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
+none of that art comes in). A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+out and counted too.
+Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
+one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
+size, and a file linked from an embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP
+(a BMP, say), and an image its orientation turns is converted, and left out when its pixels can't be read
+(a linked one becomes a placeholder). So is a raster image whose size can't be read. Any other raster image whose pixels
+can't be read is kept, with a warning, but for one with more pixels than may be decoded, which is kept without one and
+does not count toward the limit below. An image with `visibility="hidden"` is not imported, without a warning when it can
+be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
+other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
+others give no warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
@@ -15174,6 +15197,18 @@ For SVG saves, Show Code and Show in Browser use the output units resolved by th
 SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
 An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
 
+After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
+linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
+`acknowledgeLoss: true`, and the desktop app asks first. A warning that a text came in as several objects needs no
+`acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
+the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
+document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
+For these three commands, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the loss of those files
+alone, for a save that writes a file per artboard. Give the real path of each refused file, absolute and without links or
+`..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another path. The
+real path of another hard link to the file counts too, and any other spelling does not.
+
 ## SVG interactivity
 
 The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
@@ -21416,7 +21451,10 @@ with the values of the ASCII file. It is refused when a curve written as a splin
 counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. Type whose bounds are off the artboard is still
-written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
+written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. Art inside a clipping path,
+type included, is left out when the path encloses no area, and with `useArtboards: true` also when the bounds of its
+outline are off the artboard. There is no warning for that; other clipped art over the artboard is written whole, with
+one. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
 "mm"` and `scale: 1`, `colors: 256` (all version 2000 holds), `preserve: "editability"` with `alterPaths: false` (every
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
@@ -22348,7 +22386,9 @@ outlines; gradients become images clipped to their shape, pattern fills their ti
 effects images rendered at the document's raster effects resolution. The header's frame is the artboard in 0.01 mm.
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
-white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. A gradient fill or
+white and gradients and patterns as one colour. Art inside a clipping path is left out of both formats when the path
+encloses no area or the bounds of its outline are off the page, without a
+warning for it. What else a format leaves out comes back in `warnings`. A gradient fill or
 stroke that EMF writes as an image keeps its opacity. Other transparent fills and strokes are written opaque, in both
 formats, with a warning; objects, fills and strokes at 0% opacity, and gradients whose every stop (every point, for a
 freeform gradient that has points) is at 0% opacity, draw nothing and are left out without one, whatever their blending
@@ -22476,8 +22516,8 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with
   a warning.
 - Type is written as outlines. Clipping masks, gradients, patterns, transparency and blending are written as WMF writes
-  them (clipped art whole, gradients and patterns as one color), each with its warning. Art at 0% opacity is left out,
-  as in WMF.
+  them (clipped art whole, and gradients and patterns as one color), each with its warning. Art inside a clipping path
+  that WMF leaves out is left out without a warning, and so is art at 0% opacity.
 
 `document.open` reads a written picture back with the reader above.
 
@@ -23862,8 +23902,9 @@ percents, RGB and gray in 8-bit values, a spot swatch's color as a named library
 with the swatch's look, and Registration; Lab colors are written as RGB. Strokes keep their width, caps, joins and
 dashes, and dash and gap lengths are rounded to whole stroke widths, the unit the file stores them in. Type is written
 as its glyph outlines, gradients and patterns as one color, and strokes the file can't hold (aligned inside or
-outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, and art that crosses
-the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
+outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, except that the
+art inside a clipping path is left out, without a warning, when the path encloses no area or the bounds of its outline
+are off the page. Art that crosses the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
 4,096 characters, and a name longer than 256 characters opens again shortened, as the CMX import reads it. Placed
 images, transparency, blend modes and raster effects are left out, and so is art at 0% opacity, which draws nothing.
 A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when

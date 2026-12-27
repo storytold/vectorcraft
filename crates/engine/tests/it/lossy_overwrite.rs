@@ -91,6 +91,32 @@ fn a_file_the_import_read_whole_is_written_over_as_before() {
     std::fs::remove_dir_all(d).ok();
 }
 
+/// After Save As from an EPS, a revert reads the SVG that is the document's own file by then: a
+/// write over either asks.
+#[test]
+fn a_file_read_again_after_save_as_asks_beside_the_first() {
+    let d = dir("d");
+    let (src, own) = (d.join("art.eps"), d.join("art.svg"));
+    let original = lossy_eps();
+    std::fs::write(&src, &original).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    s.execute("file.saveAs", &json!({ "path": own.to_string_lossy() })).unwrap();
+    s.execute("shape.ellipse", &json!({ "x": 1, "y": 1, "width": 5, "height": 5 })).unwrap();
+    let edited = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="9" height="9" fill="lab(1 2 3)"/></svg>"#;
+    std::fs::write(&own, edited).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    s.execute("shape.ellipse", &json!({ "x": 1, "y": 1, "width": 5, "height": 5 })).unwrap();
+
+    let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("lab(1 2 3)") && e.contains("acknowledgeLoss"), "{e}");
+    let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "eps" })).unwrap_err().to_string();
+    assert!(e.contains("layers weren't read") && e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), edited);
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    std::fs::remove_dir_all(d).ok();
+}
+
 #[test]
 fn the_other_ways_of_writing_a_file_ask_too() {
     let d = dir("c");

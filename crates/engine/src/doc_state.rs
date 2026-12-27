@@ -306,6 +306,9 @@ pub struct DocState {
     /// so an export or save to it asks first ([`cmd::fileio::check_not_lossy_overwrite`]). Not saved.
     pub imported_from: Option<String>,
     pub import_losses: Vec<String>,
+    /// The same for the other files the document was read from: its own file after a Save As, read
+    /// by File › Revert while `imported_from` still holds something the document lacks. Not saved.
+    pub other_losses: cmd::fileio::OtherLosses,
     /// The file its links' stored relative paths name places from: the file the document was read
     /// from, also when that file is not its own (such as a `.ai` file another app wrote). A save
     /// writes the saved file's relative paths and leaves the open document's links as they are.
@@ -810,6 +813,7 @@ impl DocState {
             layers_open,
             imported_from: None,
             import_losses: vec![],
+            other_losses: Default::default(),
             links_from: None,
             source_file: None,
             opened_text_as: Default::default(),

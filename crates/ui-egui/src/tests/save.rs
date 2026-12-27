@@ -282,6 +282,38 @@ fn replacing_a_file_that_opening_left_things_out_of_asks_first() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The OK about the path of a save allows that file alone: a file per artboard that the document was
+/// read from too is still refused, and no file of the set is written.
+#[test]
+fn the_answer_about_the_path_of_a_save_keeps_the_files_beside_it() {
+    let d = dir("lossy-beside-both");
+    let path = d.join("Art.eps").to_string_lossy().to_string();
+    let mut app = app();
+    checks_files_there(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    let _ = app.run("file.saveAs", json!({"path": path, "options": options}));
+    crate::background::wait_all(&mut app);
+    let siblings = artboard_files(&d);
+    assert_eq!(siblings.len(), 2, "{siblings:?}");
+    let sibling = siblings[0].clone();
+    let saved = [&path, &sibling].map(|file| std::fs::read(file).unwrap());
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": sibling, "losses": ["a filter"]}]})).unwrap();
+    rect(&mut app);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], confirm::KIND);
+    let (_, detail, _) = confirm::open_question(&app).expect("the save asks first");
+    assert!(detail.contains("“hidden type”"), "{detail}");
+    answer_top(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert_eq!([&path, &sibling].map(|file| std::fs::read(file).unwrap()), saved);
+    assert!(app.session.active().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn a_save_does_not_replace_the_file_read_from_through_a_file_written_beside_the_path() {
     let d = dir("lossy-beside");

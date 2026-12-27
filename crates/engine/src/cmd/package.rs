@@ -591,8 +591,9 @@ pub struct Package {
     links_from: String,
     /// The document's file when `doc` was taken: links are looked for by name beside it.
     links_beside: String,
-    /// The file the document was read from, when reading it left things out: never written over.
-    lossy_source: Option<String>,
+    /// The files the document was read from whose reading left things out, those of the package it
+    /// holds the artwork of included ([`Package::holding`]): never written over.
+    lossy_sources: Vec<super::fileio::LossySource>,
     stem: String,
     name: String,
     root: Option<PathBuf>,
@@ -653,7 +654,7 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let doc = st.doc.clone();
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = st.links_from.clone().unwrap_or_else(|| doc_path.clone());
-    let lossy_source = super::fileio::lossy_source(st, &Value::Null).map(|(source, _)| source);
+    let lossy_sources = super::fileio::lossy_source(st, &Value::Null).into_iter().collect();
     let scope = crate::file_access::ScopeHandle::capture();
     // The documents placed in it are read as the package is written, and their type may be drawn in
     // any open document's fonts.
@@ -666,7 +667,7 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
         doc_path,
         links_from,
         links_beside,
-        lossy_source,
+        lossy_sources,
         stem,
         name,
         root,
@@ -695,9 +696,9 @@ impl Package {
                 text.replacen(&was, &now, 1)
             })
         };
-        let Self { info, doc, document_fonts, links_from, links_beside, lossy_source, .. } = earlier;
-        let lossy_source = self.lossy_source.or(lossy_source);
-        Self { info: info.map(renamed), doc, document_fonts, links_from, links_beside, lossy_source, ..self }
+        let Self { info, doc, document_fonts, links_from, links_beside, mut lossy_sources, .. } = earlier;
+        lossy_sources.extend(self.lossy_sources);
+        Self { info: info.map(renamed), doc, document_fonts, links_from, links_beside, lossy_sources, ..self }
     }
 
     /// The package, whose [`Package::write`] writes nothing into a folder and replies
@@ -735,7 +736,7 @@ fn collect_and_write(
         doc_path,
         links_from,
         links_beside,
-        lossy_source,
+        lossy_sources,
         stem,
         name,
         root,
@@ -790,11 +791,13 @@ fn collect_and_write(
     let mut out = json!({ "files": files, "links": links, "fonts": fonts, "missingLinks": missing, "skippedFonts": skipped, "warnings": warnings });
     match root {
         Some(root) => {
-            // Never replace the open document, the file it was read from when reading it left things
+            // Never replace the open document, a file it was read from when reading it left things
             // out, or a file it links to: the folder may be the document's own.
-            let sources: Vec<String> = std::iter::once(doc_path).chain(lossy_source).chain(copied_sources).collect();
             let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
-            let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources };
+            let lossy = lossy_sources.iter().flat_map(|source| source.files()).map(|f| f.file.clone());
+            let sources: Vec<String> = std::iter::once(doc_path).chain(lossy).chain(copied_sources).collect();
+            let unlisted = lossy_sources.into_iter().filter(|source| !source.lists_every_file()).collect();
+            let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources, unlisted };
             guard.check_remaining(0)?;
             let check = guard.checking();
             *destinations = Some(guard);
@@ -828,10 +831,12 @@ fn collect_and_write(
 pub struct PackageDestinations {
     paths: Vec<PathBuf>,
     sources: Vec<String>,
+    /// Those that no longer list every file they protect: any other file that is there may be one.
+    unlisted: Vec<super::fileio::LossySource>,
 }
 
 impl PackageDestinations {
-    /// Refuse remaining destinations resolving to the original document, the file it was read from
+    /// Refuse remaining destinations resolving to the original document, a file it was read from
     /// when reading it left things out, or a collected source, as a hard link does too.
     pub fn check_remaining(&self, completed: usize) -> Result<()> {
         let check = self.checking();
@@ -842,8 +847,9 @@ impl PackageDestinations {
     /// before each write. The files to keep are resolved once, here.
     pub fn checking(&self) -> impl Fn(&Path) -> Result<()> + use<> {
         let sources = super::fileio::KnownFiles::new(self.sources.iter().map(String::as_str));
+        let unlisted = self.unlisted.clone();
         move |path| {
-            if sources.contains(path) {
+            if sources.contains(path) || unlisted.iter().any(|source| source.losses(&path.to_string_lossy()).is_some()) {
                 return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
             }
             Ok(())
