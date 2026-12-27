@@ -452,12 +452,17 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
         write(path, &bytes);
     }
 
+    // The document is in memory, so the cancel does not end the read before its links.
+    let bytes = std::fs::read(&doc_path).unwrap();
+    let open = || crate::cmd::fileio::read_for_open(&doc_path, &bytes, Some(doc_path.clone()), &json!({}), false, false).err();
     FILES_READ.with(|r| r.borrow_mut().clear());
     let token = CancelToken::new();
     token.cancel();
-    let result = cancel::scope(&token, None, || s.execute("document.open", &json!({"path": doc_path})));
-    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [doc_path]);
+    let error = cancel::scope(&token, None, open);
+    assert!(matches!(error, Some(EngineError::Cancelled)), "{error:?}");
+    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
+    assert!(open().is_none());
+    assert_ne!(FILES_READ.with(|r| r.take()), [""; 0], "CONTROL: without a cancel the PDFs are read");
 }
 
 #[test]

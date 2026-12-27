@@ -8,9 +8,9 @@ use vectorcraft_engine_art::{position_in, utf16_order_without_mark};
 use super::pictures::Pictures;
 use super::{Format, Point, Rect, Result, TEXT_EXTS, bad, shapes};
 
-/// Text files as `file.place` reports them (not a format `document.open` reads).
+/// Plain text files supported by `file.place` and `document.open`.
 pub const FORMAT: Format =
-    Format { id: "txt", label: "Text", extensions: TEXT_EXTS, mime: "text/plain", read: true, write: false, raster: false, options: &[] };
+    Format { id: "txt", label: "Text", extensions: TEXT_EXTS, mime: "text/plain", read: true, write: false, raster: false, options: &[], reader: () };
 
 /// The most bytes a text or RTF file placed as type may have, and the most bytes of text a Word
 /// document may give.

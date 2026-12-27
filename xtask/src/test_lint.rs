@@ -275,6 +275,9 @@
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
 //!
+//! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
+//! of them read a user's file whole ([`whole_file`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -375,6 +378,7 @@ mod unpainted_stroke;
 mod unseeded_random;
 mod unseen_move;
 mod value_skip;
+mod whole_file;
 mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -1038,15 +1042,20 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
-        if let Err(problems) = unseeded_random::check(root, &crate::repo_files(root)?) {
-            println!("{problems}");
+        let repo = crate::repo_files(root)?;
+        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo)] {
+            if let Err(problems) = checked {
+                println!("{problems}");
+            }
         }
         if let Err(problems) = shared_method::check(root, &files) {
             println!("{problems}");
         }
         return Ok(());
     }
-    unseeded_random::check(root, &crate::repo_files(root)?)?;
+    let repo = crate::repo_files(root)?;
+    unseeded_random::check(root, &repo)?;
+    whole_file::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
