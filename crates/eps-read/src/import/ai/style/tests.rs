@@ -324,7 +324,7 @@ fn a_blur_that_is_off_is_read_at_any_document_scale() {
         assert_eq!((only_effect(&style).visible, style.plain), (on, true));
         assert_eq!((style.simple, style.stacked), (!on, !on), "on: {on}");
         // Nor does it need the file's resolution, NaN when it isn't read.
-        let style = art_styles_in(data.as_bytes(), &mut Names::default(), f64::NAN).remove("Fx").unwrap_or_default();
+        let style = art_styles_in(data.as_bytes(), &mut Names::default(), f64::NAN, false).remove("Fx").unwrap_or_default();
         assert_eq!((style.plain, style.simple), (!on, !on), "on: {on}");
     }
 }
@@ -380,7 +380,8 @@ fn a_scribble_reads_its_settings() {
     let scribble = only_effect(&style);
     assert_eq!(scribble.id, "stylize.scribble");
     let want = [
-        ("angle", 67.0),
+        // Counterclockwise in the file, clockwise in the effect.
+        ("angle", -67.0),
         ("overlap", -7.0),
         ("overlapVariation", 4.0),
         ("strokeWidth", 2.3),
@@ -393,6 +394,12 @@ fn a_scribble_reads_its_settings() {
         near(&scribble.params, key, v);
     }
     assert!(style.simple);
+    // Level lines and half a turn are the same both ways: no -0, and the end the effect's range has.
+    for (file, want) in [("0", "0.0"), ("180", "180.0"), ("-180", "180.0")] {
+        let keys = SCRIBBLE_KEYS.replace("67 /Real (Angle)", &format!("{file} /Real (Angle)"));
+        let style = effect_style("Adobe Scribble Fill", &keys);
+        assert_eq!(only_effect(&style).params["angle"].to_string(), want, "{file}");
+    }
 }
 
 #[test]
@@ -1920,7 +1927,7 @@ fn only_a_style_of_one_pattern_paint_holds_a_pattern_for_type() {
     let active = "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
-    let styles = |body: &str| art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
+    let styles = |body: &str| art_styles(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes());
     assert!(styles(simple).get("S").is_some_and(|s| s.simple_pattern.is_some()));
     for body in [format!("{simple}{active}"), format!("{active}{simple}")] {
         assert!(styles(&body).get("S").is_none_or(|s| s.simple_pattern.is_none()), "{body}");
@@ -1939,7 +1946,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
     let color = |body: &str| {
-        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
+        let styles = art_styles(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes());
         styles.get("S").and_then(|s| s.simple_color.clone())
     };
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
@@ -1987,7 +1994,7 @@ fn only_a_style_of_one_gradient_paint_holds_a_gradient_for_type() {
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
     let gradient = |body: &str| {
-        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
+        let styles = art_styles(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes());
         styles.get("S").and_then(|s| s.simple_gradient.clone())
     };
     let linear = "Bb\n2 (Rainbow) 0 0 0 100 1 0 0 1 0 0 1 Bg\n100 0 0 100 0 0 Xm\n0 BB";
@@ -2023,7 +2030,7 @@ fn only_a_style_of_one_gradient_paint_holds_a_gradient_for_type() {
 
 fn simple_style_paint(paint: &str) -> Option<Result<Vec<StyleItem>, ()>> {
     let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
-    art_styles_in(data.as_bytes(), &mut Names::default(), DEFAULT_PPI).remove("S").and_then(|s| s.one_paint)
+    art_styles(data.as_bytes()).remove("S").and_then(|s| s.one_paint)
 }
 
 /// A style that is one paint reads as the fill and stroke its `Xd` turns on, in the paint's colors

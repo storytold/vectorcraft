@@ -25816,6 +25816,31 @@ fn assert_effect_read(got: &vectorcraft_doc::Effect, want: &vectorcraft_doc::Eff
     }
 }
 
+/// A Scribble's angle is written counterclockwise, as the format has it, under a header comment that
+/// says so, and reads back as it was. Data written before that has it clockwise, without the comment,
+/// and reads as it was too.
+#[test]
+fn a_scribbles_angle_is_written_counterclockwise_and_earlier_data_keeps_its_own() {
+    let mark = format!("%{SCRIBBLE_ANGLES}\r\n");
+    let mut doc = Document::new(200.0, 100.0);
+    let n = plain_rect(&mut doc, "One", vec![fx("stylize.scribble", serde_json::json!({"angle": 30.0}))]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(String::from_utf8_lossy(&out.header).contains(&mark));
+    let program = String::from_utf8(out.program).unwrap();
+    assert_eq!(program.matches("\r\n-30 /Real (Angle) ,").count(), 1, "{program}");
+    let earlier = program.replacen(&mark, "", 1).replacen("\r\n-30 /Real (Angle) ,", "\r\n30 /Real (Angle) ,", 1);
+    for (what, data) in [("marked", program), ("earlier", earlier)] {
+        let back = crate::ai_alone(data.as_bytes()).unwrap().0;
+        let n = &back.layers[0].children().unwrap()[0];
+        let [e] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), ("stylize.scribble", Some(30.0)), "{what}");
+    }
+    // Art without a Scribble has no comment.
+    let (_, _, plain) = read_one(|doc| plain_rect(doc, "One", vec![]));
+    assert!(!plain.contains(SCRIBBLE_ANGLES), "{plain}");
+}
+
 /// Outline Object, every Convert to Shape form and size, Offset Path's joins, Inner Glow's sources
 /// and a stroke's width profile, each on an object, read back as they are. Drop Shadow and the glows
 /// keep their colors, in CMYK too.

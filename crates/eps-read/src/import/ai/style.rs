@@ -643,13 +643,15 @@ pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
 pub(super) fn art_styles_at(data: &[u8], ppi: f64) -> HashMap<String, ArtStyle> {
     #[cfg(any(test, feature = "work-count"))]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default(), ppi)
+    art_styles_in(data, &mut Names::default(), ppi, false)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
 /// the colours, gradients and patterns they paint with read by `names`, and the blurs' radii at the
 /// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either).
-pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap<String, ArtStyle> {
+/// `clockwise_scribbles`: the section's Scribbles have their angles clockwise
+/// ([`crate::ai_editing::SCRIBBLE_ANGLES`]).
+pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, clockwise_scribbles: bool) -> HashMap<String, ArtStyle> {
     let mut styles = HashMap::new();
     let mut name: Option<String> = None;
     let mut filters: Vec<Filter> = vec![];
@@ -670,6 +672,11 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 let ppi = if ppi.is_nan() && !f.visible { DEFAULT_PPI } else { ppi };
                 if let Some(blur) = f.params.get_mut("blur") {
                     *blur *= blur_radius_per_unit(ppi);
+                }
+            }
+            for f in filters.iter_mut().filter(|f| clockwise_scribbles && f.name == SCRIBBLE) {
+                if let Some(angle) = f.params.get_mut("Angle") {
+                    *angle = crate::ai_editing::scribble_angle(*angle);
                 }
             }
             // Only a style that is one paint holds a pattern, a gradient or a swatch colour for
@@ -1627,15 +1634,16 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
         ROUND_CORNERS => {
             s.only(&["radius"], &[]).then(|| s.real("radius", 0.0..=1e4)).flatten().map(|r| ("stylize.roundCorners", json!({"radius": r})))
         }
-        // `Angle` in degrees; widths, spacings and overlaps in points; `Scribbliness` (Curviness)
-        // and `ScribbleVariation` as fractions. The catalog's Scribble has no color, so a Scribble
+        // `Angle` in degrees, counterclockwise (at 30 the drawn look's lines rise to the right);
+        // widths, spacings and overlaps in points; `Scribbliness` (Curviness) and
+        // `ScribbleVariation` as fractions. The catalog's Scribble has no color, so a Scribble
         // with `sclr` keeps the drawn look.
         SCRIBBLE => (|| {
             let keys =
                 ["Angle", "EdgeOverlap", "EdgeOverlapVariation", "StrokeWidth", "Scribbliness", "ScribbleVariation", "Spacing", "SpacingVariation"];
             s.only(&keys, &[]).then_some(())?;
             let params = json!({
-                "angle": s.real("Angle", -360.0..=360.0)?,
+                "angle": crate::ai_editing::scribble_angle(s.real("Angle", -360.0..=360.0)?),
                 "overlap": s.real("EdgeOverlap", -1000.0..=1000.0)?,
                 "overlapVariation": s.real("EdgeOverlapVariation", 0.0..=100.0)?,
                 "strokeWidth": s.real("StrokeWidth", 0.01..=1000.0)?,

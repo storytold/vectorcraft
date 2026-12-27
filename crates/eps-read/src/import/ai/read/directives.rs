@@ -55,6 +55,19 @@ impl<'a> Reader<'a> {
 
     // ---- comments --------------------------------------------------------------------------
 
+    /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
+    fn header_mark(&mut self, c: &[u8]) -> bool {
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        let marks = [
+            (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
+            (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
+            (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+        ];
+        let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
+        *mark = true;
+        true
+    }
+
     pub(super) fn comment(&mut self, c: &[u8], hidden: bool) -> Result<(), String> {
         let line = String::from_utf8_lossy(c);
         let line = line.trim_end();
@@ -95,12 +108,7 @@ impl<'a> Reader<'a> {
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
                 return Ok(());
             }
-            if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
-                self.pattern_raster_canvas = true;
-                return Ok(());
-            }
-            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
-                self.template_layers_flagged = true;
+            if self.header_mark(bytes) {
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -150,7 +158,8 @@ impl<'a> Reader<'a> {
                 // Art read so far may paint with the patterns of the styles this section replaces.
                 let painted: Vec<String> = self.style_patterns().cloned().collect();
                 self.painted_patterns.extend(painted);
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
+                let clockwise = self.clockwise_scribbles();
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi, clockwise);
                 self.read_arrowheads();
             }
             return Ok(());

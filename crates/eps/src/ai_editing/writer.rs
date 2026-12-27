@@ -369,6 +369,9 @@ struct MaskRoom {
 pub(super) struct Writer<'a> {
     /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
     pub(super) template_settings: bool,
+    /// A Scribble was written in an art style, so the header says which way its angle turns
+    /// ([`super::SCRIBBLE_ANGLES`]).
+    pub(super) scribbles: bool,
     /// The page of an EPS that carries the data, which its reader compares the art with.
     pub(super) eps_page: Option<craft_geom::Rect>,
     doc: &'a Document,
@@ -976,6 +979,7 @@ impl<'a> Writer<'a> {
     pub(super) fn new(doc: &'a Document, to_art: Affine, origin: (f64, f64)) -> Self {
         Self {
             template_settings: false,
+            scribbles: false,
             eps_page: None,
             doc,
             mesh_palettes: RefCell::new(HashMap::new()),

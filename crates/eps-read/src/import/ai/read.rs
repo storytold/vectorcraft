@@ -1415,6 +1415,8 @@ struct Reader<'a> {
     crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
+    /// The header has [`crate::ai_editing::SCRIBBLE_ANGLES`].
+    scribble_angles_marked: bool,
     /// [`Structure::template_layers_flagged`].
     template_layers_flagged: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
@@ -1553,7 +1555,8 @@ impl<'a> Reader<'a> {
         r.names = colors;
         r.styles_ppi = ppi.unwrap_or(super::style::DEFAULT_PPI);
         if let Some(section) = styles {
-            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi);
+            let clockwise = Self::header_of(data, encoding).clockwise_scribbles();
+            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi, clockwise);
         }
         if r.names.cmyk {
             let of_type: Vec<_> =
@@ -1567,6 +1570,12 @@ impl<'a> Reader<'a> {
             r.names.add_inks(inks.into_iter());
         }
         r
+    }
+
+    /// Do the data's Scribbles have their angles clockwise: did VectorCraft write it without
+    /// [`crate::ai_editing::SCRIBBLE_ANGLES`]? Known once the header is read.
+    fn clockwise_scribbles(&self) -> bool {
+        self.symbols_own_size && !self.scribble_angles_marked
     }
 
     fn new(data: &'a [u8]) -> Self {
@@ -1788,6 +1797,7 @@ impl<'a> Reader<'a> {
             illustrator_creator: false,
             crops_are_artboards: false,
             pattern_raster_canvas: false,
+            scribble_angles_marked: false,
             template_layers_flagged: false,
             tile_images_about_canvas: false,
             ruler_units: None,
