@@ -1374,6 +1374,37 @@ fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
     assert_eq!(after["outer_source"], json!("none"));
 }
 
+/// The tile a pattern swatch gives the dialog's picture and the saved brush is clipped by the
+/// swatch's marked clipping path, wherever that lies among the members of its clip.
+#[test]
+fn pattern_options_tile_keeps_a_swatchs_marked_clipping_path() {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node, NodeKind, PatternDef};
+
+    let mut app = app();
+    let window = Rect::new(10.0, 1.0, 20.0, 3.0);
+    app.session
+        .edit("Pattern", |doc, _| {
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), Appearance::default_art());
+            let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(window), Appearance::default());
+            mask.set_clipping_path(true);
+            let clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+            doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 4.0), ..PatternDef::new("Clipped", vec![Arc::new(clip)]) });
+            Ok(())
+        })
+        .unwrap();
+    open(&mut app, "Diamonds");
+    set(&mut app, json!({"sideTile": "pattern:Clipped"}));
+    // As the dialog's picture reads the definition.
+    let shown = vectorcraft_brush::Brush::from_json(brush_art_options::edited_def(&fields_of(&app))).unwrap();
+    let clipped_to = |tile: &Node| tile.children().and_then(|c| c[0].clipping_path()).and_then(|n| n.geometric_bounds());
+    assert_eq!(clipped_to(shown.art()[0]), Some(window), "the picture");
+    confirm(&mut app).unwrap();
+    let saved = vectorcraft_brush::Brush::from_json(app.run("brush.get", json!({"name": "Diamonds"})).unwrap()).unwrap();
+    assert_eq!(clipped_to(saved.art()[0]), Some(window), "the saved brush");
+}
+
 #[test]
 fn pattern_options_selects_swatches_with_reserved_names() {
     use craft_geom::Rect;

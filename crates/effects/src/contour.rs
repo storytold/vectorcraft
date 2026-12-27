@@ -1,10 +1,14 @@
 //! A bounded raster of the gradient on the boundary of a filled region.
 
-use craft_geom::kurbo::{BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
+use craft_geom::kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use craft_geom::{FillRule, PathData};
+use vectorcraft_doc::MAX_COORD;
 use vectorcraft_doc::color::gradient::{Ramp, dither_noise};
 use vectorcraft_doc::color::{Color, ContourDirection, ContourGradient, GradientPaint};
 
+/// Paths whose thickest subpath is thinner than this, in points, are enlarged to about this size
+/// while their overlaps are resolved ([`enlargement`]).
+const REGION_SIDE: f64 = 10.0;
 const MAX_EDGES: usize = 4096;
 const MAX_CURVE_DEPTH: u8 = 8;
 const MAX_SIDE: f64 = 1024.0;
@@ -70,41 +74,37 @@ impl ContourRaster {
         if !Self::can_sample(path) || g.gradient.stops.is_empty() {
             return Err(ContourRasterError);
         }
-        // Resolve nonzero overlaps and holes before measuring distances. An internal edge
-        // can cross the original path and still leave the same fill on both sides.
         let rule = if even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
-        let region = craft_pathops::try_normalize(&PathData::from_bezpath(path), rule).map_err(|_| ContourRasterError)?;
-        if region.is_empty() {
-            return Ok(None);
+        let outward = contour.direction == ContourDirection::Outward;
+        let grow = (hard_edges && outward).then_some(contour.distance);
+        // The region with its measures, resolved at the size of `large`.
+        let measured = |large: Enlarged| {
+            let Some(region) = clean_region(path, rule, grow, large)? else { return Ok(None) };
+            let shape = region.path.bounding_box();
+            let bounds = contour.bounds(shape);
+            if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                return Err(ContourRasterError);
+            }
+            let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(ContourRasterError);
+            }
+            let outline = edges(&region.path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
+            Ok(Some((region, bounds, scale, outline)))
+        };
+        let large = enlargement(path, contour);
+        let mut region = measured(large);
+        if region.is_err() && large.scale > 1.0 {
+            // The enlarged path keeps pieces that merge at its own size, which can be too many.
+            region = measured(Enlarged::NOT);
         }
-        let path = region.to_bezpath();
-        if !Self::can_sample(&path) {
-            return Err(ContourRasterError);
-        }
-        let shape = path.bounding_box();
-        let bounds = contour.bounds(shape);
-        if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            return Err(ContourRasterError);
-        }
-        let scale = pixels_per_point.min(MAX_SIDE / bounds.width().max(bounds.height()));
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(ContourRasterError);
-        }
-        let outline = edges(&path, (0.25 / scale).min(contour.distance * 0.05).max(1e-7)).ok_or(ContourRasterError)?;
+        let Some((CleanRegion { path, grown }, bounds, scale, outline)) = region? else { return Ok(None) };
         let budget = MAX_EDGE_SAMPLES / outline.len();
         let (width, height) = raster_size(bounds, scale, pixels_per_point, contour, budget);
         let dx = bounds.width() / f64::from(width);
         let dy = bounds.height() / f64::from(height);
         let ramp = Ramp::new(&g.gradient, rgb);
-        let outward = contour.direction == ContourDirection::Outward;
-        let hard_edge_path = if !hard_edges {
-            None
-        } else if outward {
-            let grown = craft_pathops::try_offset_path(&region, contour.distance, craft_pathops::Join::Round, 4.0).map_err(|_| ContourRasterError)?;
-            Some(grown.to_bezpath())
-        } else {
-            Some(path)
-        };
+        let hard_edge_path = grown.or_else(|| hard_edges.then_some(path));
         let dither = fill && g.gradient.dither;
         let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
         let mut has_stop_transparency = false;
@@ -163,6 +163,102 @@ impl ContourRaster {
         }
         Some(mask)
     }
+}
+
+/// The region a path fills, without overlaps, at the path's own size.
+struct CleanRegion {
+    path: BezPath,
+    /// The region grown by the distance asked for.
+    grown: Option<BezPath>,
+}
+
+/// How a path is enlarged while its overlaps are resolved: `scale` times about `center`.
+#[derive(Clone, Copy)]
+struct Enlarged {
+    scale: f64,
+    center: Vec2,
+}
+
+impl Enlarged {
+    /// A path at its own size and place.
+    const NOT: Self = Self { scale: 1.0, center: Vec2::ZERO };
+}
+
+/// The region `path` fills, resolved and grown by `grow` at the size of `large`. `None` for a path
+/// that fills nothing.
+fn clean_region(path: &BezPath, rule: FillRule, grow: Option<f64>, large: Enlarged) -> Result<Option<CleanRegion>, ContourRasterError> {
+    let Enlarged { scale, center } = large;
+    let there = Affine::scale(scale) * Affine::translate(-center);
+    // Resolve nonzero overlaps and holes before measuring distances. An internal edge
+    // can cross the original path and still leave the same fill on both sides.
+    let region = craft_pathops::try_normalize(&PathData::from_bezpath(&(there * path)), rule).map_err(|_| ContourRasterError)?;
+    if region.is_empty() {
+        return Ok(None);
+    }
+    let back = Affine::translate(center) * Affine::scale(scale.recip());
+    let clean = back * region.to_bezpath();
+    if !ContourRaster::can_sample(&clean) {
+        return Err(ContourRasterError);
+    }
+    let grown = match grow {
+        Some(distance) => {
+            let grown = craft_pathops::try_offset_path(&region, distance * scale, craft_pathops::Join::Round, 4.0).map_err(|_| ContourRasterError)?;
+            Some(back * grown.to_bezpath())
+        }
+        None => None,
+    };
+    Ok(Some(CleanRegion { path: clean, grown }))
+}
+
+/// How far `points` reach across the direction they are spread along most, so a thin shape is as thin
+/// at any angle, or across an axis when that is less.
+fn thickness(points: &[Point]) -> f64 {
+    let count = points.len().max(1) as f64;
+    let middle = points.iter().map(|p| p.to_vec2()).sum::<Vec2>() / count;
+    let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+    for p in points {
+        let v = p.to_vec2() - middle;
+        (xx, yy, xy) = (xx + v.x * v.x, yy + v.y * v.y, xy + v.x * v.y);
+    }
+    let along = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let reach = |across: Vec2| {
+        let at = points.iter().map(|p| (p.to_vec2() - middle).dot(across));
+        let (low, high) = at.fold((0.0_f64, 0.0_f64), |(low, high), v| (low.min(v), high.max(v)));
+        high - low
+    };
+    reach(Vec2::new(1.0, 0.0)).min(reach(Vec2::new(0.0, 1.0))).min(reach(Vec2::new(-along.sin(), along.cos())))
+}
+
+/// How many times to enlarge `path` before its overlaps are resolved and it is grown by `contour`:
+/// both keep a fixed precision that a tiny path, such as a glyph of type drawn a thousandfold, is
+/// lost in. The thickest subpath decides, since a whole line of tiny type is one path: a path with
+/// one at least [`REGION_SIDE`] thick keeps its size. The view's zoom takes no part, so a path looks
+/// the same at every zoom. The path is enlarged about its middle, so one far from the origin is
+/// enlarged as much. A power of two about a whole point, which keeps the rounding on the way back
+/// small.
+fn enlargement(path: &BezPath, contour: ContourGradient) -> Enlarged {
+    let mut thickest = 0.0_f64;
+    let mut subpath: Vec<Point> = vec![];
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => {
+                thickest = thickest.max(thickness(&subpath));
+                subpath.clear();
+                subpath.push(*p);
+            }
+            PathEl::LineTo(p) => subpath.push(*p),
+            PathEl::QuadTo(a, p) => subpath.extend([*a, *p]),
+            PathEl::CurveTo(a, b, p) => subpath.extend([*a, *b, *p]),
+            PathEl::ClosePath => {}
+        }
+    }
+    thickest = thickest.max(thickness(&subpath));
+    let grown = contour.bounds(path.control_box());
+    let center = grown.center().round().to_vec2();
+    let near = grown - center;
+    let reach = near.x0.abs().max(near.x1.abs()).max(near.y0.abs()).max(near.y1.abs());
+    let scale = (REGION_SIDE / thickest).log2().ceil().min((MAX_COORD / reach).log2().floor());
+    if scale.is_finite() && scale > 0.0 { Enlarged { scale: scale.exp2(), center } } else { Enlarged::NOT }
 }
 
 fn raster_size(bounds: Rect, scale: f64, pixels_per_point: f64, contour: ContourGradient, budget: usize) -> (u16, u16) {
@@ -308,6 +404,66 @@ fn signed_distance(edges: &[Edge], p: Point) -> (f64, Vec2) {
 mod tests {
     use super::*;
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientStop};
+
+    /// A shape of a hundredth of a point, as a glyph of tiny type that is shown a thousandfold, has
+    /// the image and the outer edge that the same shape has at the size it is shown at.
+    #[test]
+    fn a_tiny_shape_is_sampled_as_the_same_shape_at_its_shown_size() {
+        let sampled = |side: f64, direction: ContourDirection| {
+            let g = GradientPaint {
+                contour: Some(ContourGradient { distance: side / 4.0, direction }),
+                ..GradientPaint::new(Gradient::new(
+                    GradientKind::Contour,
+                    vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+                ))
+            };
+            let square = Rect::new(side, side, 2.0 * side, 2.0 * side).to_path(0.1);
+            ContourRaster::sample(&g, &square, false, 64.0 / side, true, true, &Color::to_rgb).unwrap().expect("the shape is not empty")
+        };
+        for (direction, shown) in [(ContourDirection::Inward, 1.0), (ContourDirection::Outward, 1.5)] {
+            let (tiny, large) = (sampled(0.008, direction), sampled(8.0, direction));
+            assert!(tiny.width.abs_diff(large.width) <= 1 && tiny.height.abs_diff(large.height) <= 1, "{direction:?}: {} px", tiny.width);
+            let middle = |r: &ContourRaster| {
+                let at = 4 * (usize::from(r.height / 2) * usize::from(r.width) + usize::from(r.width / 2));
+                [r.rgba[at], r.rgba[at + 1], r.rgba[at + 2], r.rgba[at + 3]]
+            };
+            assert_eq!(middle(&tiny), middle(&large), "{direction:?}");
+            let edge = tiny.hard_edge_path.expect("hard edges").bounding_box();
+            assert!((edge.width() / 0.008 - shown).abs() < 0.01, "{direction:?}: {edge:?}");
+        }
+    }
+
+    /// The thin strokes of a line of tiny type, one path wider than a tiny shape, stay in the image.
+    #[test]
+    fn thin_parts_of_a_wide_path_that_is_shown_enlarged_are_kept() {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        // 40 bars of 0.004 by 0.1 pt over 20 pt, each 0.4 by 10 pt at 100 times their size.
+        let mut path = BezPath::new();
+        for i in 0..40 {
+            let x = 0.5 * f64::from(i);
+            path.extend(Rect::new(x, 0.0, x + 0.004, 0.1).to_path(0.1));
+        }
+        let image = ContourRaster::sample(&g, &path, false, 100.0, true, true, &Color::to_rgb).unwrap().expect("the bars are kept");
+        let edge = image.hard_edge_path.expect("hard edges");
+        assert_eq!(PathData::from_bezpath(&edge).subpaths.len(), 40);
+        assert!((edge.bounding_box().width() - 19.504).abs() < 0.001, "{:?}", edge.bounding_box());
+    }
+
+    /// A thin shape stays in the image at any angle, also far from the origin.
+    #[test]
+    fn a_thin_shape_that_is_shown_enlarged_is_kept_at_any_angle() {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        let bar = Rect::new(0.0, 0.0, 20.0, 0.004).to_path(0.1);
+        for (degrees, x) in [(0.0_f64, 0.0), (30.0, 0.0), (45.0, 0.0), (90.0, 0.0), (0.0, 3e6), (30.0, 3e6)] {
+            let path = Affine::translate((x, 0.0)) * Affine::rotate(degrees.to_radians()) * &bar;
+            let image = ContourRaster::sample(&g, &path, false, 100.0, true, true, &Color::to_rgb).unwrap();
+            let edge = image.unwrap_or_else(|| panic!("the bar at {degrees} degrees and {x} is kept")).hard_edge_path.expect("hard edges");
+            let area = (Affine::translate((-x, 0.0)) * edge).area();
+            assert!((area.abs() - 0.08).abs() < 0.001, "{degrees} at {x}: {area}");
+        }
+    }
 
     #[test]
     fn thin_outward_contour_samples_both_long_edges() {

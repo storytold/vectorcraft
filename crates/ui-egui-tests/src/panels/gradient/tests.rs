@@ -21,8 +21,12 @@ fn the_gradient_panel_stays_inside_its_dock_column() {
 /// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
 #[test]
 fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 3] =
-        [&["Method:", "Method"], &["Spread:", "Spread", "Repeats"], &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"]];
+    let rows: [&[&str]; 4] = [
+        &["Method:", "Method"],
+        &["Midpoints:", "Midpoints"],
+        &["Spread:", "Spread", "Repeats"],
+        &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"],
+    ];
     let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {

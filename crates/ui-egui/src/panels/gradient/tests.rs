@@ -109,6 +109,26 @@ fn gradient_only_selected_characters_keep_the_existing_edit_path() {
 }
 
 #[test]
+fn the_type_buttons_change_only_the_selected_characters_gradient() {
+    let mut app = app(json!({"gradient": {}}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCDEF"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    let kinds = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let kind = |paint: &Paint| if let Paint::Gradient(g) = paint { Some(g.gradient.kind) } else { None };
+        text.runs.iter().map(|run| (run.text.clone(), kind(&run.style.fill))).collect::<Vec<_>>()
+    };
+    let expected = [("AB", GradientKind::Linear), ("CD", GradientKind::Radial), ("EF", GradientKind::Linear)];
+    let mut rig = Rig::new(app);
+    rig.click("Radial Gradient");
+    assert_eq!(kinds(&rig.app()), expected.map(|(text, kind)| (text.to_string(), Some(kind))));
+    assert_eq!(current(&rig.app()).map(|g| g.gradient.kind), Some(GradientKind::Radial), "the panel shows the selected characters' gradient");
+}
+
+#[test]
 fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
     let enabled = |app: &VectorcraftApp| {
         let mut states = CommandStates::new();
@@ -949,6 +969,66 @@ fn a_midpoint_location_typed_key_by_key_commits_when_a_stop_is_clicked() {
     panel.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original midpoint");
     assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+/// Midpoints shows Straight for a gradient without a curve of its own, and picking Smooth sets it in one undo step,
+/// leaving the stops and their midpoints as they are.
+#[test]
+fn the_midpoints_menu_sets_the_curve() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    let before = fill(&panel.app()).gradient;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    assert_eq!(panel.value_role("Midpoints", Role::COMBO_BOX).as_deref(), Some("Straight"));
+    panel.click_role("Midpoints", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.value_role("Midpoints", Role::COMBO_BOX).as_deref(), Some("Smooth"));
+    assert_eq!(fill(&panel.app()).gradient, Gradient { midpoints: MidpointCurve::Smooth, ..before });
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// Method, Midpoints and Spread show no single setting while the selected gradients differ in it, and a pick of the one
+/// the shown gradient already has sets it on the others too.
+#[test]
+fn a_pick_reaches_every_gradient_where_the_settings_differ() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut setup = app(json!({"gradient": {}}));
+    let first = setup.session.active().unwrap().selection.objects[0].0;
+    let set = json!({"method": "perceptual", "midpoints": "smooth", "spread": "reflect"});
+    setup.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    setup.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    setup.run("paint.editGradient", set).unwrap();
+    let second = setup.session.active().unwrap().selection.objects[0].0;
+    setup.run("select.set", json!({"ids": [first, second]})).unwrap();
+    let shown = fill(&setup).gradient;
+    let mut panel = Panel::new(setup, show);
+    let settings = |panel: &Panel| -> Vec<(GradientMethod, MidpointCurve, GradientSpread)> {
+        let app = panel.app();
+        let doc = &app.session.doc().unwrap().doc;
+        [first, second]
+            .iter()
+            .map(|id| match doc.node(NodeId(*id)).unwrap().appearance.fill_paint() {
+                Paint::Gradient(g) => (g.gradient.method, g.gradient.midpoints, g.gradient.spread),
+                p => panic!("expected a gradient fill, got {p:?}"),
+            })
+            .collect()
+    };
+    for (menu, pick) in [("Method", shown.method.label()), ("Midpoints", shown.midpoints.label()), ("Spread", shown.spread.label())] {
+        assert_eq!(panel.value_role(menu, Role::COMBO_BOX).as_deref(), Some("Mixed"), "{menu} before the pick");
+        panel.click_role(menu, Role::COMBO_BOX);
+        panel.click_role(pick, Role::LIST_BOX_OPTION);
+        assert_eq!(panel.value_role(menu, Role::COMBO_BOX).as_deref(), Some(pick), "{menu} after the pick");
+    }
+    let want = (shown.method, shown.midpoints, shown.spread);
+    assert_eq!(settings(&panel), [want, want]);
 }
 
 /// A Location typed for a diamond and left unfinished by a click on a stop of the ramp keeps its value on that
@@ -4720,6 +4800,7 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
         "Diamond Gradient",
         "Edit Gradient",
         "Method",
+        "Midpoints",
         "Spread",
         "Repeats",
         "Opacity",
@@ -5523,4 +5604,83 @@ fn a_joined_location_recolor_preserves_tracking_only_for_its_target() {
             assert_eq!(app.session.selected_stop(), Some(if outcome == "failure" { 1 } else { 2 }), "{outcome}: settlement follows the correct stop");
         }
     }
+}
+
+#[test]
+fn a_swatch_only_recolors_one_stop_of_each_selected_run() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    app.run("paint.editGradient", json!({"stops": four_stops()})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#008000", "global": true})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 4}));
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let stops = |app: &VectorcraftApp| {
+        app.session
+            .proxy_character_paints(false)
+            .into_iter()
+            .map(|(_, _, paint)| {
+                let Paint::Gradient(g) = paint else { panic!("expected gradient") };
+                g.gradient.stops.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected = stops(&app);
+    assert_eq!(expected.len(), 2);
+    assert_ne!(expected[0][1..], expected[1][1..]);
+    let color = Color::from_hex("#008000").unwrap();
+    for stops in &mut expected {
+        stops[0].set_color(color, Some(("Ink".into(), 1.0)));
+        stops[0].opacity = 1.0;
+    }
+
+    assert!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})));
+
+    assert_eq!(stops(&app), expected);
+
+    let label = format!("Color stop 2 of {}", expected[0].len());
+    for stops in &mut expected {
+        stops[1].set_color(color, Some(("Ink".into(), 1.0)));
+        stops[1].opacity = 1.0;
+    }
+    let mut rig = Rig::with(app, with_swatches);
+    rig.drag(rig.swatch("Ink"), rig.at(&label));
+    assert_eq!(stops(&rig.app()), expected);
+}
+
+#[test]
+fn the_gradient_panel_uses_the_automatic_points_fitted_to_selected_type() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app
+        .run(
+            "text.create",
+            json!({
+                "x": 20, "y": 100, "text": "ABCDEFGH", "area": {"width": 240, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.session
+        .edit("Text fixture", |doc, _| {
+            let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("expected text") };
+            let gradient = Gradient::new(GradientKind::Freeform, Gradient::default().stops);
+            text.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            Ok(())
+        })
+        .unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    let (freeform, _) = app.session.proxy_freeform(false).unwrap();
+    // The points fit the box of the letters, which is wide enough for more than four of them.
+    let last = freeform.points.len() - 1;
+    assert!(last >= 4);
+    app.run("paint.freeform.selectPoint", json!({"index": last})).unwrap();
+
+    let rig = Rig::new(app);
+
+    assert!(!rig.disabled("Edit the point"));
+    assert_eq!(rig.number("Opacity"), Some(100.0));
 }

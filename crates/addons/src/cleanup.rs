@@ -7,6 +7,7 @@ mod tests;
 pub mod text;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use craft_geom::SubPath;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
@@ -30,9 +31,10 @@ pub fn ungroupable(n: &Node, clips: bool) -> bool {
 }
 
 /// `n` with every level of grouping Deep Ungroup takes apart removed, into `out`; `count` counts
-/// the groups. Members take on the opacity of the groups they were in, are hidden when one of them
-/// was hidden and locked when one of them was locked, and a clipping path becomes a plain path. A
-/// locked or hidden group stays whole unless `named`. `left` gets the objects left of each group in
+/// the groups. Members take on the opacity of the groups they were in and the text wrap of the
+/// outermost one that has some ([`Node::members_with_text_wrap`]), are hidden when one of them was
+/// hidden and locked when one of them was locked, and a clipping path becomes a plain path. A locked
+/// or hidden group stays whole unless `named`. `left` gets the objects left of each group in
 /// `listed` that is taken apart.
 pub fn flatten(
     n: Node,
@@ -47,12 +49,12 @@ pub fn flatten(
         out.push(n);
         return;
     }
-    let NodeKind::Group { children, clip } = &n.kind else { return };
+    let clip = n.clips();
     *count += 1;
     let at = out.len();
-    for c in children {
-        let mut c = (**c).clone();
-        if *clip {
+    for c in n.members_with_text_wrap() {
+        let mut c = Arc::unwrap_or_clone(c);
+        if clip {
             c.set_clipping_path(false);
         }
         c.opacity *= n.opacity;

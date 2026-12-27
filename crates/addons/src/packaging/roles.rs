@@ -1,11 +1,14 @@
 //! The cut, crease and other roles of a blank's lines, and their swatches.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::Result;
 use vectorcraft_engine_base::params::bad;
+use vectorcraft_graph::kept_graph_stroke;
 
 /// Document unknown key: the role table, `{role id: swatch name}`.
 pub const ROLES_KEY: &str = "packagingRoles";
@@ -281,10 +284,28 @@ pub fn role_paint(d: &mut Document, role: Role) -> Result<Paint> {
     d.tint_paint(name, 1.0).ok_or_else(|| bad(SET_ROLE, format!("`{name}` isn't a global or spot color")))
 }
 
-/// Gives object `id` of `d` `role`'s `paint` (`None`: takes its role away) → whether it changed.
-pub fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<&Paint>, overprint: bool) -> bool {
-    let Some(n) = d.node_mut(id) else { return false };
-    let had = table.role_of(n);
+/// Gives object `id` of `d` `role`'s `paint` (`None`: takes its role away) → the index of the stroke row it wrote when
+/// that row is shown, also when the row already looked that way.
+pub fn give_role(
+    d: &mut Document,
+    table: &RoleTable,
+    id: NodeId,
+    paint: Option<&Paint>,
+    overprint: bool,
+    bands: &mut HashMap<(NodeId, usize), bool>,
+) -> Option<usize> {
+    let had = table.role_of(d.node(id)?);
+    if paint.is_none() && had.is_none() {
+        let kept_role = match kept_graph_stroke(d, id, bands) {
+            Some(Paint::Solid { swatch: Some(name), .. }) => table.role_of_swatch(name),
+            _ => None,
+        };
+        kept_role?;
+        // A stale mark clears the graph's role without changing its own stroke.
+        let items = &d.node(id)?.appearance.items;
+        return items.iter().rposition(|it| !it.is_fill()).filter(|at| items.get(*at).is_some_and(AppearanceItem::visible));
+    }
+    let n = d.node_mut(id)?;
     let mut a = (*n.appearance).clone();
     match paint {
         Some(paint) => {
@@ -299,9 +320,7 @@ pub fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<
             }
         }
         None => {
-            if had.is_none() {
-                return false;
-            }
+            had?;
             if let Some(st) = a.stroke_mut() {
                 if let Paint::Solid { color, .. } = st.paint {
                     st.paint = Paint::solid(color);
@@ -310,9 +329,9 @@ pub fn give_role(d: &mut Document, table: &RoleTable, id: NodeId, paint: Option<
             }
         }
     }
-    if a == *n.appearance {
-        return false;
+    let row = a.items.iter().rposition(|it| !it.is_fill()).filter(|at| a.items.get(*at).is_some_and(AppearanceItem::visible));
+    if a != *n.appearance {
+        n.appearance = vectorcraft_doc::Shared::new(a);
     }
-    n.appearance = vectorcraft_doc::Shared::new(a);
-    true
+    row
 }

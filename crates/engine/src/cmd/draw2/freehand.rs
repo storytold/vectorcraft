@@ -590,7 +590,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     if extend.is_none() && p.get("connect").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "connect needs extend"));
     }
-    // A Paintbrush click's dot (General › Paintbrush Click Draws a Dot): one point, drawn as a new
+    // A Paintbrush click's dot (Paintbrush Click Draws a Dot): one point, drawn as a new
     // open path of one zero-length segment, which the renderer paints as a dot under a round or
     // square cap.
     let dot = switch_or(p, "dot", false, C)?;

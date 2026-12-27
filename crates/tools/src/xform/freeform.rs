@@ -237,11 +237,7 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     // Rendering's region preserves glyph counters and evaluates mask geometry effects.
     let inside_mask = |clip: &vectorcraft_doc::Node| vectorcraft_effects::clip_outline(clip).is_some_and(|region| contains(&[region]));
     let unmasked = || {
-        ancestry
-            .iter()
-            .filter_map(|a| cx.doc.node(*a))
-            .filter(|a| a.clips())
-            .all(|a| a.children().and_then(|c| c.first()).is_none_or(|clip| clip.id == id || inside_mask(clip)))
+        ancestry.iter().filter_map(|a| cx.doc.node(*a).and_then(vectorcraft_doc::Node::clipping_path)).all(|clip| clip.id == id || inside_mask(clip))
     };
     // An ancestor's effects can move both its mask and its art. In that case neither the
     // original path nor the mask on its own locates the painted region; use the hit test below.
@@ -483,7 +479,8 @@ mod tests {
         let (mut d, id) = doc_with_rect();
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let pt = |x, y| FreeformPoint { spread: 0.2, ..FreeformPoint::new(Point::new(x, y), vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)) };
-        g.freeform = Some(Freeform { points: vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)], lines: vec![vec![0, 1]], mode });
+        let points = vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)];
+        g.freeform = Some(Freeform { points, lines: vec![vec![0, 1]], mode, ..Default::default() });
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
         let mut s = Selection::default();
         s.add(id);
@@ -706,8 +703,9 @@ mod tests {
         let l = d.layers[0].id;
         let (group, clip, id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
         obj.id = id;
-        let mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
-        d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), Arc::new(obj)], clip: true })).unwrap();
+        let mut mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
+        mask.set_clipping_path(true);
+        d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(obj), Arc::new(mask)], clip: true })).unwrap();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();

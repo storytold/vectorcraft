@@ -245,7 +245,7 @@ fn settle_marks(ap: &mut Appearance, stroked: bool) {
 /// Give `n`, an object of a symbol's art, an instance's own fill `p`. An open path draws it no more
 /// than its symbol's, and it paints the closed subpaths of a path with both and of a group's members
 /// ([`OpenFill::Members`]). It decides whether the path is an unpainted one ([`OpenFill::Outline`]).
-pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint) {
+pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint, source: &Paint) {
     let bounds = if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) { n.geometric_bounds() } else { None };
     let ap = &mut n.appearance;
     let stroked = ap.items.iter().any(paints_stroke);
@@ -258,6 +258,9 @@ pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint) {
         return;
     }
     ap.set_fill(p.clone());
+    if let Some(kept) = ap.fill_mut().and_then(|f| f.plate_source.as_deref_mut()) {
+        kept.clone_from(source);
+    }
     if !ap.fill().is_some_and(|f| f.open == OpenFill::Members) {
         return;
     }
@@ -433,13 +436,13 @@ impl Kept {
             _ if joins_members(n) => {}
             _ => {
                 let inner = Within { blend: at.blend || matches!(n.kind, NodeKind::Blend { .. }), ..at };
-                let clips = n.clips();
+                let mask = n.clipping_path_index();
                 let made: Vec<Option<Arc<Node>>> = n
                     .children()
                     .into_iter()
                     .flatten()
                     .enumerate()
-                    .map(|(i, c)| self.shared(c, Within { clip: at.clip || (clips && i == 0), ..inner }))
+                    .map(|(i, c)| self.shared(c, Within { clip: at.clip || mask == Some(i), ..inner }))
                     .collect();
                 if made.iter().any(Option::is_some)
                     && let Some(children) = out.get_or_insert_with(|| n.clone()).children_mut()
@@ -928,12 +931,20 @@ mod tests {
 
     #[test]
     fn a_clipping_path_is_not_kept_as_an_unpainted_path() {
-        let mut g = Node::group(NodeId(10), vec![Arc::new(path(11, &[false], filled())), Arc::new(path(12, &[true], filled()))]);
-        if let NodeKind::Group { clip, .. } = &mut g.kind {
-            *clip = true;
+        for on_top in [false, true] {
+            let mut clip = path(11, &[false], filled());
+            clip.set_clipping_path(true);
+            let mut members = vec![Arc::new(clip), Arc::new(path(12, &[false], filled()))];
+            if on_top {
+                members.reverse();
+            }
+            let mut g = Node::group(NodeId(10), members);
+            g.set_clips(true);
+            let d = doc(vec![g]);
+            let drawn = d.with_open_fills_hidden();
+            assert_eq!(fills(&drawn, 11), (0, vec![OpenFill::Withheld]), "clipping path on top: {on_top}");
+            assert_eq!(fills(&drawn, 12), (0, vec![OpenFill::Outline { colored: true }]), "the clipped path, clipping path on top: {on_top}");
         }
-        let d = doc(vec![g]);
-        assert_eq!(fills(&d.with_open_fills_hidden(), 11), (0, vec![OpenFill::Withheld]));
     }
 
     #[test]
@@ -970,7 +981,7 @@ mod tests {
         }
         let mut n = d.with_open_fills_hidden_in(&path(10, &[false], filled())).into_owned();
         for (fill, colored) in [(&clear, false), (&red(), true)] {
-            set_instance_fill(&mut n, fill);
+            set_instance_fill(&mut n, fill, fill);
             assert_eq!(n.appearance.lost_colored_fill(), colored);
         }
     }

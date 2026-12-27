@@ -5,11 +5,6 @@ use crate::i18n::LangExt;
 
 include!("../../../ui-egui/src/tests/support/menus/tests.rs");
 
-/// The command ids of the items labelled `label` directly among `nodes`.
-fn ids_labelled(nodes: &[Node], label: &str) -> Vec<String> {
-    command_rows(nodes).into_iter().filter(|(l, ..)| *l == label).map(|(_, id, _)| id.to_string()).collect()
-}
-
 #[test]
 fn discover_rejects_invalid_search_and_selection_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -786,6 +781,34 @@ fn precise_cursors_command_is_not_an_edit() {
     app.run("view.preciseCursors", json!({})).unwrap();
     assert!(app.session.prefs.use_precise_cursors);
     assert_eq!(steps(&app), before);
+}
+
+/// A command of the grid's choices flips the preference that Preferences shows and saves, reports it as its checked
+/// state, and edits no document. Given a parameter it is an error and changes nothing.
+#[test]
+fn grid_option_commands_flip_their_preference() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let document = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        (st.history.undo.len(), st.is_dirty())
+    };
+    let before = document(&app);
+    assert_eq!(checked(&app, "view.grid.dots", &json!({})), Some(false));
+    assert_eq!(app.run("view.grid.dots", json!({})).unwrap(), json!(true));
+    assert_eq!(app.session.prefs.grid_style, "dots");
+    assert_eq!(app.ui.engine_prefs["gridStyle"], json!("dots"), "saved with the UI state");
+    assert_eq!(checked(&app, "view.grid.dots", &json!({})), Some(true));
+    assert_eq!(app.run("view.grid.dots", json!({})).unwrap(), json!(false));
+    assert_eq!(app.session.prefs.grid_style, "lines");
+
+    let nudges = app.session.prefs.snap_keyboard_nudges_to_grid;
+    let refused = app.run("view.grid.snapNudges", json!({"on": true})).unwrap_err();
+    assert!(refused.contains("view.grid.snapNudges"), "{refused}");
+    assert_eq!(app.session.prefs.snap_keyboard_nudges_to_grid, nudges);
+    assert_eq!(app.run("view.grid.snapNudges", Value::Null).unwrap(), json!(!nudges));
+    assert_eq!(app.session.prefs.snap_keyboard_nudges_to_grid, !nudges);
+    assert_eq!(document(&app), before);
 }
 
 /// Selection & Anchor Display › Zoom to Selection (#394): Zoom In and Zoom Out bring the

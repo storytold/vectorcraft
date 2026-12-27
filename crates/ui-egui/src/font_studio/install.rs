@@ -2388,6 +2388,30 @@ mod tests {
         assert_eq!(fonts.generation(), installed + 1);
     }
 
+    /// Closing the drawing cancels its update, also while the saved preferences still hold a copy of the window.
+    #[test]
+    fn closing_the_drawing_cancels_an_update() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        let installed = fonts.generation();
+
+        let held = fonts.take_turn();
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        wait_for_the_update(&mut panel);
+        let cancel = panel.app().ui.font_studio.as_ref().unwrap().install.running.as_ref().map(|running| running.cancel.clone()).unwrap();
+        let saved = crate::settings::from_app(&panel.app());
+        assert!(!cancel.is_cancelled());
+        assert!(panel.app().session.close_document(0));
+        panel.frame();
+        assert!(cancel.is_cancelled());
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
+        assert_eq!(fonts.generation(), installed);
+        drop(saved);
+    }
+
     /// Where all parts of the window scroll together, what an install did scrolls into view.
     #[test]
     fn the_result_of_an_install_scrolls_into_view_in_a_short_window() {

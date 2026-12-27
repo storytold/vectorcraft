@@ -597,7 +597,12 @@ mod tests {
         panel.app().run("ui.warichuSettings", json!({})).unwrap();
         panel.click("Align right");
         panel.click("OK");
-        assert_eq!(settings(&panel.app(), id).iter().map(|r| r.4).collect::<Vec<_>>(), [WarichuAlign::Right, WarichuAlign::Right]);
+        // The runs are equal now, so they are joined into one with all the characters.
+        assert_eq!(settings(&panel.app(), id).iter().map(|r| r.4).collect::<Vec<_>>(), [WarichuAlign::Right]);
+        match &panel.app().session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => assert_eq!(t.plain_text(), "abcd"),
+            _ => panic!("not text"),
+        }
     }
 
     /// Automation sets Alignment by its id and is refused any other value, which leaves the field.

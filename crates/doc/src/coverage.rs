@@ -22,9 +22,10 @@ pub fn gradient_has_positive_opacity(g: &GradientPaint) -> bool {
 }
 
 /// Is `paint` a gradient with a stop or a freeform point below 100% opacity, which shows what lies
-/// below it in some part of what it paints?
+/// below it in some part of what it paints, or a freeform one that clears where it is paper white
+/// ([`GradientPaint::clears_paper`])?
 pub fn paint_shows_below(paint: &Paint) -> bool {
-    matches!(paint, Paint::Gradient(g) if any_opacity(g, |opacity| opacity < 1.0))
+    matches!(paint, Paint::Gradient(g) if g.clears_paper() || any_opacity(g, |opacity| opacity < 1.0))
 }
 
 /// Does `mesh` have a point below 100% opacity, which shows what lies below it around that point?
@@ -54,6 +55,7 @@ pub fn normalize_paint(paint: &mut Paint) {
             stop.opacity = 1.0;
         }
         if let Some(freeform) = &mut g.freeform {
+            freeform.clears_paper = false;
             for point in &mut freeform.points {
                 point.opacity = 1.0;
             }

@@ -1,3 +1,4 @@
+use super::synth::ShapeDamage;
 use super::*;
 
 #[test]
@@ -832,6 +833,74 @@ fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
     assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
 }
 
+#[test]
+fn text_in_a_box_drawn_around_its_one_line_stands_on_its_stored_baseline() {
+    for version in 8..=11 {
+        let doc = read(&synth::one_line_box("One line", 9, version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0], "v{version}");
+        assert_eq!(text.baseline, Some([0.0, 16.0]), "v{version}");
+    }
+    // The stored line ends before the text does, so the box hides the rest of it.
+    let doc = read(&synth::one_line_box("One line", 3, 9), Limits::default()).expect("opens");
+    let text = only_text(&doc);
+    assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0]);
+    assert_eq!(text.baseline, None);
+}
+
+fn run_texts(text: &Text) -> Vec<&str> {
+    text.runs.iter().map(|run| run.text.as_str()).collect()
+}
+
+/// The square is stored at (100, 200), and its group moves it to the baseline at the start of the
+/// shape.
+#[test]
+fn shapes_in_a_line_of_text_stand_in_for_their_letters() {
+    for (version, on_path) in (8..=11u8).flat_map(|version| [(version, false), (version, true)]) {
+        let doc = read(&synth::shapes_in_text(version, on_path, ShapeDamage::None), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert_eq!(text.path.is_some(), on_path, "v{version}");
+        assert_eq!(run_texts(text), ["\u{FFFC}", "\u{FFFC}", "-12"], "v{version}");
+        let shapes: Vec<_> = text.runs.iter().map(|run| run.shape.as_deref()).collect();
+        let [Some(first), Some(second), None] = shapes.as_slice() else { panic!("v{version}: {shapes:?}") };
+        for shape in [first, second] {
+            assert_eq!((shape.width, shape.height), (32.0, 40.0), "v{version}");
+            let mut art = Vec::new();
+            flat(&shape.items, &mut art);
+            let [Item::Group(_), Item::Path(square)] = art.as_slice() else { panic!("v{version}: {art:?}") };
+            let points: Vec<_> = square.subpaths.iter().flat_map(|sub| sub.cubics.iter().map(|c| c[2])).collect();
+            let far = |axis: usize, pick: fn(f64, f64) -> f64| points.iter().map(|p| p[axis]).reduce(pick).expect("points");
+            let corners = [far(0, f64::min), far(1, f64::min), far(0, f64::max), far(1, f64::max)];
+            assert!(corners.iter().zip([0.0, -30.0, 30.0, 0.0]).all(|(a, b)| near(*a, b)), "v{version}: {corners:?}");
+            assert!(matches!(square.fill, Fill::Solid(c) if near(c.r, 1.0) && near(c.g, 0.0)), "v{version}: {:?}", square.fill);
+        }
+        assert!(!doc.warnings.iter().any(|w| w.starts_with("shapes in a line of text")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_damaged_shape_in_text_is_left_out_with_one_warning() {
+    use ShapeDamage as D;
+    let unreadable = "shapes in a line of text that are missing, empty or damaged were left out (1)";
+    let holds_text = "shapes in a line of text that hold text of their own were left out (1)";
+    for (damage, warning) in [
+        (D::NoProperty, unreadable),
+        (D::WrongHolder, unreadable),
+        (D::WrongGroup, unreadable),
+        (D::NoHeight, unreadable),
+        (D::NoWidth, unreadable),
+        (D::NoArt, unreadable),
+        (D::HoldsText, holds_text),
+    ] {
+        for on_path in [false, true] {
+            let doc = read(&synth::shapes_in_text(9, on_path, damage), Limits::default()).unwrap_or_else(|e| panic!("{damage:?}: {e}"));
+            assert_eq!(run_texts(only_text(&doc)), ["\u{FFFC}", "-12"], "{damage:?}");
+            let warnings: Vec<_> = doc.warnings.iter().filter(|w| w.starts_with("shapes in a line of text")).collect();
+            assert_eq!(warnings, [warning], "{damage:?}");
+        }
+    }
+}
+
 /// The triangle is stored after the image, so it only comes back right when the reader took the
 /// whole image record.
 #[test]
@@ -843,13 +912,75 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
             panic!("v{version}: {:?}", doc.layers)
         };
-        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let ImageFile::Stored(joined) = &image.file else { panic!("v{version}: {:?}", image.file) };
+        assert_eq!(**joined, *file, "v{version}: the pieces are joined in the order of the list");
         let corners = |image: &Image| [image.origin, image.right, image.down];
         assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
-        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        let ImageFile::Stored(again) = &again.file else { panic!("v{version}: {:?}", again.file) };
+        assert!(std::sync::Arc::ptr_eq(joined, again), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The triangle is stored after the records that name the file, so it only comes back right when the
+/// reader took each of them whole.
+#[test]
+fn a_linked_image_names_its_file_and_keeps_its_place_in_every_version() {
+    for version in 8..=11u8 {
+        let bytes = synth::linked_image("logo.tif", br"C:\art\logo.tif", version);
+        let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        for (image, x) in [(image, 50.0), (again, 110.0)] {
+            assert_eq!([image.origin, image.right, image.down], [[x, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+            let ImageFile::Linked(file) = &image.file else { panic!("v{version}: {:?}", image.file) };
+            assert_eq!((file.name.as_str(), file.path.as_deref()), ("logo.tif", Some(r"C:\art\logo.tif")), "v{version}");
+        }
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The name decides which file is looked for, so it never holds a folder, and a path that ends in
+/// another name or cannot be read is not used.
+#[test]
+fn a_linked_image_keeps_only_a_plain_file_name_and_a_path_that_ends_in_it() {
+    let linked = |name: &str, path: &[u8]| {
+        let doc = read(&synth::linked_image(name, path, 9), Limits::default()).unwrap();
+        match doc.layers[0].items.first() {
+            Some(Item::Image(Image { file: ImageFile::Linked(file), .. })) => Some((file.name.clone(), file.path.clone())),
+            _ => {
+                assert_eq!(doc.warnings, ["placed images that name no file were left out (2)"], "{name:?}");
+                None
+            }
+        }
+    };
+    let found = |name: &str, path: Option<&str>| Some((name.to_string(), path.map(str::to_string)));
+    assert_eq!(linked("Logo.TIF", b"/art/logo.tif"), found("Logo.TIF", Some("/art/logo.tif")));
+    assert_eq!(linked("logo.tif", b"Disk:art:logo.tif"), found("logo.tif", Some("Disk:art:logo.tif")));
+    assert_eq!(linked("logo.tif", b"C:\\art\\other.tif"), found("logo.tif", None));
+    assert_eq!(linked("logo.tif", b""), found("logo.tif", None));
+    // The code page of the path is not known. The name is stored in Unicode.
+    assert_eq!(linked("caf\u{e9}.tif", b"C:\\art\\caf\xe9.tif"), found("caf\u{e9}.tif", None));
+    assert_eq!(linked(r"..\..\secret.tif", br"C:\art\secret.tif"), found("secret.tif", Some(r"C:\art\secret.tif")));
+    for name in ["", "..", r"C:\art\", "a\nb.tif"] {
+        assert_eq!(linked(name, b""), None, "{name:?}");
+    }
+}
+
+#[test]
+fn a_placed_image_says_whether_its_white_is_see_through() {
+    for version in 8..=11u8 {
+        for transparent in [false, true] {
+            let file = synth::placed_image_with(&[1, 2, 3], version, transparent);
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+            assert_eq!(image.transparent, transparent, "v{version}");
+        }
     }
 }
 
@@ -885,7 +1016,8 @@ fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count(
         let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
             panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
         };
-        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+        let ImageFile::Stored(joined) = &image.file else { panic!("{size}: a stored file") };
+        assert!(**joined == file, "{size}: {} bytes came back", joined.len());
     }
 }
 

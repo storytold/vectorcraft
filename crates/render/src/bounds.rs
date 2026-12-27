@@ -90,12 +90,31 @@ pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Optio
     brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
 }
 
+/// What `f` returns, given the measure of [`export_bounds`]. Objects measured one by one share its
+/// limits, as the members of one group do.
+pub fn export_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    fx::sharing_live_brushes(|| f(&|n| export_bounds(symbols, n)))
+}
+
+/// [`export_bounds_each`] without any brush art, as [`effect_bounds_without_brush_art`] leaves it out.
+pub fn export_bounds_without_brush_art_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    // `symbols` may have kept measures of symbol art with its brush art.
+    let symbols = symbols.unmeasured();
+    brush_fx::without_brush_art(|| export_bounds_each(&symbols, f))
+}
+
 /// [`export_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
 /// objects, symbol instances and placed documents in it: what an export crops to so that it holds
 /// all of `n`.
 pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    output_bounds_each(symbols, |measure| measure(n))
+}
+
+/// What `f` returns, given the measure of [`output_bounds`]. Objects measured one by one share what the
+/// measure reads and its limits, as the members of one group do.
+pub fn output_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
     let _brushes = BrushOwners::name();
-    brush_fx::without_points(|| craft_geom::union_opt(export_bounds(symbols, n), fx::brush_art_bounds(symbols, n)))
+    fx::brush_art_bounds_each(symbols, |brush_art| export_bounds_each(symbols, |bounds| f(&|n| craft_geom::union_opt(bounds(n), brush_art(n)))))
 }
 
 impl crate::Renderer {
@@ -283,7 +302,7 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
     }
     let (art, solids) = crate::effects::counting_three_d_members(|| painted_result_arc(doc, n));
     r.stats.three_d_built += solids;
-    if !Arc::ptr_eq(n, &art) {
+    if !Arc::ptr_eq(n, &art) && !crate::effects::render_allowance::refused() {
         r.pass_result_art.insert(key, (n.clone(), art.clone()));
     }
     art
@@ -362,10 +381,11 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
             && !crate::effects::has_pathfinder(art)
             && !art.clips()
             && !art.appearance.items.iter().any(crate::effects::paints);
-        let preserved = usize::from(art.clips() || art.extras().shaper.is_some());
+        let preserved = usize::from(!art.clips() && art.extras().shaper.is_some());
+        let clip = art.clipping_path_index();
         let Some(children) = art.children_mut() else { return };
-        // Preserve positional source slots: clipping geometry and Shaper source geometry.
-        for child in children.iter_mut().skip(preserved) {
+        // Preserve source members: clipping geometry and Shaper source geometry.
+        for (_, child) in children.iter_mut().enumerate().skip(preserved).filter(|(i, _)| Some(*i) != clip) {
             if matches!(child.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 retain(doc, Arc::make_mut(child), operations, result);
             }
@@ -426,7 +446,7 @@ pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> R) -> R {
     let _brushes = BrushOwners::name();
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
-    let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
+    let placed = symbols.placed_resources().filter(|_| crate::effects::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
     brush_fx::without_points(|| measure(placed.as_ref().unwrap_or(symbols)))
 }
@@ -444,8 +464,8 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
-/// For a path, compound path, type or image whose own Rasterize effect is followed by Transform
-/// effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
+/// For a path, compound path, type, image or symbol instance whose own Rasterize effect is followed by
+/// Transform effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
 /// effects hidden, which the image is made of, and the maps they place the image by, the lowest
 /// first (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.
