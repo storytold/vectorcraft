@@ -696,6 +696,12 @@ Two rules read the code that ships instead of the tests. They report loops whose
 
 Neither rule reads code that only test builds have, and neither follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
 
+### Shapes a boolean operation refuses
+
+`craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it.
+
+- `refused-boolean` reports `area` of a `boolean` or `boolean_n` in the code that ships, written as its argument or through one local. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter or a helper, and it does not report a result tested with `is_empty`, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.

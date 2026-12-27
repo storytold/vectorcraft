@@ -298,7 +298,7 @@ fn smooth(b: BlendMode) -> bool {
 /// Paths where gradient art contributes, retaining clips before growing each path by its
 /// enclosing effects. `n` is drawn on `grid`. A distant solid sibling must not enlarge these
 /// warning extents.
-fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
+fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<(PathData, FillRule)> {
     if !n.visible || n.opacity <= 0.0 || n.is_guide() {
         return vec![];
     }
@@ -317,15 +317,19 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
                 .iter()
                 .filter(|i| i.visible() && i.opacity() > 0.0 && matches!(i.paint(), Paint::Gradient(_)))
                 .filter_map(|i| match i {
-                    super::AppearanceItem::Fill(_) => Some(po::boolean(&path, rule, &path, rule, po::BoolOp::Union)),
+                    super::AppearanceItem::Fill(_) => Some(nonzero(path.clone(), rule)),
                     // Brush artwork needs its resources; retain its conservative extents.
-                    super::AppearanceItem::Stroke(st) if st.width > 0.0 && st.brush.is_some() => reach(n).map(shapes::rectangle),
-                    super::AppearanceItem::Stroke(st) if st.width > 0.0 => Some(effects::stroke::outline_region(&path, rule, st)),
+                    super::AppearanceItem::Stroke(st) if st.width > 0.0 && st.brush.is_some() => {
+                        reach(n).map(|b| (shapes::rectangle(b), FillRule::NonZero))
+                    }
+                    super::AppearanceItem::Stroke(st) if st.width > 0.0 => {
+                        Some((effects::stroke::outline_region(&path, rule, st), FillRule::NonZero))
+                    }
                     _ => None,
                 })
                 .collect();
         }
-        return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
+        return reach(n).map(|b| vec![(shapes::rectangle(b), FillRule::NonZero)]).unwrap_or_default();
     }
     let Some(children) = n.children() else { return vec![] };
     let bounds = n.visual_bounds().filter(|_| has_effects(n));
@@ -334,7 +338,7 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
     let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
     let own_carry = whole.map_or(0.0, |whole| effects_carry(&own, whole, grid).iter().sum::<f64>());
     let grid = whole.map_or(grid, |whole| effects_grid(&own, whole, grid));
-    let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
+    let mut paths: Vec<_> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
     if n.clips() {
         let Some(first) = children.first() else { return vec![] };
         let Some((clip, rule)) = effects::clip_outline(first) else { return vec![] };
@@ -345,8 +349,9 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
             paths.extend(gradient_paths(&fill, grid));
         }
         let clip = PathData::from_bezpath(&clip);
-        for path in &mut paths {
-            *path = po::boolean(path, FillRule::NonZero, &clip, rule, po::BoolOp::Intersect);
+        for (path, path_rule) in &mut paths {
+            *path = clipped(path, *path_rule, &clip, rule);
+            *path_rule = FillRule::NonZero;
         }
         if let Some(stroke) = paint.stroke {
             paths.extend(gradient_paths(&stroke, grid));
@@ -359,10 +364,33 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
         let carried = |fx: &[super::Effect]| effects_carry(&effects::raster_effects_of(fx, n.id.0), bounds, grid).iter().sum::<f64>();
         let from = rows.map(|i| carried(i.effects())).fold(own_carry, f64::max);
         if from > 0.0 {
-            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(from, from)))).collect();
+            paths =
+                paths.into_iter().filter_map(|(p, _)| p.bounds().map(|b| (shapes::rectangle(b.inflate(from, from)), FillRule::NonZero))).collect();
         }
     }
     paths
+}
+
+/// The part of `path` inside `mask`, as a non-zero path. Shapes too complex to intersect are clipped
+/// contour by contour against the mask contours that meet the art's bounds ([`clip_by_contours`]).
+/// If that is refused too, the result is the rectangle where their bounds meet.
+pub(super) fn clipped(path: &PathData, rule: FillRule, mask: &PathData, mask_rule: FillRule) -> PathData {
+    if let Ok(inside) = po::try_boolean(path, rule, mask, mask_rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) {
+        return inside;
+    }
+    let Some(meets) = path.bounds().zip(mask.bounds()).map(|(a, b)| a.intersect(b)).filter(|b| b.area() > 0.0) else {
+        return PathData::default();
+    };
+    let outline = outline_for_clip(path, rule, Some(meets));
+    clip_by_contours(&outline.path, mask, mask_rule).map_or_else(|| shapes::rectangle(meets), |inside| inside.path)
+}
+
+/// The area `path` fills by `rule` as a non-zero path, or the original path and rule if refused.
+fn nonzero(path: PathData, rule: FillRule) -> (PathData, FillRule) {
+    match po::try_normalize(&path, rule) {
+        Ok(path) => (path, FillRule::NonZero),
+        Err(_) => (path, rule),
+    }
 }
 
 /// Whether a region can draw `g` as a gradient of its composited colors: a linear or radial
@@ -453,7 +481,7 @@ pub(super) struct Builder<'a> {
     /// Per shape, whether a gradient or mesh paints in it, in art drawn as pixels too.
     pub(super) gradient_art: Vec<bool>,
     /// Gradient extents within a shape standing for a whole masked or effect-bearing object.
-    pub(super) gradient_paths: Vec<Option<Vec<PathData>>>,
+    pub(super) gradient_paths: Vec<Option<Vec<(PathData, FillRule)>>>,
     /// Per shape, the clipping path of the innermost clip group it is in (a clipping path's own
     /// entry is the clip group around its group).
     pub(super) clip_of: Vec<Option<usize>>,
@@ -530,30 +558,40 @@ impl Builder<'_> {
         false
     }
 
-    /// A shape intersected with every enclosing clipping path.
+    /// A shape intersected with every enclosing clipping path. For shapes too complex to intersect,
+    /// its outline there ([`Self::outline`]), or an empty path when that can take in gaps.
     pub(super) fn clipped_path(&self, shape: usize) -> PathData {
-        self.clip_path(shape, self.shapes[shape].path.clone(), self.shapes[shape].rule)
+        self.clip_path(shape, self.shapes[shape].path.clone(), self.shapes[shape].rule).unwrap_or_else(|_| {
+            let outline = self.outline(shape);
+            if outline.exact { outline.path } else { PathData::default() }
+        })
     }
 
-    fn clip_path(&self, shape: usize, mut path: PathData, mut rule: FillRule) -> PathData {
+    fn clip_path(&self, shape: usize, mut path: PathData, mut rule: FillRule) -> Result<PathData, po::PathOpsError> {
         let mut clip = self.clip_of[shape];
         while let Some(c) = clip {
             let mask = &self.shapes[c];
-            path = po::boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect);
+            path = po::try_boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION)?;
             rule = FillRule::NonZero;
             clip = self.clip_of[c];
         }
-        if rule == FillRule::NonZero { path } else { po::boolean(&path, rule, &path, rule, po::BoolOp::Union) }
+        if rule == FillRule::NonZero {
+            return Ok(path);
+        }
+        po::try_normalize(&path, rule)
     }
 
-    /// Warning extents clipped by every surrounding clipping path.
+    /// Warning extents clipped by every surrounding clipping path. The ones too complex to intersect are
+    /// outlines ([`Self::clip_outline`]).
     pub(super) fn gradients(&self, shape: usize) -> Vec<PathData> {
         if !self.gradient_art[shape] {
             return vec![];
         }
+        let extent =
+            |path: &PathData, rule: FillRule| self.clip_path(shape, path.clone(), rule).unwrap_or_else(|_| self.path_outline(shape, path, rule).path);
         match &self.gradient_paths[shape] {
-            Some(paths) => paths.iter().map(|p| self.clip_path(shape, p.clone(), FillRule::NonZero)).collect(),
-            None => vec![self.clipped_path(shape)],
+            Some(paths) => paths.iter().map(|(p, rule)| extent(p, *rule)).collect(),
+            None => vec![extent(&self.shapes[shape].path, self.shapes[shape].rule)],
         }
     }
 
@@ -561,7 +599,7 @@ impl Builder<'_> {
     /// around each of its contours when its area cannot be resolved.
     pub(super) fn gradient_extents(&self) -> Vec<PathData> {
         let paths = (0..self.shapes.len()).filter(|&i| self.gradient_art[i]).flat_map(|i| match &self.gradient_paths[i] {
-            Some(paths) => paths.iter().map(|p| self.clip_outline(i, clockwise_outline(p, FillRule::NonZero)).path).collect(),
+            Some(paths) => paths.iter().map(|(p, rule)| self.path_outline(i, p, *rule).path).collect(),
             None => vec![self.outline(i).path],
         });
         let mut extents = vec![];
@@ -687,12 +725,19 @@ impl Builder<'_> {
     /// Shape `shape` as a clockwise outline ([`clockwise_outline`]) inside its enclosing clipping
     /// paths ([`Self::clip_outline`]).
     fn outline(&self, shape: usize) -> Outline {
-        self.clip_outline(shape, clockwise_outline(&self.shapes[shape].path, self.shapes[shape].rule))
+        self.path_outline(shape, &self.shapes[shape].path, self.shapes[shape].rule)
     }
 
-    /// Clips a clockwise outline by every enclosing mask, contour by contour if the whole
-    /// intersection is refused ([`clip_by_contours`]). If that is refused too, uses the mask inside
-    /// the overlap of the bounds, or the overlap rectangle when the mask can't be cut to it.
+    /// `path`, art of shape `shape`, as a clockwise outline inside the clipping paths of the shape.
+    fn path_outline(&self, shape: usize, path: &PathData, rule: FillRule) -> Outline {
+        let bounds = self.clip_of[shape].and_then(|c| self.shapes[c].path.bounds());
+        self.clip_outline(shape, outline_for_clip(path, rule, bounds))
+    }
+
+    /// Clips a clockwise outline by every enclosing mask. If the whole intersection is refused,
+    /// clips contour by contour against the mask contours that meet the outline's bounds
+    /// ([`clip_by_contours`]). If that is refused too, uses the mask inside the overlap of the bounds,
+    /// or the overlap rectangle when the mask can't be cut to it.
     fn clip_outline(&self, shape: usize, outline: Outline) -> Outline {
         let Outline { mut path, mut exact } = outline;
         let mut clip = self.clip_of[shape];
@@ -1012,11 +1057,18 @@ struct Outline {
 /// clipping path.
 const CLIP_WORK: usize = 1 << 22;
 
-/// Outline `path` ([`Outline`]) inside `mask`, each of its contours clipped on its own: by the
-/// whole mask, or by each contour of the mask's own outline when that is refused. The windings of
-/// the pieces add up to the product of the two outlines' windings, so holes stay open. `None` when
-/// a piece is refused, or when it takes more than [`CLIP_WORK`].
+/// Clips each contour of `path` ([`Outline`]) against the mask contours that meet the path's bounds.
+/// Uses the mask's fill rule, then clips against each contour of its outline if that is refused.
+/// The windings of the pieces add up to the product of the two outlines' windings, so holes stay open.
+/// Returns an empty exact outline when no mask contour meets the path, or `None` when a piece is
+/// refused or takes more than [`CLIP_WORK`].
 fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule) -> Option<Outline> {
+    let Some(bounds) = path.bounds() else { return Some(Outline { path: PathData::default(), exact: true }) };
+    let near = contours_in_bounds(mask, bounds);
+    let mask = near.as_ref().unwrap_or(mask);
+    if mask.is_empty() {
+        return Some(Outline { path: PathData::default(), exact: true });
+    }
     let is_hole = |sp: &SubPath| sp.signed_area() < 0.0;
     let mut holes = path.subpaths.iter().any(is_hole);
     let mut work = CLIP_WORK;
@@ -1219,6 +1271,21 @@ fn clockwise_outline(path: &PathData, rule: FillRule) -> Outline {
         out.subpaths.extend(cover.into_iter().flat_map(|p| clockwise(p).subpaths));
     }
     Outline { path: out, exact: exact && !(left && right) }
+}
+
+/// Keeps contours whose bounds overlap `bounds` with positive area. Returns `None` if all overlap.
+fn contours_in_bounds(path: &PathData, bounds: Rect) -> Option<PathData> {
+    let meets = |sp: &&SubPath| PathData::single((*sp).clone()).bounds().is_some_and(|b| b.intersect(bounds).area() > 0.0);
+    let near: Vec<SubPath> = path.subpaths.iter().filter(meets).cloned().collect();
+    (near.len() < path.subpaths.len()).then(|| PathData::new(near))
+}
+
+/// Outlines `path` for a clip with `bounds`. When the whole outline can take in gaps, retries with
+/// the contours whose bounds overlap the clip, using the same fill rule.
+fn outline_for_clip(path: &PathData, rule: FillRule, bounds: Option<Rect>) -> Outline {
+    let whole = clockwise_outline(path, rule);
+    let Some(bounds) = bounds.filter(|_| !whole.exact) else { return whole };
+    contours_in_bounds(path, bounds).map_or(whole, |near| clockwise_outline(&near, rule))
 }
 
 /// A straight (not premultiplied) RGBA colour in 0..=1.
@@ -1470,7 +1537,7 @@ mod ramp_tests {
         let inside = |n: &Node| {
             gradient_paths(n, Default::default())
                 .iter()
-                .any(|p| po::area(&po::boolean(p, FillRule::NonZero, &interior, FillRule::NonZero, po::BoolOp::Intersect), FillRule::NonZero) > 0.0)
+                .any(|(p, rule)| po::area(&po::boolean(p, *rule, &interior, FillRule::NonZero, po::BoolOp::Intersect), FillRule::NonZero) > 0.0)
         };
         assert!(!inside(&node));
         let mut ring = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
@@ -1975,27 +2042,53 @@ mod tests {
         }
     }
 
-    /// Bars that cancel where they cross are clipped as whole bars, which covers the crossings.
+    /// Bars that cancel where they cross are clipped as whole bars, which covers the crossings, when
+    /// 1,080 bars each way meet the clipping path: 4 * 1,080 * 1,080 crossing segment pairs are past
+    /// the intersection budget too.
     #[test]
     fn a_silhouette_that_covers_gaps_reports_its_bounds() {
-        let (outline, loose) = clipped_silhouette(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), crossing_bars(true));
-        assert_eq!(loose.len(), 1);
-        assert_eq!(loose[0].bounds(), outline.bounds());
-    }
-
-    /// A clipping path too complex to intersect with even one contour clips by each of its own.
-    #[test]
-    fn a_clipping_path_too_complex_to_resolve_clips_by_its_contours() {
         use craft_geom::{Point, Shape};
 
-        let (outline, loose) = clipped_silhouette(crossing_bars(false), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)));
+        let (outline, loose) = clipped_silhouette(shapes::rectangle(Rect::new(10.0, 10.0, 1090.0, 1090.0)), crossing_bars(true));
+        assert_eq!(loose.len(), 1);
+        assert_eq!(loose[0].bounds(), outline.bounds());
+        assert_ne!(outline.to_bezpath().winding(Point::new(150.25, 150.25)), 0, "where two bars cross");
+    }
+
+    /// Bars that cancel where they cross leave the crossings open in a clipping path that few of the
+    /// bars meet, and nothing is reported as covering more than the bars paint.
+    #[test]
+    fn a_silhouette_in_a_small_clipping_path_leaves_the_crossings_open() {
+        use craft_geom::{Point, Shape};
+
+        let (outline, loose) = clipped_silhouette(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), crossing_bars(true));
         assert!(loose.is_empty());
         let outline = outline.to_bezpath();
         for (x, y, painted, what) in [
             (150.25, 150.75, true, "a bar down"),
             (150.75, 150.25, true, "a bar across"),
+            (150.25, 150.25, false, "where two bars cross"),
             (150.75, 150.75, false, "the gap between the bars"),
-            (250.25, 250.75, false, "a bar past the art"),
+            (250.25, 250.75, false, "a bar outside the clipping path"),
+        ] {
+            assert_eq!(outline.winding(Point::new(x, y)) != 0, painted, "{what}");
+        }
+    }
+
+    /// The 1,080 bars each way that meet the art have 4,665,600 crossing segment pairs, past the
+    /// intersection budget. The clipping path clips by each bar on its own.
+    #[test]
+    fn a_clipping_path_too_complex_to_resolve_clips_by_its_contours() {
+        use craft_geom::{Point, Shape};
+
+        let (outline, loose) = clipped_silhouette(crossing_bars(false), shapes::rectangle(Rect::new(10.0, 10.0, 1090.0, 1090.0)));
+        assert!(loose.is_empty());
+        let outline = outline.to_bezpath();
+        for (x, y, painted, what) in [
+            (550.25, 550.75, true, "a bar down"),
+            (550.75, 550.25, true, "a bar across"),
+            (550.75, 550.75, false, "the gap between the bars"),
+            (5.25, 5.75, false, "a bar past the art"),
         ] {
             assert_eq!(outline.winding(Point::new(x, y)) != 0, painted, "{what}");
         }
@@ -2021,6 +2114,115 @@ mod tests {
         let outline = outline.to_bezpath();
         assert_ne!(outline.winding(Point::new(100.5, 101.5)), 0, "a gap of the art inside a tooth of the clipping path");
         assert_eq!(outline.winding(Point::new(101.5, 100.5)), 0, "a gap of the clipping path");
+    }
+
+    /// Gradient bars too complex to resolve show in all of their contours, and in a clipping path in
+    /// the parts of their contours inside it.
+    #[test]
+    fn gradient_art_too_complex_to_clip_shows_inside_its_clipping_path() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let bars = Node::path(NodeId(3), crossing_bars(false), Appearance::basic(gradient, Paint::None, 0.0));
+        let whole = gradient_paths(&bars, Default::default());
+        assert_eq!(whole.iter().map(|(p, _)| p.subpaths.len()).collect::<Vec<_>>(), [2200]);
+        let clip = shapes::rectangle(Rect::new(100.0, 100.0, 2000.0, 1000.0));
+        let clip = Node::path(NodeId(2), clip, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let group = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bars)], clip: true });
+        let mut builder = Builder::default();
+        assert!(builder.elem(&group).is_some());
+        let composed = (0..builder.shapes.len()).flat_map(|i| builder.gradients(i)).collect();
+        let direct: Vec<_> = gradient_paths(&group, Default::default()).into_iter().map(|(p, _)| p).collect();
+        for shown in [direct, composed] {
+            let [shown] = shown.as_slice() else { panic!("{} paths", shown.len()) };
+            assert_eq!(shown.subpaths.len(), 1900, "900 bars across and 1,000 down");
+            let b = shown.bounds().unwrap();
+            for (at, want) in [(b.x0, 100.0), (b.y0, 100.0), (b.x1, 1100.0), (b.y1, 1000.0)] {
+                assert!((at - want).abs() < 0.01, "{b:?}");
+            }
+        }
+    }
+
+    /// A gradient path with a ring beside bars too complex to resolve does not show in the hole of the
+    /// ring, by either fill rule.
+    #[test]
+    fn gradient_art_too_complex_to_resolve_keeps_a_hole_away_from_its_crossings() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        for fill_rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let mut path = crossing_bars(false);
+            path.subpaths.extend(shapes::rectangle(Rect::new(1200.0, 0.0, 1300.0, 100.0)).subpaths);
+            let mut hole = shapes::rectangle(Rect::new(1220.0, 20.0, 1280.0, 80.0));
+            if fill_rule == FillRule::NonZero {
+                hole.reverse();
+            }
+            path.subpaths.extend(hole.subpaths);
+            assert!(matches!(po::try_normalize(&path, fill_rule), Err(po::PathOpsError::TooComplex)));
+            let mut art = Node::path(NodeId(3), path, Appearance::basic(gradient.clone(), Paint::None, 0.0));
+            let NodeKind::Path { rule, .. } = &mut art.kind else { panic!("expected a path") };
+            *rule = fill_rule;
+            let art = Arc::new(art);
+            for (rect, painted) in [(Rect::new(1230.0, 30.0, 1240.0, 40.0), false), (Rect::new(1205.0, 30.0, 1215.0, 40.0), true)] {
+                let clip = Node::path(NodeId(2), shapes::rectangle(rect), Appearance::basic(Paint::None, Paint::None, 0.0));
+                let group = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), art.clone()], clip: true });
+                let paths = gradient_paths(&group, Default::default());
+                assert_eq!(paths.iter().any(|(p, rule)| po::try_area(p, *rule).unwrap() > 0.0), painted, "{fill_rule:?}");
+                let mut builder = Builder::default();
+                assert!(builder.elem(&group).is_some());
+                let mut paths = (0..builder.shapes.len()).flat_map(|i| builder.gradients(i));
+                assert_eq!(paths.any(|p| po::try_area(&p, FillRule::NonZero).unwrap() > 0.0), painted, "{fill_rule:?}");
+                assert_eq!(!builder.gradient_extents().is_empty(), painted, "{fill_rule:?}");
+            }
+        }
+    }
+
+    /// A clipping path with a ring beside bars too complex to resolve hides gradient art in the hole
+    /// and shows gradient art in the ring, by either fill rule.
+    #[test]
+    fn clipping_path_too_complex_to_resolve_keeps_a_hole_away_from_its_crossings() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        for fill_rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let mut path = crossing_bars(false);
+            path.subpaths.extend(shapes::rectangle(Rect::new(1200.0, 0.0, 1300.0, 100.0)).subpaths);
+            let mut hole = shapes::rectangle(Rect::new(1220.0, 20.0, 1280.0, 80.0));
+            if fill_rule == FillRule::NonZero {
+                hole.reverse();
+            }
+            path.subpaths.extend(hole.subpaths);
+            assert!(matches!(po::try_normalize(&path, fill_rule), Err(po::PathOpsError::TooComplex)));
+            let mut clip = Node::path(NodeId(2), path, Appearance::basic(Paint::None, Paint::None, 0.0));
+            let NodeKind::Path { rule, .. } = &mut clip.kind else { panic!("expected a path") };
+            *rule = fill_rule;
+            let clip = Arc::new(clip);
+            for (rect, painted) in [(Rect::new(1230.0, 30.0, 1240.0, 40.0), false), (Rect::new(1205.0, 30.0, 1215.0, 40.0), true)] {
+                let art = Node::path(NodeId(3), shapes::rectangle(rect), Appearance::basic(gradient.clone(), Paint::None, 0.0));
+                let group = Node::new(NodeId(1), NodeKind::Group { children: vec![clip.clone(), Arc::new(art)], clip: true });
+                let paths = gradient_paths(&group, Default::default());
+                assert_eq!(paths.iter().any(|(p, rule)| po::try_area(p, *rule).unwrap() > 0.0), painted, "{fill_rule:?}");
+                let mut builder = Builder::default();
+                assert!(builder.elem(&group).is_some());
+                let mut paths = (0..builder.shapes.len()).flat_map(|i| builder.gradients(i));
+                assert_eq!(paths.any(|p| po::try_area(&p, FillRule::NonZero).unwrap() > 0.0), painted, "{fill_rule:?}");
+                assert_eq!(!builder.gradient_extents().is_empty(), painted, "{fill_rule:?}");
+            }
+        }
+    }
+
+    /// The outline that type runs around is that of the bars inside the clipping path, without the gaps
+    /// between them.
+    #[test]
+    fn an_outline_too_complex_to_clip_keeps_its_gaps() {
+        use craft_geom::{Point, Shape};
+
+        let bars = Node::path(NodeId(3), crossing_bars(false), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let clip = shapes::rectangle(Rect::new(100.0, 100.0, 2000.0, 1000.0));
+        let clip = Node::path(NodeId(2), clip, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let group = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bars)], clip: true });
+        let mut builder = Builder::default();
+        assert!(builder.elem(&group).is_some());
+        let art = (0..builder.shapes.len()).find(|&i| builder.clip_of[i].is_some()).unwrap();
+        let outline = builder.clipped_path(art).to_bezpath();
+        let winding = |x: f64, y: f64| outline.winding(Point::new(x, y));
+        assert_ne!(winding(500.25, 500.75), 0, "a bar inside the clipping path");
+        assert_eq!(winding(500.75, 500.75), 0, "a gap between bars");
+        assert_eq!(winding(50.25, 500.75), 0, "a bar outside the clipping path");
     }
 
     /// The hole of a ring clipped through it stays open up to the clipping path, also after the
@@ -2132,7 +2334,7 @@ mod tests {
         let plain = child.visual_bounds().unwrap();
         group.children_mut().unwrap().push(Arc::new(child));
         let extent = reach(&group).unwrap();
-        let warning = gradient_paths(&group, Default::default())[0].bounds().unwrap();
+        let warning = gradient_paths(&group, Default::default())[0].0.bounds().unwrap();
         assert!(extent.x0 < plain.x0 - 15.0, "{extent:?}");
         assert_eq!(warning, extent);
     }
@@ -2155,7 +2357,7 @@ mod tests {
             }
             group.appearance.effects = on_group;
             // In tenths of a point, coarser than the smallest pixels effects run on.
-            (-10.0 * gradient_paths(&group, grid)[0].bounds().unwrap().x0).round()
+            (-10.0 * gradient_paths(&group, grid)[0].0.bounds().unwrap().x0).round()
         };
         // Glass takes colors from up to 3 pt a step of Distortion away.
         let fine = effects::PixelGrid { px: 0.0, line: 1.0 };
@@ -2177,7 +2379,7 @@ mod tests {
         inner.appearance.effects = vec![edges];
         let mut outer = Node::group(NodeId(3), vec![Arc::new(inner)]);
         outer.appearance.effects = vec![rasterize];
-        let warned = gradient_paths(&outer, fine)[0].bounds().unwrap();
+        let warned = gradient_paths(&outer, fine)[0].0.bounds().unwrap();
         assert!((warned.x0 + 10.0 + 7.5 * std::f64::consts::SQRT_2).abs() < 1e-3, "{warned:?}");
         // Glass without distortion takes no colors from elsewhere.
         assert_eq!(grown(vec![], vec![effect("distort.glass", serde_json::json!({"distortion": 0}))], coarse), 0.0);

@@ -24,8 +24,8 @@ use super::analysis::{
     painted, painted_clips, reach, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
-    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, grown_clip,
-    painted_outline, smooth_region,
+    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
+    grown_clip, painted_outline, smooth_region,
 };
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
@@ -1917,11 +1917,9 @@ fn flatten_group(
         // A rectangle of raster takes in every region it overlaps.
         while let Some(r) = bounds(&complex) {
             let before = complex.len();
-            let rect = shapes::rectangle(r);
             vector.retain(|(k, _)| {
                 let path = &regions[*k].path;
-                let hit = path.bounds().is_some_and(|b| b.intersect(r).area() > 0.0)
-                    && po::area(&po::boolean(path, FillRule::NonZero, &rect, FillRule::NonZero, po::BoolOp::Intersect), FillRule::NonZero) > 1e-6;
+                let hit = path.bounds().is_some_and(|b| b.intersect(r).area() > 0.0) && covers_part_of(path, FillRule::NonZero, r);
                 if hit {
                     complex.push(*k);
                 }
@@ -1938,21 +1936,13 @@ fn flatten_group(
     let gradients = if silhouette.is_some() {
         b.gradient_extents()
     } else if all {
-        paths.into_iter().flatten().filter(|p| po::area(p, FillRule::NonZero) > 1e-6).collect()
+        paths.into_iter().flatten().filter(fills_area).collect()
     } else {
         complex
             .iter()
             .flat_map(|&k| {
                 let region = &regions[k];
-                region
-                    .sources
-                    .iter()
-                    .flat_map(|&i| &paths[i])
-                    .filter_map(|p| {
-                        let hit = po::boolean(p, FillRule::NonZero, &region.path, FillRule::NonZero, po::BoolOp::Intersect);
-                        (po::area(&hit, FillRule::NonZero) > 1e-6).then_some(hit)
-                    })
-                    .collect::<Vec<_>>()
+                region.sources.iter().flat_map(|&i| &paths[i]).filter_map(|p| part_in(p, &region.path)).collect::<Vec<_>>()
             })
             .collect()
     };
@@ -1992,6 +1982,20 @@ fn flatten_group(
     let mixed = mixed.into_iter().filter(|k| !in_image.contains(k)).map(|k| regions[k].path.clone()).collect();
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
     Some((vector, area, covered, mixed))
+}
+
+/// Whether `path` covers an area. A path too complex to resolve counts as covering one.
+fn fills_area(path: &PathData) -> bool {
+    po::try_area(path, FillRule::NonZero).map_or(true, |area| area > 1e-6)
+}
+
+/// The part of `path` inside `region`, or `None` when it covers nothing there. If the intersection
+/// is refused, clips contour by contour. If that is also refused, uses the overlap of the bounds.
+fn part_in(path: &PathData, region: &PathData) -> Option<PathData> {
+    if path.bounds()?.intersect(region.bounds()?).area() <= 0.0 {
+        return None;
+    }
+    Some(clipped(path, FillRule::NonZero, region, FillRule::NonZero)).filter(fills_area)
 }
 
 #[cfg(any(test, feature = "test-access"))]
@@ -4315,15 +4319,40 @@ pub fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &
 
 /// Whether `path` covers part of one of `regions` (`None`: anywhere).
 fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
-    regions.is_none_or(|rs| {
-        rs.iter().any(|r| {
-            path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0)
-                && po::area(
-                    &po::boolean(path, FillRule::NonZero, &shapes::rectangle(*r), FillRule::NonZero, po::BoolOp::Intersect),
-                    FillRule::NonZero,
-                ) > 1e-6
-        })
-    })
+    let shows = |r: &Rect| path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0) && covers_part_of(path, FillRule::NonZero, *r);
+    regions.is_none_or(|rs| rs.iter().any(shows))
+}
+
+/// Whether `path` covers part of `rect`, which its bounds meet. An outline whose contours there are
+/// too complex to intersect counts as covering it.
+fn covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
+    let region = shapes::rectangle(rect);
+    let intersect = |path: &PathData| po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION);
+    let hit = match intersect(path) {
+        Ok(hit) => hit,
+        Err(_) => {
+            // Contours outside the rectangle do not affect winding inside it.
+            let subpaths: Vec<_> = path
+                .subpaths
+                .iter()
+                .cloned()
+                .filter_map(|subpath| {
+                    let mut contour = PathData::single(subpath);
+                    contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
+                    contour.subpaths.pop()
+                })
+                .collect();
+            if subpaths.is_empty() {
+                return false;
+            }
+            if subpaths.len() == path.subpaths.len() {
+                return true;
+            }
+            let Ok(hit) = intersect(&PathData::new(subpaths)) else { return true };
+            hit
+        }
+    };
+    po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6)
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
@@ -8619,6 +8648,56 @@ mod tests {
             let drawn = row(None);
             assert_eq!(drawn[..2], mended[..2], "{what}");
             assert!(differ(drawn[2], drawn[0]) > 4, "{what}: {drawn:?}");
+        }
+    }
+
+    /// 1,100 bars across and 1,100 down in one path, half a point apart: 4,840,000 pairs of their edges
+    /// can cross, more than a boolean takes. A small square lies to the right of them.
+    fn bars_too_complex_to_intersect() -> PathData {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            let across = shapes::rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+            across.subpaths.into_iter().chain(shapes::rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+        };
+        let mut bars = PathData::new((0..1100).flat_map(bar).collect());
+        bars.subpaths.extend(shapes::rectangle(Rect::new(740.0, 300.0, 750.0, 310.0)).subpaths);
+        bars
+    }
+
+    /// Art too complex to intersect covers the parts of the region that its contours reach.
+    #[test]
+    fn art_too_complex_to_intersect_covers_what_its_contours_reach() {
+        let bars = bars_too_complex_to_intersect();
+        let page = Rect::new(0.0, 0.0, 600.0, 600.0);
+        let between = Rect::new(600.0, 100.0, 700.0, 200.0);
+        for (area, covered) in [(page, true), (Rect::new(10.0, 10.0, 30.0, 30.0), true), (between, false)] {
+            assert_eq!(covers_part_of(&bars, FillRule::NonZero, area), covered, "{area:?}");
+            assert_eq!(shows_on(&bars, Some(&[area])), covered, "{area:?}");
+        }
+        assert!(fills_area(&bars));
+        let region = shapes::rectangle(page);
+        let part = part_in(&bars, &region).unwrap();
+        assert!(shows_on(&part, Some(&[Rect::new(10.0, 10.0, 10.2, 10.2)])));
+        assert!(!shows_on(&part, Some(&[Rect::new(10.3, 10.3, 10.45, 10.45)])));
+        assert!(!shows_on(&part, Some(&[Rect::new(740.0, 300.0, 750.0, 310.0)])));
+        assert_eq!(part_in(&bars, &shapes::rectangle(Rect::new(0.0, 560.0, 550.0, 600.0))), None);
+    }
+
+    /// See-through gradient art too complex to divide becomes an image, and the flattening notes that a
+    /// gradient went into one on the pages it reaches.
+    #[test]
+    fn an_image_of_gradient_art_too_complex_to_intersect_is_noted() {
+        let mut d = Document::new(800.0, 600.0);
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())));
+        let mut bars = Node::path(d.alloc_id(), bars_too_complex_to_intersect(), Appearance::basic(gradient, Paint::None, 0.0));
+        bars.opacity = 0.5;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, bars).unwrap();
+        let o = FlattenOptions { line_art_ppi: 72.0, gradient_ppi: 72.0, ..Default::default() };
+        for (page, noted) in [(Rect::new(0.0, 0.0, 600.0, 600.0), true), (Rect::new(600.0, 100.0, 700.0, 200.0), false)] {
+            let (flat, notes) = flatten_expanded_noting_in(&d, &o, &[page]).unwrap();
+            assert!(flat.is_some(), "{page:?}");
+            assert_eq!(notes.gradients, noted, "{page:?}");
         }
     }
 

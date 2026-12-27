@@ -15711,6 +15711,10 @@ roundness and variations do not apply. A width or height of 0 or less, a value t
 Alt-drag with the Eraser draws the marquee from the press point to the pointer, Alt+Shift keeps it square on its
 larger side, and Escape cancels it.
 
+`path.eraseRegion` and `path.blob` refuse a path that the stroke or the rectangle reaches when it crosses itself too
+often to combine, with "the shapes cross themselves and each other too often to combine". The document does not change
+and no undo step is recorded. `path.blob` does so only for a path that it would merge with.
+
 These commands refuse a string or another value that is not a number with `` `dy` must be a number, not "10" ``,
 naming the key; the document does not change and no undo step is recorded: `t`, `dx` and `dy` in
 `path.reshapeSegment` and `object.blend.spine.reshapeSegment`; `x`, `y` and `t` in `path.curvatureEdit`; `x` and `y`
