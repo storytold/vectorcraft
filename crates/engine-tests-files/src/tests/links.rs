@@ -3237,8 +3237,8 @@ fn confined_editing_copies_check_the_images_of_placed_documents() {
 }
 
 /// Export for Screens rows of one document that hold the art of its placed documents are each
-/// checked: a native file of a version without placed documents leaves out the art of a placed file's
-/// brush, which a `.ai` file holds.
+/// checked: a native file that keeps the placed document names no image of that file's brush, which a
+/// `.ai` file and a native file of a version without placed documents hold.
 #[test]
 fn confined_screens_rows_each_check_the_art_of_placed_documents() {
     use crate::file_access::{AutomationRoots, confine};
@@ -3251,12 +3251,15 @@ fn confined_screens_rows_each_check_the_art_of_placed_documents() {
     photo_brush_source(&src, &photo, false, true);
     let mut s = session();
     place(&mut s, &src);
-    let native = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
+    let native = json!({"format": "vectorcraft"});
+    let older = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
     let mut export = |rows: Value| confine(roots.as_ref(), || s.execute("document.exportForScreens", &json!({"zip": true, "formats": rows})));
     let r = export(json!([native]));
     assert!(r.is_ok(), "the native file names no image: {:?}", r.err());
-    let e = export(json!([native, {"format": "ai"}])).expect_err("the .ai file names the brush's image").to_string();
-    assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+    for (what, row) in [("the .ai file", json!({"format": "ai"})), ("the older native file", older)] {
+        let e = export(json!([native, row])).expect_err(what).to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{what}: {e}");
+    }
 }
 
 /// A confined caller's native file of a version without placed documents: the relative path kept of

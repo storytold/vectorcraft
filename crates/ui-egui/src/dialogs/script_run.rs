@@ -54,6 +54,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use vectorcraft_ui_dialogs::script_run::close_question;
+pub(crate) use vectorcraft_ui_dialogs::script_run::{CloseQuestion, forget, with_host};
 
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
@@ -88,8 +90,7 @@ use crate::file_asks::{self, Owner};
 pub const KIND: &str = "scriptRun";
 /// The dialog kind of the question a run asks when it has added a great deal.
 pub const GROWTH_KIND: &str = "scriptGrowth";
-/// The dialog kind of the question quitting asks while a script runs.
-pub const CLOSE_KIND: &str = "scriptClose";
+pub use vectorcraft_ui_dialogs::script_run::CLOSE_KIND;
 /// The dialog kind of a script's `alert`, `confirm` and `prompt`.
 pub const NOTICE_KIND: &str = "scriptDialog";
 /// The dialog kind of a script's file dialogs.
@@ -165,10 +166,6 @@ impl StackDialog for RunQuestion {
 /// The question a run asks when it has added a great deal.
 pub(crate) struct GrowthQuestion(pub(crate) StandardPrompt);
 crate::dialogs::confirm::wrapped_dialog!(GrowthQuestion, StandardPrompt, GROWTH_KIND);
-
-/// The question quitting asks while a script runs.
-pub(crate) struct CloseQuestion(pub(crate) StandardPrompt);
-crate::dialogs::confirm::wrapped_dialog!(CloseQuestion, StandardPrompt, CLOSE_KIND);
 
 /// The tag of the warning: the params `script.run` takes once the warning is answered, and the
 /// parts of `script.check`'s report the warning lists ([`reaches`]).
@@ -526,12 +523,6 @@ fn picker_request(kind: &PickerKind) -> &'static str {
     }
 }
 
-/// Runs `f` on the window's dialog host; `None` without a window, where nothing can be asked.
-pub(crate) fn with_host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost, &egui::Context) -> R) -> Option<R> {
-    let ctx = app.ui_ctx.clone()?;
-    Some(app.dialogs()?.with(|host| f(host, &ctx)))
-}
-
 /// Whether the question asked on quitting with a script running is open.
 pub(crate) fn asking_to_close(app: &VectorcraftApp) -> bool {
     with_host(app, |host, _| host.is_open::<CloseQuestion>()).unwrap_or(false)
@@ -570,24 +561,6 @@ pub(crate) fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) 
         Some(parent) => host.open_child(dialog, parent),
         None => host.open(dialog),
     })
-}
-
-/// Closes the open `D` the run no longer waits at, and drops its result: only answers the person
-/// or automation gave reach [`pump`]. A quit question asked over it stays, now over nothing, so
-/// its Cancel does not show the dialog again.
-pub(crate) fn forget<D: StackDialog>(app: &VectorcraftApp) {
-    with_host(app, |host, ctx| {
-        if !host.is_open::<D>() {
-            return;
-        }
-        let asking = host.is_open::<CloseQuestion>();
-        host.cancel::<D>(ctx);
-        let _ = host.take::<D>();
-        if asking {
-            let _ = host.take::<CloseQuestion>();
-            host.open(close_question());
-        }
-    });
 }
 
 /// [`forget`] for the Color Picker a script's `app.showColorPicker` opened.
@@ -753,15 +726,6 @@ fn growth_question() -> GrowthQuestion {
             .title(tl!("A Script Is Running"))
             .button(PromptChoice::Proceed, tl!("Continue"))
             .button(PromptChoice::Cancel, tl!("Stop")),
-    )
-}
-
-fn close_question() -> CloseQuestion {
-    CloseQuestion(
-        StandardPrompt::custom(tl!("Stop the script and undo what it did? Then quit again."))
-            .title(tl!("A Script Is Running"))
-            .button(PromptChoice::Proceed, tl!("Stop"))
-            .button(PromptChoice::Cancel, tl!("Cancel")),
     )
 }
 

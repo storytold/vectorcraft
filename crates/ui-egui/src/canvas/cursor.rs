@@ -1,15 +1,12 @@
 use craft::behavior::CanvasView;
 use craft_geom::Point;
+pub use vectorcraft_ui_dialogs::canvas::cursor::INKS_RETRY_SECS;
 
 use crate::CacheKey;
 
 /// How long (seconds) the view must stay still before a canvas with
 /// [`crate::CanvasCache::waits_for_still`] set renders a heavy document again.
 pub const STILL_SECS: f64 = 0.2;
-
-/// How long (seconds) a frame that leaves out a CMYK image, for want of memory for its inks, is
-/// shown before the canvas renders it again ([`crate::CanvasCache::no_inks`]).
-pub const INKS_RETRY_SECS: f64 = 2.0;
 
 /// How long (seconds) the view must stay still before the canvas hit-tests the art under the
 /// pointer again, for Object Highlighting and the tool's cursor. While the view pans, zooms or

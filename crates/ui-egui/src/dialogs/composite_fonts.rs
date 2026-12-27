@@ -71,7 +71,14 @@ use crate::font_library::LibraryFonts;
 use crate::font_menu::{PickerHold, family_picker_with_store, family_sets};
 use crate::preset_keys::PresetKeys;
 
-mod sample;
+mod sample {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::composite_fonts::sample::testing::*;
+    pub use vectorcraft_ui_dialogs::composite_fonts::sample::*;
+
+    #[cfg(test)]
+    mod zoom_tests;
+}
 
 /// The dialog kind of Composite Fonts: the host's key of the dialog.
 pub const KIND: &str = "compositeFonts";

@@ -25,6 +25,7 @@ mod shards;
 mod stats;
 mod test262;
 mod test_lint;
+mod test_seed;
 mod ui_commands;
 mod version;
 mod web_fonts;
@@ -202,15 +203,18 @@ pub fn repo_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|l| !l.is_empty() && root.join(l).exists()).map(str::to_owned).collect())
 }
 
-/// A `cargo` command (the one running xtask, else `cargo` on the PATH) run in the workspace root.
+/// A `cargo` command (the one running xtask, else `cargo` on the PATH) run in the workspace root,
+/// with the property tests' seed of a scheduled run ([`test_seed::set`]).
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    test_seed::set(&mut c);
     c
 }
 
-/// Prints `what` and runs `cmd`, which must exit successfully.
+/// Prints `what`, with the seed `cmd` has, and runs `cmd`, which must exit successfully.
 fn run(mut cmd: Command, what: &str) -> Result<(), String> {
+    let what = test_seed::shown(&cmd, what);
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
@@ -380,6 +384,9 @@ fn archive_tests(file: &Path, part: Option<shards::Part>) -> Result<(), String> 
         c.args(["nextest", sub, "--archive-file"]).arg(file).arg("--workspace-remap").arg(root());
         c
     };
+    if let Some(repeat) = test_seed::repeat_one(&nextest("run")) {
+        eprintln!("{repeat}");
+    }
     nextest_tests(&nextest, &format!("--archive-file {}", file.display()), part)
 }
 

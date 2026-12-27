@@ -764,6 +764,7 @@ fn transform_again_keeps_the_choice_of_planes_unless_it_is_given_one() {
     s.execute("perspective.transform", &json!({"ids": [right.0, left.0], "matrix": half})).unwrap();
     let (r0, l0) = boxes(&s);
     s.execute("object.transformAgain", &json!({})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["onePlane"], json!(false), "kept for a selection that has compound paths");
     let (r1, l1) = boxes(&s);
     assert_same_box(r1, halved(r0), "right, repeated");
     assert_same_box(l1, halved(l0), "left, repeated");
@@ -981,6 +982,42 @@ fn transform_again_repeats_a_nudge_of_an_attached_compound_path_member() {
 
     let saved = json!({"matrix": [1, 0, 0, 1, 1, 0], "plane": "right"});
     assert_eq!(s.replay("perspective.transform", &saved).unwrap(), json!({"ids": [compound.0]}));
+}
+
+/// A nudge moves a path in perspective without the compound path it is in, which is not in perspective,
+/// and its journal entry keeps that. A nudge saved without the choice moves the whole compound path, and
+/// so does `wholeCompounds: true`.
+#[test]
+fn a_saved_nudge_without_the_choice_moves_the_whole_compound_path() {
+    let nudge = json!({"dx": 1, "dy": 0});
+    let play = |params: &serde_json::Value, replay: bool| {
+        let (mut s, member, left, _) = two_plane_session();
+        let sibling = s.execute("shape.rectangle", &json!({"x": 440, "y": 370, "width": 90, "height": 90})).unwrap();
+        let sibling = NodeId(sibling["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [member.0, sibling.0]})).unwrap();
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("perspective.attach", &json!({"ids": [member.0], "plane": "right"})).unwrap();
+        s.execute("perspective.plane.set", &json!({"plane": "right"})).unwrap();
+        s.execute("select.set", &json!({"ids": [member.0, left.0]})).unwrap();
+        let sibling_box = |s: &Session| s.doc().unwrap().doc.node(sibling).unwrap().geometric_bounds();
+        let (before, other) = (sibling_box(&s), plane_box(&s, left, Plane::Left));
+        let r = if replay { s.replay("perspective.nudge", params) } else { s.execute("perspective.nudge", params) };
+        let mut ids: Vec<u64> = r.unwrap()["ids"].as_array().unwrap().iter().filter_map(|id| id.as_u64()).collect();
+        ids.sort_unstable();
+        assert_ne!(plane_box(&s, left, Plane::Left), other, "{params}: the other object moves");
+        let whole = sibling_box(&s) != before;
+        assert_eq!(attached(&s, compound).is_some(), whole, "{params}: only a compound path that moves is attached");
+        let mut want = [if whole { compound.0 } else { member.0 }, left.0];
+        want.sort_unstable();
+        assert_eq!(ids, want, "{params}");
+        (whole, s.journal.last().unwrap().1.clone())
+    };
+    let (whole, recorded) = play(&nudge, false);
+    assert!(!whole, "live: {recorded}");
+    assert_eq!(recorded["wholeCompounds"], json!(false));
+    assert!(!play(&recorded, true).0, "played");
+    assert!(play(&nudge, true).0, "saved before");
+    assert!(play(&json!({"dx": 1, "dy": 0, "wholeCompounds": true}), false).0, "asked for");
 }
 
 /// The arrow keys measure their step at the centre of the box that the tool draws, which is on the plane

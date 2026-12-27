@@ -141,3 +141,241 @@ fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
     });
     assert_eq!(drawn, [(10.0, 5.0, 4.0)], "the stroke's shadow");
 }
+
+/// Give object `id` of `s` a link and the SVG id `button`.
+fn link(s: &mut Session, id: NodeId) {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(id).unwrap().edit_attrs(|a| {
+        a.url = "https://example.com/button".into();
+        a.svg_id = Some("button".into());
+    });
+}
+
+/// The objects in `n`, itself included, that link to a URL.
+fn links_in(n: &Node) -> Vec<NodeId> {
+    let mut linked = vec![];
+    n.walk(&mut |c| linked.extend(c.url().map(|_| c.id)));
+    linked
+}
+
+/// A path whose brushed stroke is between two fills becomes a group of three parts: the group has the
+/// path's link and SVG id, so the SVG has each of them once.
+#[test]
+fn a_linked_path_keeps_one_link_and_one_id_when_it_becomes_parts() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+    for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false}))] {
+        let mut s = session();
+        let bar = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 4}))["id"].clone();
+        run(&mut s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [bar]}));
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "brush.apply", json!({"name": "Bar", "ids": [id.0]}));
+        link(&mut s, id);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(gradient)));
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+
+        let made = NodeId(run(&mut s, command, params)["ids"][0].as_u64().unwrap());
+
+        assert_eq!(node(&s, made).children().unwrap().len(), 3, "{command}");
+        assert_eq!(links_in(&s.doc().unwrap().doc.layers[0]), [made], "{command}");
+        let svg = run(&mut s, "document.serialize", json!({"format": "svg"}))["text"].as_str().unwrap().to_owned();
+        assert_eq!(svg.matches("https://example.com/button").count(), 1, "{command}: {svg}");
+        assert_eq!(svg.matches("id=\"button\"").count(), 1, "{command}: {svg}");
+    }
+}
+
+/// Outlining the strokes of a linked path set to Subtract in a compound shape gives one linked object set
+/// to Subtract. The parts in it have neither, also those of the copies that a Transform effect with Scale
+/// Strokes & Effects makes.
+#[test]
+fn outlined_strokes_keep_the_paths_link_and_compound_shape_mode_once() {
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Effect, ShapeMode};
+    let copies = Effect { id: "distort.transform".into(), params: json!({"moveH": 60, "copies": 1, "strokes": true}), visible: true };
+    for effects in [vec![], vec![copies]] {
+        let mut d = vectorcraft_doc::Document::new(200.0, 200.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0);
+        let mut path = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+        path.appearance.effects = effects.clone();
+        path.edit_attrs(|a| a.url = "https://example.com/button".into());
+        path.extras_mut().shape_mode = ShapeMode::Subtract;
+
+        let art = crate::cmd::pathops::try_outline_strokes(&mut d, &[], &path).unwrap().unwrap();
+
+        let (mut parts, mut subtracted) = (0, vec![]);
+        art.walk(&mut |n| {
+            parts += usize::from(n.id != art.id);
+            if n.extras().shape_mode == ShapeMode::Subtract {
+                subtracted.push(n.id);
+            }
+        });
+        assert!(parts >= 2, "{effects:?}: {parts}");
+        assert_eq!(links_in(&art), [art.id], "{effects:?}");
+        assert_eq!(subtracted, [art.id], "{effects:?}");
+    }
+}
+
+/// The group that outlining the strokes of a path makes has all of the path's attributes and its slice
+/// options. The copy of the path in it has only the data that tools read from a path itself.
+#[test]
+fn outlined_strokes_keep_slice_options_once_and_tool_data_on_the_copy() {
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Effect, ObjectAttributes, SliceOptions};
+    let copies = Effect { id: "distort.transform".into(), params: json!({"moveH": 60, "copies": 1, "strokes": true}), visible: true };
+    for effects in [vec![], vec![copies]] {
+        let mut d = vectorcraft_doc::Document::new(200.0, 200.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0);
+        let mut path = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+        path.appearance.effects = effects.clone();
+        let tool_data = vec![("vc-fold".to_owned(), "90".to_owned())];
+        path.edit_attrs(|a| {
+            a.url = "https://example.com/button".into();
+            a.data = tool_data.clone();
+        });
+        path.extras_mut().slice = Some(Box::new(SliceOptions { alt: "Button".into(), ..Default::default() }));
+
+        let art = crate::cmd::pathops::try_outline_strokes(&mut d, &[], &path).unwrap().unwrap();
+
+        assert_eq!(art.extras().attrs, path.extras().attrs, "{effects:?}");
+        assert_eq!(art.extras().slice, path.extras().slice, "{effects:?}");
+        let (mut sliced, mut with_data) = (vec![], 0);
+        art.walk(&mut |n| {
+            sliced.extend(n.extras().slice.as_ref().map(|_| n.id));
+            if let Some(attrs) = n.extras().attrs.as_deref().filter(|_| n.id != art.id) {
+                assert_eq!(*attrs, ObjectAttributes { data: tool_data.clone(), ..Default::default() }, "{effects:?}");
+                with_data += 1;
+            }
+        });
+        assert_eq!(sliced, [art.id], "{effects:?}");
+        assert!(with_data > 0, "{effects:?}: a copy of the path keeps the tool data");
+    }
+}
+
+/// Create Outlines of linked type set to Subtract in a compound shape makes one group with the link, the
+/// SVG id and the mode.
+#[test]
+fn outlined_type_keeps_its_link_and_compound_shape_mode() {
+    use vectorcraft_doc::ShapeMode;
+    let mut s = session();
+    let square = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 150, "height": 80}))["id"].clone();
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "bo", "size": 36}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [square, text.0]}));
+    run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}));
+    link(&mut s, text);
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+
+    let ids = run(&mut s, "type.createOutlines", json!({}))["ids"].clone();
+
+    assert_eq!(ids.as_array().unwrap().len(), 1, "{ids}");
+    let made = NodeId(ids[0].as_u64().unwrap());
+    let outlines = node(&s, made);
+    assert_eq!(links_in(&s.doc().unwrap().doc.layers[0]), [made]);
+    assert_eq!(outlines.extras().attrs.as_deref().and_then(|a| a.svg_id.as_deref()), Some("button"));
+    assert_eq!(outlines.extras().shape_mode, ShapeMode::Subtract);
+}
+
+/// Create Outlines of linked type that clips a square and paints a fill and a stroke makes art for each
+/// paint and for the clipping region. One of these objects has the link and the SVG id.
+#[test]
+fn outlined_clipping_type_keeps_one_link() {
+    let mut s = session();
+    let square = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 150, "height": 80}))["id"].clone();
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "bo", "size": 36}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [square, text.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    link(&mut s, text);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("type") };
+    for run in &mut t.runs {
+        run.style.fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        run.style.stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        run.style.stroke_width = 2.0;
+    }
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+
+    let made = run(&mut s, "type.createOutlines", json!({}))["ids"].as_array().unwrap().len();
+
+    assert!(made >= 3, "the fill, the stroke and the region: {made}");
+    assert_eq!(links_in(&s.doc().unwrap().doc.layers[0]).len(), 1);
+}
+
+/// The compound shape paints its members' area with fills of its own, so Expand has no fill of theirs to
+/// expand.
+#[test]
+fn expand_counts_no_gradient_fill_of_a_compound_shapes_member() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut s = session();
+    let ids = [20, 40].map(|x| run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let shape = run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    d.node_mut(NodeId(ids[1])).unwrap().appearance.fill_mut().unwrap().paint = gradient;
+    let before = node(&s, NodeId(shape));
+    for selected in [shape, ids[1]] {
+        run(&mut s, "select.set", json!({"ids": [selected]}));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["fill"], &info["gradient"]), (&json!(false), &json!(false)), "{info}");
+        s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+        assert_eq!(node(&s, NodeId(shape)), before);
+    }
+}
+
+#[test]
+fn expand_counts_symbol_gradient_fills_only_outside_compound_shapes() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut s = session();
+    let ids = [20, 40].map(|x| run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40}))["id"].as_u64().unwrap());
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layer_of(NodeId(ids[1])).unwrap();
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    d.node_mut(NodeId(ids[1])).unwrap().appearance.fill_mut().unwrap().paint = gradient;
+    run(&mut s, "select.set", json!({"ids": [ids[1]]}));
+    let inside = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    // A compound shape takes an instance in a group.
+    run(&mut s, "select.set", json!({"ids": [inside]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [ids[0], group]}));
+    run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}));
+    run(&mut s, "select.set", json!({"ids": [inside]}));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert!(info["symbolArt"].is_object(), "{info}");
+    assert_eq!((&info["fill"], &info["gradient"]), (&json!(false), &json!(false)), "{info}");
+
+    let outside = run(&mut s, "symbol.place", json!({"name": "Box", "parent": layer.0, "x": 120, "y": 20}))["id"].as_u64().unwrap();
+    for command in ["object.arrange.bringToFront", "object.arrange.sendToBack"] {
+        run(&mut s, "select.set", json!({"ids": [outside]}));
+        run(&mut s, command, json!({}));
+        run(&mut s, "select.set", json!({"ids": [inside, outside]}));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["fill"], &info["gradient"]), (&json!(true), &json!(true)), "{info}");
+    }
+}
+
+/// The art that Break Link leaves of a linked symbol instance has the instance's link. Art with a link of
+/// its own keeps that one, in a group with the instance's.
+#[test]
+fn the_art_of_a_linked_instance_keeps_the_instances_link() {
+    for own in [false, true] {
+        let mut s = session();
+        let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        let inst = NodeId(run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap());
+        if own {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            std::sync::Arc::make_mut(&mut d.symbols[0].art).edit_attrs(|a| a.url = "https://example.com/art".into());
+        }
+        link(&mut s, inst);
+        run(&mut s, "select.set", json!({"ids": [inst.0]}));
+
+        run(&mut s, "symbol.breakLink", json!({}));
+
+        let mut urls = vec![];
+        s.doc().unwrap().doc.layers[0].walk(&mut |n| urls.extend(n.url().map(str::to_owned)));
+        let expected: &[&str] = if own { &["https://example.com/button", "https://example.com/art"] } else { &["https://example.com/button"] };
+        assert_eq!(urls, expected, "own link: {own}");
+    }
+}

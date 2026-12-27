@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::{Appearance, Effect, Node, NodeKind, RepeatKind};
+use crate::{Appearance, Effect, Node, NodeKind, RepeatKind, Shared};
 
 /// The Transform effect's id.
 const TRANSFORM: &str = "distort.transform";
@@ -129,6 +129,15 @@ fn settle_look(look: &mut Appearance, seed: u64) {
     }
 }
 
+/// Give the visible Transform effects of `look`, the appearance of the object of id `seed`, with Random
+/// on the values that this object takes, with Random off, so that `look` draws the same on an object
+/// with another id.
+pub fn settle_appearance(look: &mut Shared<Appearance>, seed: u64) {
+    if is_random_look(look) {
+        settle_look(look, seed);
+    }
+}
+
 /// Whether a visible Transform effect of `n` itself takes random shares: one of the object, of a fill
 /// or stroke, of a type path, or of a Repeater's boundary.
 fn is_random_here(n: &Node) -> bool {
@@ -156,9 +165,7 @@ pub fn settle_own(n: &mut Node) {
         return;
     }
     let seed = n.id.0;
-    if is_random_look(&n.appearance) {
-        settle_look(&mut n.appearance, seed);
-    }
+    settle_appearance(&mut n.appearance, seed);
     match &mut n.kind {
         NodeKind::Text(t) => {
             if let Some(path) = t.type_path_paint.as_deref_mut() {

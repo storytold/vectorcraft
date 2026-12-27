@@ -1,0 +1,1 @@
+PDF import keeps a line of Indic, Thai, Lao, Tibetan, Myanmar, Khmer or Mongolian text as type when the PDF embeds its font, the font isn't installed, and type in the font kept from the file draws the file's glyphs in their places, with left-side vowel signs in reading order. Other such lines still come in as outlines with a note (part of #5235).

@@ -832,3 +832,50 @@ fn a_restricted_font_the_file_carries_is_not_embedded_again() {
     );
     assert!(!back.document.images.values().any(|b| b.mime == FILE_FONT_MIME), "no font in the saved file");
 }
+
+/// Two fonts a document keeps whose files gave them no PostScript name, or one outside ASCII, stay
+/// two fonts in a saved PDF: each line opens as type in its own font, though both draw an `x`.
+#[test]
+fn kept_fonts_without_a_postscript_name_stay_apart_in_a_saved_pdf() {
+    use vectorcraft_doc::{CharStyle, FileFont, FileFonts, ImageBlob, Node, NodeKind};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let db = FontDb::global();
+    for (case, fonts) in [
+        ("unnamed", [("Nameless Kept One", ""), ("Nameless Kept Two", "")]),
+        ("outside ASCII", [("甲乙", "甲乙"), ("丙丁", "丙丁")]),
+        ("reserved characters", [("Nova Kept", ""), ("Nova (Kept)", "")]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        for (i, (family, postscript)) in fonts.into_iter().enumerate() {
+            let width = [300.0, 800.0][i];
+            let info = FileFontInfo { family: family.into(), style: "Regular".into(), postscript: postscript.into(), ..Default::default() };
+            let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, width, 700.0).to_path(0.1), advance: width + 100.0 };
+            let key = format!("font{i}");
+            d.images.insert(key.clone(), ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap()));
+            let style = CharStyle { font_family: family.into(), size: 50.0, ..Default::default() };
+            let mut t = TextObject::point(Point::new(20.0, 60.0 + 80.0 * i as f64), "x", style);
+            t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key }], "x")));
+            let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            d.insert(Some(layer), usize::MAX, node).unwrap();
+        }
+        assert_eq!(db.bind_document_file_fonts(&mut d), Vec::<String>::new(), "{case}");
+
+        let back = import(&export_with_report(&d, &PdfOptions::default()).unwrap().bytes).document;
+        let mut lines = texts(&back);
+        lines.sort_by(|a, b| a.xf.translation().y.total_cmp(&b.xf.translation().y));
+        assert_eq!(lines.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["x", "x"], "{case}: both lines are type");
+        let families: Vec<_> = lines.iter().map(|t| t.first_style().font_family.clone()).collect();
+        assert_ne!(families[0], families[1], "{case}");
+        if case == "unnamed" {
+            assert_eq!(families, ["Nameless Kept One", "Nameless Kept Two"]);
+        }
+        for (t, width) in lines.iter().zip([15.0, 40.0]) {
+            let glyphs = vectorcraft_text::layout(db, t).glyphs;
+            assert!(glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{case}: drawn in the file's font");
+            let ink = glyphs[0].outline.bounding_box().width();
+            assert!((ink - width).abs() < 0.1, "{case}: {ink} for {width}");
+        }
+    }
+}
