@@ -1437,6 +1437,17 @@ impl Features {
         Ok(())
     }
 
+    /// The vertical writing settings when they are on and every character with vertical metrics has a glyph.
+    fn planned_vertical_writing(&self, letters: &Letters) -> Result<Option<VerticalWriting>, String> {
+        if !self.vertical_writing.enabled {
+            return Ok(None);
+        }
+        if let Some(ch) = self.vertical_writing.glyph_metrics.keys().find(|ch| !letters.contains_key(ch)) {
+            return Err(format!("Map each character with vertical metrics to a glyph.\n{ch}"));
+        }
+        Ok(Some(self.vertical_writing.clone()))
+    }
+
     fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
         self.validate_values()?;
         let glyph = |s: &str| -> Result<char, String> {
@@ -1446,12 +1457,7 @@ impl Features {
         let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
         plan.kerning_classes.clone_from(&self.kerning_classes);
-        if self.vertical_writing.enabled {
-            if let Some(ch) = self.vertical_writing.glyph_metrics.keys().find(|ch| !letters.contains_key(ch)) {
-                return Err(format!("Map each character with vertical metrics to a glyph.\n{ch}"));
-            }
-            plan.vertical_writing = Some(self.vertical_writing.clone());
-        }
+        plan.vertical_writing = self.planned_vertical_writing(letters)?;
         self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
         plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
