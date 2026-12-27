@@ -708,6 +708,43 @@ fn the_icons_are_the_apps() {
     }
 }
 
+/// Each button a toolbar can hold that shows its label is an entry of `text_buttons.txt`, which
+/// `cargo xtask icons` checks from the source, and each entry is such a button. An installed plug-in's
+/// commands, panels and effects bring no icon.
+#[test]
+fn a_button_without_an_icon_is_listed_as_text() {
+    fn matches(pattern: &str, id: &str) -> bool {
+        let Some((start, rest)) = pattern.split_once('*') else { return pattern == id };
+        let Some(mut left) = id.strip_prefix(start) else { return false };
+        let Some((middle, end)) = rest.rsplit_once('*') else { return left.ends_with(rest) };
+        for part in middle.split('*') {
+            let Some(at) = left.find(part) else { return false };
+            left = &left[at + part.len()..];
+        }
+        left.ends_with(end)
+    }
+    let of_plugin = |id: &str| {
+        let panel = id.strip_prefix("panel:").and_then(crate::panels::plugin_panel::parse);
+        let effect = id.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id);
+        vectorcraft_engine::cmd::plugin::is_command_id(id) || panel.is_some() || effect.is_some()
+    };
+    let listed: Vec<&str> = include_str!("../text_buttons.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("reason:"))
+        .collect();
+    let of_menus = menu_bar_items();
+    let of_menus = of_menus.items.iter().filter(|item| item.built()).map(|item| item.id.clone());
+    let results = palette::items().into_iter().map(|(_, id)| id).filter(|id| palette::is_command(id));
+    let ids: Vec<String> = results.chain(of_menus).filter(|id| !of_plugin(id)).collect();
+    assert!(ids.iter().any(|id| id == CMYK) && ids.iter().any(|id| id == "object.group"), "{} buttons", ids.len());
+    let text: Vec<&String> = ids.iter().filter(|id| icon(id, ToolIcons::Current).is_none()).collect();
+    let missing: Vec<_> = text.iter().filter(|id| !listed.iter().any(|entry| matches(entry, id))).collect();
+    assert!(missing.is_empty(), "no icon and no entry in text_buttons.txt: {missing:#?}");
+    let stale: Vec<_> = listed.iter().filter(|entry| !text.iter().any(|id| matches(entry, id))).collect();
+    assert!(stale.is_empty(), "entries of text_buttons.txt that no button needs: {stale:#?}");
+}
+
 /// A click on a button gives its command no params, so the table holds no command that is named for
 /// the choice it makes and clears that choice without one. Each of the table's engine commands that
 /// is no menu row and whose label starts with Select or Highlight runs here with an object selected
