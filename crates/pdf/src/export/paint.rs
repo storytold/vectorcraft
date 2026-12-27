@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::entry::MAX_PDF14_REAL;
@@ -302,6 +303,7 @@ impl Exporter<'_> {
     /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
+        self.note_long_ink(name);
         let alt = match self.rgb_spots.iter().find(|(n, _)| *n == ink) {
             Some(&(_, [r, g, b])) => krilla::color::RegularColor::Rgb(rgb::Color::new(r, g, b)),
             None => krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3])),
@@ -342,8 +344,12 @@ impl Exporter<'_> {
 
     /// The colorant name spot swatch `name` is written under: its own name, except that `All`
     /// (every plate in PDF) and `None` (no plate) become `All Spot` and `None Spot`, numbered
-    /// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches.
+    /// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches. A name past
+    /// [`NameLimit::PDF`] is cut to it, and numbered when another ink has the cut name.
     fn colorant_name(&self, name: &str) -> String {
+        if let Some(shortened) = self.shortened_inks.get(name) {
+            return shortened;
+        }
         if name != "All" && name != "None" {
             return name.to_string();
         }
@@ -355,6 +361,14 @@ impl Exporter<'_> {
             n += 1;
         }
         colorant
+    }
+
+    /// Note that the file has a color space of spot swatch `name`, for the warning about a name past
+    /// [`NameLimit::PDF`] ([`Exporter::long_inks`]).
+    pub(super) fn note_long_ink(&mut self, name: &str) {
+        if !NameLimit::PDF.fits(name) {
+            self.long_inks.insert(name.to_string());
+        }
     }
 
     /// A solid paint, in the Separation colour space at its tint when it's linked to a spot swatch
@@ -527,6 +541,9 @@ impl Exporter<'_> {
         if separated {
             self.warn("RGB and Lab colors in gradients and gradient meshes with a spot color are written in CMYK, so the spot ink keeps its plate");
         }
+        for (name, _) in &spots {
+            self.note_long_ink(name);
+        }
         // Make coverage only as its shading color is produced. Undrawn stops and
         // zero tints contribute nothing, even when another stop names their ink.
         let coverage = |i: usize| -> Vec<f32> {
@@ -692,6 +709,12 @@ impl Exporter<'_> {
                     };
                     return self.paint_in(s, &paint, bounds, space);
                 }
+                // Before the stops: a gradient that isn't written has no inks to note.
+                if let Some((frame, reach)) = shading_reach(g.gradient.kind, &geom)
+                    && !writable(s, space * frame, reach)
+                {
+                    return None;
+                }
                 let spot = match g.gradient.kind {
                     GradientKind::Freeform => None,
                     _ => self.perceptual_spot_stops(&g.gradient).or_else(|| self.spot_stops(&g.gradient)),
@@ -748,9 +771,6 @@ impl Exporter<'_> {
                 }
                 match g.gradient.kind {
                     GradientKind::Linear => {
-                        if !writable(s, space, Rect::from_points(geom.start, geom.end)) {
-                            return None;
-                        }
                         let (s, mut e) = (geom.start, geom.end);
                         if s.distance(e) < 1e-9 {
                             e = s + Vec2::new(1.0, 0.0);
@@ -775,10 +795,6 @@ impl Exporter<'_> {
                         let (cx, cy) = (geom.start.x as f32, geom.start.y as f32);
                         // An off-centre focal point: a two-point radial shading from it.
                         let f = t.inverse() * geom.focal_point();
-                        let circles = Rect::from_center_size(geom.start, (2.0 * f64::from(r), 2.0 * f64::from(r))).union_pt(f);
-                        if !writable(s, space * t, circles) {
-                            return None;
-                        }
                         Some(
                             RadialGradient {
                                 fx: f.x as f32,
@@ -802,9 +818,6 @@ impl Exporter<'_> {
                     // reflecting them past it.
                     GradientKind::Conic => {
                         let frame = geom.conic_frame();
-                        if !writable(s, space * frame, Rect::new(-1.0, -1.0, 1.0, 1.0)) {
-                            return None;
-                        }
                         let (end_angle, spread_method) = match g.gradient.spread {
                             _ if !g.gradient.is_spread() => (360.0, SpreadMethod::Pad),
                             vectorcraft_color::GradientSpread::Reflect => (360.0 / g.gradient.repeat_count() as f32, SpreadMethod::Reflect),
@@ -1100,9 +1113,10 @@ impl Exporter<'_> {
         let Some(quadrants) = geom.diamond_quadrants(area.abs()) else { return false };
         let straightened = diamond.straightens(&g.gradient);
         let gradient = vectorcraft_color::Gradient { kind: GradientKind::Linear, ..diamond };
-        let mut drawn = Vec::with_capacity(4);
+        // Every quadrant is placed before one is painted, so none notes the inks of a diamond that
+        // isn't written.
+        let mut placed = Vec::with_capacity(4);
         for (outline, geom) in quadrants {
-            let linear = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient: gradient.clone(), geom: Some(geom), ..g.clone() }));
             let quadrant = kurbo::BezPath::from_vec(
                 outline
                     .iter()
@@ -1111,7 +1125,15 @@ impl Exporter<'_> {
                     .chain([kurbo::PathEl::ClosePath])
                     .collect(),
             );
-            let (Some(paint), Some(path)) = (self.paint(s, &linear, bounds), to_path(s, &quadrant)) else { return false };
+            let Some(path) = to_path(s, &quadrant).filter(|_| writable(s, Affine::IDENTITY, Rect::from_points(geom.start, geom.end))) else {
+                return false;
+            };
+            placed.push((geom, path));
+        }
+        let mut drawn = Vec::with_capacity(4);
+        for (geom, path) in placed {
+            let linear = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient: gradient.clone(), geom: Some(geom), ..g.clone() }));
+            let Some(paint) = self.paint(s, &linear, bounds) else { return false };
             drawn.push((paint, path));
         }
         self.warn("diamond gradients are exported as four linear gradients");
@@ -1145,9 +1167,9 @@ impl Exporter<'_> {
         }
         let (capped, straightened, simplified) = (padded.capped, padded.gradient.straightens(&g.gradient), padded.simplified);
         let paint = padded_paint(g, padded);
-        let (Some(paint), Some(path)) = (self.paint(s, &paint, bounds), to_path(s, &kurbo::Shape::to_path(&area.abs(), 0.1))) else {
-            return false;
-        };
+        // The path before the paint, which notes its inks.
+        let Some(path) = to_path(s, &kurbo::Shape::to_path(&area.abs(), 0.1)) else { return false };
+        let Some(paint) = self.paint(s, &paint, bounds) else { return false };
         self.warn_capped(capped);
         self.warn_straightened(straightened);
         self.warn_simplified(simplified);
@@ -1438,6 +1460,21 @@ impl Exporter<'_> {
         s.push_transform(&xf(Affine::translate(area.origin().to_vec2())));
         s.draw_image(img, size);
         s.pop();
+    }
+}
+
+/// The frame a shading of `kind` placed by `geom` is written in and what it spans there, which must
+/// both be [`writable`]; `None` for the kinds that aren't one shading.
+fn shading_reach(kind: GradientKind, geom: &vectorcraft_color::GradientGeom) -> Option<(Affine, Rect)> {
+    match kind {
+        GradientKind::Linear => Some((Affine::IDENTITY, Rect::from_points(geom.start, geom.end))),
+        GradientKind::Radial => {
+            let t = geom.radial_squash();
+            let across = 2.0 * f64::from(geom.length().max(1e-6) as f32);
+            Some((t, Rect::from_center_size(geom.start, (across, across)).union_pt(t.inverse() * geom.focal_point())))
+        }
+        GradientKind::Conic => Some((geom.conic_frame(), Rect::new(-1.0, -1.0, 1.0, 1.0))),
+        GradientKind::Freeform | GradientKind::Diamond | GradientKind::Contour => None,
     }
 }
 

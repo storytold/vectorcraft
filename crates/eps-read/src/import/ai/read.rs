@@ -157,6 +157,7 @@ use vectorcraft_color::gradient::Gradient;
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, ColorMode, CustomArrowhead, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor,
     LineCap, LineJoin, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PatternDef, StrokeLayer, Unit,
@@ -579,11 +580,12 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
     read.map_err(|unread| unread.error)
 }
 
-/// Returns a map from shortened PostScript spot ink names to full names. Returns an empty map for
+/// Returns a map from spot ink names shortened to `limit` to full names. Returns an empty map for
 /// another program's data and `None` when we leave out custom colors because the list fills up or
-/// we cannot read a name.
+/// we cannot read a name. The names are numbered as the header lists them, those the document leaves
+/// out or shortens included; two inks that have one name in the document have it here too.
 #[inline(never)]
-pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap<String, String>> {
+pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding, limit: NameLimit) -> Option<HashMap<String, String>> {
     let header = Reader::header_of(data, names);
     if !header.symbols_own_size {
         return Some(HashMap::new());
@@ -591,8 +593,8 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap
     if header.custom_colors_left_out {
         return None;
     }
-    let inks = header.custom_colors.iter().map(|n| n.name.as_str());
-    Some(crate::ink_names::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
+    let shortened = limit.shortened(header.listed_inks.iter().map(String::as_str));
+    Some(shortened.into_iter().map(|(full, short)| (short, obj::short_swatch_name(full).unwrap_or_else(|| full.to_string()))).collect())
 }
 
 /// The spot inks that the header of the editing data `data` lists, when VectorCraft wrote it: those
@@ -617,7 +619,7 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     with_known_black(|mode| {
         let mut header = Reader::header_of(ps, names);
         if !header.custom_colors.is_empty()
-            && let Some(shortened) = shortened_inks(data, names)
+            && let Some(shortened) = shortened_inks(data, names, NameLimit::POSTSCRIPT)
         {
             header.custom_colors.retain(|n| !shortened.contains_key(&n.name));
         }
@@ -925,10 +927,15 @@ struct Reader<'a> {
     author: Option<String>,
     /// The custom colors the header's `%%CMYKCustomColor` and `%%RGBCustomColor` define.
     custom_colors: Vec<Named>,
+    /// The names of those colors as the header writes them, the ones `custom_colors` leaves out or
+    /// has under a shorter name included: at most as many as `custom_colors` holds.
+    listed_inks: Vec<String>,
     /// The reader leaves out a header custom color because the list fills up or it cannot read a name.
     custom_colors_left_out: bool,
     /// The last header comment defined custom colors (CMYK when true), which a `%%+` line continues.
     custom_more: Option<bool>,
+    /// The last header comment, when its string goes on in a `%%+` line.
+    open_comment: Option<directives::OpenComment>,
     /// The header ended (`%%EndComments`).
     header_done: bool,
     /// The `/Document` dictionary's variable library.
@@ -1577,8 +1584,10 @@ impl<'a> Reader<'a> {
             active_board: None,
             author: None,
             custom_colors: Vec::new(),
+            listed_inks: Vec::new(),
             custom_colors_left_out: false,
             custom_more: None,
+            open_comment: None,
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),

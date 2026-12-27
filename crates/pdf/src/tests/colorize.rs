@@ -102,6 +102,28 @@ fn a_spot_color_writes_the_image_in_its_ink() {
     assert!(String::from_utf8_lossy(&out).contains("/Separation/Ink"), "the ink's Separation space");
 }
 
+/// The spaces of an image have the shortened name of an ink whose own is past 127 bytes.
+#[test]
+fn an_image_in_a_spot_ink_with_a_long_name_has_its_shortened_name() {
+    let name = "v".repeat(128);
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some(name.clone()), tint: 1.0 };
+    let mut d = doc(ColorMode::Cmyk, Some(spot));
+    let Some(ink) = d.swatches.iter_mut().find(|s| s.name == "Ink") else { panic!("the Ink swatch") };
+    ink.name.clone_from(&name);
+    let shortened = |out: &ExportReport| out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+    let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    let found = images(&out.bytes);
+    assert!(found.contains(&("DeviceN".into(), vec![name[..127].into()], true)), "{found:?}");
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains(&format!("/Separation/{}/", &name[..127])) && !text.contains(&name), "{text}");
+    assert_eq!(shortened(&out), 1, "{:?}", out.warnings);
+    // A PDF/A file writes the image in process colors, so it has no name to shorten.
+    let settings = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    let out = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("without the spot ink")), "{:?}", out.warnings);
+    assert_eq!(shortened(&out), 0, "{:?}", out.warnings);
+}
+
 #[test]
 fn a_spot_colorized_image_keeps_the_ink_values_of_its_swatch() {
     let spot = Paint::Solid { color: Color::cmyk(0.0, 0.75, 0.75, 0.1), swatch: Some("Ink".into()), tint: 1.0 };
@@ -171,6 +193,25 @@ fn registration_writes_the_image_in_every_ink() {
     let found = images(&pdf(&d));
     let all = ["Cyan", "Magenta", "Yellow", "Black", "Ink", "Grouped Ink"].map(String::from).to_vec();
     assert!(found.contains(&("DeviceN".into(), all, true)), "{found:?}");
+}
+
+/// An image in Registration names only the spot swatches with a color of their own, so only their
+/// names are shortened.
+#[test]
+fn registration_shortens_only_the_ink_names_it_writes() {
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let name = "v".repeat(128);
+    for (paint, shortened) in [(Paint::None, 0), (Paint::solid(Color::cmyk(1.0, 0.0, 1.0, 0.0)), 1)] {
+        let mut d = doc(ColorMode::Cmyk, Some(reg.clone()));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let mut inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+        inks.extend((shortened == 1).then(|| name[..127].to_string()));
+        let found = images(&out.bytes);
+        assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+        let warned = out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+        assert_eq!(warned, shortened, "{:?}", out.warnings);
+    }
 }
 
 /// A PDF/A file has no DeviceN space, since the writer refuses its calculator function there: an

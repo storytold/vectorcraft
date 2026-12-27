@@ -204,12 +204,12 @@ impl Exporter<'_> {
         let interpolate = interpolate && (!binary_stencil || !vectorcraft_doc::bilevel_coverage(cover.iter().copied()));
         let n = cover.len();
         let registration = !self.plain_rgb && swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
-        let inks: Vec<(String, [f32; 4])> = if registration {
-            let spots: Vec<String> = doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.clone()).collect();
-            spots.iter().filter_map(|name| self.spot_ink(name)).collect()
+        let named: Vec<&str> = if registration {
+            doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.as_str()).collect()
         } else {
-            swatch.as_deref().and_then(|name| self.spot_ink(name)).into_iter().collect()
+            swatch.as_deref().into_iter().collect()
         };
+        let (used, inks): (Vec<&str>, Vec<(String, [f32; 4])>) = named.iter().filter_map(|name| Some((*name, self.spot_ink(name)?))).unzip();
         let pdf_a = self.out.standard == Standard::PdfA2b;
         let direct_tints = registration || (!inks.is_empty() && !pdf_a);
         if pdf_a && !inks.is_empty() {
@@ -224,6 +224,7 @@ impl Exporter<'_> {
         } else {
             DeviceNSpace::new(spot_colorants)
         };
+        let used = if device_n.is_some() { used } else { vec![] };
         let (samples, space, device_n) = match &device_n {
             Some(d) if registration => (vec![q(*tint); d.colorants().len()], ImageColorspace::DeviceN, Some(d.clone())),
             Some(d) => (vec![q(*tint)], ImageColorspace::DeviceN, Some(d.clone())),
@@ -290,6 +291,9 @@ impl Exporter<'_> {
             (samples.repeat(n), Some(Arc::new(cover)))
         };
         let img = Image::from_custom(Tinted { color: Arc::new(color), alpha, width, height, space, device_n }, interpolate).ok();
+        if img.is_some() {
+            used.iter().for_each(|name| self.note_long_ink(name));
+        }
         self.images.insert(cache, img.clone());
         img
     }

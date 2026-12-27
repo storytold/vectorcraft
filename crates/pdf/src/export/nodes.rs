@@ -2400,9 +2400,22 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
+        if matches!(st.paint, Paint::None) {
+            return;
+        }
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         let reach = w.reach(st, bp.control_box());
         let shown = self.paint_shows(&st.paint, st.opacity).then_some(page);
+        // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out, before
+        // its paint notes an ink. Opacity mask art notes it only where it shows.
+        if !writable(s, Affine::IDENTITY, reach.inflate(1.0, 1.0)) {
+            if self.image_left_out.is_some() {
+                self.past_limits(s, reach, shown);
+            } else if !self.unseen_art {
+                self.warn("strokes that reach past PDF's number limits are left out");
+            }
+            return;
+        }
         // The slices of a gradient along or across the stroke meet at colors that are no ink's.
         let outer = self.shown_colors;
         self.shown_colors |= st.path_gradient().is_some();
@@ -2412,16 +2425,6 @@ impl Exporter<'_> {
             self.paint_past_limits(s, &st.paint, reach, shown);
             return;
         };
-        // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
-        // Opacity mask art notes it only where it shows.
-        if !writable(s, Affine::IDENTITY, reach.inflate(1.0, 1.0)) {
-            if self.image_left_out.is_some() {
-                self.past_limits(s, reach, shown);
-            } else if !self.unseen_art {
-                self.warn("strokes that reach past PDF's number limits are left out");
-            }
-            return;
-        }
         let overprints = self.overprints_on(s, st.blend);
         let mut pushes = 0;
         if st.blend != BlendMode::Normal {
