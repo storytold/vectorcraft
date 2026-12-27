@@ -51,19 +51,20 @@ fn name_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) 
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
     Text::new(tr("The names above are in US English. Add the names that the font has in other languages.")).show(ui);
     let state = &mut studio.localized_names;
-    captioned_text(ui, tr("Language tag (for example fr-FR)"), &mut state.language);
     let fields = LocalizedField::ALL.map(|field| Entry::new(field, tr(field_label(field))));
-    let caption = tr("Name to localize");
-    Text::new(caption).show(ui);
-    let select = fitted_select(ui, Select::new(caption, Bind::given(state.field), &fields));
-    if let Some(&field) = select.show(ui).events.committed() {
-        state.field = field;
-    }
-    let caption = tr("Localized text");
-    Text::new(caption).show(ui);
-    let input = TextField::new(caption, Bind::bound(&mut state.text)).limit(None).escape_keeps();
-    let input = if state.field.has_lines() { input.lines(2).tab_inserts(false) } else { input };
-    let text = input.show(ui).response.id;
+    field_pair(ui, "localized-name", |ui| {
+        wide_text(ui, tr("Language tag (for example fr-FR)"), 1, &mut state.language);
+        Stack::new().fill_width().show(ui, |ui, _| {
+            let caption = tr("Name to localize");
+            Text::new(caption).show(ui);
+            let select = Select::new(caption, Bind::given(state.field), &fields).sizing(Sizing::FillWidth);
+            if let Some(&field) = select.show(ui).events.committed() {
+                state.field = field;
+            }
+        });
+    });
+    let lines = if state.field.has_lines() { 2 } else { 1 };
+    let (text, _) = wide_text(ui, tr("Localized text"), lines, &mut state.text);
     if !Button::new(tr("Set localized name")).show(ui).clicked() {
         return (false, text);
     }
@@ -97,19 +98,23 @@ fn name_list(ui: &mut egui::Ui, studio: &mut Studio, text: egui::Id, lang: crate
     let (mut edit, mut remove) = (None, None);
     control_list(ui, "localized-names", 170., |ui, view| {
         for (index, name) in names.iter().enumerate() {
-            list_row(ui, (name.language.as_str(), name.field.name_id()), |ui| {
+            // The buttons stand in one column at the end of the rows.
+            let row = Grid::new(&import_fonts::LINE).fill_width().id_salt((name.language.as_str(), name.field.name_id()));
+            row.show(ui, |ui, _| {
                 let label = name_label(name, lang);
                 Text::new(format!("{label}: {}", name.text)).show(ui);
-                let button = Button::new(format!("{} {label}", tr("Edit"))).painted(tr("Edit")).show(ui);
-                reveal_in_list(&button, view);
-                if button.clicked() {
-                    edit = Some(name.clone());
-                }
-                let button = Button::new(format!("{} {label}", tr("Remove"))).painted(tr("Remove")).show(ui);
-                reveal_in_list(&button, view);
-                if button.clicked() {
-                    remove = Some((index, button.has_focus()));
-                }
+                Row::new().show(ui, |ui, _| {
+                    let button = Button::new(format!("{} {label}", tr("Edit"))).painted(tr("Edit")).show(ui);
+                    reveal_in_list(&button, view);
+                    if button.clicked() {
+                        edit = Some(name.clone());
+                    }
+                    let button = Button::new(format!("{} {label}", tr("Remove"))).painted(tr("Remove")).show(ui);
+                    reveal_in_list(&button, view);
+                    if button.clicked() {
+                        remove = Some((index, button.has_focus()));
+                    }
+                });
             });
         }
     });
