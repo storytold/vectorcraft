@@ -22,19 +22,6 @@ use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, M
 /// a CJK document uses a few thousand characters).
 const MAX_GLYPHS: usize = 200_000;
 
-/// The licence flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
-/// that may be embedded whole, which beats one that may be embedded as a subset. A font without
-/// flags reads as print and preview (4), as a font built from it does.
-fn stricter(a: Option<u16>, b: Option<u16>) -> Option<u16> {
-    use vectorcraft_text::embed::Embedding;
-    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
-        Embedding::Subset => 0,
-        Embedding::Whole => 1,
-        Embedding::Forbidden => 2,
-    };
-    if rank(b) > rank(a) { b } else { a }
-}
-
 /// The glyphs gathered so far.
 #[derive(Default)]
 pub(crate) struct FileFontGlyphs {
@@ -90,7 +77,7 @@ impl FileFontGlyphs {
             // keeps the name of each.
             if let Some(g) = self.fonts.get_mut(i) {
                 let FileFontInfo { fs_type, postscript, .. } = info();
-                g.info.fs_type = stricter(g.info.fs_type, fs_type);
+                g.info.fs_type = vectorcraft_text::embed::stricter_fs_type(g.info.fs_type, fs_type);
                 if !postscript.is_empty() && postscript != g.info.postscript && g.others.len() < MAX_MERGED_NAMES && !g.others.contains(&postscript) {
                     g.others.push(postscript);
                 }

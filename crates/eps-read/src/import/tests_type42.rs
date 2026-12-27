@@ -131,6 +131,50 @@ fn type_in_a_carried_type42_font_draws_with_the_files_glyphs() {
     assert!((o[1] - o[0] - 50.0 * wh).abs() < 0.05, "{o:?}");
 }
 
+/// A program that shows `ch`, a box `width` wide, in a font program of its own for `/Plain42`
+/// with license flags `fs_type`, `y` up the page.
+fn boxed_in_plain42(ch: char, width: f64, fs_type: u16, y: u32) -> String {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let info = FileFontInfo { family: "Plain42".into(), style: "Regular".into(), fs_type: Some(fs_type), ..Default::default() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, width, 700.0), 0.1);
+    let mut data = build_file_font(&info, &[FileGlyph { ch, outline, advance: 800.0 }]).unwrap();
+    let gid = FontRef::new(&data).unwrap().charmap().map(ch).unwrap().to_u32();
+    // The last byte of a string of odd length isn't part of the font.
+    data.resize(data.len().next_multiple_of(2), 0);
+    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} /Plain42 findfont 50 scalefont setfont 10 {y} moveto (\\001) show\n", font_of(&format!("<{hex}>"), &[gid]))
+}
+
+/// Two font programs of one family and style share one kept font, and its license flags are the
+/// stricter of theirs whichever the file shows first. A program whose glyph the kept font can't
+/// take, which is drawn as outlines, leaves the flags as they were.
+#[test]
+fn two_type42_programs_of_one_font_keep_the_stricter_license() {
+    use vectorcraft_text::embed::Embedding;
+
+    let (editable, restricted, whole) = (0x0008, 0x0002, 0x0100);
+    for (first, (ch, width, second), shown, want) in [
+        (editable, ('I', 300.0, restricted), "HI", Embedding::Forbidden),
+        (restricted, ('I', 300.0, editable), "HI", Embedding::Forbidden),
+        (editable, ('I', 300.0, whole), "HI", Embedding::Whole),
+        (editable, ('I', 300.0, editable), "HI", Embedding::Subset),
+        // The glyph the kept font has already.
+        (editable, ('H', 400.0, restricted), "HH", Embedding::Forbidden),
+        // Another glyph for its character.
+        (editable, ('H', 300.0, restricted), "H", Embedding::Subset),
+    ] {
+        let r = read(&(boxed_in_plain42('H', 400.0, first, 20) + &boxed_in_plain42(ch, width, second, 90)));
+        let texts = texts(&r);
+        assert_eq!(texts.iter().map(TextObject::plain_text).collect::<String>(), shown, "{:?}", r.warnings);
+        let keys: std::collections::BTreeSet<&str> =
+            texts.iter().flat_map(|t| &t.file_fonts.as_ref().unwrap().fonts).map(|f| f.key.as_str()).collect();
+        let [key] = keys.into_iter().collect::<Vec<_>>()[..] else { panic!("{shown}: one font is kept for both programs") };
+        let face = vectorcraft_text::FontDb::global().keep_file_font(&r.document.images[key]).unwrap();
+        assert_eq!(face.embedding(), want, "{shown}");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_document_folder_family_does_not_discard_type42_glyphs() {

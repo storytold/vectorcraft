@@ -38,6 +38,19 @@ impl Embedding {
     }
 }
 
+/// The license flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
+/// that may be embedded whole, which beats one that may be embedded as a subset; `a` when they
+/// allow the same. A font without flags reads as print and preview (4), as a font built from it
+/// does ([`crate::build_file_font`]).
+pub fn stricter_fs_type(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
+        Embedding::Subset => 0,
+        Embedding::Whole => 1,
+        Embedding::Forbidden => 2,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
 /// A font file a document carries.
 #[derive(Clone, Debug)]
 pub struct EmbeddedFont {

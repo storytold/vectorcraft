@@ -1151,6 +1151,7 @@ impl Interp<'_> {
             self.unalloc(held);
             return Ok(Some(false));
         }
+        self.out.file_glyphs.restrict(font, fs_type);
         for g in file {
             let bytes = std::mem::size_of_val(g.outline.elements());
             if !self.out.file_glyphs.add(font, g) {
