@@ -128,6 +128,7 @@ fn holds_type(n: &Node) -> bool {
 fn keeps_shape(n: &Node) -> bool {
     !crate::has_geometry(&n.appearance.effects)
         && !crate::has_pathfinder(n)
+        && !n.combines_letters()
         && !reshapes_type_path(n)
         && !n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && crate::has_geometry(i.effects()))
         && !n.clipping_path().is_some_and(|c| crate::clip::clip_takes_geometry(c, true))

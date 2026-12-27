@@ -622,10 +622,13 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
 const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
+const INCOMPLETE_COMBINED_OUTLINES: &str =
+    "Create Outlines: the letters are too many or too complex for the Pathfinder effect; text was left editable. Hide or remove the effect first.";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    const REFUSALS: [&str; 5] =
+        [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS, INCOMPLETE_COMBINED_OUTLINES];
     matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
@@ -1094,6 +1097,38 @@ fn clear_fills(n: &mut Node) {
     }
 }
 
+/// [`outline_children`], or for type whose letters a Pathfinder effect combines
+/// ([`Node::combines_letters`]) the shapes that effect leaves, as the canvas draws them. Returns an
+/// error when the effect is past its limits.
+fn outline_shapes(
+    d: &mut Document,
+    n: &Node,
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    letters: bool,
+    clipping: bool,
+) -> Result<Vec<Arc<Node>>> {
+    use vectorcraft_render::effects;
+
+    let combined = if !clipping && n.combines_letters() {
+        let whole = effects::try_whole_effects(|| effects::outline_text_with_instances(d, n));
+        whole.map_err(|_| EngineError::Other(INCOMPLETE_COMBINED_OUTLINES.into()))?
+    } else {
+        None
+    };
+    let Some(mut g) = combined else { return Ok(outline_children(d, n, t, lay, letters, clipping)) };
+    // The frame of type on a perspective plane is not among its outlines.
+    if n.extras().perspective.is_some()
+        && let Some(frame) = n.type_path_shape()
+        && let Some(children) = g.children_mut()
+    {
+        children.insert(0, Arc::new(frame));
+    }
+    effects::fresh_ids(d, &mut g, &mut HashSet::from([n.id]));
+    d.adopt_pixels(&mut g);
+    Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
@@ -1311,8 +1346,8 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             }
             // Read while the type is still in the document.
             let _marks = super::intertwine::marks_around(d, tid);
-            let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
-            let children = if on_plane { complete_plane_strokes(children)? } else { children() };
+            let mut children = || outline_shapes(d, &n, t, &lay, clipping && !reshaped, clipping);
+            let children = if on_plane { complete_plane_strokes(children)?? } else { children()? };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             let faces = on_plane && super::flatten::shows_faces(d, &n);
             d.remove(tid)?;

@@ -4050,17 +4050,19 @@ pub(super) fn outlined_for_rows(n: &Node) -> bool {
 }
 
 /// Does `n` reshape itself, when it is type, or draw the type in it as outlines: an envelope, type
-/// with a geometry effect, on itself or on a fill or stroke of its own, a perspective or a 3D effect,
-/// a group or layer with a geometry, 3D or cutting Pathfinder effect, and a blend, repeat, Intertwine
-/// group or symbol instance whose own effects draw its evaluated art ([`effects::outline_art`])? Crop
-/// Marks and Vector Halftone draw the object itself. A compound shape's area takes none of its
-/// members' effects.
+/// with a geometry effect, on itself or on a fill or stroke of its own, a perspective, a 3D effect or a
+/// Pathfinder effect, a group or layer with a geometry, 3D or cutting Pathfinder effect, and a blend,
+/// repeat, Intertwine group or symbol instance whose own effects draw its evaluated art
+/// ([`effects::outline_art`])? Crop Marks and Vector Halftone draw the object itself. A compound
+/// shape's area takes none of its members' effects.
 fn outlines_type(n: &Node) -> bool {
     let own = &n.appearance.effects;
     match &n.kind {
         NodeKind::Envelope { .. } => true,
         // Revolve builds no art from type.
-        NodeKind::Text(_) => effects::has_geometry(own) || n.projection().is_some() || effects::has_item_geometry(n) || effects::has_solid(n),
+        NodeKind::Text(_) => {
+            effects::has_geometry(own) || n.projection().is_some() || effects::has_item_geometry(n) || effects::has_solid(n) || n.combines_letters()
+        }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let cuts = || effects::has_pathfinder(n) && own.iter().any(|e| e.visible && effects::takes_pathfinder_options(&e.id));
             // A 3D effect on one of its own fills or strokes leaves its members as they are.

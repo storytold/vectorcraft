@@ -63,6 +63,7 @@ mod stylize;
 pub mod svg_filter;
 mod tile_work;
 pub mod trap;
+mod type_combine;
 mod type_overlap;
 mod type_reach;
 mod util;
@@ -178,6 +179,7 @@ pub use tile_work::{
     type_as_outlines, type_beside_text,
 };
 pub use trap::TRAP;
+pub use type_combine::{combined_type_outline, combined_type_pieces};
 pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
     ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach,

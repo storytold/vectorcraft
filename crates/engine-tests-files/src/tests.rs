@@ -98,6 +98,7 @@ mod typearea;
 pub(super) mod typeclip;
 mod typeglyphbounds;
 mod typepath;
+mod typepathfinder;
 mod typescale;
 mod typeundo;
 mod unresolved_fonts;
