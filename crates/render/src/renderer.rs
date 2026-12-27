@@ -5,7 +5,7 @@ use super::blobs::{
 use super::clock::now;
 use super::frame::{
     ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PlacedSlice, PtrMap,
-    SliceEntry, Slices, StrokeEntry,
+    SliceEntry, Slices, SnappedClipEntry, StrokeEntry,
 };
 use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pixels};
 use super::node_checks::{
@@ -133,6 +133,8 @@ impl Renderer {
             text_ids: PtrMap::default(),
             text_fonts: 0,
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
+            snapped_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
+            letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
             geom: PtrMap::default(),
             outline_plain: PtrMap::default(),
@@ -817,6 +819,8 @@ impl Renderer {
         self.char_strokes.sweep(g);
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
+        self.snapped_clips.sweep(g);
+        self.letters_grids.sweep(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.

@@ -68,8 +68,8 @@ pub struct ShapeSource {
     pub stroke: bool,
 }
 
-/// How the images that Transform effects place are counted for an object in evaluated art
-/// ([`NodeExtras::image_marks`]).
+/// How the images that Transform effects place are counted and blended for an object in evaluated
+/// art ([`NodeExtras::image_marks`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageMarks {
     /// How often the placed images around the object draw it: at least 1.
@@ -88,11 +88,14 @@ pub struct ImageMarks {
     /// The raster effects of the object are those of its one stroke: Feather, Inner Glow and Rasterize
     /// with Create Clipping Mask cut to the outline of what the stroke paints, not to the path.
     pub cuts_to_stroke: bool,
+    /// The blend mode that the pixels of the object's raster effects are drawn with: that of the fill
+    /// or stroke the object is made of. Its shadows and glows are drawn with their own.
+    pub blend: vectorcraft_color::BlendMode,
 }
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false }
+        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false, blend: Default::default() }
     }
 }
 

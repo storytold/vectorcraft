@@ -12527,9 +12527,11 @@ holds inline graphics, those effects are drawn and exported only when the type h
 of its own.
 A raster effect on one of type's own fills or strokes, such as Drop Shadow, is drawn around the whole outline that the
 fill or stroke paints, as on a path, and keeps the fill's or stroke's place above or below the characters. Expand
-Appearance keeps that place too. On a zero-width stroke of type, an effect that paints without input, such as
-Rasterize with a white background, does not have the type drawn as its outlines, so type that is drawn live leaves it
-out. On a zero-width stroke of a path it is drawn.
+Appearance keeps that place too. A stroke with a weight of 0 draws nothing itself. When it is visible and has a paint
+other than None, a Rasterize on it with a white background and without Create Clipping Mask still draws, and so does an
+SVG filter that can be read and that creates pixels without painted input, such as a flood or turbulence. A filter that
+only blurs what it is given shows nothing when no effect before it draws. This applies to a path, to type and to the
+frame of area type, also when that object is a clipping path.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
 effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
@@ -14611,7 +14613,14 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When the copies of a live object carry raster effects, listed before the
+glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or
+a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
+art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
+stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
+fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
+result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). When a Transform effect moves the image
+of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
+strokes, or a shadow or glow beside that image. When the copies of a live object carry raster effects, listed before the
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
@@ -26146,9 +26155,10 @@ an export at its resolution):
 - `strong` draws a pixel the type covers by a share c at `2c`, at most 1, so the type looks heavier.
 
 The opacity of the type's paints stays as it is inside the characters. Type is drawn as Sharp draws it when it holds
-inline graphics or color glyphs (bitmap or COLR), when its own fills or strokes in the Appearance panel include a brush
-stroke, a raster effect or a blend mode other than Normal, when it overprints while Overprint Preview is on, and on the
-canvas while it shows a substitution highlight.
+inline graphics or color glyphs (bitmap or COLR), when a visible fill or stroke of its own in the Appearance panel has a
+brush or a blend mode other than Normal, when one that draws has a visible raster effect (a stroke of no weight draws
+only through an effect that needs no painted input, such as Rasterize with a white background and Create Clipping Mask
+off), when it overprints while Overprint Preview is on, and on the canvas while it shows a substitution highlight.
 With Preferences › General › Anti-aliased Artwork off, the canvas draws all its art with hard edges, type included, and
 so does an export whose own Anti-aliasing option is None. SVG, PDF and EPS export draw the type unchanged. The native
 document such a file carries (an EPS VectorCraft wrote, or an SVG or PDF saved with Preserve Editing) keeps each frame's

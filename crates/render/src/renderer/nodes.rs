@@ -1,19 +1,23 @@
 use std::borrow::Cow;
 
+use craft_geom::PathData;
+use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
 use super::{
-    Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
-    Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx, effects, fx, group,
-    holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image, polygon_length, rects_overlap,
-    shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    Affine, AntiAlias, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink,
+    MAX_GUIDE_DASHES, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
+    blend_mode, brush_fx, effects, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image,
+    polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
+use crate::frame::{ArtInTypeGrid, InlineSizes, MemberGrids, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
 use crate::node_checks::{
     holds_brushed_stroke, holds_inline_graphic, holds_measured_three_d, holds_type_path_three_d, measures_symbol_art, measures_three_d,
 };
 use crate::placed_document::{InMode, LayerMode, enter_layer};
+use crate::text_geom::snapped_outline;
 use crate::{AppearanceItem, FlatLayerBounds, MemberBox, WideLayerBoxes};
 
 // The shortcut pays for a second, contiguous copy of the boxes only in large layers, and
@@ -35,6 +39,52 @@ const REACHES_KEPT: usize = 4;
 fn near_view(f: &Frame, b: Rect, reach: f64) -> bool {
     let pad = f.px * reach.max(2.0);
     rects_overlap(b.inflate(pad, pad), f.visible)
+}
+
+/// `art` with its live type, at any depth of its groups and layers, as the glyph outlines that a
+/// drawing with the view and edge smoothing `grid` fills when it puts type on whole pixels
+/// ([`text_snap`]). `None` when no glyph of it moves. Of a clip group, only the clipping path changes,
+/// whether it is shown or hidden, since that is what the group clips to. The inline graphics of the
+/// type have their bounds resolved, as they need not be in `source`, the art that is drawn. A member in
+/// `grids` takes its view and edge smoothing from there, also one that its own Rasterize effect draws.
+fn with_snapped_type(art: &Node, source: &Node, grid: (Affine, AntiAlias), grids: &MemberGrids) -> Option<Node> {
+    if let NodeKind::Text(t) = &art.kind {
+        let outline = snapped_outline(t, text_snap(grid, t)?)?;
+        let mut glyphs = Node::path(art.id, PathData::from_bezpath(&outline), Appearance::default());
+        glyphs.visible = art.visible;
+        return Some(glyphs);
+    }
+    let mut snapped: Option<Node> = None;
+    for ((i, c), (_, drawn)) in shaping_members(art).zip(shaping_members(source)) {
+        let own = grids.get(&art_in_type_grid(drawn, grid.0)).copied();
+        if (own.is_some() || effects::draws_type_live(c))
+            && let Some(member) = with_snapped_type(c, drawn, own.unwrap_or(grid), grids)
+            && let Some(slot) = snapped.get_or_insert_with(|| art.clone()).children_mut().and_then(|members| members.get_mut(i))
+        {
+            *slot = Arc::new(member);
+        }
+    }
+    snapped
+}
+
+/// The members of group or layer `n` whose type shapes the outline of `n`, with their places in it:
+/// the shown ones, and of a clip group the clipping path alone, shown or hidden. None for any other
+/// object.
+fn shaping_members(n: &Node) -> impl Iterator<Item = (usize, &Arc<Node>)> {
+    let members = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => &children[..],
+        _ => &[],
+    };
+    let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
+    // The clipping path can lie between the members it clips.
+    let (at, shown) = if clips { (vectorcraft_doc::clipping_path_in(members).unwrap_or(0), 1) } else { (0, usize::MAX) };
+    members.iter().enumerate().skip(at).take(shown).filter(move |(_, c)| clips || c.visible)
+}
+
+/// `a` with the inline graphics of its type, which are `inlines`, resolved from `doc`
+/// ([`Document::inline_resolved_art`]). `None` when it holds none or their bounds are current.
+fn resolved_art(doc: &Document, a: &Arc<Node>, inlines: &InlineSizes) -> Option<Arc<Node>> {
+    if inlines.is_empty() { None } else { doc.inline_resolved_art(a) }
 }
 
 /// How many output pixels past its bounds the widened strokes of an object smaller than a quarter
@@ -467,8 +517,9 @@ impl Renderer {
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type are
-    /// dropped when the fonts have changed ([`crate::fx::rasterize_stage`]), and those of the images of
+    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type
+    /// ([`crate::fx::rasterize_stage`]) and the regions that clipping paths of type clip to
+    /// ([`Self::clip_of`]) are dropped when the fonts have changed, and the places of the images of
     /// symbol instances in both cases.
     pub(crate) fn check_reads_and_fonts(&mut self) {
         let reads = vectorcraft_doc::placed_document::reads_revision();
@@ -491,6 +542,9 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
+            // The region that a clipping path of type clips to is the outlines of its glyphs.
+            self.clips.retain(|(node, _, _, text, _)| !text && !crate::holds_placed_document(node) && !holds_instance(node));
+            self.snapped_clips.clear();
             // The places of the Rasterize image of type follow the outlines of its glyphs, and symbol
             // art can hold type.
             self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !holds_instance(&e.0));
@@ -592,6 +646,8 @@ impl Renderer {
         self.fx_reach.clear();
         self.fx_arts.clear();
         self.clips.clear();
+        self.snapped_clips.clear();
+        self.letters_grids.clear();
         self.clip_paints.clear();
         self.shadows.clear();
         self.pixel_fx.clear();
@@ -644,25 +700,133 @@ impl Renderer {
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
             self.clips.retain(|(node, ..)| !holds_plugin_effect(node));
+            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_plugin_effect(&n)));
+            self.letters_grids.retain(|(node, _)| node.upgrade().is_some_and(|n| !holds_plugin_effect(&n)));
         }
     }
 
-    /// Cached region a clip group's clipping path `a` clips to ([`effects::clip_outline`]):
-    /// outlining text and uniting shapes is too slow to repeat every frame.
-    pub(crate) fn clip_of(&mut self, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+    /// The region that the clipping path `a` of a clip group clips to in frame `f`: its type clips
+    /// where the frame draws it.
+    fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+        self.clip_on_grid(f.doc, a, (f.opts.anti_alias == AntiAlias::Type).then_some((f.view, AntiAlias::Type)))
+    }
+
+    /// Cached region a clip group's clipping path `a` of `doc` clips to ([`effects::clip_outline`]):
+    /// outlining text and uniting shapes is too slow to repeat every frame. Type is laid out around
+    /// the art that its inline graphics have in `doc`, as it is drawn
+    /// ([`Document::inline_resolved`]).
+    pub(crate) fn clip_of(&mut self, doc: &Document, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+        self.clip_on_grid(doc, a, None)
+    }
+
+    /// The kept region of a clipping path or of art that effects are drawn around. If `grid` is set,
+    /// live type clips where a drawing with that view and edge smoothing puts its glyphs
+    /// ([`Self::drawn_clip_of`]).
+    pub(crate) fn clip_on_grid(&mut self, doc: &Document, a: &Arc<Node>, grid: Option<(Affine, AntiAlias)>) -> Option<Arc<(BezPath, FillRule)>> {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
+        if let Some((node, region, fallback, text, inlines)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
+        {
+            if let Some(grid) = grid
+                && *text
+            {
+                return self.drawn_clip_of(doc, a, grid);
+            }
+            if inlines.hold_in(doc) {
+                if *fallback {
+                    effects::stroke::note_lobe_fallback();
+                }
+                return region.clone();
+            }
+        }
+        let text = crate::holds_type(a);
+        if let Some(grid) = grid
+            && text
+        {
+            return self.drawn_clip_of(doc, a, grid);
+        }
+        let inlines = InlineSizes::of(doc, a);
+        let art = resolved_art(doc, a, &inlines);
+        let art = art.as_deref().unwrap_or(a);
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline_for_output(art).map(Arc::new));
+        let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0)) + inlines.bytes();
+        self.clips.insert(key, (a.clone(), region.clone(), fallback, text, inlines), bytes, self.stamp);
+        region
+    }
+
+    /// [`Self::clip_of`] for art `a` with type, drawn with the view and edge smoothing `grid`: its live
+    /// type clips where that drawing puts the glyphs, on whole pixels with [`AntiAlias::Type`], also in
+    /// members that rasters or Rasterize images of their own draw on other pixels
+    /// ([`Self::keep_letters_grid`]).
+    fn drawn_clip_of(&mut self, doc: &Document, a: &Arc<Node>, grid: (Affine, AntiAlias)) -> Option<Arc<(BezPath, FillRule)>> {
+        let mut grids = MemberGrids::default();
+        self.find_member_grids(a, grid.0, &mut grids);
+        if grid.1 != AntiAlias::Type && !grids.values().any(|(_, anti_alias)| *anti_alias == AntiAlias::Type) {
+            return self.clip_of(doc, a);
+        }
+        let key = art_in_view(a, grid.0);
+        if let Some((node, region, fallback, inlines, anti_alias, drawn)) = self.snapped_clips.get(&key, self.stamp)
+            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
+            && inlines.hold_in(doc)
+            && *anti_alias == grid.1
+            && *drawn == grids
         {
             if *fallback {
                 effects::stroke::note_lobe_fallback();
             }
             return region.clone();
         }
-        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline_for_output(a).map(Arc::new));
-        let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
-        self.clips.insert(key, (a.clone(), region.clone(), fallback), bytes, self.stamp);
+        let inlines = InlineSizes::of(doc, a);
+        let art = resolved_art(doc, a, &inlines);
+        let art = art.as_deref().unwrap_or(a);
+        let snapped = effects::draws_type_live(art).then(|| with_snapped_type(art, a, grid, &grids)).flatten();
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| match &snapped {
+            Some(snapped) => effects::clip_outline_for_output(snapped).map(Arc::new),
+            None => self.clip_of(doc, a),
+        });
+        let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
+        let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
+        let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
+        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, grid.1, grids), bytes, self.stamp);
         region
+    }
+
+    /// Keeps the view and edge smoothing `drawn` that the last raster of `a` drew its type with while
+    /// `a` was drawn with those in `frame`, for the effects of the groups around it
+    /// ([`Self::drawn_clip_of`]). The lookup uses the linear coefficients and fractional translation
+    /// of `frame`'s view, so a cropped offscreen with a whole-pixel offset shares the enclosing view's
+    /// key. Nothing is kept when the two grids are the same and `a` has no Rasterize effect. When neither
+    /// puts type on whole pixels, `drawn` is kept only beside other grids, as one of them can be that of
+    /// a member of `a`.
+    pub(crate) fn keep_letters_grid(&mut self, a: &Arc<Node>, frame: (Affine, AntiAlias), drawn: Option<(Affine, AntiAlias)>) {
+        let key = art_in_type_grid(a, frame.0);
+        let snaps = |grid: &(Affine, AntiAlias)| grid.1 == AntiAlias::Type || frame.1 == AntiAlias::Type || !self.letters_grids.is_empty();
+        match drawn.filter(|grid| (*grid != frame || !effects::draws_type_live(a)) && snaps(grid)) {
+            Some(grid) if crate::holds_type(a) => {
+                let bytes = size_of_val(&key) + size_of::<(std::sync::Weak<Node>, (Affine, AntiAlias), Node)>();
+                self.letters_grids.insert(key, (Arc::downgrade(a), grid), bytes, self.stamp);
+            }
+            _ => self.letters_grids.remove(&key),
+        }
+    }
+
+    /// Adds to `grids` those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth,
+    /// while `n` was drawn through `view`.
+    fn find_member_grids(&mut self, n: &Node, view: Affine, grids: &mut MemberGrids) {
+        if self.letters_grids.is_empty() {
+            return;
+        }
+        for (_, c) in shaping_members(n) {
+            let mut inner = view;
+            if !c.appearance.effects.is_empty() && !effects::outlines_type(c) {
+                let key = art_in_type_grid(c, view);
+                if let Some((_, grid)) = self.letters_grids.get(&key, self.stamp) {
+                    grids.insert(key, *grid);
+                    inner = grid.0;
+                }
+            }
+            self.find_member_grids(c, inner, grids);
+        }
     }
 
     /// Cached background, fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
@@ -793,7 +957,7 @@ impl Renderer {
             && let NodeKind::Image(im) = &a.kind
             && !a.is_distorted_image()
             && white_shape_mask(m)
-            && let Some(region) = self.clip_of(&m.art)
+            && let Some(region) = self.clip_of(f.doc, &m.art)
             && shape_masked_image(a, im, &region.0)
         {
             effects::stroke::note_baked_lobe_fallback(a);
@@ -836,7 +1000,7 @@ impl Renderer {
         // A piece of a mesh-warped image that isn't painted straight into its mask's shape, as those
         // at the image's edge aren't: only the pixels under the shape show.
         let piece = matches!(a.kind, NodeKind::Image(_)) && a.extras().warp_piece && only_pixels(a) && white_shape_mask(m);
-        let clip = if piece { self.clip_of(&m.art) } else { None };
+        let clip = if piece { self.clip_of(f.doc, &m.art) } else { None };
         self.group(ctx, &frame, Composite { mask: Some(group::Mask::Scale(mask)), blend, blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             r.piece_clip = clip.as_ref().map(|region| region.0.clone());
             if force {
@@ -1171,7 +1335,7 @@ impl Renderer {
                 if self.outline_type {
                     let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
                     // A mask without a clipping outline hides all glyph layers.
-                    let Some(region) = self.clip_of(clip) else { return };
+                    let Some(region) = self.frame_clip_of(f, clip) else { return };
                     self.outline_type = false;
                     self.draw_outline_member(ctx, f, clip);
                     self.outline_type = true;
@@ -1214,7 +1378,7 @@ impl Renderer {
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
                 // path's fill paints behind the clipped art and its stroke over it, unclipped.
                 if let Some((clip, rest)) = split_clip(children)
-                    && let Some(region) = self.clip_of(clip)
+                    && let Some(region) = self.frame_clip_of(f, clip)
                 {
                     let outer_piece = std::mem::replace(&mut self.in_warp_piece, n.extras().warp_piece);
                     // An image inside its own frame painted straight into the clipping path, without

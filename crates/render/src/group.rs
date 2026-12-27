@@ -559,7 +559,7 @@ impl Renderer {
         // overlap it, at full coverage whatever the image's own alpha there. One whose opacity and
         // mask define its knockout shape is erased as it is painted.
         if shape && let Some(outline) = c.knocked_out_outline() {
-            if let Some(region) = self.clip_of(outline) {
+            if let Some(region) = self.clip_of(f.doc, outline) {
                 ctx.set_transform(f.view);
                 ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
                 ctx.set_fill_rule(fill_rule(region.1));

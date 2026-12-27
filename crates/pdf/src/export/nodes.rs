@@ -227,6 +227,11 @@ pub(super) fn placed_off(to_page: Affine) -> f64 {
     if off >= 1.0 { off } else { 0.0 }
 }
 
+/// Whether what `m` measures is on `page`, or less than a point off it.
+fn on_page(m: &Measured, page: Rect) -> bool {
+    m.bounds.is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page))
+}
+
 /// Whether `b` is a box with an area.
 fn has_area(b: Rect) -> bool {
     b.x0 < b.x1 && b.y0 < b.y1
@@ -437,13 +442,25 @@ impl Exporter<'_> {
     /// clipping path they are in, as its lowest element.
     #[inline(never)]
     fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
-        let on_page = |m: &Measured| m.bounds.is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page));
-        let mut elements: Vec<(&Node, Measured)> =
-            Node::knockout_elements(children).into_iter().map(|c| (&**c, self.measure(c))).filter(|(_, m)| on_page(m)).collect();
+        let (elements, off_page): (Vec<(&Node, Measured)>, Vec<_>) =
+            Node::knockout_elements(children).into_iter().map(|c| (&**c, self.measure(c))).partition(|(_, m)| on_page(m, page));
+        // The PDF layers off the page are written for their content. They paint nothing on the page, so
+        // they are no elements of the group and count toward none of its limits.
+        for (c, m) in off_page.iter().filter(|(c, _)| self.carries_layers(c)).collect::<Vec<_>>() {
+            self.measured_node(s, c, page, false, Some(m));
+        }
+        self.knockout_on_page(s, elements, page, isolated, fill);
+    }
+
+    /// Draw the `elements` of a knockout group that are on the page ([`Self::knockout_children`]), over
+    /// `fill`.
+    #[inline(never)]
+    fn knockout_on_page(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+        let mut elements: Vec<(&Node, Measured)> = elements;
         let pieces = !elements.is_empty() && elements.iter().all(|(c, _)| c.knockout_outline().is_some());
         let mut fill = fill.filter(|f| f.node.visible);
         if !pieces {
-            let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m));
+            let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m, page));
             match lowest {
                 Some(element) => elements.insert(0, element),
                 None => fill = None,
@@ -501,7 +518,9 @@ impl Exporter<'_> {
                 self.warnings.extend(made.into_iter().filter(|w| w != KNOCKOUT_BRUSHES && w != KNOCKOUT_SHAPES));
                 self.warn(KNOCKOUT_FILL);
                 self.clip_fill(s, fill, page, None);
-                self.knockout_children(s, children, page, isolated, None);
+                // The fill is the lowest element.
+                elements.remove(0);
+                self.knockout_on_page(s, elements, page, isolated, None);
                 return;
             }
         }
@@ -1291,6 +1310,14 @@ impl Exporter<'_> {
                 && !self.draws_something(n))
     }
 
+    /// Is `n` written as a PDF layer, or is it a clip group with a member that is? A layer is written
+    /// also where the page shows none of it, so that it has its content. A clip group's clipping path
+    /// clips the layers in it where they are used.
+    fn carries_layers(&self, n: &Node) -> bool {
+        let written = |n: &Node| self.layer_index.contains_key(&address(n));
+        self.layers && (written(n) || matches!(&n.kind, NodeKind::Group { children, clip: true } if children.iter().any(|c| written(c))))
+    }
+
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
         if self.layers
@@ -1314,7 +1341,7 @@ impl Exporter<'_> {
         let own = (measured.is_none() && !(force && n.is_container())).then(|| self.measure(n));
         let measured = measured.or(own.as_ref());
         match measured.map(|m| m.bounds) {
-            Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) => return,
+            Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) && !self.carries_layers(n) => return,
             Some(None) if !n.is_container() => return,
             Some(Some(b)) if self.in_gap(s, b, page) && !self.brushed(n) => {
                 self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));

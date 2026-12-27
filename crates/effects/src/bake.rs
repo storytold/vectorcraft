@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
-use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
@@ -37,6 +37,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, K
 
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
+use crate::member_images::{placing_images, without_places};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
     outline_nested_text_in, paint_type_clip, reshape_leaves_carrying,
@@ -486,8 +487,8 @@ pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without
 /// Warning when baking left out the geometry and Pathfinder effects of a group or layer around a
 /// distorted Repeater ([`group_effects_left_out`]) and no writer finds that Repeater live, as when
 /// flattening has drawn it.
-pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer with a fill or stroke of its own can be missing, and \
-     such a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects";
+pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer can be missing, and a compound shape can be a group \
+     of its objects, because the distorted Repeaters in it generate too many objects";
 
 /// Warning when baking left a blend of compound shapes to be blended from its baked keys
 /// ([`blend_steps_left_out`]).
@@ -498,7 +499,8 @@ pub const BLEND_STEPS_LEFT_OUT: &str = "the steps of a blend between compound sh
 /// their own, or as a plain group in the case of a compound shape, because the distorted Repeaters in
 /// them did not fit in what one export may generate. An export compares the count before and after
 /// it bakes ([`GROUP_EFFECTS_LEFT_OUT`]). Hidden ones are not counted, and neither is one without a
-/// fill or stroke of its own, which keeps its effects.
+/// fill or stroke of its own, which keeps its effects. A group or layer that
+/// [`drawn_container_before_raster`] refuses is counted too: the images of its members miss its effects.
 pub fn group_effects_left_out() -> u64 {
     GROUP_EFFECTS_LOST.with(std::cell::Cell::get)
 }
@@ -2267,9 +2269,7 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     if baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return None;
     }
-    // The raster pass evaluates this type's geometry together with its raster effects.
-    let deferred = RASTERIZING_TYPE.with(|f| f.borrow().as_ref().is_some_and(|f| type_rows_need_frame(n) && f(n)));
-    let mut out = if deferred { None } else { bake_object(d, n) };
+    let mut out = bake_object(d, n);
     if let Some(out) = &mut out {
         out.set_clipping_path(n.is_clipping_path());
         keep_intertwine_areas(out, n);
@@ -2288,27 +2288,14 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     Some(out)
 }
 
-/// Whether rasterizing type's appearance rows needs the painted frame as their backdrop.
-pub fn type_rows_need_frame(n: &Node) -> bool {
-    crate::has_type_row_raster(n)
-        && crate::has_painted_type_frame(n)
-        && !crate::below_only_from(n, crate::over_art_without_frame(n))
-        && n.appearance.items.iter().any(|i| {
-            paints(i) && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
-        })
-}
-
 /// Type `n` as a group of its painted frame or path and its characters
-/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` when the rows need the
-/// frame in the raster image, or when a 3D effect of `n` or of its fills and strokes builds art.
-/// A 3D effect builds art from the frame and the characters together, and the Pathfinder effects
-/// of `n` combine its faces. When there are no faces, the group leaves those Pathfinder effects out.
-/// The solid is checked apart from the build that draws it and from the room for its copies
+/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` also when a 3D effect of
+/// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
+/// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
+/// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
+/// out, apart from the build that draws it and from the room for its copies
 /// ([`vectorcraft_doc::live::with_copy_room`]).
-pub fn separate_type_path(doc: &Document, n: &Node, rasterizing: bool) -> Option<Node> {
-    if rasterizing && type_rows_need_frame(n) {
-        return None;
-    }
+pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
     if vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some() {
         return None;
     }
@@ -2513,7 +2500,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        && let Some(group) = separate_type_path(d, n, false)
+        && let Some(group) = separate_type_path(d, n)
     {
         // The frame keeps a 3D effect that is only its own past the effects around the type.
         FACES.set(faces && own_three_d);
@@ -2690,7 +2677,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
     // Transform effects only move stays type). The new pieces (results, outlines, copies, the
     // fills' and strokes' art) get ids of their own.
-    match evaluated_container(d, n) {
+    match evaluated_container(d, n, false) {
         Ok(Some(m)) => return Some(bake_pieces(d, m)),
         Ok(None) => {}
         Err(RepeaterRefused) => {
@@ -2781,24 +2768,78 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
 /// ([`container_keeping_type`], [`evaluate_container`]). Its geometry and Pathfinder effects take the
 /// distorted Repeaters in it into that art, so these are charged ([`with_repeaters_charged`]). Fills
 /// and strokes of its own alone leave them live: the copies made to measure what those paint
-/// ([`crate::group::member_shapes`]) are not charged.
-fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterRefused> {
+/// ([`crate::group::member_shapes`]) are not charged. With `placing`, the images of the members are
+/// placed as on the canvas ([`crate::drawn_container`]).
+fn evaluated_container(d: &Document, n: &Node, placing: bool) -> Result<Option<Node>, RepeaterRefused> {
+    let evaluated = |evaluate: &dyn Fn() -> Option<Node>| if placing { placing_images(evaluate) } else { evaluate() };
     let keeping_type = || {
-        // Without type that stays type, [`evaluate_container`] makes the copies again.
-        let (art, incomplete) = crate::trial_effects(|| vectorcraft_doc::live::dropping_unused_copies(|| container_keeping_type(d, n)));
-        if incomplete && art.is_some() {
-            crate::note_incomplete_effect();
-        }
-        art
+        evaluated(&|| {
+            // Without type that stays type, [`evaluate_container`] makes the copies again.
+            let (art, incomplete) = crate::trial_effects(|| vectorcraft_doc::live::dropping_unused_copies(|| container_keeping_type(d, n)));
+            if incomplete && art.is_some() {
+                crate::note_incomplete_effect();
+            }
+            art
+        })
     };
+    let whole = || evaluated(&|| evaluate_container(Some(d), n));
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if !container || !(has_pathfinder(n) || has_geometry(&n.appearance.effects)) {
-        return Ok(keeping_type().or_else(|| evaluate_container(Some(d), n)));
+        return Ok(keeping_type().or_else(whole));
     }
     if let Some(art) = with_repeaters_charged(d, n, None, keeping_type)? {
         return Ok(Some(art));
     }
-    with_repeaters_charged(d, n, None, || evaluate_container(Some(d), n))
+    with_repeaters_charged(d, n, None, whole)
+}
+
+/// Group or layer `n` of `d`, whose own geometry or Pathfinder effects, fills or strokes draw its members,
+/// as [`bake_document`] evaluates it, but with the images that its members' Transform effects move
+/// ([`crate::rasterize_stage`]) placed as on the canvas ([`crate::drawn_container`]): the paths they are
+/// made of, with those effects still on them. The members keep the ids they have on the canvas, so
+/// several can share one. One with Crop Marks is the group of `n` without them and the marks. `None` for
+/// any other object ([`draws_members`]), and when its distorted Repeaters don't fit in what the groups and
+/// layers of one export may generate here ([`evaluating_before_raster`]); the bake then evaluates it.
+pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
+    if !draws_members(n) || vectorcraft_doc::cancel::is_cancelled() {
+        return None;
+    }
+    if has_crop_marks(n) {
+        return crop_marks_art(Some(d), n);
+    }
+    let _place = AtPlace::enter(n);
+    let counting = COUNTING.replace(true);
+    // The work done for a refused group stays charged, which bounds the work for all of them.
+    let evaluated = || match evaluated_container(d, n, true) {
+        Ok(art) => art,
+        Err(RepeaterRefused) => {
+            GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + 1));
+            None
+        }
+    };
+    let art = baked_with_lobes(|| crate::drawing_three_d_members(false, evaluated));
+    COUNTING.set(counting);
+    art
+}
+
+/// Is `n` a group or layer whose own geometry or Pathfinder effects, fills or strokes draw its members,
+/// without a 3D effect or Vector Halftone, which make art of another kind of them?
+pub fn draws_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && (has_pathfinder(n) || has_own_paint(n) || has_geometry(&n.appearance.effects))
+        && !(crate::has_solid(n) || crate::has_revolve(n) || crate::addons::halftone::has_halftone(n))
+}
+
+/// Run `f`, which evaluates groups and layers of one document with [`drawn_container_before_raster`]
+/// before an export bakes it: the distorted Repeaters in all of them share what one bake may generate, and
+/// so does the nested symbol art. What art that draws nothing takes there leaves the bake its own.
+pub fn evaluating_before_raster<T>(f: impl FnOnce() -> T) -> T {
+    let _budget = RepeaterBudget::enter();
+    let before = nested_counts();
+    restore_nested((0, 0));
+    let out = f();
+    restore_nested(before);
+    out
 }
 
 /// Group, layer or live object `n`, whose distorted Repeaters do not fit in what the export may
@@ -2984,6 +3025,19 @@ fn identified(mut part: Node, name: Option<String>) -> Node {
     group.extras_mut().attrs = attrs;
     group.extras_mut().slice = slice;
     group
+}
+
+/// When `knocked_out` is true, preserve how a neutral clip group `n` draws after separation
+/// ([`crate::expand_clipping`]): the outer group `apart` keeps the clipping path's strokes and
+/// clipped art together as one element, and its inner clip group knocks out its members.
+pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
+    if n.knockout != Knockout::Neutral || apart.clips() || !knocked_out {
+        return;
+    }
+    apart.knockout = Knockout::Off;
+    if let Some(inner) = apart.children_mut().into_iter().flatten().find(|c| c.id == n.id && c.clips()) {
+        Arc::make_mut(inner).knockout = Knockout::On;
+    }
 }
 
 /// Do the groups and layers around `n` in `d`, or the page, make it an element of a knockout group?
@@ -3442,11 +3496,12 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
         let keeps_type = crate::reshape::KeepsType::enter();
-        let mut m = crate::reshape::evaluated(Some(d), n);
+        // Live objects and type place no images ([`crate::drawn_container`]).
+        let mut m = without_places(|| crate::reshape::evaluated(Some(d), n));
         drop(keeps_type);
         crate::group::drop_shaper_sources(&mut m);
         let mut kept = false;
-        keep(d, &mut m, &moves, false, &mut kept);
+        without_places(|| keep(d, &mut m, &moves, false, &mut kept));
         if !kept {
             // [`evaluate_container`] draws the instances in the live objects of `n` again.
             restore_nested(before);
@@ -3591,11 +3646,10 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// copy stroked by that stroke alone (its weight, caps, joins, dashes, arrowheads, alignment and
 /// width profile stay stroke attributes, which Object → Expand or Outline Stroke outline later,
 /// #3089), or for a brushed stroke the brush art `stroke_art` makes of it; each with its fill's or
-/// stroke's opacity and blend mode as its own (they stay on a fill or stroke that casts shadows or
-/// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
-/// transparency, opacity mask and remaining (raster) effects. A single piece
-/// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// stroke's opacity and blend mode placed by [`hoist_transparency`], in paint order, as the members
+/// of a group that keeps `n`'s id, name, transparency, opacity mask and remaining raster effects.
+/// A single piece without transparency or effects of its own takes `n`'s place itself. Hidden fills,
+/// strokes and effects are dropped, and so are Pathfinder effects, which do nothing on a path.
 /// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::vector_bevel_art(d, n) {
@@ -3630,24 +3684,40 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
     Some(m)
 }
 
+/// Does the object that [`expand_leaf`] makes of fill or stroke `item` alone take its blend mode? Not
+/// for one drawn as overprinting, with a white Rasterize or an SVG filter, or whose raster effects all
+/// paint below it.
+pub fn hoists_blend(item: &AppearanceItem) -> bool {
+    let fx = crate::raster_effects(item.effects());
+    let paints_without_input = fx.iter().any(|f| match f {
+        crate::RasterFx::Rasterize(r) => r.white,
+        crate::RasterFx::Pixel(crate::PixelFx::Svg(_)) => true,
+        _ => false,
+    });
+    !item.darkened() && !paints_without_input && (fx.is_empty() || !fx.iter().all(crate::RasterFx::is_below))
+}
+
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
-/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object. They stay on one
+/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it, so
+/// its shadows and outer glows can show through its paint. A white Rasterize or an SVG filter also
+/// keeps them on the row, where they apply to the paint supplied to the effect. They stay on one
 /// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
+/// The opacity also stays on one with other raster effects than a blur or Feather.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
-        && !item.darkened()
+        && hoists_blend(item)
     {
         let fx = crate::raster_effects(item.effects());
-        if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
-            return p;
-        }
         let (opacity, blend) = match item {
             AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
             AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
         };
-        p.opacity = std::mem::replace(opacity, 1.0);
+        // Other effects can paint more than the fill or stroke, such as the white of a Rasterize,
+        // which its opacity does not fade.
+        if fx.iter().all(|fx| matches!(fx, crate::RasterFx::GaussianBlur { .. } | crate::RasterFx::Feather { .. })) {
+            p.opacity = std::mem::replace(opacity, 1.0);
+        }
         p.blend = std::mem::take(blend);
     }
     p
@@ -3719,7 +3789,7 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
 /// complex to outline completely is reported as that evaluation's failure.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)))), false).ok().flatten()
+    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st))))).ok().flatten()
 }
 
 /// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
@@ -3730,13 +3800,13 @@ pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> O
         let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
         Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
     };
-    bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
+    bake_appearance_as(doc, n, Some(outline)).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
     let outline: OutlineStroke = |path, rule, st| crate::geometry::try_live_outline_region(path, rule, st).map(Some);
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(outline), false))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(outline)))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -3746,13 +3816,7 @@ pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<No
 /// at its own weight, as `.ai` files draw the strokes of type in an envelope (#6644). `None` when
 /// it has no geometry effect, so bending first changes nothing.
 pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None, false).ok().flatten()
-}
-
-/// [`bake_type_appearance`] that also keeps each stroke of no weight whose effects can draw
-/// ([`crate::draws_effects`]), on a piece of its own.
-pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None, true).ok().flatten()
+    bake_appearance_as(doc, n, None).ok().flatten()
 }
 
 /// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
@@ -3812,12 +3876,11 @@ fn is_plain_compound_shape(n: &Node) -> bool {
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<PathData>, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
-/// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
 /// `Ok(None)` as well when the placement work limit refuses the art, and for a path whose only paint
 /// is a stroke that `outline` keeps and that has no geometry effect: it is its own art already. When a
 /// limit leaves out flat art that a 3D effect would make a solid of ([`crate::reshape::flat_art_drawn`])
 /// and the rest gives no solid, the art without it.
-fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<Option<Node>, TooComplex> {
+fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::{generation_refusals, reserve_placement_work};
 
     if !reserve_placement_work(|| 0) {
@@ -3858,7 +3921,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         if object.is_some() {
             crate::reshape::mark_source(&mut m, object, false);
         }
-        bake_appearance_pieces(doc, &mut m, outline, weightless)?;
+        bake_appearance_pieces(doc, &mut m, outline)?;
         return Ok(reserve_placement_work(|| 0).then_some(m));
     }
     let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
@@ -3866,8 +3929,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !geometric && !n.appearance.items.iter().any(outlined) {
         return Ok(None);
     }
-    let kept = |i: &AppearanceItem| makes_piece(i) || (weightless && crate::draws_effects(n, i) && !item_effects(i).is_empty());
-    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| kept(item)).count().saturating_add(1)) {
+    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| makes_piece(item)).count().saturating_add(1)) {
         return Ok(None);
     }
     let Some((g, rule, ctx, mut m)) = leaf_base(n) else { return Ok(None) };
@@ -3887,7 +3949,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         made
     };
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| kept(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it, ctx.seed);
         let made = match (&it, outline) {
@@ -3975,9 +4037,9 @@ fn bake_gradient_stroke(
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 /// On error, members baked before the error stay baked. The caller drops `n`.
-fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<(), TooComplex> {
+fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if let Some(m) = bake_appearance_as(doc, n, outline, weightless)? {
+        if let Some(m) = bake_appearance_as(doc, n, outline)? {
             *n = m;
         }
         return Ok(());
@@ -3986,7 +4048,7 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
         if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
             break;
         }
-        bake_appearance_pieces(doc, Arc::make_mut(c), outline, weightless)?;
+        bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
     }
     Ok(())
 }
@@ -3996,32 +4058,6 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
 /// there is nothing to do (export it as is).
 pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
-}
-
-type RasterizingType = Box<dyn Fn(&Node) -> bool>;
-
-thread_local! {
-    static RASTERIZING_TYPE: std::cell::RefCell<Option<RasterizingType>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Bake geometry before flattening raster effects, deferring type that needs its painted frame
-/// when `rasterizing` selects it for an image.
-pub fn bake_document_before_raster(doc: &Document, rasterizing: impl Fn(&Node) -> bool + 'static) -> Option<Document> {
-    before_raster(rasterizing, || bake_document(doc))
-}
-
-/// Run `bake`, which bakes art whose raster effects are flattened next, as
-/// [`bake_document_before_raster`] does a document.
-pub fn before_raster<T>(rasterizing: impl Fn(&Node) -> bool + 'static, bake: impl FnOnce() -> T) -> T {
-    struct RestoreRasterizingType(Option<RasterizingType>);
-    impl Drop for RestoreRasterizingType {
-        fn drop(&mut self) {
-            RASTERIZING_TYPE.with(|f| drop(f.replace(self.0.take())));
-        }
-    }
-
-    let _restore = RestoreRasterizingType(RASTERIZING_TYPE.with(|f| f.replace(Some(Box::new(rasterizing)))));
-    bake()
 }
 
 /// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files

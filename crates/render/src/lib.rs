@@ -102,8 +102,8 @@ type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
 
 /// What the bounds that [`Renderer::rasterize_bounds`] keeps depend on.
 struct RasterizeKey {
-    /// The view items left out when the bounds are of the brush art alone.
-    items: Option<view_items::ViewItems>,
+    /// The view items left out, with the box of what is left without its brush art.
+    shown: Option<(view_items::ViewItems, Option<Rect>)>,
     mode: Option<placed_document::LayerMode>,
     /// The inputs of the object's raster.
     inputs: fx::Inputs,
@@ -116,7 +116,7 @@ struct RasterizeKey {
 impl PartialEq for RasterizeKey {
     fn eq(&self, other: &Self) -> bool {
         let outside = |k: &Self| k.found.as_ref().map(|f| f.0);
-        (self.items, self.mode, self.at) == (other.items, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
+        (self.shown, self.mode, self.at) == (other.shown, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
     }
 }
 
@@ -221,6 +221,13 @@ pub struct Renderer {
     text_fonts: u64,
     /// Clip regions per clipping path (see [`Self::clip_of`]).
     clips: FrameCache<usize, ClipEntry>,
+    /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
+    /// view's coefficients (see [`Self::drawn_clip_of`]).
+    snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
+    /// The view and edge smoothing that the last raster of an object with raster effects drew its
+    /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
+    /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.
+    letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
@@ -681,8 +688,8 @@ pub use bounds::{
 };
 pub use frame::FrameStats;
 use frame::{
-    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, StrokeEntry, StrokeKey,
-    TypeEdgeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, SnappedClipEntry, StrokeEntry,
+    StrokeKey, TypeEdgeEntry,
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};

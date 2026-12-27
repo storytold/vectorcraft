@@ -153,6 +153,12 @@ impl EffectCopies {
     }
 }
 
+/// Whether an effect may make copies of `anchors` anchors in all ([`EffectCopies::take`]), without
+/// taking the room for them.
+pub fn copies_fit(anchors: usize) -> bool {
+    allow(|| anchors, |room| anchors <= room.each.min(room.effects_left))
+}
+
 /// Whether a live object may make one more copy, of the anchors that `anchors` counts, which are then
 /// taken. They are counted only when copies may still be made.
 pub(crate) fn take_copy(anchors: impl FnOnce() -> usize) -> bool {
