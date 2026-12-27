@@ -309,7 +309,7 @@ fn a_straight_quote_that_pastes_as_another_quote_asks_nothing() {
     let into = new_type(&mut app, "ab");
     edit_type(&mut app, into, 2, 2);
     assert_eq!(run(&mut app, "edit.paste", json!({})), Value::Null);
-    assert!(swatch_conflict::id(&*app).is_none());
+    assert!(swatch_conflict::id(&app).is_none());
     assert_eq!((type_at(&app, into).runs.len(), text_at(&app, into)), (1, "ab\u{201D}".into()), "in the look of the text around it");
     assert_eq!(brands(&app), ["Brand"]);
 
