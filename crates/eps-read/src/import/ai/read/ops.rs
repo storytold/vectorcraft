@@ -3834,7 +3834,8 @@ fn effect_on_art(object: &Node, appearance: &Appearance, look: &Node, paints: &S
     if drawn.is_empty() || drawn.iter().any(|i| !i.effects().is_empty()) {
         return None;
     }
-    // A look can have the outline of another stroke as a fill, whatever the effect works on.
+    // A look can have the outline of a stroke that isn't plain as a fill, whatever the effect works on.
+    // Dashes along the path are plain: the look strokes them unless the effect outlined them.
     if drawn.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if !crate::ai_ops::plain_stroke(s))) {
         return None;
     }
@@ -3883,7 +3884,8 @@ fn is_box_of(shape: Rect, path: Rect, params: &serde_json::Value, k: f64) -> boo
     let (w, h) = if params["relative"].as_bool() == Some(false) {
         (length("width"), length("height"))
     } else {
-        (path.width() + length("extraW"), path.height() + length("extraH"))
+        // A size taken below zero is zero, as `vectorcraft_effects::stylize::convert_to_shape` draws it.
+        ((path.width() + length("extraW")).max(0.0), (path.height() + length("extraH")).max(0.0))
     };
     let (a, b) = (shape.center(), path.center());
     let near = |a: f64, b: f64| (a - b).abs() <= 0.05 * k;

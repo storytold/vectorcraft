@@ -9865,6 +9865,21 @@ fn row_drawn(item: &AppearanceItem, path: &PathData, ctx: &GeomContext) -> (Path
     (path, item)
 }
 
+/// `path` with each open contour closed as a fill closes it, by a straight line: the handles at its two
+/// ends that an open contour doesn't use are left out, as closing it would bend that line.
+fn closed_for_fill(mut path: PathData) -> PathData {
+    for contour in path.subpaths.iter_mut().filter(|c| !c.closed) {
+        if let Some(first) = contour.anchors.first_mut() {
+            first.h_in = first.p;
+        }
+        if let Some(last) = contour.anchors.last_mut() {
+            last.h_out = last.p;
+        }
+        contour.closed = true;
+    }
+    path
+}
+
 /// Convert to Shape `effect` (its id and merged params) with `onArt` ([`works_on_art`]) on `art`: the
 /// paths under it become one shape, sized from the area that their fills and strokes cover and painted
 /// by the topmost of these. The paths in `marks` stay, and so does art whose paths draw nothing. `used`
@@ -9885,11 +9900,10 @@ fn art_shape(art: &mut Node, (id, params): (&str, &serde_json::Value), marks: &H
             let area = match &item {
                 AppearanceItem::Stroke(s) if crate::paints(&item) => crate::geometry::live_outline_region(&path, rule, s).bounds(),
                 AppearanceItem::Fill(_) if !item.paints_without_input_with(crate::raster::can_be_read) => {
-                    if path.subpaths.len() > 1 {
-                        craft_pathops::try_normalize(&path, rule).map_or_else(|_| path.bounds(), |region| region.bounds())
-                    } else {
-                        path.bounds().filter(|_| crate::preview::encloses_area(&path.to_bezpath(), rule))
-                    }
+                    // The region leaves out contours without area and lines that a contour runs out and back along.
+                    path.bounds().filter(|_| crate::preview::encloses_area(&path.to_bezpath(), rule)).map(|own| {
+                        craft_pathops::try_normalize(&closed_for_fill(path.clone()), rule).ok().and_then(|region| region.bounds()).unwrap_or(own)
+                    })
                 }
                 _ => path.bounds(),
             };
@@ -9923,7 +9937,9 @@ fn art_shape(art: &mut Node, (id, params): (&str, &serde_json::Value), marks: &H
 /// ([`piece_cost`]). Outline Stroke leaves the fills on the path and gives each stroke's area as a shape
 /// filled with the stroke's paint. Scribble hatches the path for each fill, and each stroke's area for
 /// the stroke, each in its own paint. A stroke with a brush, or with a gradient along or across it, which
-/// a fill can't hold, keeps its path. A path that draws nothing stays as it is. `None` when the pieces
+/// a fill can't hold, keeps its path. A fill or stroke that keeps the path and has geometry effects of
+/// its own is a piece with these applied, so that a later Transform effect copies the pieces together
+/// ([`copies_whole`]). A path that draws nothing stays as it is. `None` when the pieces
 /// would pass `budget`, or their lines take more steps than are left for 3D geometry.
 fn art_pieces(
     (id, params): (&str, &serde_json::Value),
@@ -9963,12 +9979,12 @@ fn art_pieces(
             AppearanceItem::Stroke(s) => s.brush.is_some() || s.path_gradient().is_some() || !crate::paints(item),
             AppearanceItem::Fill(_) => !scribbles,
         };
-        if keeps {
+        if keeps && !crate::has_geometry(item.effects()) {
             plain.push(item.clone());
             continue;
         }
         let (shape, shape_rule, painted) = match row_drawn(item, path, ctx) {
-            (shape, AppearanceItem::Stroke(s)) => {
+            (shape, AppearanceItem::Stroke(s)) if !keeps => {
                 let mut paint = s.paint.stroke_as_fill();
                 if let vectorcraft_doc::color::Paint::Gradient(g) = &mut paint
                     && let Some(bounds) = shape.bounds()
@@ -9986,11 +10002,9 @@ fn art_pieces(
                 };
                 (area(&shape, &s), FillRule::NonZero, AppearanceItem::Fill(fill))
             }
-            (mut shape, fill) if scribbles => {
-                // A fill closes an open contour. Normalize complex nonzero regions for the parity hatcher.
-                for contour in &mut shape.subpaths {
-                    contour.closed = true;
-                }
+            (shape, fill) if scribbles && !keeps => {
+                // Normalize complex nonzero regions for the parity hatcher.
+                let mut shape = closed_for_fill(shape);
                 if rule == FillRule::NonZero
                     && (shape.subpaths.len() > 1
                         || craft_pathops::addons::pathtools::crossings(&[&shape], true)?.iter().any(|places| !places.is_empty()))
@@ -9999,13 +10013,13 @@ fn art_pieces(
                 }
                 (shape, rule, fill)
             }
-            (shape, fill) => (shape, rule, fill),
+            (shape, kept) => (shape, rule, kept),
         };
         if !plain.is_empty() {
             room = fits(path)?;
             pieces.push((path.clone(), rule, std::mem::take(&mut plain)));
         }
-        let (shape, shape_rule) = if scribbles { (hatched(&shape, shape_rule, room)?, FillRule::NonZero) } else { (shape, shape_rule) };
+        let (shape, shape_rule) = if scribbles && !keeps { (hatched(&shape, shape_rule, room)?, FillRule::NonZero) } else { (shape, shape_rule) };
         room = fits(&shape)?;
         pieces.push((shape, shape_rule, vec![painted]));
     }

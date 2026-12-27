@@ -574,8 +574,14 @@ pub fn pathfinder_effect_options(s: &Session) -> effects::PathfinderEffectOption
 
 const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compound path (`item: null`, excluding guides and clipping paths)";
 
-fn accepts_on_art(node: &Node, item: Option<usize>) -> bool {
-    item.is_none() && matches!(node.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+/// Can the effects of `node` in `d`, those of its fill or stroke `item` when given, have `onArt` on
+/// ([`ON_ART_TARGET`])? A compound clipping path read from a file has no mark: its clip names it.
+fn accepts_on_art(d: &Document, node: &Node, item: Option<usize>) -> bool {
+    let clips = || {
+        let parent = d.parent_of(node.id).and_then(|parent| d.node(parent));
+        node.is_clipping_path() || parent.and_then(Node::clipping_path).is_some_and(|path| path.id == node.id)
+    };
+    item.is_none() && matches!(node.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !clips()
 }
 
 /// The effect an apply request names, including the older `id` parameter.
@@ -679,7 +685,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         for &(target, at) in &per {
             let Some(at) = at else { continue };
             let n = d.node(target).ok_or(EngineError::NoNode(target))?;
-            if !accepts_on_art(n, at.effects_item(&n.appearance, C)?) {
+            if !accepts_on_art(d, n, at.effects_item(&n.appearance, C)?) {
                 return Err(bad(C, ON_ART_TARGET));
             }
         }
@@ -909,9 +915,9 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     for (k, id) in roots.iter().enumerate() {
         if let Some(n) = d.node(*id)
             && let Ok((si, di)) = item_slots(k, n)
-            && !accepts_on_art(n, di)
             && let Some(fx) = n.appearance.effects_at(si).filter(|fx| from.iter().all(|i| *i < fx.len()))
             && from.iter().filter_map(|&i| fx.get(i)).any(|e| effects::takes_on_art(&e.id) && e.params.get("onArt") == Some(&Value::Bool(true)))
+            && !accepts_on_art(d, n, di)
         {
             return Err(bad(C, ON_ART_TARGET));
         }
@@ -1068,7 +1074,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         for &(id, at, index) in targets {
             let Some(n) = d.node(id) else { continue };
             let effect = n.appearance.effects_at(at).and_then(|list| list.get(index));
-            if effect.is_some_and(|e| effects::takes_on_art(&e.id)) && !accepts_on_art(n, at) {
+            if effect.is_some_and(|e| effects::takes_on_art(&e.id)) && !accepts_on_art(d, n, at) {
                 return Err(bad(C, ON_ART_TARGET));
             }
         }

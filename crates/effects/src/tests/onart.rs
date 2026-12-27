@@ -63,6 +63,21 @@ fn copies_of_an_outlined_stroke_keep_each_fill_with_its_stroke() {
     assert_eq!(colors, [Some(BLUE), Some(RED), Some(BLUE), Some(RED)]);
 }
 
+/// A fill with an Offset Path of its own is copied together with the outlined stroke too, with the
+/// offset applied once.
+#[test]
+fn copies_of_an_outlined_stroke_keep_a_fill_with_its_own_offset() {
+    let mut n = square("path.outlineStroke", json!({"onArt": true}));
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 10.0, "joins": "miter", "miterLimit": 4.0}), visible: true };
+    n.appearance.items[0].effects_mut().push(offset);
+    n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30.0, "copies": 1}), visible: true });
+    let art = drawn(&n);
+    let colors: Vec<Option<Color>> = art.iter().flat_map(|(_, paint)| paint.iter().map(|p| p.1)).collect();
+    assert_eq!(colors, [Some(BLUE), Some(RED), Some(BLUE), Some(RED)]);
+    let [(lower, _), _, (upper, _), _] = art.as_slice() else { panic!("{art:?}") };
+    assert!((lower.width() - 120.0).abs() < 0.01 && (upper.width() - 120.0).abs() < 0.01, "{art:?}");
+}
+
 /// The object opacity of a path stays on the group its pieces become, and a path at 0% opacity gives
 /// Convert to Shape no paint.
 #[test]
@@ -242,6 +257,42 @@ fn convert_to_shape_on_art_excludes_a_contour_that_fills_no_area() {
     let ([(actual, paint)], [(expected, expected_paint)]) = (art.as_slice(), expected.as_slice()) else { panic!("{art:?}") };
     assert!(near(*actual, *expected), "{actual:?} vs {expected:?}");
     assert_eq!(paint, expected_paint);
+}
+
+/// A fill closes an open contour with a straight line, whatever handles its ends have.
+#[test]
+fn on_art_closes_an_open_fill_without_its_unused_end_handles() {
+    let shape = json!({"onArt": true, "relative": true, "extraW": 0.0, "extraH": 0.0});
+    let scribble = json!({"onArt": true, "angle": 0.0, "overlapVariation": 0.0, "spacingVariation": 0.0});
+    for (id, params) in [("convertToShape.rectangle", shape), ("stylize.scribble", scribble)] {
+        let mut n = square(id, params);
+        n.appearance.items.truncate(1);
+        let mut open = SubPath::polyline(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(Point::from), false);
+        let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
+        *path = PathData::single(open.clone());
+        let expected = drawn(&n);
+        assert_eq!(expected.len(), 1, "{id}: {expected:?}");
+        open.anchors.first_mut().unwrap().h_in = Point::new(-80.0, 0.0);
+        open.anchors.last_mut().unwrap().h_out = Point::new(-80.0, 100.0);
+        let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
+        *path = PathData::single(open);
+        assert_eq!(drawn(&n), expected, "{id}");
+    }
+}
+
+/// A line that the one contour of a fill runs out and back along paints nothing.
+#[test]
+fn convert_to_shape_on_art_excludes_a_retraced_line_of_a_contour() {
+    let params = json!({"onArt": true, "relative": true, "extraW": 0.0, "extraH": 0.0});
+    let mut n = square("convertToShape.rectangle", params);
+    n.appearance.items.truncate(1);
+    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
+    let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (300.0, 0.0)];
+    *path = PathData::single(SubPath::polyline(&corners.map(Point::from), true));
+    let art = drawn(&n);
+    let [(b, paint)] = art.as_slice() else { panic!("{art:?}") };
+    assert!(near(*b, Rect::new(0.0, 0.0, 100.0, 100.0)), "{b:?}");
+    assert_eq!(paint, &[(true, Some(BLUE))]);
 }
 
 #[test]
