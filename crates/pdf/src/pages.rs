@@ -2,6 +2,7 @@
 //! is cropped to ([`CropTo`]) and [`info`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use craft::pdf::syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, dict_or_stream};
 use craft::pdf::syntax::page::Page;
@@ -240,6 +241,24 @@ pub(crate) fn open(bytes: &[u8], password: Option<&str>) -> Result<Pdf, PdfError
     open_with_options(bytes, password, &open_options())
 }
 
+/// A file to read as a PDF. The reader keeps the whole file for as long as the PDF is in use.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    /// Copied for the reader.
+    Borrowed(&'a [u8]),
+    /// Held by the reader without a copy.
+    Shared(&'a Arc<Vec<u8>>),
+}
+
+impl<'a> Input<'a> {
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
 /// A PDF read and checked once ([`open_pdf`]), for reading several things from one file: the
 /// document it carries ([`Opened::editing`]), an editor's private data ([`Opened::illustrator_data`]),
 /// its File Info ([`Opened::file_info`]), its pages and boxes ([`Opened::info`]) and its art
@@ -254,6 +273,12 @@ pub struct Opened {
 /// [`info`] takes it, and on a thread with the import's stack), to read several things from.
 pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError> {
     vectorcraft_doc::depth::with_deep_stack(|| open(bytes, password)).map(|pdf| Opened { pdf })
+}
+
+/// [`open_pdf`] of a file the caller shares: the reader holds `bytes` itself, where [`open_pdf`] makes
+/// a copy of the whole file for it.
+pub fn open_shared_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Opened, PdfError> {
+    vectorcraft_doc::depth::with_deep_stack(|| open_input(Input::Shared(bytes), password, &open_options())).map(|pdf| Opened { pdf })
 }
 
 impl Opened {
@@ -419,9 +444,14 @@ pub(crate) fn open_options() -> craft::pdf::OpenOptions {
 }
 
 pub(crate) fn open_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
+    open_input(Input::Borrowed(bytes), password, options)
+}
+
+/// [`open_with_options`] of `input`.
+fn open_input(input: Input<'_>, password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
     // Twice: looking at every object makes the reader repair a damaged table of objects (once
     // only), and the objects are other ones after that.
-    open_structural_with_options(bytes, password, options).and_then(|pdf| match (0..2).find_map(|_| hostile(&pdf)) {
+    open_structural_input(input, password, options).and_then(|pdf| match (0..2).find_map(|_| hostile(&pdf)) {
         Some(why) => Err(PdfError::Parse(why)),
         None => Ok(pdf),
     })
@@ -460,6 +490,12 @@ pub fn reads_of_since(bytes: &[u8], mark: u64) -> usize {
 /// table of objects and its page tree, and nothing on a page is read. For reading one object that
 /// is checked on its own ([`illustrator_data_without_pdf_part`]), never for importing a page.
 fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
+    open_structural_input(Input::Borrowed(bytes), password, options)
+}
+
+/// [`open_structural_with_options`] of `input`.
+fn open_structural_input(input: Input<'_>, password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
+    let bytes = input.bytes();
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut reads) = READS.lock() {
         let n = reads.0;
@@ -473,7 +509,10 @@ fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &
         return Err(PdfError::Parse(STREAM_NOTE.into()));
     }
     let password = password.unwrap_or_default();
-    let read = |pw: &str| craft::pdf::open_slice_with_options(bytes, Some(pw), options);
+    let read = |pw: &str| match input {
+        Input::Borrowed(bytes) => craft::pdf::open_slice_with_options(bytes, Some(pw), options),
+        Input::Shared(bytes) => craft::pdf::open_with_options(Arc::clone(bytes), Some(pw), options),
+    };
     read(password)
         .or_else(|e| match e {
             // The reader takes only the open password of RC4 and 128-bit AES files: the

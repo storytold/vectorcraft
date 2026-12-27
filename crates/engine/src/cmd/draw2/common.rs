@@ -738,6 +738,45 @@ pub(super) fn has_painted_ancestor_stroke(doc: &Document, id: NodeId) -> bool {
         .any(|node| matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && has_painted_stroke(node))
 }
 
+/// Keep the contours of `pd` whose bounds meet those of `region`. Contours outside those bounds
+/// cannot affect the fill inside them. Return `None` when all contours meet the region.
+pub(super) fn contours_near(pd: &PathData, region: &PathData) -> Option<PathData> {
+    let within = region.bounds();
+    let meets = |sp: &&SubPath| PathData::single((*sp).clone()).bounds().zip(within).is_some_and(|(b, within)| b.overlaps(within));
+    let near: Vec<SubPath> = pd.subpaths.iter().filter(meets).cloned().collect();
+    (near.len() < pd.subpaths.len()).then(|| PathData::new(near))
+}
+
+/// Tests whether the fill of `pd` overlaps the nonzero `region` and retries with nearby contours if needed.
+/// After a final refusal, pads the tried contours' bounds to account for thin overlaps and returns false only if the
+/// intersection with the padded bounds succeeds and has an area of at most `1e-6`.
+pub(super) fn fills_part_of(pd: &PathData, rule: FillRule, region: &PathData) -> Result<bool> {
+    let covered = |pd: &PathData, rule| {
+        let hit = po::try_boolean(pd, rule, region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+        po::try_area(&hit, FillRule::NonZero)
+    };
+    let e = match covered(pd, rule) {
+        Ok(area) => return Ok(area > 1e-6),
+        Err(e) => e,
+    };
+    let near = contours_near(pd, region);
+    let e = match near.as_ref().map_or(Err(e), |near| covered(near, rule)) {
+        Ok(area) => return Ok(area > 1e-6),
+        Err(e) => e,
+    };
+    let pad = 10.0 * po::DEFAULT_PRECISION;
+    let bounds = near.as_ref().unwrap_or(pd).bounds().map(|bounds| craft_geom::shapes::rectangle(bounds.inflate(pad, pad)));
+    if bounds.is_some_and(|bounds| covered(&bounds, FillRule::NonZero).is_ok_and(|area| area <= 1e-6)) {
+        return Ok(false);
+    }
+    Err(refused(e))
+}
+
+/// The error for shapes that a boolean operation refuses.
+pub(super) fn refused(e: po::PathOpsError) -> EngineError {
+    EngineError::Other(e.to_string())
+}
+
 /// [`target_paths`] of the selection for the tools that cut fills, with each target's geometry and
 /// fill rule: the members of a compound path whose members are all closed paths give the compound
 /// path itself, once, so its fill (holes included) is cut as one shape under its own fill rule.

@@ -1,1 +1,1 @@
-A file saved for a version before placed documents (`version` below 4) keeps the symbols, patterns and images of its placed art when it is opened and saved again, in the current version or an older one.
+A file saved for a version before placed documents (`version` below 4) keeps the symbols, patterns and images of its placed art when it is opened and saved again, in the current version or an older one. Its colors do not follow a swatch of the document that has the name of another swatch in the placed file.

@@ -136,6 +136,75 @@ fn an_old_place_cancellation_keeps_a_newer_dialogs_browser_bytes() {
     assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1, "the newer file still places");
 }
 
+/// A dropped file without a path, as a browser gives it.
+#[derive(Debug)]
+struct Nameless(Vec<u8>);
+
+impl egui::DroppedFile for Nameless {
+    fn path(&self) -> &std::path::Path {
+        std::path::Path::new("")
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Font files dropped on Create Font join its import, over a canvas too. Other files go to the canvas.
+#[test]
+fn fonts_dropped_on_create_font_join_its_import() {
+    let mut app = app();
+    app.run("type.createFont", json!({})).unwrap();
+    let ctx = window(&app);
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![], &[], false);
+    }
+    let dialog = ctx.memory(|memory| memory.areas().visible_layer_ids().into_iter().find(|layer| layer.order != egui::Order::Background));
+    let dialog = dialog.and_then(|layer| ctx.memory(|memory| memory.area_rect(layer.id))).expect("Create Font shows");
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/");
+    let fonts = ["Inter-Medium.ttf", "SourceSans3-Regular.ttf"].map(|name| format!("{folder}{name}"));
+
+    frame(&mut app, &ctx, over(dialog), &[&fonts[0], &fonts[1]], false);
+    crate::background::wait_lookups(&mut app);
+    frame(&mut app, &ctx, vec![], &[], false);
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("Inter-Medium.ttf") && import.contains("SourceSans3-Regular.ttf"), "{import}");
+    assert_eq!(app.session.documents().len(), 1, "the fonts were not opened");
+    assert_eq!(app.ui.font_import_error, None);
+
+    // The browser's host reads a dropped file itself and hands it to the app with its target.
+    let bytes = std::fs::read(format!("{folder}JetBrainsMono-Regular.ttf")).unwrap();
+    let target = app.drop_target("JetBrainsMono-Regular.ttf", DropSpot::Unknown, false);
+    crate::place::drop_files(&mut app, vec![(target, ("JetBrainsMono-Regular.ttf".into(), None, bytes))]);
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("JetBrainsMono-Regular.ttf"), "{import}");
+
+    // The browser tells the size before it reads a file.
+    assert!(app.refuse_large_font("Large.ttf", 33.0 * 1024.0 * 1024.0) && !app.refuse_large_font("Small.ttf", 1024.0));
+    assert!(!app.refuse_large_font("Large.svg", 33.0 * 1024.0 * 1024.0));
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("Large.ttf") && !import.contains("Small.ttf"), "{import}");
+
+    // A drawing dropped with a font opens.
+    let dir = Folder::new("ui-create-font-mixed-drop");
+    let svg_text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="50" height="40"/></svg>"#;
+    let svg = dir.file("drawing.svg", svg_text);
+    frame(&mut app, &ctx, over(dialog), &[&format!("{folder}SourceSans3-Bold.ttf"), &svg], false);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(svg.as_str()));
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("SourceSans3-Bold.ttf") && !import.contains("drawing.svg"), "{import}");
+
+    // The bytes of files without a name tell a font from a drawing.
+    let open = app.session.documents().len();
+    let font = std::fs::read(format!("{folder}JetBrainsMono-Regular.ttf")).unwrap();
+    let nameless = [svg_text.to_vec(), font].map(|bytes| Arc::new(Nameless(bytes)) as egui::DroppedFileHandle);
+    frame_files(&mut app, &ctx, over(dialog), nameless.into(), false);
+    assert_eq!(app.session.documents().len(), open + 1);
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("\"Font\""), "{import}");
+    app.ui.font_studio.as_mut().unwrap().open = false;
+    assert_ne!(app.drop_target("Closed.ttf", DropSpot::Unknown, false), DropTarget::Open, "a closed Create Font takes no fonts");
+}
+
 /// Browser file names are labels, not unique source identities. Both the bytes and the cursor
 /// thumbnail must follow each selection through cycling, placement and discarding another file.
 #[test]

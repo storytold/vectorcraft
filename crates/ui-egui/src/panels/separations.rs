@@ -18,7 +18,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
-    Sizing, ToggleColumn, TooltipSpec, clicked,
+    Sizing, ToggleColumn, TooltipSpec, announce, clicked,
 };
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
@@ -37,6 +37,11 @@ use vectorcraft_render::proof;
 
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask};
+
+pub(crate) mod reads;
+
+/// How long the panel waits before it looks again for the inks of files being read.
+const READ_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 
 const PROOF_TARGETS: [(&str, &str); 7] = [
     ("workingCmyk", "Working CMYK"),
@@ -147,9 +152,10 @@ struct PlateCatalog {
     plates: Rc<proof::PlacedPlates>,
 }
 
-/// The document's plates, including inks from files the canvas can draw during preview.
+/// The document's plates, including inks from the placed files read already. No file is read: during
+/// `preview` the others are looked for, so the list tells whether one is missing ([`reads`]).
 fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64, preview: bool) -> Rc<proof::PlacedPlates> {
-    let files = if preview { proof::PlacedFiles::Drawn } else { proof::PlacedFiles::Read };
+    let files = if preview { proof::PlacedFiles::Held } else { proof::PlacedFiles::Read };
     if app.session.in_interaction() || app.session.tool_busy() {
         return Rc::new(proof::placed_plates(doc, files));
     }
@@ -187,7 +193,10 @@ struct InkPoint {
     /// The plates sampled, in the panel's order: reading a placed file can add one.
     plates: Vec<String>,
     /// Which placed files were not read ([`proof::PlacedPlates::read_state`]).
-    files: (Vec<String>, Vec<bool>),
+    files: (Vec<u64>, Vec<bool>),
+    /// Counts one redraw per reading that brings at least one file between collections
+    /// ([`reads::PlateReads::redraws`]). A nested file can add inks to the art without changing the fields above.
+    reads: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,6 +225,7 @@ fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> 
         plugin_revision: vectorcraft_render::effects::plugin_revision(),
         plates: catalog.plates.iter().map(|plate| plate.name.clone()).collect(),
         files: catalog.read_state(),
+        reads: app.plate_reads.redraws,
     })
 }
 
@@ -283,32 +293,56 @@ pub(crate) fn ink_readout_pending(_: &VectorcraftApp, _: &egui::Context) -> bool
     false
 }
 
+/// Tells screen readers which plates a read added: by name for up to eight of them, else how many.
+fn announce_added_plates(ctx: &egui::Context, names: &[String]) {
+    let text = match names.len() {
+        0 => return,
+        1..=8 => crate::i18n::fmt(tl!("Plates added: {names}"), &[("names", &names.join(", "))]),
+        count => crate::i18n::fmt(tl!("Plates added: {count}"), &[("count", &count.to_string())]),
+    };
+    announce(ctx, text, Politeness::Polite);
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut v = proof::view();
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), v.separations.is_some(), app.session.active().is_some()) {
-        act(app, "view.separationsPreview", json!({"on": want}));
+        act(app, "view.separationsPreview", json!({"on": want, "readFiles": false}));
+        reads::poll(app);
         v = proof::view();
     }
     let on = v.separations.is_some();
     let Some((document, doc, revision)) = app.session.active().map(|d| (d.uid, d.doc.clone(), d.revision)) else {
+        if !ui.is_sizing_pass() {
+            app.plate_reads.clear_shown();
+        }
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
     if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
-        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray, "readFiles": false}));
+    }
+    if app.plate_reads.reads(document) {
+        ui.ctx().request_repaint_after(READ_REFRESH);
     }
     let catalog = panel_plates(app, &doc, revision, on);
+    if !ui.is_sizing_pass() {
+        if !on {
+            app.plate_reads.clear_shown();
+        } else if !app.session.in_interaction() && !app.session.tool_busy() {
+            announce_added_plates(ui.ctx(), &app.plate_reads.added(document, revision, &doc, &catalog));
+        }
+    }
     let plates = &catalog.plates;
     #[cfg(not(target_arch = "wasm32"))]
     let coverage = coverage(app, ui, &v);
-    let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
-    let mut rows = vec![PlateRow { plate: None, shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
+    let every = plates.iter().all(|p| v.shows_plate(&p.name));
+    let mut rows = vec![PlateRow { plate: None, shown: tl!("CMYK").to_string(), chip: None, visible: every }];
     rows.extend(plates.iter().map(|p| PlateRow {
         plate: Some(p.name.clone()),
         shown: if p.spot { crate::i18n::fmt(tl!("{name} (spot)"), &[("name", &p.name)]) } else { p.name.clone() },
         chip: Some(chip(p.rgb)),
-        visible: visible(&p.name),
+        visible: v.shows_plate(&p.name),
     }));
     let rows = Plates(rows);
     let columns = vec![
@@ -361,19 +395,19 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         let CollectionEvent::Toggle(EditEvent::Set { after: edit, .. } | EditEvent::Commit { after: edit, .. }) = event else { continue };
         let p = match &edit.key {
             Some(plate) => eye_click(plate, edit.mods.alt),
-            None => json!({"plates": plates.iter().map(|p| p.name.clone()).collect::<Vec<_>>()}),
+            None => json!({"allPlates": true, "readFiles": false}),
         };
         act(app, "view.separationsPreview", p);
     }
     let name = ui.ctx().data(|data| data.get_temp::<String>(target_id));
     if on && let Some(plate) = name.as_ref().and_then(|name| plates.iter().find(|p| &p.name == name)) {
         let menu = Menu::context(tl!("Plates"), &out.response).show(ui, |ui, _| {
-            let toggle = if visible(&plate.name) { tl!("Hide Plate") } else { tl!("Show Plate") };
+            let toggle = if v.shows_plate(&plate.name) { tl!("Hide Plate") } else { tl!("Show Plate") };
             if MenuItem::new(toggle).show(ui).ran {
                 act(app, "view.separationsPreview", eye_click(&plate.name, false));
             }
             if MenuItem::new(tl!("Show Only This Plate")).show(ui).ran {
-                act(app, "view.separationsPreview", json!({"only": plate.name}));
+                act(app, "view.separationsPreview", json!({"only": plate.name, "readFiles": false}));
             }
             if MenuItem::new(tl!("Show All Plates")).show(ui).ran {
                 act(app, SHOW_ALL_PLATES, json!({}));
@@ -388,9 +422,11 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The `view.separationsPreview` params for a click on plate `name`'s eye: with Alt, that plate
-/// alone, or every plate when it already shows alone; without, the plate shown or hidden.
+/// alone, or every plate when it already shows alone; without, the plate shown or hidden. The panel
+/// lists the plates of the files read already, so the command reads none.
 fn eye_click(name: &str, alt: bool) -> Value {
-    if alt { json!({"soloToggle": name}) } else { json!({"toggle": name}) }
+    let key = if alt { "soloToggle" } else { "toggle" };
+    json!({ key: name, "readFiles": false })
 }
 
 /// The `kind` profiles after `extra` (a built-in entry, shown in the UI language) as `(name, shown
@@ -690,13 +726,10 @@ pub(crate) fn menu_states(_app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()).title(tl!("Show All Plates")));
 }
 
-/// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates turns the
-/// preview off and on again, which shows every plate.
+/// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates shows every
+/// plate, those of placed files that are read later included.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
-    (id == SHOW_ALL_PLATES).then(|| {
-        app.run("view.separationsPreview", json!({"on": false}))?;
-        app.run("view.separationsPreview", json!({"on": true}))
-    })
+    (id == SHOW_ALL_PLATES).then(|| app.run("view.separationsPreview", json!({"allPlates": true, "readFiles": false})))
 }
 
 #[cfg(test)]

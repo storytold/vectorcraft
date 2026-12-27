@@ -7,8 +7,9 @@
 //! strokes share reshape it first, and a nested group with a Pathfinder effect takes part as the
 //! shapes that effect leaves. The fills and strokes of a nested group or layer take part on the shapes
 //! that they paint on the canvas, below or above the members as its contents slot says, and its
-//! opacity and blend mode are on each shape it takes part as. The result replaces the children at
-//! render time; each
+//! opacity and blend mode are on each shape it takes part as. The shape modes take the members of a
+//! nested clip group whole, with its clipping path below them; the other operations take what the
+//! clipping path shows of them. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
 //! children and adds its traps above them. Trim, Merge and Crop remove any strokes, and Merge then
 //! joins the shapes that look the same.
@@ -23,7 +24,7 @@
 //! effects (one combined shadow) apply to the composite and stay for the renderer and exporters.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::reshape::SymbolNodes;
 
+mod clipped;
 mod three_d;
 pub(crate) use three_d::{
     art_members, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
@@ -80,6 +82,15 @@ pub fn takes_pathfinder_options(id: &str) -> bool {
     op_of(id).is_some()
 }
 
+/// The effect list without Trap overlays that no visible Pathfinder operation takes as operands.
+/// Returns `None` when there are no such Trap effects to remove.
+pub(crate) fn without_trailing_traps(effects: &[Effect]) -> Option<Vec<Effect>> {
+    let start = effects.iter().rposition(|e| e.visible && takes_pathfinder_options(&e.id)).map_or(0, |i| i + 1);
+    let (operated, trailing) = effects.split_at(start);
+    let trap = |e: &Effect| e.id == crate::trap::TRAP;
+    trailing.iter().any(trap).then(|| operated.iter().chain(trailing.iter().filter(|e| !trap(e))).cloned().collect())
+}
+
 /// The parameters holding a Pathfinder effect's Pathfinder Options.
 pub const PATHFINDER_OPTION_KEYS: [&str; 3] = ["precision", "removeRedundantPoints", "removeUnpainted"];
 
@@ -99,7 +110,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
+        " (type: live Pathfinder over its letters, underlines and strikethroughs; groups and layers: over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; Add, Intersect, Exclude, Subtract, Minus Back and Trap take the members of a nested clip group whole, with its clipping path as a shape below them, and the other operations take what the clipping path shows of them; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
     };
 }
 
@@ -230,7 +241,7 @@ fn member_leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>,
 pub fn takes_part(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> bool {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
-    out.iter().any(|l| is_empty_operand(l) || !has_no_points(l))
+    out.iter().any(shows_shape)
 }
 
 /// What an object whose Pathfinder operation or geometry effects leave nothing of it takes part as:
@@ -248,6 +259,11 @@ pub(crate) fn has_no_points(l: &Node) -> bool {
     }
 }
 
+/// Does `l`, one of [`leaves`], take part: has it points, or is it an [`empty_operand`]?
+fn shows_shape(l: &Node) -> bool {
+    is_empty_operand(l) || !has_no_points(l)
+}
+
 /// Is `l`, one of [`leaves`], an [`empty_operand`]?
 fn is_empty_operand(l: &Node) -> bool {
     is_container(l)
@@ -263,7 +279,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
 }
 
 /// [`leaves`]. With `paint`, the operands of a Pathfinder effect: the fills and strokes of the groups
-/// and layers take part too ([`add_own_paint`]).
+/// and layers take part too ([`add_own_paint`]), and the clip groups and clipping layers as what they
+/// show when the operation takes them so ([`OwnPaint::for_op`]).
 fn operand_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     let _operand = OperandArt::enter();
     let _refused = RefusedScope::enter(doc);
@@ -340,8 +357,9 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     }
     match &n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.push(n.clone()),
-        // The art of a symbol instance is drawn as the instance's art below.
-        NodeKind::Group { children, .. } if is_instance_art => {
+        // The art of a symbol instance is drawn as the instance's art below. One that clips is cut to
+        // what it shows as a clip group is.
+        NodeKind::Group { children, .. } if is_instance_art && !(n.clips() && paint.is_some_and(|p| p.shown)) => {
             let first = out.len();
             for c in children {
                 operand_leaves(doc, c, hook, nodes, paint, out);
@@ -370,6 +388,8 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 note_left_out_operations(n);
                 let region = |m: &Node| region_art(hook, m);
                 let start = out.len();
+                let shown = paint.filter(|p| p.shown);
+                let cropped_before = shown.filter(|_| n.clips()).and_then(|p| p.crop_to.take());
                 // The clipping path takes part below the members it clips, wherever it lies.
                 if let Some(c) = n.clipping_path() {
                     let shaped = crate::clip::with_live_clip_shapes(c);
@@ -377,11 +397,27 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || operand_leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, paint, out));
+                    // The fills in a clipping path that is a group are not drawn.
+                    if shown.is_some() {
+                        clipped::charge_outline(&out[start..], nodes);
+                        let drawn = c.clip_paint();
+                        if drawn.fill.is_none() && drawn.background.is_none() {
+                            out.iter_mut().skip(start).for_each(|l| l.appearance.items.clear());
+                        }
+                    }
                 }
                 let first = out.len();
+                // The place of the topmost leaf of the clipping path.
+                let clip_top = shown.filter(|_| n.clips()).map(|p| p.place_up_to(first));
+                // The parts of a painted clipping type beside its clip group are of the clipping path too.
+                let beside = shown.and_then(|p| Some((p, crate::reshape::painted_clip_inner(n)?.clipping_path()?.id)));
                 // The original shapes of a Shaper group are not drawn, so they take no part.
                 for c in art_members(n) {
+                    let at = out.len();
                     operand_leaves(doc, c, hook, nodes, paint, out);
+                    if let Some((p, _)) = beside.filter(|(_, clip)| *clip == c.id) {
+                        p.retain_from(at, out, |_, l| clipped::is_filled(l));
+                    }
                 }
                 // The art of a path or compound shape in a group with an effect, which its own effects
                 // left no path in. An instance's art has the marks of the objects in it. In type's art it
@@ -394,6 +430,9 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                     out.push(emptied);
                 }
                 stack_own_paint(doc, n, start, nodes, paint, out);
+                if let (Some(paint), Some(clip_top)) = (shown, clip_top) {
+                    clipped::keep_shown(doc, n, (start, clip_top), cropped_before, nodes, paint, out);
+                }
                 for l in out.iter_mut().skip(start) {
                     within(l, n);
                 }
@@ -450,26 +489,83 @@ fn item_geometry(item: &AppearanceItem) -> Vec<Effect> {
 }
 
 /// What [`leaves`] keeps while it gives the paths of one member of an operation the own fills and
-/// strokes of the groups they are in.
+/// strokes of the groups they are in, and how the operation takes clip groups.
 #[derive(Default)]
 struct OwnPaint {
+    /// Does the operation take only what the clipping paths of clip groups and clipping layers show of
+    /// their members ([`clipped::keep_shown`])? Otherwise it takes the members whole and the clipping path
+    /// as a shape below them.
+    shown: bool,
+    /// Does the operation cut along open contours, as Divide does, instead of the areas they fill?
+    lines: bool,
+    /// Does the operation crop to the object in front, as Crop does?
+    crops: bool,
+    /// For an operation that `crops`, the region of the frontmost clip group so far that shows something,
+    /// as a path without paint, and the largest place given to the leaves up to it.
+    crop_to: Cell<Option<(usize, Node)>>,
+    /// The places of the clipping paths that no fill painted so far ([`clipped::drop_unfilled`]).
+    unfilled: Cell<HashSet<usize>>,
+    /// What is left of the work of finding where the members' lines cross the clipping paths.
+    crossings: Cell<craft_pathops::addons::pathtools::Work>,
     /// The segments of the shapes that [`add_own_paint`] reshapes.
     segments: Cell<usize>,
     /// For each leaf up to the last group that [`add_own_paint`] stacked, its place in the order of
     /// the objects, whatever paints them: larger is further to the front, and 0 is a path that
     /// `add_own_paint` added.
     order: Cell<Vec<usize>>,
+    /// The largest place given so far.
+    last: Cell<usize>,
 }
 
 impl OwnPaint {
+    /// For the operands of `op`. The shape modes take the members of a clip group whole. The other
+    /// operations keep the pieces of each member apart, and take what the clip group shows.
+    fn for_op(op: PathfinderOp) -> Self {
+        OwnPaint { shown: !is_shape_mode(op), lines: op == PathfinderOp::Divide, crops: op == PathfinderOp::Crop, ..Default::default() }
+    }
+
+    /// The region of the clip group in front of `leaves`, those of one member with their places `order`
+    /// ([`Self::crop_to`]). `None` when an object that is not in it is in front.
+    fn take_crop_region(&self, leaves: &[Node], order: &[usize]) -> Option<Node> {
+        let (top, region) = self.crop_to.take()?;
+        let in_front = order.iter().zip(leaves).any(|(&at, l)| at > top && shows_shape(l));
+        (!in_front).then_some(region)
+    }
+
     /// The places of `len` leaves in the order of the objects ([`Self::order`]). Those past the last
     /// stacked group are in that order themselves.
     fn take_order(&self, len: usize) -> Vec<usize> {
         let mut order = self.order.take();
         order.truncate(len);
-        order.extend(order.len() + 1..=len);
+        let last = self.last.get();
+        order.extend(last + 1..=last + (len - order.len()));
+        self.last.set(order.last().map_or(last, |&at| at.max(last)));
         order
     }
+
+    /// The largest place of the first `len` leaves and all before them.
+    fn place_up_to(&self, len: usize) -> usize {
+        self.order.set(self.take_order(len));
+        self.last.get()
+    }
+
+    /// Keep the leaves of `out` from `at` on that `keep`, given the place and the leaf, says to.
+    fn retain_from(&self, at: usize, out: &mut Vec<Node>, mut keep: impl FnMut(usize, &mut Node) -> bool) {
+        let mut order = self.take_order(out.len());
+        let places = order.split_off(at);
+        for (place, mut l) in places.into_iter().zip(out.split_off(at)) {
+            if keep(place, &mut l) {
+                order.push(place);
+                out.push(l);
+            }
+        }
+        self.order.set(order);
+    }
+}
+
+/// Is `op` one of the shape modes, which make one shape of each member and one result of them all?
+fn is_shape_mode(op: PathfinderOp) -> bool {
+    matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack)
 }
 
 /// One of the shapes that the own fills and strokes of a group paint, for [`add_own_paint`]: how many
@@ -977,6 +1073,8 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
     match &n.kind {
         NodeKind::Path { guide: false, path, .. } => !path.is_empty(),
         NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty())),
+        // The letters before a Pathfinder effect of the type, which can leave nothing of them.
+        NodeKind::Text(t) if (hook.is_some() || outlined) && n.combines_letters() && crate::type_combine::has_letters(t) => true,
         NodeKind::Text(_) => {
             let art = match hook {
                 Some(h) => h(n),
@@ -1053,6 +1151,7 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
             // One that a limit leaves as it is has no operations to find.
             !matches!(art.kind, NodeKind::PlacedDocument(_)) && holds_operation(doc, &art, None, &own)
         }
+        NodeKind::Text(_) => n.combines_letters() && has_visible_geometry(doc, n, hook, nodes, false),
         _ => false,
     }
 }
@@ -1072,6 +1171,10 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
     let pieces = pathfinder_pieces(doc, &m, hook, Some(nodes)).unwrap_or_else(|shapes| shapes.into_iter().map(Arc::new).collect());
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     *m.children_mut()? = pieces;
+    // The clipping path of a clipping layer was one of the shapes combined, and does not clip the result.
+    if m.clips() {
+        m.set_clips(false);
+    }
     Some(m)
 }
 
@@ -1278,10 +1381,16 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     if !fx.is_empty() && n.extras().shaper.is_some() {
         drop_shaper_sources(shown.to_mut());
     }
+    let combines_letters = n.combines_letters();
+    if combines_letters && let Some(effects) = without_trailing_traps(&n.appearance.effects) {
+        shown.to_mut().appearance.effects = effects;
+    }
     let n: &Node = &shown;
     let marked = |m: &Node| hook.unwrap_or(&crate::outline_text)(m).map(|art| marked_art(art, m));
     let outline: OutlineHook = &marked;
     match &n.kind {
+        // The outline supplies the operand even when the effect removes every letter.
+        NodeKind::Text(_) if fx.is_empty() && combines_letters => hook?(n),
         // A path with a live-effect plug-in that paints its pieces: the group of its pieces, each
         // with its own paints, as the renderer draws it.
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } if !fx.is_empty() => {
@@ -2105,11 +2214,10 @@ fn put_in_object_order(all: &mut [Vec<Node>], orders: &mut [Vec<usize>], by_pain
 /// their own. `orders` has the places of the leaves in the order of the objects ([`OwnPaint::order`]);
 /// the paths that `add_own_paint` added are no objects.
 fn put_crop_object_last(all: &mut Vec<Vec<Node>>, orders: &[Vec<usize>]) {
-    let shows = |l: &Node| is_empty_operand(l) || !has_no_points(l);
     // The leaves of each member that are objects, back to front.
     let objects_of = |lv: &[Node], order: &[usize]| -> Vec<usize> {
         let mut objects: Vec<(usize, usize)> =
-            order.iter().zip(lv).enumerate().filter(|(_, (at, l))| **at > 0 && shows(l)).map(|(i, (at, _))| (*at, i)).collect();
+            order.iter().zip(lv).enumerate().filter(|(_, (at, l))| **at > 0 && shows_shape(l)).map(|(i, (at, _))| (*at, i)).collect();
         objects.sort_unstable();
         objects.into_iter().map(|(_, i)| i).collect()
     };
@@ -2118,7 +2226,7 @@ fn put_crop_object_last(all: &mut Vec<Vec<Node>>, orders: &[Vec<usize>]) {
         (!objects.is_empty()).then_some((k, objects))
     });
     let Some((k, mut objects)) = found else { return };
-    let shown = |lv: &[Node]| lv.iter().filter(|l| shows(l)).count();
+    let shown = |lv: &[Node]| lv.iter().filter(|l| shows_shape(l)).count();
     if objects.is_sorted() && objects.len() == shown(&all[k]) && all[k + 1..].iter().all(|lv| shown(lv) == 0) {
         return;
     }
@@ -2427,6 +2535,13 @@ impl Drop for Mixing {
     }
 }
 
+/// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
+/// past the budget of [`pathfinder_children`].
+pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
+    let _refused = RefusedScope::enter(None);
+    pathfinder_pieces(None, group, None, None).ok()
+}
+
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
 /// budget the shapes its members take part as ([`leaves`]), so that an operation around it does not
 /// work them out again. With `shared`, the symbol art is counted there instead of afresh for each
@@ -2466,7 +2581,7 @@ fn pathfinder_pieces(
             PlacedTotal::restore(placed);
             crate::bake::restore_nested(nested);
             let nodes = SymbolNodes::default();
-            let (mut lv, paint) = (vec![], OwnPaint::default());
+            let (mut lv, paint) = (vec![], OwnPaint::for_op(PathfinderOp::HardMix));
             for c in group.children_over_clipping_path() {
                 operand_leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
             }
@@ -2503,7 +2618,8 @@ fn pathfinder_pieces(
         group.children_over_clipping_path().cloned().collect()
     };
     let effects = || group.appearance.effects.iter().filter(|e| e.visible);
-    let _marked = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::reshape::ShapeSources::mark);
+    // The operations that keep a clipping path only for its fills tell its strokes apart as well.
+    let _marked = effects().any(|e| op_of(&e.id).is_some_and(|op| !is_shape_mode(op))).then(crate::reshape::ShapeSources::mark);
     for (at, e) in effects().enumerate() {
         let mixes = |e: &Effect| matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
         let _mixing = Mixing::enter(effects().skip(at).any(mixes));
@@ -2538,22 +2654,30 @@ fn pathfinder_pieces(
         }
         let Some(op) = op_of(&e.id) else { continue };
         let options = PathfinderEffectOptions::from_params(&e.params);
-        let shape_mode =
-            matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
+        let shape_mode = is_shape_mode(op);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
-        let (mut segments, paint) = (0, OwnPaint::default());
+        let (mut segments, paint) = (0, OwnPaint::for_op(op));
+        // What Crop crops to when the object in front is a clip group: the region of its clipping path, so
+        // that the art the clip group shows stays.
+        let mut crop_region: Option<Node> = None;
         // The leaves of each member, and their places in the order of the objects.
         let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = stack
             .iter()
             .map(|c| {
                 let mut lv = vec![];
                 operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
+                clipped::drop_unfilled(&paint, &mut lv);
                 let order = paint.take_order(lv.len());
+                let region = paint.take_crop_region(&lv, &order);
+                if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
+                    crop_region = region;
+                }
                 (shaped_leaves(doc, lv, &mut segments), order)
             })
             .unzip();
-        if nodes.spent() || !within_budget(all.iter().flatten()) || !spend_leaves(all.iter().flatten()) {
+        let taken = || all.iter().flatten().chain(&crop_region);
+        if nodes.spent() || !within_budget(taken()) || !spend_leaves(taken()) {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         }
         taken_in = true;
@@ -2571,7 +2695,10 @@ fn pathfinder_pieces(
         // that their own effects left nothing of.
         let mut collapsed: Vec<u64> = vec![];
         if op == PathfinderOp::Crop {
-            put_crop_object_last(&mut all, &orders);
+            match crop_region {
+                Some(region) => all.push(vec![region]),
+                None => put_crop_object_last(&mut all, &orders),
+            }
             // A path without points takes no part, so it is not the front object.
             for lv in &mut all {
                 lv.retain(|l| !has_no_points(l) || is_empty_operand(l));
@@ -2780,11 +2907,18 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
         }
 }
 
+/// Does `item` draw anything: does it paint ([`paints`]), or is it a stroke of no weight with an
+/// effect of its own that creates pixels without painted input, such as a Rasterize on white
+/// ([`AppearanceItem::paints_without_input`]) or an SVG filter that can be read?
+pub fn draws(item: &AppearanceItem) -> bool {
+    paints(item) || item.paints_without_input_with(crate::raster::can_be_read)
+}
+
 /// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
-/// paint, or does it stand for an open path that a vector file holds unpainted
+/// draw ([`draws`]), or does it stand for an open path that a vector file holds unpainted
 /// ([`vectorcraft_doc::open_fills::OpenFill::Outline`])?
 pub(crate) fn makes_piece(item: &AppearanceItem) -> bool {
-    paints(item) || matches!(item, AppearanceItem::Fill(f) if matches!(f.open, open_fills::OpenFill::Outline { .. }))
+    draws(item) || matches!(item, AppearanceItem::Fill(f) if matches!(f.open, open_fills::OpenFill::Outline { .. }))
 }
 
 /// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
@@ -2951,11 +3085,12 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
                     None => members(doc, n, paint, out, live),
                 }
             }
-            NodeKind::Text(t) => {
-                let (each, all) = crate::reshape::glyph_outlines(t);
-                let paths = if paint.is_some() && !n.appearance.split_contents().1.iter().any(paints) { each } else { vec![all] };
-                for path in paths.iter().filter(|p| !p.elements().is_empty()) {
-                    out.push((PathData::from_bezpath(path).transformed(t.xf), FillRule::NonZero));
+            NodeKind::Text(_) => {
+                if paint.is_some() && !n.appearance.split_contents().1.iter().any(paints) {
+                    out.extend(crate::type_combine::letter_shapes(doc, n));
+                } else {
+                    let letters = crate::type_combine::letters_outline(doc, n).filter(|path| !path.is_empty());
+                    out.extend(letters.map(|path| (path, FillRule::NonZero)));
                 }
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } => members(doc, n, paint, out, live),
@@ -3293,8 +3428,12 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             let _later = crate::raster::LaterGroups::enter(n);
             // What the live members draw and the other members share one total of placed art.
             let _total = PlacedTotal::enter();
-            // The live members with their own effects, then the other members with theirs.
-            m = crate::reshape::outlined_members(doc, &m);
+            // The type that places its image, the live members with their own effects, then the other
+            // members with theirs.
+            if !pathfinder {
+                crate::member_images::place_type_members(doc, &mut m);
+            }
+            m = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &m));
             members_as_drawn(doc, &mut m);
         }
         // Art without a visible fill or stroke of its own can be copied whole, which leaves out the
@@ -3347,12 +3486,19 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     evaluate_container_rows(doc, n, paints)
 }
 
+/// Evaluate a container, charging for the nodes its paint rows make before creating them. A hidden
+/// row makes hidden paint, as [`evaluate_container_rows`] says.
+/// Returns `None` if the rows exceed the generation budget or a Transform effect copies the container.
+pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    evaluate_container_carrying(doc, n, paints_when_shown, true).map(|(art, _)| art)
+}
+
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
 /// their place in the paint order. A hidden one ([`paints_when_shown`]) makes paths whose one fill or
 /// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
 /// effects measure like the other paths.
 pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
-    evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
+    evaluate_container_carrying(doc, n, keep, false).map(|(art, _)| art)
 }
 
 /// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
@@ -3388,12 +3534,17 @@ pub fn solids_may_carry_raster(n: &Node) -> bool {
 
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]).
-fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
+fn evaluate_container_carrying(
+    doc: Option<&Document>,
+    n: &Node,
+    keep: fn(&AppearanceItem) -> bool,
+    budget_paint: bool,
+) -> Option<(Node, crate::Carry)> {
     if !is_container(n) {
         return None;
     }
     let _refused = RefusedScope::enter_drawing(doc);
-    with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n, keep))
+    with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n, keep, budget_paint))
 }
 
 /// [`evaluate_container`] of `n`, a plain group that stands for a live object. As in the art of live objects
@@ -3401,13 +3552,22 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&Appea
 /// those of the members of a group in it with geometry effects of its own.
 pub(crate) fn evaluate_live_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let _refused = RefusedScope::enter_drawing(doc);
-    evaluated_container(doc, n, paints).map(|(art, _)| art)
+    evaluated_container(doc, n, paints, false).map(|(art, _)| art)
+}
+
+/// Count each path and the group that holds the paths when a row paints more than one shape.
+fn charge_paint_rows(n: &Node, keep: fn(&AppearanceItem) -> bool, shapes: usize, closed: Option<usize>) -> bool {
+    let nodes = n.appearance.items.iter().filter(|i| keep(i)).fold(0usize, |total, i| {
+        let count = closed.filter(|_| open_fills::fills_only_closed(i)).unwrap_or(shapes);
+        total.saturating_add(count).saturating_add(usize::from(count > 1))
+    });
+    vectorcraft_doc::live::charge_generated(nodes)
 }
 
 /// [`evaluate_container_carrying`] of `n` with the 3D effects that its members still have left on them.
-fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
+fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool, budget_paint: bool) -> Option<(Node, crate::Carry)> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        return Some(copied_container(doc, n, t, keep));
+        return (!budget_paint).then(|| copied_container(doc, n, t, keep));
     }
     let PreparedContainer { mut m, sources, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
     if paint {
@@ -3428,7 +3588,12 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         let bounds = crate::reshape::clip_bounds(doc, &m);
         charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
-        let closed = before_effects.map(|(m, refusals)| vectorcraft_doc::live::without_second_charge(refusals, || closed_shapes(doc, n, m)));
+        let closed = before_effects.map(|(m, refusals)| {
+            vectorcraft_doc::live::without_second_charge(refusals, || crate::member_images::without_places(|| closed_shapes(doc, n, m)))
+        });
+        if budget_paint && !charge_paint_rows(&m, keep, shapes.len(), closed.as_ref().map(Vec::len)) {
+            return None;
+        }
         let painted = |i: &AppearanceItem| match &closed {
             Some(closed) if open_fills::fills_only_closed(i) => {
                 // Settled before the effects, which can open a closed subpath too (Dashes).
@@ -3483,7 +3648,7 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
 fn combine_members(doc: Option<&Document>, m: &mut Node) {
     drop_shaper_sources(m);
     let hook = |c: &Node| member_art(doc, c);
-    let result = pathfinder_children(doc, m, Some(&hook)).unwrap_or_default();
+    let result = crate::member_images::without_places(|| pathfinder_children(doc, m, Some(&hook))).unwrap_or_default();
     let replaced = cuts_members(m);
     if let Some(ch) = m.children_mut() {
         *ch = result;
@@ -3522,7 +3687,7 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
         let _later = crate::raster::LaterGroups::enter(n);
         // What the live members draw and the other members share one total of placed art.
         let _total = PlacedTotal::enter();
-        source = crate::reshape::outlined_members(doc, &source);
+        source = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &source));
         members_as_drawn(doc, &mut source);
     }
     (m, guides, source)
@@ -3578,6 +3743,21 @@ fn keep_closed_subpaths(n: &mut Node) -> bool {
     }
 }
 
+/// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
+/// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
+/// Each copy that a Transform effect makes with the raster effects before it gives its own.
+pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
+    let Some(members) = art.children().filter(|_| has_own_paint(n)) else { return };
+    if let Some(t) = crate::reshape::copied_container_raster_at(n) {
+        let mut before = n.clone();
+        before.appearance.effects.truncate(t);
+        return members.iter().for_each(|copy| each_own_paint_art(&before, copy, f));
+    }
+    // Inside the clip group of clipping type that paints strokes.
+    let members = crate::reshape::painted_clip_inner(art).and_then(Node::children).unwrap_or(members);
+    members.iter().filter(|c| c.id == n.id).enumerate().for_each(|(row, c)| f(row, c));
+}
+
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
 /// as plain art: its Pathfinder effects evaluated, the effects before the Transform effect at `t`
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
@@ -3596,7 +3776,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
     // An Outline Stroke effect after the Transform effect is not among the effects of the source.
     let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
-    let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
+    let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep, false).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
@@ -3712,10 +3892,12 @@ fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
 /// through the groups and layers it walks and the art it evaluates (symbol art, Pathfinder members and
 /// mask art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members, those in the art of a symbol instance counted apart
-/// ([`counting_own_members`]): past either limit, members stay as they are. Once a placement limit
-/// ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members left stay as they are
-/// too. The art of the images and symbol instances among them keeps to a total of its own
-/// ([`DrawnPlaced`]), and one it has no room for keeps its effects and those in its mask. A member that
+/// ([`counting_own_members`]): past either limit, members stay as they are. A group or layer with live
+/// objects stays whole if applying its own effects exceeds the generation budget, and its siblings
+/// still draw. Once a placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art,
+/// the members left stay as they are too. The art of the images and symbol instances among them
+/// keeps to a total of its own ([`DrawnPlaced`]), and one it has no room for keeps its effects and those
+/// in its mask. A member that
 /// a limit leaves with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
 /// incomplete ([`crate::reshape::note_inline_art_left`]). An image or symbol instance that stays by
 /// rule, without `doc` or for a mask or the effects of an instance around it ([`DrawnPlaced::stays`],
@@ -3734,6 +3916,43 @@ pub(crate) fn members_as_drawn_beside_masks(doc: Option<&Document>, n: &mut Node
     draw_members(doc, n, false);
 }
 
+/// The art `make` gives in place of `was`, if the placement budget allows it.
+fn replaced(was: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    if !vectorcraft_doc::live::counts_work() {
+        return make();
+    }
+    let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
+    vectorcraft_doc::live::charging_unreserved(make, added).flatten()
+}
+
+fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
+    use vectorcraft_doc::live::{generation_refusals, subtree_has_live};
+
+    let container = is_container(c);
+    let refusals = generation_refusals();
+    let art = replaced(c, || {
+        if !container {
+            crate::reshape::own_effects_art(doc, c)
+        } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
+            compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
+        } else {
+            None
+        }
+    });
+    if container && generation_refusals() != refusals && subtree_has_live(c) {
+        crate::reshape::note_unexpanded_live_art();
+        return;
+    }
+    match art {
+        Some(a) => *c = Arc::new(a),
+        None if container && !three_d::reshapes_three_d_members(c) => {
+            three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
+        }
+        None if container => draw_members(doc, Arc::make_mut(c), masks),
+        None => {}
+    }
+}
+
 /// [`members_as_drawn`], or with `masks` off [`members_as_drawn_beside_masks`].
 fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let _refused = RefusedScope::enter_drawing(doc);
@@ -3746,17 +3965,9 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     };
     let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
-    // The art `make` gives in place of `was`; `None` as well when the placement limit refuses it.
-    let replaced = |was: &Node, make: &dyn Fn() -> Option<Node>| {
-        if !vectorcraft_doc::live::counts_work() {
-            return make();
-        }
-        let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
-        vectorcraft_doc::live::charging_unreserved(make, added).flatten()
-    };
     // The clipping path's own geometry effects shape it before the effects around it do.
     if let Some(path) = clip.and_then(|k| ch.get_mut(k))
-        && let Some(applied) = replaced(path, &|| crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member))
+        && let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member))
     {
         *path = Arc::new(applied);
     }
@@ -3777,19 +3988,19 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         }
         if instance {
             let around = c.extras().inside_symbols.clone().unwrap_or_default();
-            if let Some(art) = replaced(c, &|| in_symbols(&around, || drawn_instance(doc?, c, masks))) {
+            if let Some(art) = replaced(c, || in_symbols(&around, || drawn_instance(doc?, c, masks))) {
                 *c = Arc::new(art);
             }
             continue;
         }
         if image {
-            if let Some(art) = replaced(c, &|| drawn_image(doc, c, masks)) {
+            if let Some(art) = replaced(c, || drawn_image(doc, c, masks)) {
                 *c = Arc::new(art);
             }
             continue;
         }
         if masks && has_undrawn_mask(c) {
-            let art = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, m)));
+            let art = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, || drawn_mask(doc, m)));
             // Refused: the members left stay as they are, this one included.
             let Some(art) = art else {
                 crate::reshape::note_inline_art_left(|| true);
@@ -3805,23 +4016,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         if is_container(c) && (crate::has_solid(c) || crate::has_revolve(c)) {
             continue;
         }
-        let art = replaced(c, &|| {
-            if !is_container(c) {
-                crate::reshape::own_effects_art(doc, c)
-            } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-                compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
-            } else {
-                None
-            }
-        });
-        match art {
-            Some(a) => *c = Arc::new(a),
-            None if is_container(c) && !three_d::reshapes_three_d_members(c) => {
-                three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
-            }
-            None if is_container(c) => draw_members(doc, Arc::make_mut(c), masks),
-            None => {}
-        }
+        draw_member_art(doc, c, masks);
     }
 }
 
@@ -4000,7 +4195,7 @@ pub(crate) fn has_undrawn_mask(n: &Node) -> bool {
         || crate::has_revolve(n)
         || (!is_container(n)
             && !crate::reshape::has_own_effects_art(n)
-            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n)));
+            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n) || n.combines_letters()));
     !keeps && (holds_live(&mask.art) || is_undrawn_shown(&mask.art))
 }
 
@@ -4019,16 +4214,18 @@ fn holds_live(n: &Node) -> bool {
 /// calls running have no more members to visit ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Option<Node> {
     let _hidden = mask.disabled.then(crate::HiddenArt::enter);
-    let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
-    let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
-    let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
-    as_painted(|| members_as_drawn(doc, &mut holder));
-    if DrawnFrame::spent() && holds_undrawn(&holder) {
-        return None;
-    }
-    let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
-    drawn.visible = mask.art.visible;
-    Some(drawn)
+    crate::member_images::without_places(|| {
+        let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
+        let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
+        let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
+        as_painted(|| members_as_drawn(doc, &mut holder));
+        if DrawnFrame::spent() && holds_undrawn(&holder) {
+            return None;
+        }
+        let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
+        drawn.visible = mask.art.visible;
+        Some(drawn)
+    })
 }
 
 /// Replace the art of the opacity mask of `n` by the art it draws ([`drawn_mask`]). `false` when that

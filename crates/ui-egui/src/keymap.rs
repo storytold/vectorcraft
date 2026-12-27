@@ -7,7 +7,9 @@
 //! for an Effect menu item, or `plugin:<id>` for a filter plug-in's Object › Plug-ins item
 //! (`plugin.dialog {id}`). An opacity preset or a menu item with params of its own, such as a
 //! Type › Change Case item, is its command with its params (`type.changeCase {"case":"upper"}`), as
-//! [`CommandRef::key`] writes it. Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
+//! [`CommandRef::key`] writes it. So is a setting's row on the Preferences tab
+//! (`ui.preferences.toggle {"key":"usePreciseCursors"}`) and on the While Held tab
+//! (`ui.whileHeld {"command":"view.smartGuides"}`). Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
 //! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
 use std::collections::HashSet;
@@ -18,6 +20,7 @@ use craft::ui::runtime::commands::{self, ChromeCommand, CommandSet as _};
 use serde_json::{Value, json};
 
 use crate::shortcut_editor::{self, EffectItem, Entry, Snapshot};
+use crate::shortcuts::switches;
 
 /// Menu commands whose label flips between Show and Hide (see `menus::dynamic_label`).
 pub const TOGGLES: &[&str] = &[
@@ -77,10 +80,10 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
         return command;
     }
     // The items of Type › Change Case run one command with a different `case`, so each is its own entry (#14628), and so
-    // is every other menu item with params of its own.
+    // is every other menu item with params of its own and every setting of the Preferences and While Held tabs.
     if key.contains(' ')
         && let Some(command) = CommandRef::parse_key(key)
-        && shortcut_editor::has_item_row(&command.id, &command.params)
+        && (shortcut_editor::has_item_row(&command.id, &command.params) || switches::has_row(&command))
     {
         return command;
     }
@@ -286,6 +289,10 @@ pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<Comma
             let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_path(path);
             if let Some(tool) = e.key.strip_prefix("tool:") {
                 def = def.with_kind(CommandKind::Tool { group: Some(tool.to_string()) });
+            }
+            // The release of the key fires too, and it puts the setting back.
+            if def.command.id == switches::WHILE_HELD {
+                def = def.with_kind(CommandKind::Momentary);
             }
             if TOGGLES.contains(&e.key.as_str()) {
                 def = def.toggle();
