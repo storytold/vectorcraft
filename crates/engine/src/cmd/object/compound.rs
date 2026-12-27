@@ -1,7 +1,7 @@
-use super::{
-    Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, Paint, PathData, Result, Session, Value, json, ok, selected_roots,
-};
+use super::{Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, PathData, Result, Session, Value, json, ok, selected_roots};
 use craft_geom::SubPath;
+pub(in super::super) use vectorcraft_flatten::clipping::{as_clipping_path, is_clipping_path_kind};
+use vectorcraft_flatten::clipping::{check_clipping_path, mark_clipping_path, unpaint};
 
 pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
@@ -268,41 +268,6 @@ pub(crate) fn refresh_positional_masks(before: &Document, doc: &mut Document) {
 /// stays unpainted after Release).
 pub(in super::super) fn make_clipping_path(d: &mut Document, top: NodeId) -> Result<()> {
     as_clipping_path(d.node_mut(top).ok_or(EngineError::NoNode(top))?)
-}
-
-/// Turn path, compound path or text `c` into a clipping path (its paint goes).
-pub(in super::super) fn as_clipping_path(c: &mut Node) -> Result<()> {
-    check_clipping_path(c)?;
-    mark_clipping_path(c);
-    Ok(())
-}
-
-fn mark_clipping_path(c: &mut Node) {
-    unpaint(c);
-    c.set_clipping_path(true);
-}
-
-pub(in super::super) fn is_clipping_path_kind(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
-}
-
-fn check_clipping_path(n: &Node) -> Result<()> {
-    if is_clipping_path_kind(n) {
-        Ok(())
-    } else {
-        Err(EngineError::Other("the top object must be a path, compound path or text object to use as a clipping mask".into()))
-    }
-}
-
-/// Take away the paint of path, compound path or text `c`: its fills and strokes, and its
-/// characters' fill and stroke colors.
-fn unpaint(c: &mut Node) {
-    c.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
-    if let NodeKind::Text(t) = &mut c.kind {
-        for r in &mut t.runs {
-            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
-        }
-    }
 }
 
 /// A group mask needs eligible members and at least one visible member.

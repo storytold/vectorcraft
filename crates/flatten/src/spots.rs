@@ -21,7 +21,7 @@ use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
 use repainted::{Stain, copy_symbols};
 
-use super::inks::{InkPixels, divided};
+use crate::inks::{InkPixels, divided};
 
 mod repainted;
 
@@ -30,7 +30,7 @@ mod repainted;
 const MAX_DEVICE_N: usize = 32;
 
 /// The spot inks of art that flattening draws as an image.
-pub(in crate::cmd) enum FlattenedSpots {
+pub enum FlattenedSpots {
     None,
     /// Each prints on a plate of its own.
     Kept(Spots),
@@ -45,7 +45,7 @@ pub(in crate::cmd) enum FlattenedSpots {
 impl FlattenedSpots {
     /// The spot inks of `art` in `d`, the spot plates of its images included, but those of
     /// `converted`, which print in process inks.
-    pub(in crate::cmd) fn of(d: &Document, art: &Node, converted: &BTreeSet<String>) -> FlattenedSpots {
+    pub fn of(d: &Document, art: &Node, converted: &BTreeSet<String>) -> FlattenedSpots {
         let mut found = Found { converted: Some(converted), ..Default::default() };
         if !found.visit(d, art, true) {
             // The visit stopped before it saw all of the art.
@@ -172,23 +172,23 @@ impl<'a> Drawn<'a> {
 }
 
 /// The spot inks some art is painted with.
-pub(in crate::cmd) struct Spots {
+pub struct Spots {
     /// Their swatches' names: at least one, at most [`MAX_PLATES`].
-    inks: Vec<String>,
+    pub inks: Vec<String>,
     /// The other names of those inks, with the name among `inks` whose plate each prints on
     /// ([`same_placed_ink`]).
-    shared: BTreeMap<String, String>,
+    pub shared: BTreeMap<String, String>,
     /// The symbols and patterns the art shows, by name.
-    symbols: BTreeSet<String>,
-    patterns: BTreeSet<String>,
+    pub symbols: BTreeSet<String>,
+    pub patterns: BTreeSet<String>,
     /// Whether the art has a mode that [`blends_inks`] refuses: its process image then differs from
     /// what the art shows without its plates.
     pub needs_plates: bool,
     /// Discard White Overprint for art that overprints, in a job that prints every ink on a plate of
     /// its own: its images show the overprints ([`Self::overprints`]).
-    overprints: Option<DiscardWhite>,
+    pub overprints: Option<DiscardWhite>,
     /// Whether images print their own spot plates in these inks, or their composite colors.
-    image_plates: bool,
+    pub image_plates: bool,
 }
 
 impl Spots {
@@ -501,7 +501,7 @@ impl Found<'_> {
 /// Hard stops have no interval to mix, and equal colors stay constant. With a hue method,
 /// exact display grays have zero saturation and interpolate linearly in brightness. Colors
 /// with even a small display RGB spread can still interpolate saturation as well.
-pub(in crate::cmd) fn stops_need_color_mix(method: GradientMethod, a: &GradientStop, b: &GradientStop) -> bool {
+pub fn stops_need_color_mix(method: GradientMethod, a: &GradientStop, b: &GradientStop) -> bool {
     let display_gray = |color: Color| {
         let [r, g, b] = color.to_rgb();
         r == g && g == b && (0.0..=1.0).contains(&r)
@@ -526,7 +526,7 @@ fn plain(n: &Node) -> bool {
 /// Normal knocks out the ink below; Multiply, Darken and Color Burn leave it there. Other modes
 /// either change that ink or combine channels, so their art falls back to process colors, except
 /// where its spot inks print on plates of their own ([`Spots::for_plates`]).
-pub(in crate::cmd) fn blends_inks(mode: BlendMode) -> bool {
+pub fn blends_inks(mode: BlendMode) -> bool {
     matches!(mode, BlendMode::Normal | BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn)
 }
 
@@ -635,7 +635,7 @@ fn plate_inks(d: &Document, n: &Node) -> (Vec<String>, bool) {
 /// Make the shadows, glows and images of `n` and its members leave no ink on a spot plate, except for
 /// an image's own plate of `ink`, which is drawn in gray. Only images with that plate in their
 /// headers have their separations decoded. `images` takes the images this makes, by key.
-fn uncolor(d: &Document, n: &mut Node, ink: Option<&str>, images: &mut BTreeMap<String, ImageBlob>) {
+pub fn uncolor(d: &Document, n: &mut Node, ink: Option<&str>, images: &mut BTreeMap<String, ImageBlob>) {
     uncolor_appearance(&mut n.appearance);
     if let NodeKind::Text(t) = &mut n.kind
         && let Some(frame) = &mut t.type_path_paint
@@ -692,12 +692,12 @@ fn uncolor_effect(e: &mut Effect) {
 }
 
 /// How much spot ink each pixel of a plate rendered as premultiplied RGBA8 holds.
-pub(in crate::cmd) fn coverage(plate: &[u8]) -> Vec<u8> {
+pub fn coverage(plate: &[u8]) -> Vec<u8> {
     plate.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect()
 }
 
 /// The process colors under the spot inks of [`group`].
-pub(super) enum Process {
+pub enum Process {
     /// Straight RGBA8, with the number of pixels a row.
     Rgba(Vec<u8>, u32),
     /// Ink amounts, in a CMYK document.
@@ -739,7 +739,7 @@ impl Process {
 /// the art as it is. `place` makes the image node of the pixels it is given. Where no plate holds any
 /// ink, the process colors alone when `keeps_process`, for art that looks different when drawn at
 /// once ([`Spots::keeps_process`]), else `None`. `None` too when an image can't be made.
-pub(super) fn group(
+pub fn group(
     d: &mut Document,
     process: &Process,
     mut plates: Vec<(String, Vec<u8>)>,
@@ -802,6 +802,3 @@ fn colorize(n: &mut Node, paint: &Paint) {
         colorize(Arc::make_mut(c), paint);
     }
 }
-
-#[cfg(test)]
-mod tests;

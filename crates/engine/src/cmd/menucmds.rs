@@ -13,6 +13,7 @@ use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::text::wrap_outline_units;
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling};
+pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, unique_key};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -813,32 +814,6 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
-}
-
-// ---------- Rasterize / Crop ----------
-
-pub(crate) const MAX_PIXELS: f64 = 64.0e6;
-
-/// A copy of `doc` whose only content is `nodes` (paint order), for offscreen rendering.
-pub(crate) fn isolated_doc(doc: &vectorcraft_doc::Document, nodes: Vec<Node>) -> vectorcraft_doc::Document {
-    let mut tmp = doc.clone();
-    let mut layer = Node::layer(NodeId(u64::MAX), "raster", vectorcraft_doc::LayerColor::Preset(0));
-    if let Some(ch) = layer.children_mut() {
-        *ch = nodes.into_iter().map(Arc::new).collect();
-    }
-    tmp.layers = vec![Arc::new(layer)];
-    tmp
-}
-
-pub(crate) fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
-    let mut i = d.images.len() + 1;
-    loop {
-        let k = format!("{stem}-{i}");
-        if !d.images.contains_key(&k) {
-            return k;
-        }
-        i += 1;
-    }
 }
 
 /// `doc` rendered over `region` with `opts` in color model `color` (premultiplied RGBA).
