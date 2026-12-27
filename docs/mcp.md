@@ -16293,8 +16293,9 @@ every shape still unmeasured when one run reaches its limit of work; the reply's
 ## Smooth
 
 `object.path.smooth` smooths the selected paths (or the objects in `ids`), compound path members included, as one undo
-step. `level` is the Smooth slider's, a whole number from 0 (minimum smoothing: the path stays within 0.1% of its longer
-side) to 100 (maximum smoothing); `auto: true` (Auto-Smooth) uses level 50, the default. Each path is smoothed along
+step. `level` is the Smooth slider's, a whole number from 0 (exact no-op) to 100 (maximum smoothing); `auto: true`
+(Auto-Smooth) picks an adaptive level in 15..=65 from the targeted paths' irregularity, while omitting both `level` and
+`auto` defaults to level 50. Each path is smoothed along
 its length, more the higher the level (none at level 0), so jags go first and then bumps and waves, and at level 100
 the waves along a path flatten towards one bend. It is then refitted with curves, keeping a corner only where it turns
 back on itself; with anchor points or segments of a path direct-selected (and no `ids`), only the sections between
@@ -16313,7 +16314,7 @@ keeps the segment's direction when the smoothed path there turns back by 90° or
 path, the curve keeps the direction of the part outside the drag. A segment leading out of the stretch that is within
 `radius` of the drag for no more than 1/64 of `radius` from the stretch's anchor is left as it is, and the stretch ends
 at that anchor, so a call that reaches an anchor an earlier call added at the edge of its reach does not split the
-segment beyond it again (the 1/64 share is VectorCraft's own value). `object.path.smooth` and Simplify keep each end's direction.
+segment beyond it again (the 1/64 share is VectorCraft's own value). Simplify (and selected runs of `object.path.smooth` that meet a smooth anchor) keep each end's direction.
 
 `path.smoothRegion` keeps an anchor as a corner where the path turns by more than 57.5° (an angle inside the corner
 under 122.5°) at the anchor and also over `radius` and over twice `radius` on either side of it (on a closed path that the drag reaches all the
@@ -16369,11 +16370,13 @@ are VectorCraft's own.
 
 In the desktop app, Object › Path › Smooth, the canvas context menu's Smooth… (listed while the selection holds a
 path) and the Contextual Task Bar's Smooth (with a path selected whole with the Direct Selection tool) open the
-canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) at the
-Auto-Smooth level. The canvas previews the result. Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
+canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) starting at `0`
+(untouched) until moved or Auto-Smooth is clicked. Once changed, the canvas previews the result. Enter, the Close
+button, or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
 Escape restores the paths. `ui.inspect` lists the popover as dialog `smoothSlider` with field `level`. `ui.dialog.set`
 moves the slider and refuses a level outside 0..100, `ui.dialog.confirm` keeps the result as Enter does, and
-`ui.dialog.cancel` restores the paths as Escape does. `ui.smoothAuto` moves the open slider back to the Auto-Smooth level.
+`ui.dialog.cancel` restores the paths as Escape does. `ui.smoothAuto` applies Auto-Smooth's adaptive level to the open
+slider and previews it.
 
 ## Circle through two or three points
 
