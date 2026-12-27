@@ -417,9 +417,12 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 }
 
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
-/// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
-/// and no command runs when there is nothing to deselect or add. `true` on a layer whose art is
-/// selected already still ends the selection of text, as `selected = true` on one object does.
+/// visible, unlocked art with `select.add`, each object whole: a path with only some anchors or
+/// segments selected and type selected by its type path alone are added too. The rest of the
+/// selection, ruler guides included, stays, and no command runs when there is nothing to deselect or
+/// add. After `select.add`, other type selected by its type path is selected itself. `true` on a
+/// layer whose art is selected already still ends the selection of text, as `selected = true` on one
+/// object does.
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
@@ -455,8 +458,14 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
                 _ => candidates.push(o),
             }
         }
-        let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
+        // An object selected only in part, itself or by a path inside it, is added too, which selects
+        // it whole.
+        let picked = st.selection.with_picked_paths(&st.doc);
+        let held: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
+        let mut have = held.clone();
+        have.retain(|o| !picked.contains(o) && !st.selection.is_part_selected(*o));
         let mut ids = Vec::new();
+        let mut added = 0;
         for o in candidates {
             if have.contains(&o) {
                 had = true;
@@ -465,9 +474,12 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
             if !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) || (s.guides_locked() && crate::is_guide_path(&st.doc, o)) {
                 continue;
             }
-            // Only art that would be added counts toward the limit.
-            if selected.len() + ids.len() >= MAX_LISTED {
-                return Ok((ids, true));
+            // Only art that is not selected yet counts toward the limit.
+            if !held.contains(&o) {
+                if selected.len() + added >= MAX_LISTED {
+                    return Ok((ids, true));
+                }
+                added += 1;
             }
             have.insert(o);
             ids.push(o);
@@ -483,8 +495,8 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         }
         return Ok(Data::Undefined);
     }
-    let command_id = if on { "select.add" } else { "select.toggle" };
-    on_doc(h, doc.uid, false, |h| command(h, command_id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    let (command_id, params) = super::selected_command(&ids, on);
+    on_doc(h, doc.uid, false, |h| command(h, command_id, &params))?;
     super::text::selection::end_in(h, doc.uid);
     Ok(Data::Undefined)
 }

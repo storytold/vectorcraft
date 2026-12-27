@@ -30,6 +30,12 @@ impl HostHooks for VectorcraftApp {
         self.three_d_dialog.as_ref().and_then(|s| s.data.read().ok().and_then(|d| d.surfaces.clone()))
     }
 
+    fn type_paste_conflict_target(&self, command: &str, params: &Value) -> Option<Value> {
+        use crate::panels::character::{TYPE_PASTE, type_paste_into};
+
+        (command == TYPE_PASTE).then(|| type_paste_into(params))
+    }
+
     fn save_command_output_named_then(&mut self, id: &str, name: &str, params: Value, then: ThenPath) -> Result<Value, String> {
         io::export::save_command_output_named(self, id, name, params, move |app, path| then(app, path))
     }

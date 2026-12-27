@@ -203,7 +203,7 @@ fn break_text(s: &mut Session, p: &Value) -> Result<Value> {
         if count > MAX_PIECES {
             return Err(EngineError::Other("Too many pieces to make at once".into()));
         }
-        let pieces: Vec<TextObject> = ranges.into_iter().filter_map(|r| src.piece(r, by == By::Paragraphs)).collect();
+        let pieces: Vec<TextObject> = ranges.into_iter().filter_map(|r| src.piece(r, by == By::Paragraphs, by != By::Glyphs)).collect();
         if pieces.is_empty() {
             skipped.push(id);
         } else {
@@ -229,7 +229,7 @@ fn split_text(s: &mut Session, _: &Value) -> Result<Value> {
     let text = &src.text;
     let (a, b) = (edit::floor_char(text, a.min(b)), edit::floor_char(text, a.max(b)));
     let cuts: Vec<(usize, usize)> = if a == b { vec![(0, a), (a, text.len())] } else { vec![(0, a), (a, b), (b, text.len())] };
-    let pieces: Vec<TextObject> = cuts.into_iter().filter_map(|r| src.piece(r, true)).collect();
+    let pieces: Vec<TextObject> = cuts.into_iter().filter_map(|r| src.piece(r, true, true)).collect();
     if pieces.len() < 2 {
         return Err(EngineError::Other("Nothing to split at the cursor".into()));
     }

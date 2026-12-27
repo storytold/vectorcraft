@@ -37,6 +37,7 @@ pub mod library_panel;
 pub mod links;
 pub mod magic_wand;
 pub(crate) use vectorcraft_ui_dialogs::panels::memo;
+pub(crate) mod menu_options;
 pub mod navigator;
 pub mod opentype;
 pub(crate) mod option_rows;
@@ -738,6 +739,9 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Fonts panel. The web build has no font store, so it has no such panel.
 pub(crate) const FONTS_ID: &str = "fonts";
 
+/// The ArtCraft Library panel. The web build keeps no ArtCraft sign-in, so it has no such panel.
+pub(crate) const ARTCRAFT_LIBRARY_ID: &str = "artcraftLibrary";
+
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -785,6 +789,8 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "glyphs" => glyphs::show(app, ui),
         #[cfg(not(target_arch = "wasm32"))]
         FONTS_ID => fonts::show(app, ui),
+        #[cfg(not(target_arch = "wasm32"))]
+        ARTCRAFT_LIBRARY_ID => crate::artcraft_account::show_library(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
@@ -805,6 +811,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
         concept_vector::ID => concept_vector::show(app, ui),
+        crate::artcraft_generate::ID => crate::artcraft_generate::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -935,6 +942,10 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!(crate::addons::packaging::ID, packaging_menu, run: runs_none),
 ];
 
+/// The check boxes that a panel draws and that are commands of its module's `run`, by the panel's id. A panel's menu can
+/// have a row for one of them.
+static PANEL_CHECKS: &[(&str, &[transform::OptionCheck])] = &[("transform", &transform::OPTION_CHECKS)];
+
 use crate::addons::packaging as packaging_menu;
 use actions::menu as actions_menu;
 use properties::quick_actions as quick_actions_menu;
@@ -947,14 +958,19 @@ pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
     PANEL_MENUS.iter().find(|m| m.id == id).map_or_else(Vec::new, |m| (m.rows)(app))
 }
 
+/// The ids of the open library panels.
+fn open_library_panels(app: &VectorcraftApp) -> Vec<String> {
+    let layout = crate::panel_docking::layout_of(&app.ui);
+    app.ui.library_panels.iter().map(|l| library_panel::panel_id(&l.kind, &l.id)).filter(|panel| layout.contains(panel)).collect()
+}
+
 /// Sets the states of every panel menu's commands, the open library panels' included, and of the
 /// Contextual Task Bar's and the Edit Toolbar drawer's.
 pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for menu in PANEL_MENUS {
         (menu.states)(app, states);
     }
-    let layout = crate::panel_docking::layout_of(&app.ui);
-    for panel in app.ui.library_panels.iter().map(|l| library_panel::panel_id(&l.kind, &l.id)).filter(|panel| layout.contains(panel)) {
+    for panel in open_library_panels(app) {
         library_panel::menu_states(app, &panel, states);
     }
     crate::canvas::task_bar::menu_states(app, states);

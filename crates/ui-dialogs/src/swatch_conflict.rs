@@ -298,7 +298,8 @@ pub fn changed(app: &mut VectorcraftApp, command: &str, params: &Value, asked: &
 
 /// The swatch conflicts paste `command` with `params` raises (`clipboard.conflicts`), with the
 /// swatches as the paste brings them: converted from another profile when it converts, and for
-/// Paste on All Artboards without the backgrounds of copied artboards, which it leaves behind.
+/// Paste on All Artboards without the backgrounds of copied artboards, which it leaves behind. A paste into type
+/// (`text.paste`) asks about the characters it brings there.
 fn found(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Vec<Value>> {
     let mut q = json!({});
     if let Some(m) = params.get("profileMismatch") {
@@ -306,6 +307,9 @@ fn found(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Vec<
     }
     if command == "edit.pasteOnAllArtboards" {
         q["allArtboards"] = json!(true);
+    }
+    if let Some(into) = app.type_paste_conflict_target(command, params) {
+        q["into"] = into;
     }
     let found = app.session_mut().execute("clipboard.conflicts", &q).ok()?;
     found["swatches"].as_array().cloned()

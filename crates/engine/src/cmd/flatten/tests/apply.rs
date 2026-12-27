@@ -522,14 +522,14 @@ fn flatten_overlapping_repeat_sources_across_parents_and_preview() {
     let empty_group = Node::group(independent.alloc_id(), vec![]);
     independent.insert(Some(parents[0]), 1, empty_group).unwrap();
     assert_eq!(
-        split_placed_source_groups(&independent, &root_ids, &[None, None], &[false, false], vec![vec![0, 1]]).unwrap(),
+        split_placed_source_groups(&independent, &root_ids, &[None, None], &[false, false], vec![vec![0, 1]], &[]).unwrap(),
         vec![(vec![0, 1], false)]
     );
     for parent in parents {
         independent.node_mut(parent).unwrap().opacity = 0.5;
     }
     assert_eq!(
-        split_placed_source_groups(&independent, &root_ids, &[None, None], &[false, false], vec![vec![0, 1]]).unwrap(),
+        split_placed_source_groups(&independent, &root_ids, &[None, None], &[false, false], vec![vec![0, 1]], &[]).unwrap(),
         vec![(vec![0], false), (vec![1], false)]
     );
     let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});

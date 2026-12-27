@@ -6,6 +6,28 @@ use egui::{Ui, vec2};
 use serde_json::json;
 use vectorcraft_effects::{GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, SurfaceMap};
 
+#[test]
+fn map_art_offers_clear_all_when_maps_exist_without_surfaces() {
+    let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let effect = vectorcraft_effects::CLASSIC_REVOLVE;
+    let mut data = super::super::three_d::data(&app, Some(effect), &serde_json::Map::new());
+    data.surface_error = Some("Revolve profile is too complex".into());
+    let mut fields = DialogFields::new();
+    assert_eq!(map_art_params(&data, &fields, effect).len(), 1);
+    store_map(&mut fields, 1, Some(&map(0.0)));
+    let rows = map_art_params(&data, &fields, effect);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].key, "__mapSurfaceError");
+    assert_eq!(rows[1].key, "__mapActions");
+
+    data.surface_error = None;
+    data.surfaces = Some(Default::default());
+    let rows = map_art_params(&data, &fields, effect);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "__mapActions");
+    assert!(map_art_params(&data, &DialogFields::new(), effect).is_empty());
+}
+
 fn flat_symbol_picture(x: f64, y: f64) -> std::sync::Arc<egui::ColorImage> {
     use craft::ui::dialog::StackDialog as _;
 

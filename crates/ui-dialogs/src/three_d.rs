@@ -30,6 +30,8 @@ pub struct Data {
     pub selected: bool,
     /// The numbered surfaces Map Art shows; set only while its page shows.
     pub surfaces: Option<Arc<Vec<MapSurface>>>,
+    /// Why the surfaces could not be listed, when the effect reports an error.
+    pub surface_error: Option<String>,
 }
 
 /// Whether the active canvas should give its selection marks to the 3D dialog.

@@ -326,6 +326,19 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
 
 /// Whether the window shows the row `key` on this platform and with `app`'s host services.
 pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
+    on_this_platform(key)
+        && match key {
+            // Only where the session keeps script grants: not without a settings folder, and not on the web.
+            script_access::KEY => app.session.script_data_dir().is_some(),
+            "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
+            // Only where a hosting page can hand files over (the web).
+            "hostSaveInPlace" => app.services.page_inbox.is_some(),
+            _ => true,
+        }
+}
+
+/// Whether the preference `key` has an effect in the app on this platform.
+pub(super) fn on_this_platform(key: &str) -> bool {
     match key {
         key if UNREAD.contains(&key) => false,
         // macOS always has the system's title bar, the web has none.
@@ -345,11 +358,6 @@ pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
         // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
         // the label's semibold face.
         "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
-        // Only where the session keeps script grants: not without a settings folder, and not on the web.
-        script_access::KEY => app.session.script_data_dir().is_some(),
-        "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
-        // Only where a hosting page can hand files over (the web).
-        "hostSaveInPlace" => app.services.page_inbox.is_some(),
         _ => true,
     }
 }

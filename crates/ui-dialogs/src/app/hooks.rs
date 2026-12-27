@@ -31,6 +31,9 @@ pub trait HostHooks {
     /// The numbered surfaces that Map Art of the open 3D dialog shows.
     fn shown_three_d_surfaces(&self) -> Option<Arc<Vec<MapSurface>>>;
 
+    /// The character range and other frames affected by a Type tool paste, as `clipboard.conflicts` takes them.
+    fn type_paste_conflict_target(&self, command: &str, params: &Value) -> Option<Value>;
+
     /// Runs command `id`, which returns a file's bytes, saves them to a file that the user picks with `name` suggested, and
     /// runs `then` with its path.
     fn save_command_output_named_then(&mut self, id: &str, name: &str, params: Value, then: ThenPath) -> Result<Value, String>;

@@ -10,14 +10,20 @@
 //! patch with single cubic edges becomes a 1×1 mesh; one with more anchors, the Coons patch of its
 //! edges, cut into cells where any edge has an anchor.
 //!
+//! A corner in a named color or in one spot ink is linked to the swatch of that name at its tint.
+//!
 //! `X!`/`X#` aren't publicly documented (the AI7 specification predates meshes).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use kurbo::{Affine, Point, Vec2};
-use vectorcraft_color::Color;
 use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 
 use super::obj::{Names, V};
+use super::paint::{Named, is_registration};
 
 /// The largest grid `/Size` read as one mesh, a side.
 pub const MAX_SIDE: usize = 256;
@@ -30,6 +36,10 @@ pub(super) const MAX_SEPARATE: usize = 16_384;
 /// anchors on its edges is cut into cells, up to 34 × 34 points, so the patch cap alone doesn't
 /// bound them.
 const MAX_POINTS: usize = MAX_PATCHES * 4;
+/// The most bytes of swatch names that the points of a file's gradient meshes hold in all, those in
+/// its symbols, patterns and brush art included. A mesh whose points could take more than is left keeps
+/// the colors of all its points without links. VectorCraft's own limit.
+pub const MAX_LINK_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most inks of an `/NChannel` colour space read.
 const MAX_INKS: usize = 32;
@@ -54,8 +64,8 @@ pub(super) enum NotOne {
     /// They don't say where they are in it (no `/Size` or `/P`, or ones that don't add up): read
     /// as separate patches, as files that don't say are.
     Unplaced,
-    /// They fill the grid but don't join up (corners or edge anchors that don't meet, or that meet
-    /// in different colors or opacities, or more lines than are kept).
+    /// They fill the grid but stay separate when corners or edge anchors don't meet, when they
+    /// differ in color, swatch or opacity, or when the grid could exceed the size limit.
     Unjoined,
 }
 
@@ -85,24 +95,47 @@ struct Ink {
     name: String,
     /// It is a spot ink: neither a process plate nor a named process color.
     spot: bool,
+    /// The swatch that a corner in this ink alone is linked to ([`linked_name`]).
+    link: Option<Arc<str>>,
+}
+
+/// Whether a corner in the named color `name`, an ink of its own when `spot`, is linked to the swatch
+/// of that name. Registration, the built-in no-paint swatch `[None]`, the spot ink `None`, and
+/// unnamed colors have no link.
+pub fn links_swatch(name: &str, spot: bool) -> bool {
+    !name.is_empty() && name != "[None]" && !(spot && name == "None") && !is_registration(name)
+}
+
+/// The name of the swatch that the named color or ink `a` (`[… (name) /kind]`) links to, read by
+/// `names`: `None` for a process plate and where the name links to none ([`links_swatch`]).
+fn linked_name(a: &[V], names: &mut Names) -> Option<String> {
+    let [.., name @ V::Str(_), kind @ V::Name(_)] = a else { return None };
+    let name = names.swatch(name)?;
+    let links = match kind.text().as_deref() {
+        Some("Process") => links_swatch(&name, false),
+        Some("Spot") => links_swatch(&name, true),
+        Some("Separation") => !PROCESS_PLATES.contains(&name.as_str()) && links_swatch(&name, true),
+        _ => false,
+    };
+    links.then_some(name)
 }
 
 impl Ink {
     /// The ink in the form [`ink`] reads, colored as `names` has it.
-    fn read(a: &[V], names: &Names) -> Option<Ink> {
+    fn read(a: &[V], names: &mut Names) -> Option<Ink> {
         let name = a.iter().find(|v| matches!(v, V::Str(_))).and_then(V::text).unwrap_or_default();
         let spot = match a.last().and_then(V::text).as_deref() {
             Some("Spot") => true,
             Some("Process") => false,
             _ => !PROCESS_PLATES.contains(&name.as_str()),
         };
-        Some(Ink { color: ink(a, names)?, name, spot })
+        Some(Ink { color: ink(a, names)?, name, spot, link: linked_name(a, names).map(Arc::from) })
     }
 }
 
 impl Space {
     /// The space `value` gives, the inks it names colored as `names` has them ([`ink`]).
-    fn read(value: Option<&V>, names: &Names) -> Space {
+    fn read(value: Option<&V>, names: &mut Names) -> Space {
         match value {
             Some(v @ (V::Name(_) | V::Str(_))) => match v.text().as_deref() {
                 Some("DeviceGray") => Space::Gray,
@@ -165,23 +198,40 @@ impl Space {
         })
     }
 
-    /// The inks the components `c` paint with, each with its place among the space's inks (below
-    /// [`MAX_INKS`]) and whether it is a spot ink. An RGB color other than white counts as one
-    /// process ink.
-    fn painted<'a>(&'a self, c: &'a [f64]) -> Vec<(usize, &'a str, bool)> {
+    /// The ink whose swatch ([`Ink::link`]) a corner with the components `c` is linked to, its place
+    /// among the space's inks (below [`MAX_INKS`]), and its tint: the space's one ink, or the one of
+    /// several that the corner paints with. A corner in several inks has no swatch of its color.
+    fn link(&self, c: &[f64]) -> Option<(usize, &Ink, f32)> {
+        let Space::Inks(inks) = self else { return None };
+        // The tints come in the opposite order to the inks.
+        let mut painted = inks.iter().rev().zip(c).enumerate().filter(|(_, (_, t))| inks.len() == 1 || **t > 0.0);
+        let (at, (ink, tint)) = painted.next()?;
+        (painted.next().is_none() && ink.link.is_some() && tint.is_finite()).then_some((at, ink, tint.clamp(0.0, 1.0) as f32))
+    }
+
+    /// The inks a corner paints with or links to, each with its component index and name.
+    /// The last field is `Some(spot)` for a painted ink and `None` for a link alone.
+    fn corner_inks<'a>(&'a self, c: &[f64]) -> Vec<(usize, &'a str, Option<bool>)> {
         match self {
             // Its component is lightness: 1 is white.
-            Space::Gray if c.iter().any(|v| *v < 1.0) => vec![(0, "Black", false)],
-            Space::Cmyk => PROCESS_PLATES.iter().zip(c).enumerate().filter(|(_, (_, t))| **t > 0.0).map(|(at, (p, _))| (at, *p, false)).collect(),
-            Space::Inks(inks) => inks
-                .iter()
-                .rev()
-                .zip(c)
-                .enumerate()
-                .filter(|(_, (i, t))| **t > 0.0 && (i.spot || (i.color != Color::WHITE && i.color != Color::cmyk(0.0, 0.0, 0.0, 0.0))))
-                .map(|(at, (i, _))| (at, i.name.as_str(), i.spot))
-                .collect(),
-            Space::Rgb if c.iter().any(|v| *v < 1.0) => vec![(0, "DeviceRGB", false)],
+            Space::Gray if c.iter().any(|v| *v < 1.0) => vec![(0, "Black", Some(false))],
+            Space::Cmyk => {
+                PROCESS_PLATES.iter().zip(c).enumerate().filter(|(_, (_, t))| **t > 0.0).map(|(at, (p, _))| (at, *p, Some(false))).collect()
+            }
+            Space::Inks(inks) => {
+                let linked_at = self.link(c).map(|(at, _, _)| at);
+                inks.iter()
+                    .rev()
+                    .zip(c)
+                    .enumerate()
+                    .filter_map(|(at, (ink, tint))| {
+                        let paints = *tint > 0.0 && (ink.spot || (ink.color != Color::WHITE && ink.color != Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+                        let name = ink.link.as_deref().unwrap_or(&ink.name);
+                        (paints || linked_at == Some(at)).then_some((at, name, paints.then_some(ink.spot)))
+                    })
+                    .collect()
+            }
+            Space::Rgb if c.iter().any(|v| *v < 1.0) => vec![(0, "DeviceRGB", Some(false))],
             Space::Gray | Space::Rgb | Space::Other => vec![],
         }
     }
@@ -200,11 +250,12 @@ pub(super) fn ink(a: &[V], names: &Names) -> Option<Color> {
     }
 }
 
-/// A corner as read: its colour in the colour space it was given in, and the numbers after it
-/// (opacity, unless the file is older, then the point and its handles).
+/// A corner as read: its colour in the colour space it was given in, its swatch, and the numbers after
+/// its color (opacity, unless the file is older, then the point and its handles).
 #[derive(Debug, Clone)]
 struct RawCorner {
     color: Option<Color>,
+    link: Link,
     rest: Vec<f64>,
 }
 
@@ -225,32 +276,66 @@ pub(super) struct MeshReader {
     pub patches: Vec<GradientMesh>,
     /// The points of [`Self::patches`].
     points: usize,
-    /// The first spot ink a corner paints with.
-    spot: Option<String>,
-    /// Whether any corner paints with a process ink.
-    process: bool,
-    /// Whether any corner paints with a spot ink other than [`Self::spot`].
-    second_spot: bool,
-    /// The inks of the current `/CS` already noted ([`Self::note_inks`]), a bit for each place
-    /// among them.
-    noted: u32,
+    /// The bytes of swatch names that the file's meshes before this one hold ([`MAX_LINK_BYTES`]).
+    spent: usize,
+    /// The bytes of swatch names held by points of [`Self::patches`], zero once links are dropped.
+    link_bytes: usize,
+    /// All patches are kept without swatch links because of [`MAX_LINK_BYTES`]. Their
+    /// [`Self::cells`] use short names to mix tints between corners of the same swatch in each patch.
+    pub links_dropped: bool,
+    /// Shared names for the first corner of each swatch in a patch without links.
+    short_names: Option<[Arc<str>; 4]>,
+    /// The number of the first ink painted or linked in the current patch.
+    patch_ink: Option<usize>,
+    /// Whether the current patch paints with a spot ink.
+    patch_spot: bool,
+    /// Whether the current patch paints with a process ink or uses more than one ink name.
+    patch_other_ink: bool,
+    /// Whether the current patch has a link to a spot ink.
+    patch_linked_spot: bool,
+    /// Whether any patch mixes a spot ink with another ink or loses a spot ink link.
+    mixed_inks: bool,
+    /// Ink numbers by name, shared across the mesh's color spaces.
+    ink_ids: HashMap<Box<str>, usize>,
+    /// The number of each ink already painted or linked in the current `/CS`, in component order.
+    space_ink_ids: [Option<usize>; MAX_INKS],
+    /// The inks of the current `/CS` linked to by corners of kept patches, one bit per ink.
+    named_inks: u32,
+    /// The inks of the current `/CS` queued by corners of the current patch, one bit per ink.
+    pending_named_inks: u32,
+    /// The names, full colors, and spot flags queued across the current patch's color spaces.
+    pending_named: Vec<(Arc<str>, Color, bool)>,
+    /// The colors linked to by corners of kept patches, each name once.
+    pub named: Vec<Named>,
+    /// The names in [`Self::named`].
+    linked: HashSet<Arc<str>>,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
 
 impl MeshReader {
+    /// A reader of a mesh in a file whose meshes so far hold `spent` bytes of swatch names.
+    pub fn after(spent: usize) -> Self {
+        Self { spent, ..Self::default() }
+    }
+
     /// [`Self::entry_in`] outside a document: an ink keeps the color its own entry gives.
     pub fn entry(&mut self, vals: &[V], to_doc: Affine) {
-        self.entry_in(vals, to_doc, &Names::default());
+        self.entry_in(vals, to_doc, &mut Names::default());
     }
 
     /// `value /key X#`; `to_doc`: art space → the document; `names`: the document's named colors.
-    pub fn entry_in(&mut self, vals: &[V], to_doc: Affine, names: &Names) {
+    pub fn entry_in(&mut self, vals: &[V], to_doc: Affine, names: &mut Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Name(_))) else { return };
         let key = vals.get(at).and_then(V::text).unwrap_or_default();
         let value = at.checked_sub(1).and_then(|i| vals.get(i));
         match key.as_str() {
-            "CS" => (self.space, self.noted) = (Space::read(value, names), 0),
+            "CS" => {
+                self.space = Space::read(value, names);
+                self.space_ink_ids.fill(None);
+                self.named_inks = 0;
+                self.pending_named_inks = 0;
+            }
             "Type" => self.kind = value.and_then(V::text),
             "Size" => self.size = pair(value),
             "P" => self.at = pair(value),
@@ -262,11 +347,21 @@ impl MeshReader {
                         let n: Vec<f64> = a.iter().take(64).map(V::num).collect::<Option<_>>().unwrap_or_default();
                         let comps = self.space.components();
                         let color = comps.and_then(|k| self.space.color(n.get(..k)?));
+                        let link = comps.and_then(|k| self.space.link(n.get(..k)?)).and_then(|(at, ink, tint)| {
+                            self.patch_linked_spot |= ink.spot;
+                            let name = ink.link.clone()?;
+                            let bit = 1 << at;
+                            if !self.links_dropped && (self.named_inks | self.pending_named_inks) & bit == 0 {
+                                self.pending_named_inks |= bit;
+                                self.pending_named.push((name.clone(), ink.color, ink.spot));
+                            }
+                            Some((name, tint))
+                        });
                         if let Some(c) = comps.and_then(|k| n.get(..k)) {
                             self.note_inks(c);
                         }
                         let rest = comps.and_then(|k| n.get(k..)).map(<[f64]>::to_vec).unwrap_or_default();
-                        self.corners.push(RawCorner { color, rest });
+                        self.corners.push(RawCorner { color, link, rest });
                     } else {
                         self.unread = true;
                     }
@@ -286,61 +381,101 @@ impl MeshReader {
                 }
             }
             "E" => {
+                self.patch_ink = None;
+                self.patch_spot = false;
+                self.patch_other_ink = false;
+                let linked_spot = std::mem::take(&mut self.patch_linked_spot);
                 let corners = std::mem::take(&mut self.corners);
                 let anchors = std::mem::take(&mut self.anchors);
                 let at = self.at.take();
-                match self.patch(&corners, &anchors, to_doc) {
+                let longest = corners.iter().filter_map(|c| c.link.as_ref().map(|(name, _)| name.len())).max().unwrap_or_default();
+                // Each anchor can add one cut along its edge's direction.
+                let row_cuts = anchors.iter().filter(|(edge, _)| edge.is_multiple_of(2)).count();
+                let max_points = (2 + row_cuts) * (2 + anchors.len() - row_cuts);
+                let left = MAX_LINK_BYTES.saturating_sub(self.spent.saturating_add(self.link_bytes));
+                let drop_links = !self.links_dropped && longest.saturating_mul(max_points) > left;
+                if drop_links {
+                    self.pending_named_inks = 0;
+                    self.pending_named.clear();
+                }
+                match self.patch(&corners, &anchors, to_doc, !(drop_links || self.links_dropped)) {
                     Some(m) if self.patches.len() < MAX_PATCHES && self.points + m.points.len() <= MAX_POINTS => {
                         self.points += m.points.len();
+                        if drop_links {
+                            self.patches.iter_mut().flat_map(|patch| &mut patch.points).for_each(unlink);
+                            self.mixed_inks |= self.named.iter().any(|n| n.spot);
+                            self.named.clear();
+                            self.linked.clear();
+                            self.named_inks = 0;
+                            self.links_dropped = true;
+                            self.link_bytes = 0;
+                        }
+                        self.link_bytes += name_bytes(&m);
+                        self.mixed_inks |= self.links_dropped && linked_spot;
                         self.patches.push(m);
+                        self.named_inks |= self.pending_named_inks;
+                        for (name, color, spot) in self.pending_named.drain(..) {
+                            if self.linked.insert(name.clone()) {
+                                self.named.push(Named { name: name.to_string(), color, tint: 1.0, spot });
+                            }
+                        }
                         // A patch past the caps leaves no cell: its anchors would take memory for a
                         // mesh that isn't read.
-                        if let Some(corners) = self.read_corners(&corners, to_doc) {
+                        if let Some(mut corners) = self.read_corners(&corners, to_doc) {
+                            if self.links_dropped {
+                                let names = self.short_names.get_or_insert_with(|| ["0", "1", "2", "3"].map(Arc::from));
+                                if drop_links {
+                                    for cell in &mut self.cells {
+                                        shorten_names(&mut cell.corners, names);
+                                    }
+                                }
+                                shorten_names(&mut corners, names);
+                            }
                             self.cells.push(Cell { at, corners, anchors });
                         }
                     }
                     _ => self.unread = true,
                 }
+                self.pending_named_inks = 0;
+                self.pending_named.clear();
             }
             _ => {}
         }
     }
 
-    /// Note the inks a corner with the components `c` paints with, and give how many names that
-    /// looked at. A name can be long and a mesh can have many corners, so an ink's name is looked at
-    /// once for each `/CS`, and none is once the mesh mixes inks. Only the first spot ink's is kept.
+    /// Note the inks this corner paints with or links to and count the name lookups.
+    /// Each ink is looked up by name once per `/CS`. Later corners compare ink numbers,
+    /// and a mesh that already mixes inks needs no further lookups.
     fn note_inks(&mut self, c: &[f64]) -> usize {
         if self.mixes_inks() {
             return 0;
         }
         let mut looked_at = 0;
-        for (at, name, spot) in self.space.painted(c) {
-            let bit = 1 << at;
-            if self.noted & bit != 0 {
-                continue;
-            }
-            self.noted |= bit;
-            looked_at += 1;
-            match &self.spot {
-                _ if !spot => self.process = true,
-                None => self.spot = Some(name.to_string()),
-                Some(first) => self.second_spot |= first != name,
-            }
+        for (at, name, painted) in self.space.corner_inks(c) {
+            let id = *self.space_ink_ids[at].get_or_insert_with(|| {
+                looked_at += 1;
+                let next = self.ink_ids.len();
+                *self.ink_ids.entry(name.into()).or_insert(next)
+            });
+            let first = *self.patch_ink.get_or_insert(id);
+            self.patch_spot |= painted == Some(true);
+            self.patch_other_ink |= painted == Some(false) || first != id;
         }
+        self.mixed_inks = self.patch_spot && self.patch_other_ink;
         looked_at
     }
 
-    /// Does the mesh mix a spot ink with another ink, at a corner or between corners? Its points
-    /// have plain colors, so such a mix loses its inks.
+    /// Whether a patch mixes a spot ink with another ink at or between its corners, or the mesh
+    /// drops any spot ink link because of the swatch name byte limit.
+    /// A point holds one ink at most, and the colors between points of different inks are process colors.
     pub fn mixes_inks(&self) -> bool {
-        self.spot.is_some() && (self.process || self.second_spot)
+        self.mixed_inks
     }
 
     /// The four corners of a patch, in the document.
     fn read_corners(&self, corners: &[RawCorner], to_doc: Affine) -> Option<[Corner; 4]> {
         let [n0, n1, n2, n3] = corners else { return None };
-        // (anchor, towards the next corner, towards the previous one, colour, opacity)
-        let read = |n: &RawCorner| -> Option<(Point, Vec2, Vec2, Color, f32)> {
+        let read = |n: &RawCorner| -> Option<Corner> {
             // Older editing streams omit opacity; the colour space determines the number
             // of colour components, so a coordinate must never be mistaken for opacity.
             let (opacity, geometry) = match n.rest.as_slice() {
@@ -359,43 +494,51 @@ impl MeshReader {
             }
             let at = to_doc * Point::new(x, y);
             let color = n.color?;
-            Some((at, to_doc * Point::new(nx, ny) - at, to_doc * Point::new(px, py) - at, color, opacity.clamp(0.0, 1.0) as f32))
+            let (next, prev) = (to_doc * Point::new(nx, ny) - at, to_doc * Point::new(px, py) - at);
+            Some((at, next, prev, color, opacity.clamp(0.0, 1.0) as f32, n.link.clone()))
         };
         Some([read(n0)?, read(n1)?, read(n2)?, read(n3)?])
     }
 
-    fn patch(&self, corners: &[RawCorner], anchors: &[(usize, [f64; 6])], to_doc: Affine) -> Option<GradientMesh> {
+    /// A patch as a mesh of its own, its points linked to their swatches when `links`.
+    fn patch(&self, corners: &[RawCorner], anchors: &[(usize, [f64; 6])], to_doc: Affine, links: bool) -> Option<GradientMesh> {
         let [a, b, c, d] = self.read_corners(corners, to_doc)?;
         if !anchors.is_empty() {
-            return Some(coons([a, b, c, d], anchors, None));
+            return Some(coons([a, b, c, d], anchors, None, links));
         }
         // Rows run from the first corner to the second, columns from the first to the fourth.
-        let point = |(p, _, _, color, opacity): (Point, Vec2, Vec2, Color, f32), handles: [(usize, Vec2); 2]| {
+        let point = |corner: &Corner, handles: [(usize, Vec2); 2]| {
             let mut h = [Vec2::ZERO; 4];
             for (i, v) in handles {
                 if let Some(slot) = h.get_mut(i) {
                     *slot = v;
                 }
             }
-            MeshPoint::new(p, color, opacity, h)
+            mesh_point(corner, h)
         };
-        let points = vec![
-            point(a, [(H_DOWN, a.1), (H_RIGHT, a.2)]),
-            point(d, [(H_LEFT, d.1), (H_DOWN, d.2)]),
-            point(b, [(H_RIGHT, b.1), (H_UP, b.2)]),
-            point(c, [(H_UP, c.1), (H_LEFT, c.2)]),
+        let mut points = vec![
+            point(&a, [(H_DOWN, a.1), (H_RIGHT, a.2)]),
+            point(&d, [(H_LEFT, d.1), (H_DOWN, d.2)]),
+            point(&b, [(H_RIGHT, b.1), (H_UP, b.2)]),
+            point(&c, [(H_UP, c.1), (H_LEFT, c.2)]),
         ];
+        if !links {
+            points.iter_mut().for_each(unlink);
+        }
         Some(GradientMesh { rows: 1, cols: 1, points })
     }
 }
 
 impl MeshReader {
     /// The mesh as one grid of shared points: each patch placed by its `/P` in a grid of `/Size`,
-    /// the corners neighbours share joined, and where a patch's edge bends through anchors, a mesh
+    /// the corners neighbors share joined, and where a patch's edge bends through anchors, a mesh
     /// line through the whole row or column there (every patch in it cut at the same place), so
     /// each cell's edges stay single cubics. In each patch, rows run from its first corner to its
     /// second and columns from its first to its fourth; which index of `/P` is which is taken from
-    /// the one under which the shared corners meet.
+    /// the one under which the shared corners meet. It has no links when the patches have none, or when
+    /// its points could take more bytes of swatch names than the file's meshes have left. A mesh
+    /// with more than [`MAX_SEPARATE`] patches also joins without links if the shared points agree
+    /// once the links are removed.
     pub fn one_mesh(&self) -> Result<GradientMesh, NotOne> {
         if self.unread || self.kind.as_deref().is_some_and(|k| k != "Cartesian") {
             return Err(NotOne::Unplaced);
@@ -421,13 +564,20 @@ impl MeshReader {
             }
             places.push((i, j));
         }
+        let left = if self.links_dropped { None } else { MAX_LINK_BYTES.checked_sub(self.spent) };
         // The first index along the columns (`/P [i j]` at row j, column i), or along the rows.
-        for across in [true, false] {
-            let (rows, cols) = if across { (b, a) } else { (a, b) };
-            let at: Vec<(usize, usize)> = places.iter().map(|&(i, j)| if across { (j, i) } else { (i, j) }).collect();
-            if let Some(mesh) = stitch(&self.cells, &at, rows, cols) {
-                return Ok(mesh);
-            }
+        let join = |left| {
+            [true, false].into_iter().find_map(|across| {
+                let (rows, cols) = if across { (b, a) } else { (a, b) };
+                let at: Vec<(usize, usize)> = places.iter().map(|&(i, j)| if across { (j, i) } else { (i, j) }).collect();
+                stitch(&self.cells, &at, rows, cols, left)
+            })
+        };
+        if let Some(mesh) = join(left) {
+            return Ok(mesh);
+        }
+        if left.is_some() && self.cells.len() > MAX_SEPARATE {
+            return join(None).ok_or(NotOne::Unjoined);
         }
         Err(NotOne::Unjoined)
     }
@@ -464,10 +614,47 @@ fn same_color(a: &Color, b: &Color) -> bool {
     }
 }
 
+/// The bytes of the swatch names that the points of `mesh` hold.
+pub(super) fn name_bytes(mesh: &GradientMesh) -> usize {
+    mesh.points.iter().filter_map(|p| p.swatch.as_ref().map(String::len)).sum()
+}
+
+/// Take the link to its swatch off `point`, which keeps its color.
+fn unlink(point: &mut MeshPoint) {
+    (point.swatch, point.tint) = (None, 1.0);
+}
+
+/// The lines of a mesh stitched from patches along one direction: the cuts in each row or column of
+/// patches, and where that row or column starts among the mesh's lines.
+type Lines<'a> = (&'a [Vec<f64>], &'a [usize]);
+
+/// The most bytes of swatch names that the points of a mesh stitched from `cells`, each at `at` (row,
+/// column), can hold: a point of a patch takes at most the longest name its corners are linked to. The
+/// mesh has `count` points, `width` a row, on the lines `rows` and `cols`.
+fn most_name_bytes(cells: &[Cell], at: &[(usize, usize)], rows: Lines<'_>, cols: Lines<'_>, width: usize, count: usize) -> Option<usize> {
+    let mut longest = vec![0usize; count];
+    for (cell, &(r, c)) in cells.iter().zip(at) {
+        let name = cell.corners.iter().filter_map(|corner| corner.5.as_ref().map(|(name, _)| name.len())).max().unwrap_or_default();
+        if name == 0 {
+            continue;
+        }
+        let (first_row, first_col) = (*rows.1.get(r)?, *cols.1.get(c)?);
+        let (high, wide) = (rows.0.get(r)?.len(), cols.0.get(c)?.len());
+        for row in first_row..first_row + high {
+            for held in longest.iter_mut().skip(row * width + first_col).take(wide) {
+                *held = (*held).max(name);
+            }
+        }
+    }
+    Some(longest.iter().sum())
+}
+
 /// The patches `cells`, each at `at` (row, column) of a `rows` × `cols` grid, as one mesh; `None`
-/// when their shared points don't meet or differ in color or opacity (a mesh point has one of
-/// each), a value isn't finite, or the mesh would be too large.
-fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Option<GradientMesh> {
+/// when their shared points don't meet or differ in color, swatch or opacity (a mesh point has one of
+/// each), a value isn't finite, or the mesh could exceed the size limit. Its points are linked to their
+/// swatches when the names they could hold take at most `left` bytes. Otherwise, and without `left`,
+/// they have the same colors without links, and their patches needn't share a swatch.
+fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize, left: Option<usize>) -> Option<GradientMesh> {
     // The cuts each row and column of patches takes: those of every patch in it.
     let (mut col_cuts, mut row_cuts) = (vec![vec![0.0, 1.0]; cols], vec![vec![0.0, 1.0]; rows]);
     for (cell, &(r, c)) in cells.iter().zip(at) {
@@ -490,14 +677,23 @@ fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Op
     let (col_at, row_at) = (starts(&col_cuts), starts(&row_cuts));
     let total = |cuts: &[Vec<f64>]| cuts.iter().map(|c| c.len().saturating_sub(1)).sum::<usize>();
     let (mesh_cols, mesh_rows) = (total(&col_cuts), total(&row_cuts));
-    if mesh_cols == 0 || mesh_rows == 0 || mesh_cols > MAX_LINES || mesh_rows > MAX_LINES || (mesh_rows + 1) * (mesh_cols + 1) > MAX_POINTS {
+    if mesh_cols == 0 || mesh_rows == 0 || mesh_cols > MAX_LINES || mesh_rows > MAX_LINES {
         return None;
     }
     let width = mesh_cols + 1;
-    let mut points: Vec<Option<MeshPoint>> = vec![None; (mesh_rows + 1) * width];
+    let point_count = (mesh_rows + 1) * width;
+    if point_count > MAX_POINTS {
+        return None;
+    }
+    // Worked out before a name is copied to a point.
+    let links = match left {
+        Some(left) => most_name_bytes(cells, at, (&row_cuts, &row_at), (&col_cuts, &col_at), width, point_count)? <= left,
+        None => false,
+    };
+    let mut points: Vec<Option<MeshPoint>> = vec![None; point_count];
     for (cell, &(r, c)) in cells.iter().zip(at) {
         let (us, vs) = (col_cuts.get(c)?, row_cuts.get(r)?);
-        let part = coons(cell.corners, &cell.anchors, Some((us, vs)));
+        let part = coons(cell.corners.clone(), &cell.anchors, Some((us, vs)), links);
         let part_width = part.cols as usize + 1;
         for (k, q) in part.points.into_iter().enumerate() {
             let (pr, pc) = (k / part_width, k % part_width);
@@ -505,10 +701,12 @@ fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Op
             match slot {
                 None => *slot = Some(q),
                 Some(had) => {
-                    // A point two patches share: where both have it, in the color and opacity both
-                    // give it.
+                    // A point two patches share: where both have it, in the color, swatch and opacity
+                    // both give it.
                     if (had.p - q.p).hypot() > 1e-6 * (1.0 + had.p.to_vec2().hypot())
                         || !same_color(&had.color, &q.color)
+                        || had.swatch != q.swatch
+                        || (had.tint - q.tint).abs() > SHARED_TOLERANCE
                         || (had.opacity - q.opacity).abs() > SHARED_TOLERANCE
                     {
                         return None;
@@ -541,16 +739,43 @@ fn pair(v: Option<&V>) -> Option<(i64, i64)> {
     }
 }
 
-type Corner = (Point, Vec2, Vec2, Color, f32);
+/// The swatch a corner is linked to, and its tint.
+type Link = Option<(Arc<str>, f32)>;
+/// A corner in the document: its anchor, its handles towards the next corner and the one before it,
+/// its color, its opacity and its swatch.
+type Corner = (Point, Vec2, Vec2, Color, f32, Link);
 type Cubic = [Point; 4];
+
+/// Replace each swatch name with the index of its first corner in this patch.
+fn shorten_names(corners: &mut [Corner; 4], names: &[Arc<str>; 4]) {
+    let first = corners.each_ref().map(|corner| {
+        let (name, _) = corner.5.as_ref()?;
+        corners.iter().position(|other| other.5.as_ref().is_some_and(|(other_name, _)| other_name == name))
+    });
+    for (corner, index) in corners.iter_mut().zip(first) {
+        if let (Some((name, _)), Some(index)) = (&mut corner.5, index) {
+            *name = names[index].clone();
+        }
+    }
+}
+
+/// The mesh point at `corner`, with the handles `handles`.
+fn mesh_point((p, _, _, color, opacity, link): &Corner, handles: [Vec2; 4]) -> MeshPoint {
+    let mut point = MeshPoint::new(*p, *color, *opacity, handles);
+    if let Some((name, tint)) = link {
+        (point.swatch, point.tint) = (Some(name.to_string()), *tint);
+    }
+    point
+}
 
 /// A patch whose edges bend through more anchors: its edges (first corner → second → third → fourth
 /// → first) as runs of cubics, each anchor on the edge it lies along, and the Coons patch they bound
 /// as a mesh cut wherever an edge has an anchor, so each cell's edges are single cubics again.
 ///
 /// `cuts`: the columns and rows (0 to 1) to cut it at instead of its own, which they include: those
-/// of the mesh's whole column and row of patches ([`stitch`]).
-fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&[f64], &[f64])>) -> GradientMesh {
+/// of the mesh's whole column and row of patches ([`stitch`]). `links`: whether its points are linked to
+/// the swatch their color mixes tints of. They have the same colors without the links.
+fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&[f64], &[f64])>, links: bool) -> GradientMesh {
     let runs: Vec<Vec<Cubic>> = (0..4)
         .map(|e| {
             let (p, q) = (&corners[e], &corners[(e + 1) % 4]);
@@ -584,7 +809,7 @@ fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&
         Path { run: runs[2].clone(), reversed: true },
         Path { run: runs[3].clone(), reversed: true },
     ];
-    let [ca, cb, cc, cd] = corners.map(|c| c.0.to_vec2());
+    let [ca, cb, cc, cd] = corners.each_ref().map(|c| c.0.to_vec2());
     let surface = |u: f64, v: f64| -> Vec2 {
         top.at(u) * (1.0 - v) + bottom.at(u) * v + left.at(v) * (1.0 - u) + right.at(v) * u
             - (ca * ((1.0 - u) * (1.0 - v)) + cd * (u * (1.0 - v)) + cb * ((1.0 - u) * v) + cc * (u * v))
@@ -606,6 +831,12 @@ fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&
         None => (cuts(&top, &bottom), cuts(&left, &right)),
     };
     let (ra, rb, rc, rd) = (&corners[0], &corners[1], &corners[2], &corners[3]);
+    // The corners as one patch, which mixes the tints of one swatch, when a corner is linked to one.
+    let linked = corners.iter().any(|c| c.5.is_some()).then(|| GradientMesh {
+        rows: 1,
+        cols: 1,
+        points: [ra, rd, rb, rc].map(|c| mesh_point(c, [Vec2::ZERO; 4])).to_vec(),
+    });
     let mut points = Vec::with_capacity(us.len() * vs.len());
     for (r, &v) in vs.iter().enumerate() {
         for (c, &u) in us.iter().enumerate() {
@@ -625,7 +856,16 @@ fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&
             let (u32_, v32) = (u as f32, v as f32);
             let color = mix(&mix(&ra.3, &rd.3, u32_), &mix(&rb.3, &rc.3, u32_), v32);
             let opacity = (ra.4 * (1.0 - u32_) + rd.4 * u32_) * (1.0 - v32) + (rb.4 * (1.0 - u32_) + rc.4 * u32_) * v32;
-            points.push(MeshPoint::new(surface(u, v).to_point(), color, opacity, h));
+            let mut point = MeshPoint::new(surface(u, v).to_point(), color, opacity, h);
+            if let Some(m) = &linked
+                && let (paint @ Paint::Solid { swatch: Some(_), .. }, _) = m.paint_at(0, 0, u, v)
+            {
+                point.set_paint(&paint);
+                if !links {
+                    unlink(&mut point);
+                }
+            }
+            points.push(point);
         }
     }
     GradientMesh { rows: (vs.len() - 1) as u32, cols: (us.len() - 1) as u32, points }
@@ -911,7 +1151,7 @@ mod tests {
         for (n, kept) in [(MAX_LINES, true), (MAX_LINES + 1, false)] {
             let r = Grid::new(n, 1).read([n as f64, 1.0]);
             let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
-            assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
+            assert_eq!(stitch(&r.cells, &at, 1, n, Some(MAX_LINK_BYTES)).is_some(), kept, "{n} columns");
         }
     }
 
@@ -990,6 +1230,49 @@ mod tests {
         // The patch without an anchor of its own is cut on the same line, on its straight edge.
         let left = mesh.points[mesh.idx(1, 0)].p;
         assert!((left - Point::new(0.0, 5.0)).hypot() < 1e-9, "{left:?}");
+    }
+
+    /// Shared cuts keep one mesh, with links only when the swatch names of its points fit the byte limit.
+    #[test]
+    fn shared_cuts_drop_links_when_swatch_names_exceed_the_limit() {
+        let at: Vec<_> = (0..8).flat_map(|r| (0..8).map(move |c| (r, c))).collect();
+        // Each diagonal patch adds 31 cuts to its whole row and column.
+        let anchors: Vec<_> = [0, 1].into_iter().flat_map(|edge| std::iter::repeat_n((edge, [0.0; 6]), 31)).collect();
+        let cells = |link: Link| {
+            let corner = (Point::ZERO, Vec2::ZERO, Vec2::ZERO, Color::gray(0.5), 1.0, link);
+            at.iter()
+                .map(|&(r, c)| Cell {
+                    at: None,
+                    corners: std::array::from_fn(|_| corner.clone()),
+                    anchors: if r == c { anchors.clone() } else { vec![] },
+                })
+                .collect::<Vec<_>>()
+        };
+        let short: Arc<str> = "x".repeat(200).into();
+        let short_cells = cells(Some((short.clone(), 1.0)));
+        let bytes = 257 * 257 * short.len();
+        let mesh = stitch(&short_cells, &at, 8, 8, Some(bytes)).unwrap();
+        assert_eq!(mesh.points.len(), 257 * 257);
+        assert!(mesh.points.iter().all(|p| p.swatch.as_deref() == Some(short.as_ref())));
+        assert_eq!(name_bytes(&mesh), bytes);
+        let mesh = stitch(&short_cells, &at, 8, 8, Some(bytes - 1)).unwrap();
+        assert_eq!((mesh.points.len(), name_bytes(&mesh)), (257 * 257, 0), "one byte short");
+
+        let long_len = MAX_LINK_BYTES / mesh.points.len() + 1;
+        let separate_points = 8 * 33 * 33 + (at.len() - 8) * 4;
+        assert!(separate_points * long_len <= MAX_LINK_BYTES);
+        let mesh = stitch(&cells(Some(("x".repeat(long_len).into(), 1.0))), &at, 8, 8, Some(MAX_LINK_BYTES)).unwrap();
+        assert_eq!((mesh.rows, mesh.cols), (256, 256));
+        assert_eq!(mesh.points.len(), 257 * 257);
+        assert!(mesh.points.iter().all(|p| p.swatch.is_none() && p.tint == 1.0));
+
+        // Only the outside corner of the first cell is linked, so shared points stay unlinked.
+        let name: Arc<str> = "x".repeat(1024).into();
+        let mut sparse = cells(None);
+        sparse[0].corners[0].5 = Some((name.clone(), 1.0));
+        let mesh = stitch(&sparse, &at, 8, 8, Some(MAX_LINK_BYTES)).unwrap();
+        assert_eq!(mesh.points[0].swatch.as_deref(), Some(name.as_ref()));
+        assert!(mesh.points[1..].iter().all(|p| p.swatch.is_none()));
     }
 
     /// A patch whose first corner and the anchors on its edges sit on one point (no handles)
@@ -1159,6 +1442,11 @@ mod tests {
         let points = &reader.patches[0].points;
         assert_color(points[0].color, Color::cmyk(0.1, 0.6, 0.4, 0.2));
         assert_color(points[2].color, Color::cmyk(0.05, 0.3, 0.2, 0.1));
+        // Each corner is linked to the color's swatch at its tint.
+        assert_eq!([&points[0], &points[2]].map(|p| (p.swatch.as_deref(), p.tint)), [(Some("Rose"), 1.0), (Some("Rose"), 0.5)]);
+        let [named] = &reader.named[..] else { panic!("{:?}", reader.named) };
+        assert_eq!((named.name.as_str(), named.tint, named.spot), ("Rose", 1.0, false));
+        assert_color(named.color, Color::cmyk(0.1, 0.6, 0.4, 0.2));
 
         let channels = |n: f64| {
             V::Arr(vec![
@@ -1174,6 +1462,8 @@ mod tests {
         // The tints come last ink first: 0.25 Magenta, 1 Yellow.
         assert_color(reader.patches[0].points[0].color, Color::cmyk(0.0, 0.25, 1.0, 0.0));
         assert_color(reader.patches[0].points[3].color, Color::cmyk(0.0, 1.0, 1.0, 0.0));
+        assert_eq!(reader.patches[0].points[3].swatch, None, "two inks are no one swatch");
+        assert!(reader.named.is_empty(), "{:?}", reader.named);
 
         // An ink count that doesn't match its inks, or an ink in a space not read.
         let lab = V::Arr(vec![V::Num(50.0), V::Num(0.0), V::Num(0.0), V::Name("Lab".into()), V::Str(b"Grey".to_vec()), V::Name("Spot".into())]);
@@ -1181,6 +1471,210 @@ mod tests {
             let mut reader = MeshReader::default();
             square(&mut reader, [&[1.0, 1.0]; 4], [vec![(space, "CS")], vec![], vec![], vec![]]);
             assert!(reader.unread && reader.patches.is_empty());
+        }
+    }
+
+    /// `[0 1 0 0 /DeviceCMYK (name) /kind]`: a full magenta named `name`.
+    fn magenta_ink(name: &str, kind: &str) -> V {
+        let mut v: Vec<V> = [0.0, 1.0, 0.0, 0.0].map(V::Num).to_vec();
+        v.extend([V::Name("DeviceCMYK".into()), V::Str(name.as_bytes().to_vec()), V::Name(kind.into())]);
+        V::Arr(v)
+    }
+
+    /// When swatch names would exceed [`MAX_LINK_BYTES`], every patch keeps its colors without
+    /// links and the mesh reports any lost spot ink.
+    #[test]
+    fn patches_past_the_swatch_name_byte_limit_keep_plain_colors() {
+        for (first, second, spot) in [("Spot", "Process", true), ("Process", "Spot", true), ("Process", "Process", false)] {
+            let mut reader = MeshReader { link_bytes: MAX_LINK_BYTES - 4 * "Berry".len(), ..MeshReader::default() };
+            square(&mut reader, [&[0.5]; 4], [vec![(magenta_ink("Berry", first), "CS")], vec![], vec![], vec![]]);
+            assert_eq!(reader.link_bytes, MAX_LINK_BYTES);
+            for p in &reader.patches[0].points {
+                assert_eq!((p.swatch.as_deref(), p.tint), (Some("Berry"), 0.5));
+            }
+            assert!(!reader.mixes_inks() && !reader.links_dropped);
+
+            square(&mut reader, [&[0.5]; 4], [vec![(magenta_ink("Moss", second), "CS")], vec![], vec![], vec![]]);
+            assert!(!reader.unread);
+            assert_eq!(reader.link_bytes, 0);
+            assert!(reader.named.is_empty() && reader.linked.is_empty());
+            for p in reader.patches.iter().flat_map(|patch| &patch.points) {
+                assert_color(p.color, Color::cmyk(0.0, 0.5, 0.0, 0.0));
+                assert_eq!((p.swatch.as_deref(), p.tint), (None, 1.0));
+            }
+            assert!(reader.links_dropped);
+            assert_eq!(reader.mixes_inks(), spot);
+
+            square(
+                &mut reader,
+                [&[0.5]; 4],
+                [vec![(magenta_ink("Plum", "Spot"), "CS")], vec![], vec![(magenta_ink("Fern", "Process"), "CS")], vec![]],
+            );
+            assert!(reader.mixes_inks() && reader.named.is_empty());
+            for p in &reader.patches[2].points {
+                assert_eq!((p.swatch.as_deref(), p.tint), (None, 1.0));
+            }
+            let names: Vec<_> =
+                reader.cells.iter().map(|cell| cell.corners.each_ref().map(|c| c.5.as_ref().map(|(name, _)| name.as_ref()))).collect();
+            assert_eq!(names, [[Some("0"); 4], [Some("0"); 4], [Some("0"), Some("0"), Some("2"), Some("2")]]);
+        }
+    }
+
+    /// A corner in one spot ink, also a one-ink `/NChannel`, is linked to its swatch. Process plates,
+    /// Registration, `[None]`, the spot ink `None`, and unnamed inks have no link.
+    #[test]
+    fn corners_link_to_the_swatch_of_their_ink() {
+        let one = |name: &str| V::Arr(vec![magenta_ink(name, "Separation"), V::Num(1.0), V::Name("NChannel".into())]);
+        for (space, link, spot) in [
+            (magenta_ink("Berry", "Spot"), Some("Berry"), true),
+            (magenta_ink("Berry", "Process"), Some("Berry"), false),
+            (one("Berry"), Some("Berry"), true),
+            (one("Magenta"), None, false),
+            (magenta_ink("[Registration]", "Spot"), None, true),
+            (magenta_ink("[None]", "Process"), None, false),
+            (magenta_ink("[None]", "Spot"), None, true),
+            (one("[None]"), None, true),
+            (magenta_ink("None", "Spot"), None, true),
+            (magenta_ink("None", "Process"), Some("None"), false),
+            (magenta_ink("", "Process"), None, false),
+        ] {
+            let mut reader = MeshReader::default();
+            let what = format!("{space:?}");
+            square(&mut reader, [&[0.5]; 4], [vec![(space, "CS")], vec![], vec![], vec![]]);
+            assert_eq!(reader.patches[0].points.len(), 4, "{what}");
+            for p in &reader.patches[0].points {
+                assert_color(p.color, Color::cmyk(0.0, 0.5, 0.0, 0.0));
+                assert_eq!((p.swatch.as_deref(), p.tint), (link, if link.is_some() { 0.5 } else { 1.0 }), "{what}");
+            }
+            let named: Vec<(&str, bool)> = reader.named.iter().map(|n| (n.name.as_str(), n.spot)).collect();
+            assert_eq!(named, link.map(|n| (n, spot)).into_iter().collect::<Vec<_>>(), "{what}");
+        }
+        let mut reader = MeshReader::default();
+        reader.entry(&[magenta_ink("Berry", "Spot"), V::Name("CS".into())], Affine::IDENTITY);
+        reader.entry(&corner(&[0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]), Affine::IDENTITY);
+        assert!(reader.named.is_empty(), "a patch without /E defines no colors");
+    }
+
+    /// In a space of several inks, a corner that paints with one spot ink is linked to its swatch, and
+    /// one that paints with two or with none is not. Only the inks that corners are linked to are named:
+    /// not one of a color space that no corner uses.
+    #[test]
+    fn a_corner_in_one_ink_of_several_links_to_it() {
+        let two = V::Arr(vec![magenta_ink("Berry", "Separation"), magenta_ink("Moss", "Separation"), V::Num(2.0), V::Name("NChannel".into())]);
+        let mut reader = MeshReader::default();
+        let before = [vec![(magenta_ink("Unused", "Spot"), "CS"), (two, "CS")], vec![], vec![], vec![]];
+        // The tints come last ink first: Moss, then Berry.
+        square(&mut reader, [&[0.0, 0.5], &[0.25, 0.5], &[0.0, 0.0], &[0.0, 1.0]], before);
+        assert!(!reader.unread);
+        let links: Vec<(Option<&str>, f32)> = reader.patches[0].points.iter().map(|p| (p.swatch.as_deref(), p.tint)).collect();
+        // First corner, fourth, second, third.
+        assert_eq!(links, [(Some("Berry"), 0.5), (Some("Berry"), 1.0), (None, 1.0), (None, 1.0)]);
+        assert_eq!(reader.named.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Berry"]);
+    }
+
+    /// Two patches in one ink are one mesh linked to it. Two that give the points they share one color,
+    /// one in an ink and the other as a plain color, stay separate, each with its own.
+    #[test]
+    fn patches_that_meet_in_an_ink_and_a_plain_color_stay_separate() {
+        let (berry, plain) = ((magenta_ink("Berry", "Spot"), vec![1.0]), (V::Name("DeviceCMYK".into()), vec![0.0, 1.0, 0.0, 0.0]));
+        let read = |sides: [&(V, Vec<f64>); 2], link_bytes| {
+            let mut reader = MeshReader { link_bytes, ..MeshReader::default() };
+            let mut entry = |v: V, key: &str| reader.entry(&[v, V::Name(key.into())], Affine::IDENTITY);
+            entry(nums(&[1.0, 2.0]), "Size");
+            for (left, (space, color)) in [0.0, 1.0].into_iter().zip(sides) {
+                entry(nums(&[0.0, left]), "P");
+                entry(space.clone(), "CS");
+                for (x, y) in [(left, 0.0), (left, 1.0), (left + 1.0, 1.0), (left + 1.0, 0.0)] {
+                    let corner: Vec<f64> = color.iter().copied().chain([1.0, x, y, x, y, 1.0, x, y, 1.0]).collect();
+                    entry(nums(&corner), "N");
+                }
+                entry(V::Num(0.0), "E");
+            }
+            reader
+        };
+        let mesh = read([&berry, &berry], 0).one_mesh().unwrap();
+        assert_eq!((mesh.rows, mesh.cols, mesh.points.len()), (1, 2, 6));
+        for p in &mesh.points {
+            assert_eq!((p.swatch.as_deref(), p.tint), (Some("Berry"), 1.0));
+        }
+        let over_budget = read([&berry, &berry], MAX_LINK_BYTES - 4 * "Berry".len());
+        assert!(over_budget.links_dropped);
+        let mesh = over_budget.one_mesh().unwrap();
+        assert_eq!((mesh.rows, mesh.cols, mesh.points.len()), (1, 2, 6));
+        assert!(mesh.points.iter().all(|p| p.swatch.is_none() && p.tint == 1.0));
+
+        let apart = read([&berry, &plain], 0);
+        assert_eq!(apart.one_mesh().unwrap_err(), NotOne::Unjoined);
+        let links: Vec<Option<&str>> = apart.patches.iter().map(|m| m.points[0].swatch.as_deref()).collect();
+        assert_eq!(links, [Some("Berry"), None]);
+    }
+
+    /// An anchor on the edge between two tints of one ink cuts the patch at a point linked to the ink at
+    /// the tint between them, in the same named color.
+    #[test]
+    fn an_edge_anchor_between_tints_is_a_tint() {
+        let mut reader = MeshReader::default();
+        let mut entry = |v: V, key: &str| reader.entry(&[v, V::Name(key.into())], Affine::IDENTITY);
+        entry(magenta_ink("Berry", "Spot"), "CS");
+        for (i, (tint, x, y)) in [(1.0, 0.0, 0.0), (0.5, 0.0, 10.0), (0.5, 10.0, 10.0), (1.0, 10.0, 0.0)].into_iter().enumerate() {
+            entry(nums(&[tint, 1.0, x, y, x, y, 1.0, x, y, 1.0]), "N");
+            if i == 0 {
+                entry(nums(&[0.0, 5.0, 0.0, 4.0, 0.0, 6.0, 1.0]), "A");
+            }
+        }
+        entry(V::Num(0.0), "E");
+        let mesh = &reader.patches[0];
+        assert_eq!((mesh.rows, mesh.cols), (2, 1));
+        for (i, tint) in [1.0, 1.0, 0.75, 0.75, 0.5, 0.5].into_iter().enumerate() {
+            let p = &mesh.points[i];
+            assert_eq!(p.swatch.as_deref(), Some("Berry"), "point {i}");
+            assert!((p.tint - tint).abs() < 1e-6, "point {i}'s tint {}", p.tint);
+            assert_color(p.color, Color::cmyk(0.0, tint, 0.0, 0.0));
+        }
+    }
+
+    /// A mesh read without its links has the colors of the linked one, also at the points added at an
+    /// anchor between a swatch and a white of another color model, where the swatch's tints mix.
+    #[test]
+    fn a_mesh_without_its_links_keeps_the_colors_of_its_points() {
+        let read = |spent: usize| {
+            let mut reader = MeshReader::after(spent);
+            let mut entry = |v: V, key: &str| reader.entry(&[v, V::Name(key.into())], Affine::IDENTITY);
+            entry(nums(&[1.0, 1.0]), "Size");
+            entry(nums(&[0.0, 0.0]), "P");
+            entry(magenta_ink("Berry", "Process"), "CS");
+            // From the swatch down to white, then across and up.
+            for (i, (tint, x, y)) in [(1.0, 0.0, 0.0), (1.0, 0.0, 10.0), (1.0, 10.0, 10.0), (0.5, 10.0, 0.0)].into_iter().enumerate() {
+                match i {
+                    1 => {
+                        entry(nums(&[0.0, 5.0, 0.0, 4.0, 0.0, 6.0, 1.0]), "A");
+                        entry(V::Name("DeviceGray".into()), "CS");
+                    }
+                    3 => entry(magenta_ink("Berry", "Process"), "CS"),
+                    _ => {}
+                }
+                entry(nums(&[tint, 1.0, x, y, x, y, 1.0, x, y, 1.0]), "N");
+            }
+            entry(V::Num(0.0), "E");
+            assert!(!reader.unread);
+            reader
+        };
+        // Six points, of which four are linked, and at most six in a patch of three rows and two columns.
+        let linked = read(MAX_LINK_BYTES - 6 * "Berry".len());
+        let mesh = linked.one_mesh().unwrap();
+        let links: Vec<(Option<&str>, f32)> = mesh.points.iter().map(|p| (p.swatch.as_deref(), p.tint)).collect();
+        assert_eq!(links, [(Some("Berry"), 1.0), (Some("Berry"), 0.5), (Some("Berry"), 0.5), (Some("Berry"), 0.25), (None, 1.0), (None, 1.0)]);
+        assert_color(mesh.points[2].color, Color::cmyk(0.0, 0.5, 0.0, 0.0));
+        assert!(!linked.links_dropped);
+
+        let dropped = read(MAX_LINK_BYTES - 6 * "Berry".len() + 1);
+        assert!(dropped.links_dropped && dropped.named.is_empty());
+        let stitched = stitch(&linked.cells, &[(0, 0)], 1, 1, Some(6 * "Berry".len() - 1)).unwrap();
+        for (what, plain) in [("the patch", &dropped.patches[0]), ("one mesh", &dropped.one_mesh().unwrap()), ("stitched", &stitched)] {
+            assert_eq!(plain.points.len(), mesh.points.len(), "{what}");
+            for (i, (p, linked)) in plain.points.iter().zip(&mesh.points).enumerate() {
+                assert_eq!((p.color, p.swatch.as_deref(), p.tint), (linked.color, None, 1.0), "{what}: point {i}");
+            }
         }
     }
 
@@ -1229,8 +1723,8 @@ mod tests {
         check(vec![rose, cyan], &[0.5, 1.0, 1.0], &[1.0, 0.0, 1.0], Color::cmyk(0.6, 0.6, 0.4, 0.2), Color::cmyk(1.0, 0.0, 0.0, 0.0));
     }
 
-    /// An ink's name is looked at once for each color space however many corners it paints, and no
-    /// name is once the mesh mixes inks.
+    /// An ink's name is looked up once per color space, even when multiple corners paint with it
+    /// or link to it. Once the mesh mixes inks, it needs no further lookups.
     #[test]
     fn an_inks_name_is_looked_at_once_for_each_color_space() {
         let ink = |name: &str, kind: &str| {
@@ -1244,7 +1738,7 @@ mod tests {
         space(&mut reader, ink(&long, "Spot"));
         assert_eq!([1.0, 0.5, 1.0].map(|t| reader.note_inks(&[t])), [1, 0, 0]);
         space(&mut reader, ink(&long, "Spot"));
-        assert_eq!([0.0, 1.0, 1.0].map(|t| reader.note_inks(&[t])), [0, 1, 0]);
+        assert_eq!([0.0, 1.0, 1.0].map(|t| reader.note_inks(&[t])), [1, 0, 0]);
         assert!(!reader.mixes_inks(), "one spot ink");
         space(&mut reader, ink("Berry", "Spot"));
         assert_eq!(reader.note_inks(&[1.0]), 1);
@@ -1259,8 +1753,7 @@ mod tests {
         assert!(!reader.mixes_inks(), "process colors");
     }
 
-    /// A mesh that paints a spot ink with another ink, at a corner or between corners, mixes inks.
-    /// One spot ink alone doesn't, nor do process plates and named process colors, nor an ink at 0.
+    /// A painted spot ink mixes with other painted inks and with links to different ink names.
     #[test]
     fn a_spot_ink_with_another_ink_is_a_mix() {
         let ink = |name: &str, kind: &str, color: [f64; 4]| {
@@ -1288,6 +1781,13 @@ mod tests {
         // A color space for each corner.
         let spot = || (ink("Harbor", "Spot", magenta), &[1.0, 1.0] as &[f64]);
         assert!(mixes(spot(), (ink("Berry", "Spot", magenta), &[1.0, 1.0])));
+        for (name, kind, mixed) in [("Berry", "Spot", true), ("Rose", "Process", true), ("Harbor", "Spot", false)] {
+            let zero = || (ink(name, kind, magenta), &[0.0, 1.0] as &[f64]);
+            assert_eq!(mixes(spot(), zero()), mixed, "Harbor before {name} at zero tint");
+            assert_eq!(mixes(zero(), spot()), mixed, "{name} at zero tint before Harbor");
+        }
+        assert!(!mixes((ink("Berry", "Spot", magenta), &[0.0, 1.0]), (ink("Rose", "Process", magenta), &[1.0, 1.0])));
+        assert!(!mixes((ink("Berry", "Process", magenta), &[0.0, 1.0]), (ink("Rose", "Process", magenta), &[1.0, 1.0])));
         assert!(mixes(spot(), (named("DeviceCMYK"), &[0.0, 0.5, 0.0, 0.0, 1.0])));
         assert!(mixes(spot(), (named("DeviceGray"), &[0.0, 1.0])), "black");
         assert!(mixes((ink("Black", "Spot", magenta), &[1.0, 1.0]), (named("DeviceGray"), &[0.0, 1.0])));
@@ -1296,8 +1796,37 @@ mod tests {
         assert!(!mixes(spot(), (named("DeviceRGB"), &[1.0, 1.0, 1.0, 1.0])), "white");
         assert!(!mixes(spot(), (named("DeviceCMYK"), &[0.0, 0.0, 0.0, 0.0, 1.0])), "paper");
         assert!(!mixes(spot(), spot()), "one spot ink");
-        assert!(!mixes(spot(), (ink("White", "Process", [0.0; 4]), &[1.0, 1.0])));
+        assert!(mixes(spot(), (ink("White", "Process", [0.0; 4]), &[1.0, 1.0])), "white linked to a different swatch");
         assert!(!mixes((ink("Rose", "Process", magenta), &[1.0, 1.0]), (named("DeviceCMYK"), &[0.0, 0.5, 0.0, 0.0, 1.0])), "a process color");
+    }
+
+    /// Adjoining patches can paint different spot inks when the edge they share is white.
+    #[test]
+    fn spot_inks_mix_only_within_a_patch() {
+        for mixed in [false, true] {
+            let mut reader = MeshReader::default();
+            let mut entry = |v: V, key: &str| reader.entry(&[v, V::Name(key.into())], Affine::IDENTITY);
+            let space = V::Arr(vec![magenta_ink("Harbor", "Spot"), magenta_ink("Berry", "Spot"), V::Num(2.0), V::Name("NChannel".into())]);
+            entry(nums(&[1.0, 2.0]), "Size");
+            entry(space, "CS");
+            for left in [0.0, 1.0] {
+                entry(nums(&[0.0, left]), "P");
+                for (x, y) in [(left, 0.0), (left, 1.0), (left + 1.0, 1.0), (left + 1.0, 0.0)] {
+                    let [berry, harbor] = if x == 1.0 {
+                        [0.0, 0.0]
+                    } else if x == 0.0 || (mixed && y == 0.0) {
+                        [0.0, 1.0]
+                    } else {
+                        [1.0, 0.0]
+                    };
+                    entry(nums(&[berry, harbor, 1.0, x, y, x, y, 1.0, x, y, 1.0]), "N");
+                }
+                entry(V::Num(0.0), "E");
+            }
+            let mesh = reader.one_mesh().unwrap();
+            assert_eq!((mesh.rows, mesh.cols), (1, 2));
+            assert_eq!(reader.mixes_inks(), mixed);
+        }
     }
 
     /// A corner holding anything but numbers is unread: skipping it would shift the numbers after
@@ -1330,5 +1859,27 @@ mod tests {
         assert!(!r.unread);
         let mesh = r.one_mesh().unwrap();
         assert_eq!((mesh.rows.min(mesh.cols), mesh.rows.max(mesh.cols)), (72, 97));
+    }
+
+    #[test]
+    fn a_grid_with_conflicting_links_joins_only_above_the_separate_patch_limit() {
+        for (cols, rows) in [(2, 1), (129, 128)] {
+            let mut reader = Grid::new(cols, rows).read([cols as f64, rows as f64]);
+            reader.cells[0].corners[3].5 = Some((Arc::from("Berry"), 1.0));
+            let mesh = reader.one_mesh();
+            if cols * rows <= MAX_SEPARATE {
+                assert_eq!(mesh, Err(NotOne::Unjoined));
+                continue;
+            }
+            let mesh = mesh.unwrap();
+            assert_eq!((mesh.rows, mesh.cols), (rows as u32, cols as u32));
+            for (i, patch) in reader.patches.iter().enumerate() {
+                let (row, col) = (i % rows, i / rows);
+                for (j, point) in patch.points.iter().enumerate() {
+                    let joined = &mesh.points[mesh.idx(row + j / 2, col + j % 2)];
+                    assert_eq!((joined.color, joined.swatch.as_deref()), (point.color, None));
+                }
+            }
+        }
     }
 }

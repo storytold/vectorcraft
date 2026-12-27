@@ -10,7 +10,9 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{Brush, BrushKind, DOC_KEY};
 
-/// A projection of the art in a document's stored brush library.
+/// A projection of the art in a document's stored brush library: the brushes whose art holds images
+/// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), or
+/// all of them ([`StoredArt::read_all`]).
 #[derive(Default)]
 pub struct StoredArt {
     entries: Vec<Entry>,
@@ -57,6 +59,13 @@ pub(crate) fn holds_files(n: &Node) -> bool {
     found
 }
 
+/// Whether `n` or its subtree, opacity-mask art included, holds a graph.
+fn holds_graph(n: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= c.extras().graph.is_some());
+    found
+}
+
 impl StoredArt {
     /// The brushes of `doc`'s stored library whose art holds an image or a placed document (opacity
     /// masks included). An entry that does not read as a brush is left out, and so is left as it
@@ -64,17 +73,24 @@ impl StoredArt {
     /// `{kind: "brush", name, index, tile?}`, with the name and index the brush has in the library as
     /// the Brushes panel lists it ([`crate::library`], a repeated name numbered).
     pub fn read(doc: &Document) -> Self {
-        Self::read_projection(doc, false)
+        Self::read_where(doc, holds_files)
     }
 
     /// All recognized stored brush art, including brushes without images or placed documents.
     /// Uses the same entry matching and preservation as [`Self::read`]. Mount with
     /// [`Self::mount_as_stored`] when ids must remain unchanged.
     pub fn read_all(doc: &Document) -> Self {
-        Self::read_projection(doc, true)
+        Self::read_where(doc, |_| true)
     }
 
-    fn read_projection(doc: &Document, all: bool) -> Self {
+    /// [`Self::read`] with the brushes whose art holds a graph too, for a save, which looks for the
+    /// designs that the document's graphs name.
+    pub fn read_with_graphs(doc: &Document) -> Self {
+        Self::read_where(doc, |n| holds_files(n) || holds_graph(n))
+    }
+
+    /// The brushes of `doc`'s stored library with a root of art that `wanted` holds for.
+    fn read_where(doc: &Document, wanted: impl Fn(&Node) -> bool) -> Self {
         let Some(stored) = doc.unknown.get(DOC_KEY) else { return Self::default() };
         let Some(list) = stored.as_array() else { return Self::default() };
         let (mut parsed, slots): (Vec<Brush>, Vec<usize>) = crate::parse_library_entries(stored).unzip();
@@ -83,7 +99,7 @@ impl StoredArt {
         let mut entries = vec![];
         for (index, ((mut brush, own_name), slot)) in parsed.into_iter().zip(own_names).zip(slots).enumerate() {
             let Some(raw) = list.get(slot) else { continue };
-            if !all && !brush.art().into_iter().any(holds_files) {
+            if !brush.art().into_iter().any(&wanted) {
                 continue;
             }
             // The entry keeps the name it was read with; the owner has the one the library lists.

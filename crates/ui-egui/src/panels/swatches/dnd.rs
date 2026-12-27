@@ -11,13 +11,15 @@ use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints and another document's pattern swatch, and take swatch rows or canvas art from the current
-/// document's current contents.
+/// Swatches take paints other than None and another document's pattern swatch, and take swatch rows or canvas art from
+/// the current document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
         PanelDrag::Paint { rows: Some(rows), .. } => {
             (rows.document, rows.reverts) == (document, reverts) || drag.pattern_to_bring(Some(document)).is_some()
         }
+        // None from a Fill/Stroke proxy or the Color Guide: no swatch can be made of it.
+        PanelDrag::Paint { paint: Paint::None, .. } => false,
         // A pattern paint names a pattern of the contents it was dragged from.
         PanelDrag::Paint { paint: Paint::Pattern { .. }, source: Some((uid, from)), .. } => *uid != document || *from == reverts,
         PanelDrag::Paint { .. } => true,

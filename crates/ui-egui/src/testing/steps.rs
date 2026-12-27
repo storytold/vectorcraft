@@ -557,6 +557,10 @@ pub mod panels {
     }
 
     pub mod color_wheel {
+        pub fn display_hsb(cms: &vectorcraft_color::cms::Cms, c: &vectorcraft_color::Color) -> [f32; 3] {
+            crate::panels::color_wheel::display_hsb(cms, c)
+        }
+
         pub fn run(app: &mut crate::VectorcraftApp, id: &str, params: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
             crate::panels::color_wheel::run(app, id, params)
         }
