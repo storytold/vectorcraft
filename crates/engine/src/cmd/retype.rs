@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Retype",
         ["Type"],
         None,
-        "{fonts?: [family…], tolerance?: 0..0.05 (default 0: exact matches only; 0.03 for the letters traced from an image, 0.02 for outlined letters united into one contour), threshold?: 0..255 (default 128), installed?: bool} turn the selected outlined text, and the text in selected placed images, back into live type: a selected image is traced in black and white (threshold is a whole number: pixels darker than it are ink, or the opaque pixels at least as light as it when most of the image, most of its border and nine tenths of the border's opaque pixels are darker, or when at least a tenth of it is transparent and no opaque pixel is darker, unless the image has darker pixels and that light ink is panels behind dark text (more than half of it in parts with three or more holes that are at least half inked, or all of it, specks of a hundredth of that part's pixels aside, within the box of one part with a hole that is at least three quarters inked) or the image is colorized and its white is clear on the canvas with Overprint Preview off), its ink parts are grouped into letters (the dot of an i, an accent, the parts of a colon, a semicolon, an equals sign, a double quotation mark, an exclamation or a question mark), specks of ink far from any letter are dropped, and each letter is matched whole against the glyphs within the tolerance, in loaded fonts, document fonts and families named in fonts (loaded on demand); the letters none of those fonts match are then looked for in the installed fonts not loaded yet, unless installed is false, except the one letter left of an image that holds several: every file within the limits given below is read, each font is compared with up to 8 of those letters that are not plain shapes (8,000,000,000 outline point comparisons at most in all), and of the 32 fonts that match the most of them (at least two in one image, or the only letter of an image; their files hold 256 MiB at most), taken the best first, those with a qualifying hit that no earlier font covers are loaded; the image stays, and its matched letters become point text above it, one object per matched run of a row (an unmatched letter splits the row), filled with the mean color of its ink, with the image's opacity and blend mode, and the image leaves the selection; an image inside a selected group, an image that is not editable or is distorted, an image with its own opacity mask or effects, and an image in a clipped or masked group or layer or in a group or layer with effects are not read; letters that touch are one shape, which, when it is no glyph itself, is cut from top to bottom at the narrow places of its ink and read as letters when every piece is a glyph of one font within the tolerance, at one size, turn and baseline, those of the matched letters beside it in its row, and it does not read about as well with other cuts (at most 64 shapes and 2048 pieces per command, each shape cut at its 8 narrowest places); other shapes of several letters (letters that overlap deeply or lean over each other) stay in the image (VectorCraft's own rules); selected outlined text (glyph paths and compound paths, inside groups too) becomes live type: each shape is matched against the glyphs of the fonts the app has loaded, the document's fonts and the families in fonts, the same up to uniform scale, rotation and translation; with a tolerance above 0, a shape that is no glyph exactly may nearly be one (an outline simplified, a curve split in two, contours in another order, start or direction) when its leftover distance from the glyph, relative to the shape's outline spread (the root mean square distance of its sampled outline points from their center), is at most the tolerance (VectorCraft's own measure; shapes of at most 8 contours); a compound path holding several glyphs (a word outlined as one path, at most 256 contour groups, 512 contours and 65,536 path elements, and 16,384 contours per command) is split into them (a part matching exactly also with its contours the other way round, or with only some of them so, as an o's counter alone in an even-odd compound), and becomes type only when every one of them matches; an upright shape that matches nothing, as a whole or split, is read as letters united into one contour unless tolerance is 0: each piece of its ink is a glyph (nearly, too) or is cut as the letters that touch in an image are, both within those limits, in the loaded fonts, and the shape becomes type only when every piece reads, all in one font, with a letter or digit that is more than a bar and not as one glyph repeated; a piece that a glyph fits whole, turned or within 0.03 too, is never cut, a united shape with a stroke stays an outline, and one with an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill becomes type only as one line (VectorCraft's own rules); shapes none of those fonts match are then compared in the same way (the tolerance and the splitting included) with the installed fonts not loaded yet, unless installed is false (true, omitted or null: compared): their files are read smallest first, one at a time, until each such shape matches the fonts read, leaving out files over 256 MiB and the files and faces past 2 GiB read or 500,000 glyphs drawn in all, and a font whose glyphs match such a shape, or complete the glyphs of a split one with the fonts found before it, is loaded, unless its file now has another size or modification time than when it was read (then it is not found, and the next search reads the file as it is now); the fonts that complete a split one load together, and none of them loads when one of their files changed or another font of the family, style and version of one read before loaded after that read (a loaded font of the completing font's names is matched with the shape again in its place); a plain shape (one contour of up to four straight edges, such as a rectangle) starts no such reading and matches only a font the other shapes found; a cancel stops between files; matched glyphs become point text in that font and size at the same baseline, one object per line unless lines stack into one (below), with the first glyph's fill, stroke, opacity and blend mode, in one undo step; a line of three or more exactly matched glyphs takes the spacing most of its gaps share as its tracking (pair kerning left out) when tracked type draws all of it in place, or more of it than untracked type (when untracked type also draws it, untracked type is kept if the tracking is under one unit or the tracked type would drop a gap one space wide (a b c keeps its spaces), and the tracked type otherwise), and negative tracking only when the line is opaque, Normal, with a solid fill or none and no stroke (its glyphs may overlap); lines that follow each other in paint order with the same group, paint, font, size, turn and tracking (an untracked line of one or two glyphs takes the others' tracking), each one the same leading (0.25 to 3 times the size) below the one before, and lined up at their starts, ends or centers become one area type object with that leading (Auto when Auto gives it) and left, right or center alignment, or one multi-line point type object when area type (after Text Wrap) would not draw the outlines' glyphs in their places or when checking the Text Wrap objects on the changed layers would copy more than 2,000,000 anchors, subpaths and shapes; where even that type would move a glyph, the lines before that glyph's line stay one object and the rest are joined again from that line; lines with an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke stay one object each; a line splits where its type would not draw the outlines' glyphs in their places (uneven spacing, manual kerning, font substitutions; with a tolerance, within it), and before a near-matched glyph the line's size and turn would draw further from its shape than the tolerance; a glyph must also paint the area the shape paints under its fill rule (a nonzero compound whose inner contour runs the same way as its outer one paints its center, so a ring glyph does not replace it; a counter narrower than three times the outline tolerance across in some direction, an outline too large to check, or parts of a split compound that overlap where its fill rule leaves the overlap unpainted, or that overlap at all when the compound has an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke, also keep the shape an outline); shapes that match no font, a combining mark that would start a line (a shape whose first 16 matched glyphs include another character's starts it as that character), glyphs type cannot draw as they are, and shapes with their own opacity mask stay as they are → {ids (the new type), texts (lines joined by \\n), fonts: [{family, style, size, tracking (1/1000 em), leading (pt, null for Auto or one line), area (bool), score (how closely the line's least close glyph fits, 1 for exact, 0 at a leftover distance of 0.05)}], unmatched: [id…] (shapes that stayed as they are when another shape became type), imageLettersUnmatched (letters that entered matching and did not become type, excluding letters omitted by either processing limit), imagesNotRead: [id…] (selected images that were not read), truncated (outlines and image letters share a 2048-piece limit, which can stop within an image row; shapes past that or 16 nested groups, or whole rows of an image past 4,096 ink parts, were left out, or a limit left letters that touch or are united unread), installed: {read (installed faces compared), skipped (installed faces those limits left out or left partly compared)}}; an error, with no unmatched list, when no shape becomes type (it gives the count of installed faces skipped when there are any), when the only selected images are not read, when tolerance is not a number from 0 to 0.05, when threshold is not a whole number from 0 to 255, or when installed is not true, false or null",
+        "{fonts?: [family…], tolerance?: 0..0.05 (default 0: exact matches only; 0.03 for the letters traced from an image, 0.02 for outlined letters united into one contour), threshold?: 0..255 (default 128), installed?: bool} turn the selected outlined text, and the text in selected placed images, back into live type: a selected image is traced in black and white (threshold is a whole number: pixels darker than it are ink, or the opaque pixels at least as light as it when most of the image, most of its border and nine tenths of the border's opaque pixels are darker, or when at least a tenth of it is transparent and no opaque pixel is darker, unless the image has darker pixels and that light ink is panels behind dark text (more than half of it in parts with three or more holes that are at least half inked, or all of it, specks of a hundredth of that part's pixels aside, within the box of one part with a hole that is at least three quarters inked) or the image is colorized and its white is clear on the canvas with Overprint Preview off), the letters in the opaque pixels left over are read too (those inside one ink part, or inside none and clear of the image's edge, together, when at least half of them match glyphs and one of those is a letter or a digit), its ink parts are grouped into letters (the dot of an i, an accent, the parts of a colon, a semicolon, an equals sign, a double quotation mark, an exclamation or a question mark), specks of ink far from any letter are dropped, and each letter is matched whole against the glyphs within the tolerance, in loaded fonts, document fonts and families named in fonts (loaded on demand); the letters none of those fonts match are then looked for in the installed fonts not loaded yet, unless installed is false, except the one letter left of an image that holds several: every file within the limits given below is read, each font is compared with up to 8 of those letters that are not plain shapes (8,000,000,000 outline point comparisons at most in all), and of the 32 fonts that match the most of them (at least two in one image, or the only letter of an image; their files hold 256 MiB at most), taken the best first, those with a qualifying hit that no earlier font covers are loaded; the image stays, and its matched letters become point text above it, one object per matched run of a row (an unmatched letter splits the row), filled with the mean color of its ink, with the image's opacity and blend mode, and the image leaves the selection; an image inside a selected group, an image that is not editable or is distorted, an image with its own opacity mask or effects, and an image in a clipped or masked group or layer or in a group or layer with effects are not read; letters that touch are one shape, which, when it is no glyph itself, is cut from top to bottom at the narrow places of its ink and read as letters when every piece is a glyph of one font within the tolerance, at one size, turn and baseline, those of the matched letters beside it in its row, and it does not read about as well with other cuts (at most 64 shapes and 2048 pieces per command, each shape cut at its 8 narrowest places); other shapes of several letters (letters that overlap deeply or lean over each other) stay in the image (VectorCraft's own rules); selected outlined text (glyph paths and compound paths, inside groups too) becomes live type: each shape is matched against the glyphs of the fonts the app has loaded, the document's fonts and the families in fonts, the same up to uniform scale, rotation and translation; with a tolerance above 0, a shape that is no glyph exactly may nearly be one (an outline simplified, a curve split in two, contours in another order, start or direction) when its leftover distance from the glyph, relative to the shape's outline spread (the root mean square distance of its sampled outline points from their center), is at most the tolerance (VectorCraft's own measure; shapes of at most 8 contours); a compound path holding several glyphs (a word outlined as one path, at most 256 contour groups, 512 contours and 65,536 path elements, and 16,384 contours per command) is split into them (a part matching exactly also with its contours the other way round, or with only some of them so, as an o's counter alone in an even-odd compound), and becomes type only when every one of them matches; an upright shape that matches nothing, as a whole or split, is read as letters united into one contour unless tolerance is 0: each piece of its ink is a glyph (nearly, too) or is cut as the letters that touch in an image are, both within those limits, in the loaded fonts, and the shape becomes type only when every piece reads, all in one font, with a letter or digit that is more than a bar and not as one glyph repeated; a piece that a glyph fits whole, turned or within 0.03 too, is never cut, a united shape with a stroke stays an outline, and one with an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill becomes type only as one line (VectorCraft's own rules); shapes none of those fonts match are then compared in the same way (the tolerance and the splitting included) with the installed fonts not loaded yet, unless installed is false (true, omitted or null: compared): their files are read smallest first, one at a time, until each such shape matches the fonts read, leaving out files over 256 MiB and the files and faces past 2 GiB read or 500,000 glyphs drawn in all, and a font whose glyphs match such a shape, or complete the glyphs of a split one with the fonts found before it, is loaded, unless its file now has another size or modification time than when it was read (then it is not found, and the next search reads the file as it is now); the fonts that complete a split one load together, and none of them loads when one of their files changed or another font of the family, style and version of one read before loaded after that read (a loaded font of the completing font's names is matched with the shape again in its place); a plain shape (one contour of up to four straight edges, such as a rectangle) starts no such reading and matches only a font the other shapes found; a cancel stops between files; matched glyphs become point text in that font and size at the same baseline, one object per line unless lines stack into one (below), with the first glyph's fill, stroke, opacity and blend mode, in one undo step; a line of three or more exactly matched glyphs takes the spacing most of its gaps share as its tracking (pair kerning left out) when tracked type draws all of it in place, or more of it than untracked type (when untracked type also draws it, untracked type is kept if the tracking is under one unit or the tracked type would drop a gap one space wide (a b c keeps its spaces), and the tracked type otherwise), and negative tracking only when the line is opaque, Normal, with a solid fill or none and no stroke (its glyphs may overlap); lines that follow each other in paint order with the same group, paint, font, size, turn and tracking (an untracked line of one or two glyphs takes the others' tracking), each one the same leading (0.25 to 3 times the size) below the one before, and lined up at their starts, ends or centers become one area type object with that leading (Auto when Auto gives it) and left, right or center alignment, or one multi-line point type object when area type (after Text Wrap) would not draw the outlines' glyphs in their places or when checking the Text Wrap objects on the changed layers would copy more than 2,000,000 anchors, subpaths and shapes; where even that type would move a glyph, the lines before that glyph's line stay one object and the rest are joined again from that line; lines with an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke stay one object each; a line splits where its type would not draw the outlines' glyphs in their places (uneven spacing, manual kerning, font substitutions; with a tolerance, within it), and before a near-matched glyph the line's size and turn would draw further from its shape than the tolerance; a glyph must also paint the area the shape paints under its fill rule (a nonzero compound whose inner contour runs the same way as its outer one paints its center, so a ring glyph does not replace it; a counter narrower than three times the outline tolerance across in some direction, an outline too large to check, or parts of a split compound that overlap where its fill rule leaves the overlap unpainted, or that overlap at all when the compound has an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke, also keep the shape an outline); shapes that match no font, a combining mark that would start a line (a shape whose first 16 matched glyphs include another character's starts it as that character), glyphs type cannot draw as they are, and shapes with their own opacity mask stay as they are → {ids (the new type), texts (lines joined by \\n), fonts: [{family, style, size, tracking (1/1000 em), leading (pt, null for Auto or one line), area (bool), score (how closely the line's least close glyph fits, 1 for exact, 0 at a leftover distance of 0.05)}], unmatched: [id…] (shapes that stayed as they are when another shape became type), imageLettersUnmatched (letters that entered matching and did not become type, excluding letters omitted by either processing limit), imagesNotRead: [id…] (selected images that were not read), truncated (outlines and image letters share a 2048-piece limit, which can stop within an image row; shapes past that or 16 nested groups, or whole rows of an image past 4,096 ink parts, were left out, or a limit left letters that touch or are united unread), installed: {read (installed faces compared), skipped (installed faces those limits left out or left partly compared)}}; an error, with no unmatched list, when no shape becomes type (it gives the count of installed faces skipped when there are any), when the only selected images are not read, when tolerance is not a number from 0 to 0.05, when threshold is not a whole number from 0 to 255, or when installed is not true, false or null",
         has_retypable,
         retype
     )]
@@ -71,6 +71,8 @@ fn has_retypable(s: &Session) -> std::result::Result<(), String> {
 pub(super) mod fonts;
 #[path = "retype_image.rs"]
 mod image;
+#[path = "retype_inks.rs"]
+mod inks;
 #[path = "retype_installed.rs"]
 mod installed;
 #[path = "retype_scan.rs"]
@@ -109,6 +111,17 @@ struct Piece {
     /// The placed image the shape is a letter of ([`image::letters`]), which stays: `id` is then
     /// no object's (ids from the document's next free id on).
     image: Option<NodeId>,
+    /// For a letter in the other ink of its image ([`inks`]): the number of the group it is in, among
+    /// that image's groups.
+    other: Option<usize>,
+}
+
+impl Piece {
+    /// Whether it is a letter traced in the ink its image is read in first: the installed fonts are
+    /// searched for those alone.
+    fn in_first_ink(&self) -> bool {
+        self.image.is_some() && self.other.is_none()
+    }
 }
 
 /// The shapes in `n` (held by `parent`), in paint order. `barrier` is set when art that is not a
@@ -149,6 +162,7 @@ fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>
         blend: n.blend,
         keeps_outline: n.extras().mask.is_some() || !type_can_paint(&n.appearance),
         image: None,
+        other: None,
     };
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
@@ -2097,10 +2111,21 @@ fn matched_in_shared_faces(
     tolerance: f64,
     image_tolerance: f64,
 ) -> std::collections::HashSet<usize> {
+    shared_face_matches(pieces, found, build, tolerance, image_tolerance).0
+}
+
+/// Matches in the shared faces and reports the remaining comparisons when it builds an index.
+fn shared_face_matches(
+    pieces: &[Piece],
+    found: &mut [Vec<Vec<GlyphMatch>>],
+    build: impl Fn(Vec<Arc<vectorcraft_text::FontFace>>, &[NearKey]) -> RetypeIndex,
+    tolerance: f64,
+    image_tolerance: f64,
+) -> (std::collections::HashSet<usize>, Option<u64>) {
     let mut rescued = std::collections::HashSet::new();
     let (misses, near) = shared_face_misses(pieces, found, tolerance, image_tolerance);
     if misses.is_empty() {
-        return rescued;
+        return (rescued, None);
     }
     let mut votes = face_votes(found);
     votes.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)));
@@ -2110,19 +2135,19 @@ fn matched_in_shared_faces(
         .filter_map(|(id, ..)| found.iter().flatten().flatten().find(|m| m.face.id() == *id).map(|m| m.face.clone()))
         .collect();
     if faces.is_empty() {
-        return rescued;
+        return (rescued, None);
     }
     let ids: Vec<u32> = faces.iter().map(|f| f.id()).collect();
-    let index = [build(faces, &near)];
+    let index = build(faces, &near);
     for (i, tol) in misses {
         let pc = &pieces[i];
-        let ms: Vec<GlyphMatch> = ids.iter().flat_map(|face| near_in_face(pc, &index, tol, *face)).collect();
+        let ms: Vec<GlyphMatch> = ids.iter().flat_map(|face| near_in_face(pc, std::slice::from_ref(&index), tol, *face)).collect();
         if !ms.is_empty() {
             rescued.insert(i);
             found[i] = vec![ms];
         }
     }
-    rescued
+    (rescued, Some(index.near_work_left()))
 }
 
 /// The parts of the shape `path` ([`parts`]: the whole shape, or the glyphs of its contour
@@ -2349,7 +2374,8 @@ fn image_readable(d: &Document, n: &Node) -> bool {
 
 /// The shapes `type.retype` compares for the selected `roots` of `d`, in paint order: the outlined
 /// shapes, and the letters traced at `threshold` from the selected placed images (with `None`, the
-/// images that are read are not traced and give no shape); whether shapes past the limits were
+/// images that are read are not traced and give no shape), and after all of them the letters in the
+/// other ink of those images ([`inks`]); whether shapes past the limits were
 /// left out; and the selected images that are not read. An error when the selection holds no
 /// shape and no image that is read.
 fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
@@ -2361,6 +2387,7 @@ fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Resul
 /// ([`image::letters_in_area`]), and an area without a shape is no error.
 fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area: Option<Rect>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
     let mut pieces = vec![];
+    let mut others = vec![];
     let mut truncated = false;
     let mut last: Option<(Option<NodeId>, usize)> = None;
     // Carried across roots: a selected root that yields no shape (live type, an open path) still
@@ -2397,10 +2424,15 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                             truncated |= threshold != 0;
                         }
                     }
-                    (Some(threshold), room) => pieces.extend(match area {
-                        Some(area) => image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?,
-                        None => image::letters(d, n, img, threshold, room, &mut next_letter, &mut truncated)?,
-                    }),
+                    (Some(threshold), room) => {
+                        let (first, other) = match area {
+                            Some(area) => image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?,
+                            None => image::letters(d, n, img, threshold, (room, others.len()), &mut next_letter, &mut truncated)?,
+                        };
+                        pieces.extend(first);
+                        // One past the limit tells that it left some out.
+                        others.extend(other.into_iter().take((MAX_PIECES + 1).saturating_sub(others.len())));
+                    }
                 }
             } else {
                 not_read.push(n.id);
@@ -2417,6 +2449,7 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
             "Retype: images that are locked, hidden, distorted, clipped, or have an opacity mask or effects are not read".into()
         }));
     }
+    truncated |= inks::add(&mut pieces, others, next_letter);
     Ok((pieces, truncated, not_read))
 }
 
@@ -2453,6 +2486,8 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             Some(pieces) => pieces,
             None => retype_pieces(d, &roots, Some(threshold))?,
         };
+        // The letters in the images' other ink are matched on their own, after the others.
+        let (pieces, others) = inks::split(pieces);
         // Only glyphs with a selected shape's key (segments per contour) can match one exactly, and
         // only glyphs with as many contours and a close area-to-length ratio nearly: the others are
         // not sampled. A shape of several glyphs is looked up by the runs of its groups too. A
@@ -2578,10 +2613,10 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             touching::read(&search, &mut room, loaded)?
         };
         truncated |= limited;
-        let (pieces, split_letters) = touching::separated(pieces, apart, None).renumbered(&mut found, &mut rescued);
+        let (mut pieces, mut split_letters) = touching::separated(pieces, apart, None).renumbered(&mut found, &mut rescued);
         // In an image whose letters all touch, those read from its parts give the votes.
         let votes = Some(votes).filter(|v| !v.is_empty()).unwrap_or_else(|| face_votes(&found));
-        // Try the outlines still unmatched as united letters, within what the image left of the limits.
+        // Try the outlines still unmatched as united letters, within what the images' first ink left of the limits.
         // The installed fonts come first, since a shape that a glyph of one fits whole is never cut.
         let united_tolerance = asked_tolerance.unwrap_or(united::TOLERANCE);
         let (united, limited) = {
@@ -2593,14 +2628,18 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         let united = united::into_found(united, &votes, &mut found);
         // The letters of united shapes vote too, so their neighbors take the same font.
         let votes = if united.is_empty() { votes } else { face_votes(&found) };
-        let united_pieces = || united.iter().filter_map(|i| pieces.get(*i));
-        let rank = |face: u32| votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
-        // Most votes, then the least summed distance, then the first (the matches come upright and
-        // closest first).
-        let ranked = |(i, a): &(usize, &GlyphMatch), (j, b): &(usize, &GlyphMatch)| {
-            let ((va, da), (vb, db)) = (rank(a.face.id()), rank(b.face.id()));
-            va.cmp(&vb).then(db.total_cmp(&da)).then(j.cmp(i))
+        // The letters in the images' other ink take what is left of the limits.
+        let mut other = {
+            let read: Vec<bool> = found.iter().map(|parts| !parts.is_empty()).collect();
+            let search = inks::Search { db, d, first: &pieces, read: &read, script: None, tolerance: image_tolerance, area: None };
+            inks::read(&search, others, inks::Near::left(&near_wanted, &indexes), room, loaded)?
         };
+        truncated |= other.limited;
+        rescued.extend(other.rescued.iter().map(|i| i + pieces.len()));
+        split_letters.extend(other.split_letters.drain());
+        pieces.append(&mut other.pieces);
+        found.append(&mut other.found);
+        let united_pieces = || united.iter().filter_map(|i| pieces.get(*i));
         let mut lines: Vec<Line> = vec![];
         let mut unmatched = vec![];
         // An unmatched shape between glyphs ends the line: the type after it is painted after it.
@@ -2609,15 +2648,28 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         // How many glyphs each shape is: a shape of several becomes type only when all of them do.
         let mut glyphs_of: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
         for (i, (pc, parts)) in pieces.iter().zip(&found).enumerate() {
+            // The inside of a letter in the other ink is part of that letter.
+            let inside_letter = other.hidden.contains(&i);
             let is_united = united.contains(&i);
             // Keep the wider placement tolerance within this shape when the command omits tolerance.
             let own_line = is_united && (tolerance < united_tolerance || united::needs_own_line(pc));
-            open &= !pc.after_barrier && !own_line;
+            open &= !pc.after_barrier && !inside_letter && !own_line;
+            if inside_letter {
+                continue;
+            }
             if parts.is_empty() {
                 unmatched.push(pc.id);
                 open = false;
                 continue;
             }
+            let (votes, indexes) = if pc.other.is_some() { (&other.votes, &other.indexes) } else { (&votes, &indexes) };
+            let rank = |face: u32| votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
+            // Most votes, then the least summed distance, then the first (the matches come upright and
+            // closest first).
+            let ranked = |(i, a): &(usize, &GlyphMatch), (j, b): &(usize, &GlyphMatch)| {
+                let ((va, da), (vb, db)) = (rank(a.face.id()), rank(b.face.id()));
+                va.cmp(&vb).then(db.total_cmp(&da)).then(j.cmp(i))
+            };
             glyphs_of.insert(pc.id, parts.len());
             // The command's matching tolerance for this kind of shape.
             let tol = if pc.image.is_some() { image_tolerance } else { tolerance };
@@ -2643,7 +2695,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
                     && open
                     && parts.len() == 1
                     && !split_letters.contains(&pc.id)
-                    && let Some(own) = lines.last_mut().and_then(|l| join_in_line_face(l, pc, ms, &indexes, tol))
+                    && let Some(own) = lines.last_mut().and_then(|l| join_in_line_face(l, pc, ms, indexes, tol))
                 {
                     joined = true;
                     cands = own;
@@ -2917,7 +2969,7 @@ fn loaded_rest_for_letters<'a>(
     tolerance: f64,
     compared: &[u32],
 ) -> Result<LetterFaces<'a>> {
-    let open = |pc: &Piece, parts: &[Vec<GlyphMatch>]| !pc.keeps_outline && pc.image.is_some() && !parts.iter().flatten().any(starts_line);
+    let open = |pc: &Piece, parts: &[Vec<GlyphMatch>]| !pc.keeps_outline && pc.in_first_ink() && !parts.iter().flatten().any(starts_line);
     let mut left: Vec<&Piece> = pieces.iter().zip(found).filter(|(pc, parts)| open(pc, parts)).map(|(pc, _)| pc).collect();
     let mut out: Vec<Arc<vectorcraft_text::FontFace>> = vec![];
     if left.is_empty() {
@@ -2958,7 +3010,7 @@ fn letters_in_loaded<'a>(
     tolerance: f64,
     compared: &[u32],
 ) -> Result<(Vec<Arc<vectorcraft_text::FontFace>>, installed::Letters<'a>)> {
-    let letter = |pc: &Piece| !pc.keeps_outline && pc.image.is_some();
+    let letter = |pc: &Piece| !pc.keeps_outline && pc.in_first_ink();
     let (keys, near) = lookup_keys(pieces.iter().filter(|pc| letter(pc)).map(|pc| (&pc.path, &[][..])), tolerance);
     // No letter could match a glyph.
     if keys.is_empty() && near.is_empty() {
@@ -2984,14 +3036,15 @@ fn letters_in_loaded<'a>(
 fn letters_to_search<'a>(pieces: &'a [Piece], left: &[&Piece], tolerance: f64) -> installed::Letters<'a> {
     let mut counts: std::collections::HashMap<NodeId, (usize, usize)> = std::collections::HashMap::new();
     let searched = |pc: &Piece| pc.image.filter(|_| !pc.keeps_outline && !vectorcraft_text::retype::is_plain(&pc.path));
-    for image in pieces.iter().filter_map(|pc| pc.image) {
+    for image in pieces.iter().filter(|pc| pc.in_first_ink()).filter_map(|pc| pc.image) {
         counts.entry(image).or_default().0 += 1;
     }
     for image in left.iter().filter_map(|pc| searched(pc)) {
         counts.entry(image).or_default().1 += 1;
     }
     let left: std::collections::HashSet<_> = left.iter().map(|pc| std::ptr::from_ref(*pc)).collect();
-    let samples = pieces.iter().filter(|pc| pc.image.is_some()).enumerate().filter_map(|(slot, pc)| {
+    // The slots number the letters as [`fonts::rank_paths`] lists them.
+    let samples = pieces.iter().filter(|pc| pc.in_first_ink()).enumerate().filter_map(|(slot, pc)| {
         let image = searched(pc)?;
         let &(total, remaining) = counts.get(&image)?;
         (left.contains(&std::ptr::from_ref(pc)) && (total == 1 || remaining >= 2)).then_some(installed::Sample {

@@ -140,7 +140,7 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
     let fitted: Vec<touching::Fitted> = whole.iter().map(|w| touching::fitted(std::slice::from_ref(&w.upright))).collect();
     let search = Search { pieces: &ink, fitted: &fitted, ..*s };
     let verified: Vec<_> = whole.iter().map(|w| w.upright.as_slice()).collect();
-    let (cut, cut_limited) = touching::read_cuts(&search, room, Some(&verified), || faces)?;
+    let (cut, cut_limited) = touching::read_cuts(&search, room, Some(&verified), None, || faces)?;
     limited |= cut_limited;
     let cut: HashMap<usize, Cut> = cut.into_iter().map(|c| (c.piece(), c)).collect();
     let mut out = vec![];
@@ -202,6 +202,7 @@ fn shapes(s: &Search, any_paint: bool) -> Result<(Vec<Joined>, Vec<Piece>, bool)
             keeps_outline: false,
             // The ink of one shape is read together, as the letters of one image are.
             image: Some(pc.id),
+            other: None,
         }));
         if all.len() > from {
             out.push(Joined { piece, ink: from..all.len() });
@@ -281,7 +282,7 @@ fn whole_glyphs(s: &Search, shapes: &[Joined], faces: &[Arc<FontFace>]) -> Resul
     let exact_keys: BTreeSet<u64> = s.pieces.iter().filter_map(|pc| shape_key(&pc.path)).collect();
     let mut keys = vec![];
     for (pc, whole) in s.pieces.iter().zip(&mut out) {
-        whole.unknown = near_key(&pc.path).is_some_and(|key| !touching::add_near_key(&mut keys, key, MAX_NEAR_KEYS));
+        whole.unknown = near_key(&pc.path).is_some_and(|key| !touching::add_near_key(&mut keys, key, MAX_NEAR_KEYS, None));
     }
     let tolerance = s.tolerance.max(image::DEFAULT_TOLERANCE);
     for group in faces.chunks(MAX_FACES) {
