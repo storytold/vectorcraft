@@ -1458,7 +1458,7 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "ids": [], "before": 0, "after": 0 }));
     }
     let ids: Vec<NodeId> = plan.iter().map(|(id, _, _)| *id).collect();
-    // With nothing selected the drag smooths every path in reach.
+    // A selected clipping group measures as its mask, so the paths smoothed in it are checked by name.
     s.edit_with_unselected_geometry(
         "Smooth",
         |d, sel| {

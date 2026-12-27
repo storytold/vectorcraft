@@ -2098,15 +2098,18 @@ fn removing_a_curvature_point_of_an_unselected_path_keeps_the_path_within_the_ca
     assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
 }
 
-/// With nothing selected, a Smooth drag checks the paths it smooths against the canvas, as it does
-/// a selected path.
+/// A selected clipping group measures as its mask. A Smooth drag checks the paths it smooths in one
+/// against the canvas, as it does a selected path.
 #[test]
 fn smoothing_an_unselected_path_that_reaches_past_the_canvas_is_refused() {
     let drag = json!({"points": [[90, 200], [250, 200], [410, 200]], "radius": 12, "fidelity": 2.5});
     for past_canvas in [false, true] {
         let mut s = session();
         let id = smooth_test_path(&mut s, &jagged_line_anchors(), false);
-        s.execute("select.none", &json!({})).unwrap();
+        let mask = s.execute("shape.rectangle", &json!({"x": 80, "y": 150, "width": 340, "height": 100})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [id.0, mask]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        assert!(!s.doc().unwrap().selection.objects.contains(&id), "the group is selected, not the path in it");
         let end = if past_canvas { 4_000_100.0 } else { 3_999_950.0 };
         s.edit("Add Subpath", |d, _| {
             if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
