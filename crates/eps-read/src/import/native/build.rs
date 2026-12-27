@@ -11,8 +11,8 @@ use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
-    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SHOWN_ART_LEFT_OUT,
+    SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
@@ -137,10 +137,10 @@ pub(super) fn build(
 /// (width and height, either way round) points large in units of `unit` points: the document is
 /// drawn `unit` times as large when its first artboard, or its art's box, has the page's size in
 /// those units and not in points, as [`build_from`] decides with a page; else as many times as
-/// large as its declared large canvas scale when it has the page's size at that scale. `names`: the
-/// encoding of names that aren't UTF-8.
+/// large as its declared large canvas scale when it has the page's size at that scale. Art it can't
+/// read is left out with a note, as no page has it. `names`: the encoding of names that aren't UTF-8.
 pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai::NameEncoding) -> Result<(Document, Vec<String>), String> {
-    let mut structure = ai::read_in(data, false, names)?;
+    let mut structure = ai::read_leaving_out(data, false, names)?;
     let board = structure.artboard.map(|a| structure.to_doc.transform_rect_bbox(a));
     let art = structure.bbox.map(|[a, b, c, d]| structure.to_doc.transform_rect_bbox(Rect::new(a, b, c, d)));
     let (w, h) = page;
@@ -605,6 +605,7 @@ pub(super) fn build_weighing(
         artboard,
         template,
         mut hidden_unread,
+        mut left_out_kinds,
         mut unread,
         unread_elsewhere,
         slot_names,
@@ -804,13 +805,18 @@ pub(super) fn build_weighing(
     let none_drawn = none_shown || (symbols_own_size && only_empty_shown(&infos, &mut read));
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing));
+    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing))
+        .leaving_out(left_out_kinds.is_some());
     let source = SymbolSource { placed: (&slot_frames, center), names: &slot_names, outlined, waiting };
     let page_type = [(&mut shown, none_drawn), (&mut hidden, no_slots)];
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
+    left_out.discard_removed(&mut infos, &mut typed_blends, &mut warped_type, &mut envelopes_drawn);
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
+    if let Some(kinds) = &mut left_out_kinds {
+        kinds.extend(left_out.shown_kinds.iter().map(|kind| kind.to_string()));
+    }
     let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
     let (symbols_note, unfilled) = left_out.settle(page_objects, &unread_elsewhere, &mut unread, &mut hidden_unread)?;
     warnings.extend(symbols_note);
@@ -896,7 +902,7 @@ pub(super) fn build_weighing(
     let threads = threads_of(&made);
     let threaded_frames: BTreeSet<NodeId> = threads.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
     if !unread.is_empty() {
-        let Some(frame) = frame.as_ref() else { return Err(unread_error(&unread)) };
+        let Some(frame) = frame.as_ref() else { return Err(ai::unread_error(unread.iter().flat_map(|(_, kinds)| kinds))) };
         unfilled.check(&doc)?;
         let mut copied = BTreeSet::new();
         let kinds = replace_unread(&mut doc, frame, &unread, &unread_elsewhere, &held_frames(&infos, &stories, &threads), &mut copied)?;
@@ -955,6 +961,7 @@ pub(super) fn build_weighing(
     if as_outlines > 0 {
         notes.push(format!("{as_outlines} {PAGE_TYPE_AS_OUTLINES}"));
     }
+    notes.extend(shown_art_note(&doc, left_out_kinds)?);
     if !hidden_unread.is_empty() {
         notes.push(format!("{ART_LEFT_OUT} ({}), left out of them", few(hidden_unread)));
     }
@@ -2375,16 +2382,20 @@ fn page_carries_state(editing: &Node, page: &[&Node]) -> bool {
     opacity && blend && isolate && knockout && appearance
 }
 
-/// The error for unread objects with no page art to use: what isn't read, as the reader names it.
-fn unread_error(unread: &[(NodeId, Vec<String>)]) -> String {
-    let kinds: BTreeSet<&str> = unread.iter().flat_map(|(_, kinds)| kinds.iter().map(String::as_str)).collect();
-    let (ops, other): (Vec<&str>, Vec<&str>) = kinds.into_iter().partition(|k| k.starts_with('`'));
-    let mut list: BTreeSet<String> = other.into_iter().map(String::from).collect();
-    if !ops.is_empty() {
-        list.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+/// The note on the art of layers that show that was left out of `doc`, which `kinds` name, if there is
+/// any. An error when the layers of `doc` hold no other art.
+fn shown_art_note(doc: &Document, kinds: Option<BTreeSet<String>>) -> Result<Option<String>, String> {
+    fn hold_art(nodes: &[Arc<Node>]) -> bool {
+        nodes.iter().any(|n| match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => hold_art(children),
+            _ => !n.is_ruler_guide(),
+        })
     }
-    let list: Vec<&str> = list.iter().map(String::as_str).collect();
-    format!("it has {}, which VectorCraft doesn't read from it yet", ai::join_and(&list))
+    let Some(kinds) = kinds.filter(|kinds| !kinds.is_empty()) else { return Ok(None) };
+    if !hold_art(&doc.layers) {
+        return Err(ai::unread_error(kinds.iter()));
+    }
+    Ok(Some(format!("{SHOWN_ART_LEFT_OUT} ({})", few(kinds))))
 }
 
 /// The outlines of the lines in `lines` that `page` draws in the text objects with the nodes `taken`.

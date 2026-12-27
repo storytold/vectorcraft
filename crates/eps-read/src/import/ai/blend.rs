@@ -773,6 +773,16 @@ impl TypedBlends {
         self.blends.iter().map(|b| b.edit).collect()
     }
 
+    /// Each waiting blend's drawn steps and its separate key group.
+    pub(crate) fn steps_and_keys(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.blends.iter().map(|b| (b.drawn, b.edit))
+    }
+
+    /// Stop waiting for blends whose drawn steps left the document.
+    pub(crate) fn discard_removed(&mut self, removed: &HashSet<NodeId>) {
+        self.blends.retain(|b| !removed.contains(&b.drawn));
+    }
+
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
     pub(crate) fn own_art<'a>(&self, doc: &'a Document) -> Vec<&'a Node> {
         if self.blends.is_empty() {

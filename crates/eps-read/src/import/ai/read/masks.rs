@@ -333,8 +333,17 @@ impl Reader<'_> {
         let painted: std::collections::HashSet<usize> = painted.into_iter().map(|i| i - start).collect();
         let (clips, kids): (Vec<_>, Vec<_>) = f.children.split_off(start).into_iter().enumerate().partition(|(i, _)| painted.contains(i));
         let clips: Vec<Node> = clips.into_iter().map(|(_, k)| k).collect();
-        // Text of an older format version with no art ([`Self::legacy_text`]) isn't masked: it goes.
-        let kids: Vec<Node> = kids.into_iter().map(|(_, k)| k).filter(|k| !self.legacy_left_out.contains(&k.id)).collect();
+        // Objects left out do not become part of the clipping group.
+        let mut mask_owner_left_out = false;
+        let kids: Vec<Node> = kids
+            .into_iter()
+            .map(|(_, k)| k)
+            .filter(|k| {
+                let unread_mask = self.discard_unread_mask_owner(k);
+                mask_owner_left_out |= unread_mask;
+                !unread_mask && !self.legacy_left_out.contains(&k.id)
+            })
+            .collect();
         if !kids.is_empty() {
             self.count_copies(weight.saturating_add(1))?;
             // The copy is made once its weight is known to fit.
@@ -366,6 +375,7 @@ impl Reader<'_> {
             self.warn(PER_LAYER);
         }
         if let Some(f) = self.frames.last_mut() {
+            f.mask_owner_left_out |= mask_owner_left_out;
             for c in clips {
                 f.clips.push(f.children.len());
                 f.children.push(c);

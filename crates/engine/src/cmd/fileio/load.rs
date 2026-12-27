@@ -379,21 +379,26 @@ fn from_editing_data_alone(
             &decoded
         }
     };
-    Some(editing_copy_alone(data, opts, Default::default(), None))
+    Some(editing_copy_alone(data, opts, Default::default(), None, true))
 }
 
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
 /// can't be decoded, with `widths`, the widths the file's PDF part gives the characters of its
 /// fonts, which tell installed copies of a font apart, and any PDF fonts to use when fitting text.
-/// A canceled read is [`EngineError::Cancelled`], not editing data that can't be read.
+/// With `leave_out`, for a file with no page art, objects that can't be read are left out with a note;
+/// else they are an error. A canceled read is [`EngineError::Cancelled`], not editing data that can't
+/// be read.
 pub(super) fn editing_copy_alone(
     decoded: &std::result::Result<Vec<u8>, String>,
     opts: &LoadOptions,
     widths: vectorcraft_pdf::PageWidths,
     fonts: Option<&vectorcraft_eps::PageFonts>,
+    leave_out: bool,
 ) -> Result<(Document, Vec<String>)> {
-    let read =
-        decoded.as_ref().map_err(Clone::clone).and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts));
+    let read = decoded
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts, leave_out));
     vectorcraft_doc::cancel::check()?;
     read.map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
@@ -1713,7 +1718,8 @@ fn load_through(
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
-                            Some(editing_copy_alone(private, opts, widths(), Some(&fonts)))
+                            // A page of text can hold what the copy has and this can't read.
+                            Some(editing_copy_alone(private, opts, widths(), Some(&fonts), empty))
                         };
                         let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)

@@ -302,6 +302,14 @@ impl<'a> Reader<'a> {
         let mesh_ended = std::mem::take(&mut self.mesh_ended);
         let vals = self.operands();
         let vals = self.take_head(vals);
+        if w == "XW"
+            && !self.unread_mask_owners.is_empty()
+            && Self::nums(&vals).last() == Some(&1.0)
+            && vals.iter().any(|v| v.text().is_some_and(|style| !style.is_empty()))
+            && let Some(kinds) = self.last_unread_mask_kinds()
+        {
+            return Err(super::super::unread_error(kinds.iter()));
+        }
         if self.graph_record(w, &vals, hidden, (group_ended, mesh_ended)) {
             return Ok(());
         }
@@ -551,6 +559,9 @@ impl<'a> Reader<'a> {
             "XG" | "XF" => self.image_link_op(w, vals, hidden)?,
             // A plugin group ends; a blend's record follows on `%` lines.
             "XP" => {
+                if let Some(kinds) = self.last_unread_mask_kinds() {
+                    return Err(super::super::unread_error(kinds.iter()));
+                }
                 let name = vals.iter().find_map(V::text).unwrap_or_default();
                 let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
                 if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {

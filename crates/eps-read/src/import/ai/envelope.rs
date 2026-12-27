@@ -1467,12 +1467,21 @@ impl WarpedType {
         !self.envelopes.is_empty()
     }
 
-    /// The art these keep beside the document's: the drawn looks of warped type, the slots of type with
-    /// dashes aligned to corners, the drawn looks of objects in opacity masks, and the parts of the
-    /// envelopes of type.
-    pub(crate) fn art(&self) -> impl Iterator<Item = &Node> {
-        let looks = self.looks.iter().map(|l| &l.look).chain(self.dashed.iter().map(|d| &*d.styled)).chain(self.masked.values());
-        looks.chain(self.envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
+    /// The saved art and the ID of each object it can replace.
+    pub(crate) fn owned_art(&self) -> impl Iterator<Item = (NodeId, &Node)> {
+        let looks = self.looks.iter().map(|l| (l.slot, &l.look));
+        let dashed = self.dashed.iter().map(|d| (d.slot, &*d.styled));
+        let masked = self.masked.iter().map(|(&id, art)| (id, art));
+        let envelopes = self.envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner).map(move |art| (e.drawn, art)));
+        looks.chain(dashed).chain(masked).chain(envelopes)
+    }
+
+    /// Discard art saved for objects that left the document.
+    pub(crate) fn discard_removed(&mut self, removed: &HashSet<NodeId>) {
+        self.looks.retain(|l| !removed.contains(&l.slot));
+        self.dashed.retain(|d| !removed.contains(&d.slot));
+        self.masked.retain(|id, _| !removed.contains(id));
+        self.envelopes.retain(|e| !removed.contains(&e.drawn));
     }
 
     /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type

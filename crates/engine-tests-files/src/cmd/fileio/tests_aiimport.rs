@@ -2073,6 +2073,27 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+/// Editing data with an operator the reader doesn't know in one group opens with the rest of its art,
+/// and a note that names the operator, where the PDF part is a notice or an empty page. A PDF part of
+/// text is the art instead.
+#[test]
+fn editing_data_with_art_that_cant_be_read_opens_without_it_where_no_page_has_it() {
+    let mut data = ai::sample_data();
+    let group = b"0 Ae\nu\n";
+    let at = data.windows(group.len()).position(|w| w == group).unwrap() + group.len();
+    data.splice(at..at, *b"ZZ\n");
+    for page in [PLACEHOLDER, ""] {
+        let mut s = Session::new();
+        let r = open(&mut s, "art.ai", &ai::ai(&compressed(&data), page), json!({})).unwrap();
+        check_sample(&s);
+        let told = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("(`ZZ`)")).count();
+        assert_eq!(told, 1, "{page:?}: {r}");
+    }
+    let mut s = Session::new();
+    open(&mut s, "text.ai", &ai::ai_with(&compressed(&data), TEXT_ART, "/ArtBox [0 0 200 100]"), json!({})).unwrap();
+    assert_eq!(text_and_others(&s), (1, 0));
+}
+
 /// A page that draws nothing only because what it holds couldn't be read (an image that can't be
 /// decoded) isn't an empty page: its notes stay, and the editing data isn't taken in its place
 /// unchecked.

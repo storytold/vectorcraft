@@ -12,6 +12,9 @@ pub(super) const TYPE_LEFT_OUT: &str = "text objects of kinds VectorCraft doesn'
 
 pub(super) const ART_LEFT_OUT: &str = "hidden layers have art this can't read";
 
+/// Art of layers that show, left out of a file that opens without its page. What it is follows.
+pub(crate) const SHOWN_ART_LEFT_OUT: &str = "art VectorCraft can't read from the file yet is left out";
+
 /// Symbols with type that isn't made, or that is to come in as outlines, and those that hold an instance
 /// of one, left out. Their names follow.
 pub(crate) const SYMBOLS_LEFT_OUT: &str = "symbols with type that wasn't made from the file's text document are left out";
@@ -49,9 +52,17 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
         || note.ends_with(crate::import::text::NEAR_CMAP)
         || note.ends_with(crate::import::text::UNMAPPED_CMAP)
-        || [ART_LEFT_OUT, SYMBOLS_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
-            .iter()
-            .any(|n| note.starts_with(n))
+        || [
+            ART_LEFT_OUT,
+            SHOWN_ART_LEFT_OUT,
+            SYMBOLS_LEFT_OUT,
+            LAYERS_UNREAD,
+            DREW_DIFFERENTLY,
+            crate::import::graphics::TOO_MUCH,
+            crate::import::graphics::FAR_AWAY,
+        ]
+        .iter()
+        .any(|n| note.starts_with(n))
 }
 
 /// Most text objects in the layers, and most pieces of type in one place on the page, that are matched

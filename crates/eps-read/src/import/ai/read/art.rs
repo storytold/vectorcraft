@@ -608,7 +608,13 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
         }
         // A gradient instance's paint replaces the missing pattern.
-        let unread = (fill && self.pending_unread_fill && fill_paint.is_none()) || (stroke && self.pending_unread_stroke && stroke_paint.is_none());
+        let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
+        let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
+        let unread = unread_fill || unread_stroke;
+        // Without page art to take its place, the path is painted with nothing there: the state still has
+        // the paint set before the pattern.
+        let or_nothing = |unread: bool, paint: Option<Paint>| if unread && self.leave_out_unread { Some(Paint::None) } else { paint };
+        let (fill_paint, stroke_paint) = (or_nothing(unread_fill, fill_paint), or_nothing(unread_stroke, stroke_paint));
         let mut items = Vec::new();
         // A clipping path keeps its fill and its stroke: its fill paints under the art it clips and its stroke over it
         // (`Node::clip_paint`), as the file's PDF part draws them.
@@ -691,14 +697,14 @@ impl<'a> Reader<'a> {
     pub(super) fn end_mesh(&mut self) -> Result<(), String> {
         let Some((m, hidden)) = self.mesh.take() else { return Ok(()) };
         if m.unread || m.patches.is_empty() {
-            self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
+            self.unread_object("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
         // One mesh where the patches join up into the grid they say they make; else each patch is
         // a mesh of its own, in a group, up to a number of them.
         let one = m.one_mesh();
         if one.is_err() && m.patches.len() > crate::import::ai::mesh::MAX_SEPARATE {
-            self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
+            self.unread_object("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
         let names = match &one {
@@ -761,7 +767,12 @@ impl<'a> Reader<'a> {
         }
         let clips = matches!(n.kind, NodeKind::Path { clipping: true, .. });
         self.gs.stroke_for.painted(clips);
-        let st = self.stroke_layer(gs.stroke.clone(), &gs);
+        // A stroke pattern that isn't read, in a file that leaves out what isn't, strokes with nothing.
+        let unread = self.leave_out_unread && self.pending_unread_stroke;
+        if unread {
+            self.unreadable("pattern fills", false);
+        }
+        let st = self.stroke_layer(if unread { Paint::None } else { gs.stroke.clone() }, &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
         if close_path
             && let NodeKind::Path { path, .. } = &mut n.kind
@@ -1347,7 +1358,7 @@ impl<'a> Reader<'a> {
         let mut deferred = None;
         let (m, b, path, png, w, h, folder) = match self.place.take() {
             Some(Place { broken: true, .. }) => {
-                self.unreadable("placed files", hidden);
+                self.unread_object("placed files", hidden);
                 return Ok(());
             }
             Some(Place { matrix: Some(m), bounds: Some(b), path, document: Some(eps), preview, folder, .. })
@@ -1410,8 +1421,9 @@ impl<'a> Reader<'a> {
                 }
                 if self.shown() && !self.gs.hidden && !hidden && !have_bounds {
                     self.unsupported.insert("placed files".into());
+                    self.after_object &= !self.leave_out_unread;
                 } else {
-                    self.unreadable("placed files", hidden);
+                    self.unread_object("placed files", hidden);
                 }
                 return Ok(());
             }
@@ -1435,7 +1447,7 @@ impl<'a> Reader<'a> {
             if let Some((placed, blob)) = deferred {
                 return self.add_placed_eps(placed, blob, hidden);
             }
-            self.unreadable("placed files", hidden);
+            self.unread_object("placed files", hidden);
             return Ok(());
         }
         // The preview is all the document has of the file: what a missing link shows.
@@ -1525,13 +1537,13 @@ impl<'a> Reader<'a> {
     /// keeps the bytes. Not read without that box.
     fn placed_eps(&mut self, m: Affine, path: String, eps: Vec<u8>, folder: Option<String>, hidden: bool) -> Option<(PlacedDocument, ImageBlob)> {
         let Some(b) = eps_box(&eps) else {
-            self.unreadable("placed files", hidden);
+            self.unread_object("placed files", hidden);
             return None;
         };
         // The placed document's box runs down from the file's top left corner.
         let xf = self.space() * m * Affine::new([1.0, 0.0, 0.0, -1.0, b.x0, b.y1]);
         if !xf.as_coeffs().iter().all(|v| v.is_finite()) || xf.determinant().abs() < 1e-12 {
-            self.unreadable("placed files", hidden);
+            self.unread_object("placed files", hidden);
             return None;
         }
         let hash = hash_bytes(&eps);

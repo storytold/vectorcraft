@@ -1277,7 +1277,8 @@ fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2]) {
 /// A `.ai` saved without its PDF part (its pages show only a placeholder) from its editing copy
 /// alone (`private`, the joined `AIPrivateData` streams) → the document and the import's notes.
 /// Editing data written on a large canvas comes in at its declared scale: no page holds the size.
-/// Names that aren't UTF-8 are read as Windows-1252 ([`ai_alone_with`]).
+/// Names that aren't UTF-8 are read as Windows-1252 ([`ai_alone_with`]). An error when it has art that
+/// can't be read ([`ai_alone_decoded_with_fonts`] can leave that art out).
 pub fn ai_alone(private: &[u8]) -> Result<(Document, Vec<String>), String> {
     ai_alone_with(private, ai::NameEncoding::default(), Default::default())
 }
@@ -1291,18 +1292,22 @@ pub fn ai_alone_with(private: &[u8], names: ai::NameEncoding, page_widths: vecto
 
 /// [`ai_alone_with`] of an editing copy already decoded (`data`, as [`decode_ai_private`] gives it).
 pub fn ai_alone_decoded(data: &[u8], names: ai::NameEncoding, page_widths: vectorcraft_pdf::PageWidths) -> Result<(Document, Vec<String>), String> {
-    ai_alone_decoded_with_fonts(data, names, page_widths, None)
+    ai_alone_decoded_with_fonts(data, names, page_widths, None, false)
 }
 
 /// [`ai_alone_decoded`], with type in fonts that aren't available set, and its frames fitted, in
-/// the fonts `fonts` keeps for them (those the file's PDF part carries).
+/// the fonts `fonts` keeps for them (those the file's PDF part carries). With `leave_out`, for a file
+/// with no page to show instead, art that can't be read is left out with a note that names it, and is
+/// an error only when the layers hold no other art. Without it, any such art is an error.
 pub fn ai_alone_decoded_with_fonts(
     data: &[u8],
     names: ai::NameEncoding,
     page_widths: vectorcraft_pdf::PageWidths,
     fonts: Option<&PageFonts>,
+    leave_out: bool,
 ) -> Result<(Document, Vec<String>), String> {
-    let mut structure = ai::read_in(data, true, names)?;
+    let read = if leave_out { ai::read_leaving_out } else { ai::read_in };
+    let mut structure = read(data, true, names)?;
     structure.page_widths = page_widths;
     build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)
 }
@@ -1311,7 +1316,8 @@ pub fn ai_alone_decoded_with_fonts(
 /// points large in units of `unit` points (its `UserUnit`): editing data whose first artboard, or
 /// whose art's box, has the page's size in those units, and not in points, comes in `unit` times as
 /// large, as [`layered_ai`] reads it. A page turned a quarter (`/Rotate 90`) is measured either
-/// way round. `names`: the encoding of names that aren't UTF-8.
+/// way round. Art that can't be read is left out, as with `leave_out` in
+/// [`ai_alone_decoded_with_fonts`]. `names`: the encoding of names that aren't UTF-8.
 pub fn ai_alone_on_page(private: &[u8], page: (f64, f64), unit: f64, names: ai::NameEncoding) -> Result<(Document, Vec<String>), String> {
     ai_alone_on_page_decoded(&ai::decode_private(private)?, page, unit, names)
 }

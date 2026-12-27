@@ -106,8 +106,8 @@ pub use read::{
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub(crate) use read::{
-    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, read_locks, read_over_page,
-    read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
+    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, read_leaving_out, read_locks,
+    read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
@@ -427,4 +427,18 @@ fn too_large() -> String {
 
 fn too_large_at(limit: u64) -> String {
     format!("it decompresses to more than {} MB", limit >> 20)
+}
+
+/// Name the unread kinds that keep a file from opening without page art.
+pub(super) fn unread_error<'a>(unread: impl Iterator<Item = &'a String>) -> String {
+    use std::collections::BTreeSet;
+
+    let kinds: BTreeSet<&str> = unread.map(String::as_str).collect();
+    let (ops, other): (Vec<&str>, Vec<&str>) = kinds.into_iter().partition(|k| k.starts_with('`'));
+    let mut list: BTreeSet<String> = other.into_iter().map(String::from).collect();
+    if !ops.is_empty() {
+        list.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+    }
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list))
 }

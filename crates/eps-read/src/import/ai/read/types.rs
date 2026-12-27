@@ -388,6 +388,8 @@ pub(super) struct Frame {
     pub(super) base: usize,
     /// Where what it holds starts in the data.
     pub(super) start: usize,
+    /// Whether a child with an incomplete opacity mask was removed.
+    pub(super) mask_owner_left_out: bool,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// The objects that the last container in it added to this one.
@@ -509,6 +511,11 @@ impl UnreadMarks {
                 self.within.remove(&n.id);
             });
         }
+    }
+
+    /// What the marked objects hold that isn't read, in reading order.
+    pub(super) fn kinds(&self) -> impl Iterator<Item = &String> {
+        self.marks.iter().flat_map(|(_, kinds)| kinds)
     }
 
     /// The marks, in reading order.

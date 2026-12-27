@@ -82,6 +82,7 @@ impl<'a> Reader<'a> {
             parts: None,
             compound_members: false,
             unread: Vec::new(),
+            mask_owner_left_out: false,
             skipped: self.skipped,
             left_out: self.left_out,
             notes: Vec::new(),
@@ -165,6 +166,7 @@ impl<'a> Reader<'a> {
             children: mut kids,
             gs,
             mut clips,
+            mask_owner_left_out,
             hidden: opened_hidden,
             compound_members,
             unread,
@@ -197,6 +199,7 @@ impl<'a> Reader<'a> {
         // In a compound path (`*u u <path> W n … U *U`, possibly nested in other groups) they are the compound
         // path's subpaths, as its other grouped paths are: the compound clipping path, their union.
         if matches!(kind, Kind::Group)
+            && !mask_owner_left_out
             && unread.is_empty()
             && !clips.is_empty()
             && clips.len() == kids.len()
@@ -2462,6 +2465,9 @@ impl<'a> Reader<'a> {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
                 self.dynamic_entries(&o);
                 self.art_dictionary(&o)?;
+                if envelope && let Some(kinds) = self.last_unread_mask_kinds() {
+                    return Err(super::super::unread_error(kinds.iter()));
+                }
                 let before = self.envelope_art.take();
                 if envelope {
                     // It counts whether it is hidden or not, which its drawn art, later, says. One that
@@ -2592,6 +2598,14 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// [`Self::unreadable`] for a whole object. In a file read without what isn't read
+    /// ([`Reader::leave_out_unread`]), the transparency and name written after it aren't those of the
+    /// object before it.
+    pub(super) fn unread_object(&mut self, what: &str, hidden: bool) {
+        self.unreadable(what, hidden);
+        self.after_object &= !self.leave_out_unread;
+    }
+
     /// Keep what an opacity mask's art doesn't read with the mask, until its dictionary says
     /// whether the mask is enabled. Whether art of a mask is being read. Operators it doesn't know
     /// are kept up to 16, as [`Reader::note_unknown`] keeps them.
@@ -2625,8 +2639,14 @@ impl<'a> Reader<'a> {
         true
     }
 
-    /// Stand in for one unread object with a box that the page can match.
+    /// Stand in for one unread object with a box that the page can match, or leave it out when the
+    /// file is read that way ([`Reader::leave_out_unread`]).
     pub(super) fn unread_box(&mut self, what: &str, bounds: super::Rect, hidden: bool) -> Result<Option<NodeId>, String> {
+        // No page art to match: the object is left out.
+        if self.leave_out_unread {
+            self.unread_object(what, hidden);
+            return Ok(None);
+        }
         self.skip();
         if (hidden && !self.in_mask()) || self.gs.hidden || !self.shown() {
             self.hidden_unread.insert(what.into());
@@ -2692,7 +2712,7 @@ impl<'a> Reader<'a> {
             Some(self.space())
         };
         let (Some(name), Some(m), Some(place)) = (name, matrix, place) else {
-            self.unreadable("symbols", hidden);
+            self.unread_object("symbols", hidden);
             return Ok(());
         };
         let xf = place * m;
@@ -2714,7 +2734,7 @@ impl<'a> Reader<'a> {
                 match bounds.map(|b| xf.transform_rect_bbox(b)).filter(|_| usable && self.symbol.is_none()) {
                     Some(b) => self.unread_box("symbols", b, hidden).map(|_| ()),
                     None => {
-                        self.unreadable("symbols", hidden);
+                        self.unread_object("symbols", hidden);
                         Ok(())
                     }
                 }

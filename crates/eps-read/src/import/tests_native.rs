@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
-use crate::import::native::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
+use crate::import::native::{LAYERS_UNREAD, SHOWN_ART_LEFT_OUT, SYMBOLS_LEFT_OUT};
 
 /// `data` as ASCII85, up to the `~>`.
 pub(super) fn ascii85(data: &[u8]) -> String {
@@ -1354,6 +1354,183 @@ fn unread_object_without_page_art_names_what_is_unread() {
     let art = native(&layer("Mixed", true, &format!("{}\n{pattern}", os1_group(&format!("{}\nZZ", square(50, 10))))));
     let e = crate::ai_alone(&private(&art)).unwrap_err();
     assert_eq!(e, "it has operators VectorCraft doesn't know (`ZZ`) and pattern fills, which VectorCraft doesn't read from it yet");
+}
+
+/// The file with the editing copy `art` and no page: what can't be read is left out.
+fn alone_leaving_out(art: &str) -> Result<(Document, Vec<String>), String> {
+    crate::ai_alone_decoded_with_fonts(art.as_bytes(), Default::default(), Default::default(), None, true)
+}
+
+/// The notes in `notes` on art of shown layers that was left out.
+fn left_out_art(notes: &[String]) -> Vec<&str> {
+    notes.iter().filter(|n| n.starts_with(SHOWN_ART_LEFT_OUT) && crate::is_loss(n)).map(String::as_str).collect()
+}
+
+/// Without a page, what can't be read is left out alone, in a group and outside one, and one note names
+/// it: a path keeps its shape and its other paint without a pattern that isn't defined, and a placed
+/// file with no preview leaves no box.
+#[test]
+fn unread_art_without_a_page_is_left_out_and_named() {
+    let absent = "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    let stroked = square_path(70, 10).replace("\nf", "\nb");
+    let grouped = os1_group(&format!("{}\nZZ\n{absent}\n{}", square(50, 10), square_path(60, 10)));
+    let place = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace";
+    let body = format!("{grouped}{}\n0 0 0 1 K\n{absent}\n{stroked}\n{place}", square(20, 60));
+    let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(names(&doc), ["Live", "Mixed"], "{notes:?}");
+    assert_eq!(kinds(&doc.layers[0]), ["path"]);
+    assert_eq!(kinds(&doc.layers[1]), ["group[2]", "path", "path"], "{notes:?}");
+    let mixed = doc.layers[1].children().unwrap();
+    let group = mixed[0].children().unwrap();
+    assert_eq!([painted(&group[0]), painted(&group[1])], [(true, false), (false, false)]);
+    assert_eq!([painted(&mixed[1]), painted(&mixed[2])], [(true, false), (false, true)]);
+    let told = left_out_art(&notes);
+    assert_eq!(told, [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`, pattern fills, placed files)")], "{notes:?}");
+}
+
+/// An enabled mask with unread art takes its owner with it. A disabled mask leaves its owner in place.
+#[test]
+fn unread_opacity_masks_leave_out_their_enabled_owners() {
+    let unread = masked_by(&format!("{}\nZZ", square(20, 20)));
+    let disabled = unread.replace("(Clipping) ,\n", "(Clipping) ,\n%_1 /Bool (Disabled) ,\n");
+    let dictionary = unread.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let group = format!("u\n{}\nU\n{dictionary}2 0.5 0 0 0 Xy\n6 () XW\n", square(40, 40));
+    let clip_path = "0 0 m\n90 0 L\n90 90 L\n0 90 L\nh\nW\nn\n";
+    let clipped = format!("q\n{unread}{clip_path}{}\nQ\n", square(60, 60));
+    let multi_layer = format!("Mb\n{clip_path}Md\n{unread}{}\nMB\n", square(60, 60));
+    for (body, expected) in [
+        (unread.clone(), vec!["group[1]", "path"]),
+        (masked_by("ZZ"), vec!["group[1]", "path"]),
+        (group, vec!["group[1]", "path"]),
+        (clipped, vec!["group[1]", "clip[2]", "path"]),
+        (multi_layer, vec!["group[1]", "clip[2]", "path"]),
+    ] {
+        let art = native(&layer("Art", true, &format!("u\n{}\nU\n{body}{}", square(10, 10), square(80, 80))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        assert_eq!(kinds(&doc.layers[0]), expected, "{body}");
+        assert_eq!(doc.layers[0].children().unwrap()[0].opacity, 1.0, "{body}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`)")], "{notes:?}");
+    }
+
+    let missing = format!("{}\n%_/ArtDictionary :\n%_/Mask :\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n", square(20, 20));
+    let art = native(&layer("Art", true, &format!("{missing}{}", square(80, 80))));
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["path"]);
+    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (opacity masks without readable art)")]);
+
+    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &disabled))).unwrap();
+    let [owner] = doc.layers[0].children().unwrap().as_slice() else { panic!("one owner") };
+    assert!(owner.extras().mask.as_ref().unwrap().disabled);
+    assert!(left_out_art(&notes).is_empty(), "{notes:?}");
+}
+
+/// A layer or clipping path with an incomplete opacity mask keeps the unread-art error.
+#[test]
+fn unread_opacity_masks_on_layers_and_clipping_paths_refuse_the_file() {
+    let masked = masked_by("ZZ");
+    let dictionary = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let clip_path = "0 0 m\n90 0 L\n90 90 L\n0 90 L\nh\nW\nn\n";
+    let layer_mask = dictionary.replacen("%_/Mask :", "%_1 /Bool (VectorCraftLayerMask) ,\n%_/Mask :", 1);
+    for body in [
+        format!("u\n{}\nU\n{layer_mask}", square(40, 40)),
+        format!("q\n{clip_path}{dictionary}{}\nQ", square(60, 60)),
+        format!("Mb\n{clip_path}{dictionary}Md\n{}\nMB", square(60, 60)),
+    ] {
+        let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Masked", true, &body)));
+        let error = alone_leaving_out(&art).unwrap_err();
+        assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet", "{body}");
+    }
+}
+
+/// A ruler guide alone does not let a file with unread art open.
+#[test]
+fn ruler_guides_do_not_count_as_remaining_art() {
+    let guide = "-8141.5 40 m\n8241.5 40 L\n(N) *\n";
+    let file = |body: &str| native(&layer("Art", true, body)).replacen("%AI5_NumLayers", "%AI3_TemplateBox: 50 50 50 50\n%AI5_NumLayers", 1);
+    let art = file(guide);
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(guide_lines(&doc).len(), 1, "{notes:?}");
+    let art = file(&format!("{guide}ZZ"));
+    let error = alone_leaving_out(&art).unwrap_err();
+    assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet");
+}
+
+/// The transparency written after an object that is left out isn't given to the group before it.
+#[test]
+fn what_follows_an_object_that_is_left_out_is_not_the_group_before_its() {
+    let body = os1_group(&square(50, 10)) + "/SymbolInstance :\n(Gone) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n2 0.5 0 0 0 Xy\n9 () XW\n";
+    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+    let [group] = doc.layers[0].children().unwrap().as_slice() else { panic!("a group alone: {notes:?}") };
+    assert_eq!((group.opacity, group.blend), (1.0, vectorcraft_color::BlendMode::Normal));
+    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (symbols)")], "{notes:?}");
+}
+
+/// Does `n` have a fill, and a stroke, that paints something?
+fn painted(n: &Node) -> (bool, bool) {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::AppearanceItem::{Fill, Stroke};
+    let fill = n.appearance.items.iter().any(|i| matches!(i, Fill(f) if f.paint != Paint::None));
+    let stroke = n.appearance.items.iter().any(|i| matches!(i, Stroke(s) if s.paint != Paint::None));
+    (fill, stroke)
+}
+
+/// A pattern that isn't in the file paints with nothing, also when `BB` strokes the path afterwards and
+/// when it is the paint of a compound path's last member: no paint set before it stands in for it.
+#[test]
+fn a_pattern_that_is_not_in_the_file_paints_with_nothing() {
+    let (fill, stroke) = ("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p", "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P");
+    let path = square_path(50, 10);
+    let both = path.replace("\nf", "\nb");
+    let compound = format!("*u\n0 1 1 0 k\n{path}\n{fill}\n{}\n*U", square_path(60, 10));
+    for (what, body, paints) in [
+        ("a stroke", format!("0 1 1 0 k\n0 0 0 1 K\n{stroke}\n{both}"), (true, false)),
+        ("a stroke, then BB", format!("0 1 1 0 k\n0 0 0 1 K\n{stroke}\n{both}\n1 BB"), (true, false)),
+        ("a fill, then BB", format!("0 1 1 0 k\n0 0 0 1 K\n{stroke}\n{path}\n1 BB"), (true, false)),
+        ("a compound path", compound, (false, false)),
+    ] {
+        let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+        let art = doc.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "{what}: {notes:?}");
+        assert_eq!(painted(&art[0]), paints, "{what}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (pattern fills)")], "{what}: {notes:?}");
+    }
+}
+
+/// A file whose layers have nothing but art that can't be read still says why it doesn't open, and one
+/// that is read whole gets no note.
+#[test]
+fn a_file_of_nothing_but_unread_art_does_not_open() {
+    let e = alone_leaving_out(&native(&layer("Mixed", true, "ZZ"))).unwrap_err();
+    assert_eq!(e, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet");
+    let (_, notes) = alone_leaving_out(&native(&layer("Live", true, &square(10, 10)))).unwrap();
+    assert_eq!(left_out_art(&notes), Vec::<&str>::new(), "{notes:?}");
+}
+
+/// Without a page, an instance that shows of a symbol whose type isn't made leaves the layers with its
+/// symbol. The other instances and the art stay.
+#[test]
+fn a_shown_instance_of_a_symbol_whose_type_is_not_made_is_left_out_without_a_page() {
+    let instances = placed_symbol("Bad", 20, 50) + &placed_symbol("Good", 80, 20);
+    let art = native_with_a_bad_symbol(&text_object(9), 2.0, &instances);
+    crate::ai_alone(&private(&art)).unwrap_err();
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(symbol_names(&doc), ["Good"], "{notes:?}");
+    let left: Vec<&str> = doc.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.as_str(),
+            _ => "art",
+        })
+        .collect();
+    assert_eq!(left, ["art", "Good"], "{notes:?}");
+    assert_eq!(left_out_symbols(&notes).len(), 1, "{notes:?}");
+
+    let bad_alone = native_with_a_bad_symbol(&text_object(9), 2.0, &placed_symbol("Bad", 20, 50)).replacen(&square(10, 80), "", 1);
+    let e = alone_leaving_out(&bad_alone).unwrap_err();
+    assert!(e.contains("symbol"), "{e}");
 }
 
 #[test]

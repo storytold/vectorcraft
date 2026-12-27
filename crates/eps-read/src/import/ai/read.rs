@@ -265,7 +265,10 @@ pub struct Structure {
     pub template: Option<[f64; 4]>,
     /// What layers that don't show have that isn't read (operators, objects): left out of them.
     pub hidden_unread: BTreeSet<String>,
-    /// Top-level object ids and the unread kinds within them.
+    /// What layers that show have that isn't read, left out of them ([`read_leaving_out`]). `None` for
+    /// data read another way.
+    pub left_out_kinds: Option<BTreeSet<String>>,
+    /// Top-level object ids and the unread kinds within them. Empty with [`Self::left_out_kinds`].
     pub unread: Vec<(NodeId, Vec<String>)>,
     /// Other bounds for previewless placed files whose page art uses the file box's corner.
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
@@ -409,6 +412,18 @@ pub fn read_in(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<B
 /// object, where [`read_in`] leaves it out with a note.
 pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     read_with(data, large_canvas, true, names)
+}
+
+/// [`read_in`] for a file without page art that opens with the rest of its art: what isn't read on
+/// layers that show is left out and named in [`Structure::left_out_kinds`].
+pub(crate) fn read_leaving_out(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+    with_known_black(|mode| {
+        Reader::read_as(large_canvas, false, || {
+            let mut r = Reader::boxed(data, names, &[], mode);
+            r.leave_out_unread = true;
+            r
+        })
+    })
 }
 
 /// [`read_over_page`] for the names and locks of the objects alone, which are put on the page's art:
@@ -1400,6 +1415,10 @@ struct Reader<'a> {
     large_canvas: Option<f64>,
     /// The file has page art to replace the objects that aren't read ([`read_over_page`]).
     page_art: bool,
+    /// What isn't read on layers that show is left out of them ([`read_leaving_out`]).
+    leave_out_unread: bool,
+    /// Owners to drop when their frame closes, with the kinds their masks could not read.
+    unread_mask_owners: HashMap<NodeId, Vec<String>>,
     /// The declared `%AI24_LargeCanvasScale` (1 without one), applied or not.
     canvas_scale: f64,
     /// The scale the file declares, looked for once when its first definition is read
@@ -1781,6 +1800,8 @@ impl<'a> Reader<'a> {
             file_format: false,
             large_canvas: None,
             page_art: false,
+            leave_out_unread: false,
+            unread_mask_owners: HashMap::new(),
             canvas_scale: 1.0,
             definitions_scale: None,
             symbols_own_size: false,

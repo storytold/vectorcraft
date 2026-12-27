@@ -254,22 +254,40 @@ impl Reader<'_> {
         true
     }
 
-    /// Take the innermost frame off, without the groups that stood for such text with no art: what
-    /// is written after one, up to here, is its own.
+    /// Close the frame and remove objects left out. Until here, trailing state is theirs.
     pub(super) fn pop_frame(&mut self) -> Option<Frame> {
         let mut f = self.frames.pop()?;
-        if self.legacy_left_out.is_empty() {
+        if self.legacy_left_out.is_empty() && self.unread_mask_owners.is_empty() {
             return Some(f);
         }
-        let gone: Vec<usize> = f.children.iter().enumerate().filter(|(_, n)| self.legacy_left_out.contains(&n.id)).map(|(i, _)| i).collect();
-        if !gone.is_empty() {
-            f.children.retain(|n| !self.legacy_left_out.contains(&n.id));
-            for clip in &mut f.clips {
-                let at = *clip;
-                *clip = at - gone.partition_point(|i| *i < at);
+        let mut gone = Vec::new();
+        let mut index = 0;
+        f.children.retain(|n| {
+            let unread_mask = self.discard_unread_mask_owner(n);
+            f.mask_owner_left_out |= unread_mask;
+            let keep = !self.legacy_left_out.contains(&n.id) && !unread_mask;
+            if !keep {
+                gone.push(index);
             }
+            index += 1;
+            keep
+        });
+        for clip in &mut f.clips {
+            let at = *clip;
+            *clip = at - gone.partition_point(|i| *i < at);
         }
         Some(f)
+    }
+
+    /// Drop an owner marked for removal and clear the hidden ids for its art.
+    pub(super) fn discard_unread_mask_owner(&mut self, owner: &Node) -> bool {
+        if self.unread_mask_owners.remove(&owner.id).is_none() {
+            return false;
+        }
+        vectorcraft_doc::swatches::walk_with_masks(owner, &mut |n| {
+            self.hidden_ids.remove(&n.id);
+        });
+        true
     }
 
     /// A clipping text paints nothing, so its own transparency stays. Keep the other state of

@@ -6,8 +6,8 @@ use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
-    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
-    Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
+    Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
+    Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
 use crate::import::ai::obj::ReadAs;
 use crate::import::ai::type_paint::NewNames;
@@ -1611,6 +1611,13 @@ impl<'a> Reader<'a> {
             n.extras_mut().colorize_clear_on_screen = kind == 2.0;
         }
         self.layer_mark(o);
+        if !self.unread_mask_owners.is_empty()
+            && let Some(id) = self.last_object().map(|n| n.id)
+            && self.layer_marks.contains_key(&id)
+            && let Some(kinds) = self.unread_mask_owners.get(&id)
+        {
+            return Err(super::super::unread_error(kinds.iter()));
+        }
         self.constraint_art(o);
         if let Some(turn) = o.text("BBAccumRotation")
             && let Some(id) = self.last_object().map(|n| n.id)
@@ -1636,81 +1643,10 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
-            let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
-            // The object's own: the state after a group can be its last member's ([`Reader::skip_if`]).
-            // One that isn't read is no object here, and has the state.
-            let state_shows = !self.gs.hidden;
-            let owner_shows = self.last_object().map_or(state_shows, |n| n.visible) || self.in_compound();
-            let skipped = self.skipped;
-            let mut partly_read = false;
-            if enabled && self.legacy_mask_left_out() {
-                // It had no object to go to, and what it doesn't read matters to none.
-            } else if let Some(art) = &mask.art {
-                if enabled {
-                    self.skipped += mask.skipped;
-                    partly_read = mask.partly_read;
-                }
-                let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
-                let mut value =
-                    OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
-                if self.symbols_own_size
-                    && self.large_canvas.is_none()
-                    && self.symbol.is_none()
-                    && self.pattern.is_none()
-                    && self.canvas_scale > 1.0
-                    && !value.linked
-                    && on(crate::ai_editing::COMPACT_UNLINKED_MASK)
-                {
-                    Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
-                }
-                self.count_linked_frames(|r| r.copy_weight(&value.art, 1))?;
-                // An image's alpha channel is its opacity mask already: that mask's art takes this one,
-                // so both cover the image.
-                let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-                let parts_take_mask = self.parts_take_mask(&value);
-                if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
-                    {
-                        let mut extras = n.extras_mut();
-                        match &mut extras.mask {
-                            Some(alpha) if alpha_masked => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(Box::new(value.clone())),
-                            mask => *mask = Some(Box::new(value.clone())),
-                        }
-                    }
-                    self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
-                } else if !on("Disabled") && !parts_take_mask {
-                    self.skip_if(owner_shows);
-                    self.unreadable("opacity masks without an owning object", false);
-                }
-                // What the art doesn't read matters only when the mask shapes what shows.
-                for what in &mask.unread {
-                    if on("Disabled") {
-                        self.hidden_unread.insert(what.clone());
-                    } else if let Some(op) = what.strip_prefix('`').and_then(|w| w.strip_suffix('`')) {
-                        self.note_unknown(op, false);
-                    } else {
-                        self.unreadable(what, false);
-                    }
-                }
-                for &note in mask.notes.iter().filter(|_| enabled) {
-                    self.warn_once_shown(note);
-                }
-            } else if enabled {
-                self.skip_if(owner_shows);
-                self.unreadable("opacity masks without readable art", false);
-                partly_read = true;
-            }
-            if !owner_shows {
-                self.skipped = skipped;
-            }
-            // The mask is read after its object ended, hidden or not: a group with it keeps its drawn
-            // look when its style has fills or strokes ([`Reader::partly_read`]). Another mask with the
-            // object in its art isn't read whole either.
-            if partly_read {
-                self.leave_out_if(owner_shows);
-                if let Some(id) = self.last_object().map(|n| n.id) {
-                    self.partly_read.insert(id);
-                }
-            }
+            self.object_mask(mask)?;
+        }
+        if self.after_object && self.last_unread_mask_kinds().is_some() {
+            return Ok(());
         }
         // Text wrap: area type below the object in its layer flows around it.
         // A symbol's art is scaled whole ([`Self::symbol_scale`]), and VectorCraft writes the offsets in
@@ -1755,6 +1691,172 @@ impl<'a> Reader<'a> {
             n.name = Some(name);
         }
         Ok(())
+    }
+
+    /// Read the opacity mask in the object's dictionary.
+    fn object_mask(&mut self, mask: &Obj) -> Result<(), String> {
+        let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+        // The object's own: the state after a group can be its last member's ([`Reader::skip_if`]).
+        // One that isn't read is no object here, and has the state.
+        let state_shows = !self.gs.hidden;
+        let owner_shows = self.last_object().map_or(state_shows, |n| n.visible) || self.in_compound();
+        let skipped = self.skipped;
+        let mut partly_read = false;
+        if enabled && self.legacy_mask_left_out() {
+            // It had no object to go to, and what it doesn't read matters to none.
+        } else if self.leave_out_unread && enabled && (mask.art.is_none() || !mask.unread.is_empty()) {
+            return self.leave_out_mask_owner(mask, owner_shows);
+        } else if let Some(art) = &mask.art {
+            if enabled {
+                self.skipped += mask.skipped;
+                partly_read = mask.partly_read;
+            }
+            self.attach_object_mask(mask, art, enabled, owner_shows)?;
+            // What the art doesn't read matters only when the mask shapes what shows.
+            for what in &mask.unread {
+                if !enabled {
+                    self.hidden_unread.insert(what.clone());
+                } else if let Some(op) = what.strip_prefix('`').and_then(|w| w.strip_suffix('`')) {
+                    self.note_unknown(op, false);
+                } else {
+                    self.unreadable(what, false);
+                }
+            }
+            for &note in mask.notes.iter().filter(|_| enabled) {
+                self.warn_once_shown(note);
+            }
+        } else if enabled {
+            self.skip_if(owner_shows);
+            self.unreadable("opacity masks without readable art", false);
+            partly_read = true;
+        }
+        if !owner_shows {
+            self.skipped = skipped;
+        }
+        // The mask is read after its object ended, hidden or not: a group with it keeps its drawn
+        // look when its style has fills or strokes ([`Reader::partly_read`]). Another mask with the
+        // object in its art isn't read whole either.
+        if partly_read {
+            self.leave_out_if(owner_shows);
+            if let Some(id) = self.last_object().map(|n| n.id) {
+                self.partly_read.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach a mask to the object or to the parts that stand for it.
+    fn attach_object_mask(&mut self, mask: &Obj, art: &Arc<Node>, enabled: bool, owner_shows: bool) -> Result<(), String> {
+        let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
+        let mut value =
+            OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
+        if self.symbols_own_size
+            && self.large_canvas.is_none()
+            && self.symbol.is_none()
+            && self.pattern.is_none()
+            && self.canvas_scale > 1.0
+            && !value.linked
+            && on(crate::ai_editing::COMPACT_UNLINKED_MASK)
+        {
+            Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
+        }
+        self.count_linked_frames(|r| r.copy_weight(&value.art, 1))?;
+        // An image's alpha channel is its opacity mask already: that mask's art takes this one,
+        // so both cover the image.
+        let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
+        let parts_take_mask = self.parts_take_mask(&value);
+        if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
+            {
+                let mut extras = n.extras_mut();
+                match &mut extras.mask {
+                    Some(alpha) if alpha_masked => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(Box::new(value.clone())),
+                    mask => *mask = Some(Box::new(value.clone())),
+                }
+            }
+            self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
+        } else if enabled && !parts_take_mask {
+            self.skip_if(owner_shows);
+            self.unreadable("opacity masks without an owning object", false);
+        }
+        Ok(())
+    }
+
+    /// Leave an incomplete mask and its owner out together. Refuse layer masks, clipping paths,
+    /// compound parts, and art with pending records or type slots. Styled looks and plug-in
+    /// groups also refuse the file when their markers follow the owner.
+    fn leave_out_mask_owner(&mut self, mask: &Obj, owner_shows: bool) -> Result<(), String> {
+        let mut kinds = mask.unread.clone();
+        if mask.art.is_none() {
+            kinds.push("opacity masks without readable art".into());
+        }
+        let Some(owner) = self.frames.last().and_then(|f| f.children.last()).filter(|_| self.after_object) else {
+            if mask.art.is_some() {
+                kinds.push("opacity masks without an owning object".into());
+            }
+            return Err(super::super::unread_error(kinds.iter()));
+        };
+        if self.mask_owner_must_stay(owner) {
+            if mask.art.is_some() && matches!(owner.kind, NodeKind::Layer { .. }) {
+                kinds.push("opacity masks without an owning object".into());
+            }
+            return Err(super::super::unread_error(kinds.iter()));
+        }
+
+        // Keep the owner in its frame until it closes so trailing state still refers to it.
+        self.unread_mask_owners.insert(owner.id, kinds.clone());
+        self.skip_if(owner_shows);
+        self.leave_out_if(owner_shows);
+        for kind in kinds {
+            if !owner_shows || !self.shown() {
+                self.hidden_unread.insert(kind);
+            } else if !self.defer_to_mask(&kind) && !self.mark_unread(kind.clone()) {
+                if let Some(op) = kind.strip_prefix('`').and_then(|op| op.strip_suffix('`')) {
+                    if self.unknown.len() < 16 {
+                        self.unknown.insert(op.into());
+                    }
+                } else {
+                    self.unsupported.insert(kind);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The unread kinds of the last child if its mask will leave it out.
+    pub(super) fn last_unread_mask_kinds(&self) -> Option<&[String]> {
+        if self.unread_mask_owners.is_empty() {
+            return None;
+        }
+        let last = self.frames.last()?.children.last()?;
+        self.unread_mask_owners.get(&last.id).map(Vec::as_slice)
+    }
+
+    /// Whether dropping the owner would change clipping, break a layer, or leave pending art.
+    fn mask_owner_must_stay(&self, owner: &Node) -> bool {
+        let Some(frame) = self.frames.last() else { return true };
+        if self.in_compound()
+            || frame.clips.last().copied() == frame.children.len().checked_sub(1)
+            || frame.parts.as_ref().is_some_and(|p| p.last == owner.id)
+            || frame.drawn_envelope.is_some()
+            || self.envelopes.last().is_some_and(|p| p.depth == self.frames.len())
+            || self.plugin_ended.is_some()
+            || self.graph.is_some()
+        {
+            return true;
+        }
+        let mut must_stay = false;
+        vectorcraft_doc::swatches::walk_with_masks(owner, &mut |n| {
+            must_stay |= matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Text(_) | NodeKind::Envelope { .. } | NodeKind::Blend { .. })
+                || slot_of(n.name.as_deref()).is_some()
+                || self.layer_marks.contains_key(&n.id)
+                || self.type_paints.contains_key(&n.id)
+                || self.type_clips.contains_key(&n.id)
+                || self.linked_clips.contains_key(&n.id)
+                || self.blend_art.waits.contains_key(&n.id)
+                || self.blend_roles.contains_key(&n.id)
+                || self.on_path.may_be_member(n.id);
+        });
+        must_stay
     }
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
@@ -2333,6 +2435,19 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Everything that isn't read on layers that show, when it is left out of them
+    /// ([`Reader::leave_out_unread`]). `None` when it isn't.
+    fn take_left_out(&mut self) -> Option<BTreeSet<String>> {
+        if !self.leave_out_unread {
+            return None;
+        }
+        let mut kinds = std::mem::take(&mut self.unsupported);
+        kinds.extend(std::mem::take(&mut self.unknown).into_iter().map(|op| format!("`{op}`")));
+        // The marks stay for the checks still to come, which look for art that isn't read whole.
+        kinds.extend(self.unread.kinds().cloned());
+        Some(kinds)
+    }
+
     /// An error that names everything in the data that isn't read, when there is any.
     fn check_supported(&mut self) -> Result<(), Unread> {
         if !self.unknown.is_empty() {
@@ -2477,7 +2592,14 @@ impl<'a> Reader<'a> {
 
     pub(super) fn finish(mut self) -> Result<Structure, Unread> {
         self.settle_unclosed();
-        self.check_supported()?;
+        // A pending record can move an owner out of the frame that would have dropped it.
+        if !self.unread_mask_owners.is_empty() {
+            return Err(super::super::unread_error(self.unread_mask_owners.values().flatten()).into());
+        }
+        let left_out_kinds = self.take_left_out();
+        if left_out_kinds.is_none() {
+            self.check_supported()?;
+        }
         if self.doc.layers.is_empty() {
             return Err("it has no layers".to_string().into());
         }
@@ -2755,7 +2877,8 @@ impl<'a> Reader<'a> {
             artboard,
             template: self.template,
             hidden_unread: self.hidden_unread,
-            unread: self.unread.into_marks(),
+            unread: if left_out_kinds.is_some() { vec![] } else { self.unread.into_marks() },
+            left_out_kinds,
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
