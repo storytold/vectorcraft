@@ -555,6 +555,7 @@ fn the_other_files_of_one_import_ask_until_each_is_replaced() {
         st.also_imported_from = vec![second.clone()];
         st.import_losses = vec!["layout rules".into()];
         if reverts {
+            add_ellipse(&mut s);
             s.execute("file.revert", &json!({})).unwrap();
         }
         s.execute(copy, &json!({"path": replaced, "acknowledgeLoss": true})).unwrap();

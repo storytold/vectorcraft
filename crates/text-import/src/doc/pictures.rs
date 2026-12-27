@@ -132,6 +132,12 @@ impl<'a> Inline<'a> {
         Self { file: Some(file), drawings: Drawings::within(limits, readers), ..Self::default() }
     }
 
+    /// The pictures of a document whose files are given to [`Self::floating`], within the usual limits.
+    #[cfg(test)]
+    pub(super) fn reading() -> Self {
+        Self { drawings: Drawings::within(Limits::default(), crate::tests::READERS), ..Self::default() }
+    }
+
     /// The number of the picture at `location` in the `Data` stream (the operand of
     /// `sprmCPicLocation`). None: it is left out, which is counted.
     pub(super) fn read(&mut self, location: Option<i32>) -> Option<usize> {

@@ -397,6 +397,12 @@ impl Background {
         self.from_queue.is_none() && self.queue.iter().any(|q| q.doc == uid)
     }
 
+    /// Is the request `key` for document `uid` queued by a person ([`queue_once`])?
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_once(&self, uid: u64, key: &str) -> bool {
+        self.queue.iter().any(|q| q.doc == uid && q.key == key && !q.automated)
+    }
+
     /// Is a save that can give document `uid` another file, or make its content the saved one, running,
     /// or queued before one asked for now? `canceled` counts one that was canceled and has not ended.
     #[cfg(not(target_arch = "wasm32"))]

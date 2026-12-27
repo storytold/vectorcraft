@@ -27511,13 +27511,14 @@ fn deep_hidden_art_in_a_squeezed_piece_keeps_its_clipping_path() {
     }
 }
 
-/// A piece that the warp squeezed to a line can hold a hidden warped image. The pieces of that image
-/// are in a clipping group of their own only where their clipping paths fit under both groups.
+/// A piece that the warp squeezed to a line can hold a hidden warped image. That piece is beside the
+/// clipping group around the others, and the pieces of the hidden image are in a clipping group of their
+/// own only where their clipping paths fit under it.
 #[test]
 fn the_pieces_of_a_warped_image_hidden_in_a_piece_keep_their_clipping_paths() {
-    // GUARDS: the clipping group around the outer pieces wasn't counted, so inside 25 groups the
-    // hidden pieces read back without their clipping paths.
-    for (around, members) in [(24, 33), (25, 32)] {
+    // GUARDS: one more group around the hidden pieces than fits, and they read back without their
+    // clipping paths.
+    for (around, members) in [(25, 33), (26, 32)] {
         let doc = photo_doc(|d| {
             let photo = speckled_photo(d);
             let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
@@ -29534,36 +29535,55 @@ fn a_linked_image_in_the_mask_of_a_shadowed_image_counts_as_embedded() {
     assert_eq!(kept, [0, 1], "{:#?}", lines(&back));
 }
 
-/// An image keeps its Transform where applying it would make room for the shadow of the image above it
-/// but leave a path above them out, or not make enough room for the shadow beside a path of two parts in
-/// that image's opacity mask: the shadow is left out alone, with the warning.
+/// An image keeps its Transform where applying it would make room for the shadows of the images above it
+/// but leave a path above them out, or not make enough room for the shadow of an image with a path of two
+/// parts in its opacity mask: the shadows are left out alone, with the warning.
 #[test]
 fn a_transform_stays_live_where_a_shadow_would_cost_a_path() {
+    let photo = |doc: &mut Document, size: u32, effects: Vec<vectorcraft_doc::Effect>| {
+        let px = image::RgbImage::from_fn(size, size, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x * 7 + y * 13) % 256) as u8]));
+        let scale = 80.0 / f64::from(size);
+        let xf = Affine::new([scale, 0.0, 0.0, scale, 20.0, 10.0]);
+        let mut n = image_node(doc, ImageBlob::png(png_of(px.into())), (size, size), xf, None);
+        n.appearance = Appearance { effects, ..Appearance::default() }.into();
+        n
+    };
+    let copy = |size: usize| size * size * 3 + 2;
+    let moved = || vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
     for in_mask in [false, true] {
         let mut doc = Document::new(200.0, 100.0);
-        let below = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}))]);
-        put(&mut doc, below);
-        let above = warped_photo(&mut doc, vec![drop_shadow()]);
         let mut path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
-        if in_mask {
+        // A live effect takes a second copy of its image. The limit has room for the Transform's alone.
+        let limit = if in_mask {
             path.subpaths.extend(shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)).subpaths);
-        }
-        let path = Node::path(doc.alloc_id(), path, Appearance::basic(solid(SKY), Paint::None, 0.0));
-        if in_mask {
+            let below = photo(&mut doc, 16, moved());
+            put(&mut doc, below);
+            let above = photo(&mut doc, 64, vec![drop_shadow()]);
+            let path = Node::path(doc.alloc_id(), path, Appearance::basic(solid(SKY), Paint::None, 0.0));
             put(&mut doc, with_mask(above, path));
+            2 * copy(16) + copy(64)
         } else {
-            put(&mut doc, above);
+            for (size, effects) in [(64, moved()), (16, vec![drop_shadow()]), (8, vec![drop_shadow()])] {
+                let n = photo(&mut doc, size, effects);
+                put(&mut doc, n);
+            }
+            let path = Node::path(doc.alloc_id(), path, Appearance::basic(solid(SKY), Paint::None, 0.0));
             put(&mut doc, path);
-        }
+            2 * copy(64) + copy(16) + copy(8)
+        };
         let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-        // The shadow takes two objects, and the Transform with its copy one.
-        let out = export_within(&doc, &opts(), all - 2).unwrap();
+        // Each effect takes two objects: with the Transform alone there is one to spare, and with both
+        // shadows in its place there is one too few.
+        let max = if in_mask { all } else { all - 3 };
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let out = export_within(&doc, &opts(), max);
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let out = out.unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{in_mask}: {:?}", out.warnings);
         assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{in_mask}: {:?}", out.warnings);
         let (back, _) = crate::ai_alone(&out.program).unwrap();
         let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
-        assert_eq!(kept[..2], [1, 0], "{in_mask}: {:#?}", lines(&back));
-        assert_eq!(kept.len(), if in_mask { 2 } else { 3 }, "{in_mask}: {:#?}", lines(&back));
+        assert_eq!(kept, if in_mask { vec![1, 0] } else { vec![1, 0, 0, 0] }, "{in_mask}: {:#?}", lines(&back));
     }
 }
 

@@ -1770,7 +1770,7 @@ impl Pick<'_> {
     /// text changed the color keeps the other components of the widget as it was drawn then, so it sets
     /// only its own ones until it ends.
     fn edits(&self, app: &mut VectorcraftApp, panel: &mut WheelUi, edit: &EditResponse<ModelValues>, sets: Sets) {
-        let gesture = edit.events.iter().filter_map(|e| e.id()).last();
+        let gesture = edit.events.iter().rev().find_map(|e| e.id());
         let kept = panel.typed_pick.filter(|(id, _)| gesture == Some(*id)).map(|(_, set)| set);
         apply_edits(app, edit, EditPath::Preview, |app, v, phase| {
             let set = match self.drawn {

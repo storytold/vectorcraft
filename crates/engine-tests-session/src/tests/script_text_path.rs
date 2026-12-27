@@ -279,7 +279,14 @@ fn flattening_a_frame_keeps_its_gradient() {
     assert_eq!(type_of(&s, id).type_path_paint, paint);
 }
 
-/// The start and end of a gradient placed on the type path move and scale with the path.
+/// How far along the linear gradient from `start` to `end` the point `p` is: 0 at its start and 1 at its end.
+fn along(p: Point, start: Point, end: Point) -> f64 {
+    let vector = end - start;
+    (p - start).dot(vector) / vector.hypot2()
+}
+
+/// A gradient placed on the type path moves and scales with the path: it keeps its start, and each
+/// corner of the path keeps its color.
 #[test]
 fn a_placed_gradient_goes_with_the_path() {
     for area in [true, false] {
@@ -295,7 +302,12 @@ fn a_placed_gradient_goes_with_the_path() {
         let t = type_of(&s, id);
         let Paint::Gradient(g) = t.type_path_paint.as_deref().unwrap().fill_paint() else { panic!("a gradient fill") };
         let g = g.geom.unwrap();
-        assert!(g.start.distance(to.origin()) < 1e-6 && g.end.distance(Point::new(to.x1, to.y1)) < 1e-6, "{g:?} {to:?}");
+        assert!(g.start.distance(to.origin()) < 1e-6, "{g:?} {to:?}");
+        let corners = |r: Rect| [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        for (was, now) in corners(from).into_iter().zip(corners(to)) {
+            let (was, now) = (along(was, from.origin(), Point::new(from.x1, from.y1)), along(now, g.start, g.end));
+            assert!((was - now).abs() < 1e-6, "{was} {now} {g:?} {to:?}");
+        }
     }
 }
 
@@ -845,7 +857,7 @@ fn even_odd_opacity_and_blend_mode_have_one_value() {
         ("p.evenodd = 1", "evenodd must be true or false"),
         ("p.opacity = 101", "opacity must be from 0 to 100"),
         ("p.opacity = -1", "opacity must be from 0 to 100"),
-        ("p.opacity = NaN", "opacity must be a finite number"),
+        ("p.opacity = NaN", "TextPath.opacity: argument[0] is not a finite number"),
         ("p.opacity = '100'", "opacity must be a finite number"),
         ("p.blendingMode = 'BlendModes.OTHER'", "blendingMode needs a BlendModes value"),
         ("p.blendingMode = 0", "blendingMode needs a BlendModes value"),

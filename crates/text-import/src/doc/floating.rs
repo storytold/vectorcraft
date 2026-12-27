@@ -288,7 +288,7 @@ mod tests {
         };
         // The two containers, the store and its file, then the shape and its two records.
         let most = MAX_DRAWING_RECORDS - 7;
-        let mut inline = Inline::default();
+        let mut inline = Inline::reading();
         assert_eq!(read(&of(most)).shapes.len(), 1);
         let past = of(most + 1);
         let mut past = read(&past);
@@ -310,7 +310,7 @@ mod tests {
         // The two containers, the store and its file; the group of all shapes, the group and the shape that
         // stands for it with its three records; then the picture and its three.
         let most = MAX_DRAWING_RECORDS - 14;
-        let mut inline = Inline::default();
+        let mut inline = Inline::reading();
         let fits = of(most);
         let mut fits = read(&fits);
         assert_eq!((fits.show(0, false, &mut inline), fits.unread), (vec![0], false));
@@ -333,7 +333,7 @@ mod tests {
         floating.anchors.insert(1, ((0, 1025), None));
         // Each anchor reads the member container and its four records, plus one charge for 257 properties.
         floating.left = 11;
-        let mut inline = Inline::default();
+        let mut inline = Inline::reading();
         assert_eq!((floating.show(0, false, &mut inline), floating.unread, floating.left), (vec![0], false, 5));
         assert_eq!((floating.show(1, false, &mut inline), floating.unread), (vec![], true));
     }
@@ -348,7 +348,7 @@ mod tests {
                 .fold(member(&shape(1027, 2, &[PIB], &[]), rect), |inside, _| group(&member(&shape(1026, 3, &[], &[]), rect), rect, &[inside]));
             drawing(&[png_blip(&png(4, 4, [9, 9, 9]))], &[group(&shape(1025, 1, &[], &[]), rect, &[nested])])
         };
-        let mut inline = Inline::default();
+        let mut inline = Inline::reading();
         for (depth, expected) in [(1, (vec![0], false)), (MAX_GROUPS, (vec![0], false)), (MAX_GROUPS + 1, (vec![], true))] {
             let content = of(depth);
             let mut floating = read(&content);

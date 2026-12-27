@@ -753,13 +753,14 @@ fn a_type3_letter_drawn_again_in_an_actual_text_span_comes_in_as_art() {
 }
 
 /// A visible glyph of a Type 3 font after an invisible one of the span, in its font or another, stays on
-/// the page: it takes the text, or comes in as its art where the blend mode changed after the invisible one,
-/// which has the text by then.
+/// the page: it takes the text, also after a change of blend mode, or comes in as its art where a path was drawn
+/// after the invisible one, which has the text by then.
 #[test]
 fn a_type3_letter_after_an_invisible_one_in_an_actual_text_span_is_kept() {
     let at = "1 0 0 1 20 50 Tm";
     for font in ["/T3U", "/F1"] {
-        for (between, art) in [("", 0), ("/M gs", 1)] {
+        // The path between the letters counts too.
+        for (between, art) in [("", 0), ("/M gs", 0), ("ET 0 0 1 1 re f BT", 2)] {
             let shows = format!("{font} 20 Tf 3 Tr {at} (a) Tj {between} /T3U 20 Tf 0 Tr {at} (a) Tj");
             let content = format!("1 0 0 rg /Span << /ActualText (X) >> BDC BT {shows} ET EMC");
             let d = open_as(&page(&content, ""), TextAs::Text);
