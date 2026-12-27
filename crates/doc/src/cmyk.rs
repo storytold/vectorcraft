@@ -2716,24 +2716,27 @@ mod tests {
         assert_eq!(ImageBlob::cmyk_tiff(&inks).unwrap().inks_memory(), Some(8 * 4), "8-bit inks");
     }
 
-    /// Compressed strips are decoded beside the group of rows they fill: the groups are made small
-    /// enough that both take no more than the 8-bit inks.
+    /// Strips of 32-bit samples are decoded beside the group of rows they fill: the groups are made
+    /// small enough that both take no more than the 8-bit inks. Strips of 16-bit samples are decoded
+    /// in place.
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn compressed_sixteen_bit_strips_are_read_in_smaller_groups() {
+    fn strips_decoded_beside_their_rows_are_read_in_smaller_groups() {
         let rows = 4096u32;
-        let samples = [257u16, 514, 771, 1028].repeat(rows as usize);
+        let samples = [257u32, 514, 771, 1028].map(|sample| sample << 16).repeat(rows as usize);
         let mut file = Cursor::new(Vec::new());
         let mut enc = tiff::encoder::TiffEncoder::new(&mut file)
             .unwrap()
             .with_compression(tiff::encoder::Compression::Deflate(tiff::encoder::DeflateLevel::Best));
-        let mut image = enc.new_image::<tiff::encoder::colortype::CMYK16>(1, rows).unwrap();
-        image.rows_per_strip(4).unwrap();
+        let mut image = enc.new_image::<tiff::encoder::colortype::CMYK32>(1, rows).unwrap();
+        image.rows_per_strip(2).unwrap();
         image.write_data(&samples).unwrap();
         let file = file.into_inner();
         let page = cmyk_page(&file).unwrap();
         let read = deep_read(&file, page.index, page.deep_size().unwrap());
-        assert!(read.bands.is_some_and(|bands| bands.decode_scratch_bytes() > 0));
+        let bands = read.bands.expect("read in groups");
+        let (scratch, group) = (bands.decode_scratch_bytes(), bands.group_bytes().unwrap() as u64);
+        assert!(scratch > 0 && scratch + group <= u64::from(rows) * 4, "{scratch} and {group} bytes");
         assert_eq!(read.held, u64::from(rows) * 8);
         assert_eq!(page_inks(&file), Some(Ok(Inks::new(1, rows, [1, 2, 3, 4].repeat(rows as usize)).unwrap())));
     }
