@@ -1190,11 +1190,14 @@ fn an_anchor_drag_ends_when_the_picked_mesh_points_are_renumbered() {
     assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
 }
 
+/// A tool's drag that previews `object.nudge` ends when a command from outside the tool renumbers the mesh points
+/// it names.
 #[test]
 fn a_nudge_preview_ends_when_its_mesh_points_are_renumbered() {
+    use vectorcraft_tools::Action;
     let (mut s, m) = mesh_session();
-    s.begin_interaction("Move").unwrap();
-    s.preview("object.nudge", &json!({"dx": 1, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap();
+    let nudge = json!({"dx": 1, "meshPoints": [{"id": m.0, "points": [1]}]});
+    s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.nudge".into(), nudge)]).unwrap();
     assert!(s.doc().unwrap().interaction.is_some());
     s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
     assert!(s.doc().unwrap().interaction.is_none());
