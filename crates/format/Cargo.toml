@@ -17,6 +17,7 @@ serde ={ workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 flate2 = { workspace = true }
+memchr = { workspace = true }
 
 # A plain fsync where a volume refuses the full flush (`sync_file`, atomic.rs), and the replaced
 # file's access ACL on Linux (`keep_permissions`). Already in Cargo.lock (tempfile), so this adds

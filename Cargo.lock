@@ -10149,6 +10149,7 @@ dependencies = [
  "craft-gzip",
  "craft-vectorcraft-format",
  "flate2",
+ "memchr",
  "proptest",
  "rustix 1.1.6",
  "serde",
