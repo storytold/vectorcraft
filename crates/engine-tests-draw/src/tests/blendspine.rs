@@ -203,6 +203,29 @@ fn a_picked_spine_point_is_let_go_when_another_edit_adds_one() {
     assert!(!s.tool_claims_key(ToolKey::Down, view), "the picked point is gone, and another has its number");
 }
 
+/// The same while a Shift marquee, which keeps the picked points, is drawn.
+#[test]
+fn a_picked_spine_point_is_let_go_when_an_edit_adds_one_during_a_shift_marquee() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 55.0, 5.0), view).unwrap();
+    }
+    let shift = Mods { shift: true, ..Mods::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0).with_mods(shift), view).unwrap();
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 300.0).with_mods(shift), view).unwrap();
+    s.execute("object.blend.spine.removeAnchor", &json!({"id": g.0, "anchor": 2})).unwrap();
+    assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors.len(), 3);
+    assert!(!s.tool_claims_key(ToolKey::Down, view), "the picked point is gone, and another has its number");
+}
+
 /// The points of blend `g`'s spine where the canvas draws them.
 fn drawn_points(s: &Session, g: NodeId) -> Vec<Point> {
     let NodeKind::Blend { children, spec } = node(s, g).kind else { panic!("not a blend") };

@@ -154,6 +154,10 @@ type PickedHandles = BTreeMap<NodeId, BTreeSet<HandleRef>>;
 /// moved them: the picks stay at the revision that follows.
 const HANDLES_PICKED: &str = "handles";
 
+/// What [`DirectSelectionTool::notify`] hears after the release of a drag that copies objects while mesh points
+/// are picked: once the copies are selected, the points picked on the originals are let go.
+const MESHES_COPIED: &str = "meshesCopied";
+
 /// A press on a direction handle's end of an ordinary path, kept until its release: a release
 /// without a drag picks the handle ([`DirectSelectionTool::handles`]).
 #[derive(Clone, Debug)]
@@ -2208,6 +2212,10 @@ impl Tool for DirectSelectionTool {
         if what == HANDLES_PICKED {
             self.handles_revision = cx.revision;
         }
+        // The copies are selected now. A copy that failed leaves the originals selected and their points picked.
+        if what == MESHES_COPIED && !self.mesh.picked_meshes().any(|id| cx.selection.contains(id)) {
+            self.mesh.unfocus();
+        }
     }
     /// An edit, Undo or Redo the tool did not make (an arrow-key nudge of path anchors among them)
     /// may have moved the highlighted point: the highlight goes until the next hover.
@@ -2220,11 +2228,14 @@ impl Tool for DirectSelectionTool {
     fn holds_numbered_points(&self) -> bool {
         self.spine.is_some()
     }
-    /// A command that numbered the points of the spine with picked points anew lets the picks go
-    /// ([`Self::spine_renumbered`]).
+    /// A command that numbered the points of the spine with picked points anew, or removed the blend, lets the
+    /// picks go ([`Self::spine_renumbered`]). A press on one of them that has not begun its drag is dropped.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if self.spine_renumbered(cx) {
             self.pick_spine_points(cx, None, vec![]);
+            if matches!(self.state, State::SpinePoint { began: false, .. }) {
+                self.state = State::Idle;
+            }
         }
         vec![]
     }
@@ -2249,6 +2260,26 @@ impl Tool for DirectSelectionTool {
             self.settle_press(shown, now, ev, &out);
         }
         out
+    }
+
+    /// A press on a point or handle of a selected mesh, when there is one under `p`.
+    fn press_mesh(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Vec<Action>> {
+        let g = self.mesh.hit(cx, &cx.selection.objects, p)?;
+        // A point picked with the rest of the selection drags it all, as a selected anchor does.
+        if !ev.mods.shift
+            && let Some(grab) = self.mesh.press_with_selection(cx, g)
+        {
+            // As on a path's anchor: Alt copies whole objects, and can go down during the drag when
+            // no anchors are selected.
+            self.state = if ev.mods.alt || cx.selection.anchors.is_empty() {
+                State::MoveObject { start: p, grab: Some(grab), hold: grab, edge: false, began: false, deselect: None }
+            } else {
+                State::MoveAnchors { start: p, grab, began: false, segment: false }
+            };
+            return Some(vec![]);
+        }
+        self.state = State::Mesh;
+        Some(self.mesh.press(cx, &cx.selection.objects, g, p, ev.mods.shift))
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -2313,22 +2344,8 @@ impl Tool for DirectSelectionTool {
                 let more = std::mem::take(&mut self.spine_more);
                 self.spine = None;
                 self.snapped = false;
-                if let Some(g) = self.mesh.hit(cx, &cx.selection.objects, p) {
-                    // A point picked with the rest of the selection drags it all, as a selected anchor does.
-                    if !ev.mods.shift
-                        && let Some(grab) = self.mesh.press_with_selection(cx, g)
-                    {
-                        // As on a path's anchor: Alt copies whole objects, and can go down during the drag when
-                        // no anchors are selected.
-                        self.state = if ev.mods.alt || cx.selection.anchors.is_empty() {
-                            State::MoveObject { start: p, grab: Some(grab), hold: grab, edge: false, began: false, deselect: None }
-                        } else {
-                            State::MoveAnchors { start: p, grab, began: false, segment: false }
-                        };
-                        return vec![];
-                    }
-                    self.state = State::Mesh;
-                    return self.mesh.press(cx, &cx.selection.objects, g, p, ev.mods.shift);
+                if let Some(out) = self.press_mesh(cx, ev, p) {
+                    return out;
                 }
                 // Shift keeps the picked mesh points: it adds to the selection. A press that moves the
                 // selection gives them back ([`Self::settle_mesh_points`]).
@@ -2522,16 +2539,18 @@ impl Tool for DirectSelectionTool {
                 State::MoveAnchors { began, .. } | State::MoveObject { began, .. } | State::Segment { began, .. } | State::TypeArea { began, .. },
             ) => {
                 let moves = matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. });
-                // After a copy the copies are selected, and the points picked on the originals are let go.
-                let copied = began && matches!(self.state, State::MoveObject { .. }) && self.move_copies;
+                let copies = began && matches!(self.state, State::MoveObject { .. }) && self.move_copies;
                 let alt_click = std::mem::take(&mut self.alt_move_press) && !began;
                 let on_point = self.mesh.end_press_with_selection(began);
-                let out = self.release_move(cx, began);
+                let mut out = self.release_move(cx, began);
                 // A click that selects something else lets the picked mesh points go; one that makes an anchor
                 // the key anchor keeps the selection.
                 let changes_selection = out.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd.starts_with("select.") && cmd != "select.key"));
-                if alt_click || copied || (moves && !on_point && changes_selection) {
+                if alt_click || (moves && !on_point && changes_selection) {
                     self.mesh.unfocus();
+                }
+                if copies && !self.mesh.selection().is_empty() {
+                    out.push(Action::Notify(MESHES_COPIED.into()));
                 }
                 out
             }
@@ -3120,7 +3139,8 @@ impl DirectSelectionTool {
     /// made after Undo can get the blend's id. A drag that pins the spine adds points too, and its picks stay.
     fn spine_renumbered(&self, cx: &ToolContext) -> bool {
         let (Some((id, _)), Some(numbers)) = (self.spine, &self.spine_numbers) else { return false };
-        matches!(self.state, State::Idle) && SpineNumbers::of(cx, id).is_none_or(|now| !numbers.hold(&now))
+        let pins = self.spine_pin.is_some() && !matches!(self.state, State::Idle);
+        !pins && SpineNumbers::of(cx, id).is_none_or(|now| !numbers.hold(&now))
     }
 
     fn spine_pin_notification(&self) -> Option<Action> {
