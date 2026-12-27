@@ -2145,27 +2145,29 @@ fn stroked(fx: &[(&str, Value)]) -> Document {
 
 #[test]
 fn expanding_a_strokes_white_rasterize_preserves_row_transparency() {
-    for width in [0.0, 2.0] {
-        for opacity in [0.0, 0.5] {
+    // The image has the blend mode of its stroke: white over the black fill, or multiplied with it.
+    let blends = [(vectorcraft_color::BlendMode::Normal, [255; 4]), (vectorcraft_color::BlendMode::Multiply, [0, 0, 0, 255])];
+    for (width, opacity) in [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)] {
+        for (blend, inside) in blends {
             let mut d = on_item(stroked(&[("rasterize", json!({"background": "white"}))]), &[]);
             let id = d.layers[0].children().unwrap()[0].id;
             let n = d.node_mut(id).unwrap();
             let st = n.appearance.stroke_mut().unwrap();
             st.width = width;
             st.opacity = opacity;
-            st.blend = vectorcraft_color::BlendMode::Multiply;
+            st.blend = blend;
             n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
 
             let canvas = draw(&d, 1.0, 40);
-            assert_eq!(pixel(&canvas, 20, 18), [255; 4], "the white background is opaque");
-            if width > 0.0 && opacity > 0.0 {
+            assert_eq!(pixel(&canvas, 20, 18), inside, "width {width}, opacity {opacity}, {blend:?}: the white background is opaque");
+            if width > 0.0 && opacity > 0.0 && blend == vectorcraft_color::BlendMode::Normal {
                 assert!(pixel(&canvas, 10, 18)[1] < pixel(&canvas, 20, 18)[1], "the stroke tints the image");
             }
             let source = d.node(id).unwrap().clone();
             let mut stroke_art = |_: &mut Document, _: &PathData, _: craft_geom::FillRule, _: &StrokeLayer| None;
             let expanded = vectorcraft_effects::expand_leaf(&mut d, &source, &mut stroke_art).unwrap();
             *d.node_mut(id).unwrap() = expanded;
-            assert_eq!(draw(&d, 1.0, 40).pixels, canvas.pixels, "width {width}, opacity {opacity}");
+            assert_eq!(draw(&d, 1.0, 40).pixels, canvas.pixels, "width {width}, opacity {opacity}, {blend:?}");
         }
     }
 }
