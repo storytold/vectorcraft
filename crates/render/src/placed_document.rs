@@ -43,10 +43,10 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
+use crate::effects::any_placed_document;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
 use crate::{Frame, RenderOptions, Renderer};
@@ -77,11 +77,13 @@ type Images = (bool, bool, bool);
 /// ([`crate::effects::plugin_revision`]) when the file draws a plug-in effect, and the fonts and
 /// hyphenation exceptions ([`vectorcraft_text::shared_layout_inputs`], which leaves out the
 /// composite fonts lent on the thread drawing the frame: the file's own are lent while it draws)
-/// when it draws type ([`reads_outside`]), and the stroke trimming key. All are taken
+/// when it draws type ([`reads_outside`]), the stroke trimming key, and whether the files linked
+/// to it were found ([`vectorcraft_doc::placed_document::stand_ins_revision`]). All are taken
 /// before the art is drawn. A bitmap whose inputs have changed since, also while it was drawn,
 /// is made again, and shown until the new one is ready. A bitmap scaled from the file's saved
 /// preview reads none of these and counts as up to date. It records whether it stands in for a
-/// file that could not be read ([`Bitmaps::keep_drawn`]).
+/// file that could not be read ([`Bitmaps::keep_drawn`]). A bitmap drawn without an image for want
+/// of memory for its inks is never up to date, so the image is drawn once there is memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Inputs {
     plugins: Option<u64>,
@@ -89,19 +91,32 @@ struct Inputs {
     /// The stroke trimming key ([`crate::effects::stroke::trim_key`]) for a
     /// bitmap drawn from its file.
     trim: Option<u64>,
+    /// The revision of the art that stands in while a linked file is gone, for a bitmap drawn from
+    /// its file.
+    stand_ins: Option<u64>,
     /// Scaled from the preview because the file could not be read.
     unread: bool,
+    /// Drawn without a CMYK image, for want of memory for its inks
+    /// ([`DecodeFailures::no_memory_for_inks`](crate::DecodeFailures::no_memory_for_inks)).
+    no_inks: bool,
 }
 
 impl Inputs {
-    /// Are these the plug-in revision, the layout inputs and the stroke trimming key now, where
-    /// the art read them?
+    /// Are these the plug-in revision, the layout inputs, the stroke trimming key and the
+    /// stand-in revision now, where the art read them, and was there memory for the inks of its
+    /// images?
     fn current(self) -> bool {
-        self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
+        !self.no_inks
+            && self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
             && self.fonts.is_none_or(|g| g == vectorcraft_text::shared_layout_inputs())
             && self.trim.is_none_or(|g| g == trim_key())
+            && self.stand_ins.is_none_or(|g| g == vectorcraft_doc::placed_document::stand_ins_revision())
     }
 }
+
+/// The plug-in revision, layout inputs, stroke trimming key and stand-in revision at one time
+/// ([`Inputs`]).
+type InputsNow = (u64, u64, u64, u64);
 
 struct Bitmap {
     pm: Arc<Pixmap>,
@@ -299,14 +314,16 @@ impl Bitmaps {
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
-    /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
-    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
+    /// requested trimming setting. An exact preview yields only if there is a cross-setting render,
+    /// and never to one that lacks an image for want of memory for its inks. The bitmap with its zoom
+    /// step and whether it lacks such an image.
+    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64, bool)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
-        let candidates = self
-            .map
-            .iter()
-            .filter(|((k, _, m, c, t), b)| k == name && m == images && c == colors && (b.inputs.trim.is_some() || (!has_exact_preview && t == trim)));
+        let candidates = self.map.iter().filter(|((k, _, m, c, t), b)| {
+            let suits = if has_exact_preview { b.inputs.trim.is_some() && !b.inputs.no_inks } else { b.inputs.trim.is_some() || t == trim };
+            k == name && m == images && c == colors && suits
+        });
         if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
             return None;
         }
@@ -318,36 +335,47 @@ impl Bitmaps {
         let b = self.map.get_mut(&selected)?;
         self.clock += 1;
         b.used = self.clock;
-        Some((b.pm.clone(), b.step))
+        Some((b.pm.clone(), b.step, b.inputs.no_inks))
     }
 
-    /// The bitmap to display and whether to read its file again. Keep the exact read result
-    /// current in the cache even when an older render supplies the pixels.
-    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool)> {
+    /// The bitmap to display, whether to read its file again, and whether the bitmap lacks an image
+    /// for want of memory for its inks. Keep the exact read result current in the cache even when an
+    /// older render supplies the pixels.
+    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool, bool)> {
         let (exact, inputs) = self.get(key)?;
-        let pm = if inputs.unread
-            && let Some((rendered, _)) = self.nearest(key, true)
+        let (pm, no_inks) = if inputs.unread
+            && let Some((rendered, _, no_inks)) = self.nearest(key, true)
         {
-            rendered
+            (rendered, no_inks)
         } else {
-            exact
+            (exact, inputs.no_inks)
         };
-        Some((pm, !inputs.current()))
+        Some((pm, !inputs.current(), no_inks))
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
-    /// records the plug-in revision, layout inputs and stroke trimming key read before the
-    /// attempt where it recorded them before, so changes during the attempt still make it out of
-    /// date. Return its updated inputs, or `None` when there is no such bitmap, or it was itself
-    /// scaled from the preview.
-    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim): (u64, u64, u64)) -> Option<Inputs> {
-        let b = self.map.get_mut(k).filter(|b| !b.inputs.unread)?;
+    /// records the plug-in revision, layout inputs, stroke trimming key and stand-in revision read
+    /// before the attempt where it recorded them before, so changes during the attempt still make
+    /// it out of date. One without an image for want of memory for its inks counts as up to date,
+    /// since the image can't be drawn without the file. Return its updated inputs, or `None` when
+    /// there is no such bitmap, or it was itself scaled from the preview, or it lacks an image and
+    /// there is a `preview` to replace it.
+    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim, stand_ins): InputsNow, preview: bool) -> Option<Inputs> {
+        let b = self.map.get_mut(k).filter(|b| !(b.inputs.unread || preview && b.inputs.no_inks))?;
         self.clock += 1;
+        b.inputs.no_inks = false;
         b.inputs.plugins = b.inputs.plugins.map(|_| plugins);
         b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
         b.inputs.trim = b.inputs.trim.map(|_| trim);
+        b.inputs.stand_ins = b.inputs.stand_ins.map(|_| stand_ins);
         b.used = self.clock;
         Some(b.inputs)
+    }
+
+    /// Whether bitmap `k` made again as `pm` with `inputs` still lacks an image for want of memory
+    /// for its inks, and shows the same pixels as before.
+    fn still_lacks_inks(&self, k: &BitmapKey, (pm, inputs): &(Pixmap, Inputs)) -> bool {
+        inputs.no_inks && self.map.get(k).is_some_and(|b| b.inputs.no_inks && b.pm.data_as_u8_slice() == pm.data_as_u8_slice())
     }
 
     /// Keep `pm`, drawn with `inputs`, as bitmap `k` (in place of an older one), and past `budget`
@@ -576,6 +604,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
     let wanted_file = !blob.is_proxy() || step > preview_density(object, &blob.bytes) * 1.01;
+    let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
     let Some(e) = wanted_file.then(|| read_in_turn(object, blob)).flatten() else {
         return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
     };
@@ -587,13 +616,15 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
+    let failed = crate::decode_failures();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
+    let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, stand_ins, unread: false, no_inks }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -614,7 +645,8 @@ fn pixels(v: f64) -> u16 {
 
 /// Make `job`'s bitmap and keep it (or remember that it was not kept), or remember that it can't
 /// be made. The generation changes before the job stops being pending, so a screen that sees
-/// nothing pending sees the change. When the file can't be read and the bitmap drawn from it
+/// nothing pending sees the change. It stays when a bitmap without an image, for want of memory
+/// for the image's inks, comes out the same again ([`Bitmaps::still_lacks_inks`]). When the file can't be read and the bitmap drawn from it
 /// before stays ([`Bitmaps::keep_drawn`]), its inputs are updated without changing the generation,
 /// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
 /// A bitmap asked for again while it is being made, and out of date when it is done (using the
@@ -635,21 +667,27 @@ fn run(r: &mut Renderer, mut job: Job) {
             return finish(&job.key);
         }
         for attempt in 0..4 {
-            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key());
+            let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
+            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
-            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before));
+            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, true));
             let inputs = match (bitmap, kept) {
                 (_, Some(inputs)) => Some(inputs),
                 (Some(made_bitmap), None) => {
                     let inputs = made_bitmap.1;
+                    // Telling the screen of it would draw it again, and ask for this bitmap again,
+                    // for as long as memory is short.
+                    let unchanged = lock(&BITMAPS).still_lacks_inks(&job.key, &made_bitmap);
                     if !lock(&BITMAPS).insert(job.key.clone(), made_bitmap, job.step, job.keep, (BUDGET, MAX_BYTES)) {
                         lock(&UNKEPT).insert(job.key.clone());
                     }
-                    made(&job.key.0);
+                    if !unchanged {
+                        made(&job.key.0);
+                    }
                     Some(inputs)
                 }
                 (None, None) => {
-                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before);
+                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, false);
                     if kept.is_none() {
                         lock(&FAILED).insert(job.key.clone());
                     }
@@ -742,10 +780,14 @@ fn schedule(job: Job) {
 }
 
 /// [`run`] `job` on this thread. When it panics, its bitmap failed (it is not asked for again)
-/// and stops being pending, and the panic goes on to the caller.
+/// and stops being pending, and the panic goes on to the caller. As on a worker, the images it could
+/// not draw are not counted in the frame that asked for it, which may show another bitmap.
 fn run_here(job: Job) {
     let key = job.key.clone();
-    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job))) {
+    let failures = crate::paint::DecodeMark::now();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job)));
+    failures.restore();
+    if let Err(panic) = ran {
         lock(&FAILED).insert(key.clone());
         finish(&key);
         std::panic::resume_unwind(panic);
@@ -1144,6 +1186,76 @@ pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     placed_art(p, blob, depth, || None)
 }
 
+/// Read the files that exact drawing of `doc` shows ([`exact_placed_art`]), those placed in their
+/// art and in the art of its brushes included, into the cache of files read: what is measured of
+/// `doc` before it is drawn then holds the same art as what is measured after, while the cache holds
+/// them all ([`vectorcraft_doc::placed_document::read_cached`]). Hidden objects and template layers
+/// are left out. Every symbol, pattern and graph design of `doc` counts as drawn.
+pub fn read_drawn_files(doc: &Document) {
+    /// A file tried at a depth: its key, the path it is linked by, whether just its preview is stored,
+    /// and the depth. When it can't be read, another link to it or a copy of its bytes may give it.
+    type Tried = (String, String, bool, usize);
+    fn read(doc: &Document, art: Option<&Node>, depth: usize, seen: &mut HashSet<Tried>) {
+        for p in &drawn_placements(doc, art, false) {
+            let Some(blob) = doc.images.get(&p.key) else { continue };
+            if !seen.insert((p.key.clone(), p.link.path.clone(), blob.is_proxy(), depth)) {
+                continue;
+            }
+            if let Some(ExactPlacedArt::Document { read: file, saved_preview: false }) = exact_placed_art(p, blob, depth) {
+                let _reads = file.doc.use_prepared_placed_reads();
+                read(&file.doc, Some(&file.art), depth + 1, seen);
+            }
+        }
+    }
+    read(doc, None, 0, &mut HashSet::new());
+}
+
+/// The placed documents that drawing `doc` and `art` of it shows, without opening their files, as
+/// [`read_drawn_files`] counts them; with `hidden_in_brushes`, the hidden ones in the art of the
+/// brushes drawn with too.
+pub(crate) fn drawn_placements(doc: &Document, art: Option<&Node>, hidden_in_brushes: bool) -> Vec<PlacedDocument> {
+    /// The placed documents in `n` that are hidden, by address.
+    fn hidden(n: &Node, out: &mut HashSet<*const Node>) {
+        let mut placed = |n: &Node, held: bool| {
+            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                if held {
+                    out.insert(std::ptr::from_ref(n));
+                } else {
+                    out.remove(&std::ptr::from_ref(n));
+                }
+            }
+        };
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| placed(c, true));
+        vectorcraft_brush::walk_shown(n, false, &mut |c| placed(c, false));
+    }
+    let drawn: Vec<&Node> = doc.layers.iter().map(Arc::as_ref).chain(art).collect();
+    let mut left_out = HashSet::new();
+    drawn.iter().for_each(|n| hidden(n, &mut left_out));
+    let mut placed = vec![];
+    let mut found = |n: &Node, p: &PlacedDocument| {
+        if !left_out.contains(&std::ptr::from_ref(n)) {
+            placed.push(p.clone());
+        }
+    };
+    doc.visit_placed(&mut found);
+    if let Some(art) = art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                found(n, p);
+            }
+        });
+    }
+    let resources: Vec<&Node> = doc
+        .symbols
+        .iter()
+        .map(|s| s.art.as_ref())
+        .chain(doc.graph_designs.iter().map(|g| g.art.as_ref()))
+        .chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)))
+        .collect();
+    placed.extend(vectorcraft_brush::drawn_brush_dependencies(doc, &drawn, &resources, hidden_in_brushes));
+    placed
+}
+
 fn placed_art(
     p: &PlacedDocument,
     blob: &ImageBlob,
@@ -1248,71 +1360,10 @@ pub(crate) struct PlacedProof {
 /// ([`SymbolBoxes::placed_resources`]). `None` when `a` shows no placed document or the document of
 /// `symbols` holds those resources.
 pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Document>> {
-    if symbols.document().images.is_empty() || !shows_placed_document(symbols, a) {
+    if !crate::effects::shows_placed_document(symbols, a) {
         return None;
     }
     symbols.placed_resources()
-}
-
-/// Does `n` show a placed document ([`any_placed_document`])?
-pub(crate) fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
-    any_placed_document(symbols, n, &mut |_| true)
-}
-
-/// Is `test` true of a placed document that `n` holds, in it, in the opacity masks of the objects in
-/// it, or in the art of the symbols they show? In an envelope whose Distort Pattern Fills makes tiles
-/// part of its art, the art of the patterns that objects paint with counts too. Patterns that the
-/// tiles paint with stay fills, so their art does not, unless another such envelope around that one
-/// makes their tiles part of its art.
-fn any_placed_document(symbols: &SymbolBoxes, n: &Node, test: &mut dyn FnMut(&PlacedDocument) -> bool) -> bool {
-    /// Whether `around` is the first or the largest number given for `name`.
-    fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
-        let rises = most.get(name).is_none_or(|m| *m < around);
-        if rises {
-            most.insert(name, around);
-        }
-        rises
-    }
-    // The symbols and the patterns walked, with the most such envelopes around them so far: fewer
-    // make no more tiles part of the art.
-    let (mut seen, mut patterns) = (HashMap::new(), HashMap::new());
-    // The objects left, each with how many envelopes around it have still to make tiles of its fills.
-    let mut left = vec![(n, 0usize)];
-    while let Some((n, around)) = left.pop() {
-        let mut inside = around;
-        let mut symbol = |name: &str| {
-            if let Some(s) = symbols.symbol(name)
-                && rises(&mut seen, &s.name, around)
-            {
-                left.push((&s.art, around));
-            }
-        };
-        match &n.kind {
-            NodeKind::PlacedDocument(p) if test(p) => return true,
-            NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
-            // A symbol whose art holds an instance of itself in an envelope would count without end.
-            // Envelopes in symbols nest past the depth of one symbol's art, up to the drawn depth.
-            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DRAWN_DEPTH),
-            _ => {}
-        }
-        if inside > 0 {
-            for paint in node_paints(n).chain(override_paints(n)) {
-                if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
-                    && rises(&mut patterns, pattern, inside)
-                    && let Some(def) = symbols.document().pattern(pattern)
-                {
-                    left.extend(def.art.iter().map(|a| (&**a, inside - 1)));
-                }
-            }
-        }
-        if let Some(m) = &n.extras().mask {
-            // An envelope bends a linked mask with the object and leaves an unlinked one as it is.
-            left.push((&m.art, if m.linked { around } else { 0 }));
-        }
-        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
-    }
-    false
 }
 
 /// Prepare only the appended symbols and patterns, with the mounted document's inks and images.
@@ -1383,11 +1434,11 @@ impl Renderer {
             mask_source: mask_source.as_ref().or(f.mask_source),
             ..*f
         };
-        let inputs = self.doc_inputs.take();
+        let (inputs, images) = (std::mem::take(&mut self.doc_inputs), self.live.images.take());
         draw(self, &frame);
         // What was found for these documents is found by their addresses, which other documents can
         // take once these are dropped.
-        self.doc_inputs = inputs;
+        (self.doc_inputs, self.live.images) = (inputs, images);
         self.brushes.forget_document();
     }
 
@@ -1420,6 +1471,17 @@ impl Renderer {
             let Some(blob) = f.doc.images.get(&p.key).cloned() else { continue };
             let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
             schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+        }
+    }
+
+    /// Clear addresses added during a prepared placement's draw and keep the cached input values.
+    fn clear_placed_input_addresses(&mut self, input_keys: Option<[Option<(u64, usize)>; 2]>) {
+        if let Some(input_keys) = input_keys {
+            for (key, _) in self.doc_inputs.iter_mut().flatten() {
+                if !input_keys.contains(&Some(*key)) {
+                    key.1 = 0;
+                }
+            }
         }
     }
 
@@ -1463,6 +1525,17 @@ impl Renderer {
         let k = mean_scale(m);
         if !k.is_finite() || k <= 1e-12 {
             return;
+        }
+        if let Some(art) = e.replaced_art() {
+            // The art as this document prints it, with the resources mounted here.
+            let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
+            let visible = m.inverse().transform_rect_bbox(f.visible);
+            // The IDs in it can be those of this document's own objects.
+            let source = f.unseparated.and_then(|symbols| symbols.document().mounted_placement(p)?.replaced_art());
+            let source = source.map(|art| crate::frame::SourceArt::new(art));
+            let unseparated_art = source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes);
+            let inner = Frame { exact_pans: true, view: f.view * m, visible, px: f.px / k, output: f.output * m, unseparated_art, ..*f };
+            return self.draw_art_inside(ctx, f, &inner, art);
         }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
@@ -1517,13 +1590,27 @@ impl Renderer {
             unseparated_art: None,
             ..*f
         };
-        let _inside = Inside::enter();
         if mounted.is_none() {
+            let _inside = Inside::enter();
             read_reshaped_files(&symbols, art);
         }
+        // The host keeps the read document alive while it is placed. The prepared proof document
+        // can be replaced between draws in a frame, so clear new input addresses after its draw
+        // while keeping the inputs for comparison in later frames.
+        let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
+        self.draw_art_inside(ctx, f, &inner, art);
+        self.clear_placed_input_addresses(input_keys);
+    }
+
+    /// Draw `art`, that of a placed document of frame `f`, in frame `inner`.
+    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, art: &Arc<Node>) {
+        let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
-        self.draw_arc(ctx, &inner, art);
+        // The placed document has its own node IDs. Save the host's image hash too.
+        let (stage_instance, images) = (self.fx_stage_instance.take(), self.live.images.take());
+        self.draw_arc(ctx, inner, art);
+        (self.fx_stage_instance, self.live.images) = (stage_instance, images);
         self.host_outline_images = host;
     }
 
@@ -1571,21 +1658,28 @@ impl Renderer {
             let nearest = if found.is_none() { b.nearest(&key, false) } else { None };
             (found, nearest, keep)
         };
+        // Each bitmap with whether it lacks an image for want of memory for its inks.
+        let nearest = nearest.map(|(pm, _, no_inks)| (pm, no_inks));
         // A bitmap drawn with older inputs is made again and shown until the new one is ready.
         let (found, stale) = match found {
-            Some((pm, stale)) => (Some(pm), stale),
+            Some((pm, stale, no_inks)) => (Some((pm, no_inks)), stale),
             None => (None, false),
         };
         let shown = match found {
-            Some(pm) if !stale => Some(pm),
-            // It can't be made: the one made before, another step's, or the placeholder.
-            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|n| n.0)),
+            Some(shown) if !stale => Some(shown),
+            // It can't be made: the one made before, another step's, or the placeholder. Another
+            // step's doesn't count as lacking an image: drawing again wouldn't make it either.
+            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, _)| (pm, false))),
             _ => {
                 schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()), cms });
-                // Made here and now (no threads), or meanwhile the one made before or another step's.
+                // Made here and now (no threads), or meanwhile the one made before or another step's,
+                // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);
-                let made_now = b.for_display(&key).filter(|(_, stale)| !stale).map(|(pm, _)| pm);
-                made_now.or(found).or(nearest.map(|n| n.0))
+                let (made, stale) = match b.for_display(&key) {
+                    Some((pm, stale, no_inks)) => (Some((pm, no_inks)), stale),
+                    None => (None, false),
+                };
+                if stale { found.or(nearest).or(made) } else { made.or(found).or(nearest) }
             }
         };
         // A draft of a file first read by the job just scheduled draws it exactly once that read
@@ -1596,7 +1690,12 @@ impl Renderer {
         }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
-            Some(pm) => {
+            Some((pm, no_inks)) => {
+                // A raster kept with a bitmap that lacks an image for want of memory for its inks,
+                // another step's too, is drawn again, as one that lacks the image itself is.
+                if no_inks {
+                    crate::paint::refuse_inks(&Arc::from(p.key.as_str()));
+                }
                 let (sx, sy) = (p.width / pm.width().max(1) as f64, p.height / pm.height().max(1) as f64);
                 // With image smoothing off a bitmap (or a saved preview standing in for the file)
                 // keeps hard pixel edges when it is scaled.
@@ -1709,13 +1808,13 @@ mod tests {
             }
             let frame = b.clock;
             let render = b.map[&other].pm.clone();
-            let displayed = if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _)| (pm, false)) };
-            assert!(Arc::ptr_eq(&displayed.unwrap().0, &render));
+            let displayed = if exact_preview { b.for_display(&current).map(|d| d.0) } else { b.nearest(&current, false).map(|n| n.0) };
+            assert!(Arc::ptr_eq(&displayed.unwrap(), &render));
             assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, frame, limits));
             assert!(b.map.get(&other).is_some_and(|b| Arc::ptr_eq(&b.pm, &render)), "the displayed render survives eviction");
             if exact_preview {
                 assert!(b.map.get(&current).is_some_and(|b| b.inputs.unread), "the completed read attempt survives eviction");
-                let (shown, stale) = b.for_display(&current).unwrap();
+                let (shown, stale, _) = b.for_display(&current).unwrap();
                 assert!(!stale && Arc::ptr_eq(&shown, &render), "the next frame can use the same render without another read");
             }
         }
@@ -1755,11 +1854,33 @@ mod tests {
             assert!(Arc::ptr_eq(&matching, &b.for_display(&current).unwrap().0));
 
             assert!(b.insert(current.clone(), (Pixmap::new(10, 10), fresh), 1.0, 0, limits));
-            let (shown, stale) = b.for_display(&current).unwrap();
+            let (shown, stale, _) = b.for_display(&current).unwrap();
             assert!(!stale);
             assert!(Arc::ptr_eq(&shown, &b.get(&current).unwrap().0));
             assert!(!Arc::ptr_eq(&shown, &matching));
         });
+    }
+
+    /// A bitmap without an image, for want of memory for its inks, gives way to the saved preview when
+    /// the file can't be read to draw the image. Without a preview it stays, up to date.
+    #[test]
+    fn an_unread_file_shows_its_preview_rather_than_a_bitmap_without_an_image() {
+        let mut b = Bitmaps::default();
+        let limits = (BUDGET, MAX_BYTES);
+        let key = |step: f64| ("a".into(), step.to_bits(), (false, true, true), 0, false);
+        let lacking = Inputs { trim: Some(trim_key()), no_inks: true, ..Inputs::default() };
+        assert!(b.insert(key(1.0), (Pixmap::new(10, 10), lacking), 1.0, 0, limits));
+        let unread = Inputs { unread: true, ..Inputs::default() };
+        assert!(b.insert(key(2.0), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+        let (shown, stale, no_inks) = b.for_display(&key(2.0)).unwrap();
+        assert_eq!((shown.width(), stale, no_inks), (20, false, false), "the preview, not the other step's bitmap");
+        assert!(b.for_display(&key(1.0)).unwrap().2, "that one lacks an image");
+        let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
+        let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
+        assert!(b.keep_drawn(&key(1.0), now, true).is_none(), "the preview replaces it");
+        assert!(!b.map[&key(1.0)].inputs.current(), "nothing changed yet");
+        let kept = b.keep_drawn(&key(1.0), now, false).expect("there is nothing better to show");
+        assert!(kept.current() && !b.for_display(&key(1.0)).unwrap().1, "it is not made again for nothing");
     }
 
     /// A bitmap drawn before the stroke trimming setting changed is out of date, even if the
@@ -1780,14 +1901,15 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false);
-        assert!(b.keep_drawn(&k, (7, 9, 3)).is_none(), "there is no bitmap to keep");
+        assert!(b.keep_drawn(&k, (7, 9, 3, 5), true).is_none(), "there is no bitmap to keep");
         let then = 8;
-        let out_of_date = Inputs { fonts: Some(then), trim: Some(2), ..Inputs::default() };
+        let out_of_date = Inputs { fonts: Some(then), trim: Some(2), stand_ins: Some(4), ..Inputs::default() };
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
-        let kept = b.keep_drawn(&k, (7, 9, 3)).expect("the bitmap drawn from the file stays");
+        let kept = b.keep_drawn(&k, (7, 9, 3, 5), true).expect("the bitmap drawn from the file stays");
         assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
         assert_eq!(kept.trim, Some(3), "and the stroke trimming key");
+        assert_eq!(kept.stand_ins, Some(5), "and the revision of the art that stands in");
         assert_eq!(kept.plugins, None);
         assert!(!kept.unread);
         let (pm, inputs) = b.get(&k).expect("kept");
@@ -1797,7 +1919,7 @@ mod tests {
         b.map.clear();
         b.bytes = 0;
         assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
-        assert!(b.keep_drawn(&k, (7, 9, 4)).is_none(), "the bitmap itself is unread");
+        assert!(b.keep_drawn(&k, (7, 9, 4, 5), true).is_none(), "the bitmap itself is unread");
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
         assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
         assert_eq!(b.bytes, 400);

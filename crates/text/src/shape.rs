@@ -1346,6 +1346,8 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         glyph_alternate,
         // An OpenType feature over its own characters, like `features`.
         glyph_form: _,
+        // Where the language and Character Alignment came from, not how the characters look.
+        new_type: _,
     } = a;
     // Keep PartialEq's non-reflexive behavior for ignored numeric fields, without cloning styles.
     let offsets = (standard_vertical_roman, tcy_up_down, tcy_left_right);
@@ -1497,6 +1499,8 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         glyph_alternate,
         // Applied as a feature over its run's own characters, with `features`.
         glyph_form: _,
+        // Where the language and Character Alignment came from, not how the characters look.
+        new_type: _,
     } = a;
     *font_family == b.font_family
         && warichu_alike(a, b)
@@ -1803,7 +1807,8 @@ fn pair_kerning_off(range: &Range<usize>) -> Vec<Feature> {
     tags.iter().map(|t| feature_over(Tag::new(t), 0, range)).collect()
 }
 
-fn is_mark(c: char) -> bool {
+/// Is `c` a combining mark, a variation selector or a joiner: a part of the character before it?
+pub fn is_mark(c: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
         || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')

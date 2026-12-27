@@ -351,6 +351,16 @@ pub struct IcfMargins {
     pub left: f64,
 }
 
+/// The lines under and through type in a face as the canvas draws them ([`crate::decorations`]), in
+/// ems of the type's height (its size at its Vertical Scale).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationMetrics {
+    /// From the baseline down to the underline's top edge.
+    pub underline_offset: f64,
+    pub underline_thickness: f64,
+    pub strikethrough_thickness: f64,
+}
+
 /// The heights above the baseline, in ems, that Type on a Path's Align to Path runs along the
 /// path ([`FontFace::path_align_heights`]). These are VectorCraft's own values.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -476,6 +486,15 @@ impl FontFace {
     /// Units per em.
     pub fn units_per_em(&self) -> f64 {
         self.upem
+    }
+    /// The underline and strikethrough of type in the face.
+    pub fn decoration_metrics(&self) -> DecorationMetrics {
+        let (offset, thickness) = self.underline;
+        DecorationMetrics {
+            underline_offset: -offset / self.upem,
+            underline_thickness: thickness / self.upem,
+            strikethrough_thickness: self.strikeout.1 / self.upem,
+        }
     }
     /// (ascent, descent) in font units, both positive.
     pub fn vertical_metrics(&self) -> (f64, f64) {

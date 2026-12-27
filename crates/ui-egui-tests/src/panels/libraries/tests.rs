@@ -1,3 +1,5 @@
+use craft::ui::list::ThumbTarget;
+use egui::Modifiers;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
@@ -112,6 +114,11 @@ fn a_color_theme_is_added_to_the_swatches() {
         panel.advance(2.0);
         panel.frame();
         let before = added(&panel).len();
+        if list {
+            panel.click_part("Duo", ThumbTarget::First.part(), Modifiers::NONE);
+            assert_eq!(added(&panel).len(), before, "a click on the row's picture adds nothing");
+            panel.advance(2.0);
+        }
         panel.double_click(if list { "Duo" } else { tile });
         assert_eq!(added(&panel).len(), before + 1, "a double click adds it, list view {list}");
     }

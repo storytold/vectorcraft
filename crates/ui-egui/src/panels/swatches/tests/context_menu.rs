@@ -14,13 +14,13 @@ const GROUP_ITEMS: [&str; 5] = ["editGroup", "groupOptions", "addToLibrary", "un
 
 /// The row menu's item actions on swatch `name`, each with whether it is enabled.
 fn enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
-    let items = row_items(app, &index_of(app), &key_of(app, name));
+    let items = row_items(app, &index_of(app), &selected(app), &key_of(app, name));
     items.iter().filter_map(|e| e.value().filter(|id| ITEMS.contains(&id.as_str())).map(|id| (id.clone(), e.is_enabled()))).collect()
 }
 
 /// The row menu's item actions on color group `name`, each with whether it is enabled.
 fn group_enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
-    let items = row_items(app, &index_of(app), &SwatchKey::Group(name.into()));
+    let items = row_items(app, &index_of(app), &selected(app), &SwatchKey::Group(name.into()));
     items.iter().filter_map(|e| e.value().filter(|id| GROUP_ITEMS.contains(&id.as_str())).map(|id| (id.clone(), e.is_enabled()))).collect()
 }
 
@@ -104,6 +104,31 @@ fn add_to_library_keeps_a_color_group_as_a_color_theme() {
     assert_eq!((doc(&app), undo_steps(&app)), (before, undo));
 }
 
+/// Open Swatch Color Groups as Folders in the panel menu turns the preference on and off, and its check mark follows
+/// the preference. The document is not edited.
+#[test]
+fn the_panel_menu_turns_color_group_folders_on_and_off() {
+    const ROW: &str = "ui.swatches.groupFolders";
+    let checked = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        actions::menu_states(app, &mut states);
+        states.get(&CommandRef::new(ROW)).and_then(CommandState::is_checked)
+    };
+    let mut app = app();
+    let rows = actions::menu_rows(&app);
+    let listed = |row: &craft::ui::menu::PanelRow| matches!(row, craft::ui::menu::PanelRow::Command(command) if command.id == ROW);
+    assert!(rows.iter().any(listed), "the panel menu has the row");
+    let undo = undo_steps(&app);
+    for on in [true, false] {
+        assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(!on), !on));
+        actions::run(&mut app, ROW, &json!({})).expect("the panel's row").unwrap();
+        assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(on), on));
+        assert!(app.take_prefs_changed(), "{on}: the host saves the preference now");
+        assert_eq!(app.ui.engine_prefs["swatchGroupFolders"], json!(on));
+    }
+    assert_eq!(undo_steps(&app), undo);
+}
+
 /// The items are rebuilt each pass, so a group removed while its menu is open disables them, and a swatch's items
 /// do nothing on a group row.
 #[test]
@@ -176,4 +201,85 @@ fn a_swatch_deleted_while_its_menu_is_open_disables_actions() {
     let items = enabled(&app, "Red");
     assert_eq!(items.len(), ITEMS.len());
     assert!(items.iter().all(|(_, on)| !*on), "{items:?}");
+}
+
+#[test]
+fn make_gradient_from_selected_swatches_and_color_group() {
+    use vectorcraft_color::Paint;
+    let mut app = app();
+    let has_make_gradient = |app: &VectorcraftApp, key: &SwatchKey| {
+        row_items(app, &index_of(app), &selected(app), key).iter().any(|e| e.value().map(String::as_str) == Some("makeGradient"))
+    };
+
+    // One selected swatch does not offer Make Gradient.
+    select_rows(&mut app, &["Red"]);
+    assert!(!has_make_gradient(&app, &key_of(&app, "Red")));
+
+    // Two selected solid swatches offer Make Gradient on a selected row, not on an unselected row.
+    select_rows(&mut app, &["Red", "Black"]);
+    assert!(has_make_gradient(&app, &key_of(&app, "Red")));
+    assert!(has_make_gradient(&app, &key_of(&app, "Black")));
+    assert!(!has_make_gradient(&app, &key_of(&app, "White")));
+
+    let undo = undo_steps(&app);
+    menu(&mut app, "Black", "makeGradient");
+    assert_eq!(undo_steps(&app), undo + 1);
+    let toasts = app.session.take_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].message, "Gradient added to the Swatches");
+    assert_eq!(toasts[0].level, vectorcraft_engine::cmd::toast::Level::Success);
+    let d = doc(&app);
+    let sw = d.swatch("New Gradient Swatch 1").expect("gradient swatch created");
+    let Paint::Gradient(gp) = &sw.paint else { panic!("expected gradient paint, got {:?}", sw.paint) };
+    assert_eq!(gp.gradient.stops.len(), 2);
+    assert_eq!(gp.gradient.stops[0].color, d.swatch("Red").unwrap().paint.color().unwrap());
+    assert_eq!(gp.gradient.stops[1].color, d.swatch("Black").unwrap().paint.color().unwrap());
+    drop(d);
+
+    // A color group with 2+ solid swatches offers Make Gradient and uses its swatches in order.
+    let group_key = SwatchKey::Group("Brights".into());
+    assert!(has_make_gradient(&app, &group_key));
+    let group_names: Vec<String> =
+        doc(&app).swatch_groups.iter().find(|g| g.name == "Brights").unwrap().swatches.iter().map(|w| w.name.clone()).collect();
+    assert!(group_names.len() >= 2);
+    menu_command(&mut app, &group_key, "makeGradient");
+    let d2 = doc(&app);
+    let sw2 = d2.swatch("New Gradient Swatch 2").expect("group gradient swatch created");
+    let Paint::Gradient(gp2) = &sw2.paint else { panic!("expected gradient paint, got {:?}", sw2.paint) };
+    assert_eq!(gp2.gradient.stops.len(), group_names.len());
+    for (stop, name) in gp2.gradient.stops.iter().zip(&group_names) {
+        assert_eq!(stop.color, d2.swatch(name).unwrap().paint.color().unwrap(), "stop order mismatch for {name}");
+    }
+    drop(d2);
+
+    // Selecting a color group alongside a swatch expands the group (deduped) in both menus.
+    let bright_first = group_names[0].clone();
+    select_rows(&mut app, &["Brights", "Black", &bright_first]);
+    assert!(has_make_gradient(&app, &key_of(&app, "Black")));
+    let mut states = craft::ui::runtime::commands::CommandStates::new();
+    actions::menu_states(&app, &mut states);
+    let make_ref = craft::keymap::CommandRef::new("ui.swatches.makeGradient");
+    assert!(states.get(&make_ref).is_some_and(|s| s.is_enabled()));
+    assert!(actions::menu_rows(&app).iter().any(|r| matches!(r, craft::ui::menu::PanelRow::Command(c) if c.id == "ui.swatches.makeGradient")));
+    let _ = app.session.take_toasts();
+    actions::run(&mut app, "ui.swatches.makeGradient", &json!({})).unwrap().unwrap();
+    let toasts2 = app.session.take_toasts();
+    assert_eq!(toasts2.len(), 1);
+    assert_eq!(toasts2[0].message, "Gradient added to the Swatches");
+    let d3 = doc(&app);
+    let sw3 = d3.swatch("New Gradient Swatch 3").expect("panel menu gradient swatch created");
+    let Paint::Gradient(gp3) = &sw3.paint else { panic!("expected gradient paint, got {:?}", sw3.paint) };
+    let mut expected_mixed = group_names.clone();
+    expected_mixed.push("Black".into());
+    assert_eq!(gp3.gradient.stops.len(), expected_mixed.len());
+    for (stop, name) in gp3.gradient.stops.iter().zip(&expected_mixed) {
+        assert_eq!(stop.color, d3.swatch(name).unwrap().paint.color().unwrap(), "mixed stop order mismatch for {name}");
+    }
+    drop(d3);
+
+    // A single selected swatch disables the panel menu's Make Gradient row.
+    select_rows(&mut app, &["Red"]);
+    let mut single_states = craft::ui::runtime::commands::CommandStates::new();
+    actions::menu_states(&app, &mut single_states);
+    assert!(single_states.get(&make_ref).is_some_and(|s| !s.is_enabled()));
 }

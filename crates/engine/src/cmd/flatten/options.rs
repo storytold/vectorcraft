@@ -1,25 +1,26 @@
 use std::collections::{HashMap, HashSet};
 
+use vectorcraft_doc::Selection;
 use vectorcraft_doc::appearance::AppearanceItem;
+use vectorcraft_doc::brush_room;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
 use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
-use super::super::textwrap_results::drop_costly_wraps;
+use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, with_dropped};
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    LeftArt, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    Applied, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, hidden_keys_draw, needs_selected_repeat_placement,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
-use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
-    BTreeSet, Color, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad,
-    effects, json, str_param,
+    BTreeSet, Color, ColorMode, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session,
+    Value, bad, effects, json, str_param,
 };
 use crate::cmd::switch_or;
 
@@ -121,6 +122,28 @@ pub struct FlattenOptions {
     /// writes over white count as transparency where other art is under them. Not a preset option.
     #[serde(skip)]
     pub over_white: Option<OverWhite>,
+    /// Rasterized areas of a CMYK document hold its ink amounts, opaque and clipped to the pixels
+    /// their art covers, unless [`Self::preserve_alpha`] is on: for print and EPS, which put them on
+    /// the plates. Not a preset option.
+    #[serde(skip)]
+    pub ink_images: bool,
+    /// The file holds no spot plates in its images (PostScript Level 2, or a PDF whose colors are
+    /// RGB), so rasterized areas are in process inks alone. Not a preset option.
+    #[serde(skip)]
+    pub process_images: bool,
+    /// The file's colors are RGB, which don't mix with a spot ink on its plates (a PDF whose colors
+    /// are converted to RGB), so areas that mix a spot ink with process inks are in process inks
+    /// alone. Not a preset option.
+    #[serde(skip)]
+    pub process_mixes: bool,
+    /// The output discards the overprints that [`Self::preserve_overprints`] would keep, which is
+    /// off then: art in spot inks stays in them all the same. Not a preset option.
+    #[serde(skip)]
+    pub discards_overprints: bool,
+    /// The output puts every spot ink on the process plates (Convert All Spot Colors to Process).
+    /// Not a preset option.
+    #[serde(skip)]
+    pub converts_spots: bool,
     /// The file writes a colorized image in its colorize paint (EPS), so a colorize paint by
     /// itself doesn't count as transparency. Not a preset option.
     #[serde(skip)]
@@ -152,6 +175,11 @@ pub struct FlattenOptions {
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The document is a plate of PostScript separations: every color is the gray of one ink's
+    /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
+    /// have none, and flat colors stay grays. Not a preset option.
+    #[serde(skip)]
+    pub plate: bool,
 }
 
 impl Default for FlattenOptions {
@@ -200,12 +228,18 @@ impl FlattenOptions {
             preserve_overprints: true,
             no_transparency: None,
             over_white: None,
+            ink_images: false,
+            process_images: false,
+            process_mixes: false,
+            discards_overprints: false,
+            converts_spots: false,
             keeps_colorize: false,
             overprinting_colorize: HashMap::new(),
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
             in_layers: false,
+            plate: false,
         }
     }
 
@@ -265,9 +299,11 @@ impl FlattenOptions {
 
     /// Whether `n`, art of `d`, shows transparency these options flatten
     /// ([`Node::shows_transparency`], colorized images as [`Self::counts_colorize`] says, but for
-    /// [`Self::overprinting_colorize`]).
+    /// [`Self::overprinting_colorize`]), or a blend in it can draw some from its hidden keys
+    /// ([`hidden_keys_draw`]).
     pub(crate) fn shows_transparency(&self, d: &Document, n: &Node) -> bool {
-        n.shows_transparency_with(&|c| self.counts_colorize(d, c) && !self.is_overprinting_colorize(c))
+        let colorize = |c: &Node| self.counts_colorize(d, c) && !self.is_overprinting_colorize(c);
+        n.shows_transparency_with(&colorize) || hidden_keys_draw(n, &|key| key.shows_transparency_with(&colorize))
     }
 
     /// Whether `n` is one of [`Self::overprinting_colorize`]: the same id showing the same image
@@ -377,9 +413,15 @@ impl FlattenOptions {
         !self.keeps_colorize || !solid || blob.is_some_and(|b| b.gray_source().is_none())
     }
 
-    /// `n` shows an image whose see-through pixels count as transparency.
+    /// `n` shows an image whose see-through pixels count as transparency, also in the steps that a
+    /// blend in it can draw from its hidden keys ([`hidden_keys_draw`]).
     pub(crate) fn draws_see_through_image(&self, n: &Node) -> bool {
-        self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys)) || self.over_white.as_ref().is_some_and(|w| w.drawn_by(n))
+        let (keys, over_white) = (self.no_transparency.as_ref(), self.over_white.as_ref());
+        if keys.is_none_or(BTreeSet::is_empty) && over_white.is_none_or(|w| w.keys.is_empty()) {
+            return false;
+        }
+        let draws = |n: &Node| keys.is_some_and(|keys| draws_image(n, keys)) || over_white.is_some_and(|w| w.drawn_by(n));
+        draws(n) || hidden_keys_draw(n, &draws)
     }
 
     /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).
@@ -396,6 +438,20 @@ impl FlattenOptions {
     /// transparency, with Clip Complex Regions on.
     pub(super) fn clips_opaque_images(&self) -> bool {
         self.no_transparency.is_some() && self.clip_complex_regions && !self.preserve_alpha
+    }
+
+    /// Whether the images of rasterized areas of `d` are opaque and hold its ink amounts
+    /// ([`Self::ink_images`]). One that keeps its alpha can lie over other art, which the file's
+    /// writer warns of.
+    pub(super) fn makes_ink_images(&self, d: &Document) -> bool {
+        self.ink_images && d.color_mode == ColorMode::Cmyk && !self.preserve_alpha
+    }
+
+    /// Whether art in spot inks stays in them where it is composited: with Preserve Overprints,
+    /// whether or not the output discards those, but for one plate, which has a single ink, and for
+    /// output that converts every spot ink.
+    pub(super) fn keeps_spots(&self) -> bool {
+        (self.preserve_overprints || self.discards_overprints) && !self.converts_spots && !self.plate
     }
 
     /// Whether a group that splits into `regions` atomic regions is rasterized whole.
@@ -437,8 +493,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let revision = st.revision;
     let current = st.current_layer().and_then(|id| st.doc.ancestry(id)).unwrap_or_default();
-    let mut left = LeftArt::default();
-    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut left))?;
+    let mut applied = Applied::default();
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut applied))?;
     // A current sublayer that went into the flat art leaves the layer around it current.
     let st = s.doc_mut()?;
     if !current.is_empty() && st.current_layer().is_none() {
@@ -452,9 +508,10 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warningDetails");
     }
     // A placed document whose file can't be read stays linked, also when nothing else changes.
-    if let Some(warning) = unread_warning(left.unread) {
+    let noted = applied.file_warnings();
+    if !noted.is_empty() {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
-        details.push(json!(warning));
+        details.extend(noted.into_iter().map(Value::from));
         out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
         out["warningDetails"] = json!(details);
     }
@@ -490,9 +547,9 @@ fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
     false
 }
 
-/// Plan and apply the flattening using the current trimming setting. `left` takes what the outline
-/// options leave as it is.
-fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, left: &mut LeftArt) -> Result<Value> {
+/// Plan and apply the flattening using the current trimming setting. `applied` takes what is left to
+/// report ([`Applied`]).
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
@@ -507,7 +564,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let left_out = rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
@@ -517,13 +574,16 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let mut warnings = drawn.into_iter().flatten().map(str::to_owned).collect::<Vec<_>>();
         // The objects that are not flattened keep their effects.
         if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(|n| can_hold_group_effects(d, n))) {
-            rasterfx::note_group_effects(effects_left_out, &mut warnings);
+            rasterfx::note_left_out(left_out, &mut warnings);
+        }
+        if planned.mixes_spots(None) {
+            warnings.push(super::SPOTS_IN_PROCESS.into());
         }
         warnings
     };
     let mut warnings = planned.as_ref().map_or_else(Vec::new, |planned| planning_warnings(&src, planned));
     // For a plan that changes nothing; applying one counts what the opened files leave.
-    left.unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
+    applied.unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if let Some(p) = planned.as_ref().filter(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         // The clip groups of clipping layers are in `src` alone.
@@ -532,14 +592,14 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
-    let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
+    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
         group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(mut planned) = planned {
             group_flattened_layers(d, &mut planned, &o)?;
-            apply(d, sel, planned, &o, placed, left)?
+            apply(d, sel, planned, &o, placed, applied)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -548,7 +608,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, left)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, applied)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();
@@ -563,12 +623,15 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             }
             (ids, vector, rasterized, linked)
         };
+        rasterfx::refuse_without_inks(failed)?;
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
-        drop_costly_wraps(&before, d, &out.0);
+        applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
         Ok(out)
-    })?;
+    };
+    let ((ids, vector, rasterized, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Flatten Transparency", flatten))?;
+    applied.wrap_dropped |= wrap_dropped;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {
         crate::cmd::patterncmds::report_linked_sampled_symbols(&mut out, &linked);
@@ -577,6 +640,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         }
     }
     warnings.extend(crate::cmd::bristle_strokes::warning(&src).map(str::to_owned));
+    warnings.extend(applied.wrap_dropped.then(|| WRAPS_DROPPED.to_owned()));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
@@ -668,17 +732,18 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them (`16 × max(width, 1) + 8`, as the renderer culls a brushed path), and for
+    /// paint past them ([`brush_room::room`], as the renderer culls a brushed path), and for
     /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
     /// draws it, geometry effects included.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
+        let tip = brush_room::tip(n);
         let brush_pad = n
             .appearance
             .items
             .iter()
             .filter(|i| i.visible())
             .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.brush_weight().max(1.0) + 8.0),
+                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(brush_room::room(s.brush_weight(), tip)),
                 _ => None,
             })
             .fold(0.0_f64, f64::max);

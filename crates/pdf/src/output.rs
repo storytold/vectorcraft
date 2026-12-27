@@ -53,6 +53,7 @@ use krilla::image::ImageColorspace;
 use sha2::{Digest, Sha256};
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, Intent, Model, ProfileKind, ProofLut};
+use vectorcraft_doc::cmyk::{Inks, TooLarge};
 use vectorcraft_doc::{ColorMode, Document};
 
 use crate::patch::{Patch, Xref};
@@ -245,14 +246,14 @@ impl Default for ColorOut {
     }
 }
 
-/// The colour settings `doc`'s colours are in: the active ones, with the profiles assigned to the
+/// The colour settings `doc`'s colours are in: the working ones, with the profiles assigned to the
 /// document (Edit › Assign Profile) as its RGB and CMYK spaces. The document keeps them when it
 /// is saved and opened again, while the working spaces are the app's (a new session starts with
 /// the defaults), so the two can differ. An assigned profile that isn't available leaves its
 /// working space, with a warning in the second value.
 pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
-    let active = cms::active();
-    let mut settings = active.settings().clone();
+    let working = cms::working();
+    let mut settings = working.settings().clone();
     let mut notes = vec![];
     let assigned = [(&doc.color_profiles.rgb, ProfileKind::Rgb, "RGB"), (&doc.color_profiles.cmyk, ProfileKind::Cmyk, "CMYK")];
     for (name, kind, label) in assigned {
@@ -265,14 +266,14 @@ pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
             )),
         }
     }
-    if settings == *active.settings() {
-        return (active, notes);
+    if settings == *working.settings() {
+        return (working, notes);
     }
     match Cms::new(&settings) {
         Ok(own) => (Arc::new(own), notes),
         Err(e) => {
             notes.push(format!("the document's colour profiles can't be used ({e}): its colours are written in the working spaces"));
-            (active, notes)
+            (working, notes)
         }
     }
 }
@@ -324,6 +325,12 @@ fn destination(set: &PdfSettings, mode: ColorMode, source: &Cms) -> Result<Optio
 /// intent), or when the destination can't be used.
 pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
     ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
+}
+
+/// Whether `set` writes the images of `doc` with their spot plates: with process inks, so not when
+/// colors are converted to RGB, nor in a PDF/A file.
+pub fn keeps_spot_plates(doc: &Document, set: &PdfSettings) -> bool {
+    set.standard != Standard::PdfA2b && ColorOut::new(doc, set).is_ok_and(|o| o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk))
 }
 
 /// The colour profiles the settings checks ask about: the app's colour settings in effect and the
@@ -495,8 +502,13 @@ impl ColorOut {
     pub(crate) fn cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
         match &self.dest {
             Some(d) if d.model == Model::Cmyk => d.cms.to_cmyk(&d.convert(&self.source, c, intent), intent),
-            _ => self.source.to_cmyk(c, intent),
+            _ => self.source_cmyk(c, intent),
         }
+    }
+
+    /// Ink values in the document's CMYK space, before any Output conversion.
+    pub(crate) fn source_cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
+        self.source.to_cmyk(c, intent)
     }
 
     /// The color a spot ink of color `c` has as its RGB alternate: `c` as a plain fill is written.
@@ -670,6 +682,14 @@ impl ColorOut {
         }
     }
 
+    /// Apply the usual CMYK source-profile inclusion rule to a mixed PSD base image.
+    pub(crate) fn psd_cmyk_tag<'a>(&self, icc: Option<&'a [u8]>) -> Option<&'a [u8]> {
+        match self.cmyk_tag(icc.filter(|icc| vectorcraft_doc::cmyk::valid_icc(icc, *b"CMYK"))) {
+            crate::images::CmykTag::Profile(icc) => Some(icc),
+            _ => None,
+        }
+    }
+
     /// Whether an image's CMYK profile `icc` is that of the output intent, `intent`. Comparing reads
     /// both profiles, so images that share a profile share the answer.
     fn in_intent_press(&self, icc: &[u8], intent: &[u8]) -> bool {
@@ -689,6 +709,39 @@ impl ColorOut {
         } else {
             SourceProfiles::Keep
         }
+    }
+
+    /// The document context used for swatches and untagged CMYK pixels.
+    pub(crate) fn source(&self) -> &Cms {
+        &self.source
+    }
+
+    /// The mixed PSD samples use the image profile before the requested output conversion.
+    pub(crate) fn psd_cmyk_pixels(&self, source: &Cms, icc: &[u8]) -> Option<Arc<CmykPixels>> {
+        let d = self.dest.as_ref()?;
+        let cmyk = d.model == Model::Cmyk;
+        if cmyk {
+            if d.cms.has_cmyk_icc(icc) {
+                return None;
+            }
+            if d.keep {
+                return self.profile_cmyk_pixels(d, icc).ok().flatten();
+            }
+        }
+        let rgb_destination = (!cmyk).then(|| d.cms.with_cmyk_icc(icc).ok()).flatten();
+        let lut = CmykLut::build(|inks @ [c, m, y, k]| {
+            if let Some(space) = &rgb_destination {
+                let rgb = space.cmyk_to_rgb(inks, self.intent);
+                let [r, g, b] = if self.srgb_note.is_some() { space.rgb_to_srgb(rgb) } else { rgb };
+                [r, g, b, 0.0]
+            } else if cmyk {
+                source.inks_in(&d.cms, &Color::cmyk(c, m, y, k), self.intent)
+            } else {
+                let [r, g, b] = d.cms.srgb_to_rgb(source.cmyk_to_srgb(inks, self.intent == Intent::AbsoluteColorimetric));
+                [r, g, b, 0.0]
+            }
+        });
+        Some(Arc::new(CmykPixels { lut, cmyk }))
     }
 
     /// The destination, when it converts every CMYK image: not a CMYK one that keeps their numbers.
@@ -1039,7 +1092,7 @@ impl CmykPixels {
 }
 
 /// Ink amounts separated again in the CMYK space of `cms`, from their appearance in it.
-fn separated_again(cms: &Cms, intent: Intent) -> CmykPixels {
+pub(crate) fn separated_again(cms: &Cms, intent: Intent) -> CmykPixels {
     let lut = CmykLut::build(|[c, m, y, k]| cms.lab_to_cmyk(cms.lab(&Color::Cmyk { c, m, y, k }), intent));
     CmykPixels { lut, cmyk: true }
 }
@@ -1074,9 +1127,9 @@ fn from_own_profile(
     }
 }
 
-/// The ink amounts that a separations job prints CMYK images in: those the images hold, converted
-/// from another CMYK profile that an image carries, and without Preserve CMYK Numbers separated
-/// again as a CMYK color is.
+/// The ink amounts that a separations job or a PostScript file writes CMYK images in: those the
+/// images hold, converted from another CMYK profile that an image carries, and without Preserve
+/// CMYK Numbers separated again as a CMYK color is.
 pub struct CmykImages {
     cms: Arc<Cms>,
     intent: Intent,
@@ -1095,13 +1148,20 @@ impl CmykImages {
     /// The inks that `blob` prints in, and the warning ([`CMYK_PROFILE_UNUSED`]) when it holds a
     /// profile that can't be used, which keeps its amounts. So does an image that holds the plates
     /// of its file. `None` for an image that holds no ink amounts or whose amounts can't be read
-    /// ([`vectorcraft_doc::ImageBlob::cmyk`]), and for one with transparency.
-    pub fn read(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<(vectorcraft_doc::cmyk::Inks, Option<&'static str>)> {
+    /// ([`vectorcraft_doc::ImageBlob::try_cmyk`]), and for one with transparency; an error when
+    /// there isn't enough memory for the amounts.
+    pub fn read(&self, blob: &vectorcraft_doc::ImageBlob) -> Result<Option<(Inks, Option<&'static str>)>, TooLarge> {
         // A TIFF can name its alpha after other extra samples, which `is_cmyk` doesn't look at.
-        if !blob.is_cmyk() || !matches!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes), Ok(None)) {
-            return None;
+        if !blob.is_cmyk() {
+            return Ok(None);
         }
-        let mut inks = blob.cmyk()?;
+        match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes) {
+            Ok(None) => {}
+            // Its RGB pixels need the memory too.
+            Err(TooLarge::MESSAGE) => return Err(TooLarge),
+            Ok(Some(_)) | Err(_) => return Ok(None),
+        }
+        let Some(mut inks) = blob.try_cmyk()? else { return Ok(None) };
         let own = match crate::images::cmyk_icc(blob) {
             Some(icc) => from_own_profile(&self.own, &self.cms, &self.cms, &icc, self.intent),
             None if crate::images::declares_icc(blob) => Err(CMYK_PROFILE_UNUSED),
@@ -1115,7 +1175,7 @@ impl CmykImages {
         if let Some(pixels) = pixels {
             (inks.data, _) = pixels.convert(&inks.data);
         }
-        Some((inks, own.err()))
+        Ok(Some((inks, own.err())))
     }
 }
 

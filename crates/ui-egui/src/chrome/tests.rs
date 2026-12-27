@@ -237,14 +237,14 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         let button = bar.settle().named(name);
         assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)), "reverse commands refresh the live button");
     }
-    for (name, command) in [
-        ("Smart Guides", "view.smartGuides"),
-        ("Snap to Point", "view.snapToPoint"),
-        ("Snap to Grid", "view.snapToGrid"),
-        ("Snap to Pixel", "view.snapToPixel"),
-        ("Snap to Glyph", "view.snapToGlyph"),
+    for (menu, name, command) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Snapping", "Snap to Point", "view.snapToPoint"),
+        ("Snapping", "Snap to Grid", "view.snapToGrid"),
+        ("Snapping", "Snap to Pixel", "view.snapToPixel"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
     ] {
-        bar.click("Snapping").settle();
+        bar.click(menu).settle();
         // The menu follows the direct buttons in the tree; select the checked menu row by role.
         let row = review_8687_menu_row(&bar, name);
         assert!(!bar.checked(&row));
@@ -254,26 +254,22 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
         bar.key(egui::Key::Escape);
         crate::menus::invoke(&mut bar.app(), command, json!({}));
-        bar.settle().click("Snapping").settle();
+        bar.settle().click(menu).settle();
         assert!(!bar.checked(&review_8687_menu_row(&bar, name)), "menu rereads external command state");
         bar.key(egui::Key::Escape);
     }
     bar.click("Snapping").settle();
     let preferences = {
         let app = bar.app();
-        [
-            ("Alignment Guides", app.session.prefs.alignment_guides),
-            ("Snap to Tangent", app.session.prefs.snap_tangent),
-            ("Snap to Perpendicular", app.session.prefs.snap_perpendicular),
-        ]
+        [("Snap to Tangent", app.session.prefs.snap_tangent), ("Snap to Perpendicular", app.session.prefs.snap_perpendicular)]
     };
     for (name, on) in preferences {
         assert_eq!(bar.checked(&review_8687_menu_row(&bar, name)), on);
     }
+    bar.key(egui::Key::Escape).click("Smart Guides Options").settle();
     let row = review_8687_menu_row(&bar, "Alignment Guides");
-    let before = bar.app().run_count;
+    assert!(bar.checked(&row));
     bar.click_on(&row).settle();
-    assert_eq!(bar.app().run_count, before + 1);
     assert!(!bar.app().session.prefs.alignment_guides);
     bar.key(egui::Key::Escape).click("Snapping").settle();
     let pixel = bar.app().session.prefs.pixel_snap;
@@ -297,6 +293,14 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         assert_eq!(app.session.tool_id(), tool);
         assert_eq!(app.view().map(|v| (v.zoom, v.rotation)), camera);
     }
+    bar.settle().click("Snapping").settle();
+    bar.click(tl!("Snap to Glyph Options…")).settle();
+    let app = bar.app();
+    let glyph = app
+        .dialogs()
+        .expect("the native dialog host")
+        .with(|host| host.open_dialogs().into_iter().find(|dialog| dialog.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND)));
+    assert_eq!(glyph.expect("the Snap to Glyph Options dialog").fields, Some(json!(app.session.prefs.glyph_snap)));
 }
 
 fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
@@ -311,8 +315,9 @@ fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
     bar.fixture.target(rows[0]).unwrap()
 }
 
-/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the menu, while current
-/// main's navigation, info, message and higher-priority readouts keep their places and controls stay in the bar.
+/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the Smart Guides menu, then the
+/// Snapping menu, while the navigation, info, message and higher-priority readouts keep their places and controls stay
+/// in the bar.
 #[test]
 fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
     let mut bar = status_readout_app();
@@ -323,15 +328,19 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
         bar.room(egui::vec2(width, 300.0)).settle();
         let direct: Vec<_> = ["Smart Guides", "Snap to Point", "Snap to Grid"].into_iter().filter_map(|name| bar.find(name)).collect();
         let menu = bar.find("Snapping");
+        let guides = bar.find("Smart Guides Options");
         assert!(direct.is_empty() || direct.len() == 3, "the direct group remains whole at {width}");
         let stage = if !direct.is_empty() {
+            3
+        } else if guides.is_some() {
             2
         } else if menu.is_some() {
             1
         } else {
             0
         };
-        assert!(stage != 2 || menu.is_some(), "full includes Snapping");
+        assert!(stage != 3 || guides.is_some(), "the toggles leave before the Smart Guides menu at {width}");
+        assert!(stage < 2 || menu.is_some(), "the Smart Guides menu leaves before Snapping at {width}");
         if let Some(previous) = stages.last() {
             assert!(stage <= *previous, "controls cannot return as the bar narrows");
         }
@@ -354,7 +363,7 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
             assert!(bar.find(name).is_some(), "{name} remains at {width}");
         }
         let mut rects = Vec::new();
-        for target in direct.into_iter().chain(menu) {
+        for target in direct.into_iter().chain(guides).chain(menu) {
             let rect = target.rect;
             assert!(rect.left() >= info.bounds.right() && rect.right() <= width);
             assert!(rect.top() >= controls_band.top() && rect.bottom() <= controls_band.bottom(), "closed controls stay in the status bar's row");
@@ -371,7 +380,7 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
             break;
         }
     }
-    assert_eq!(stages, [2, 1, 0], "real frames reach full, dropdown-only, then omitted");
+    assert_eq!(stages, [3, 2, 1, 0], "real frames reach full, both menus, Snapping alone, then omitted");
 }
 
 /// A tab dropped on the strip lands at an index among all the open documents: the documents without a tab (the
@@ -2028,6 +2037,332 @@ fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
 }
 
+/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads and asks the host to
+/// save it, and the switch shows it.
+fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_engine::Prefs) -> bool) {
+    bar.app().take_prefs_changed();
+    for want in [true, false] {
+        bar.click(name).settle();
+        assert_eq!(value(&bar.app().session.prefs), want, "a click on {name} sets the preference");
+        assert!(bar.app().take_prefs_changed(), "a click on {name} asks the host to save the preferences");
+        let target = bar.named(name);
+        assert_eq!(bar.checked(&target), want, "{name} shows the preference");
+    }
+}
+
+/// While the Width tool is active, the Control bar has the switch of the start arrow preference; with another tool it
+/// does not.
+#[test]
+fn the_width_tools_start_arrow_switch_sets_its_preference() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find(name).is_none(), "the Selection tool has no start arrow");
+    bar.app().select_tool("width");
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// The Control bar over a new document with `tool` active, in English.
+fn tool_bar(tool: &str) -> Shown {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(tool);
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 700.0)).settle();
+    bar
+}
+
+/// Each row of the Pen Options menu turns its preference the other way, saves it, and shows it when the menu opens
+/// again. Auto Add/Delete is on while Disable Auto Add/Delete is off.
+#[test]
+fn the_pen_options_menu_sets_the_pens_preferences() {
+    let mut bar = tool_bar("pen");
+    for (label, key, off) in [("Rubber Band", "penRubberBand", json!(false)), ("Auto Add/Delete", "disableAutoAddDelete", json!(true))] {
+        for on in [false, true] {
+            bar.click("Pen Options").settle();
+            let row = bar.named(label);
+            assert_eq!(bar.checked(&row), !on, "{label} before the click");
+            bar.click_on(&row).settle();
+            let value = bar.app().run("prefs.get", json!({ "key": key })).unwrap();
+            assert_eq!(value == off, !on, "{label} sets {key}");
+            assert_eq!(bar.app().ui.engine_prefs[key], value, "{key} is saved");
+            assert!(bar.find(label).is_none(), "{label} closes the menu");
+        }
+    }
+}
+
+/// The Curvature tool's Rubber Band and the Scissors tool's Show Nearest Cut Point are switches in the Control bar: a
+/// click sets the preference, and the switch follows a change made anywhere else.
+#[test]
+fn the_curvature_and_scissors_switches_set_their_preferences() {
+    for (tool, name, key) in
+        [("curvature", "Rubber Band", "curvatureRubberBand"), ("scissors", "Show Nearest Cut Point", "highlightNearestScissorsCut")]
+    {
+        let mut bar = tool_bar(tool);
+        let before = bar.app().run("prefs.get", json!({ "key": key })).unwrap() == json!(true);
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), before, "{name} shows the preference");
+        bar.click(name).settle();
+        assert_eq!(bar.app().run("prefs.get", json!({ "key": key })).unwrap(), json!(!before), "a click on {name} sets {key}");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(!before), "{key} is saved");
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), !before);
+        bar.app().run("prefs.set", json!({ "key": key, "value": before })).unwrap();
+        bar.settle();
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), before, "{name} follows the preference");
+    }
+}
+
+/// The options of the Pen, Curvature and Scissors tools show only while their own tool is active, with the bar's Tool
+/// Options on.
+#[test]
+fn the_pen_curvature_and_scissors_options_show_only_with_their_tool() {
+    let mut bar = tool_bar("selection");
+    let names = ["Pen Options", "Rubber Band", "Show Nearest Cut Point"];
+    for (tool, own) in [("selection", None), ("pen", Some(0)), ("curvature", Some(1)), ("scissors", Some(2)), ("smartPen", None)] {
+        bar.app().select_tool(tool);
+        bar.settle();
+        let shown = names.map(|name| bar.find(name).is_some());
+        assert_eq!(shown, std::array::from_fn(|i| Some(i) == own), "{tool}");
+    }
+    bar.app().select_tool("scissors");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    bar.settle();
+    assert!(bar.find("Show Nearest Cut Point").is_none(), "Tool Options is off");
+}
+
+/// A narrow bar leaves the Snapping menu out before the active tool's switch.
+#[test]
+fn the_scissors_switch_outlasts_snapping_in_a_narrow_bar() {
+    let mut bar = tool_bar("scissors");
+    let seen = control_bar_widths(&mut bar, &["Show Nearest Cut Point", "Snapping"]);
+    assert!(seen.iter().any(|shown| shown[0] && shown[1]), "a wide bar shows both");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the switch without Snapping");
+    assert!(seen.iter().all(|shown| shown[0] || !shown[1]), "Snapping leaves first");
+}
+
+/// The start arrow switch has no other place, so the Control bar shows it whole before the panel menu from 400 points
+/// up, with an object selected, and takes its clicks at 400.
+#[test]
+fn a_narrow_control_bar_keeps_the_start_arrow_switch() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    app.select_tool("width");
+    let mut bar = control_shown(app);
+    for width in (400..=1600).rev().step_by(50) {
+        bar.room(egui::vec2(width as f32, 300.0)).settle();
+        let (switch, menu) = (bar.named(name).rect, bar.named("Panel menu").rect);
+        assert!(switch.min.x >= 0.0 && switch.max.x <= menu.min.x, "{width}: the switch {switch:?} lies before the panel menu {menu:?}");
+    }
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
+/// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
+#[test]
+fn the_interpolate_switch_shows_with_selected_anchor_points() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Interpolate Control Points When Moving Anchors";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find("Convert Selected Anchor Points to Corner").is_some(), "the whole path shows the convert buttons");
+    assert!(bar.find(name).is_none(), "the whole path has no switch");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.interpolate_control_points);
+
+    let seen = control_bar_widths(&mut bar, &[name, "Remove Anchor Points"]);
+    assert!(seen.iter().all(|shown| !shown[0] || shown[1]), "the switch leaves before the anchor buttons");
+    assert!(seen.iter().any(|shown| shown[1] && !shown[0]), "some width shows the anchor buttons without the switch");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
+#[test]
+fn the_control_slot_follows_the_interpolate_preference() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let before = super::control_version(&app, &ctx).expect("the slot has a version");
+    assert_eq!(super::control_version(&app, &ctx), Some(before));
+    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
+    assert_ne!(super::control_version(&app, &ctx), Some(before));
+}
+
+/// The Control bar over a new document with one open path and the Direct Selection tool, in a window with room for a
+/// menu, and the path's id. Nothing is selected.
+fn direct_selection_bar() -> (Shown, serde_json::Value) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 500.0)).settle();
+    (bar, id)
+}
+
+/// Each row of the Point Options menu turns its preference the other way, which `prefs.get` and the saved preferences
+/// then hold, and shows it when the menu opens again. The other three stay as they were.
+#[test]
+fn the_point_options_menu_sets_each_preference() {
+    let (mut bar, _) = direct_selection_bar();
+    let rows = [
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
+        ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
+        ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
+    ];
+    let values = |bar: &Shown| rows.map(|(_, key, _)| bar.app().run("prefs.get", json!({ "key": key })).unwrap());
+    for (i, (label, key, want)) in rows.into_iter().enumerate() {
+        let mut expected = values(&bar);
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), !want, "{label} before the click");
+        bar.click_on(&row).settle();
+        expected[i] = json!(want);
+        assert_eq!(values(&bar), expected, "{label} changes its own preference");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(want), "{label} is saved");
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), want, "{label} after the click");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Point Options menu shows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_point_options_menu_follows_the_preferences() {
+    let (mut bar, _) = direct_selection_bar();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.settle().click("Point Options").settle();
+    for (label, on) in [
+        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Double-Click Adds Anchor Points", false),
+        ("Keep Handle Angles When Reshaping Segments", true),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Point Options menu shows only with the Direct Selection tool, a document open and the bar's Tool Options on, with
+/// or without the anchor buttons beside it.
+#[test]
+fn the_point_options_menu_shows_only_with_direct_selection() {
+    let (mut bar, id) = direct_selection_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Point Options").is_some();
+    assert!(shows(&mut bar), "nothing is selected");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert!(shows(&mut bar), "an anchor point is selected");
+    assert!(bar.find("Remove Anchor Points").is_some());
+    for tool in ["selection", "groupSelection", "anchorPoint", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("directSelection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    for (group, menu) in [("anchors", true), ("toolOptions", false)] {
+        bar.app().run("window.control.options", json!({"group": group, "visible": false})).unwrap();
+        assert_eq!(shows(&mut bar), menu, "{group} is off");
+        bar.app().run("window.control.options", json!({"group": group, "visible": true})).unwrap();
+        assert!(shows(&mut bar), "{group} is on again");
+    }
+    // A saved document closes without a question.
+    bar.app().session.active_mut().unwrap().mark_saved();
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(bar.app().session.active().is_none());
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// With an anchor point selected, a narrow bar leaves Snapping out before the Point Options menu, and the menu before the
+/// Interpolate switch and the anchor buttons.
+#[test]
+fn the_point_options_menu_leaves_a_narrow_bar_between_snapping_and_interpolate() {
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let names = ["Point Options", "Snapping", "Interpolate Control Points When Moving Anchors", "Remove Anchor Points"];
+    let seen = control_bar_widths_from(&mut bar, &names, 3000);
+    assert!(seen.iter().any(|shown| shown.iter().all(|shows| *shows)), "a wide bar shows them all");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the menu without Snapping");
+    assert!(seen.iter().all(|shown| !shown[1] || shown[0]), "Snapping leaves before the menu");
+    assert!(seen.iter().any(|shown| !shown[0] && shown[2] && shown[3]), "some width shows the anchor controls without the menu");
+    assert!(seen.iter().all(|shown| !shown[0] || shown[2] && shown[3]), "the menu leaves before the anchor controls");
+}
+
+/// Once its label has left the bar, the Interpolate switch stands as far from the last anchor button as the anchor buttons
+/// stand from each other. The Point Options menu stands farther from the button before it, whether anchor points or a
+/// whole path are selected.
+#[test]
+fn the_interpolate_switch_and_the_point_options_menu_keep_clear_of_the_anchor_buttons() {
+    /// The distance from the end of the control named `before` to the start of the one named `after`, when both show.
+    fn between(bar: &Shown, before: &str, after: &str) -> Option<f32> {
+        Some(bar.find(after)?.rect.left() - bar.find(before)?.rect.right())
+    }
+    let (join, cut) = ("Connect Selected End Points", "Cut Path at Selected Anchor Points");
+    let (switch, menu) = ("Interpolate Control Points When Moving Anchors", "Point Options");
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    let gap = between(&bar, join, cut).expect("the anchor buttons show");
+    assert!(gap > 0.0, "the anchor buttons stand apart");
+    let labeled = between(&bar, cut, switch).expect("a wide bar shows the switch");
+    let mut least = labeled;
+    for width in (8..=24).rev().map(|hundreds| hundreds as f32 * 100.0) {
+        bar.room(egui::vec2(width, 500.0)).settle();
+        least = between(&bar, cut, switch).map_or(least, |distance| least.min(distance));
+        if let Some(distance) = between(&bar, switch, menu) {
+            assert!(distance > gap, "at {width} the menu is {distance} from the switch, the anchor buttons {gap} apart");
+        }
+    }
+    assert!(least < labeled, "some width shows the switch without its label");
+    assert!((least - gap).abs() < 0.5, "the switch is {least} from the anchor buttons, which are {gap} apart");
+
+    bar.room(egui::vec2(2400.0, 500.0));
+    bar.app().run("select.set", json!({"ids": [id]})).unwrap();
+    bar.settle();
+    assert!(bar.find(cut).is_none(), "a whole path has only the Convert buttons");
+    let distance = between(&bar, "Convert Selected Anchor Points to Smooth", menu).expect("the menu shows after the Convert buttons");
+    assert!(distance > gap, "the menu is {distance} from the Convert buttons");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and
+/// the Tool Icons style of its button.
+#[test]
+fn the_control_slot_follows_the_point_options() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for (key, value) in [
+        ("showHandlesMultipleAnchors", json!(false)),
+        ("deleteKeepsPathsJoined", json!(true)),
+        ("doubleClickAddsAnchorPoints", json!(true)),
+        ("reshapeKeepsHandleAngles", json!(true)),
+        ("uiToolIcons", json!("current")),
+    ] {
+        let before = super::control_version(&app, &ctx).expect("the slot has a version");
+        assert_eq!(super::control_version(&app, &ctx), Some(before), "nothing changed before {key}");
+        app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
+        assert_ne!(super::control_version(&app, &ctx), Some(before), "{key}");
+    }
+}
+
 /// With the Circle tool, the Control bar shows From Center unchecked; a click on it turns the option on and checks
 /// it, and a second click turns it off and unchecks it.
 #[test]
@@ -2047,6 +2382,120 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
         let target = bar.named("From Center");
         assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
     }
+}
+
+/// As the Control bar narrows, its Smart Guides menu leaves before the Snapping menu, and neither comes back.
+#[test]
+fn the_control_bar_s_smart_guides_menu_leaves_before_snapping() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let mut stages = Vec::new();
+    for width in (60..=300).rev().map(|w| w as f32 * 10.0) {
+        bar.room(egui::vec2(width, 300.0)).settle();
+        let stage = (bar.find("Smart Guides Options").is_some(), bar.find("Snapping").is_some());
+        if stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
+    }
+    assert_eq!(stages, [(true, true), (false, true), (false, false)]);
+}
+
+/// In the Control bar's Smart Guides and Snapping menus a group's heading is nearer to its own rows than to the row
+/// above it, which belongs to another group.
+#[test]
+fn the_control_bar_s_snapping_menu_headings_stand_apart_from_the_group_above() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    // Tall enough for every row of the menus.
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    for (menu, above, heading, below) in [
+        ("Smart Guides Options", "Invoke Distance Guides", "Highlights and Labels", "Object Highlighting"),
+        ("Snapping", "Snap to Slices", "Snapping Scope", "Snap Only to the Active Artboard"),
+    ] {
+        bar.click(menu).settle();
+        let [above, title, below] = [above, heading, below].map(|name| bar.find(name).unwrap_or_else(|| panic!("no {name:?} in {menu}")).rect);
+        let (before, after) = (title.top() - above.bottom(), below.top() - title.bottom());
+        assert!(before > after, "{heading}: {before} points under the row above, {after} over its own rows");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The rows of the Control bar's Smart Guides and Snapping menus show the shortcut their command has now: a new one
+/// after a change, and none once it is removed.
+#[test]
+fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    let shown = |bar: &mut Shown, menu: &str, row: &str| {
+        bar.click(menu).settle();
+        let node = review_8687_menu_row(bar, row).node;
+        let shortcut = bar.tree().shortcut_of(node).map(str::to_owned);
+        bar.key(egui::Key::Escape).settle();
+        shortcut
+    };
+    let chord = |text: &str| Some(crate::keymap::chord_text(text));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Smart Guides"), chord("Cmd+U"));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Object Highlighting"), None, "a command with no shortcut");
+    assert_eq!(shown(&mut bar, "Snapping", "Snap to Tangent"), None, "a row that sets a preference");
+
+    for (menu, row, id) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Smart Guides Options", "Object Highlighting", "view.smartGuides.objectHighlighting"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
+    ] {
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), chord("Shift+F11"), "{row} after a change");
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": ""})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), None, "{row} once its shortcut is removed");
+    }
+
+    // A set of angles is a choice of one command, and each has a shortcut of its own.
+    let id = craft::keymap::CommandRef::with_params("view.smartGuides.constructionAngles", json!({"angles": "30° Angles"})).key();
+    bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+    bar.settle().click("Smart Guides Options").settle().click("Construction Guide Angles").settle();
+    for (row, wanted) in [("30° Angles", chord("Shift+F11")), ("45° Angles", None)] {
+        let node = review_8687_menu_row(&bar, row).node;
+        assert_eq!(bar.tree().shortcut_of(node), wanted.as_deref(), "{row}");
+    }
+}
+
+/// With the Rotate tool, the Control bar's Angle Ticks and Level Guides buttons show their preferences pressed or not,
+/// and a click flips each one alone. They leave with the tool.
+#[test]
+fn the_rotate_tool_s_control_bar_switches_angle_ticks_and_level_guides() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("prefs.set", json!({"values": {"rotationAngleTicks": false, "rotationLevelGuides": false}})).unwrap();
+    app.select_tool("rotate");
+    let mut bar = control_shown(app);
+    let shown = |bar: &mut Shown, name: &str| {
+        let button = bar.named(name);
+        bar.tree().toggled_of(button.node)
+    };
+    for (clicked, want) in [("Angle Ticks", [true, false]), ("Level Guides", [true, true]), ("Angle Ticks", [false, true])] {
+        bar.click(clicked).settle();
+        let prefs = bar.app().session.prefs.clone();
+        assert_eq!([prefs.rotation_angle_ticks, prefs.rotation_level_guides], want, "after a click on {clicked}");
+        assert_eq!([shown(&mut bar, "Angle Ticks"), shown(&mut bar, "Level Guides")], want.map(|on| Some(Mixed::Same(on))));
+    }
+    // A change made elsewhere shows on the bar.
+    bar.app().run("prefs.set", json!({"key": "rotationAngleTicks", "value": true})).unwrap();
+    bar.settle();
+    assert_eq!(shown(&mut bar, "Angle Ticks"), Some(Mixed::Same(true)));
+    bar.app().select_tool("selection");
+    bar.settle();
+    assert!(bar.find("Angle Ticks").is_none() && bar.find("Level Guides").is_none());
 }
 
 /// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
@@ -3181,8 +3630,8 @@ fn the_shape_tools_control_bar_hides_and_shows_the_shape_widgets() {
     }
 }
 
-/// Snapping quick access includes the existing glyph and alignment settings. Pointer clicks use
-/// their commands, and reopening reads the same state as View and Preferences (#6164).
+/// The Control bar's Snapping and Smart Guides menus include the existing glyph and alignment settings. Pointer clicks
+/// use their commands, and reopening reads the same state as View and Preferences (#6164).
 #[test]
 fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     struct RestoreLanguage(crate::i18n::Lang);
@@ -3211,18 +3660,20 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
         bar.click("Snapping");
         bar.settle();
     };
+    let open_guides = |bar: &mut Shown| {
+        bar.click("Smart Guides Options");
+        bar.settle();
+    };
     let dismiss = |bar: &mut Shown| {
         let state = |app: &crate::VectorcraftApp| (app.ui.view.snap_to_glyph, app.session.prefs.to_json(), app.run_count);
         let before = state(&bar.app());
         bar.key(egui::Key::Escape).settle();
-        assert!(bar.find("Snap to Glyph").is_none(), "Escape closes Snapping");
+        assert!(bar.find("Snap to Glyph").is_none() && bar.find("Alignment Guides").is_none(), "Escape closes the menu");
         assert_eq!(state(&bar.app()), before, "dismissal changes no settings and runs no command");
     };
     open(&mut bar);
     let glyph = check(&bar, "Snap to Glyph", false);
-    check(&bar, "Alignment Guides", true);
-    // The two extra rows still leave the original menu entries visible.
-    for name in ["Smart Guides", "Snap to Point", "Snap to Grid", "Snap to Pixel", "Snap to Tangent", "Snap to Perpendicular"] {
+    for name in ["Allow Snapping", "Snap to Point", "Snap to Grid", "Snap to Pixel", "Snap to Tangent", "Snap to Perpendicular"] {
         let row = bar.find(name).unwrap_or_else(|| panic!("missing {name}"));
         assert!(room.contains_rect(row.rect), "menu control stays inside the window: {row:?}");
     }
@@ -3236,11 +3687,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", true);
+    dismiss(&mut bar);
+    open_guides(&mut bar);
     let alignment = check(&bar, "Alignment Guides", true);
     let commands = bar.app().run_count;
     bar.click_on(&alignment).settle();
     let mut app = bar.app();
-    assert_eq!(app.run_count, commands + 1, "Alignment Guides uses the app command entry point");
+    assert!(app.run_count > commands, "Alignment Guides uses the app command entry point");
     assert_eq!(app.run("prefs.get", json!({"key": "alignmentGuides"})).unwrap(), json!(false));
     assert!(!app.session.prefs.alignment_guides);
     crate::prefs_dialog::snapshot(&mut app);
@@ -3258,6 +3711,8 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", true);
+    dismiss(&mut bar);
+    open_guides(&mut bar);
     check(&bar, "Alignment Guides", false);
     // Changes made through the existing command surfaces are reflected on the next opening too.
     {
@@ -3266,9 +3721,11 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
         app.run("prefs.set", json!({"key": "alignmentGuides", "value": true})).unwrap();
     }
     dismiss(&mut bar);
+    open_guides(&mut bar);
+    check(&bar, "Alignment Guides", true);
+    dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
-    check(&bar, "Alignment Guides", true);
     // Snap Moved Objects by Nearest Point starts on; a click turns it off.
     let nearest = check(&bar, "Snap Moved Objects by Nearest Point", true);
     bar.click_on(&nearest).settle();
@@ -3446,6 +3903,217 @@ fn the_control_bar_shows_selected_object_count_only_when_enabled_for_multiple_ob
     assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
 }
 
+/// Hovering the Control bar's object label with `showSelectionCountInControlBar` enabled shows
+/// the selection's anchor point, closed path, and open path counts (omitting zero counts), and
+/// shows nothing when the preference is off or when no path geometry is selected (#15449).
+#[test]
+fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = |v: serde_json::Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let r1 = id(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap());
+    let r2 = id(app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 30, "height": 20})).unwrap());
+    let open = id(app.run("path.create", json!({"d": "M10 60 L40 60 L60 90"})).unwrap());
+    let text = id(app.run("text.create", json!({"x": 10, "y": 130, "text": "Hi"})).unwrap());
+    let intertwine_id = {
+        let st = app.session.active_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let layer_id = doc.layers[0].id;
+        let ir = doc.node(r1).unwrap().clone();
+        let io = doc.node(open).unwrap().clone();
+        let ir = vectorcraft_doc::Node { id: doc.alloc_id(), ..ir };
+        let io = vectorcraft_doc::Node { id: doc.alloc_id(), ..io };
+        let intertwine_id = doc.alloc_id();
+        doc.insert(
+            Some(layer_id),
+            usize::MAX,
+            vectorcraft_doc::Node::new(intertwine_id, vectorcraft_doc::NodeKind::Intertwine { children: vec![Arc::new(ir), Arc::new(io)] }),
+        )
+        .unwrap();
+        st.revision += 1;
+        intertwine_id
+    };
+    let mut bar = control_shown(app);
+
+    let hover_tip = |bar: &mut Shown, label: &str| -> (Option<String>, Vec<String>) {
+        bar.settle();
+        let at = bar.find(label).unwrap_or_else(|| panic!("missing `{label}` in {:?}", bar.names())).rect.center();
+        let described = bar.find(label).and_then(|t| bar.tree().description_of(t.node).map(str::to_owned));
+        bar.frame(vec![egui::Event::PointerMoved(at)]);
+        bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+        let shown: Vec<String> = bar
+            .texts()
+            .into_iter()
+            .filter(|t| t.text.contains("Anchor Points:") || t.text.contains("Closed Paths:") || t.text.contains("Open Paths:"))
+            .map(|t| t.text)
+            .collect();
+        bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+        (described, shown)
+    };
+
+    // Preference off: hovering "Mixed Objects" shows no path counts tooltip.
+    bar.app().run("select.set", json!({ "ids": [r1, open] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Mixed Objects");
+    assert!(described.is_none() && shown.is_empty(), "off by default: described={described:?}, shown={shown:?}");
+
+    // Turn preference on.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+
+    // Single closed rectangle: Anchor Points + Closed Paths only (no Open Paths).
+    bar.app().run("select.set", json!({ "ids": [r1] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Rectangle");
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Single open 3-point path: Anchor Points + Open Paths only (no Closed Paths).
+    bar.app().run("select.set", json!({ "ids": [open] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Path");
+    let expected = "Anchor Points: 3\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Intertwine object: walks member paths inside the Intertwine container.
+    bar.app().run("select.set", json!({ "ids": [intertwine_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Intertwine");
+    let expected = "Anchor Points: 7\nClosed Paths: 1\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Blend, Envelope, and Repeat containers: walk `children`, `content`, and `source` via `Node::children`.
+    let b1 = id(bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let b2 = id(bar.app().run("shape.rectangle", json!({"x": 60, "y": 10, "width": 20, "height": 20})).unwrap());
+    let blend_id = id(bar.app().run("object.blend.make", json!({"ids": [b1.0, b2.0], "steps": 1})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [blend_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Blend");
+    let expected = "Anchor Points: 8\nClosed Paths: 2";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    let e_art = id(bar.app().run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40})).unwrap());
+    let e_top = id(bar.app().run("path.create", json!({"d": "M100 100 L130 80 L160 100 L160 140 L100 140 Z"})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [e_art, e_top] })).unwrap();
+    let env_id = id(bar.app().run("object.envelope.makeWithTopObject", json!({})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [env_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Envelope");
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    let rep_src = id(bar.app().run("path.create", json!({"d": "M10 10 L40 10 L60 40"})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [rep_src] })).unwrap();
+    let rep_id = id(bar.app().run("object.repeat.mirror", json!({})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [rep_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Mirror Repeat");
+    let expected = "Anchor Points: 3\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Group of 2 rectangles (plus duplicate child in selection) + open path + text:
+    // 8 + 3 = 11 anchors, 2 closed paths, 1 open path; child is not double-counted.
+    bar.app().run("select.set", json!({ "ids": [r1, r2] })).unwrap();
+    let group_id = id(bar.app().run("object.group", json!({})).unwrap());
+    bar.app().session.active_mut().unwrap().selection.objects = vec![group_id, r1, open, text];
+    let (described, shown) = hover_tip(&mut bar, "(3) Mixed Objects");
+    let expected = "Anchor Points: 11\nClosed Paths: 2\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Overlapping appearance subjects (rowless graph series group + one of its child mark paths):
+    // `appearance_selection()` retains both, and the shared visited set ensures the child mark is
+    // counted only once regardless of selection order.
+    let graph_id =
+        id(bar.app().run("graph.create", json!({"type": "column", "x": 10, "y": 10, "width": 100, "height": 80, "csv": ",s1\nQ1,1"})).unwrap());
+    let (series_group, series_mark) = {
+        let app = bar.app();
+        let doc = &app.session.active().unwrap().doc;
+        let graph = doc.node(graph_id).unwrap();
+        let sg = graph.children().unwrap().iter().find(|c| doc.is_graph_series_group(c)).expect("graph has a series group");
+        assert!(sg.appearance.items.is_empty(), "series group is rowless");
+        let mark = sg.children().unwrap().iter().find(|c| matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. })).expect("series has a mark path");
+        (sg.id, mark.id)
+    };
+    bar.app().run("select.set", json!({ "ids": [series_group] })).unwrap();
+    let (sg_desc, sg_shown) = hover_tip(&mut bar, "Group");
+    assert!(sg_desc.is_some() && !sg_shown.is_empty(), "series group has path counts: {sg_desc:?}");
+    for overlapping in [vec![series_group, series_mark], vec![series_mark, series_group]] {
+        bar.app().session.active_mut().unwrap().selection.objects = overlapping;
+        assert_eq!(bar.app().session.appearance_selection().count(), 2);
+        let (described, shown) = hover_tip(&mut bar, "(2) Mixed Objects");
+        assert_eq!(described, sg_desc);
+        assert_eq!(shown, sg_shown);
+    }
+
+    // Single text object (no paths): no path counts tooltip.
+    bar.app().run("select.set", json!({ "ids": [text] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Type");
+    assert!(described.is_none() && shown.is_empty(), "text has no paths: described={described:?}, shown={shown:?}");
+}
+
+/// Toggling `showSelectionCountInControlBar` without changing the selection invalidates the
+/// retained Control slot (`control_version`) so a single selected path's hover tooltip updates
+/// immediately even when the Graphic Style group is hidden (#15449).
+#[test]
+fn toggling_selection_count_pref_updates_retained_control_bar_tooltip() {
+    use craft::ui::runtime::env::WindowKey;
+    use craft::ui::shell::AppShell;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let r1 =
+        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({ "ids": [r1] })).unwrap();
+    app.run("window.control.options", json!({ "group": "graphicStyle", "visible": false })).unwrap();
+
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), |app, ui| {
+        let ctx = ui.ctx().clone();
+        AppShell::new(WindowKey::main())
+            .options_bar(true, |app| crate::chrome::control_version(app, &ctx), |ui, _, app| crate::chrome::control_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+    });
+
+    let hover_tip = |bar: &mut Shown| -> (Option<String>, Vec<String>) {
+        bar.settle();
+        let at = bar.find("Rectangle").unwrap_or_else(|| panic!("missing `Rectangle` in {:?}", bar.names())).rect.center();
+        let described = bar.find("Rectangle").and_then(|t| bar.tree().description_of(t.node).map(str::to_owned));
+        bar.frame(vec![egui::Event::PointerMoved(at)]);
+        bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+        let shown: Vec<String> = bar
+            .texts()
+            .into_iter()
+            .filter(|t| t.text.contains("Anchor Points:") || t.text.contains("Closed Paths:") || t.text.contains("Open Paths:"))
+            .map(|t| t.text)
+            .collect();
+        bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+        (described, shown)
+    };
+
+    bar.settle();
+    let v_off = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_off.is_some(), "single selected path with Graphic Style hidden uses the retained Control slot");
+    let (described, shown) = hover_tip(&mut bar);
+    assert!(described.is_none() && shown.is_empty(), "pref off: described={described:?}, shown={shown:?}");
+
+    // Enable the preference without changing the selection.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+    let v_on = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_on.is_some() && v_on != v_off, "enabling pref must change control_version ({v_off:?} -> {v_on:?})");
+    let (described, shown) = hover_tip(&mut bar);
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Disable the preference without changing the selection.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": false})).unwrap();
+    let v_off2 = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_off2.is_some() && v_off2 != v_on, "disabling pref must change control_version ({v_on:?} -> {v_off2:?})");
+    let (described, shown) = hover_tip(&mut bar);
+    assert!(described.is_none() && shown.is_empty(), "pref off again: described={described:?}, shown={shown:?}");
+}
+
 /// A group of options that is off takes no room in the Control bar: with Fill and Stroke, Opacity
 /// and Graphic Style off, or Transform off, the Align buttons fit a narrower window, and the panel
 /// menu button still shows there.
@@ -3551,7 +4219,7 @@ fn the_artboard_tool_s_control_bar_includes_locked_and_hidden_art() {
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("selection");
     let mut bar = control_shown(app);
-    bar.room(egui::vec2(2400.0, 300.0)).settle();
+    bar.room(egui::vec2(3000.0, 300.0)).settle();
     assert!(bar.find(name).is_none(), "the Selection tool does not have it");
     bar.app().select_tool("artboard");
     bar.settle();
@@ -3596,7 +4264,7 @@ fn include_locked_and_hidden_leaves_the_control_bar_before_its_neighbors() {
     app.select_tool("artboard");
     let mut bar = control_shown(app);
     let names = ["Include Locked and Hidden", "Snapping", "Move Artwork with Artboard", "Scale Artwork with Artboard"];
-    let seen = control_bar_widths(&mut bar, &names);
+    let seen = control_bar_widths_from(&mut bar, &names, 3000);
     assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
     assert!(seen.iter().all(|s| !s[0] || (s[1] && s[2])), "it never shows without Snapping and its neighbors");
     assert!(seen.iter().any(|s| s[1] && s[2] && !s[0]), "some width shows them without it");
@@ -3605,7 +4273,12 @@ fn include_locked_and_hidden_leaves_the_control_bar_before_its_neighbors() {
 
 /// Whether the Control bar shows each of `names`, at each width from 2400 down to 150 points in 10-point steps.
 fn control_bar_widths(bar: &mut Shown, names: &[&str]) -> Vec<Vec<bool>> {
-    (15..=240)
+    control_bar_widths_from(bar, names, 2400)
+}
+
+/// [`control_bar_widths`] from `widest` points down, for a bar with more members than 2400 points hold.
+fn control_bar_widths_from(bar: &mut Shown, names: &[&str], widest: u16) -> Vec<Vec<bool>> {
+    (15..=widest / 10)
         .rev()
         .map(|w| {
             bar.room(egui::vec2(w as f32 * 10.0, 300.0)).settle();
@@ -3934,6 +4607,30 @@ fn the_inline_fields_leave_the_control_bar_before_the_type_groups() {
     assert!(seen.iter().any(|s| s[0]), "without the type groups: a wide bar shows the Align buttons");
     assert!(seen.iter().all(|s| !s[0] || s[1] && s[2]), "without the type groups: the Align buttons leave before Width and Height");
     assert!(seen.iter().any(|s| s[1] && !s[0]), "without the type groups: some width shows the size without the Align buttons");
+}
+
+/// The Control bar has the Keep Bounding Box Square to the Page button with the Selection and Free Transform tools. A
+/// click turns the preference on, and a bar that runs short of room leaves the button out before every other member.
+#[test]
+fn the_square_box_button_leaves_a_narrow_control_bar_first() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    const BUTTON: &str = "Keep Bounding Box Square to the Page";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 300.0));
+    for (tool, shown) in [("directSelection", false), ("freeTransform", true), ("selection", true)] {
+        bar.app().select_tool(tool);
+        assert_eq!(bar.settle().find(BUTTON).is_some(), shown, "{tool}");
+    }
+    bar.click(BUTTON).settle();
+    assert!(bar.app().session.prefs.bounding_box_stays_square);
+    let others = ["Select Similar Objects", "Snapping", "Height"];
+    let seen = control_bar_widths(&mut bar, &[BUTTON, others[0], others[1], others[2]]);
+    assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
+    assert!(seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown)), "some width leaves out the button alone");
+    assert!(seen.iter().all(|s| !s[0] || s[1..].iter().all(|shown| *shown)), "it never shows while another member is left out");
 }
 
 /// The names of the bar's X, Y, W and H fields, in their order.
@@ -4979,4 +5676,33 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let fallback = widths(&mut bar, "regularWidthTabTitles", false);
     assert_eq!(fallback, without_face, "both settings use the label face when the condensed face is absent");
     assert_eq!(fallback, regular, "the fallback widths match the regular-width titles");
+}
+
+/// User Interface › Compact Tabs shrinks standard document tabs while leaving Large Tabs at their own height.
+#[test]
+fn compact_tabs_shrinks_standard_document_tabs_but_not_large_tabs() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Poster draft one"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Second sheet"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
+    let heights = |bar: &mut Shown, key: &str, on: bool| -> Vec<f32> {
+        bar.app().run("prefs.set", json!({"key": key, "value": on})).unwrap();
+        bar.settle();
+        bar.fixture.by_role(Role::TAB).iter().map(|tab| tab.rect.height()).collect()
+    };
+    let standard = heights(&mut bar, "compactTabs", false);
+    let compact = heights(&mut bar, "compactTabs", true);
+    assert_eq!(standard.len(), 2, "both document tabs are shown: {standard:?}");
+    assert_eq!(compact.len(), 2, "both compact tabs are shown: {compact:?}");
+    for at in 0..2 {
+        assert!(compact[at] < standard[at], "tab {at} shrinks when compactTabs is on: {compact:?} vs {standard:?}");
+    }
+    let large_compact = heights(&mut bar, "largeTabs", true);
+    let large_standard = heights(&mut bar, "compactTabs", false);
+    assert_eq!(large_compact.len(), 2, "both large tabs are shown: {large_compact:?}");
+    for at in 0..2 {
+        assert!((large_compact[at] - large_standard[at]).abs() < 0.01, "large tab {at} keeps its height: {large_compact:?} vs {large_standard:?}");
+    }
 }

@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|pattern?|gradient? (as paint.setFill), patternMatrix?: [a,b,c,d,e,f], tint?: 0..100, keepModel?: bool (all three as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -1099,12 +1099,7 @@ pub(crate) fn edit_items(
     fill: bool,
     f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
 ) -> Result<Vec<NodeId>> {
-    edit_items_then(s, ids, item, of, cmd, label, fill, f, |before, d, edited| {
-        let series = capture_series_changes(before, d, edited);
-        // The rows `f` edited are kept by `edit_items_then`.
-        let labels = super::graph::capture_label_changes(before, d, edited, false, None);
-        Ok(series || labels)
-    })
+    edit_items_then(s, ids, item, of, cmd, label, fill, f, capture_item_changes)
 }
 
 /// [`edit_items`], then `after` on the document as it was before the edit, the edited document and
@@ -1141,11 +1136,7 @@ pub(crate) fn edit_items_writing(
     writes: super::graph::RowWrites,
     f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
 ) -> Result<Vec<NodeId>> {
-    edit_items_writing_then(s, ids, item, of, cmd, label, fill, writes, f, |before, d, edited| {
-        let series = capture_series_changes(before, d, edited);
-        let labels = super::graph::capture_label_changes(before, d, edited, false, None);
-        Ok(series || labels)
-    })
+    edit_items_writing_then(s, ids, item, of, cmd, label, fill, writes, f, capture_item_changes)
 }
 
 /// [`edit_items_then`] with the attributes `writes` says, as [`edit_items_writing`] keeps them.
@@ -1159,9 +1150,23 @@ fn edit_items_writing_then(
     label: &str,
     fill: bool,
     writes: super::graph::RowWrites,
-    mut f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
-    mut after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
+    f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
+    after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
 ) -> Result<Vec<NodeId>> {
+    let targets = item_targets(s, ids, item, of, cmd, fill)?;
+    edit_item_targets(s, &targets, cmd, label, fill, writes, f, after)
+}
+
+/// Match the item to each object, using `None` for skipped objects. Checks the listed anchor
+/// and aligned design reference. [`edit_item_targets`] checks explicit indices on each object.
+pub(crate) fn item_targets(
+    s: &Session,
+    ids: &[NodeId],
+    item: ItemTarget,
+    of: Option<NodeId>,
+    cmd: &str,
+    fill: bool,
+) -> Result<Vec<(NodeId, Option<ItemTarget>)>> {
     if let ItemTarget::Item { explicit: true, listed: true, contents, .. } = item {
         check_listed_anchor(s, ids, contents, of.is_none())?;
     }
@@ -1179,7 +1184,45 @@ fn edit_items_writing_then(
         _ if ids.is_empty() => return Ok(Vec::new()),
         _ => item.per_target(s, ids),
     };
-    let aimed: Vec<NodeId> = ids.iter().zip(&per).filter(|(_, item)| item.is_some()).map(|(id, _)| *id).collect();
+    Ok(ids.iter().copied().zip(per).collect())
+}
+
+/// [`edit_items`] on some or all of the [`item_targets`] of an edit, each on the item given with it, so an aligned item
+/// stays a row of its own stack when that object is not among them.
+pub(crate) fn edit_items_at(
+    s: &mut Session,
+    targets: &[(NodeId, Option<ItemTarget>)],
+    cmd: &str,
+    label: &str,
+    fill: bool,
+    f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
+) -> Result<Vec<NodeId>> {
+    edit_item_targets(s, targets, cmd, label, fill, super::graph::RowWrites::NONE, f, capture_item_changes)
+}
+
+/// Keep what an [`edit_items`] edit changed in the graph designs and labels among `edited`.
+fn capture_item_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, edited: &[NodeId]) -> Result<bool> {
+    let series = capture_series_changes(before, d, edited);
+    // The rows the edit changed are kept by `edit_item_targets`.
+    let labels = super::graph::capture_label_changes(before, d, edited, false, None);
+    Ok(series || labels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_item_targets(
+    s: &mut Session,
+    targets: &[(NodeId, Option<ItemTarget>)],
+    cmd: &str,
+    label: &str,
+    fill: bool,
+    writes: super::graph::RowWrites,
+    mut f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
+    mut after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
+) -> Result<Vec<NodeId>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let aimed: Vec<NodeId> = targets.iter().filter(|(_, item)| item.is_some()).map(|(id, _)| *id).collect();
     let before = s.doc()?.doc.clone();
     super::overprint::edit_counted(s, label, |d| {
         let mut edited = Vec::new();
@@ -1189,7 +1232,7 @@ fn edit_items_writing_then(
         let mut wrote = HashSet::new();
         // The row of each object `f` wrote: its index, else the topmost row of the kind.
         let mut written = Vec::new();
-        for (id, item) in ids.iter().zip(&per) {
+        for (id, item) in targets {
             let Some(item) = item else { continue };
             let Some(n) = d.node_mut(*id) else { continue };
             let index = item.resolve(&n.appearance, fill, cmd)?;

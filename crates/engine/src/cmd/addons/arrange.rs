@@ -466,7 +466,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let p = scaling_params(p, strokes, corners);
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &[top])?;
-    let ids = s.edit("Replace with Top Object", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Replace with Top Object", others, |d, sel| {
         let Some(n) = d.node(top).cloned() else { return Ok(vec![]) };
         let mut items = Vec::with_capacity(xfs.len());
         for (id, xf) in &xfs {

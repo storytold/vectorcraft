@@ -247,6 +247,33 @@ fn an_important_unset_color_overrides_the_others_of_the_element() {
     assert_eq!(shown(".b{fill:unset!important}", r##"class="a" style="fill:#00f""##, ""), rgb(0, 0, 255), "another element's");
 }
 
+/// `revert-layer` in a `style` attribute leaves the color that a rule or the attribute sets, over the
+/// others of the `style`, and a later one overrides it.
+#[test]
+fn a_reverted_layer_leaves_the_color_of_the_rules_and_attributes() {
+    let sheet = "<style>.a{fill:#00f}.b{fill:#00f!important}</style>";
+    let shown = |path: &str| {
+        let (doc, warnings) = open(&format!(r##"{sheet}<g fill="#0f0"><path id="p" d="M0 0h9v9z" {path}/></g>"##));
+        assert!(warnings.is_empty(), "{path}: {warnings:?}");
+        fill(&doc, "p")
+    };
+    for (path, color) in [
+        (r#"class="a" style="fill:revert-layer""#, rgb(0, 0, 255)),
+        (r##"class="a" style="fill:#f00;fill:revert-layer""##, rgb(0, 0, 255)),
+        (r##"class="b" style="fill:#f00;fill:revert-layer!important""##, rgb(0, 0, 255)),
+        (r##"fill="#f00" style="fill:revert-layer""##, rgb(255, 0, 0)),
+        (r##"class="a" style="fill:revert-layer;fill:#f00""##, rgb(255, 0, 0)),
+        (r##"class="a" style="fill:#f00!important;fill:revert-layer""##, rgb(255, 0, 0)),
+        (r#"style="fill:revert-layer""#, rgb(0, 255, 0)),
+        // A paint that can't be read overrides nothing.
+        (r##"class="a" style="fill:#f00;fill:revert-layer;fill:url(#gone) lab(50% 0 0)""##, rgb(0, 0, 255)),
+        // With a variable to work out.
+        (r##"class="a" style="fill:#f00;fill:revert-layer!important;opacity:var(--o,1)""##, rgb(0, 0, 255)),
+    ] {
+        assert_eq!(shown(path), color, "{path}");
+    }
+}
+
 /// usvg paints with the fallback where a gradient has no stops and a pattern no content or size.
 #[test]
 fn an_empty_paint_server_with_an_unreadable_fallback_leaves_the_color_before_it() {

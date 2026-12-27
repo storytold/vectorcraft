@@ -1,7 +1,7 @@
 //! Entities to drawing items: their geometry in world coordinates (drawing units, y up) and the
 //! properties they take from their layer or block (resolved when the items become art).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::{Affine, Point, Vec2};
@@ -15,7 +15,7 @@ use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
 use super::reader::{aci_paper, block_name, is_keyword_linetype, point};
-use super::refs::{PointStyle, Refs};
+use super::refs::{AttributeDisplay, Constant, PointStyle, Refs};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
 const DESCENT: f64 = 0.3;
@@ -257,6 +257,17 @@ impl Item {
     }
 }
 
+/// The tags (upper case) and texts of attributes, each with whether it is multiline text.
+type TagTexts = HashSet<(String, String, bool)>;
+
+/// What a block read from a referenced drawing brings from there.
+pub(crate) struct Referenced {
+    /// What `rename` in `build` puts before the names its art uses, with the bar.
+    pub prefix: String,
+    /// The lookups of that drawing.
+    pub refs: Rc<Refs>,
+}
+
 /// Turns entity records into items, noting what it leaves out.
 #[derive(Default)]
 pub(crate) struct Converter {
@@ -271,6 +282,13 @@ pub(crate) struct Converter {
     pub(super) refs: Rc<Refs>,
     /// How points show: as the imported drawing says, in referenced drawings too.
     pub(super) points: PointStyle,
+    /// Which attributes show: as the imported drawing says, in referenced drawings too.
+    pub(super) attributes: AttributeDisplay,
+    /// The constant attributes that blocks show, as [`Self::shown_constants`] found them, by the
+    /// block's name (upper case, with `prefix`).
+    shown_constants: HashMap<String, Rc<TagTexts>>,
+    /// The blocks read from referenced drawings, by the same names.
+    referenced: HashMap<String, Referenced>,
     /// The entities being converted are a block's.
     pub(super) in_block: bool,
     /// That block is a dimension's art.
@@ -303,6 +321,8 @@ const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
 const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all are left out";
+const TEXT_FILLS: &str = "fills behind multiline text are left out";
+const TEXT_FRAMES: &str = "frames around multiline text are left out";
 const FLAT_IMAGES: &str = "images with no width or height are left out";
 const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
 const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
@@ -312,10 +332,10 @@ const REGION_BROKEN: &str = "regions whose outlines break off are closed with st
 const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
 
 impl Converter {
-    /// A converter for the imported drawing, whose lookups are `refs` and whose layers `hidden`
-    /// (upper case) are off or frozen.
-    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>) -> Self {
-        Self { points: refs.points, refs, hidden, ..Self::default() }
+    /// A converter for the imported drawing, whose lookups are `refs`, whose layers `hidden`
+    /// (upper case) are off or frozen, and whose blocks `referenced` come from other drawings.
+    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>, referenced: HashMap<String, Referenced>) -> Self {
+        Self { points: refs.points, attributes: refs.attribute_display, refs, hidden, referenced, ..Self::default() }
     }
 
     pub(super) fn warn(&mut self, w: &str) {
@@ -372,7 +392,49 @@ impl Converter {
     /// Whether a block's art on `layer` shows: art on layer 0 is on the layer of what places the
     /// block.
     pub(super) fn shows_in_block(&self, layer: &str) -> bool {
-        layer == "0" || !self.hidden.contains(&format!("{}{layer}", self.prefix).to_uppercase())
+        self.shows_under(&self.prefix, layer)
+    }
+
+    /// [`Self::shows_in_block`] for a block whose names get `prefix` put before them.
+    fn shows_under(&self, prefix: &str, layer: &str) -> bool {
+        layer == "0" || !self.hidden.contains(&format!("{prefix}{layer}").to_uppercase())
+    }
+
+    /// Whether an attribute on `layer` shows, of an insert or multileader on layer `placed`. One on
+    /// that same layer comes in with it, also when the layer is hidden. So does one on layer 0,
+    /// which takes the layer of its insert or multileader as the block's art does (`layer_name` in
+    /// `build`). `placed` counts as it is named: layer 0 inside a block is not the layer of what
+    /// places that block.
+    pub(super) fn shows_with(&self, layer: &str, placed: &str) -> bool {
+        // No copy of `placed`: each of many attributes is compared with it.
+        fn upper(s: &str) -> impl Iterator<Item = char> {
+            s.chars().flat_map(char::to_uppercase)
+        }
+        self.shows_in_block(layer) || upper(layer).eq(upper(placed))
+    }
+
+    /// Whether a block shows its constant attribute `constant`.
+    pub(super) fn shows_constant(&self, constant: &Constant) -> bool {
+        self.attributes.shows(constant.flags) && self.shows_in_block(&constant.layer)
+    }
+
+    /// The tag (upper case) and text of each constant attribute that `block` (upper case) shows, and
+    /// whether it is multiline text.
+    fn shown_constants(&mut self, block: &str) -> Rc<TagTexts> {
+        let name = format!("{}{block}", self.prefix).to_uppercase();
+        if let Some(shown) = self.shown_constants.get(&name) {
+            return shown.clone();
+        }
+        // The art of a referenced drawing replaces a copy of the block that this one saved.
+        let (prefix, refs) = self.referenced.get(&name).map_or((&self.prefix, &self.refs), |r| (&r.prefix, &r.refs));
+        // A reference itself has no name there: its art is that drawing's model space.
+        let constants = name.strip_prefix(&prefix.to_uppercase()).and_then(|own| refs.constants.get(own));
+        let Some(constants) = constants.filter(|c| !c.is_empty()) else { return Rc::default() };
+        let shows = |c: &Constant| self.attributes.shows(c.flags) && self.shows_under(prefix, &c.layer);
+        let shown: TagTexts = constants.iter().filter(|(_, c)| shows(c)).map(|(tag, c)| (tag.clone(), c.text.clone(), c.multiline)).collect();
+        let shown = Rc::new(shown);
+        self.shown_constants.insert(name, shown.clone());
+        shown
     }
 
     /// The bytes of `layer` and `linetype` as the import keeps them: with the name of their external
@@ -464,10 +526,18 @@ impl Converter {
             }
             model::EntityKind::Hatch(h) => self.hatch(h, ocs, Props::read(&m.common).color),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
-            model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
+            model::EntityKind::MText(t) => {
+                let text = mtext(t, e.tags)?;
+                self.note_back(TextBack::read(model::text::split_embedded(e.tags).0), &m.common.layer);
+                Some(Geom::Text(text))
+            }
             // The block shows its constant attributes itself.
-            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(|(t, _)| Geom::Text(t)),
-            model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
+            model::EntityKind::AttDef(a) if self.in_block && self.attributes.shows(a.flags) => {
+                let (text, _) = constant_attribute(e)?;
+                self.note_back(TextBack::of_attribute(a, e.tags), &m.common.layer);
+                Some(Geom::Text(text))
+            }
+            model::EntityKind::Insert(ins) => self.insert(ins, &m.common.layer, &e.followers, ocs),
             // A dimension draws the anonymous block of its lines, arrows and text.
             model::EntityKind::Dimension(d) => {
                 Some(Geom::Insert(InsertItem { block: d.block.as_ref()?.to_uppercase(), cells: vec![Affine::IDENTITY], attribs: vec![] }))
@@ -574,7 +644,8 @@ impl Converter {
         (!bp.elements().is_empty()).then_some(bp)
     }
 
-    fn insert(&mut self, ins: &model::Insert, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
+    /// Insert `ins` on `layer`, with the attributes in `followers`.
+    fn insert(&mut self, ins: &model::Insert, layer: &str, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
         let block = Some(ins.block.trim()).filter(|b| !b.is_empty())?.to_uppercase();
         let [sx, sy, _] = ins.scale;
         if sx.abs() < 1e-12 || sy.abs() < 1e-12 {
@@ -602,39 +673,56 @@ impl Converter {
             .flat_map(|r| (0..cols).map(move |c| (r, c)))
             .map(|(r, c)| place * Affine::translate((c as f64 * cs, r as f64 * rs)) * Affine::scale_non_uniform(sx, sy))
             .collect();
-        let attribs = self.attribs(&block, followers);
+        let attribs = self.attribs(&block, layer, followers);
         Some(Geom::Insert(InsertItem { block, cells, attribs }))
     }
 
-    /// The attributes of an insert of `block` (upper case) as text, without the ones that repeat a
-    /// constant attribute the block shows.
-    fn attribs(&mut self, block: &str, followers: &[model::Record<'_>]) -> Vec<Item> {
-        let refs = self.refs.clone();
-        let constants = refs.constants.get(block);
+    /// The attributes that show of an insert of `block` (upper case) on `layer`, as text, without
+    /// the ones that repeat a constant attribute the block shows.
+    fn attribs(&mut self, block: &str, layer: &str, followers: &[model::Record<'_>]) -> Vec<Item> {
+        if followers.is_empty() || self.attributes == AttributeDisplay::Off {
+            return vec![];
+        }
+        let constants = self.shown_constants(block);
         let mut out = Vec::new();
         for r in followers {
             let c = model::Common::read(r.tags);
-            if !c.visible {
+            if !c.visible || !self.shows_with(&c.layer, layer) {
                 continue;
             }
             let a = model::Attrib::read("ATTRIB", r.tags);
+            if !self.attributes.shows(a.flags) {
+                continue;
+            }
             let Some((t, multiline)) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
-            if let Some(constants) = constants.filter(|c| !c.is_empty()) {
+            if !constants.is_empty() {
                 // An insert may repeat multiline text on one line, with its codes. In the text of any
                 // other attribute they are characters.
                 let coded = (!multiline).then(|| super::text::mtext(&r.groups().s(1).unwrap_or_default()).0);
                 let same = [(t.text.clone(), false), (t.text.clone(), true)];
-                let repeats = same.into_iter().chain(coded.map(|text| (text, true))).any(|(text, multiline)| {
-                    let layers = constants.get(&(a.tag.to_uppercase(), text, multiline));
-                    layers.is_some_and(|l| l.show(|layer| self.shows_in_block(layer)))
-                });
-                if repeats {
+                let mut texts = same.into_iter().chain(coded.map(|text| (text, true)));
+                if texts.any(|(text, multiline)| constants.contains(&(a.tag.to_uppercase(), text, multiline))) {
                     continue;
                 }
             }
+            self.note_back(TextBack::of_attribute(&a, r.tags), layer);
             out.extend(self.attribute(&Props::read(&c), t));
         }
         out
+    }
+
+    /// Warn about the fill and the frame in `back`, unless the text's entity is a block's art on
+    /// `layer`, which does not show.
+    pub(super) fn note_back(&mut self, back: TextBack, layer: &str) {
+        if self.in_block && !self.shows_in_block(layer) {
+            return;
+        }
+        if back.fill {
+            self.warn(TEXT_FILLS);
+        }
+        if back.frame {
+            self.warn(TEXT_FRAMES);
+        }
     }
 
     /// An attribute's text, unless it is out of range.
@@ -1078,9 +1166,6 @@ fn baseline(v: i64, height: f64) -> f64 {
 /// TEXT, or an ATTRIB's text. The string is read from group 1 as written, so that the caret and
 /// percent codes are turned into text once, by `super::text`.
 fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<TextItem> {
-    if attrib && g.i_or(70, 0) & 1 != 0 {
-        return None;
-    }
     let s = super::text::plain(&g.s(1)?);
     if s.trim().is_empty() {
         return None;
@@ -1090,8 +1175,8 @@ fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<Te
 }
 
 /// The text of a constant attribute (bit 2 of group 70), which ATTDEF `e` holds and every insert of
-/// its block shows, and whether it is multiline text. `None` for any other definition, and for one
-/// that shows nothing.
+/// its block shows when [`AttributeDisplay::shows`] says so, and whether it is multiline text. `None`
+/// for any other definition, and for one without text to show.
 pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool)> {
     let c = model::Common::read(e.tags);
     let a = model::Attrib::read("ATTDEF", e.tags);
@@ -1102,11 +1187,8 @@ pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool
 }
 
 /// The text of `a`, an ATTRIB or ATTDEF with the groups `tags`: its embedded multiline text, else its
-/// own line; and whether it is the multiline text. `None` for an invisible one.
+/// own line; and whether it is the multiline text.
 fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<(TextItem, bool)> {
-    if a.flags & 1 != 0 {
-        return None;
-    }
     match embedded_text(a, tags).filter(|(m, _)| !m.contents.is_empty()) {
         Some((m, embedded)) => mtext(&m, embedded).map(|t| (t, true)),
         None => text(&a.text, &Groups(tags), true, ocs).map(|t| (t, false)),
@@ -1134,6 +1216,33 @@ fn embedded_text<'t>(a: &model::Attrib, tags: &'t [craft_dxf::Tag]) -> Option<(m
     Some((m, embedded))
 }
 
+/// What multiline text has behind and around it, which the import leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextBack {
+    pub fill: bool,
+    pub frame: bool,
+}
+
+impl TextBack {
+    /// Of multiline text with the groups `own`. The bits of group 90: 1 a fill in a color of its own,
+    /// 2 one in the drawing window's, 16 a frame.
+    fn read(own: &[craft_dxf::Tag]) -> Self {
+        let flags = Groups(own).i_or(90, 0);
+        Self { fill: flags & 3 != 0, frame: flags & 16 != 0 }
+    }
+
+    /// Of the embedded multiline text of an ATTRIB or ATTDEF with the groups `tags`.
+    pub fn of_embedded(tags: &[craft_dxf::Tag]) -> Self {
+        model::text::split_embedded(tags).1.map(Self::read).unwrap_or_default()
+    }
+
+    /// Of the text that `a`, an ATTRIB or ATTDEF with the groups `tags`, shows: its own line, shown
+    /// when its multiline text is empty, has neither.
+    fn of_attribute(a: &model::Attrib, tags: &[craft_dxf::Tag]) -> Self {
+        if a.multiline.as_ref().is_some_and(|m| !m.contents.is_empty()) { Self::of_embedded(tags) } else { Self::default() }
+    }
+}
+
 /// How the text of the attributes of ATTDEF `e` is set when it has several lines.
 pub(super) fn attribute_lines(e: &EntityRecord<'_>) -> Option<model::MText> {
     let (m, _) = embedded_text(&model::Attrib::read("ATTDEF", e.tags), e.tags)?;
@@ -1141,11 +1250,11 @@ pub(super) fn attribute_lines(e: &EntityRecord<'_>) -> Option<model::MText> {
 }
 
 /// The properties of an ATTDEF, and where and how the text of its attributes goes (the text itself
-/// is empty). `None` for an invisible one.
+/// is empty). `None` when the entity is invisible or its text has no height.
 pub(super) fn attribute_definition(e: &EntityRecord<'_>) -> Option<(Props, TextItem)> {
     let c = model::Common::read(e.tags);
     let a = model::Attrib::read("ATTDEF", e.tags);
-    if !c.visible || a.flags & 1 != 0 {
+    if !c.visible {
         return None;
     }
     let text = placed_text(&a.text, String::new(), e.groups().i_or(74, 0), ocs(c.extrusion))?;

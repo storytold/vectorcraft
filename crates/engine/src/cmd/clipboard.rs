@@ -10,6 +10,8 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+#[cfg(test)]
+mod layer_tests;
 #[cfg(feature = "craft-objects")]
 pub mod objects;
 mod private;
@@ -57,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; the objects of a layer that clips or has an opacity, blend mode, fill, stroke, effect, mask or other look of its own come in as one group with it; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -102,12 +104,16 @@ fn process_tag() -> u64 {
     *TAG
 }
 
-/// Whether `layer` changes how its art draws: hidden, clipping, transparent, masked, or with fills,
-/// strokes or effects of its own.
-fn layer_looks(layer: &Node) -> bool {
+/// Whether `layer` changes how its art draws: hidden, or with a look of its own ([`layer_has_look`]).
+pub(super) fn layer_looks(layer: &Node) -> bool {
+    !layer.visible || layer_has_look(layer)
+}
+
+/// Whether `layer`, hidden or not, has a look of its own: clipping, transparent, masked, or with
+/// fills, strokes or effects.
+pub(super) fn layer_has_look(layer: &Node) -> bool {
     let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
-    !layer.visible
-        || matches!(layer.kind, NodeKind::Layer { clip: true, .. })
+    matches!(layer.kind, NodeKind::Layer { clip: true, .. })
         || layer.opacity != plain.opacity
         || layer.blend != plain.blend
         || layer.isolate != plain.isolate
@@ -230,6 +236,9 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The color mode of the document the objects came from: a CMYK document shows a CMYK image
+    /// through its own profile, never through the one the image embeds.
+    pub source_color_mode: vectorcraft_doc::ColorMode,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
 }
@@ -536,11 +545,21 @@ impl Clipboard {
             let gradient_box = compound_parent
                 .filter(|p| p.appearance.has_unplaced_gradient())
                 .and_then(|p| *compound_bounds.entry(p.id).or_insert_with(|| p.geometric_bounds()));
+            let pieces = if direct { extract_direct_selection(n, &st.selection) } else { None };
+            // An object copied out of a live object or compound path, or its pieces, have its text wrap
+            // options, unless what is copied is too large for them.
+            let wrap = d.parent_of(*id).and_then(|p| {
+                let holder = super::textwrap::wrap_holder_left(d, *id, p, None)?;
+                pieces.as_ref().map_or_else(|| super::textwrap::wrap_from_holder(holder, n), |pieces| holder.text_wrap_to_give(pieces))
+            });
             // A compound's member or piece copied on its own takes the compound's look (its paint,
             // transparency, opacity mask, pixel alignment and fill rule), so it pastes as it looked.
             // It is linked to the compound's graphic style while it still has that style's look
             // (a gradient pinned to the compound's bounds does not), else to none.
             let inherit_appearance = |mut piece: Node| {
+                if wrap.is_some() {
+                    piece.extras_mut().wrap = wrap;
+                }
                 if let Some(parent) = compound_parent
                     && let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&parent.kind, &mut piece.kind)
                 {
@@ -561,7 +580,7 @@ impl Clipboard {
                 }
                 piece
             };
-            if direct && let Some(pieces) = extract_direct_selection(n, &st.selection) {
+            if let Some(pieces) = pieces {
                 for piece in pieces {
                     nodes.push(inherit_appearance(piece));
                     source_layers.push(source_layer.clone());
@@ -711,6 +730,27 @@ impl Clipboard {
             return vec![];
         }
         self.conflicts(&st.doc, &self.used(&st.doc))
+    }
+
+    /// [`Self::to_document`] for a picture other apps get: it is an RGB document, so the CMYK images
+    /// of a CMYK document don't show through the profiles they embed in it either.
+    fn picture_document(&self) -> Document {
+        let mut d = self.to_document();
+        if self.source_color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
+        }
+        d
+    }
+
+    /// Runs `f` with the profiles the objects were copied with ([`Self::source_profiles`]), so a
+    /// picture of them looks the same whichever document is in front; with the active color
+    /// settings when the clipboard has none.
+    fn in_source_colors<R>(&self, f: impl FnOnce() -> R) -> R {
+        use vectorcraft_color::cms;
+        match &self.source_profiles {
+            Some([rgb, cmyk]) => cms::with_active(cms::for_document(Some(rgb), Some(cmyk)), f),
+            None => f(),
+        }
     }
 
     /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
@@ -882,6 +922,7 @@ impl Clipboard {
             read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            source_color_mode: self.source_color_mode,
             import: self.import,
         }
     }
@@ -925,7 +966,7 @@ impl Clipboard {
         if !self.has_art() {
             return None;
         }
-        let mut d = self.to_document();
+        let mut d = self.picture_document();
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;
@@ -935,18 +976,20 @@ impl Clipboard {
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         let d = &*d.without_template_sublayers();
         let d = &*d.with_open_fills_hidden();
-        // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(d);
-        let d = flat.as_ref().unwrap_or(d);
-        Some(vectorcraft_svg::export(
-            d,
-            &vectorcraft_svg::ExportOptions {
-                artboard: None,
-                art_bounds: super::fileio::svg_art_page_bounds(d, false),
-                object_ids: vectorcraft_svg::ObjectIds::Minimal,
-                ..Default::default()
-            },
-        ))
+        self.in_source_colors(|| {
+            // SVG has no filters for the Photoshop-style effects: their objects go in as images.
+            let flat = super::rasterfx::flatten_pixel_effects(d);
+            let d = flat.as_ref().unwrap_or(d);
+            Some(vectorcraft_svg::export(
+                d,
+                &vectorcraft_svg::ExportOptions {
+                    artboard: None,
+                    art_bounds: super::fileio::svg_art_page_bounds(d, false),
+                    object_ids: vectorcraft_svg::ObjectIds::Minimal,
+                    ..Default::default()
+                },
+            ))
+        })
     }
 }
 
@@ -984,6 +1027,24 @@ fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "svg": s.clipboard.svg() }))
 }
 
+/// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted
+/// template sublayers or art that was nested or drawn too deep.
+fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
+    use vectorcraft_doc::depth::{merged_note, symbols_note};
+
+    use super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
+
+    let template_omitted = warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING);
+    let template_error = "nothing is left to paste without the template sublayers of layers with a look of their own";
+    let depth_notes: Vec<_> = [symbols_note(), merged_note()].into_iter().filter(|note| warnings.contains(note)).collect();
+    match (template_omitted, depth_notes.is_empty()) {
+        (true, false) => Some(bad(cmd, format!("{template_error}; {}", depth_notes.join("; ")))),
+        (true, true) => Some(bad(cmd, template_error)),
+        (false, false) => Some(bad(cmd, format!("nothing is left to paste: {}", depth_notes.join("; ")))),
+        (false, true) => None,
+    }
+}
+
 fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importSvg";
     let svg = match (str_param(p, "svg"), str_param(p, "dataBase64")) {
@@ -996,7 +1057,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fonts = super::fonts::generation();
     let (mut src, mut warnings) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
-    super::place::group_knockout_layers(&mut src, false, &mut warnings);
+    super::place::group_styled_layers(&mut src, false, &mut warnings);
     for note in Clipboard::measure_read(&mut src, fonts) {
         if !warnings.contains(&note) {
             warnings.push(note);
@@ -1004,6 +1065,9 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
+        if let Some(error) = nothing_left(C, &warnings) {
+            return Err(error);
+        }
         return Err(bad(C, "the SVG has no drawable objects"));
     }
     clip.read_warnings.clone_from(&warnings);

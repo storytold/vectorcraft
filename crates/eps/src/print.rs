@@ -4,13 +4,15 @@
 //! page into, the flatness, and film negatives.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
 use kurbo::{Shape, Vec2};
 use vectorcraft_doc::{Document, Node};
 
-use crate::scene::{Page, Scene, colorant_name};
+use crate::colorants::Colorants;
+use crate::scene::{Page, Scene};
 use crate::{EpsOptions, EpsOutput, Level, comments, ps};
 
 pub(crate) mod fonts;
@@ -81,26 +83,26 @@ pub struct DeviceInk {
 }
 
 impl DeviceInk {
-    /// The PostScript name of the ink's colorant in the pages of `doc`.
-    fn colorant(&self, doc: &Document) -> String {
-        if self.spot { format!("{} cvn", ps::string(&colorant_name(doc, &self.name, true))) } else { format!("/{}", self.name) }
+    /// The PostScript name of the ink's colorant in the pages of the document of `colorants`.
+    fn colorant(&self, colorants: &Colorants) -> String {
+        if self.spot { format!("{} cvn", ps::string(&colorants.name(&self.name, true))) } else { format!("/{}", self.name) }
     }
 }
 
 /// A round halftone dot.
 const SPOT_FUNCTION: &str = "{dup mul exch dup mul add 1 exch sub}";
 /// The keys of a type 5 halftone dictionary that name no colorant's screen: a spot ink with one of
-/// these names is written under another ([`colorant_name`]).
+/// these names is written under another ([`Colorants::name`]).
 pub(crate) const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
 
-/// The page device entries that ask the output device to separate a page of `doc` into `inks`
-/// (PostScript Language Reference, third edition, 6.2.5): a CMYK device with separations, the spot
-/// inks it also has, and the inks it makes plates of, in the order listed. All but `Separations`
-/// are LanguageLevel 3 entries, which a Level 2 device can lack. A device's usual policy is to
-/// ignore an entry it doesn't know (6.2.7).
-fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
+/// The page device entries that ask the output device to separate a page into `inks`, named as
+/// `colorants` has them (PostScript Language Reference, third edition, 6.2.5): a CMYK device with
+/// separations, the spot inks it also has, and the inks it makes plates of, in the order listed.
+/// All but `Separations` are LanguageLevel 3 entries, which a Level 2 device can lack. A device's
+/// usual policy is to ignore an entry it doesn't know (6.2.7).
+fn separation_request(colorants: &Colorants, inks: &[DeviceInk]) -> String {
     let names = |shown: &dyn Fn(&DeviceInk) -> bool| {
-        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(doc)).collect();
+        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(colorants)).collect();
         // One name a line: a page can have many inks, and DSC lines are short.
         names.join("\n")
     };
@@ -115,7 +117,7 @@ fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
 /// third edition, 7.4.6); a colorant without one takes Black's. `negative` inverts the tones. The
 /// screens of spot inks and the default one need a transfer function of their own; a positive
 /// process ink keeps the device's.
-fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
+fn halftone(colorants: &Colorants, inks: &[DeviceInk], negative: bool) -> String {
     let screen = |i: &DeviceInk, spot: bool| {
         let transfer = match (negative, spot) {
             (true, _) => " /TransferFunction {1 exch sub}",
@@ -126,7 +128,7 @@ fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
     };
     let mut s = String::from("<< /HalftoneType 5\n");
     for i in inks {
-        let _ = writeln!(s, "{} {}", i.colorant(doc), screen(i, i.spot));
+        let _ = writeln!(s, "{} {}", i.colorant(colorants), screen(i, i.spot));
     }
     if let Some(i) = inks.iter().find(|i| i.name == "Black").or(inks.first()) {
         let _ = writeln!(s, "/Default {}", screen(i, true));
@@ -219,7 +221,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // The output device makes the plates of a page it separates.
     let composite = p.ink.is_none() && !in_rip;
     let scene = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).on_composite(composite).in_rip(in_rip);
-    let art = scene.separating_cmyk_images(job.separate_cmyk_images).with_fonts(fonts).run();
+    let art = scene.separating_cmyk_images(in_rip && job.separate_cmyk_images).with_fonts(fonts).run();
     // The marks' area: the drawing space the page shows (within the tile).
     let paper = Rect::new(0.0, 0.0, w, h);
     let shown = if p.view.determinant().abs() > 1e-12 { p.view.inverse().transform_rect_bbox(paper) } else { paper };
@@ -229,8 +231,12 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     let shown = moves.iter().map(|m| shown - *m).reduce(|a, b| a.union(b)).unwrap_or(shown);
     let marks_opts = opts(shown);
     let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).on_composite(composite).in_rip(in_rip).with_fonts(fonts).run_node(m));
-    // A canceled read of an image's plates leaves the art unfinished.
+    // A canceled read of an image's plates, or one without the memory for them, leaves the art
+    // unfinished.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    if art.no_plate_memory || marks.as_ref().is_some_and(|m| m.no_plate_memory) {
+        return Err(vectorcraft_pdf::PdfError::NoPlateMemory.to_string());
+    }
     let mut page_fonts = String::new();
     if let Some(f) = fonts.filter(|f| f.borrow().mode != PrintFonts::Complete) {
         let used = used_glyphs(std::iter::once(&art).chain(marks.as_ref()));
@@ -244,12 +250,13 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         let _ = writeln!(s, "%%PlateColor: {}", name.replace(['\r', '\n'], " "));
     }
     s.push_str("%%BeginPageSetup\n");
-    let request = if in_rip { separation_request(p.doc, inks) } else { String::new() };
+    let colorants = Colorants::new(p.doc);
+    let request = if in_rip { separation_request(&colorants, inks) } else { String::new() };
     let _ = writeln!(s, "/setpagedevice where {{pop << /PageSize [{} {}]{request} >> setpagedevice}} if", ps::num(w), ps::num(h));
     s.push_str(&page_fonts);
     s.push_str("%%EndPageSetup\nVCdict begin\nq\n");
     if in_rip {
-        s.push_str(&halftone(p.doc, inks, p.negative));
+        s.push_str(&halftone(&colorants, inks, p.negative));
         if p.negative {
             // The clear ink of paper, black on every plate once the tones are inverted.
             let _ = writeln!(s, "{{1 exch sub}} settransfer [/Separation /All /DeviceCMYK {{dup dup dup}}] setcolorspace 0 setcolor");
@@ -285,6 +292,15 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         s.push_str(&art.body);
         s.push_str("Q\n");
     }
+    // The request names every ink of an in-RIP page; any other page has the inks of its art and marks.
+    let mut spots: Vec<&str> = inks.iter().filter(|i| i.spot).map(|i| i.name.as_str()).collect();
+    if !in_rip {
+        let mut listed = HashSet::new();
+        spots.extend(std::iter::once(&art).chain(marks.as_ref()).flat_map(|page| &page.spots).map(String::as_str).filter(|n| listed.insert(*n)));
+    }
+    let shortened = colorants.shortened_warnings(spots.into_iter());
+    let mut art = art;
+    art.warnings.extend(shortened);
     let mut found = vec![art];
     if let Some(marks) = marks {
         // The marks' spot colour spaces are defined after the art is drawn: names may be reused.
@@ -308,9 +324,23 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
 /// Write the sheets `pages` in `order` (indices into `pages`; copies repeat them) as one
 /// PostScript file of `order.len()` pages. Each sheet is drawn once and repeated for its copies.
 pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
+    print_preparing(pages, order, job, |_| Ok(None))
+}
+
+/// [`print()`] with each document of `pages` replaced by the one `prepare` makes of it, as a plate is
+/// by its flattened copy (`None`: it is drawn as it is). `prepare` takes the index of the first
+/// sheet that prints the document. The sheets that share a document are drawn together, and the
+/// prepared one is dropped before the next is made.
+pub fn print_preparing(
+    pages: &[PrintPage],
+    order: &[usize],
+    job: &PrintJob,
+    prepare: impl FnMut(usize) -> Result<Option<Document>, String>,
+) -> Result<EpsOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job));
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
+    let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job, prepare));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -319,11 +349,16 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
 }
 
 /// Write the PostScript print job and collect its warnings.
-fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
+fn print_inner(
+    pages: &[PrintPage],
+    order: &[usize],
+    job: &PrintJob,
+    mut prepare: impl FnMut(usize) -> Result<Option<Document>, String>,
+) -> Result<EpsOutput, String> {
     if order.is_empty() {
         return Err("nothing to print".into());
     }
-    let mut drawn = Vec::with_capacity(pages.len());
+    let mut drawn = vec![String::new(); pages.len()];
     let mut custom: Vec<(String, [f32; 4])> = vec![];
     let mut warnings: Vec<String> = vec![];
     let mut has_image_arrays = false;
@@ -337,31 +372,42 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
             *p = true;
         }
     }
-    for (p, printed) in pages.iter().zip(printed) {
-        if !printed {
-            drawn.push(String::new());
-            continue;
+    // The printed sheets of each document, the documents in the order of their first sheets.
+    let mut sharing: Vec<(&Document, Vec<usize>)> = vec![];
+    for (i, (p, _)) in pages.iter().zip(printed).enumerate().filter(|(_, (_, printed))| *printed) {
+        match sharing.iter_mut().find(|(doc, _)| std::ptr::eq(*doc, p.doc)) {
+            Some((_, sheets)) => sheets.push(i),
+            None => sharing.push((p.doc, vec![i])),
         }
+    }
+    for (doc, sheets) in sharing {
+        let Some(first) = sheets.first() else { continue };
         vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-        let (s, found) = sheet(p, job, fonts.as_ref())?;
-        for (face, gids) in used_glyphs(&found) {
-            used.entry(face).or_default().extend(gids);
-        }
-        for page in found {
-            has_image_arrays |= page.has_image_arrays;
-            for c in page.custom {
-                if !custom.iter().any(|(n, _)| *n == c.0) {
-                    custom.push(c);
+        let prepared = prepare(*first)?;
+        let doc = prepared.as_ref().unwrap_or(doc);
+        for i in sheets {
+            let (Some(p), Some(slot)) = (pages.get(i), drawn.get_mut(i)) else { continue };
+            vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+            let (s, found) = sheet(&PrintPage { doc, ..p.clone() }, job, fonts.as_ref())?;
+            for (face, gids) in used_glyphs(&found) {
+                used.entry(face).or_default().extend(gids);
+            }
+            for page in found {
+                has_image_arrays |= page.has_image_arrays;
+                for c in page.custom {
+                    if !custom.iter().any(|(n, _)| *n == c.0) {
+                        custom.push(c);
+                    }
+                }
+                for w in page.warnings {
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
+                    }
                 }
             }
-            for w in page.warnings {
-                if !warnings.contains(&w) {
-                    warnings.push(w);
-                }
-            }
+            *slot = s;
+            vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
         }
-        drawn.push(s);
-        vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
     }
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     // A Complete job defines every glyph of each face it shows once, before the first page.

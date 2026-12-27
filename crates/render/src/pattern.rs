@@ -26,7 +26,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Point, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType};
+use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType, raster_scale};
 use vectorcraft_doc::{ColorMode, Document, Node};
 use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
@@ -40,9 +40,6 @@ use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer};
 
 mod repeat;
-
-/// Largest super-tile raster side (pixels).
-const MAX_TILE_PX: f64 = 2048.0;
 
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
@@ -440,15 +437,6 @@ pub(crate) fn hash_tiling(def: &PatternDef, h: &mut impl Hasher) {
     (def.overlap.right_in_front, def.overlap.bottom_in_front).hash(h);
 }
 
-/// Power-of-two raster scale for a pattern seen at device scale `s`, capped so the super-tile
-/// stays under [`MAX_TILE_PX`].
-pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
-    let s = s.clamp(1e-3, 1e3);
-    let p2 = 2f64.powf(s.log2().ceil());
-    let cap = MAX_TILE_PX / period.0.max(period.1).max(1e-6);
-    p2.min(cap).max(1e-3)
-}
-
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them. When it draws Rasterize images in bands, `band_pixels` is what the enclosing
 /// pass has charged for bands. Returns the pixmap, whether an image is left out, whether the tile
@@ -693,7 +681,7 @@ pub(crate) fn tile_depth() -> u32 {
 /// nested past [`MAX_TILE_DEPTH`] (effect images, shadows, sampled art) is not used where that
 /// pattern can be drawn as tiles.
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> T {
-    let keep = !vectorcraft_effects::requires_complete_outlines();
+    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let (mut r, swatch) = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         // Outside a render, no [`TileFrame`] is open.
@@ -839,7 +827,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     };
     let cms = vectorcraft_color::cms::active();
     // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
-    let keep = !vectorcraft_effects::requires_complete_outlines();
+    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let charged = &r.band_pixels;
     let current = |e: &TileEntry| {
         e.brush_plate.as_ref() == f.brush_plate
@@ -955,8 +943,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
             let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
-            let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
-            let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
+            let (w, h) = def.raster_size(scale);
             let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
             let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();

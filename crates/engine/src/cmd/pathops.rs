@@ -16,11 +16,13 @@ use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
 use vectorcraft_engine_art::plain_shape;
+use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
 use super::oncanvas::holding;
+use super::textwrap_results::{note_dropped, warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_or, switch_or, text_param,
@@ -143,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim, or an outline lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: with lost options, the same warnings as separate strings}",
             has_selection,
             outline_stroke
         ),
@@ -376,9 +378,9 @@ fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     }
 }
 
-/// The members of `n`, a group or layer, that take part in Pathfinder operations: all but the original
-/// shapes a Shaper group keeps as its first member, which it does not draw. None for other objects.
-pub(crate) fn members(n: &Node) -> &[Arc<Node>] {
+/// The members of `n`, a group or layer, that it draws: all but the original shapes a Shaper group
+/// keeps as its first member. None for other objects.
+fn members(n: &Node) -> &[Arc<Node>] {
     let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.get(sources..).unwrap_or_default(),
@@ -387,14 +389,27 @@ pub(crate) fn members(n: &Node) -> &[Arc<Node>] {
 }
 
 /// [`members`] without the clipping path of a clip group or layer, which only clips the others.
-fn unclipping_members(n: &Node) -> &[Arc<Node>] {
-    members(n).get(usize::from(n.clips())..).unwrap_or_default()
+fn unclipping_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> + Clone {
+    let clip = n.clipping_path().map(Arc::as_ptr);
+    members(n).iter().filter(move |c| Some(Arc::as_ptr(c)) != clip)
+}
+
+/// The [`members`] of `n` that take part in Pathfinder operations: all but the marked copies of
+/// raised members ([`vectorcraft_doc::NodeExtras::raised_copy`]), whose shapes the members themselves
+/// add.
+pub(crate) fn shape_members(n: &Node) -> impl DoubleEndedIterator<Item = &Arc<Node>> {
+    members(n).iter().filter(|c| !c.extras().raised_copy)
+}
+
+/// [`shape_members`] without the clipping path of a clip group or layer ([`unclipping_members`]).
+fn unclipping_shapes(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    unclipping_members(n).filter(|c| !c.extras().raised_copy)
 }
 
 /// Does `n` draw nothing because it is hidden, or because every member of its group or layer does so?
 fn all_hidden(n: &Node) -> bool {
-    let shown = unclipping_members(n);
-    !n.visible || !shown.is_empty() && shown.iter().all(|c| all_hidden(c))
+    let mut shown = unclipping_members(n);
+    !n.visible || shown.clone().next().is_some() && shown.all(|c| all_hidden(c))
 }
 
 /// Does `n` give a Pathfinder operation nothing because everything in it is hidden? The clipping path
@@ -656,7 +671,7 @@ fn emptied(id: NodeId) -> Node {
 fn shows_leaf(n: &Node) -> bool {
     n.visible
         && match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => !is_drawn_image(n) && unclipping_members(n).iter().any(|c| shows_leaf(c)),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => !is_drawn_image(n) && unclipping_members(n).any(|c| shows_leaf(c)),
             NodeKind::Path { guide, clipping, .. } => !guide && !clipping,
             _ => matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Text(_)),
         }
@@ -688,7 +703,7 @@ pub(crate) fn shown_pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => unclipping_members(n).iter().for_each(|c| shown_pf_leaves(d, c, out)),
+                None => unclipping_shapes(n).for_each(|c| shown_pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -714,9 +729,7 @@ fn leaves_nothing(d: &Document, n: &Node, left: &dyn Fn(&Node) -> Option<Vec<Nod
     }
     match (left(n), &n.kind) {
         (Some(lv), _) => lv.is_empty() && shows_shape(d, n),
-        (None, NodeKind::Group { .. } | NodeKind::Layer { .. }) if !n.is_compound_shape() => {
-            unclipping_members(n).iter().any(|c| leaves_nothing(d, c, left))
-        }
+        (None, NodeKind::Group { .. } | NodeKind::Layer { .. }) if !n.is_compound_shape() => unclipping_shapes(n).any(|c| leaves_nothing(d, c, left)),
         _ => false,
     }
 }
@@ -772,19 +785,19 @@ fn name_pieces(n: &Node, pieces: &mut [Node]) {
             return None;
         }
         match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => members(n).iter().find_map(|c| backmost_name(c)),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => shape_members(n).find_map(|c| backmost_name(c)),
             NodeKind::Path { guide: true, .. } => None,
             _ => n.name.as_ref(),
         }
     }
     let joins = |e: &Effect| matches!(e.id.as_str(), "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude");
     if n.appearance.effects.iter().filter(|e| operates(e)).all(joins) {
-        let name = members(n).iter().find_map(|c| backmost_name(c));
+        let name = shape_members(n).find_map(|c| backmost_name(c));
         pieces.iter_mut().for_each(|p| p.name = name.cloned());
         return;
     }
     let mut names: HashMap<NodeId, &String> = HashMap::new();
-    for member in members(n) {
+    for member in shape_members(n) {
         let shared = backmost_name(member);
         member.walk(&mut |c| {
             if let Some(name) = c.name.as_ref().or(shared) {
@@ -825,8 +838,8 @@ fn shows_shape(d: &Document, n: &Node) -> bool {
         return false;
     }
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } if last_operation(n).is_none() => unclipping_members(n).iter().any(|c| shows_shape(d, c)),
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n).iter().any(|c| shows_shape(d, c)),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if last_operation(n).is_none() => unclipping_shapes(n).any(|c| shows_shape(d, c)),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => shape_members(n).any(|c| shows_shape(d, c)),
         _ => {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             effects::takes_part(Some(d), n, Some(&hook))
@@ -856,7 +869,7 @@ pub(crate) fn pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => unclipping_members(n).iter().for_each(|c| pf_leaves(d, c, out)),
+                None => unclipping_shapes(n).for_each(|c| pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -949,11 +962,11 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         return Ok(());
     }
     if !*clips {
-        return members(n).iter().try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
+        return shape_members(n).try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
-    let Some((first, rest)) = children.split_first() else { return Ok(()) };
+    let Some((first, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Ok(()) };
     let region = Arc::new(clip_region(first, clip.map(|c| &**c), precision)?);
-    rest.iter().try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
+    clipped.filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
 /// The region that clipping path `first` shows the members of its clip group through, inside
@@ -1026,7 +1039,7 @@ pub fn shape_count(n: &Node) -> usize {
                 let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
                 let operates = last_operation(n).is_some();
                 let in_shape = in_shape || reshaped || n.is_compound_shape() || operates;
-                for c in members(n) {
+                for c in shape_members(n) {
                     let clipping = matches!(c.kind, NodeKind::Path { clipping: true, guide: false, .. });
                     if operates && clipping && c.visible && has_points(c) {
                         *total += 1;
@@ -2107,7 +2120,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             }
             return Err(EngineError::Other(format!("{label} produced an empty result")));
         }
-        let new_node = if op == PathfinderOp::Unite {
+        let mut new_node = if op == PathfinderOp::Unite {
             let r =
                 results.into_iter().next().ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             // Test clipped leaves against the final outline, including art joined across roots.
@@ -2170,6 +2183,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let gid = d.alloc_id();
             Node::group(gid, children)
         };
+        super::textwrap::share_wrap(d, &mut new_node, &roots);
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
         Ok((vec![nid], no_area))
@@ -2313,11 +2327,13 @@ impl<'a> OffsetTargets<'a> {
 }
 
 /// Whether Offset Path works on member `c`, at index `i`, of group `n`: not on a hidden one, nor on a
-/// clipping path or the source shapes of a Shaper Group, which are not drawn. It works on a locked one
-/// only when `whole`: `n` is, or is in, a group whose members make the art together
+/// clipping path or the source shapes of a Shaper Group, which are not drawn, nor on the marked copy of
+/// a raised member ([`vectorcraft_doc::NodeExtras::raised_copy`]), which adds no shape. It works on a
+/// locked one only when `whole`: `n` is, or is in, a group whose members make the art together
 /// ([`offsets_stay_outside`]), and a locked member shapes that art too.
 fn takes_offsets(n: &Node, i: usize, c: &Node, whole: bool) -> bool {
-    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
+    let undrawn = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
+    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !c.extras().raised_copy && Some(i) != undrawn
 }
 
 /// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]). `whole`
@@ -2691,14 +2707,12 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         let plans: Vec<_> = targets.into_iter().filter_map(plan_for).collect();
         let paths = !sources.is_empty();
         let offset = |(path, rule, compound): &OffsetSource| {
-            let normalized;
-            let base = if *compound && path.is_closed() {
-                normalized = po::normalize(path, *rule);
-                &normalized
+            let offset = if *compound && path.is_closed() {
+                po::try_offset_path(&po::normalize(path, *rule), delta, join, miter)
             } else {
-                path
+                offset_filled(path, *rule, delta, join, miter)
             };
-            match po::try_offset_path(base, delta, join, miter) {
+            match offset {
                 Ok(p) => Ok(Some(p)),
                 Err(po::PathOpsError::NonFinite) => Ok(None),
                 Err(e) => Err(e),
@@ -2956,14 +2970,15 @@ pub(crate) fn outlined_stroke(
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
     if let Some(b) = stroke_brush(d, brushes, st) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
+        // On a print plate the art of the brush takes the plate's ink as it is made.
+        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), st, d.brush_plate.as_ref());
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
         let art = d.reid(&art);
-        let mut art = with_transparency(d, art, st.opacity, st.blend);
+        let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
@@ -3118,10 +3133,13 @@ pub(super) fn try_outline_strokes_with_retry(
     }
 }
 
-/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]).
+/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
+/// crop marks that a copy in it carries stay lines.
 fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
+    let marked = vectorcraft_render::effects::is_marked_copy(n);
     let Some(children) = n.children_mut() else { return Ok(()) };
-    for c in children.iter_mut() {
+    let drawn = if marked { 1 } else { children.len() };
+    for c in children.iter_mut().take(drawn) {
         if let Some(o) = try_outline_strokes(d, brushes, c)? {
             *c = Arc::new(o);
         } else if c.children().is_some() {
@@ -3187,7 +3205,8 @@ pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_bru
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
-/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]).
+/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]), or notes their loss
+/// ([`note_dropped`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
 pub(crate) fn replace_leaves(
@@ -3201,7 +3220,7 @@ pub(crate) fn replace_leaves(
     let (mut replacement, mut changed) = (root, 0);
     for l in lv {
         let Some(mut new) = f(d, &l)? else { continue };
-        new.take_text_wrap(&l);
+        note_dropped(new.take_text_wrap(&l));
         let nid = new.id;
         let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
@@ -3225,19 +3244,27 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the selected strokes with filled outlines using the current trimming setting.
 fn outline_selection(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let ids = s.edit("Outline Stroke", |d, sel| {
+    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// Replace the strokes of `roots` with filled outlines in one undo step, and select the results.
+fn outline_roots(s: &mut Session, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+    s.edit("Outline Stroke", |d, sel| {
         let before = d.clone();
         // Outlining the strokes in a graph does not move or scale its plot at the next redraw.
-        let graphs = super::graph::graphs_holding(d, &roots);
+        let graphs = super::graph::graphs_holding(d, roots);
         // A dimension selected with the art it measures keeps its own lines: it is out of the
         // document while the art is outlined.
-        let lifted = super::dimension::lift(d, &roots);
+        let lifted = super::dimension::lift(d, roots);
         let kept = !lifted.is_empty();
-        let ended = super::dimension::end_links(d, &roots);
+        let ended = super::dimension::end_links(d, roots);
         let brushes = vectorcraft_brush::library(d);
         let mut new_sel = vec![];
         let mut changed = 0;
-        for root in &roots {
+        for root in roots {
             let (id, n) = outline_strokes_under(d, &brushes, *root)?;
             new_sel.push(id);
             changed += n;
@@ -3251,8 +3278,7 @@ fn outline_selection(s: &mut Session) -> Result<Value> {
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());
         Ok(new_sel)
-    })?;
-    Ok(ids_json(&ids))
+    })
 }
 
 // ---------- Simplify / Add Anchor Points ----------

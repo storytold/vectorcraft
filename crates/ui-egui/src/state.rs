@@ -390,6 +390,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("tabs", "Tabs", "align-horizontal-justify-start"),
     ("history", "History", "history"),
     ("actions", "Actions", "dc-actions"),
+    (crate::panels::action_studio::ID, "Action Studio", "dc-action-studio"),
     ("info", "Info", "info"),
     ("docInfo", "Document Info", "dc-list-view"),
     ("navigator", "Navigator", "map"),
@@ -436,7 +437,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],
-    &["history", "actions", "info", "navigator"],
+    &["history", "actions", "actionStudio", "info", "navigator"],
     &["variables"],
 ];
 
@@ -660,6 +661,9 @@ pub struct UiState {
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]
     pub library_groups_closed: HashSet<(String, String)>,
+    /// The library whose items are selected in the Libraries panel, and the selected ones. Not saved.
+    #[serde(skip)]
+    pub(crate) library_picks: (String, Selection<crate::panels::libraries::ItemKey>),
     /// The Libraries panel's search text.
     #[serde(skip)]
     pub library_search: String,
@@ -1305,6 +1309,9 @@ pub struct UiState {
     /// The History panel's Show Bookmarks Only and the bookmark it shows for editing. Not saved.
     #[serde(skip)]
     pub history_ui: crate::panels::history::HistoryUi,
+    /// The Action Studio panel's selection and stepped playback. Not saved.
+    #[serde(skip)]
+    pub action_studio_ui: crate::panels::action_studio::ActionStudioUi,
     /// The Info panel's Hide Options. Not saved.
     #[serde(skip)]
     pub info_hide_options: bool,
@@ -1831,6 +1838,7 @@ impl Default for UiState {
             library_selection: HashMap::new(),
             libraries_list_view: false,
             library_groups_closed: HashSet::new(),
+            library_picks: Default::default(),
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),
@@ -2012,6 +2020,7 @@ impl Default for UiState {
             layers_ui: Default::default(),
             artboards_ui: Default::default(),
             history_ui: Default::default(),
+            action_studio_ui: Default::default(),
             info_hide_options: false,
             doc_info: Default::default(),
             links: Default::default(),

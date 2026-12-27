@@ -1,6 +1,7 @@
-//! Liang pattern matching for the bundled hyph-utf8 Indic patterns. Provenance and licenses:
-//! `crates/text/patterns/README.md`. Only bundled, trusted pattern data is parsed.
-use std::collections::BTreeMap;
+//! Liang pattern matching for the bundled hyph-utf8 Indic patterns, and for the polytonic Greek
+//! ones ([`super::bundled`]). Provenance and licenses: `crates/text/patterns/README.md`. Only
+//! bundled, trusted pattern data is parsed.
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -20,14 +21,14 @@ const SOURCES: [&str; 11] = [
 ];
 
 #[derive(Default)]
-struct Node {
+pub(super) struct Node {
     next: BTreeMap<char, Node>,
     weights: Vec<u8>,
 }
 
 impl Node {
     /// Read only the patterns block of a trusted bundled TeX file, ignoring comments and macros.
-    fn parse(source: &str) -> Self {
+    pub(super) fn parse(source: &str) -> Self {
         let mut root = Self::default();
         let mut active = false;
         for line in source.lines() {
@@ -61,8 +62,16 @@ impl Node {
         root
     }
 
+    /// Add every character the patterns name to `letters`, `.` (the edge of a word) included.
+    pub(super) fn add_letters_to(&self, letters: &mut BTreeSet<char>) {
+        for (letter, node) in &self.next {
+            letters.insert(*letter);
+            node.add_letters_to(letters);
+        }
+    }
+
     /// Overlay matched Liang weights on a boundary-padded word; odd maxima permit breaks.
-    fn points(&self, word: &str) -> Vec<usize> {
+    pub(super) fn points(&self, word: &str) -> Vec<usize> {
         let chars: Vec<char> = std::iter::once('.').chain(word.chars()).chain(std::iter::once('.')).collect();
         let mut weights = vec![0; chars.len() + 1];
         for start in 0..chars.len() {

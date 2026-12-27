@@ -577,9 +577,9 @@ impl Writer<'_> {
             self.gs.replace(Xy::OPAQUE),
             (self.clip.take(), std::mem::take(&mut self.shown)),
             (self.block_start, self.block_end),
-            // The art is the brush's own: not on `%_` lines, in a drawn look or in a symbol that
-            // first uses the brush.
-            (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol)),
+            // The art is the brush's own: not on `%_` lines, in a drawn look, in a symbol or in a
+            // pattern's tile that first uses the brush.
+            (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol), self.tile_level.take()),
             // The document's objects written with art styles, and those warned about for their hidden
             // members, by id: none of them is the brush's art, which may hold objects with the same ids.
             (std::mem::take(&mut self.styled), std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.hidden_moved)),
@@ -617,7 +617,7 @@ impl Writer<'_> {
             self.gs,
             (self.clip, self.shown),
             (self.block_start, self.block_end),
-            (self.hidden, self.in_look, self.in_symbol),
+            (self.hidden, self.in_look, self.in_symbol, self.tile_level),
             (self.styled, self.applied_groups, self.hidden_moved),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
@@ -640,12 +640,16 @@ impl Writer<'_> {
     }
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,
-    /// its settings for the object, the stroke's style and the brush by name. `None` when the brush
-    /// isn't written live, and for a Calligraphic stroke that follows its width points.
-    pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
+    /// its settings for the object (the stroke's own in place of the brush's), an Art brush's width
+    /// along the path where the stroke's width profile gives it, the stroke's style and the brush by
+    /// name. `closed`: as [`super::styles::path_profile`] takes it. `None` when the brush isn't
+    /// written live, for settings or a profile that aren't written, and for a Calligraphic stroke that
+    /// follows its width points.
+    pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
-        let (plugin, kind) = self.live_brush(name).map(|b| (b.plugin, b.brush.kind.clone()))?;
+        let written = self.live_brush(name)?;
+        let (plugin, kind) = (written.plugin, written.brush.with_stroke_options(&st.brush_options).ok()?.kind);
         if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
@@ -674,6 +678,18 @@ impl Writer<'_> {
                 for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
+                if let Some(p) = super::styles::varying_profile(st).filter(|_| st.brush_uses_width_profile) {
+                    let points = &super::styles::path_profile(st, p, closed)?.points;
+                    d.push_str("/Dictionary : /NotRecorded ,\n2 /Int (BSWidthSource) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n");
+                    super::styles::real_array(&mut d, "BSVariableWidthTValuesArray", points.iter().map(|q| q.0));
+                    if points.iter().all(|(_, left, right)| left == right) {
+                        super::styles::real_array(&mut d, "BSCenteredWidthsArray", points.iter().map(|q| q.1));
+                    } else {
+                        super::styles::real_array(&mut d, "BSLeftWidthsArray", points.iter().map(|q| q.1));
+                        super::styles::real_array(&mut d, "BSRightWidthsArray", points.iter().map(|q| q.2));
+                    }
+                    d.push_str("; (kAIBeautifulStrokesParamsDictKey) ,\n");
+                }
             }
             _ => return None,
         }
@@ -692,9 +708,10 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// Does the reader read the brushed strokes of style text `text` with their brushes on them, on an
-    /// object of `parts` subpaths ([`crate::import::BrushesRead::style_reads`])?
-    pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize) -> bool {
+    /// Does the reader read the brushed strokes of style text `text` with their brushes on them, at
+    /// the strokes' settings, on object `n` of `parts` subpaths
+    /// ([`crate::import::BrushesRead::style_reads`])?
+    pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize, n: &Node) -> bool {
         self.brush_set();
         let Some(parsed) = self.styles.parsed.get(text) else { return false };
         let written = &self.brush_set.written;
@@ -703,7 +720,27 @@ impl Writer<'_> {
                 written.iter().map(|b| (b.plugin, b.brush.name.as_str(), b.params.as_str(), b.art.as_ref())).collect();
             crate::import::BrushesRead::new(&brushes)
         });
-        read.style_reads(parsed, parts)
+        let strokes: Vec<&StrokeLayer> = n
+            .appearance
+            .items
+            .iter()
+            .filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
+            .filter(|s| s.brush.is_some() && !s.paint.is_none())
+            .collect();
+        read.style_reads(parsed, parts, n).is_some_and(|own| {
+            // A style lists the top stroke first, and the reader its strokes from the bottom up.
+            own.len() == strokes.len()
+                && own.iter().zip(&strokes).all(|(own, st)| {
+                    if own.is_empty() && st.brush_options.is_empty() {
+                        return true;
+                    }
+                    let Some(b) = written.iter().find(|b| Some(b.brush.name.as_str()) == st.brush.as_deref()) else { return false };
+                    match (b.brush.with_stroke_options(own), b.brush.with_stroke_options(&st.brush_options)) {
+                        (Ok(read), Ok(drawn)) => same_settings(&read, &drawn),
+                        _ => false,
+                    }
+                })
+        })
     }
 
     /// Do the live brushes on the strokes of `n` color their art, once the file is read back, as they
@@ -715,13 +752,16 @@ impl Writer<'_> {
         }
         self.brush_set();
         super::visible_items(n).into_iter().all(|i| {
-            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), paint, .. }) = i else { return true };
-            let key = (name.clone(), format!("{paint:?}"));
+            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), paint, brush_options, .. }) = i else { return true };
+            // The stroke can have a colorization of its own.
+            let key = (name.clone(), format!("{paint:?} {brush_options:?}"));
             if let Some(&kept) = self.brush_set.as_drawn.get(&key) {
                 return kept;
             }
-            let kept = self.live_brush(name).is_none_or(|b| match (&b.brush.kind, &b.art) {
-                (BrushKind::Art(a), Some(art)) => b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, a.colorization, paint),
+            let kept = self.live_brush(name).is_none_or(|b| match (b.brush.with_stroke_options(brush_options).map(|b| b.kind), &b.art) {
+                (Ok(BrushKind::Art(a)), Some(art)) => {
+                    b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, a.colorization, paint)
+                }
                 _ => true,
             });
             if self.brush_set.as_drawn.len() >= MAX_AS_DRAWN {

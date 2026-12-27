@@ -386,14 +386,14 @@ fn unshown(boxes: &SymbolBoxes, n: &Node, cut: bool) -> bool {
     if !*clip {
         return !children.is_empty() && children.iter().all(|c| unshown(boxes, c, cut));
     }
-    let Some((first, rest)) = children.split_first() else { return false };
-    let paint = first.clip_paint();
-    if (!cut && super::clip_path(first).is_some()) || [&paint.background, &paint.fill, &paint.stroke].into_iter().any(Option::is_some) {
+    let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return false };
+    let paint = clip.clip_paint();
+    if (!cut && super::clip_path(clip).is_some()) || [&paint.background, &paint.fill, &paint.stroke].into_iter().any(Option::is_some) {
         return false;
     }
-    let Some((outline, _)) = vectorcraft_effects::clip_outline(first) else { return true };
+    let Some((outline, _)) = vectorcraft_effects::clip_outline(clip) else { return true };
     let Some(region) = Region::new(&PathData::from_bezpath(&outline)) else { return false };
-    rest.iter().all(|c| unshown(boxes, c, true) || away(boxes, c, &region))
+    rest.all(|c| unshown(boxes, c, true) || away(boxes, c, &region))
 }
 
 /// Whether `n`, cut to `region`, is cut away in every copy ([`scales_whole`]).
@@ -408,14 +408,14 @@ fn find_unshown(boxes: &SymbolBoxes, n: &Node, cut: bool, found: &mut HashSet<*c
         found.insert(n);
         return;
     }
-    let NodeKind::Group { children, clip } = &n.kind else { return };
-    if !n.appearance.effects.is_empty() {
+    if !matches!(n.kind, NodeKind::Group { .. }) || !n.appearance.effects.is_empty() {
         return;
     }
-    let cuts = *clip && (cut || children.first().is_some_and(|c| super::clip_path(c).is_none()));
-    let region = children.first().filter(|_| cuts).and_then(|c| vectorcraft_effects::clip_outline(c));
+    let clip = n.clipping_path();
+    let cuts = clip.is_some_and(|c| cut || super::clip_path(c).is_none());
+    let region = clip.filter(|_| cuts).and_then(|c| vectorcraft_effects::clip_outline(c));
     let region = region.and_then(|(outline, _)| Region::new(&PathData::from_bezpath(&outline)));
-    for c in children.iter().skip(usize::from(*clip)) {
+    for c in n.children_over_clipping_path().skip(usize::from(clip.is_some())) {
         if region.as_ref().is_some_and(|r| away(boxes, c, r)) {
             found.insert(Arc::as_ptr(c));
         } else {
@@ -472,7 +472,7 @@ impl Writer<'_> {
     }
 
     /// How many more anchors of copies may be made, whether or not they are written ([`MADE_LIMITS`]).
-    fn made_room(&self) -> usize {
+    pub(super) fn made_room(&self) -> usize {
         self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.made_anchors)
     }
 
@@ -827,7 +827,7 @@ impl Writer<'_> {
     /// The art written since `c` was taken out, and is written again another way: none of it counts as
     /// left out yet, for objects or for anchors.
     pub(super) fn forget_left_out(&mut self, c: Charges) {
-        (self.left_out, self.left_out_anchors) = (c.left_out, c.left_out_anchors);
+        (self.left_out, self.left_out_anchors, self.on_path.cut) = (c.left_out, c.left_out_anchors, c.on_path_cut);
         self.replaced_since(c);
     }
 
@@ -929,9 +929,28 @@ impl Writer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::Affine;
+    use craft_geom::{Affine, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// A marked clipping path above the art of its group cuts that art away as one below it does.
+    #[test]
+    fn a_marked_clipping_path_above_its_art_cuts_it_away() {
+        let doc = Document::new(200.0, 100.0);
+        let square = |id: u64, x: f64, fill: Paint| {
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Node::path(NodeId(id), path, Appearance::basic(fill, Paint::None, 0.0))
+        };
+        for (x, away) in [(100.0, true), (5.0, false)] {
+            let mut clip = square(2, 0.0, Paint::None);
+            clip.set_clipping_path(true);
+            let children = vec![Arc::new(square(1, x, Paint::solid(Color::BLACK))), Arc::new(clip)];
+            let group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
+            assert_eq!(unshown(&doc.symbol_boxes(), &group, true), away, "art at {x}");
+        }
+    }
 
     /// A definition that fell short of objects first and then only of the anchors of copies keeps the
     /// room it lacked for objects, but no longer counts as lacking them.

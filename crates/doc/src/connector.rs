@@ -94,7 +94,7 @@ impl PortFrame {
             chain.windows(2).any(|pair| {
                 doc.node(pair[0]).is_some_and(|parent| {
                     !existing && matches!(parent.kind, NodeKind::Envelope { editing: false, .. })
-                        || parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
+                        || parent.clipping_path().is_some_and(|mask| mask.id == pair[1])
                 })
             })
         }) {

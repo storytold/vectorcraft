@@ -301,8 +301,9 @@ fn guides_are_not_layers() {
     assert_eq!(parse(&export(&b.build(), &o)).count, -3, "the group and the square");
 }
 
-/// A 1 pt line down from `x`, `y` to 20 pt below it, whose nib paints 10 pt past it on every side.
-fn nib_line(d: &mut Document, x: f64, y: f64) -> Node {
+/// A 1 pt line down from `x`, `y0` to `y1` for `d`, whose 20 pt round nib paints 10 pt past it on
+/// each side.
+fn nib_line(d: &mut Document, x: f64, y0: f64, y1: f64) -> Node {
     let mut lib = vectorcraft_brush::library(d);
     let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
         panic!("the 3 pt. Round brush")
@@ -311,16 +312,15 @@ fn nib_line(d: &mut Document, x: f64, y: f64) -> Node {
     vectorcraft_brush::store(d, &lib);
     let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
-    Node::path(d.alloc_id(), craft_geom::shapes::line((x, y).into(), (x, y + 20.0).into()), look)
+    Node::path(d.alloc_id(), craft_geom::shapes::line((x, y0).into(), (x, y1).into()), look)
 }
 
-/// The layer of a brushed stroke holds all of its brush art: the nib of a line from 50, 40 to 50, 60
-/// paints from 40, 30 to 60, 70.
+/// The layer of a brushed stroke holds all of its brush art: a 1 pt line from 50, 40 to 50, 60 whose
+/// 20 pt nib paints from 40, 30 to 60, 70.
 #[test]
 fn a_layer_holds_the_brush_art_of_its_strokes() {
     let mut d = Document::new(100.0, 100.0);
-    let line = nib_line(&mut d, 50.0, 40.0);
-    let layer = d.layers[0].id;
+    let (line, layer) = (nib_line(&mut d, 50.0, 40.0, 60.0), d.layers[0].id);
     d.insert(Some(layer), 0, line).unwrap();
     let f = export(&d, &opts(PsdOptions::default()));
     let rect = parse(&f).records[0].rect;
@@ -749,6 +749,24 @@ fn type_layer_keeps_fractional_widths_off() {
     let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
     let needle = b"/UseFractionalGlyphWidths false";
     assert!(engine.windows(needle.len()).any(|w| w == needle), "whole-point advances, as the pixels are drawn");
+    // A type layer has no place for another width than 1 pt.
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let t = type_node(&mut b, (10.0, 30.0), "Whole", |t| (t.fractional_widths, t.whole_width) = (false, 1.5));
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()));
+}
+
+/// The language type was made with, which a style replaced, is no part of its look.
+#[test]
+fn type_made_in_another_language_is_a_type_layer_once_a_style_replaced_it() {
+    use vectorcraft_doc::text::NewTypeDefaults;
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let made = NewTypeDefaults { language: Some("de"), char_align: None };
+    let t = type_node(&mut b, (10.0, 30.0), "Styled", |t| t.runs[0].style.new_type = made);
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    assert_eq!(parse(&file).records.iter().filter(|r| r.type_tool.is_some()).count(), 1);
 }
 
 #[test]
@@ -867,7 +885,7 @@ fn art_that_blends_with_the_layers_below_is_a_layer_of_its_own() {
 #[test]
 fn brush_art_that_blends_with_the_layer_below_is_a_layer_of_its_own() {
     let doc = shaded(|b| {
-        let line = nib_line(&mut b.doc, 57.0, 20.0);
+        let line = nib_line(&mut b.doc, 57.0, 20.0, 40.0);
         b.add(multiply(named(line, "Shade")));
     });
     let (file, lost) = export_lost(&doc, PsdOptions::default());
@@ -901,6 +919,19 @@ fn blending_art_in_a_sublayer_or_a_group_is_split_out_of_it() {
     // Maximum Editability writes a group as one layer, and splits it for the same reason.
     let (file, lost) = export_lost(&doc, PsdOptions { max_editability: true, ..PsdOptions::default() });
     assert!(rows(&file).contains(&("Deep".to_string(), *b"mul ", None)) && lost.is_empty(), "{lost:?}");
+}
+
+/// A line 7 pt beside the orange blends with it where its brush art, which reaches 10 pt from the
+/// line, paints over the orange.
+#[test]
+fn a_brushed_stroke_blends_with_a_layer_that_only_its_brush_art_reaches() {
+    let doc = shaded(|b| {
+        let line = named(nib_line(&mut b.doc, 57.0, 20.0, 40.0), "Shade");
+        b.add(multiply(line));
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    assert!(rows(&file).contains(&("Shade".to_string(), *b"mul ", None)), "{:?}", rows(&file));
+    assert!(lost.is_empty(), "{lost:?}");
 }
 
 /// A layer stays one pixel layer, without a warning, when its blending art meets no layer below.

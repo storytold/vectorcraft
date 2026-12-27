@@ -94,6 +94,8 @@ fn export_with_report_inner(
         hidden: set.writes_layers() && !doc.page_knockout,
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
+        masks: true,
+        tiles: true,
     };
     // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
     // on the baked pieces so only pieces that survive export report lost ink.
@@ -136,7 +138,8 @@ fn export_with_report_inner(
             crate::pages::decoded_size(large.len())
         ));
     } else if let Some(native) = native {
-        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
+        let active = opts.private_data.as_ref().map(|p| p.active_artboard);
+        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, active, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
     }
@@ -263,6 +266,13 @@ fn pages(doc: &Document, opts: &PdfOptions) -> Result<Vec<(usize, PageBoxes)>, P
 /// artboard with the bleed and the printer's marks), in page order.
 pub fn page_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
     Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.media).collect())
+}
+
+/// What each page of `doc` exported with `opts` draws of the art, in document space (its bleed
+/// box: the artboard with the bleed; the art is clipped there, and the printer's marks lie
+/// outside it), in page order.
+pub fn page_art_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
+    Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.bleed).collect())
 }
 
 /// The largest side of a page in units of its default user space that ISO 32000-1 (Annex C.2)

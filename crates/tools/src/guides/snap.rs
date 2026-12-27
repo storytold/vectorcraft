@@ -240,7 +240,7 @@ impl PointSnap {
         snap.size_reference = true;
         if (snap.targets.is_some() || snap.pixels.is_some()) && cx.smart_guides && cx.preview_bounds {
             let (shown, ids) = (crate::drawn::shown_selection(cx.doc, cx.selection), crate::select::measurement_ids(cx));
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &ids, cx.edges_measure());
+            snap.edges = vectorcraft_effects::preview::box_bounds_with(&shown, &ids, cx.edges_measure(), cx.square_box);
             snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, &ids, g.angle));
         }
         snap

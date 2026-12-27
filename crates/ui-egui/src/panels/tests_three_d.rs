@@ -107,6 +107,132 @@ fn an_object_type_applies_its_effect_then_changes_it_in_place() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// #14013: switching object types remembers each type's settings. Extrude's depth and bevel
+/// come back after a round trip through Plane, while the shared rotation stays as Plane left it.
+#[test]
+fn switching_object_types_remembers_each_types_settings() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0, "bevel": "rounded", "rotationX": 15.0}})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    assert_eq!(undo_len(&app), history + 1, "the switch is one undo step");
+    // The shared rotation moves on Plane: switching back must keep Plane's value, not Extrude's.
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"rotationX": 40.0}})).unwrap();
+    // Undoing and redoing back across the type switch keeps Extrude's remembered settings.
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.extrude");
+    app.run("edit.redo", json!({})).unwrap();
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    let history = undo_len(&app);
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    assert_eq!(undo_len(&app), history + 1, "the switch back is one undo step");
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(70.0), "extrude's depth comes back");
+    assert_eq!(merged["bevel"], json!("rounded"), "extrude's bevel comes back");
+    assert_eq!(merged["rotationX"], json!(40.0), "the shared rotation stays as Plane left it");
+}
+
+/// #14013: an object that never had the destination type takes its defaults, not another
+/// object's remembered settings.
+#[test]
+fn switching_types_does_not_share_settings_between_objects() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    // A second object that was never extruded takes Extrude's defaults.
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    let params_of = |app: &VectorcraftApp, id: u64| {
+        let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        vectorcraft_effects::merged_params(&n.appearance.effects[0].id, &n.appearance.effects[0].params)
+    };
+    assert_eq!(params_of(&app, b)["depth"], json!(50.0), "the new object takes the defaults");
+    // The first object still brings back its own depth.
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!(params_of(&app, a)["depth"], json!(70.0), "the first object's depth comes back");
+}
+
+/// #14013: two selected objects with different depths each bring back their own.
+#[test]
+fn switching_types_remembers_each_selected_objects_settings() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 90.0}})).unwrap();
+    let params_of = |app: &VectorcraftApp, id: u64| {
+        let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        vectorcraft_effects::merged_params(&n.appearance.effects[0].id, &n.appearance.effects[0].params)
+    };
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(undo_len(&app), history + 1, "the switch is one undo step");
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!(undo_len(&app), history + 2, "the switch back is one undo step");
+    assert_eq!(params_of(&app, a)["depth"], json!(70.0), "the first object's depth comes back");
+    assert_eq!(params_of(&app, b)["depth"], json!(90.0), "the second object's depth comes back");
+}
+
+/// #14013: deleting a mapped symbol does not block switching back to the type that used it.
+/// Graphics stay with the conversion, so they are not seeded from the remembered settings: the
+/// side graphic Plane drops is not seeded back onto Extrude once its symbol is gone.
+#[test]
+fn switching_types_after_a_mapped_symbol_is_deleted() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic", "face": "side"})).unwrap();
+    assert_eq!(graphics(&app).as_array().map(Vec::len), Some(1));
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(graphics(&app).as_array().map(Vec::len), Some(0), "plane drops the side graphic");
+    app.run("symbol.delete", json!({"name": "Graphic"})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!(effect(&app).0, "threeD.extrude");
+    assert_eq!(undo_len(&app), history + 1, "the switch back is one undo step");
+    assert_eq!(graphics(&app).as_array().map(Vec::len), Some(0), "the deleted graphic is not seeded back");
+}
+
+/// #14013: removing a converted 3D effect (whether replaced by a new one at the same position or
+/// undone back) does not seed the effect with the removed effect's remembered settings.
+#[test]
+fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(50.0), "replacement effect takes default depth, not removed effect's 70");
+
+    // Removing without replacing and undoing the removal keeps the entry cleared.
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(50.0), "undone removal keeps the cache cleared and uses default depth");
+}
+
 /// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
 #[test]
 fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {
@@ -1357,8 +1483,7 @@ fn expand_as_wireframes_replaces_the_object_with_its_edges() {
     assert_eq!(undo_len(&app), history);
 }
 
-/// With General › Expand as Wireframes Traces Strokes as Single Lines on, the panel's button gives a
-/// stroked plane as one path.
+/// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.
 #[test]
 fn expand_as_wireframes_follows_the_single_lines_preference() {
     for on in [false, true] {
@@ -1370,6 +1495,63 @@ fn expand_as_wireframes_follows_the_single_lines_preference() {
         super::expand_as_wireframes(&mut app).unwrap();
         let paths = app.session.active().unwrap().doc.node(id).unwrap().children().unwrap().len();
         assert_eq!(paths == 1, on, "{on}: {paths} paths");
+    }
+}
+
+/// Trace Strokes as Single Lines beside Expand as Wireframes shows and sets the preference, with a click and with
+/// Space, and leaves the document alone.
+#[test]
+fn the_single_lines_box_sets_the_preference() {
+    use crate::tests::panel_harness::Panel;
+
+    const BOX: &str = "Trace Strokes as Single Lines";
+    let mut app = app();
+    set_type(&mut app, "plane").unwrap();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    let shown = |panel: &Panel| (panel.toggled(BOX), panel.app().session.prefs.wireframes_trace_strokes_as_lines);
+    assert_eq!(shown(&panel), (Some(Mixed::Same(false)), false));
+    panel.click(BOX);
+    panel.frame();
+    assert_eq!(shown(&panel), (Some(Mixed::Same(true)), true));
+    assert!(panel.app().take_prefs_changed(), "the host saves the preference now");
+    panel.focus(BOX);
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(shown(&panel), (Some(Mixed::Same(false)), false));
+    assert_eq!(undo_len(&panel.app()), history);
+}
+
+/// With no 3D object to show the settings of, the panel still sets Trace Strokes as Single Lines. Expand as Wireframes
+/// is dimmed until a 3D object is selected, also after another object.
+#[test]
+fn the_single_lines_box_shows_without_a_3d_object_first() {
+    use crate::tests::panel_harness::Panel;
+
+    const BOX: &str = "Trace Strokes as Single Lines";
+    let unselected = || {
+        let mut app = app();
+        app.run("select.none", json!({})).unwrap();
+        app
+    };
+    let plain_first = || {
+        let mut app = app();
+        let plain = app.session.active().unwrap().selection.objects[0].0;
+        let solid = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        set_type(&mut app, "extrude").unwrap();
+        app.run("select.set", json!({ "ids": [plain, solid] })).unwrap();
+        app
+    };
+    let no_document = VectorcraftApp::new(Session::new(), Services::default());
+    for (case, app, expands) in
+        [("no document", no_document, false), ("no selection", unselected(), false), ("no effect", app(), false), ("mixed", plain_first(), true)]
+    {
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.enabled("Expand as Wireframes"), expands, "{case}");
+        panel.click(BOX);
+        panel.frame();
+        assert_eq!(panel.toggled(BOX), Some(Mixed::Same(true)), "{case}");
+        assert!(panel.app().session.prefs.wireframes_trace_strokes_as_lines, "{case}");
     }
 }
 

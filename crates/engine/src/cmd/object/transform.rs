@@ -26,49 +26,150 @@ pub(crate) fn check_origin(p: &Value, cmd: &str) -> Result<()> {
     }
 }
 
-fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
+/// The center a transform without `origin` acts about ([`pivot_origin`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pivot {
+    /// The center of the objects' box square to the page, which their X, Y, W and H measure. A flip
+    /// along the page's horizontal or vertical axis leaves that box where it is, unless ruler guides
+    /// selected with the objects count toward the center ([`objects_center`]).
+    Page,
+    /// The center of the bounding box, turned with rotated objects.
+    Box,
+    /// The center of the bounding box for Rotate, Shear and a saved step that has no `pivot`. Unlike
+    /// [`Pivot::Box`], it is that of the direct-selected anchors also with Transform Objects off.
+    Unnamed,
+}
+
+/// The [`Pivot`] of `object.scale` and `object.reflect`, from their `pivot`: `"page"` or `"box"`, and
+/// without it the one their `basis` names (`page`). With no `origin` the journal notes it. A saved
+/// step without `pivot` (recorded before it) acts about the center it did when it was recorded.
+fn named_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<Pivot> {
+    let page = match choice(p, cmd, "pivot", &["page", "box"])? {
+        Some(pivot) => pivot == "page",
+        None if s.replaying() => return Ok(Pivot::Unnamed),
+        None => page,
+    };
+    if point_param(p, "origin").is_none() {
+        s.note_journal("pivot", json!(if page { "page" } else { "box" }));
+    }
+    Ok(if page { Pivot::Page } else { Pivot::Box })
+}
+
+/// An error unless `originRel` is omitted, null, or `[rx, ry]` with two finite numbers (offset
+/// from the target's oriented bounding-box center in fractions of its width and height).
+fn check_origin_rel(p: &Value, cmd: &str) -> Result<()> {
+    match p.get("originRel") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => match point_param(p, "originRel") {
+            Some(o) if v.as_array().is_some_and(|a| a.len() == 2) && o.x.is_finite() && o.y.is_finite() => Ok(()),
+            _ => Err(bad(cmd, "originRel must be [x, y] with two numbers")),
+        },
+    }
+}
+
+/// Express `o` relative to the oriented bounding box of `ids`, in fractions of its width and
+/// height from its center. Zero-width or zero-height axes yield `0.0`.
+pub(crate) fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
+    let b = s.transform_box(ids)?;
+    let local_o = b.to_local(o);
+    let local_c = b.rect.center();
+    let (w, h) = (b.rect.width(), b.rect.height());
+    let rx = if w.abs() > 1e-9 { (local_o.x - local_c.x) / w } else { 0.0 };
+    let ry = if h.abs() > 1e-9 { (local_o.y - local_c.y) / h } else { 0.0 };
+    (rx.is_finite() && ry.is_finite()).then_some([rx, ry])
+}
+
+/// Resolve an `originRel` offset against the oriented bounding box of `ids`.
+pub(crate) fn resolve_relative_pivot(s: &Session, ids: &[NodeId], rel: Point) -> Option<Point> {
+    let b = s.transform_box(ids)?;
+    let local_c = b.rect.center();
+    let p = b.to_doc() * Point::new(local_c.x + rel.x * b.rect.width(), local_c.y + rel.y * b.rect.height());
+    (p.x.is_finite() && p.y.is_finite()).then_some(p)
+}
+
+/// Find a fixed point of affine transform `m` relative to box `b`: the unique fixed point when
+/// `I - A` is invertible (2D scale, rotation, combined linear transform), or the fixed point on
+/// the fixed line closest to `b`'s center for rank-1 transforms (1D scale, reflection, shear).
+/// Returns `None` for pure translations, identity, or inconsistent transforms (glide reflections).
+pub(crate) fn fixed_point_for_box(m: Affine, b: OrientedBox) -> Option<Point> {
+    let [a, b1, c, d, e, f] = m.as_coeffs();
+    let (k00, k01, k10, k11) = (1.0 - a, -c, -b1, 1.0 - d);
+    let det = k00 * k11 - k01 * k10;
+    if det.abs() > 1e-9 {
+        let px = (k11 * e - k01 * f) / det;
+        let py = (-k10 * e + k00 * f) / det;
+        return (px.is_finite() && py.is_finite()).then_some(Point::new(px, py));
+    }
+    let n0 = k00 * k00 + k01 * k01;
+    let n1 = k10 * k10 + k11 * k11;
+    if n0.max(n1) <= 1e-12 {
+        return None;
+    }
+    let center = b.to_doc() * b.rect.center();
+    let rhs0 = e - (k00 * center.x + k01 * center.y);
+    let rhs1 = f - (k10 * center.x + k11 * center.y);
+    let (rx, ry, s, n2, ox, oy, os) = if n0 >= n1 { (k00, k01, rhs0, n0, k10, k11, rhs1) } else { (k10, k11, rhs1, n1, k00, k01, rhs0) };
+    let dx = rx * s / n2;
+    let dy = ry * s / n2;
+    if (ox * dx + oy * dy - os).abs() > 1e-6 * (1.0 + os.abs()) {
+        return None;
+    }
+    let p = Point::new(center.x + dx, center.y + dy);
+    (p.x.is_finite() && p.y.is_finite()).then_some(p)
+}
+
+/// The point a transform of `ids` acts about: the `origin` param, else the center of the direct-selected
+/// anchors that transform alone, else the center of the box that `pivot` names.
+fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], pivot: Pivot) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
     }
-    // Direct-selected anchors transform alone (see [`apply_transform`]), about their own centre.
+    // Direct-selected anchors transform alone (see [`apply_transform`]), about their own centre. With
+    // a copy or with Transform Objects off, the whole objects or their pattern tiles transform.
     let st = s.doc()?;
-    let copy = bool_or(p, "copy", false);
+    let alone = !bool_or(p, "copy", false) && (transforms_objects(p) || pivot == Pivot::Unnamed);
     let drawn_anchors = is_drawn(p) && !st.selection.anchors.is_empty() && p.get("ids").is_none_or(Value::is_null);
-    if !copy
+    if alone
         && drawn_anchors
         && let Some(bounds) = s.selection_page_bounds()
     {
         return Ok(bounds.center());
     }
     let shown = measured_doc(st, p, ids);
-    if !copy
+    if alone
         && !drawn_anchors
         && !st.selection.anchors.is_empty()
         && let Some(b) = effects::preview::anchor_bounds_with(&st.selection, &shown, s.bounds_measure())
     {
         return Ok(b.center());
     }
-    objects_center(s, st, p, ids, &shown)
+    objects_center(s, st, p, ids, &shown, pivot == Pivot::Page)
 }
 
-/// [`origin_of`] for a command that transforms the objects `ids` whole, whatever anchors are
+/// [`pivot_origin`] for a command that transforms the objects `ids` whole, whatever anchors are
 /// direct-selected: the `origin` param, else the center of the box including any ruler guides that scale with them.
 pub(super) fn objects_origin(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
     }
     let st = s.doc()?;
-    objects_center(s, st, p, ids, &measured_doc(st, p, ids))
+    objects_center(s, st, p, ids, &measured_doc(st, p, ids), false)
 }
 
 /// The center of the bounding box of `ids` in `shown`, the document they are measured in
-/// ([`measured_doc`]), together with the selected ruler guides that transform with them.
-fn objects_center(s: &Session, st: &DocState, p: &Value, ids: &[NodeId], shown: &Document) -> Result<Point> {
+/// ([`measured_doc`]), together with the selected ruler guides that transform with them. With `page`,
+/// the box is the one square to the page also while the bounding box is turned.
+fn objects_center(s: &Session, st: &DocState, p: &Value, ids: &[NodeId], shown: &Document, page: bool) -> Result<Point> {
     // Selected ruler guides transform with the selection (not with objects named by `ids`, nor
     // with Transform Objects off), so the center is that of the objects' box and the guides'
     // lines together.
     let guides = if p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) { editable_guides(s)? } else { vec![] };
-    let boxed = effects::preview::oriented_bounds_with(shown, ids, s.bounds_measure());
+    let measure = s.bounds_measure();
+    let boxed = if page && shown.bbox_angle(ids) != 0.0 {
+        effects::preview::page_bounds_readout_with(shown, ids, measure).map(|readout| OrientedBox::aligned(readout.rect))
+    } else {
+        effects::preview::oriented_bounds_with(shown, ids, measure)
+    };
     if guides.is_empty() {
         return boxed.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()));
     }
@@ -81,18 +182,26 @@ fn objects_center(s: &Session, st: &DocState, p: &Value, ids: &[NodeId], shown: 
     b.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()))
 }
 
-/// [`origin_of`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
+/// [`pivot_origin`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
 /// single live rectangle, ellipse, polygon or star turns about the center it was drawn about
 /// ([`vectorcraft_doc::LiveShape::center`], where its center point is drawn), unless direct-selected
-/// anchors or ruler guides turn with it. With no `origin` and that policy, the journal notes
-/// `pivot: "shape"` whatever is selected, so a recorded step played later on a single live shape
-/// turns it about its center. `pivot` "box", and a saved step without `pivot` (recorded before it),
-/// turn about the bounding box's center.
+/// anchors or ruler guides turn with it. `pivot` "page" does the same for a single live shape, and
+/// turns anything else about the center of its bounds square to the page. With no `origin` and either
+/// policy, the journal notes the `pivot` whatever is selected, so a recorded step played later on a
+/// single live shape turns it about its center. `pivot` "box", and a saved step without `pivot`
+/// (recorded before it), turn about the bounding box's center.
 fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
-    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box"])?;
-    let shape = (pivot == Some("shape") || (pivot.is_none() && !s.replaying())) && point_param(p, "origin").is_none();
+    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box", "page"])?;
+    let has_origin = point_param(p, "origin").is_some();
+    let rel = (!has_origin).then(|| point_param(p, "originRel")).flatten();
+    if let Some(rel) = rel
+        && let Some(resolved) = resolve_relative_pivot(s, ids, rel)
+    {
+        return Ok(resolved);
+    }
+    let shape = (matches!(pivot, Some("shape" | "page")) || (pivot.is_none() && !s.replaying())) && !has_origin && rel.is_none();
     if shape {
-        s.note_journal("pivot", json!("shape"));
+        s.note_journal("pivot", json!(pivot.unwrap_or("shape")));
     }
     if shape && let [id] = ids {
         let st = s.doc()?;
@@ -107,7 +216,7 @@ fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
             return Ok(c);
         }
     }
-    origin_of(s, p, ids)
+    pivot_origin(s, p, ids, if pivot == Some("page") { Pivot::Page } else { Pivot::Unnamed })
 }
 
 /// The selected ruler guides that a transform changes: those that can be edited.
@@ -435,6 +544,27 @@ fn has_pattern_tiles_at(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bo
 pub(crate) fn transforms_objects(p: &Value) -> bool {
     bool_or(p, "objects", true)
 }
+
+/// If `m` is a pure rotation (uniform unit scale, no shear/reflection, non-zero angle), returns
+/// `(angle_deg_ccw, pivot_on_page)` matching `object.rotate`'s sign convention (y-down).
+pub(crate) fn rotation_from_matrix(m: Affine) -> Option<(f64, Point)> {
+    let [a, b, c, d, e, f] = m.as_coeffs();
+    if (a - d).abs() >= 1e-9 || (b + c).abs() >= 1e-9 || (a * a + b * b - 1.0).abs() >= 1e-9 {
+        return None;
+    }
+    let det = (1.0 - a) * (1.0 - a) + b * b;
+    if det <= 1e-12 {
+        return None;
+    }
+    let ox = ((1.0 - a) * e - b * f) / det;
+    let oy = (b * e + (1.0 - a) * f) / det;
+    let angle = -b.atan2(a).to_degrees();
+    (ox.is_finite() && oy.is_finite() && angle.is_finite()).then_some((angle, Point::new(ox, oy)))
+}
+
+/// The `object.rotate` switches that `object.transform` shares, kept when Action Studio converts
+/// a pure-rotation `object.transform` matrix into `object.rotate`.
+pub(crate) const ROTATE_TRANSFORM_SWITCHES: [&str; TRANSFORM_SWITCHES.len()] = TRANSFORM_SWITCHES;
 
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
@@ -1041,6 +1171,7 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     // An object selected in a symbol instance's art stays where the symbol puts it: the selection
     // is left as it is, and the reply's warning goes to the status bar.
     if p.get("ids").is_none() && crate::cmd::brushsym::selected_part(s)?.is_some() {
+        s.rotate_pivot_rel = None;
         return Ok(json!({ "warning": crate::cmd::brushsym::part_only().to_string() }));
     }
     let (ids, anchors) = match ids_param(p, "ids", "object.transform")? {
@@ -1049,6 +1180,14 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         Some(v) => (outermost_once(&s.doc()?.doc, v), false),
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors {
+            let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(&ids).and_then(|b| fixed_point_for_box(m, b)));
+            fixed.and_then(|pivot| relative_pivot(s, &ids, pivot))
+        } else {
+            None
+        };
+    }
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves
     // the group.
     let moved = if bool_or(p, "releaseOutside", false) && !bool_or(p, "copy", false) && !anchors {
@@ -1131,14 +1270,19 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
     };
     let objects = transforms_objects(p);
+    let with = p.get("with").is_some_and(|v| !v.is_null());
     if objects && !s.doc()?.selection.anchors.is_empty() {
-        // When the anchors move by 0, the document and its undo history stay as they are.
-        if dx == 0.0 && dy == 0.0 {
+        // When the anchors move by 0, the document and its undo history stay as they are. The anchors
+        // `with` lists are checked all the same.
+        if dx == 0.0 && dy == 0.0 && !with {
             return ok();
         }
-        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
+        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with"]);
         (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
+    }
+    if with {
+        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
@@ -1169,12 +1313,16 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.rotate")?;
     check_switches(p, &["absolute"], "object.rotate")?;
     check_origin(p, "object.rotate")?;
+    check_origin_rel(p, "object.rotate")?;
     let ids = selected_roots_to_transform(s)?;
     // A bounding box angle is that of objects; ruler guides selected alone have none.
     if bool_or(p, "absolute", false) && ids.is_empty() {
         return Err(bad("object.rotate", "absolute needs objects selected: ruler guides have no bounding box angle"));
     }
     let o = rotate_origin(s, p, &ids)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
         angle = craft_geom::normalize_deg(angle - measured_doc(s.doc()?, p, &ids).bbox_angle(&ids));
@@ -1188,11 +1336,16 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["sy"], "object.scale")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.scale")?;
     check_origin(p, "object.scale")?;
+    let page = page_basis(p, "object.scale")?;
+    let pivot = named_pivot(s, p, "object.scale", page)?;
     let ids = selected_roots_to_transform(s)?;
-    let o = origin_of(s, p, &ids)?;
+    let o = pivot_origin(s, p, &ids, pivot)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
     let sx = f64_req(p, "sx", "object.scale")?;
     let (sx, sy) = scale_factors(sx, f64_or(p, "sy", sx)).map_err(|e| bad("object.scale", e))?;
-    let frame = basis_frame(s, p, "object.scale", &ids)?;
+    let frame = basis_frame(s, p, &ids, page)?;
     apply_transform(s, "Scale", ids, about(o, frame.conjugate(Affine::scale_non_uniform(sx, sy))), p, true)
 }
 
@@ -1206,16 +1359,19 @@ pub fn scale_factors(sx: f64, sy: f64) -> std::result::Result<(f64, f64), String
     Ok((sx, sy))
 }
 
-/// The frame that `object.scale` and a named `object.reflect` act in, from the `basis` param:
-/// `"box"` (the default) is the bounding box of `ids`, turned with rotated objects until Reset
-/// Bounding Box ([`Document::bbox_angle`]); `"page"` is the page's axes. Anchors selected with
+/// Whether the `basis` param of `object.scale` and `object.reflect` is `"page"`, the default, and not
+/// `"box"`. Any other value is an error.
+fn page_basis(p: &Value, cmd: &str) -> Result<bool> {
+    Ok(choice(p, cmd, "basis", &["page", "box"])? != Some("box"))
+}
+
+/// The frame that `object.scale` and a named `object.reflect` act in, from their `basis`
+/// ([`page_basis`]): with `page`, the page's axes; else the bounding box of `ids`, turned with
+/// rotated objects until Reset Bounding Box ([`Document::bbox_angle`]). Anchors selected with
 /// Direct Selection (with no copy and Transform Objects on) transform along the page's axes, as
-/// their own box does. The basis joins the journal entry, so a replay acts in the same frame. A
-/// saved step without `basis` ([`Session::replay`]) was recorded before Scale and Reflect followed
-/// the box, so it acts along the page's axes, as it did when it was recorded.
-fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<OrientedBox> {
-    let basis = choice(p, cmd, "basis", &["box", "page"])?;
-    let page = basis == Some("page") || (basis.is_none() && s.replaying());
+/// their own box does. The journal records the step's explicit or default basis. Replay resolves
+/// that basis against the selection at the time.
+fn basis_frame(s: &mut Session, p: &Value, ids: &[NodeId], page: bool) -> Result<OrientedBox> {
     let st = s.doc()?;
     let anchors = !bool_or(p, "copy", false)
         && transforms_objects(p)
@@ -1228,14 +1384,18 @@ fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<
 pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.reflect")?;
     check_origin(p, "object.reflect")?;
+    let page = page_basis(p, "object.reflect")?;
+    let pivot = named_pivot(s, p, "object.reflect", page)?;
     let ids = selected_roots_to_transform(s)?;
-    let o = origin_of(s, p, &ids)?;
-    // A named axis is the bounding box's own (see [`basis_frame`]); an angle is a line on the page.
+    let o = pivot_origin(s, p, &ids, pivot)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
+    // A named axis is one of the `basis` frame's (see [`basis_frame`]); an angle is a line on the page.
     let named = reflect_axis(p.get("axis")).map_err(|e| bad("object.reflect", e))?;
     let m = match named {
-        Some(m) => basis_frame(s, p, "object.reflect", &ids)?.conjugate(m),
+        Some(m) => basis_frame(s, p, &ids, page)?.conjugate(m),
         None => {
-            choice(p, "object.reflect", "basis", &["box", "page"])?;
             let t = -p.get("axis").and_then(Value::as_f64).unwrap_or(90.0).to_radians();
             Affine::rotate(t) * Affine::scale_non_uniform(1.0, -1.0) * Affine::rotate(-t)
         }
@@ -1244,7 +1404,7 @@ pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The reflection `object.reflect` applies for its `axis` param: the matrix for a named axis
-/// (`"vertical"`, the default, or `"horizontal"`), in the bounding box's frame; `None` for an angle,
+/// (`"vertical"`, the default, or `"horizontal"`), in the `basis` frame; `None` for an angle,
 /// which is a line on the page; or the error for any other value.
 pub fn reflect_axis(axis: Option<&Value>) -> std::result::Result<Option<Affine>, String> {
     match axis {
@@ -1286,8 +1446,16 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
     check_origin(p, "object.shear")?;
     let t = shear_tangent(f64_or(p, "angle", 0.0)).map_err(|e| bad("object.shear", e))?;
+    let pivot = match choice(p, "object.shear", "pivot", &["box", "page"])? {
+        Some("page") => Pivot::Page,
+        Some(_) => Pivot::Box,
+        None => Pivot::Unnamed,
+    };
     let ids = selected_roots_to_transform(s)?;
-    let o = origin_of(s, p, &ids)?;
+    let o = pivot_origin(s, p, &ids, pivot)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
     let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
     // A named axis, or a line on the page at an angle in degrees, counter-clockwise from horizontal.
     let m = match p.get("axis") {
@@ -1324,9 +1492,9 @@ const SHEAR_AXIS_MAX: f64 = 359.0;
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate"], "object.transformAgain")?;
+    check_switches(p, &["interpolate", "onePlane"], "object.transformAgain")?;
     if let Some(again) = s.doc()?.last_perspective.clone() {
-        return crate::cmd::distortcmds::transform_again(s, &again);
+        return crate::cmd::distortcmds::transform_again(s, &again, p);
     }
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);

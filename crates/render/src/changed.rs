@@ -153,6 +153,7 @@ impl crate::Renderer {
         self.rasterize_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.shown_kept = self.shown_bounds.len();
+        self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);
     }
 
     /// The bytes of the art made to measure objects that this renderer holds to draw them
@@ -349,9 +350,10 @@ impl crate::Renderer {
                 1
             }
         } else {
-            if let NodeKind::Group { children, clip } = &n.kind {
+            if let NodeKind::Group { children, .. } = &n.kind {
+                let clip = n.clipping_path_index();
                 for (index, c) in children.iter().enumerate() {
-                    self.translucent_in(symbols, c, *clip && index == 0, around);
+                    self.translucent_in(symbols, c, clip == Some(index), around);
                 }
             }
             let paints = |i: &&AppearanceItem| i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);

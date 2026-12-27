@@ -17,7 +17,8 @@ use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::super::flatten::{
-    FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, live_instance_warning, see_through_images,
+    FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, SPOTS_IN_PROCESS, flatten_document_noting_in, live_instance_warning,
+    see_through_images,
 };
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
@@ -671,11 +672,13 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     false
 }
 
-/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, leaving out
-/// the layers that don't print unless the PDF writes them.
+/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
+/// each draws the art (its bleed box: with printer's marks, the art is clipped there and type cut
+/// off short of the marks runs over the page's edge), leaving out the layers that don't print
+/// unless the PDF writes them.
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
-    let areas = vectorcraft_pdf::page_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
+    let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
 }
 
@@ -744,7 +747,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let left_out = super::super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
@@ -762,6 +765,7 @@ fn encode_carrying_at(
     }
     // The editing copy holds all of the art, whatever the pages show.
     let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
+    let left_out_before_copy = super::super::rasterfx::LeftOut::so_far();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
@@ -776,6 +780,7 @@ fn encode_carrying_at(
         }
     }
     let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
+    let blend_steps_in_copy = left_out_before_copy.lost_blend_steps();
     let set = &opts.settings;
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
@@ -805,8 +810,8 @@ fn encode_carrying_at(
         &art,
         &shown,
         hidden,
-        || write_pages(cmd, &art, &opts, p, &regions),
-        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
+        || write_pages(cmd, &art, &opts, p, &regions, hidden),
+        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))),
         |art| {
             let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
@@ -848,19 +853,23 @@ fn encode_carrying_at(
         if flat_notes.covers_gaps {
             notes.push(Note::loss(GAPS_COVERED));
         }
+        if flat_notes.spots {
+            notes.push(Note::loss(SPOTS_IN_PROCESS));
+        }
     }
     // Convert Text to Outlines writes the type that stays as outlines too.
     notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
-    for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
+    for warning in undecoded.map(str::to_owned).into_iter().chain(flat_notes.nested).chain(r.warnings).chain(fallback) {
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
-    let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
-    notes.extend(lost.map(Note::loss));
+    let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
+    let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
+    notes.extend(lost.into_iter().map(Note::loss));
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
@@ -878,13 +887,14 @@ fn encode_carrying_at(
 /// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
 /// and the pages written. → the written file, the flattener's options when it flattened, what the
 /// flattening reports ([`OutputNotes`]), and whether the flattening drew a complex stroke without
-/// trimming it.
+/// trimming it. `hidden` names the hidden objects the pages hold.
 fn write_pages(
     cmd: &str,
     doc: &Document,
     opts: &PdfOptions,
     p: &Value,
     regions: &[craft_geom::Rect],
+    hidden: super::export::HiddenArtwork,
 ) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
     // The pages are drawn without template sublayers; the editing data keeps them.
     let doc = &*doc.without_template_sublayers();
@@ -894,7 +904,9 @@ fn write_pages(
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), regions);
-    let r = super::super::rasterfx::export_pdf_with_report(&artwork, opts).map_err(|e| pdf_error(cmd, e))?;
+    let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, opts).map_err(|e| pdf_error(cmd, e))?;
+    // The PDF writer finds only the finished pixels of raster effects.
+    lost.note_over(&artwork, Some(regions), hidden, false, &mut r.warnings);
     Ok((r, flattened, flat_notes, fallback))
 }
 
@@ -916,7 +928,8 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
 /// (`None`: `doc` as it is), the flattener's options when it was flattened, whether an image
 /// made on the pages holds a gradient or mesh, can cover gaps in its art or misses an image that
-/// couldn't be decoded, and whether the outline options left type or strokes on the pages.
+/// couldn't be decoded, whether the outline options left type or strokes on the pages, and whether art
+/// in a spot ink on them is in process inks.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
@@ -925,9 +938,12 @@ fn flatten_for(
     regions: &[craft_geom::Rect],
 ) -> Result<(Option<Document>, Option<FlattenOptions>, OutputNotes)> {
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
+    o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
+    o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
+    o.process_mixes = o.process_images;
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;

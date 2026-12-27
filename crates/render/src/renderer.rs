@@ -28,13 +28,14 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
 mod images;
-pub(crate) use images::image_tint;
+pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
 mod text;
+pub(crate) use text::type_with_source_paints;
 
 #[cfg(test)]
 pub(crate) use paint::{CROP_STROKES, crop_line};
@@ -164,6 +165,7 @@ impl Renderer {
             fx_placement: None,
             fx_placed: None,
             fx_places: None,
+            fx_stage_instance: None,
             fx_reach: PtrMap::default(),
             fx_place: 0,
             stamp: 0,
@@ -175,11 +177,13 @@ impl Renderer {
             brushes: Default::default(),
             shadows: PtrMap::default(),
             pixel_fx: PtrMap::default(),
+            prepaid_effect: None,
+            filter_effect_owner: None,
             ink_pan_reuse: None,
             ink_retry: false,
             bitmap_ink_pass: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
-            doc_inputs: None,
+            doc_inputs: Default::default(),
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
@@ -257,6 +261,8 @@ impl Renderer {
             hairline: 1.0,
             stacks: None,
             stacked: None,
+            piece_clip: None,
+            kept_tiles: Vec::new(),
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
@@ -678,6 +684,7 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
+        self.fx_stage_instance = None;
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;
@@ -699,6 +706,7 @@ impl Renderer {
         self.mask_art_depth = 0;
         self.masks_retried = 0;
         self.placed_frame = None;
+        self.kept_tiles.clear();
         self.stack_work = self.stack_spent;
         // Swept here because a frame can be started and never ended.
         self.sweep_blends();
@@ -762,6 +770,7 @@ impl Renderer {
     /// proofed placed art last used before frame `first`.
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        self.kept_tiles.clear();
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
@@ -903,6 +912,31 @@ impl Renderer {
         }
     }
 
+    /// The caller has charged the next raster effect image of `root` as one of `pixels`
+    /// ([`effects::render_allowance`]), so drawing it charges nothing, but for the pixels that the bands
+    /// of a Rasterize image take past those ([`Self::take_effect_bands`]).
+    pub fn prepay_effect_image(&mut self, root: NodeId, pixels: u64) {
+        self.prepaid_effect = Some((root, pixels));
+    }
+
+    /// Charge the bands of the Rasterize image of `node`, of `pixels` in all, before they are drawn, as
+    /// [`Self::take_effect_image`] charges an image. When the caller has charged that image at the size
+    /// of its frame, the pixels past that size are charged here.
+    pub(crate) fn take_effect_bands(&mut self, node: NodeId, pixels: u64) -> bool {
+        let past = self.prepaid_effect.filter(|(root, _)| *root == node).map_or(0, |(_, charged)| pixels.saturating_sub(charged));
+        self.take_effect_image(Some(node), pixels) && effects::render_allowance::take_pixels(past)
+    }
+
+    /// Charge the image of a raster effect of `node`, of `pixels`, before it is made. False when the
+    /// render allowance refuses it.
+    pub(crate) fn take_effect_image(&mut self, node: Option<NodeId>, pixels: u64) -> bool {
+        if node.is_some() && self.prepaid_effect.map(|(root, _)| root) == node {
+            self.prepaid_effect = None;
+            return !effects::render_allowance::refused();
+        }
+        effects::render_allowance::take_image(pixels)
+    }
+
     /// How many times wider and taller a supersampled `w`×`h` frame of `doc` through `view` is
     /// drawn; `None` when not even twice fits. Shown inks come from one mix per pixel: a frame drawn
     /// by ink planes is drawn fine enough to resolve its images first (#10546). Every output of such
@@ -961,12 +995,27 @@ impl Renderer {
         opts: &RenderOptions,
         coverage_opacity: bool,
     ) -> RegionCoverage {
+        let (coverage, coverage_bands) = self.render_region_coverage(coverage_doc, region, scale, opts, coverage_opacity);
+        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
+        RegionCoverage { art, coverage, coverage_bands }
+    }
+
+    /// The coverage that [`Self::render_region_and_coverage`] draws first, and the
+    /// [`RenderOptions::coverage_bands`] to draw the art with after it, for callers that choose how to
+    /// draw the art by its coverage.
+    pub fn render_region_coverage(
+        &mut self,
+        coverage_doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        coverage_opacity: bool,
+    ) -> (Rendered, bool) {
         let coverage_opts = RenderOptions { background: None, coverage_opacity, ..opts.clone() };
         let fallbacks = fx::rasterize_band_fallbacks();
         let coverage = self.render_region_with(coverage_doc, region, scale, &coverage_opts);
         let coverage_bands = coverage_opacity && fx::rasterize_band_fallbacks() != fallbacks;
-        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
-        RegionCoverage { art, coverage, coverage_bands }
+        (coverage, coverage_bands)
     }
 
     /// [`Self::render_region_with`] with the pixels in words of four bytes, as
@@ -1322,7 +1371,9 @@ impl Renderer {
                 images: self.host_outline_images.unwrap_or(doc.setup.outline_images),
             };
             let _mode = mode.enter();
-            brush_fx::cull_bounds(&doc.symbol_boxes(), n)?
+            let symbols = doc.symbol_boxes();
+            // Fitted to its brush art, and not to the room culling leaves for it. Outline view draws none.
+            if opts.outline { brush_fx::cull_bounds(&symbols, n)? } else { crate::painted_extent_with(&symbols, n)? }
         };
         let w = size.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
@@ -1449,17 +1500,18 @@ impl<'a> FineImages<'a> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        let (clip, children) = match children.split_first() {
+        let clip_index = n.clipping_path_index();
+        let clip = match clip_index.and_then(|i| children.get(i)) {
             // Only what lies inside the clipping path shows. Effects can move or grow the region
             // it clips to: then everything inside counts.
-            Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+            Some(path) => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
                 Some(b) if !rects_overlap(to.transform_rect_bbox(b), clip) => return,
-                Some(b) => (to.transform_rect_bbox(b).intersect(clip), rest),
-                None => (clip, rest),
+                Some(b) => to.transform_rect_bbox(b).intersect(clip),
+                None => clip,
             },
-            _ => (clip, &children[..]),
+            None => clip,
         };
-        for c in children {
+        for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_index) {
             self.visit(c, view, place, clip, depth + 1, found);
         }
     }
@@ -1539,19 +1591,20 @@ impl<'a> FineImages<'a> {
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                let (art_clip, children) = match children.split_first() {
+                let clip_index = n.clipping_path_index();
+                let art_clip = match clip_index.and_then(|i| children.get(i)) {
                     // As in `visit`: only what lies inside the clipping path shows.
-                    Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                    Some(path) => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
                         Some(p) => match art_clip {
                             Some(c) if !rects_overlap(p, c) => return,
-                            Some(c) => (Some(p.intersect(c)), rest),
-                            None => (Some(p), rest),
+                            Some(c) => Some(p.intersect(c)),
+                            None => Some(p),
                         },
-                        None => (art_clip, rest),
+                        None => art_clip,
                     },
-                    _ => (art_clip, &children[..]),
+                    None => art_clip,
                 };
-                for c in children {
+                for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_index) {
                     self.visit_sliced(c, map, view, clip, art_clip, depth + 1, found);
                 }
             }
