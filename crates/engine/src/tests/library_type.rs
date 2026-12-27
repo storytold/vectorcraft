@@ -884,6 +884,13 @@ fn a_redrawn_added_symbol_spends_wrap_work_once() {
     let graph = source.layers[0].children().unwrap()[0].clone();
     let mut art = art_past_the_wrap_limit();
     art.drain(0..50);
+    // The type stores a shape for each wrap object above it, the outline and the labels of the graph's two columns:
+    // type stored with another number of shapes keeps them.
+    for text in &mut art {
+        if let NodeKind::Text(text) = &mut Arc::make_mut(text).kind {
+            text.wrap = vec![text.wrap[0].clone(); 3];
+        }
+    }
     art.push(graph);
     source.symbols.push(Symbol { name: "Heavy".into(), art: Arc::new(Node::group(NodeId(1000), art)), dynamic: false });
     let instance = Node::new(NodeId(9000), NodeKind::SymbolInstance { symbol: "Heavy".into(), xf: Affine::IDENTITY });
