@@ -1069,7 +1069,7 @@ impl Pixels {
 pub(crate) struct CmykPixels {
     lut: CmykLut,
     /// The destination is CMYK.
-    cmyk: bool,
+    pub(crate) cmyk: bool,
 }
 
 impl CmykPixels {

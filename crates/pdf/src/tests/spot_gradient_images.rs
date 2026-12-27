@@ -10,7 +10,7 @@ use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_INK_IMAGE_STOPS;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
-use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeKind, OpacityMask, StrokeGradientMode};
 
 use crate::*;
 
@@ -329,6 +329,22 @@ fn a_spot_gradient_shading_respects_the_pdf14_devicen_colorant_limit() {
         let warned = report.warnings.iter().any(|w| w.contains("can't share a DeviceN color space"));
         assert_eq!(warned, !keeps, "{n} inks in PDF {version}: {:?}", report.warnings);
     }
+}
+
+/// Each slice of a gradient along a stroke has the inks of its own piece, so a gradient of nine spot
+/// inks gives no warning in PDF 1.4, where one shading holds eight.
+#[test]
+fn a_spot_gradient_along_a_stroke_counts_the_inks_of_each_slice() {
+    let swatches: Vec<_> = (0..9).map(|i| Swatch { name: format!("Spot{i}"), paint: Paint::solid(GOLD), global: true, spot: true }).collect();
+    let stop = |(i, w): (usize, &Swatch)| GradientStop { swatch: Some(w.name.clone()), ..GradientStop::new(i as f32 / 8.0, GOLD) };
+    let g = Gradient::new(GradientKind::Linear, swatches.iter().enumerate().map(stop).collect());
+    let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(GradientPaint::new(g))), 6.0);
+    look.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+    let report = exported(look, json!({"compatibility": "1.4"}), swatches);
+    let text = String::from_utf8_lossy(&report.bytes);
+    assert!(text.contains("/DeviceN"), "the slices beside a stop print its ink");
+    assert!(report.warnings.iter().any(|w| w.contains("slices of linear gradients")), "{:?}", report.warnings);
+    assert!(!report.warnings.iter().any(|w| w.contains("can't share a DeviceN")), "{:?}", report.warnings);
 }
 
 /// Where the inks can't be written (a PDF/A file, which allows no calculator function) or don't mix

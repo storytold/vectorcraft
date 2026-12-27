@@ -26,7 +26,7 @@ use super::{
 /// and disabled opacity masks do not count. The root of a symbol's or mask's art is drawn when it is
 /// hidden too, and so can the objects of a blend be.
 fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
-    let shows =|i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
+    let shows = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
     // The art left to look at, and the symbols looked at: each once as it is and once for each instance
     // that changes its art, so that symbols that hold one another end.
     let (mut arts, mut symbols) = (vec![Cow::Borrowed(n)], HashSet::new());
@@ -1826,7 +1826,8 @@ impl Exporter<'_> {
     /// [`Self::area`] draws as art: a pattern swatch or a gradient drawn as pixels
     /// ([`vectorcraft_color::GradientPaint::draws_as_pixels`]), but not a Perceptual one of spot
     /// inks ([`Self::perceptual_spot`]), a conic gradient that can't be a sweep shading (in
-    /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops), a diamond gradient
+    /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops on its own curve or on the
+    /// curve that shows the overlap when its spot inks cannot be kept), a diamond gradient
     /// (four linear gradients, [`Self::diamond`]), or a linear or radial gradient that repeats or
     /// reflects (its stops repeated over the area, [`Self::padded`])? A missing pattern is one on a
     /// separation's plate, where [`Self::area`] draws nothing for it: its gray would be plate ink.
@@ -1834,9 +1835,8 @@ impl Exporter<'_> {
         match p {
             Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
-                let sweep_unwritable = || !self.calculators || self.overfills_sweep(&g.gradient);
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
-                    || (g.gradient.kind == GradientKind::Conic && sweep_unwritable())
+                    || (g.gradient.kind == GradientKind::Conic && self.sweep_unwritable(&g.gradient))
                     || g.gradient.kind == GradientKind::Diamond
                     || (g.gradient.is_spread() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial))
             }

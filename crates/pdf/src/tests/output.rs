@@ -8,8 +8,8 @@ use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier, Stream};
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, SRGB};
-use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
-use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
+use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
 
 use crate::*;
 
@@ -758,10 +758,15 @@ fn gold_to(mode: ColorMode, other: Color, perceptual: bool, settings: Value) -> 
 
 /// Does an array under `key` (`/C0` or `/C1`) of a function in `text` hold the numbers `want`?
 fn has_tints(text: &str, key: &str, want: &[f32]) -> bool {
+    has_numbers(text, key, want, 1e-4)
+}
+
+/// [`has_tints`] with each number less than `within` from the one wanted.
+fn has_numbers(text: &str, key: &str, want: &[f32], within: f32) -> bool {
     // Every array is read before one is compared, so a value that isn't a number always fails.
     let numbers = |array: &str| array.split_whitespace().map(|v| v.parse().unwrap()).collect();
     let arrays: Vec<Vec<f32>> = text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).map(numbers).collect();
-    arrays.iter().any(|got| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4))
+    arrays.iter().any(|got| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < within))
 }
 
 /// A Gold stop at a tint of 0 whose process plates are all 0 adds no ink: beside an RGB stop the
@@ -915,6 +920,194 @@ fn spot_gradients_mixed_with_other_colors_export_to_pdf_a_in_process_colors() {
         assert!(text.contains("[/Separation/Gold") && !text.contains("/DeviceN"), "perceptual {perceptual}: {text}");
         assert!(!warnings.iter().any(|w| w.contains("spot")), "perceptual {perceptual}: {warnings:?}");
     }
+}
+
+/// A document of `mode` whose rectangle is filled with a gradient of the spot swatches `inks` (name
+/// and color), evenly spaced, with `last` after them.
+fn spot_ramp_doc(mode: ColorMode, inks: &[(String, Color)], last: Option<Color>) -> Document {
+    let mut d = doc(mode, &[]);
+    let intervals = inks.len() - 1 + usize::from(last.is_some());
+    let mut stops = vec![];
+    for (i, (name, color)) in inks.iter().enumerate() {
+        d.swatches.push(Swatch { name: name.clone(), paint: Paint::solid(*color), global: true, spot: true });
+        stops.push(GradientStop { swatch: Some(name.clone()), ..GradientStop::new(i as f32 / intervals as f32, *color) });
+    }
+    stops.extend(last.map(|color| GradientStop::new(1.0, color)));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let l = d.layers[0].id;
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// The first `n` of "Gold" (C0 M20 Y80 K10), "Leaf" (C100 Y100) and more orange spot inks.
+fn spot_ramp_inks(n: usize) -> Vec<(String, Color)> {
+    let first = [("Gold".to_string(), Color::cmyk(0.0, 0.2, 0.8, 0.1)), ("Leaf".to_string(), Color::cmyk(1.0, 0.0, 1.0, 0.0))];
+    first.into_iter().chain((2..).map(|i| (format!("Spot{i}"), ORANGE))).take(n).collect()
+}
+
+/// A gradient between two spot inks that a shading can't keep (PDF/A, more than eight inks in PDF
+/// 1.4, a composite print job with an RGB stop) has the color the canvas shows halfway: half of each
+/// ink printed over the other, not the average of the two colors. One that keeps its inks has no such
+/// stop.
+#[test]
+fn a_shading_without_its_spot_inks_shows_them_printed_over_each_other() {
+    // Half of Gold lets 1, 0.9, 0.6 and 0.95 of the light through and half of Leaf 0.5, 1, 0.5 and 1.
+    // The average of the two has 0.9 of yellow.
+    let half = [0.5, 0.1, 0.7, 0.05];
+    let two = spot_ramp_doc(ColorMode::Cmyk, &spot_ramp_inks(2), None);
+    let nine = spot_ramp_doc(ColorMode::Cmyk, &spot_ramp_inks(9), None);
+    let mut repeated = two.clone();
+    let n = &mut Arc::make_mut(&mut repeated.layers[0]).children_mut().unwrap()[0];
+    let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+    (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 2);
+    for (what, report, warning) in [
+        ("PDF/A", standard_pdf(&two, json!({"standard": "pdfA2b"})), "without the spot ink in PDF/A files"),
+        ("repeated in PDF/A", standard_pdf(&repeated, json!({"standard": "pdfA2b"})), "without the spot ink in PDF/A files"),
+        ("nine inks in PDF 1.4", pdf(&nine, json!({"compatibility": "1.4"})), "can't share a DeviceN color space"),
+    ] {
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert!(!text.contains("/DeviceN") && !text.contains("/Subtype/Image"), "{what}: a shading in process colors: {text}");
+        assert!(has_tints(&text, "/C1", &half), "{what}: {text}");
+        assert!(report.warnings.iter().any(|w| w.contains(warning)), "{what}: {:?}", report.warnings);
+    }
+
+    // With an RGB stop, every stop is written in RGB.
+    let mixed = spot_ramp_doc(ColorMode::Rgb, &spot_ramp_inks(2), Some(Color::rgb(0.2, 0.3, 0.9)));
+    let job = print(&mixed, &PrintOptions { uncompressed: true, ..Default::default() }).unwrap();
+    let text = String::from_utf8_lossy(&job.bytes);
+    let [c, m, y, k] = half;
+    assert!(!text.contains("/DeviceN"), "print: {text}");
+    assert!(has_numbers(&text, "/C1", &Color::cmyk(c, m, y, k).to_rgb(), 0.004), "print: {text}");
+
+    let kept = pdf(&two, json!({}));
+    let text = String::from_utf8_lossy(&kept.bytes);
+    assert!(text.contains("[/DeviceN[/Gold/Leaf]"), "{text}");
+    assert!(!has_tints(&text, "/C1", &half), "the two inks mix in the viewer: {text}");
+    assert!(!kept.warnings.iter().any(|w| w.contains("spot")), "{:?}", kept.warnings);
+}
+
+/// An RGB stop beside two spot inks that a CMYK document loses in PDF/A is reported as converted to
+/// CMYK, in a gradient that runs once and in one that repeats.
+#[test]
+fn an_rgb_stop_beside_lost_spot_inks_is_reported_as_converted() {
+    let mut d = spot_ramp_doc(ColorMode::Cmyk, &spot_ramp_inks(2), Some(Color::rgb(0.2, 0.3, 0.9)));
+    for spread in [GradientSpread::Pad, GradientSpread::Repeat] {
+        let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+        (g.gradient.spread, g.gradient.repeats) = (spread, 2);
+        let report = standard_pdf(&d, json!({"standard": "pdfA2b"}));
+        let reported = report.warnings.iter().any(|w| w.contains("1 RGB colour") && w.contains("converted to CMYK"));
+        assert!(reported, "{spread:?}: {:?}", report.warnings);
+    }
+}
+
+/// An RGB stop of a conic gradient whose long spot overlaps make it an image is reported as converted
+/// to CMYK: with the overlaps separated for the CMYK document, and in opacity mask art, which shows
+/// them in RGB, only where a CMYK destination converts the image.
+#[test]
+fn an_rgb_stop_of_a_conic_image_is_reported_only_when_the_image_is_converted() {
+    let inks: Vec<_> = (0..17).map(|i| (format!("Spot{i}"), ORANGE)).collect();
+    let mut d = spot_ramp_doc(ColorMode::Cmyk, &inks, Some(Color::rgb(0.2, 0.3, 0.9)));
+    let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+    g.gradient.kind = GradientKind::Conic;
+    let mut masked = d.clone();
+    let art = Arc::make_mut(&mut masked.layers[0]).children_mut().unwrap().remove(0);
+    let black = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let mut under = Node::path(masked.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), black);
+    under.extras_mut().mask = Some(Box::new(OpacityMask::new((*art).clone(), true)));
+    masked.insert(Some(masked.layers[0].id), 0, under).unwrap();
+    let to_cmyk = json!({"compatibility": "1.4", "output": {"conversion": "destination", "destination": GENERIC_CMYK}});
+    let to_rgb = json!({"compatibility": "1.4", "output": {"conversion": "destination", "destination": SRGB}});
+    let as_is = json!({"compatibility": "1.4"});
+    for (what, d, settings, converted) in [
+        ("CMYK destination", &d, &to_cmyk, true),
+        ("sRGB destination", &d, &to_rgb, false),
+        ("no conversion", &d, &as_is, true),
+        ("mask art, CMYK destination", &masked, &to_cmyk, true),
+        ("mask art, no conversion", &masked, &as_is, false),
+    ] {
+        let report = pdf(d, settings.clone());
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert!(text.contains("/Subtype/Image") && !text.contains("/ShadingType"), "{what}: an image: {text}");
+        let reported = report.warnings.iter().any(|w| w.contains("1 RGB colour") && w.contains("converted to CMYK"));
+        assert_eq!(reported, converted, "{what}: {:?}", report.warnings);
+    }
+}
+
+/// The overlaps of seventeen spot inks need more stops than a conic shading holds. PDF 1.4
+/// draws the overlaps in a CMYK image. PDF 1.7 keeps the inks in a DeviceN shading.
+#[test]
+fn a_conic_gradient_draws_long_spot_overlaps_as_an_image_when_it_loses_its_inks() {
+    use craft::pdf::syntax::object::Object;
+
+    let inks: Vec<_> = (0..17).map(|i| (format!("Spot{i}"), ORANGE)).collect();
+    let mut d = spot_ramp_doc(ColorMode::Cmyk, &inks, None);
+    let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+    g.gradient.kind = GradientKind::Conic;
+    let ramp = g.gradient.clone();
+    assert!(ramp.expanded().nth(97).is_none(), "the ink stops fit in a shading");
+    let shown = vectorcraft_doc::inks::shown_gradient(&d, &ramp).unwrap();
+    assert!(shown.expanded().nth(97).is_some(), "more stops than a conic shading holds");
+
+    let report = pdf(&d, json!({"compatibility": "1.4"}));
+    let text = String::from_utf8_lossy(&report.bytes);
+    assert!(text.contains("/Subtype/Image") && !text.contains("/ShadingType") && !text.contains("/DeviceN"), "{text}");
+    let file = Pdf::new(Arc::new(report.bytes.clone())).unwrap();
+    let images: Vec<Vec<u8>> = file
+        .objects()
+        .into_iter()
+        .filter_map(|object| match object {
+            Object::Stream(s) if s.dict().get::<Name<'_>>(b"ColorSpace").is_some_and(|n| n.as_ref() == b"DeviceCMYK") => {
+                Some(s.decoded().unwrap().into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 1, "one CMYK image");
+    // Every ink is full yellow. Halfway between two, half of each lets a quarter of the light through.
+    let yellow: Vec<u8> = images[0].as_chunks::<4>().0.iter().map(|&[_, _, y, _]| y).collect();
+    let (least, most) = yellow.iter().fold((255, 0), |(a, b), &y| (y.min(a), y.max(b)));
+    assert!((185..=200).contains(&least) && most > 245, "yellow from {least} to {most}");
+    for warning in [
+        "gradients whose spot inks can't share a DeviceN color space are exported without the spot inks",
+        "spot colors in gradients exported as images are written in process colors where the file keeps the colors shown \
+         (opacity mask art, composite print jobs, and gradients along or across strokes), in PDF/A, in freeform and contour gradients, \
+         in gradients mixed around the hue wheel, and in gradients with too many stops, inks that can't share a DeviceN image, \
+         or too many pixels for their inks",
+        "conic gradients drawn as pixels (dithered fills, ones mixed around the hue wheel, and Perceptual ones other than spot ink shadings), \
+         in a PDF/A file or with more than 97 stops are exported as images",
+    ] {
+        assert!(report.warnings.iter().any(|w| w == warning), "{:?}", report.warnings);
+    }
+
+    let report = pdf(&d, json!({"compatibility": "1.7"}));
+    let text = String::from_utf8_lossy(&report.bytes);
+    assert!(text.contains("/ShadingType 1") && text.contains("/DeviceN") && !text.contains("/Subtype/Image"), "{text}");
+}
+
+/// The canvas takes an opacity mask from the colors on screen, so in the mask art of a CMYK document
+/// two RGB spot inks overlap in display RGB, and the mix is separated after that.
+#[test]
+fn mask_art_between_two_spot_inks_overlaps_them_in_display_rgb() {
+    use vectorcraft_doc::OpacityMask;
+    let inks = [("Warm".to_string(), Color::rgb(1.0, 0.3, 0.0)), ("Sky".to_string(), Color::rgb(0.2, 0.4, 1.0))];
+    let mut d = spot_ramp_doc(ColorMode::Cmyk, &inks, None);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let art = Arc::unwrap_or_clone(d.remove(id).unwrap());
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), black);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, masked).unwrap();
+    let report = standard_pdf(&d, json!({"standard": "pdfA2b"}));
+    let text = String::from_utf8_lossy(&report.bytes);
+    // Half of Warm lets 1, 0.65 and 0.5 of the light through and half of Sky 0.6, 0.7 and 1.
+    let source = cms::active();
+    let half = source.to_cmyk(&Color::rgb(0.6, 0.455, 0.5), source.settings().intent);
+    assert!(has_numbers(&text, "/C1", &half, 0.01), "{half:?}: {text}");
 }
 
 /// [`gold_gradient_pdf`] with spot swatch "Leaf" (C100 Y100) in the document too.

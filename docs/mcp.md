@@ -4075,7 +4075,8 @@ selected, the bucket's gradient without `ids`, or a fill edit of a Live Paint gr
 function-based shading (type 1) whose calculator function turns the angle into the ramp, and PDF import reads a
 function-based shading whose color turns around the origin of its space back as a conic gradient, with its stops'
 opacity, also when the origin lies outside the painted area; in a PDF/A file, or with more than 97 stops on its
-curve, it is written as an image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
+curve (counting those that show two spot inks overlapping when the file can't keep the inks), it is written as an
+image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
 clipped to the shape, others as an image, and on type characters as a linear gradient. CSS (CSS Properties, a swatch
 library saved as CSS) writes `conic-gradient(from …)`, an elliptical sweep as a circular one. EPS and legacy `.ai`
 files get 360 solid wedges, and the `.ai` editing data a linear gradient along the vector with the same stops.
@@ -4168,7 +4169,8 @@ Method (the Gradient panel's menu): `classic` (the default) mixes the colours be
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
 freeform one. Vector art that SVG and CSS exports, Expand and transparency flattening write mixes the display colors
 evenly there. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
-write for the gradient itself, such as an SVG export's image of a dithered fill. A color image a raster effect makes
+write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF shading that can't keep the spot
+inks, as in PDF/A or with more inks than the PDF version allows, shows it too. A color image a raster effect makes
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
 `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
