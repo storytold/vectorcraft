@@ -43,7 +43,7 @@ const MAX_CROSSINGS: usize = 1 << 18;
 const COLUMNS: f64 = 128.0;
 const MIN_COLUMNS: f64 = 16.0;
 const MAX_COLUMNS: f64 = 1024.0;
-/// The parts of a column that the middle of a narrow place of drawn ink is measured at again.
+/// The parts of a column that the middle of a narrow place is measured at again.
 const FINE: usize = 16;
 /// Ink that narrows and widens by less than this share of the part's height is no narrow place.
 const DEPTH: f64 = 0.06;
@@ -53,6 +53,10 @@ const LETTER_WIDTH: (f64, f64) = (0.05, 2.5);
 const SAME_BORDER: f64 = 0.02;
 /// Contours that reach a cut and have less area than the square of this share of the part's height are dropped.
 const SPECK: f64 = 0.02;
+/// The outlines of a face that a run of one contour is fitted to, at most: those closest to it in
+/// proportion. A run of more contours, which takes more comparisons, is fitted to that many divided
+/// by its contours.
+const RUN_OUTLINES: usize = 48;
 /// A letter may be turned this much from the image, radians: a scan lies slightly askew.
 const ASKEW: f64 = 0.1;
 /// The most matched letters beside a part that set its line: more than half of them must agree on it.
@@ -608,8 +612,6 @@ struct Run {
 
 /// An ink group in an image, or a shape of united letters, with a part to cut.
 struct Image {
-    /// It is a drawn shape, so its narrow places are measured between the columns too.
-    drawn: bool,
     turn: f64,
     faces: Vec<Arc<FontFace>>,
     /// Its matched letters by number, each with its box turned level.
@@ -635,12 +637,12 @@ fn voted_faces<'a>(fits: impl Iterator<Item = &'a Fitted>) -> impl Iterator<Item
 
 impl Image {
     fn new(s: &Search, id: NodeId, group: Option<usize>) -> Self {
-        let (turn, drawn) = match s.d.node(id).map(|n| &n.kind) {
+        let turn = match s.d.node(id).map(|n| &n.kind) {
             Some(NodeKind::Image(img)) => {
                 let [a, b, ..] = img.xf.as_coeffs();
-                (b.atan2(a), false)
+                b.atan2(a)
             }
-            kind => (0.0, kind.is_some()),
+            _ => 0.0,
         };
         let matched = || {
             s.pieces
@@ -650,7 +652,6 @@ impl Image {
                 .filter(move |(_, (pc, fit))| pc.image == Some(id) && pc.other == group && fit.iter().any(|f| f.character))
         };
         Image {
-            drawn,
             turn,
             faces: voted_faces(matched().map(|(_, (_, fit))| fit)).take(MAX_SHARED_FACES).collect(),
             letters: matched().map(|(i, (pc, _))| (i, level(&pc.path, turn).bounding_box())).collect(),
@@ -708,7 +709,7 @@ fn cut_parts(s: &Search, room: &mut Room) -> Result<(Vec<Part>, bool)> {
         let image = images.entry((id, pc.other)).or_insert_with(|| Image::new(s, id, pc.other));
         let path = level(&pc.path, image.turn);
         let bounds = path.bounding_box();
-        let Some((borders, limited)) = borders(&path, bounds, image.drawn) else {
+        let Some((borders, limited)) = borders(&path, bounds) else {
             truncated = true;
             continue;
         };
@@ -911,10 +912,11 @@ fn narrowest(path: &BezPath, height: f64, x: f64, step: f64) -> Option<f64> {
 
 /// Where the letters of the level part `path` with the box `b` may start or end: its two sides and,
 /// at each of its narrowest places, the middle and both ends, as a stem starts at once and two bowls
-/// touch where the ink is least. The middles of a `drawn` part are measured again ([`narrowest`]).
+/// touch where the ink is least. The middles are measured again between the columns ([`narrowest`]):
+/// a cut half a column off leaves a sliver of a stem's whole height on the next letter.
 /// Also reports whether more narrow places were found. The borders are empty without a narrow
 /// place. `None` means the part is too complex to measure ([`column_ink`]).
-fn borders(path: &BezPath, b: Rect, drawn: bool) -> Option<(Vec<f64>, bool)> {
+fn borders(path: &BezPath, b: Rect) -> Option<(Vec<f64>, bool)> {
     if b.width() <= 0.0 || b.height() <= 0.0 {
         return Some((vec![], false));
     }
@@ -930,8 +932,7 @@ fn borders(path: &BezPath, b: Rect, drawn: bool) -> Option<(Vec<f64>, bool)> {
     let same = SAME_BORDER * b.height();
     let mut out = vec![b.x0, b.x1];
     let at = |k: usize| b.x0 + k as f64 * step;
-    let middle = |v: &Valley| if drawn { narrowest(path, b.height(), at(v.middle), step) } else { Some(at(v.middle)) };
-    let middles: Vec<f64> = found.iter().map(middle).collect::<Option<_>>()?;
+    let middles: Vec<f64> = found.iter().map(|v| narrowest(path, b.height(), at(v.middle), step)).collect::<Option<_>>()?;
     // The middles first, so an end close to one gives way to it.
     for x in middles.into_iter().chain(found.iter().flat_map(|v| [at(v.left), at(v.right)])) {
         if !out.iter().any(|o| (o - x).abs() < same) {
@@ -992,6 +993,23 @@ fn glyphs(s: &Search, index: &RetypeIndex, faces: &[Arc<FontFace>], turn: f64, p
     upright(&found, turn).collect()
 }
 
+/// [`glyphs`] of the run `path` between two cuts, among the outlines of each face closest to it in
+/// proportion ([`RUN_OUTLINES`]). A part has a run for each two borders, and most of them are no letter: compared
+/// with every outline, the runs of one word would spend the index's comparisons.
+fn run_glyphs(s: &Search, index: &RetypeIndex, faces: &[Arc<FontFace>], turn: f64, path: &BezPath) -> Vec<GlyphMatch> {
+    let Some(key) = near_key(path).filter(|_| s.tolerance > 0.0) else { return glyphs(s, index, faces, turn, path) };
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + 1);
+    let outlines = (RUN_OUTLINES / key.contours.max(1)).max(1);
+    let near = if faces.is_empty() {
+        let mut work = u64::MAX;
+        index.near_matches_closest(path, s.tolerance, outlines.saturating_mul(index.faces().len()), &mut work).0
+    } else {
+        faces.iter().flat_map(|f| index.near_matches_in_closest(path, s.tolerance, f.id(), outlines)).collect()
+    };
+    upright(&traced_painted(index, near, path, s.tolerance), turn).collect()
+}
+
 /// Each pose of the glyphs `found` alone, read along the rows of an image turned by `turn`. A mark is
 /// no letter of its own.
 pub(super) fn upright(found: &[GlyphMatch], turn: f64) -> impl Iterator<Item = GlyphMatch> {
@@ -1026,7 +1044,7 @@ fn fits(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<Fit> {
         if !reached.contains(&run.from) {
             continue;
         }
-        for glyph in glyphs(s, index, &part.faces, part.turn, &run.path) {
+        for glyph in run_glyphs(s, index, &part.faces, part.turn, &run.path) {
             reached.insert(run.to);
             out.push(Fit { step: Step { from: run.from, to: run.to, residual: glyph.residual }, glyph });
         }
