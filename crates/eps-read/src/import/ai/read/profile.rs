@@ -159,14 +159,18 @@ mod tests {
     }
 
     /// Another file of the sRGB profile is the built-in sRGB: the document isn't in a space of its own
-    /// that only looks the same.
+    /// that only looks the same. So is one with bytes past the size its header gives, or fewer than it.
     #[test]
     fn another_file_of_srgb_tags_the_document_with_the_built_in_one() {
         let srgb = icc(cms::SRGB);
         assert!(srgb != cms::icc_bytes(cms::SRGB).unwrap().to_vec());
+        let padded = [&srgb[..], &[0; 3]].concat();
+        let larger = [&u32::try_from(srgb.len() + 3).unwrap().to_be_bytes()[..], &srgb[4..]].concat();
         let [before, _, after] = program(ColorMode::Rgb, &icc(DISPLAY_P3));
-        let (doc, notes) = open(&format!("{before}{}{after}", lines(&srgb, &srgb.len().to_string())));
-        assert_eq!((doc.color_profiles.rgb.as_deref(), notes), (Some(cms::SRGB), vec![]));
+        for (what, srgb) in [("another date", srgb), ("padded", padded), ("a larger size", larger)] {
+            let (doc, notes) = open(&format!("{before}{}{after}", lines(&srgb, &srgb.len().to_string())));
+            assert_eq!((doc.color_profiles.rgb.as_deref(), notes), (Some(cms::SRGB), vec![]), "{what}");
+        }
     }
 
     /// The profile's lines under the same key in a dictionary before the `/Document` dictionary aren't

@@ -1,6 +1,7 @@
 //! ICC profiles through `craft-cms` (pure Rust): built-in RGB spaces and user-supplied `.icc` files,
 //! and the profiles exports embed ([`super::icc_bytes`]), written in code from the CMS.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -264,6 +265,21 @@ fn tag_data<'a>(bytes: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
     let entry = entries.iter().take(be32(bytes, 128)?).find(|e| e.starts_with(sig))?;
     let offset = be32(entry, 4)?;
     bytes.get(offset..offset.checked_add(be32(entry, 8)?)?)
+}
+
+/// The ICC file `bytes` as long as its header says, which an image's profile must be: without the
+/// bytes past that size, or with its real size in the header when that gives a larger one, or one
+/// too small for a profile.
+pub fn sized(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let declared = be32(bytes, 0).filter(|size| *size >= 132);
+    if let Some(file) = declared.and_then(|size| bytes.get(..size)) {
+        return Cow::Borrowed(file);
+    }
+    let mut file = bytes.to_vec();
+    if let (Some(size), Ok(len)) = (file.get_mut(..4), u32::try_from(bytes.len())) {
+        size.copy_from_slice(&len.to_be_bytes());
+    }
+    Cow::Owned(file)
 }
 
 fn digest(file: &[u8]) -> String {
