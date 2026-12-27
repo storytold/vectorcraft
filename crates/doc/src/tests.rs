@@ -2090,3 +2090,18 @@ fn mask_edit_naming_art_leaves_it() {
     assert!(d.node(a).is_some() && d.node(b).is_some());
     assert_eq!(d.mask_edit, None);
 }
+
+/// The debug text of a document leaves out the counts of font and plug-in changes it was last
+/// evaluated at, and still shows a change of its content.
+#[test]
+fn debug_text_leaves_out_the_font_and_plugin_counts() {
+    let (mut d, a, _) = doc_with_rects();
+    let before = format!("{d:?}");
+    d.type_measured.set(7);
+    assert_eq!(format!("{d:?}"), before);
+    d.plugins_evaluated.set(9);
+    assert_eq!(format!("{d:?}"), before);
+    assert_eq!((d.type_measured.get(), d.plugins_evaluated.get()), (7, 9));
+    d.node_mut(a).unwrap().name = Some("renamed".into());
+    assert_ne!(format!("{d:?}"), before);
+}
