@@ -211,7 +211,8 @@ struct Shown {
 /// of the art of each symbol that an instance, an inline graphic of type or a 3D effect
 /// ([`mapped_symbols`]) shows with its 9-slice guides and natural size, and the address of the read
 /// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), the
-/// mounted reads of its nested files, its brush scope, and whether that art is the crossed box
+/// mounted reads of its nested files, whether one of its files could not be read
+/// ([`crate::placed_document::holds_unreadable`]), its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). The work list starts
 /// with the nodes in `art` and grows with the opacity-mask, pattern and symbol art they show. Each
@@ -300,6 +301,8 @@ fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDoc
     for p in files {
         let (read, scoped_brushes) = p.art_read(Some(doc));
         read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
+        // Any file that its art holds, however deep, shows once it can be read.
+        crate::placed_document::holds_unreadable(p).hash(h);
         shown.reads.extend(read.as_ref().map(Arc::downgrade));
         for (key, read) in effective.nested_resource_reads(&p.key) {
             key.hash(h);

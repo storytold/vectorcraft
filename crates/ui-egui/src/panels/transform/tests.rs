@@ -1668,6 +1668,26 @@ fn align_to_pixel_grid_state_is_measured_once_per_revision() {
     });
 }
 
+/// The command of each option check box reverses its preference, and its state follows. Scale Corners has no row in the
+/// panel's menu.
+#[test]
+fn the_option_check_boxes_have_commands_that_reverse_them() {
+    let mut app = new_app();
+    for id in [SCALE_CORNERS, SCALE_STROKES] {
+        for _ in 0..2 {
+            let before = checked(&app, id).unwrap_or_else(|| panic!("{id} has a check"));
+            let prefs = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
+            assert_eq!(before, if id == SCALE_CORNERS { prefs.0 } else { prefs.1 }, "{id}");
+            app.run(id, json!({})).unwrap();
+            let after = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
+            assert_eq!(after, if id == SCALE_CORNERS { (!prefs.0, prefs.1) } else { (prefs.0, !prefs.1) }, "{id}");
+            assert_eq!(checked(&app, id), Some(!before), "{id}");
+        }
+    }
+    let listed = |id: &str| menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Command(command) if *command == CommandRef::new(id)));
+    assert!(listed(SCALE_STROKES) && !listed(SCALE_CORNERS));
+}
+
 /// Align New Objects to Pixel Grid shows and toggles the active document's setting, follows a
 /// switch to another document, and is unavailable with no document open.
 #[test]

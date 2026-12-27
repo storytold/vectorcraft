@@ -416,6 +416,9 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+    /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
+    /// so each opening reads the options again.
+    pub(crate) palette_options: Option<craft::tracked::Revision>,
 }
 
 #[derive(Default)]
@@ -438,8 +441,8 @@ pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Opt
 /// still being read) and the `document.info` result fetched for them.
 pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
-/// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
-pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);
+/// [`CanvasCache::map_surfaces`]: the surface list or sweep error, with its cache key.
+pub type MapSurfacesCache = (MapSurfacesKey, Result<Arc<Vec<vectorcraft_effects::MapSurface>>, String>);
 
 /// What the Map Art surfaces depend on: the document's version, the 3D object and the appearance
 /// item, the effect and its parameters, and stroke trimming. Compared with `==`, never hashed.
@@ -656,6 +659,10 @@ pub struct CacheKey {
     /// other documents hold leave it as it is, unless more bitmaps were made since the last check
     /// than are recorded and the document shows a placed document.
     pub placed: u64,
+    /// Counts one redraw per background reading that brings at least one placed file between collections
+    /// ([`crate::panels::separations::reads`]). A file can add a plate or define an ink that other files use.
+    /// Zero unless Separations Preview is on and the document has images.
+    pub placed_inks: u64,
     /// The plug-in revision ([`vectorcraft_render::effects::plugin_revision`]) of the last plug-in
     /// install or removal, or of the last time deferred plug-in effect stages gave results, after
     /// which the document drew a plug-in effect ([`vectorcraft_render::draws_plugin_effects`]): a

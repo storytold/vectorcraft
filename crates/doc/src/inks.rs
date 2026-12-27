@@ -77,19 +77,20 @@ pub fn plates(doc: &Document) -> Vec<Plate> {
             Plate { name: (*n).into(), spot: false, rgb: c.cmyk_to_srgb(ink, false) }
         })
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    for sw in doc.swatches_iter() {
-        // Only the first swatch of a name is the one [`spot_swatch`] finds.
-        if !seen.insert(sw.name.as_str()) {
-            continue;
-        }
-        if let (true, Some(color)) = (sw.spot, sw.paint.color())
-            && !PROCESS_PLATES.contains(&sw.name.as_str())
-        {
-            v.push(Plate { name: sw.name.clone(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) });
-        }
-    }
+    v.extend(spot_plates(doc).map(|(name, color)| Plate { name: name.into(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) }));
     v
+}
+
+/// The names of the [`plates`] of `doc`, in their order.
+pub fn plate_names(doc: &Document) -> impl Iterator<Item = &str> {
+    PROCESS_PLATES.into_iter().chain(spot_plates(doc).map(|(name, _)| name))
+}
+
+/// The name and ink color of each spot plate of `doc`. Only the first swatch of a name is the one
+/// [`spot_swatch`] finds.
+fn spot_plates(doc: &Document) -> impl Iterator<Item = (&str, Color)> {
+    let mut seen = std::collections::HashSet::new();
+    doc.swatches_iter().filter(move |sw| seen.insert(sw.name.as_str())).filter_map(|sw| Some((sw.name.as_str(), swatch_ink(sw)?)))
 }
 
 /// The ink colour of spot swatch `name` as it shows ([`Document::linked_color`]); `None` when

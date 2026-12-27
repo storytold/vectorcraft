@@ -3196,9 +3196,17 @@ Files placed only on hidden layers bring no plate. Hiding a layer inside a group
 its files bring their inks in their usual order.
 `color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file
 and a file could not be read, exceeded nesting limits, or had only its preview available after the scan.
-The key is omitted otherwise, including when `view.separationsPreview` lists only placed files that are already cached.
+The key is omitted otherwise, including when `view.separationsPreview` leaves the preview off, which reads no file.
 If `color.samplePlate` or `view.separationsPreview` rejects an unknown plate and a placed file could not be read,
 the error also mentions the read failure.
+While the preview is on, `view.separationsPreview` reads every placed file before it replies, so its list of plates is full.
+`readFiles: false` makes it read none: it lists the plates of the document and of the placed files read already, returns `"incomplete": true`
+when a placed file has not been read, and rejects a plate that it does not know. The Separations Preview panel uses this form and reads
+the files in the background, so the plates of their inks appear in the panel as the files are read.
+`view.separationsPreview {on: true}` on a preview that is off and `{allPlates: true}` show every plate, and `"allPlates": true` in the reply says so:
+the plate of an ink found later shows too. Hiding a plate, or naming the plates to show, leaves a list, and the plate of an ink found later is hidden.
+The proof state that `view.proofSetup`, `view.proofColors` and `view.overprintPreview` return has `allPlates` too. While it is true, `separations` lists
+the plates of the document and of the placed files read already.
 
 `view.separationsPreview {soloToggle: plate}` is the Separations panel's Alt-click on a plate's eye: it shows that
 plate alone, and when that plate is already the only one of the active document's plates shown, it shows every
@@ -9280,7 +9288,7 @@ dropped.
 
 ## Recent commands
 
-Help › Search Commands… keeps the last commands, tools, panels and effects picked from it, most recent first: an
+Help › Search Commands… keeps the last commands, tools, panels, panel options and effects picked from it, most recent first: an
 empty search lists them, and so does the Recent Commands list beside the search field. The desktop app saves the ids
 with the UI state, and also how many times each command was picked, which ranks the results.
 `help.clearRecentCommands {}` (Clear Recent Commands) empties the list, the saved ids and the pick counts, and
@@ -12115,7 +12123,7 @@ Page Up and Page Down change Z without rounding fractional X and Y values.
 
 ## Map Art
 
-`threeD.mapArt {surface?, symbol?, x?, y?, scaleX?, scaleY?, rotation?, fit?, clearAll?, shade?, invisible?, index?, item?, ids?|id?}`
+`threeD.mapArt {surface?, symbol?, x?, y?, scaleX?, scaleY?, rotation?, fit?, clearAll?, shade?, invisible?, split?, index?, item?, ids?|id?}`
 is the Map Art… button of the Extrude & Bevel (Classic) and Revolve (Classic) dialogs. It maps a document symbol onto
 one numbered surface of each selected object's classic 3D effect, edits that map or removes it, in one undo step
 ([Map artwork to a 3D object](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=189)).
@@ -12126,9 +12134,11 @@ Rotate (Classic) and the other 3D effects take no map.
   from corner to corner of the outline, then the bevel above each wall. A hollow solid (`cap` false) has no caps, so
   its numbering starts at its first side wall, and a solid whose bevel is as deep as the solid has no walls, so its
   bevels follow its caps. A side wall is laid out at its own length, and a bevel at the length of
-  the wall below it. Revolve (Classic) has one surface, its swept
-  side; on a group it is the side of the member with the longest profile, and the other members take no map. The
-  numbering is VectorCraft's own.
+  the wall below it. Revolve (Classic) numbers one surface for each part of the profile between corner anchors, from the
+  first anchor along the path, contour by contour and shape by shape. A part on the axis is left out. With `angle` above
+  0 and below 360 and `cap` true, the two cut faces of each shape follow its parts, unless the cut has no area. An object with more than 256 surfaces, and one
+  whose maps were saved before the parts were numbered, has one surface: its side, on a group the side of the member with
+  the longest profile. The numbering is VectorCraft's own; see [three-d.md](three-d.md#map-art).
 - `symbol` names the symbol mapped onto the surface, and `null` removes the surface's map, also a map kept past the
   object's surface count; `null` with `x`, `y`,
   `scaleX`, `scaleY`, `rotation` or `fit: true` is refused. Omitted, the surface keeps its map's symbol, even one the
@@ -12141,15 +12151,25 @@ Rotate (Classic) and the other 3D effects take no map.
 - `clearAll` (Clear All) removes every map first, so with `surface` only that surface's map is left.
 - `shade` (Shade Artwork) gives the mapped art the tone and highlight of its face, and `invisible` (Invisible
   Geometry) draws only the mapped art.
+- `split` (Split into Surfaces) changes a Revolve (Classic) whose maps lie around its whole side to one surface for each
+  part of the profile. The map moves to the part that the center of its art lies on, and the art is cut off at the ends
+  of that part. A center past an edge of the side stays as far past the place of that edge on the part. It takes only `index`, `item`, `ids` and `id` with it, and is refused for Extrude & Bevel (Classic), for
+  an effect without such a map or with maps past surface 1, for an object with more than 256 surfaces or when the moved
+  map exceeds the X or Y offset limit.
 
-One of `surface`, `clearAll`, `shade` and `invisible` is required. Without `index` each object's first Extrude &
+One of `surface`, `clearAll`, `shade`, `invisible` and `split` is required. Without `index` each object's first Extrude &
 Bevel (Classic) or Revolve (Classic) is edited, its own before its fills' and strokes'; `item` needs `index`. A surface
 past the count (except to remove a map kept there), an unknown symbol, a value out of range, an unknown key or an object without one of the two effects is
 refused, and nothing changes. When nothing changes, no undo step is recorded. It returns `{ids, maps}`: the objects
 changed and the first object's maps.
 
 The maps are the effects' `mapArt` (up to 64 `{surface, symbol, x, y, scaleX, scaleY, rotation}` objects),
-`mapShade` and `mapInvisible` parameters, which `effect.setParams` also edits. A map past the object's surface count
+`mapShade` and `mapInvisible` parameters, which `effect.setParams` also edits. Revolve (Classic) also has `mapRuns`:
+true places its maps on the parts of the profile, and false places them around the whole side as surface 1.
+`threeD.mapArt` sets it with the first map: true, or false when the object has more than 256 surfaces. When a script
+supplies `mapArt` through `effect.apply` or `effect.setParams`, include `mapRuns: true` to number the parts if the effect
+doesn't already have it set to true. With `effect.setParams`, an effect that already has `mapRuns: true` keeps it when
+the script omits `mapRuns`. A map past the object's surface count
 draws nothing, as the archived reference describes; the Wireframe surface draws no mapped art. The canvas, exports and
 `effect.expandAppearance` draw the mapped art the same way, and renaming a symbol renames it in the maps. The limits
 and the shading of the mapped art are VectorCraft's own; see [three-d.md](three-d.md#map-art).
@@ -18503,7 +18523,7 @@ draw as a PNG export does, for Print as Bitmap, and for the art's colors (not it
 document written with `documentColors: "srgb"`: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
 exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
-`smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
+`smoothBitmaps` (Display Bitmaps as Anti-aliased Images, off by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
 within the display's texture limit; off, placed and embedded bitmaps drawn larger than their pixels show each pixel
 as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
@@ -23359,8 +23379,8 @@ its caps and the other solids stay plain, or carry the graphics of their own cap
 gradient or pattern lies as it does on a side without graphics: every point of the side shows the point of the art it is
 made from; a bevel that stands outside that art shows the art nearest to it. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
-The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
-or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
+The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel,
+part of Revolve's profile, cut face of Revolve or whole side of Revolve with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
 texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
 In glTF, USDA and USDZ the material shows the texture from both sides. As on
 the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. These rules are VectorCraft's own:
@@ -24355,12 +24375,13 @@ the new art would take too much work, so text wrap options were removed from it"
 `imageTrace.makeAndExpand` list it in `warnings`, and `type.createOutlines`, `object.path.outlineStroke`,
 `object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
 `brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
-it apart from their other warnings in `warningDetails`. `effect.expandAppearance`, and `object.expand`
-where it expands the appearance, can still drop the options without the warning on a clip group that has an effect of
-its own, when its clipping path has a stroke and text wrap options and the expanded outline of that path passes this
-limit. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
-an `offset` or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image
-Trace object and leaves those of the image. These rules are VectorCraft's own.
+it apart from their other warnings in `warningDetails`. When an image replaces a clipping path, `object.expand` and
+`effect.expandAppearance` can drop the clipping path's options without this warning. `imageTrace.expand` has it for
+the options that this limit left on the hidden image, and not for ones set on that image after tracing, unless tracing
+again leaves those there too. An Image Trace object from a file that does not record this (no `wrapLeft`) goes by the size of its
+outline now: past the limit, the warning is there for any options on the hidden image, also ones set after tracing. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and
+`object.textWrap.options` with an `offset` or `invert` take them off that image. `object.textWrap.options` with neither
+reads the options of the Image Trace object and leaves those of the image. These rules are VectorCraft's own.
 
 An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
 their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
