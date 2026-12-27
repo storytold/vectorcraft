@@ -2213,34 +2213,6 @@ impl Tool for DirectSelectionTool {
         out
     }
 
-    /// A press on the spine point `(id, anchor, from)` with the points `picked` of that spine: Shift-click adds the
-    /// point or takes it away; a plain click on one of them keeps them all, to drag together.
-    fn press_spine_point(
-        &mut self,
-        cx: &ToolContext,
-        ev: &PointerEvent,
-        p: Point,
-        (id, anchor, from): (NodeId, usize, Point),
-        mut picked: Vec<usize>,
-    ) -> Vec<Action> {
-        if ev.mods.shift
-            && let Some(k) = picked.iter().position(|a| *a == anchor)
-        {
-            picked.remove(k);
-            self.spine = picked.pop().map(|a| (id, a));
-            self.spine_more = picked;
-            return vec![];
-        }
-        if !ev.mods.shift && !picked.contains(&anchor) {
-            picked.clear();
-        }
-        picked.retain(|a| *a != anchor);
-        self.spine = Some((id, anchor));
-        self.spine_more = picked;
-        self.state = State::SpinePoint { id, anchor, from, start: p, began: false };
-        if cx.selection.contains(id) { vec![] } else { vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))] }
-    }
-
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let cx = &self.context(cx);
         self.handle_hover = None;
@@ -3637,6 +3609,34 @@ impl DirectSelectionTool {
         self.state = State::Handle { id, si, ai, out, drag: Some(drag) };
         vec![Action::Preview("path.setHandle".into(), drawn::on_canvas(cx, [id], params))]
     }
+    /// A press on the spine point `(id, anchor, from)` with the points `picked` of that spine: Shift-click adds the
+    /// point or takes it away; a plain click on one of them keeps them all, to drag together.
+    fn press_spine_point(
+        &mut self,
+        cx: &ToolContext,
+        ev: &PointerEvent,
+        p: Point,
+        (id, anchor, from): (NodeId, usize, Point),
+        mut picked: Vec<usize>,
+    ) -> Vec<Action> {
+        if ev.mods.shift
+            && let Some(k) = picked.iter().position(|a| *a == anchor)
+        {
+            picked.remove(k);
+            self.spine = picked.pop().map(|a| (id, a));
+            self.spine_more = picked;
+            return vec![];
+        }
+        if !ev.mods.shift && !picked.contains(&anchor) {
+            picked.clear();
+        }
+        picked.retain(|a| *a != anchor);
+        self.spine = Some((id, anchor));
+        self.spine_more = picked;
+        self.state = State::SpinePoint { id, anchor, from, start: p, began: false };
+        if cx.selection.contains(id) { vec![] } else { vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))] }
+    }
+
     /// A press on the end of the direction handle `(id, si, ai, out)`. Without Shift or a pairing
     /// Cmd/Ctrl ([`Self::pairs`]) on one of two or more picked handles (`picks`, as they were
     /// before the press), a drag moves them all; any other press drags that handle alone, as before
