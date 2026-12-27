@@ -74,7 +74,8 @@ pub(super) fn follow(app: &mut VectorcraftApp, ctx: &Context) {
     let free = app.canvas.drag_out.running.as_ref().is_none_or(|running| running.ended().is_some());
     let art = drag::active::<CarriedArt>(ctx)
         .filter(|_| free && app.services.drag_out.is_some() && app.canvas.drag_out.by_hand)
-        .filter(|_| pointer::held_in_any_window(ctx).contains(Buttons::PRIMARY) && outside(app, ctx));
+        .filter(|_| pointer::held_in_any_window(ctx).contains(Buttons::PRIMARY) && outside(app, ctx))
+        .filter(|art| !moves_patterns_only(app, art));
     let Some(art) = art else {
         app.canvas.drag_out.outside_since = None;
         return;
@@ -89,6 +90,13 @@ pub(super) fn follow(app: &mut VectorcraftApp, ctx: &Context) {
     app.canvas.drag_out.outside_since = None;
     app.canvas.drag_out.by_hand = false;
     start(app, ctx, &art);
+}
+
+/// Whether the move that carries `art` moves the patterns in it and leaves the objects in place.
+fn moves_patterns_only(app: &VectorcraftApp, art: &CarriedArt) -> bool {
+    let source = app.session.active().filter(|st| st.uid == art.document);
+    let preview = source.and_then(|st| st.interaction.as_ref()?.preview.as_ref());
+    preview.is_some_and(|(_, params)| params["objects"] == false)
 }
 
 /// Whether the pointer is known to be outside every window of the app. The main window's middle that shows the
@@ -135,7 +143,10 @@ fn start(app: &mut VectorcraftApp, ctx: &Context, art: &CarriedArt) {
     drag::cancel(ctx, CancelReason::Blur);
     app.canvas.carry_target = None;
     match started {
-        Some(Ok(running)) => app.canvas.drag_out.running = Some(running),
+        Some(Ok(mut running)) => {
+            running.status = Some((app.ui.status.clone(), app.ui.status_sets));
+            app.canvas.drag_out.running = Some(running);
+        }
         // The button went up on the way.
         None | Some(Err(DragError::NoPress)) => {}
         Some(Err(error)) => app.status(format!("Couldn't drag to another app: {error}")),
@@ -298,6 +309,18 @@ mod tests {
         let (_, elsewhere) = carried_square();
         let closed = CarriedArt { document: u64::MAX, ..elsewhere };
         assert!(snapshot(&app, &closed).is_none(), "the document is not open");
+    }
+
+    /// A move of the patterns alone takes no object out of the app.
+    #[test]
+    fn a_move_of_patterns_alone_is_told_from_a_move_of_the_objects() {
+        for objects in [true, false] {
+            let (mut app, art) = carried_square();
+            app.session.begin_interaction("Move").unwrap();
+            let params = json!({"matrix": [1, 0, 0, 1, 5, 5], "objects": objects, "patterns": true});
+            app.session.preview("object.transform", &params).unwrap();
+            assert_eq!(moves_patterns_only(&app, &art), !objects, "objects {objects}");
+        }
     }
 
     /// The worker makes the formats of a drag that goes on and none of a canceled one, and tells when it is done.
