@@ -4883,7 +4883,8 @@ The most it takes is the image's own resolution (along the denser side of its pi
 300 ppi for a linked image; above that it is refused with `ppi can't be more than {max} for this image`. A value
 outside 1 to 2400 is refused with `ppi must be between 1 and 2400`, and a value that is not a positive number with
 `ppi must be a positive number, not {ppi}`. A resample whose working copies would pass the raster allowance (2 GB, or
-a fifth of installed memory when that is more, and 512 MB in the web app) is refused with `an image of {w} × {h} pixels is too large to resample`, naming the size
+a fifth of installed memory when that is more, on Linux of the process's cgroup memory limit where that is lower; always 2 GB in
+a 32-bit build and 512 MB in the web app) is refused with `an image of {w} × {h} pixels is too large to resample`, naming the size
 of the pixels being resampled. A null `ppi` is read as a missing one, and `ppi` with
 `trim` is refused. While the Crop Image tool is chosen, `tool.setOption` sets `ppi` (the resolution Apply sends),
 `reference` (0 to 8, left to right and top to bottom: the point of the box that the Control bar's X and Y name and
@@ -21531,7 +21532,9 @@ found?, page?, preview?, note?, owner?}` (`owner`, for an object outside the lay
 `{kind: layers|symbol|graphDesign|pattern|brush, name?, maskOf?, index?, tile?}`, `maskOf` naming the object whose
 opacity mask holds it, `index` a brush's place in the library as `brush.list` lists it and `tile` the pattern brush tile
 that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
-or a fifth of installed memory when that is more and the file is long enough for the size it declares; 512 MiB in the web app; CMYK images and TIFFs with extra channels keep 2 GiB), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
+or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file
+is long enough for the size it declares; 512 MiB in the web app; 32-bit builds, CMYK images, Lab TIFFs, and TIFFs with extra
+channels other than an RGB image's alpha keep 2 GiB), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
 reduced size"; the document keeps the whole file) or, when it can't be read that way or has more pixels than the
 allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance); `document.open` and `file.place` say the same in their `warnings`). `links.info {id?}` is the Link Info: `image.info`'s fields plus
 `status`, `format`, the file's `ppi` and the `effectivePpi`, `scale` (% of 100%), `rotation` (degrees,

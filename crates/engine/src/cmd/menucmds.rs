@@ -1841,14 +1841,20 @@ fn decode_stored(c: &str, blob: &vectorcraft_doc::ImageBlob) -> Result<vectorcra
     // The image's size as RGBA, read from its header, is held to that allowance before anything
     // is decoded (#1717).
     let allowance = vectorcraft_doc::raster_allowance(&blob.bytes);
-    if let Some((w, h)) = vectorcraft_doc::header_size(&blob.bytes)
-        && u64::from(w) * u64::from(h) > allowance / 4
-    {
-        return Err(bad(c, vectorcraft_doc::too_large_to_draw(w, h, 4, allowance)));
+    // The size and the memory it needs, by its decoded samples or its RGBA pixels.
+    let too_large = || {
+        let layout = craft_image_codecs::detect(&blob.bytes).and_then(|format| vectorcraft_doc::decode::decoded_layout(&blob.bytes, format));
+        match layout.or_else(|| vectorcraft_doc::header_size(&blob.bytes).map(|(w, h)| (w, h, 4))) {
+            Some((w, h, per_pixel)) => bad(c, vectorcraft_doc::too_large_to_draw(w, h, per_pixel, allowance)),
+            None => bad(c, "the image is too large to draw"),
+        }
+    };
+    if vectorcraft_doc::header_size(&blob.bytes).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > allowance / 4) {
+        return Err(too_large());
     }
     match vectorcraft_doc::decode::decode_within(&blob.bytes, allowance) {
         Ok(Some(decoded)) => Ok(decoded),
-        Ok(None) => Err(bad(c, "the image is too large to draw")),
+        Ok(None) => Err(too_large()),
         Err(e) => Err(bad(c, format!("the image's pixels can't be read: {e}"))),
     }
 }
