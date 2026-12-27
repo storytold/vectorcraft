@@ -661,7 +661,7 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
         }
         nested.reading += 1;
     }
-    let scope = SCOPE_CAPTURE.get().map(|capture| capture());
+    let scope = Some(capture_scope());
     let job = NestedJob { object: p.clone(), blob: blob.clone(), reshaped, depth: depth(), scope, cms: vectorcraft_color::cms::active() };
     #[cfg(not(target_arch = "wasm32"))]
     let job = match workers::submit(workers::Work::Nested(Box::new(job))) {
@@ -1749,7 +1749,7 @@ fn ask_for_file(f: &Frame, p: PlacedDocument, wanted: impl Fn(&PlacedDocument) -
         return;
     }
     let Some(blob) = f.doc.images.get(&p.key).cloned() else { return };
-    let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
+    let (scope, cms) = (Some(capture_scope()), vectorcraft_color::cms::active());
     schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
 }
 

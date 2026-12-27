@@ -26,9 +26,9 @@ use vectorcraft_flatten::expand::{
     unexpanded_copy,
 };
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
-use vectorcraft_flatten::outline::stand_in;
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
+use vectorcraft_flatten::outline::stand_in;
 
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
