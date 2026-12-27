@@ -132,6 +132,47 @@ fn a_dragged_straight_spine_segment_takes_the_key_on_it_along() {
     assert_eq!(spec(&s, g), before, "one undo step");
 }
 
+/// Arrow keys move the picked points of a spine from Replace Spine with the key object between them,
+/// one undo step per press. The first press gives the key a point of its own, and the next press
+/// still moves the same points.
+#[test]
+fn arrow_keys_nudge_picked_spine_points_and_the_key_between_them() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+
+    let mut s = session();
+    let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let line = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, line.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let before = spec(&s, g);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for (x, shift) in [(0.0, false), (150.0, true)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, x, 0.0).with_mods(Mods { shift, ..Mods::default() }), view).unwrap();
+        }
+    }
+    let depth = s.doc().unwrap().history.undo.len();
+    let step = s.prefs.keyboard_increment;
+    for presses in 1..=2u8 {
+        assert!(s.tool_claims_key(ToolKey::Down, view), "press {presses}");
+        s.tool_key(ToolKey::Down, Mods::default(), view).unwrap();
+        let y = step * f64::from(presses);
+        let after = spec(&s, g);
+        assert_eq!(after.key_anchors, vec![0, 1, 3]);
+        let points: Vec<Point> = after.spine.unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect();
+        let want = [(0.0, y), (100.0, y), (150.0, y), (200.0, 0.0)].map(Point::from);
+        assert!(points.len() == 4 && points.iter().zip(want).all(|(p, w)| p.distance(w) < 0.01), "press {presses}: {points:?}");
+        let middle = center(&steps(&s, g)[2]);
+        assert!(middle.distance(Point::new(100.0, y)) < 0.01, "the key between them went along: {middle:?}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 2, "one undo step per press");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spec(&s, g), before);
+}
+
 #[test]
 fn dragging_a_spine_handle_keeps_only_the_original_picks() {
     use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};
