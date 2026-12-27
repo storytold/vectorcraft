@@ -106,7 +106,7 @@ fn stamp_prints_solid_black_and_white() {
     let few = run("sketch.stamp", json!({"lightDarkBalance": 0}), &src, w, h);
     let many = run("sketch.stamp", json!({"lightDarkBalance": 50}), &src, w, h);
     assert!(black(&many) > black(&few), "{} vs {}", black(&many), black(&few));
-    // Pure black and white, but for the one pixel wide edges.
+    // Pure black and white, but for the edges about a pixel wide.
     let mixed = many.as_chunks::<4>().0.iter().filter(|p| p[0] != 0 && p[0] != 255).count();
     assert!(mixed * 10 < many.len() / 4, "{mixed} grey pixels");
     assert_eq!(at(&many, w, 0, 4), 0);
@@ -169,11 +169,44 @@ fn sketch_filters_reach_beyond_nothing_they_do_not_paint() {
     for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
         assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 50.0, 50.0)), 0.0, "{id} keeps the object's coverage");
     }
-    assert!(fx("sketch.stamp", json!({})).reach(1.0).is_some_and(|r| r.is_finite() && r > 0.0));
     // These look for the object's edges in all of it.
-    for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy"] {
+    for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
         assert_eq!(fx(id, json!({})).reach(1.0), None, "{id}");
     }
+    let carries = |smoothness: i32| fx("sketch.stamp", json!({"smoothness": smoothness})).carries(Rect::new(0.0, 0.0, 50.0, 50.0));
+    assert!(carries(50) > carries(1) && carries(1) > 10.0, "{} {}", carries(1), carries(50));
+}
+
+#[test]
+fn stamp_outlines_lighter_areas_and_fills_the_darkest() {
+    let (w, h) = (96, 96);
+    let square = |v: u8| {
+        let src = image(w, h, |x, y| grey(if (24..72).contains(&x) && (24..72).contains(&y) { v } else { 255 }));
+        let out = run("sketch.stamp", json!({}), &src, w, h);
+        [48, 26, 12].map(|x| at(&out, w, x, 48))
+    };
+    assert_eq!(square(100), [255, 0, 255], "a gray square prints as an outline");
+    assert_eq!(square(20), [0, 0, 255], "a nearly black one prints whole");
+    let faint = image(w, h, |_, _| [0, 0, 0, 128]);
+    assert_eq!(run("sketch.stamp", json!({}), &faint, w, h), faint, "half covering black stays black");
+    let mixed = image(w, h, |x, _| if x < w / 2 { [0, 0, 0, 128] } else { [255; 4] });
+    let out = run("sketch.stamp", json!({}), &mixed, w, h);
+    assert_eq!(out.as_chunks::<4>().0[(h / 2) * w + w / 4], [0, 0, 0, 128]);
+}
+
+#[test]
+fn charcoal_outlines_edges_that_rise_to_the_right_first() {
+    let (w, h) = (72, 72);
+    let darkest = |thickness: i32, rising: bool| {
+        let dark = |x: usize, y: usize| if rising { x + y < 72 } else { x < y };
+        let src = image(w, h, |x, y| grey(if dark(x, y) { 80 } else { 128 }));
+        let out = run("sketch.charcoal", json!({"thickness": thickness}), &src, w, h);
+        (20..52).map(|x| at(&out, w, x, 36)).min().unwrap()
+    };
+    assert!(darkest(1, true) < 180, "{}", darkest(1, true));
+    assert_eq!(darkest(1, false), 255);
+    // Bold charcoal draws both.
+    assert!(darkest(5, true) < 180 && darkest(5, false) < 180, "{} {}", darkest(5, true), darkest(5, false));
 }
 
 /// The mean of channel 0 over columns `x0..x1` of every row.

@@ -153,17 +153,74 @@ fn photocopy_fades_from_the_edges_into_dark_areas() {
 }
 
 #[test]
-fn charcoal_smears_detail_along_both_diagonals() {
-    // A dark dot on a light page turns into a cross of two diagonal strokes.
-    let dot = 34..39usize;
-    let src = image(72, 72, |x, y| gray(if dot.contains(&x) && dot.contains(&y) { 0 } else { 200 }));
-    let out = run("sketch.charcoal", json!({}), &src, 72, 72);
-    let corners = [(34, 34), (38, 34), (34, 38), (38, 38)].map(|(x, y)| at(&out, 72, x, y));
-    let sides = [(34, 36), (38, 36), (36, 34), (36, 38)].map(|(x, y)| at(&out, 72, x, y));
-    assert!(corners.iter().all(|v| *v < 220) && sides.iter().all(|v| *v > 240), "{corners:?} {sides:?}");
-    // A flat midtone has nothing to draw.
+fn chalk_and_charcoal_keep_thin_dark_lines() {
+    let src = image(72, 72, |x, _| gray(if x == 36 { 0 } else { 255 }));
+    let out = run("sketch.chalkCharcoal", json!({"chalkArea": 14, "charcoalArea": 12, "strokePressure": 3}), &src, 72, 72);
+    let line = mean(&out, 72, 36..37, 8..64);
+    assert!(line < 60.0, "bold chalk doesn't cover the line: {line}");
+}
+
+#[test]
+fn charcoal_leaves_a_flat_midtone_paper() {
     let flat = run("sketch.charcoal", json!({}), &image(72, 72, |_, _| gray(100)), 72, 72);
     assert_eq!(mean(&flat, 72, 20..52, 20..52), 255.0);
+}
+
+/// What an object leaves open within its bounds counts as the white that the lightest tones become.
+#[test]
+fn halftone_counts_the_openings_in_an_object_as_white() {
+    let two = |x: usize| gray(if x < 48 { 40 } else { 120 });
+    let light = |src: &[u8]| mean(&run("sketch.halftonePattern", json!({}), src, 96, 96), 96, 56..80, 36..60);
+    let whole = light(&image(96, 96, |x, _| two(x)));
+    let disk = light(&image(96, 96, |x, y| if x.abs_diff(48).pow(2) + y.abs_diff(48).pow(2) < 45 * 45 { two(x) } else { [0; 4] }));
+    assert!(whole > 210.0 && disk < 115.0, "{whole} {disk}");
+}
+
+/// The tones of an object a few pixels wide stretch too, those along its sides included.
+#[test]
+fn halftone_stretches_a_strip_three_pixels_wide() {
+    let src = image(3, 48, |x, _| gray([10, 60, 200][x]));
+    let out = run("sketch.halftonePattern", json!({"contrast": 50}), &src, 3, 48);
+    assert!(mean(&out, 3, 0..1, 0..48) < mean(&out, 3, 2..3, 0..48) - 128.0);
+}
+
+#[test]
+fn reticulation_keeps_an_even_object_dark() {
+    let src = image(96, 48, |x, _| gray(if x < 48 { 80 } else { 128 }));
+    let out = run("sketch.reticulation", json!({}), &src, 96, 48);
+    let (dark, mid) = (mean(&out, 96, 6..42, 0..48), mean(&out, 96, 54..90, 0..48));
+    assert!((dark - mid).abs() < 12.0 && mid < 60.0, "{dark} {mid}");
+}
+
+/// White paper flows into a shape from what it leaves open within its bounds.
+#[test]
+fn water_paper_fades_a_shape_towards_its_outline() {
+    let disk = image(72, 72, |x, y| if x.abs_diff(36).pow(2) + y.abs_diff(36).pow(2) < 900 { gray(60) } else { [0; 4] });
+    let out = run("sketch.waterPaper", json!({"fiberLength": 40, "brightness": 50, "contrast": 50}), &disk, 72, 72);
+    let (rim, center) = (mean(&out, 72, 17..20, 17..20), mean(&out, 72, 30..42, 30..42));
+    assert!(rim > center + 15.0, "{rim} {center}");
+}
+
+#[test]
+fn water_paper_ignores_transparent_padding_around_the_rectangle() {
+    let (w, h, pad) = (96, 48, 20);
+    let (wide, tall) = (w + 2 * pad, h + 2 * pad);
+    let tone = |x| gray(if x < w / 2 { 64 } else { 100 });
+    let mut tight = image(w, h, |x, _| tone(x));
+    let mut padded = image(wide, tall, |x, y| if (pad..pad + w).contains(&x) && (pad..pad + h).contains(&y) { tone(x - pad) } else { [0; 4] });
+    let tight_space = space(w, h);
+    let padded_space = PixelSpace { to_doc: Affine::translate((-(pad as f64), -(pad as f64))), ..tight_space };
+    let effect = fx("sketch.waterPaper", json!({"fiberLength": 50}));
+    effect.apply(&mut tight, w, h, &tight_space);
+    effect.apply(&mut padded, wide, tall, &padded_space);
+    let (tight, padded) = (tight.as_chunks::<4>().0, padded.as_chunks::<4>().0);
+    for y in 0..h {
+        for x in 0..w {
+            let a = tight[y * w + x];
+            let b = padded[(y + pad) * wide + x + pad];
+            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2), "({x}, {y}): {a:?} {b:?}");
+        }
+    }
 }
 
 #[test]

@@ -674,7 +674,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.charcoal",
             "Charcoal…",
             SKETCH,
-            "{thickness: 1..7 (1; how broad and dense the charcoal along the edges is), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas with detail in them smeared along both diagonals, and thin lines along edges in light areas. Flat areas stay white inside. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{thickness: 1..7 (1; how broad and dense the charcoal along the edges is), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas with detail in them hatched along both diagonals, and thin lines along soft edges in light areas. Flat areas stay white inside, and thin charcoal draws their outline where it rises to the right. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"thickness": 1.0, "detail": 5.0, "lightDarkBalance": 50.0}),
         ),
         r(
@@ -710,7 +710,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.halftonePattern",
             "Halftone Pattern…",
             SKETCH,
-            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tone black and its lightest white, keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
+            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tones black and its lightest white (what it leaves open within its bounds counts as white), keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
             json!({"size": 1.0, "contrast": 5.0, "patternType": "dot"}),
         ),
         r(
@@ -738,14 +738,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.reticulation",
             "Reticulation…",
             SKETCH,
-            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the clumped gray grain of wrinkled film: the shadows clump into dark areas and the highlights are light with a sparse grain, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the gray grain of wrinkled film: the shadows are dark clumps between darker cracks and the highlights are light with a sparse grain, keeping its coverage. An object of nearly even tones stays dark all over. Original visual approximation; chosen VectorCraft defaults.",
             json!({"density": 12.0, "foregroundLevel": 40.0, "backgroundLevel": 5.0}),
         ),
         r(
             "sketch.stamp",
             "Stamp…",
             SKETCH,
-            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it: the darkest areas print whole, and lighter ones where they are darker than their surroundings, so a large even area prints as an outline. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"lightDarkBalance": 25.0, "smoothness": 5.0}),
         ),
         r(
@@ -759,7 +759,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.waterPaper",
             "Water Paper…",
             SKETCH,
-            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp fibrous paper: they blend into each other, and the dark ones creep along horizontal and vertical fibers into lighter ones, keeping its coverage. Original visual approximation; chosen VectorCraft ranges and defaults.",
+            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp fibrous paper: they blend into each other, and the dark ones creep along horizontal and vertical fibers into lighter ones. What the object leaves open within its bounds flows in as white, and its coverage is kept. Original visual approximation; chosen VectorCraft ranges and defaults.",
             json!({"fiberLength": 15.0, "brightness": 60.0, "contrast": 80.0}),
         ),
         r(

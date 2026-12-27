@@ -74,7 +74,7 @@ impl Bounds {
     }
 
     /// Does `q` lie in the bounds, beyond the pixels that their sides cut across?
-    fn holds(&self, q: Point) -> bool {
+    pub(super) fn holds(&self, q: Point) -> bool {
         let (d, inner) = (q - self.center, self.half - 0.9 * self.pixel);
         d.x.abs() <= inner.x && d.y.abs() <= inner.y
     }
@@ -134,6 +134,18 @@ impl Field {
             })
             .collect();
         Self { v, w, h }
+    }
+
+    /// The tones that faint art would have if it covered fully: as if the coverage of its most opaque
+    /// pixel were all of it.
+    pub(super) fn covered_fully(mut self, px: &[[u8; 4]]) -> Self {
+        let cover = f32::from(px.iter().map(|p| p[3]).max().unwrap_or(255).max(1)) / 255.0;
+        if cover < 1.0 {
+            for v in &mut self.v {
+                *v = (1.0 - (1.0 - *v) / cover).max(0.0);
+            }
+        }
+        self
     }
 
     /// 1 where the value reaches `level`, else 0.
