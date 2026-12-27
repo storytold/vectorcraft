@@ -47,13 +47,15 @@ pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
+use super::links::LinkPaths;
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
 use crate::DocState;
+use crate::file_access::ScopeHandle;
 use crate::session::each_text_in;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg, warnings: [text] (as for document.export: art the SVG leaves out or changes)} the copied objects as standalone SVG ({svg: null} when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from where the document the objects came from was when they were copied)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -143,6 +145,28 @@ fn layer_as_group(layer: &Node) -> Option<Node> {
     Some(group)
 }
 
+/// How the linked files of a [`Clipboard`] are read: the file access in force where it was copied,
+/// and where its links are looked for from. Neither for one read from a file or another app.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CopyScope {
+    access: Option<ScopeHandle>,
+    links: LinkPaths,
+}
+
+impl CopyScope {
+    /// That of a Copy from the open document `st` on this thread.
+    fn of(st: &DocState) -> Self {
+        Self { access: Some(ScopeHandle::capture()), links: LinkPaths::of(st) }
+    }
+}
+
+impl PartialEq for CopyScope {
+    // They do not change the clipboard's content.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What Copy puts on the internal clipboard: the objects and every document resource they use.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clipboard {
@@ -188,6 +212,8 @@ pub struct Clipboard {
     /// The open document the objects came from ([`DocState::uid`]): pasting back into it uses its
     /// own resources as they are now.
     pub source_doc: Option<u64>,
+    /// File access in force and the document's location at Copy, kept in memory for deferred encoders.
+    pub(crate) copy_scope: CopyScope,
     /// The artboards copied with the Artboard tool (`artboard.copy`); `nodes` are then their art.
     /// Pasting adds a copy of each with the art.
     pub artboards: Vec<vectorcraft_doc::Artboard>,
@@ -550,11 +576,12 @@ impl Clipboard {
     /// ([`Self::type_range`]) and as point type with the document resources it uses. `None` when
     /// there are no characters to copy.
     pub fn of_type(st: &DocState, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
-        Self::of_type_in(&st.doc, st.uid, id, range)
+        Self::of_type_in(&st.doc, Some(st), id, range)
     }
 
-    /// Copies type and its resources from the supplied document snapshot.
-    pub fn of_type_in(doc: &Document, uid: u64, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
+    /// Copies type and its resources from the supplied document snapshot, one of the open document
+    /// `source` (`None`: of no open document).
+    pub fn of_type_in(doc: &Document, source: Option<&DocState>, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
         let text = |id: NodeId| match &doc.node(id)?.kind {
             NodeKind::Text(t) => Some(t),
             _ => None,
@@ -579,7 +606,8 @@ impl Clipboard {
         t.set_paragraph_styles(fragment.paras.clone());
         t.keep_type_values_in_range();
         let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-        clip.source_doc = Some(uid);
+        clip.source_doc = source.map(|st| st.uid);
+        clip.copy_scope = source.map(CopyScope::of).unwrap_or_default();
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_measured = doc.type_measured.clone();
         clip.source_canvas = doc.canvas;
@@ -667,6 +695,7 @@ impl Clipboard {
             source_artboard,
             source_layers,
             source_doc: Some(st.uid),
+            copy_scope: CopyScope::of(st),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
@@ -968,6 +997,7 @@ impl Clipboard {
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.clone(),
             source_doc: self.source_doc,
+            copy_scope: self.copy_scope.clone(),
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
@@ -1023,45 +1053,59 @@ impl Clipboard {
 
     /// The objects as standalone SVG (`None` when there are none).
     pub fn svg(&self) -> Option<String> {
+        self.copy_svg().map(|(svg, _)| svg)
+    }
+
+    /// The SVG Copy offers ([`Self::svg_with_warnings`]); `None` also when it can't be made.
+    pub fn copy_svg(&self) -> Option<flavours::Svg> {
+        self.svg_with_warnings().inspect_err(|e| log::warn!("clipboard SVG: {e}")).ok().flatten()
+    }
+
+    /// [`Self::copy_svg`] with the effects drawn as pixels at 72 ppi, for a Copy that has to make the
+    /// markup at once and has no other format to offer.
+    pub fn quick_svg(&self) -> Option<flavours::Svg> {
+        let mut d = self.shown_document();
+        d.raster_effects_ppi = 72.0;
+        self.svg_of(d).inspect_err(|e| log::warn!("clipboard SVG: {e}")).ok().flatten()
+    }
+
+    /// Runs `f`, which makes a format of the clipboard, with the file access of both the Copy and the
+    /// calling thread: it reads no linked file that the script or automation that copied could not.
+    fn with_copy_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        match &self.copy_scope.access {
+            Some(scope) => scope.clone().within_current().run(f),
+            None => f(),
+        }
+    }
+
+    /// The objects as standalone SVG, with the warnings an SVG export gives about art it leaves out
+    /// or changes; `None` when there are none. Linked files that the clipboard holds only as
+    /// previews are read again, as for the PDF and the PNG ([`Self::pdf`], [`Self::png`]): a relative
+    /// path is followed from where the document was at Copy.
+    pub fn svg_with_warnings(&self) -> Result<Option<flavours::Svg>> {
         self.svg_of(self.shown_document())
     }
 
-    /// [`Self::svg`] with the effects drawn as pixels at 72 ppi, for a Copy that has to make the
-    /// markup at once and has no other format to offer.
-    pub fn quick_svg(&self) -> Option<String> {
-        let mut d = self.shown_document();
-        d.raster_effects_ppi = 72.0;
-        self.svg_of(d)
-    }
-
     /// `d`, the clipboard's document, as SVG, its colors converted through its own profiles
-    /// ([`Self::in_source_colors`]).
-    fn svg_of(&self, mut d: Document) -> Option<String> {
+    /// ([`Self::in_source_colors`]), with the warnings [`Self::svg_with_warnings`] gives.
+    fn svg_of(&self, mut d: Document) -> Result<Option<flavours::Svg>> {
         if !self.has_art() {
-            return None;
+            return Ok(None);
         }
-        // Sized in the source document's units, so SVG readers that treat unitless lengths as
-        // CSS pixels (96 per inch) read a millimeter document's art at its size.
-        d.units = self.units;
-        // A Points document has no SVG unit of its own, so it would be written as bare numbers,
-        // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
-        // documents keep bare numbers: they are pixels to web consumers too.
-        d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
-        let d = &*d.without_template_sublayers();
-        let d = &*d.with_open_fills_hidden();
-        self.in_source_colors(|| {
-            // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-            let flat = super::rasterfx::flatten_pixel_effects(d);
-            let d = flat.as_ref().unwrap_or(d);
-            Some(vectorcraft_svg::export(
-                d,
-                &vectorcraft_svg::ExportOptions {
-                    artboard: None,
-                    art_bounds: super::fileio::svg_art_page_bounds(d, false),
-                    object_ids: vectorcraft_svg::ObjectIds::Minimal,
-                    ..Default::default()
-                },
-            ))
+        self.with_copy_scope(|| {
+            // Sized in the source document's units, so SVG readers that treat unitless lengths as
+            // CSS pixels (96 per inch) read a millimeter document's art at its size.
+            d.units = self.units;
+            // A Points document has no SVG unit of its own, so it would be written as bare numbers,
+            // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
+            // documents keep bare numbers: they are pixels to web consumers too.
+            d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
+            let options = json!({ "useArtboards": false, "objectIds": "minimal" });
+            let base = self.copy_scope.links.base();
+            let (bytes, warnings) =
+                self.in_source_colors(|| super::fileio::encode_with_warnings_and_base(&d, "svg", &options, base))?;
+            let svg = String::from_utf8(bytes).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            Ok(Some((svg, warnings)))
         })
     }
 }
@@ -1078,8 +1122,8 @@ impl Session {
 
     /// Would the internal clipboard's SVG name a linked image's file outside the read roots in
     /// force? It names the file of an image whose pixels the clipboard doesn't hold. A relative
-    /// path is followed from the document the objects came from while it is open; otherwise it
-    /// counts as outside.
+    /// path is followed from where the document the objects came from was at Copy; without a file,
+    /// it counts as outside.
     pub fn clipboard_svg_refused(&self) -> bool {
         self.check_clipboard_svg("clipboard.exportSvg").is_err()
     }
@@ -1089,15 +1133,16 @@ impl Session {
         if crate::file_access::current().is_none() || !self.clipboard.has_art() {
             return Ok(());
         }
-        let from = self.docs.iter().find(|d| Some(d.uid) == self.clipboard.source_doc);
-        let base = from.map_or_else(super::links::LinkBase::default, super::links::LinkBase::of);
-        super::fileio::check_images_in(cmd, "svg", &self.clipboard.to_document(), base, &json!({}))
+        super::fileio::check_images_in(cmd, "svg", &self.clipboard.to_document(), self.clipboard.copy_scope.links.base(), &json!({}))
     }
 }
 
 fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     s.check_clipboard_svg("clipboard.exportSvg")?;
-    Ok(json!({ "svg": s.clipboard.svg() }))
+    Ok(match s.clipboard.svg_with_warnings()? {
+        Some((svg, warnings)) => json!({ "svg": svg, "warnings": warnings }),
+        None => json!({ "svg": null }),
+    })
 }
 
 /// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted

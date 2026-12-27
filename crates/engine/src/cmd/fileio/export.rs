@@ -18,7 +18,7 @@ use super::crop::{crop_of, unclipped_crop_of};
 use super::encode::with_single_artboard;
 use super::export_names::{check_encoded_reply, check_reply};
 use super::{
-    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
+    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings_and_base, merge, with_black_output, writable,
     write_encoded, write_or_return,
 };
 
@@ -1470,10 +1470,11 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let (selection, fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
-    check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &p)?;
+    let base = crate::cmd::links::LinkBase::of(s.doc()?);
+    check_images_in(C, f.id, &d, base, &p)?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &p)?;
+    let (bytes, mut warnings) = encode_with_warnings_and_base(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &p, base)?;
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
@@ -1509,7 +1510,7 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let background = if transparent { "transparent" } else { "white" };
     let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
-    let (bytes, warnings) = encode_with_warnings(doc, "png", &opts)?;
+    let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
     // The pixel size, from the PNG header.
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
     write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
