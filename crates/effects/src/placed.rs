@@ -1046,6 +1046,7 @@ fn masks_as_art(
     let apart = owner.apart.iter().find(|(id, _)| *id == n.id).map(|(_, placed)| *placed);
     let faces = around.map(|around| around.faces(doc, n, apart == Some(true)));
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
+        let _shapes = crate::TypeOnOnePath::separate();
         if let Some(left) = owner.left.as_deref() {
             nodes.restart_with(*left);
         }

@@ -1,0 +1,1 @@
+Object › Rasterize changes nothing and gives an error when a geometry effect that shows in the art can't be applied in full: a live-effect plug-in that is missing, fails or is off in Safe Mode, or a result past VectorCraft's own limits. Before, the image lacked the effect and the document lost it without a message.

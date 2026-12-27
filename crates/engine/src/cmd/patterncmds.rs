@@ -30,7 +30,7 @@ use vectorcraft_flatten::repeats::holds_repeat;
 
 use super::brushsym::frame_marker;
 use super::clipboard::resources::SwatchChoices;
-use super::edit::{outermost, outermost_once, selected_roots};
+use super::edit::{editable_roots, outermost_once, roots_in_paint_order, selected_roots};
 use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::textwrap_results::{warn_dropped, with_dropped};
@@ -157,7 +157,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Radial",
             ["Object", "Repeat"],
             None,
-            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat) → {id}",
+            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_radial
         ),
@@ -166,7 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mirror",
             ["Object", "Repeat"],
             None,
-            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
+            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_mirror
         ),
@@ -291,19 +291,32 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// The outermost objects among `ids` (layers left out), else the selected ones. An id that names
-/// no object is an error, so the command never acts on the other ids alone.
-pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
-    match ids_param(p, "ids", cmd)? {
-        Some(ids) => {
-            let st = s.doc()?;
-            if let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_none()) {
-                return Err(bad(cmd, format!("no such object id {}", id.0)));
-            }
-            let mut sel = Selection::default();
-            sel.set(ids.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| !n.is_layer())));
-            Ok(outermost(&st.doc, sel.in_paint_order(&st.doc)))
-        }
+/// The objects `p`'s `ids` name, without layers; `None` when `p` gives no `ids`. An id that names no
+/// object is an error, so the command never acts on the other ids alone.
+fn named_objects(s: &Session, p: &Value, cmd: &str) -> Result<Option<Vec<NodeId>>> {
+    let Some(ids) = ids_param(p, "ids", cmd)? else { return Ok(None) };
+    let d = &s.doc()?.doc;
+    if let Some(id) = ids.iter().find(|id| d.node(**id).is_none()) {
+        return Err(bad(cmd, format!("no such object id {}", id.0)));
+    }
+    Ok(Some(ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| !n.is_layer())).collect()))
+}
+
+/// The outermost objects among `ids` (layers left out, and a compound path in place of a path of it),
+/// else the selected ones, for a command that moves them into a new object. A named object that is
+/// hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    match named_objects(s, p, cmd)? {
+        Some(objects) => editable_roots(&s.doc()?.doc, &objects, cmd),
+        None => selected_roots(s),
+    }
+}
+
+/// [`roots`] with hidden and locked objects too, for a command that only copies the objects, or that
+/// checks them itself.
+pub(super) fn readable_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    match named_objects(s, p, cmd)? {
+        Some(objects) => Ok(roots_in_paint_order(&s.doc()?.doc, &objects)),
         None => selected_roots(s),
     }
 }
@@ -484,7 +497,7 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     if editing(s).is_some() {
         return Err(bad(C, "already in pattern editing mode"));
     }
-    let roots = roots(s, p, C)?;
+    let roots = readable_roots(s, p, C)?;
     if roots.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
@@ -605,7 +618,7 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
 fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.replaceArt";
     let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
-    let roots = roots(s, p, C)?;
+    let roots = readable_roots(s, p, C)?;
     let d = &s.doc()?.doc;
     let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
     let (src, marked) = tile_and_art(roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect());
