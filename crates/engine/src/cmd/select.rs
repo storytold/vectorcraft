@@ -1626,7 +1626,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
 ///
 /// Letter case is compared one character at a time ([`fold_case`]), so a final Σ still matches σ,
 /// and each folded character keeps the byte offset of the character of `note` it comes from.
-fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
+pub(crate) fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
     if note.is_empty() || query.is_empty() {
         return false;
     }

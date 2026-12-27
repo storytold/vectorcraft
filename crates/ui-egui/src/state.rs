@@ -398,6 +398,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
+    (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "search"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
@@ -1387,6 +1388,9 @@ pub struct UiState {
     /// The Parametric Shape panel's W or H gesture in progress. Not saved.
     #[serde(skip)]
     pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
+    /// State of the Advanced Find & Replace Art panel. Not saved.
+    #[serde(skip)]
+    pub find_replace_art_panel: crate::panels::find_replace_art::FindReplaceArtUi,
     /// The length being typed in the Path Length panel. Not saved.
     #[serde(skip)]
     pub path_length_panel: crate::panels::path_length::PathLengthUi,
@@ -2049,6 +2053,7 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             parametric_shape_resize: None,
+            find_replace_art_panel: Default::default(),
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),

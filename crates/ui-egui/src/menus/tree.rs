@@ -827,6 +827,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             let mut panels = vec![
                 panel("3D and Materials", crate::panels::three_d::ID),
                 panel("Actions", "actions"),
+                panel("Advanced Find & Replace Art", crate::panels::find_replace_art::ID),
                 panel("Align", "align"),
                 panel("Appearance", "appearance"),
                 panel("Artboards", "artboards"),
