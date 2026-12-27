@@ -785,12 +785,13 @@ pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 /// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
-/// How [`import_with`] reads the files an SVG's `<image>` elements and filters link to.
+/// How [`import_with`] reads the files an SVG's `<image>` elements and filters link to, and the SVG files
+/// its `<use>` elements link to art in.
 ///
 /// A raster file stays linked ([`vectorcraft_doc::ImageObject::link`]); an SVG file imports as
-/// vector art. A file that can't be read imports as a placeholder that keeps the link (and a
+/// vector art. An image file that can't be read imports as a placeholder that keeps the link (and a
 /// warning), so it can be relinked. A raster file that a filter's `<feImage>` links to is embedded
-/// in the filter.
+/// in the filter. A `<use>` whose file can't be read is left out, with a warning.
 #[derive(Clone, Copy, Default)]
 pub struct ImportOptions<'a> {
     /// The folder relative links are found in: the SVG file's own (taken from the working

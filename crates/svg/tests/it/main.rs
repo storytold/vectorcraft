@@ -28,6 +28,7 @@ mod guides_units;
 mod ids;
 mod image_orientation;
 mod import_details;
+mod import_linked_uses;
 mod import_live;
 mod import_text;
 mod import_units;

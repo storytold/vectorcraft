@@ -842,7 +842,7 @@ fn is_in_text(n: XNode) -> bool {
 }
 
 /// Is `n` a span in a text?
-fn is_span(n: XNode) -> bool {
+pub(super) fn is_span(n: XNode) -> bool {
     svg_name(n) != Some("text") && is_in_text(n)
 }
 

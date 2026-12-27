@@ -3181,6 +3181,13 @@ A raster file in the SVG's folder or its subfolders that an `<feImage>` links to
 a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
 the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
 raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
+A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
+(`icons.svg#leaf`). The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
+inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
+goes through at most four files. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
+the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
+none of that art comes in). A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+out and counted too.
 Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
 one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
 size, and a file linked from an embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP

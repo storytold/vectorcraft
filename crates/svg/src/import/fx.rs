@@ -88,7 +88,16 @@ pub(super) fn sources(
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
-            let (xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            // A filter of another file is under an id made up for it, with its own as its label.
+            // That may be longer than the name of an effect.
+            let name: String = n.attribute("data-name").unwrap_or_default().trim().chars().take(vectorcraft_effects::svg_filter::MAX_NAME).collect();
+            if super::made_up(&id)
+                && !name.is_empty()
+                && let Some(named) = vectorcraft_effects::svg_filter::with_id(&xml, &name)
+            {
+                xml = named;
+            }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
             Some((id, Source { xml, primitives, order, styled, held, files, ..Default::default() }))
         })

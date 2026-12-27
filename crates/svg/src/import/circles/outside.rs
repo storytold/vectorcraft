@@ -200,7 +200,7 @@ fn shown_by_switch<'a, 'i>(switches: &mut Switches<'a, 'i>, n: XNode<'a, 'i>) ->
 }
 
 /// The first child of a `<switch>` that usvg keeps and whose conditions hold.
-fn switch_child<'a, 'i>(n: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+pub(in crate::import) fn switch_child<'a, 'i>(n: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
     #[cfg(test)]
     tests::SWITCHES_SEARCHED.set(tests::SWITCHES_SEARCHED.get() + 1);
     n.children().filter(is_part).find(|c| usvg_reads(*c))

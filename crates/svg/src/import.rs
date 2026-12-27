@@ -64,6 +64,7 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod linked_uses;
 mod links;
 mod nesting;
 mod note_kind;
@@ -109,14 +110,16 @@ struct Source<'t> {
 
 impl<'t> Source<'t> {
     /// `svg` as it is written. One nested too deep is refused before the XML reader, which recurses,
-    /// and one past [`budget`]'s limits before any style cascade.
-    fn of(svg: &'t str) -> Result<Self, SvgError> {
+    /// and one past [`budget`]'s limits before any style cascade. The selector tests made for one refused
+    /// are added to `refused`.
+    fn of(svg: &'t str, refused: &mut budget::Cost) -> Result<Self, SvgError> {
         let scan = depth::prescan(svg);
         if scan.too_deep {
             return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
         }
         let xml = parse(svg)?;
-        let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH);
+        let spent = result.inspect_err(|_| *refused = refused.add(tests))?;
         Ok(Source { svg, scan, xml, spent, warnings: vec![], unread: colors::Unread::default(), written: None })
     }
 
@@ -124,11 +127,16 @@ impl<'t> Source<'t> {
     /// worked out ([`variables`]), its text in `texts` when it changes. The colors come first: a
     /// declaration that can't be read doesn't count, so one before it with a `var()` does.
     fn read(svg: &'t str, texts: &'t mut Texts) -> Result<Self, SvgError> {
+        Source::read_spending(svg, texts, &mut budget::Cost::default())
+    }
+
+    /// [`Source::read`], with the selector tests made for the texts refused added to `refused`.
+    fn read_spending(svg: &'t str, texts: &'t mut Texts, refused: &mut budget::Cost) -> Result<Self, SvgError> {
         let Texts { colored, resolved } = texts;
-        let mut source = Source::of(svg)?;
+        let mut source = Source::of(svg, refused)?;
         let (text, has_unread) = colors::readable(svg, &source.xml);
         *colored = text;
-        match colored.as_deref().map(Source::of) {
+        match colored.as_deref().map(|text| Source::of(text, refused)) {
             Some(Ok(mut readable)) => {
                 if has_unread {
                     readable.unread.find(&source.xml, &readable.xml);
@@ -145,7 +153,7 @@ impl<'t> Source<'t> {
         let mut room = MAX_STYLES;
         *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
         let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
-        Ok(match Source::of(svg) {
+        Ok(match Source::of(svg, refused) {
             Ok(resolved) => {
                 source.unread.extend(unread);
                 source.warnings.append(warnings);
@@ -231,8 +239,27 @@ fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Resul
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
-/// object named after it), by element id, and the placeholders of the linked images not read.
+/// object named after it), by element id, and the placeholders of the linked images not read. The
+/// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]).
 pub(crate) fn import_finding(
+    svg: &str,
+    opts: &ImportOptions,
+    max_nodes: usize,
+    wanted: &HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
+    if let Some((joined, before)) = linked_uses::joined(svg, opts)
+        && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
+    {
+        return Ok(imported);
+    }
+    import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
+}
+
+/// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
+/// reading those found.
+fn import_after(
+    before: linked_uses::Before,
     svg: &str,
     opts: &ImportOptions,
     max_nodes: usize,
@@ -246,7 +273,10 @@ pub(crate) fn import_finding(
     // which keeps the declarations of each element it reads; measured again below on the text usvg
     // reads when that differs.
     let mut texts = Texts::default();
-    let Source { svg, scan, xml, spent, mut warnings, unread, written } = Source::read(svg, &mut texts)?;
+    let Source { svg, scan, xml, spent, mut warnings, mut unread, written } = Source::read(svg, &mut texts)?;
+    let found_before: Vec<String> = before.warnings.into_iter().filter(|w| !warnings.contains(w)).collect();
+    warnings.extend(found_before);
+    unread.extend(&before.unread);
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
@@ -255,10 +285,10 @@ pub(crate) fn import_finding(
     let original = written.as_ref().unwrap_or(&xml);
     let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
     let moves = budget::moves(original);
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact, depth::MAX_ELEMENT_DEPTH - height)?;
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, before.read, intact, depth::MAX_ELEMENT_DEPTH - height)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
-    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml)).or(before.foreign);
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {

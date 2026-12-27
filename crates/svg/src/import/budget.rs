@@ -199,7 +199,12 @@ const ELEMENTS: [&str; 53] = [
 /// [`ELEMENTS`].
 pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let name = n.tag_name();
-    (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
+    (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && is_svg_name(name.name())).then(|| name.name())
+}
+
+/// Does usvg read elements of SVG's named `name`?
+pub(super) fn is_svg_name(name: &str) -> bool {
+    ELEMENTS.contains(&name)
 }
 
 /// Does usvg take `n` for a part of the element it stands in? It skips the elements it doesn't
