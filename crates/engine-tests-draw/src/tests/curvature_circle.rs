@@ -136,6 +136,7 @@ fn bad_params_are_refused() {
         assert!(e.contains(want), "{p}: {e}");
     }
     assert!(s.execute(C, &json!({"id": 9999, "segment": 0, "t": 0.5})).is_err());
+    assert!(s.execute(C, &json!({"id": 9999, "segment": 0, "t": 0.5, "drawn": true})).is_err());
     assert_eq!((undo_len(&s), object_count(&s)), (undo, count));
 }
 

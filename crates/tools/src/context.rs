@@ -340,6 +340,12 @@ pub struct ToolContext<'a> {
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
     pub glyph_bounds: bool,
+    /// General → Keep Bounding Box Square to the Page: the bounding box, its handles and the axes
+    /// of the tools that follow it are square to the page, also for objects that keep an angle
+    /// after a rotation ([`vectorcraft_doc::Node::bbox_angle`]).
+    pub square_box: bool,
+    /// The selection box measured from the pending preview for the tool's overlays.
+    pub deferred_box: Option<vectorcraft_doc::OrientedBox>,
     /// The session's memo of the selection tools' measurements for the document as it is
     /// ([`select::PreviewMemo`]); without one they measure on every call.
     pub preview_memo: Option<&'a select::PreviewMemo>,
@@ -373,7 +379,7 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
-    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Control bar with the Width tool → Start Arrow (off by default): on, the
     /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
     /// width profile, which drags where the profile starts.
     pub width_start_arrow: bool,
@@ -403,7 +409,7 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
-    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// Paintbrush Tool Options → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press

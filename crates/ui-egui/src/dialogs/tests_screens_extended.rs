@@ -1,4 +1,4 @@
-//! The extended options of Export for Screens (the File Handling preference
+//! The extended options of Export for Screens (More Options, kept in the preference
 //! `exportForScreensExtended`), driven through the dialog with the panel harness: hidden while the
 //! preference is off, and with it on Export Preset with Save and Delete, Folders, Insert, Start at,
 //! the example file name and the format rows' Preset list.
@@ -102,4 +102,28 @@ fn the_example_refreshes_when_its_cache_expires() {
     assert_eq!(example_computations(&panel), computed + 1, "the refreshed example is reused");
     assert_eq!(example(&panel).as_deref(), Some(before.as_str()));
     assert!(!announced(&panel, &before), "an unchanged example is silent after a refresh");
+}
+
+/// A press of More Options sets the preference, and has it saved, when the dialog closes in the pass of the press.
+#[test]
+fn more_options_is_remembered_when_the_dialog_closes_in_the_same_pass() {
+    /// Draws the dialogs as the window does, and cancels Export for Screens in the pass that clicks in it.
+    fn closing_on_a_click(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.dialogs().unwrap().with(|host| {
+            host.run(ui);
+            if ui.input(|input| input.pointer.primary_clicked()) {
+                assert!(host.cancel_by_id(ui.ctx(), dialog_id(KIND)), "the click finds the dialog open");
+            }
+        });
+        super::host::pump(app, ui.ctx());
+    }
+    for before in [false, true] {
+        let mut panel = panel_drawn(before, 2, crate::Services::default(), closing_on_a_click);
+        // The setup sets the preference too.
+        panel.app().take_prefs_changed();
+        panel.click("More Options");
+        assert!(!panel.shows("More Options"), "{before}: the dialog closed");
+        assert_eq!(panel.app().session.prefs.export_for_screens_extended, !before, "{before}: the press is kept");
+        assert!(panel.app().take_prefs_changed(), "{before}: the host saves the preference now");
+    }
 }

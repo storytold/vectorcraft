@@ -1,8 +1,9 @@
-//! The extended options of Export for Screens (the File Handling preference
+//! The extended options of Export for Screens (More Options, kept in the preference
 //! `exportForScreensExtended`), driven through the dialog with the panel harness: hidden while the
 //! preference is off, and with it on Export Preset with Save and Delete, Folders, Insert, Start at,
 //! the example file name and the format rows' Preset list.
 
+use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use serde_json::{Value, json};
 
@@ -71,6 +72,95 @@ fn the_preference_applies_to_an_open_dialog() {
     panel.frame();
     panel.frame();
     assert!(panel.shows("Folders:"));
+}
+
+/// Item folders and a counter start stay in use when More Options closes their controls, and the dialog says so. A
+/// counter start is not in use without a counter in the filename pattern.
+#[test]
+fn a_closed_more_options_names_the_choices_still_in_use() {
+    let mut panel = panel(true);
+    let line = |panel: &Panel| panel.texts().into_iter().map(|(text, _)| text).find(|text| text.starts_with("In use from More Options"));
+    set(&panel, "folders", json!("item"));
+    set(&panel, "counterStart", json!(50));
+    set(&panel, "name", json!("<name>-##"));
+    panel.frame();
+    assert_eq!(line(&panel), None, "the controls show the choices");
+    panel.click("More Options");
+    panel.frame();
+    let shown = line(&panel).expect("a line for the closed controls");
+    assert!(shown.contains("By Artboard or Item") && shown.contains("50"), "{shown}");
+    assert!(panel.take_said().iter().any(|said| said.contains(&shown)), "the choices are announced as the controls close");
+    set(&panel, "name", json!("<name>"));
+    panel.frame();
+    let shown = line(&panel).expect("a line for the folders");
+    assert!(shown.contains("By Artboard or Item") && !shown.contains("50"), "{shown}");
+    set(&panel, "folders", json!("format"));
+    panel.frame();
+    assert_eq!(line(&panel), None, "the standard controls show every choice");
+}
+
+/// Format Settings show in place of the options that More Options opens, so the button is dimmed there.
+#[test]
+fn more_options_is_dimmed_while_format_settings_show() {
+    let mut panel = panel(false);
+    for (settings, enabled) in [("", true), ("png", false), ("", true)] {
+        set(&panel, "__settings", json!(settings));
+        panel.frame();
+        assert_eq!(panel.enabled("More Options"), enabled, "{settings:?}");
+    }
+}
+
+/// With More Options closed, item folders select neither Scale nor Format, and a click on either one replaces them.
+#[test]
+fn scale_and_format_replace_item_folders_with_more_options_closed() {
+    let on = Some(Mixed::Same(true));
+    for (before, name, after) in [("item", "Scale", "rows"), ("item", "Format", "format"), ("itemFormat", "Scale", "rows")] {
+        let mut panel = panel(false);
+        set(&panel, "folders", json!(before));
+        panel.frame();
+        for radio in ["Scale", "Format"] {
+            assert_eq!(panel.toggled_role(radio, Role::RADIO_BUTTON), Some(Mixed::Same(false)), "{before}: {radio}");
+        }
+        assert_eq!(fields(&panel)["folders"], before, "showing the controls keeps the folders");
+        panel.click_role(name, Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(fields(&panel)["folders"], after, "{before}: {name}");
+        assert_eq!(panel.toggled_role(name, Role::RADIO_BUTTON), on, "{before}: {name}");
+        assert!(!panel.texts().iter().any(|(text, _)| text.starts_with("In use from More Options")), "{before}: {name}");
+    }
+}
+
+/// More Options opens and closes the extended options, with a click and with Space, keeps the choices made in the
+/// dialog, and the dialog opens the next time as it was left.
+#[test]
+fn more_options_opens_and_closes_the_extended_options_and_is_remembered() {
+    const MORE: &str = "More Options";
+    let mut panel = panel(false);
+    assert_eq!(panel.toggled(MORE), Some(Mixed::Same(false)));
+    set(&panel, "name", json!("<name>-kept"));
+    panel.click(MORE);
+    panel.frame();
+    for name in EXTENDED {
+        assert!(panel.shows(name), "{name} shows after a click on More Options");
+    }
+    assert_eq!(panel.toggled(MORE), Some(Mixed::Same(true)));
+    assert_eq!(fields(&panel)["name"], "<name>-kept");
+    assert!(panel.app().session.prefs.export_for_screens_extended);
+    assert!(panel.app().take_prefs_changed(), "the host saves the preference now");
+
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows(MORE), "Escape closes the dialog");
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Folders:"), "the dialog opens with the options it was left with");
+
+    panel.focus(MORE);
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows("Folders:") && panel.shows("Create Sub-folders"));
+    assert_eq!(panel.toggled(MORE), Some(Mixed::Same(false)));
+    assert!(!panel.app().session.prefs.export_for_screens_extended);
 }
 
 #[test]

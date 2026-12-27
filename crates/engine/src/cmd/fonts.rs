@@ -574,14 +574,28 @@ pub(super) fn printed_art(
     walk.skip_overprints = skip_overprints;
     walk.separations = separations;
     walk.children(layers, Some(&PrintAreas::Sheet(areas)));
-    PrintedArt {
-        fonts: walk.fonts,
-        overflow: walk.overflow,
-        fallbacks: walk.fallbacks.unwrap_or_default(),
-        images: walk.images.unwrap_or_default().into_values().collect(),
-        missing_image: walk.missing_image,
-        objects: walk.objects,
-    }
+    walk.into_art()
+}
+
+/// Collects the images and objects that an export writes across all layers. `areas` gives the
+/// regions in document space, or `None` for the whole document. `hidden` selects which hidden
+/// objects to include. `makes_image` identifies objects drawn into images with their raster
+/// effects. With `omit_masks`, only masks inside an enclosing rasterized object count.
+pub(super) fn exported_art(
+    d: &Document,
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+    omit_masks: bool,
+    makes_image: &dyn Fn(&Node) -> bool,
+) -> PrintedArt {
+    let mut walk = Printed::new(d);
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.images = Some(BTreeMap::new());
+    walk.hidden = hidden;
+    walk.omit_masks = omit_masks;
+    walk.makes_image = Some(makes_image);
+    walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
+    walk.into_art()
 }
 
 pub(super) struct PrintedArt {
@@ -593,6 +607,8 @@ pub(super) struct PrintedArt {
     pub images: Vec<PrintedImage>,
     /// Whether the document doesn't hold the pixels of an image that prints.
     pub missing_image: bool,
+    /// Whether an object with raster effects that the output holds as images draws such an image.
+    pub missing_in_effect: bool,
     /// The objects that print.
     pub objects: HashSet<NodeId>,
 }
@@ -600,7 +616,7 @@ pub(super) struct PrintedArt {
 /// The pixels of an image that prints.
 pub(super) struct PrintedImage {
     pub blob: ImageBlob,
-    /// Whether an object with raster effects draws it: printing renders those as images.
+    /// Whether an object with raster effects that the output holds as images draws it.
     pub in_effect: bool,
     /// Whether an object draws it colorized outside raster effects: the PDF writer decodes its pixels.
     pub colorized: bool,
@@ -808,8 +824,15 @@ struct Printed<'a> {
     separations: bool,
     /// [`PrintedArt::missing_image`], while the images are collected.
     missing_image: bool,
-    /// Whether the walk is in an object with raster effects, while [`Printed::images`] are collected.
+    /// [`PrintedArt::missing_in_effect`], while the images are collected.
+    missing_in_effect: bool,
+    /// Whether the output holds the raster effects of an object, or of its frame or path of type, as
+    /// images. `None`: it does with any raster effect.
+    makes_image: Option<&'a dyn Fn(&Node) -> bool>,
+    /// Whether the walk is in an object with such effects, while [`Printed::images`] are collected.
     in_effect: bool,
+    /// Whether to skip opacity masks outside enclosing rasterized objects.
+    omit_masks: bool,
     /// [`PrintedArt::objects`], while the images are collected.
     objects: HashSet<NodeId>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
@@ -999,7 +1022,10 @@ impl<'a> Printed<'a> {
             skip_overprints: None,
             separations: false,
             missing_image: false,
+            missing_in_effect: false,
+            makes_image: None,
             in_effect: false,
+            omit_masks: false,
             objects: HashSet::new(),
             pixels: ImagePixels::All,
             painting: true,
@@ -1013,8 +1039,44 @@ impl<'a> Printed<'a> {
         }
     }
 
+    /// What the walk found.
+    fn into_art(self) -> PrintedArt {
+        PrintedArt {
+            fonts: self.fonts,
+            overflow: self.overflow,
+            fallbacks: self.fallbacks.unwrap_or_default(),
+            images: self.images.unwrap_or_default().into_values().collect(),
+            missing_image: self.missing_image,
+            missing_in_effect: self.missing_in_effect,
+            objects: self.objects,
+        }
+    }
+
     fn state(&self) -> WalkState {
         (self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some(), self.region_only, self.pixels)
+    }
+
+    /// Whether the output draws `n` into an image with its raster effects ([`Printed::makes_image`]).
+    fn drawn_as_image(&self, n: &Node) -> bool {
+        self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
+    }
+
+    /// Whether that image holds the members of `n` too. An export turns the fills and strokes that a
+    /// group or layer among the objects of the document has of its own into art beside its members,
+    /// so their effects leave the members out of the image. The art of symbols, patterns and opacity
+    /// masks keeps such groups whole.
+    fn members_drawn_as_image(&self, n: &Node) -> bool {
+        use vectorcraft_render::effects::{has_geometry, has_pathfinder, paints};
+        if !self.drawn_as_image(n) {
+            return false;
+        }
+        let evaluated = || has_pathfinder(n) || has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(paints);
+        if self.makes_image.is_none() || !self.own || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || !evaluated() {
+            return true;
+        }
+        let mut unpainted = n.clone();
+        unpainted.appearance.items.clear();
+        self.drawn_as_image(&unpainted)
     }
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
@@ -1047,11 +1109,11 @@ impl<'a> Printed<'a> {
         if overprints.is_some() && !draws_art_as_is(n) {
             self.skip_overprints = None;
         }
-        self.in_effect |= self.images.is_some() && !super::rasterfx::raster_fx(n).is_empty();
+        self.in_effect |= self.members_drawn_as_image(n);
         self.knockout = n.knocks_out(knockout);
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
-            self.visible_contents(n, areas);
+            self.visible_contents(n, areas, in_effect);
         }
         self.painting = painting;
         self.knockout = knockout;
@@ -1126,7 +1188,7 @@ impl<'a> Printed<'a> {
         }
     }
 
-    fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+    fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, enclosing_effect: bool) {
         // Separations hide inkless images along with their opacity masks.
         if self.separations
             && self.skip_overprints.is_some()
@@ -1161,7 +1223,7 @@ impl<'a> Printed<'a> {
             self.objects.insert(n.id);
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && (!self.omit_masks || enclosing_effect));
         let (runs, overflows, ruby_omitted) = match &n.kind {
             NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
             _ => (vec![], false, false),
@@ -1263,12 +1325,15 @@ impl<'a> Printed<'a> {
                 self.enter_drawn(n, moved, offset);
                 self.enter_container(n, offset, children, *clip);
                 // A hidden clipping path still clips, with its type's glyph outlines.
-                let hidden_clip = children.first().filter(|c| *clip && !c.visible && self.hidden != HiddenArtwork::Included);
-                if moved && (own_paint || offset.is_none()) {
-                    match (hidden_clip, children.first()) {
+                let mask = n.clipping_path().filter(|_| *clip);
+                let hidden_clip = mask.filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
+                // Exports crop the members of a painted group one by one unless an image holds them all.
+                let crop_members = self.makes_image.is_some() && self.own && !self.in_effect;
+                if moved && (offset.is_none() || (own_paint && !crop_members)) {
+                    match (hidden_clip, mask) {
                         (Some(c), _) => self.clip_fonts(c),
-                        (None, Some(c)) if *clip => self.template_clip_fonts(c, false, None),
-                        _ => {}
+                        (None, Some(c)) => self.template_clip_fonts(c, false, None),
+                        (None, None) => {}
                     }
                     self.children(children, None);
                     return;
@@ -1279,7 +1344,8 @@ impl<'a> Printed<'a> {
                 // so the clip is intersected before the query is translated to its parent.
                 let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
                 let areas = clipped.as_ref().or(areas);
-                if *clip && let Some((mask, rest)) = children.split_first() {
+                if *clip && let Some((mask, rest)) = vectorcraft_doc::split_clipping_path(children) {
+                    let rest: Vec<Arc<Node>> = rest.cloned().collect();
                     match hidden_clip {
                         Some(c) => self.clip_fonts(c),
                         None => {
@@ -1287,7 +1353,7 @@ impl<'a> Printed<'a> {
                             self.node(mask, areas);
                         }
                     }
-                    self.children(rest, areas);
+                    self.children(&rest, areas);
                 } else {
                     self.children(children, areas);
                 }
@@ -1399,6 +1465,7 @@ impl<'a> Printed<'a> {
                 printed.colorized |= colorized && !self.in_effect;
             } else if !skipped {
                 self.missing_image = true;
+                self.missing_in_effect |= self.in_effect;
             }
         }
         if self.painting
@@ -1431,11 +1498,16 @@ impl<'a> Printed<'a> {
             self.skip_overprints = overprints;
             self.own = own;
         }
-        self.paint_art(paint);
+        let in_effect = self.in_effect;
+        if !paint.is_empty() {
+            // The fills and strokes of a group or layer can have raster effects that leave its members out.
+            self.in_effect |= self.drawn_as_image(n);
+            self.paint_art(paint);
+            self.in_effect = in_effect;
+        }
         if !frame.is_empty() {
             // The frame or path of type has raster effects of its own.
-            let in_effect = self.in_effect;
-            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| !super::rasterfx::raster_fx(&shape).is_empty());
+            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| self.drawn_as_image(&shape));
             self.paint_art(frame);
             self.in_effect = in_effect;
         }
@@ -1482,8 +1554,8 @@ impl<'a> Printed<'a> {
     fn clip_fonts(&mut self, n: &Node) {
         match &n.kind {
             NodeKind::Text(t) => self.text_fonts(t),
-            NodeKind::Group { children, clip: true } => {
-                if let Some(c) = children.first() {
+            NodeKind::Group { clip: true, .. } => {
+                if let Some(c) = n.clipping_path() {
                     self.clip_fonts(c);
                 }
             }
@@ -1562,8 +1634,8 @@ impl<'a> Printed<'a> {
         };
         let areas = areas.filter(|_| !container || !n.appearance.effects.iter().any(moves));
         match &n.kind {
-            NodeKind::Group { children, clip: true } => {
-                if let Some(c) = children.first().filter(|_| template) {
+            NodeKind::Group { clip: true, .. } => {
+                if let Some(c) = n.clipping_path().filter(|_| template) {
                     self.template_clip_fonts(c, true, areas);
                 }
             }
@@ -1684,14 +1756,15 @@ impl<'a> Printed<'a> {
         self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: false }));
     }
 
-    /// Inside group or layer `n` moved by `offset` (its own effects), whose first child clips the
+    /// Inside group or layer `n` moved by `offset` (its own effects), whose clipping path clips the
     /// rest when `clip`: its art is drawn moved, and cut by that clipping path. A compound shape or
     /// a group with a Pathfinder effect draws the area its members make ([`ClipShape::Cut`]). Below
     /// a container that draws its art elsewhere, its art holds the moves and clipping paths.
     fn enter_container(&mut self, n: &Node, offset: Option<Vec2>, children: &[Arc<Node>], clip: bool) {
         if self.own && self.drawn.is_none() {
             self.shift += offset.unwrap_or(Vec2::ZERO);
-            self.clips.extend(children.first().filter(|_| clip).map(|path| Clip::new(ClipShape::Path(path.clone()), self.shift)));
+            let path = vectorcraft_doc::clipping_path_in(children).filter(|_| clip).and_then(|i| children.get(i));
+            self.clips.extend(path.map(|path| Clip::new(ClipShape::Path(path.clone()), self.shift)));
             self.clips.extend(cut_area(n, self.shift));
         }
     }
@@ -1794,7 +1867,8 @@ impl<'a> Printed<'a> {
     fn find_in_members(&self, art: &Node, look: &Look, clips: &mut Vec<Clip>, found: &mut Vec<(Vec<Piece>, Vec<Clip>)>) {
         if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &art.kind {
             let depth = clips.len();
-            clips.extend(children.first().filter(|_| *clip).map(|path| Clip::new(ClipShape::Path(path.clone()), look.shift)));
+            let path = vectorcraft_doc::clipping_path_in(children).filter(|_| *clip).and_then(|i| children.get(i));
+            clips.extend(path.map(|path| Clip::new(ClipShape::Path(path.clone()), look.shift)));
             for c in children {
                 self.find_drawn(c, look, true, false, clips, found);
             }

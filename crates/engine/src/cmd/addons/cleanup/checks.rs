@@ -10,7 +10,7 @@ use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::live::{generation_refusals, is_live};
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, RepeatSpec, Selection, SymbolBoxes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::super::edit::outermost;
@@ -137,6 +137,38 @@ impl Kind {
             Kind::NeedlessClipGroups if !place.clips => needless_clip_group(cx, n),
             _ => None,
         }
+        .filter(|left| !is_repeater_boundary(cx, n) && (left.is_empty() || !unwrapping_changes_sources(cx, n, left)))
+    }
+}
+
+/// The Repeat that `n` is a shape of.
+fn repeat_around<'a>(cx: &Context<'a>, n: &Node) -> Option<&'a RepeatSpec> {
+    match &cx.d.node(cx.d.parent_of(n.id)?)?.kind {
+        NodeKind::Repeat(spec) => Some(spec),
+        _ => None,
+    }
+}
+
+/// Is `n` the boundary of a Repeater? The document refuses to remove or replace one, also by a path,
+/// so it is no issue to fix.
+fn is_repeater_boundary(cx: &Context, n: &Node) -> bool {
+    repeat_around(cx, n).and_then(RepeatSpec::boundary).is_some_and(|b| b.id == n.id)
+}
+
+/// Does putting `left` in the place of `n` change what the Template Repeater around `n` can place? It
+/// places a source by its name and fits its box to the area
+/// ([`vectorcraft_doc::RepeatSpec::as_template_source`]). When `n` is a source, `left` has to be one
+/// source for the same area with the same box, and otherwise `left` can hold no source, also when
+/// another shape fills the area now. An object whose unwrapping changes the sources is not needless.
+fn unwrapping_changes_sources(cx: &Context, n: &Node, left: &[Node]) -> bool {
+    let Some(spec) = repeat_around(cx, n).filter(|spec| spec.template_layout()) else { return false };
+    let source = |node: &Node| spec.as_template_source(&Arc::new(node.clone()), &cx.symbols);
+    match (source(n), left) {
+        (None, left) => left.iter().any(|l| source(l).is_some()),
+        // The box is not known.
+        (Some((_, None)), _) => true,
+        (placed, [one]) => source(one) != placed,
+        _ => true,
     }
 }
 
@@ -286,13 +318,13 @@ fn same_art(a: &NodeKind, b: &NodeKind) -> bool {
             let ([a0, a1, a2, a3, ax, ay], [b0, b1, b2, b3, bx, by]) = (a.xf.as_coeffs(), b.xf.as_coeffs());
             [a0, a1, a2, a3] == [b0, b1, b2, b3] && (ax - bx).hypot(ay - by) <= DOUBLED_TYPE && {
                 // `b` placed on `a`, with `a`'s layout caches (they are in document space).
-                let mut moved = (**b).clone();
+                let mut moved = b.without_new_type();
                 moved.xf = a.xf;
                 moved.cached_bounds = a.cached_bounds;
                 moved.cached_baselines.clone_from(&a.cached_baselines);
                 moved.cached_ink = a.cached_ink;
                 moved.cached_fit = a.cached_fit;
-                **a == moved
+                a.without_new_type() == moved
             }
         }
         _ => false,

@@ -354,6 +354,18 @@ fn batch_refuses_an_action_with_a_view_step() {
     crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
 }
 
+/// Batch… refuses an action with an included Window menu step and names the menu; it opens when the
+/// step is excluded.
+#[test]
+fn batch_refuses_an_action_with_a_window_step() {
+    let (mut app, _) = app_with_three_moves();
+    app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "step": 0, "command": "window.control"})).unwrap();
+    assert_eq!(crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap_err(), "Batch cannot play an action with a Window menu step");
+    assert!(!is_open::<BatchDialog>(&app));
+    exclude(&mut app, 0, 0, &[1]);
+    crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
+}
+
 #[test]
 fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
     let (mut app, _) = app_with_three_moves();
@@ -377,11 +389,18 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
         (place(json!({"command": "object.move", "params": {"dx": 1, "dy": 0}})), none),
         (place(json!({"command": INSERT_MENU_ITEM})), none),
         (place(json!({"command": "edit.paste"})), none),
-        // The app's own commands outside the View menu, a saved-view slot and the View menu's New
-        // View…, which asks for a name first.
-        (place(json!({"command": "window.panel", "params": {"panel": "layers", "toggle": true}})), none),
+        // A Window panel item's command with other params, a workspace that is not saved, New Window,
+        // an Arrange item and a User Defined library slot.
+        (place(json!({"command": "window.panel", "params": {"panel": "layers"}})), none),
+        (place(json!({"command": "window.panel", "params": {"panel": "example", "toggle": true}})), none),
+        (place(json!({"command": "window.workspace", "params": {"name": "Not Saved"}})), none),
+        (place(json!({"command": "window.newWindow"})), none),
+        (place(json!({"command": "window.arrange.cascade"})), none),
+        (place(json!({"command": "window.userSwatchLibrary1"})), none),
+        // A saved-view slot, and New View… and New Workspace…, which ask for a name first.
         (place(json!({"command": "view.goto1"})), none),
         (place(json!({"command": "view.saved.new"})), none),
+        (place(json!({"command": "window.workspace.new"})), none),
         // Align To is the step's own: only the menu item's params are taken.
         (place(json!({"command": "object.align", "params": {"horizontal": "left", "to": "selection"}})), none),
         // Image Trace, whose menu items trace off the UI thread with progress and Cancel.

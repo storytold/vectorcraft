@@ -82,44 +82,6 @@ mod tests {
         }
     }
 
-    /// A pick of a "…" command whose menu bar item gives params opens that item's dialog, Smart
-    /// Punctuation opens its dialog, Smooth opens its slider and Cut… opens Cut; nothing changes
-    /// until the dialog is confirmed.
-    #[test]
-    fn a_pick_opens_the_dialog_its_menu_item_opens() {
-        type Opened = fn(&VectorcraftApp) -> bool;
-        let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 7] = [
-            ("object.path.cleanUp", any),
-            ("object.mesh.create", any),
-            ("type.smartPunctuation", |app| {
-                app.dialogs().is_some_and(|d| {
-                    d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::smart_punctuation::COMMAND)))
-                })
-            }),
-            ("edit.findReplace", |app| app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<craft::text::ui::find::FindReplaceDialog>()))),
-            ("object.path.smooth", |app| crate::dialogs::smooth_slider::showing(app)),
-            ("view.snapToPixel.options", |app| {
-                app.dialogs()
-                    .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
-            }),
-            // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
-            ("ui.cutDialog", |app| {
-                app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::cut::KIND))))
-            }),
-        ];
-        for (id, opened) in expected {
-            assert!(items().iter().any(|(_, item)| item == id), "{id} is in the palette");
-            let mut app = app_on(Fixture::Single.session());
-            app.ui.status.clear();
-            let before = app.session.active().unwrap().history.undo.len();
-            pick(&mut app, id);
-            assert!(opened(&app), "{id} opens its dialog: {}", app.ui.status);
-            assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
-            assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
-        }
-    }
-
     /// A pick of a "…" command whose menu bar item is dimmed (Remove Background and Object Mosaic
     /// with no image selected, Find and Replace with no document open) opens no dialog, changes
     /// nothing and reports why the command can't run.

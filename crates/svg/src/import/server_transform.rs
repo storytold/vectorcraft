@@ -18,10 +18,10 @@ use std::str::FromStr;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::budget::{XLINK_NS, svg_name};
+use super::Edits;
+use super::budget::{XLINK_NS, svg_name, value};
 use super::css::XNode;
 use super::prepass::tag_name_end;
-use super::{Edits, SVG_NS};
 
 /// The transform attribute of paint server `n`; `None` for other elements.
 fn attribute(n: XNode) -> Option<&'static str> {
@@ -30,13 +30,6 @@ fn attribute(n: XNode) -> Option<&'static str> {
         "pattern" => Some("patternTransform"),
         _ => None,
     }
-}
-
-/// The value of attribute `name` of `n`, in a namespace usvg reads attributes of: none, SVG, XLink or
-/// XML.
-fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
-    let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
-    n.attributes().find(|a| a.name() == name && read(a.namespace())).map(|a| a.value())
 }
 
 /// The elements of `xml` usvg reads, in document order: it skips the others with everything inside
@@ -76,7 +69,7 @@ const MARK: &str = "vectorcraft-";
 /// The quote around the value of attribute `a` in `svg`: one that can be written in the same tag, also
 /// where an entity holds the element and the other quote would end the entity. `None` when the value
 /// isn't found in the text.
-fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
+pub(super) fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
     let start = a.range_value().start;
     svg.get(start.checked_sub(1)?..start).filter(|q| matches!(*q, "'" | "\""))
 }

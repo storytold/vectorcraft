@@ -142,9 +142,14 @@ impl Renderer {
     }
 
     /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
-    pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks) {
+    pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
         std::mem::swap(&mut self.shared_masks, shared);
-        self.draw_arc(ctx, f, part);
+        if let Some(source) = source.filter(|_| crate::fx::draws_type_rows(part)) {
+            let art = crate::frame::SourceArt::new(source);
+            self.draw_arc(ctx, &Frame { unseparated_art: Some(&art), ..*f }, part);
+        } else {
+            self.draw_arc(ctx, f, part);
+        }
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
@@ -182,7 +187,9 @@ impl Renderer {
             } else {
                 None
             };
-            self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            if !crate::effects::render_allowance::refused() {
+                self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            }
             (work, own, failure)
         };
         // A mask with none in its art is drawn at most once more for each part.

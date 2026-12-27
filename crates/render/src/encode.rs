@@ -16,6 +16,8 @@ pub mod tga;
 pub mod tiff;
 pub mod web;
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -317,6 +319,13 @@ pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     crate::brush_fx::without_points(|| fx::sharing_live_brushes(layers))
 }
 
+/// [`art_bounds_as_held`] without the brush art of the objects in live objects and symbols either:
+/// each brushed stroke is measured by its width, as [`crate::effect_bounds_without_brush_art`]
+/// measures it. The page of a file that writes plain paths.
+pub fn plain_art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    crate::brush_fx::without_brush_art(|| art_bounds_as_held(doc))
+}
+
 /// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
 /// the size of its art. `None` when nothing would be drawn.
 pub fn output_bounds(doc: &Document) -> Option<Rect> {
@@ -324,36 +333,123 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 }
 
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
-/// measures it.
+/// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]).
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
-    let art = art_bounds_as_held(&drawn);
-    crate::brush_fx::without_points(|| drawn.layers.iter().fold(art, |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l))))
+    fx::brush_art_bounds_each(&symbols, |brush_art| {
+        drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+    })
 }
 
-/// The slices of `doc` as laid out ([`Document::slice_layout`]), with auto slices that also hold the
-/// brush art and effects an export draws ([`output_bounds`]) when Clip to Artboard is off. The canvas,
-/// `slice.list` and Save for Web share it, so a slice has the same number and rectangle in each.
+/// [`output_bounds`] of `doc` with the placed files its art shows read first
+/// ([`crate::placed_document::read_drawn_files`]), as drawing the output reads them: the page of an
+/// export is then the same before and after the document is drawn.
+pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
+    let doc = &*doc.without_template_sublayers();
+    crate::placed_document::read_drawn_files(doc);
+    output_bounds_as_held(doc)
+}
+
+/// [`read_output_bounds`] of `doc` with the art of its template sublayers ([`output_bounds_as_held`]),
+/// whose files are read too: the effects of the layers around them take in that art.
+pub fn read_output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    crate::placed_document::read_drawn_files(&template_sublayers_drawn(doc));
+    output_bounds_as_held(doc)
+}
+
+/// The keys of the placed documents that count when [`read_output_bounds`] and
+/// [`read_output_bounds_as_held`] measure `doc`, without those placed in their files: the drawn ones,
+/// and the hidden ones in visible objects that are measured with all their members, as a group with
+/// a Transform effect is, and in the art of the brushes drawn with. No file is opened.
+pub fn measured_placed_keys(doc: &Document) -> HashSet<String> {
+    /// The outermost visible objects in `n` that are measured with the hidden objects in them.
+    fn whole<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+        let Some(children) = n.children().filter(|_| n.visible) else { return };
+        if keeps_undrawn(n) {
+            out.push(n);
+        } else {
+            children.iter().for_each(|c| whole(c, out));
+        }
+    }
+    let doc = &*template_sublayers_drawn(doc);
+    let mut kept = vec![];
+    doc.layers.iter().for_each(|l| whole(l, &mut kept));
+    placed_keys(doc, &kept)
+}
+
+/// The keys of all the placed documents that the objects of `doc` hold, the hidden ones and those in
+/// the art of their brushes included, as an export's crop counts them
+/// ([`crate::output_bounds`]). No file is opened.
+pub fn held_placed_keys(doc: &Document) -> HashSet<String> {
+    placed_keys(doc, &doc.layers.iter().map(Arc::as_ref).collect::<Vec<_>>())
+}
+
+/// The keys of the placed documents that `doc` draws and of all those in the objects `whole` of it.
+fn placed_keys(doc: &Document, whole: &[&Node]) -> HashSet<String> {
+    let mut placed = crate::placed_document::drawn_placements(doc, None, true);
+    placed.extend(vectorcraft_brush::brush_dependencies(doc, whole));
+    let mut keys: HashSet<String> = placed.into_iter().map(|p| p.key).collect();
+    for n in whole {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::PlacedDocument(p) = &c.kind {
+                keys.insert(p.key.clone());
+            }
+        });
+    }
+    keys
+}
+
+/// `doc` with its template sublayers as layers that are drawn.
+fn template_sublayers_drawn(doc: &Document) -> Cow<'_, Document> {
+    let template_sublayer = |n: &Node| n.is_template() && !doc.layers.iter().any(|l| l.id == n.id);
+    if !doc.any_node(template_sublayer) {
+        return Cow::Borrowed(doc);
+    }
+    let mut shown = doc.clone();
+    shown.edit_nodes_where(template_sublayer, |n| {
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = false;
+        }
+    });
+    Cow::Owned(shown)
+}
+
+/// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
+/// off, the auto slices cover what web output draws ([`slice_reach`]). A placed file counts with its
+/// brush art once it is read: [`output_slice_layout`] reads the files first.
 pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
-    doc.slice_layout_with(|| slice_reach(doc))
+    doc.slice_layout(slice_reach)
 }
 
-/// What the auto slices of [`slice_layout`] hold besides the art by its stroke widths. Strokes met
-/// while measuring count for no export warning: what is written may not show them.
+/// The art of `doc` that the auto slices of [`slice_layout`] cover with Clip to Artboard off:
+/// [`output_bounds`] of the document without its opacity-mask or symbol editing layer.
 pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    measured_for_slices(doc, output_bounds)
+}
+
+/// [`slice_layout`] of `doc` as web output cuts it: the placed files its art shows are read before
+/// the art is measured, as drawing the output reads them, so the slices are the same before and
+/// after the document is drawn.
+pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout(|d| measured_for_slices(d, read_output_bounds))
+}
+
+/// `measure` of `doc` without its opacity-mask or symbol editing layer. Strokes met while measuring
+/// count for no export warning: what is written may not show them.
+fn measured_for_slices(doc: &Document, measure: impl FnOnce(&Document) -> Option<Rect>) -> Option<Rect> {
     let uncut = uncut_strokes();
-    let bounds = without_lobe_fallback(|| output_bounds(&doc.without_edit_modes()));
+    let bounds = without_lobe_fallback(|| measure(&doc.without_edit_modes()));
     restore_uncut_strokes(uncut);
     bounds
 }
 
-/// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
+/// The first artboard (else the art, [`read_output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
 /// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
-    let r = doc.artboards.first().map(|a| a.rect).or_else(|| output_bounds(doc))?;
+    let r = doc.artboards.first().map(|a| a.rect).or_else(|| read_output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
     Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))
@@ -499,7 +595,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
         keep: &mut dyn FnMut(Rect) -> Option<Rect>,
     ) -> Option<Rect> {
         if art.clips() {
-            let clip = art.children().and_then(|ch| ch.first());
+            let clip = art.clipping_path();
             // The clipping object's stroke, a type frame's paint and their effects paint outside the
             // clip; a path's stroke without effects is already in each contour's bounds, and type's
             // contours are its glyphs.
@@ -644,6 +740,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
                         r.stats.three_d_built += solids;
                     }
                     if let Some(art) = art {
+                        let art = crate::effects::without_carried_marks(&art);
                         let mut pieces = Vec::new();
                         let mut cache = Members::new();
                         let members = evaluated_members(symbols, &art, n, true, &mut cache);
@@ -697,7 +794,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
                 let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
                 // Reuse the contour-aware clip measure even when no result piece paints.
                 let shown = on_members(symbols, n, n, &[], &MemberLookup::default(), &mut Members::new(), keep);
-                let mask = n.children().and_then(|children| children.first());
+                let mask = n.clipping_path();
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(shown, |acc, c| {
                     // Retained masks keep their contour measure and their painted effects and descendants.
                     // Other retained artwork is still measured as one object.
@@ -890,7 +987,7 @@ fn drawn_bounds_as(
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
 /// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    if fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if keeps_undrawn(n) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();
@@ -914,6 +1011,11 @@ fn without_undrawn(n: &Node) -> Option<Node> {
     let mut out = n.clone();
     *out.children_mut()? = kept;
     Some(out)
+}
+
+/// Whether `n` is measured with the hidden objects in it ([`without_undrawn`]).
+fn keeps_undrawn(n: &Node) -> bool {
+    fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. })
 }
 
 #[cfg(test)]

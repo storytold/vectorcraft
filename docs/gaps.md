@@ -273,7 +273,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the Properties panel has the additional contextual controls of the public Properties panel overview: Blend Options in Quick Actions for one blend with the Blend tool, Merge Live Paint for a Live Paint group selected with more paths to merge (Live Paint Make and Merge refuse type, images and other objects that aren't paths, which used to vanish among the group's sources), the Width Profile list in Appearance with the Width tool or a variable-width stroke, an applied effect's Delete icon beside fx (with several effects it opens the Appearance panel), and Corner and Corner Radius for corners selected with Direct Selection (public doc cited in target-app-parity.md). Broader G1 estimates unchanged.
 - **Done (#2691):** a selected Grid Repeat ([public page](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/create-and-edit-patterns/set-grid-repeat-options.html)) shows a handle below the grid, one right of it and one past its bottom-right corner: dragging them adds or removes rows, columns or both (1 to 500). A slider between the first two columns and one between the first two rows set the horizontal and vertical spacing, staying halfway across the gap under the pointer. Each drag is one undo step through `object.repeat.options` and Escape cancels it; the controls hide with the edges or the bounding box, and bounding-box handles keep priority where they meet. A selected Radial Repeat ([public page](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/create-and-edit-patterns/create-radial-repeats.html)) shows a handle below it, dragged down for more instances and up for fewer (16 px each, 1 to 1,000), and a handle on its circle between the first two instances, dragged outward or inward for a larger or smaller radius (0 or more); the same undo, Escape, visibility and priority rules apply. Its splitter sits on the circle half a step past the last instance shown: dragging it back around the circle hides the instances it passes, the others keeping their places, and dragging it forward shows them again (one instance at least; VectorCraft's own rules). On a split circle, as on any partial one, the instances handle changes the count alone and spreads the instances over the same arc. Estimates unchanged.
 
-- **Done (#2651):** Object › Repeat › Options… for a Grid Repeat has a Preview checkbox ([public page](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/create-and-edit-patterns/set-grid-repeat-options.html)): while it is on the repeat on the canvas follows the fields, Cancel puts the original back without a history step and OK keeps the previewed values as one undo step. Radial and Mirror Repeat Options have none, as their public pages list none. Estimate unchanged.
+- **Done (#2651):** Object › Repeat › Options… for a Grid Repeat has a Preview checkbox ([public page](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/create-and-edit-patterns/set-grid-repeat-options.html)): while it is on the repeat on the canvas follows the fields, Cancel puts the original back without a history step and OK keeps the previewed values as one undo step. Radial and Mirror Repeat Options have the same checkbox, VectorCraft's own, as their public pages list none. Estimate unchanged.
 - **Done (#2877):** a selected Mirror Repeat shows its axis: drag the line or the center handle to move it, an end handle to rotate it (Shift: 45°); each drag is one undo step and Escape cancels it. Bounding-box handles take priority over the axis line; the center and end handles keep their actions. Broader G1 estimates unchanged.
 
 - **Existing-guide Escape cancellation:** Selection and Direct/Group Selection clear pending presses and cancel begun guide previews. App-input regressions cover preselected-guide document and interaction-start selection restoration, Undo/Redo and saved state, and later on-canvas motion/release. All eight app-input checks and the Direct Selection Escape control passed in current full CI; [Validation evidence](target-app-parity.md#evidence-what-ships-today-by-area). The broader G1 scope and estimate remain unchanged.
@@ -350,11 +350,14 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-10-16):** EPS legacy mesh corners and vector opacity masks retained; winding-declared compound member groups keep shared paint. Raster print-page minification no longer causes a false editing-data fallback; comparison limits remain unchanged. Synthetic regressions cover damage and missing artwork. This narrows G9; scores and estimates unchanged.
 
 - **Done (2026-11-05):** paths with a Calligraphic brush open as paths with the brush on their stroke, at their
-  weight, where the object's brush settings are the brush's own and its angle is on the page (#372, from a
+  weight, where the brush's angle is on the page (#372, from a
   user's file of 6D Art Pen strokes: all 455 of its brushed styles), and a Calligraphic brush's Tilt, Bearing and
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
-  the path has none of its own settings, variable width, effects or a swatch stroke in Tints. The brush may be
+  the path has no effects and no swatch stroke in Tints. A path that gives its brush settings of its own
+  (Calligraphic angle, roundness, size, variations and channels; Art width, flips and colorization) or whose Art
+  brush follows a variable width opens with them where the brush then draws the path's drawn look, for up to 256
+  such paths in a file; saving writes them the same way. The brush may be
   in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
   fixed width, stretched to the path or between guides, and flipped along or across.
   Other Art brushes (Hue Shift, a width that follows the pen, Scale Proportionately, guides
@@ -369,9 +372,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
-  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, a path's own scale or guides for its Art brush, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
-  clipping, type as text and symbols), with live effects kept only on paths, compound paths and groups that
+  clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups, symbol instances, gradient meshes, blends and envelopes that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports, other objects' effects other than geometry effects left out, and live objects written as their art
   ([file-format-parity.md](file-format-parity.md)). Save As
   `.ai` › Version: Legacy (version 7) writes the PostScript form from the published version 7 specification,
@@ -697,10 +700,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
   Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek, Ukrainian, Bulgarian, Turkish and
   Russian have break points, and German, Polish, Portuguese and
-  Italian have them in builds that embed their patterns; other languages break at the patterns of their
-  installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
-  Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
-  Exceptions list (#394, #4947, #4936).
+  Italian have them in builds that embed their patterns. Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and
+  Kashmiri, written in Devanagari, break between orthographic syllables, except in the exception words of an
+  installed Language pack. Other languages break at the patterns of their installed Language pack, and stay whole
+  without one apart from the Exceptions list (#394, #4947, #4936).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.
 - **Done (2026-11-19):** Links panel row context menu: right-clicking a link row presents an item context menu offering Relink…, Go To Link, Update Link, Edit Original, Show in Folder, and Embed Image / Unembed…; right-clicking an unselected row selects it first, preserving selection if already part of a multi-selection. Tests in `crates/ui-egui/src/panels/tests_links.rs`.
 - **Done (2026-11-18, #8592):** Layers panel guide and blend spine row context menus: right-clicking a ruler guide row shows Hide / Show, Lock / Unlock, Release Guides, Delete and Locate Object / Locate Layer (selecting an unselected editable guide or preserving a multi-guide selection); right-clicking a blend spine row selects the blend and shows Select, Blend Options…, Reverse Spine, Reverse Front to Back, Expand, Release and Locate Object / Locate Layer. Tests in `crates/ui-egui/src/panels/layers/tests.rs`.
@@ -793,11 +796,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   built-in gradient libraries' presets (by theme) or a saved one to the gradient behind the active proxy, keeping
   its placement, as one undo step; the panel menu saves the gradient as a preset (kept with the preferences) and
   deletes saved ones; `gradient.presets.*` commands.
-- **Improved (#6164):** Control bar › Snapping also exposes the existing Snap to Glyph and Alignment Guides
-  toggles through their existing commands. Floating-panel parity remains unverified; the estimate is unchanged.
-- **Done (2026-11-21):** View › Snapping contains Smart Guides, Snap to Point, Snap to Grid,
-  Snap to Pixel and Snap to Glyph, followed by a separator and Pixel Snapping Options…. All reuse the
-  existing view commands, checkmarks and localized labels; top-level View toggles and shortcuts remain.
+- **Improved (#6164):** Control bar › Snapping has the Snap to Glyph toggle, and Control bar › Smart Guides the
+  Alignment Guides toggle. Floating-panel parity remains unverified; the estimate is unchanged.
+- **Done (2026-11-21):** View › Snapping contains Allow Snapping, Snap to Point, Snap to Grid,
+  Snap to Pixel, Snap to Glyph and the two snapping limits, followed by a separator, Presets, Pixel Snapping
+  Options… and Snap to Glyph Options…. Smart Guides and its choices are in View › Smart Guides; the top-level snap toggles and shortcuts remain.
   Headless menu tests cover the hierarchy, clicks and painted checkmarks. Public reference:
   [snapping and alignment](https://www.adobe.com/learn/illustrator/web/snapping-for-perfect-alignment).
 - **Implemented:** Snap to Grid shows dotted alignment marks during supported move, resize, and drawing gestures
@@ -907,7 +910,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, Copy To and Move To another library, and renaming graphics.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, and renaming graphics.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -953,8 +956,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G6 Automation and scripting
 
-- **Missing:** the members of the document object model that still report "not available yet" (`Document.patterns`,
-  `loadAction` and members of the page item, text and layer classes among them); AppleScript
+- **Missing:** the members of the document object model that still report "not available yet" (the
+  `loadAction` method and members of the page item, text and layer classes among them); AppleScript
   beyond documents and running scripts (making objects, setting properties, and the art inside a document), and
   a VBScript host; the steps with values that no published source explains, of action sets loaded from `.aia` files;
   and Batch's Place Object in Same Document and Log Errors To File. The

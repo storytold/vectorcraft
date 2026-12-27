@@ -11,9 +11,11 @@
 //! the side the path bends toward; with Shift held at the press, on the other side. On a straight
 //! stretch, at a cusp, at a corner, or where the circle would reach past the canvas, the pointer
 //! shows "Straight segment", "Cusp", "Corner" or "Circle too large" instead, and a click draws
-//! nothing. Deselect, a change to the selected objects that leaves none of the drawn circles
-//! selected, a switch to another tool or document, or an outside edit, Undo or Redo lets the
-//! pointer reach the circles again. Deselect works even when the selection is already empty.
+//! nothing. The parts of a path that a clipping mask hides do not pull the pointer, and a path in a
+//! blend counts where the blend draws it. Deselect, a change to the selected objects that leaves
+//! none of the drawn circles selected, a switch to another tool or document, or an outside edit,
+//! Undo or Redo lets the pointer reach the circles again. Deselect works even when the selection is
+//! already empty.
 //!
 //! The tool's options (Curvature Circle Tool Options, `tool.setOption`; kept with the
 //! preferences): `snapTolerance` is the 5 screen points above (VectorCraft's own range of 1 to 40);
@@ -35,7 +37,7 @@ use vectorcraft_doc::canvas::coord_limit;
 
 use crate::option_check;
 use crate::select::past_mark;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 pub const ID: &str = "curvatureCircle";
 
@@ -140,37 +142,25 @@ impl CurvatureCircleTool {
 }
 
 /// The nearest point within `tol` of `p` on the paths a click can pick, guides and the paths in
-/// `skip` left out; of paths at the same distance, a selected one, then the one on top.
+/// `skip` left out; of paths at the same distance, a selected one, then the one on top. The paths
+/// are where the canvas draws them, without the parts that a clipping mask hides
+/// ([`crate::draw2::nearest_segment`]).
 fn hit_at(cx: &ToolContext, p: Point, tol: f64, skip: &HashSet<NodeId>) -> Option<Hit> {
-    let mut best: Option<(Hit, f64)> = None;
-    for id in crate::draw2::candidate_paths(cx) {
-        if skip.contains(&id) {
-            continue;
-        }
-        let Some(pd) = cx.doc.node(id).filter(|n| !n.is_guide()).and_then(|n| n.path_data()) else { continue };
-        // A path whose control points' box lies out of reach holds no point within reach.
-        if pd.control_bounds().is_none_or(|b| !b.inflate(tol, tol).contains(p)) {
-            continue;
-        }
-        if let Some((subpath, segment, t, _, d)) = pd.nearest(p)
-            && d <= tol
-            && best.is_none_or(|(_, b)| d < b)
-        {
-            best = Some((Hit { id, subpath, segment, t }, d));
-        }
-    }
-    best.map(|(hit, _)| hit)
+    let reached = |id: &NodeId| !skip.contains(id) && cx.doc.node(*id).is_some_and(|n| !n.is_guide());
+    let paths = crate::draw2::candidate_paths(cx).into_iter().filter(reached);
+    let hit = crate::draw2::nearest_segment(cx, paths, p, tol, |_, _| true)?;
+    Some(Hit { id: hit.id, subpath: hit.subpath, segment: hit.segment, t: hit.t })
 }
 
-/// The circle at `hit` as `shape.curvatureCircle` draws it, or why it draws none; `None` when the
-/// path or segment is gone.
+/// The circle at `hit` as `shape.curvatureCircle` draws it, on the path where the canvas shows it,
+/// or why it draws none; `None` when the path or segment is gone.
 fn found(cx: &ToolContext, hit: Hit, convex: bool, o: &Options) -> Option<Found> {
-    let sp = cx.doc.node(hit.id)?.path_data()?.subpaths.get(hit.subpath)?;
+    let sp = drawn::subpath(cx.doc, hit.id, hit.subpath)?;
     if hit.segment >= sp.segment_count() {
         return None;
     }
     let at = craft_geom::ParamCurve::eval(&sp.segment(hit.segment), hit.t);
-    Some(match curvature_circle_on_with(sp, hit.segment, hit.t, convex, o.constant_radius) {
+    Some(match curvature_circle_on_with(&sp, hit.segment, hit.t, convex, o.constant_radius) {
         Ok(c) if on_canvas(&c, o) => Found::Circle(c),
         Ok(_) => Found::Refused("Circle too large", at),
         Err(NoCircle::Straight) => Found::Refused("Straight segment", at),
@@ -245,7 +235,7 @@ impl Tool for CurvatureCircleTool {
                     "constantRadius": o.constant_radius,
                     "anchors": anchors,
                 });
-                vec![Action::Exec("shape.curvatureCircle".into(), p)]
+                vec![Action::Exec("shape.curvatureCircle".into(), drawn::on_canvas(cx, [hit.id], p))]
             }
             PointerKind::DoubleClick | PointerKind::TripleClick => vec![],
         }

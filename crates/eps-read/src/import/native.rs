@@ -48,24 +48,25 @@ mod mask_type;
 mod page_pictures;
 mod plan;
 mod slots;
+mod stored_wrap;
 mod symbol_type;
 
 #[cfg(test)]
-pub(crate) use build::READ_AFRESH;
-#[cfg(test)]
 pub(super) use build::placed_documents;
-pub(crate) use build::scale_symbols;
 #[cfg(test)]
 use build::{Frame, MADE, prune_unseen};
-pub use build::{MAX_WRAP_WORK, scale_document};
+pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
+#[cfg(test)]
+pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends};
+pub(crate) use build::{keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 #[cfg(test)]
 use compare::{
     MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, PageView, Shares, compare, compared, comparison_render, comparison_samples, differ, differ_in_colour,
 };
 pub use layers::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
-    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, layered_ai,
-    layered_ai_from, layered_ai_with_mismatch,
+    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
+    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(super) use layers::{layered, program_alone};
 #[cfg(test)]

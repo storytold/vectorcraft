@@ -738,3 +738,24 @@ fn action_options_for_a_missing_action_opens_nothing() {
     assert!(!is_open::<SetOptionsDialog>(&app), "no dialog opens");
     assert_eq!(app.ui.status, "no such action", "the refusal shows on the status line");
 }
+
+/// The panel names a View or Window menu step by its item's menu path, a saved workspace or toolbar
+/// by its own name, and a command with params that no item has by the command's label.
+#[test]
+fn view_and_window_steps_are_named_by_their_menu_items() {
+    let host = ActionHost::of(&mut new_app());
+    for (command, params, want) in [
+        ("view.outline", json!({}), "View › Outline"),
+        ("window.panel", json!({"panel": "layers", "toggle": true}), "Window › Layers"),
+        ("window.panel", json!({"panel": "character", "toggle": true}), "Window › Type › Character"),
+        ("window.toolbarColumns", json!({}), "Window › Toolbars › Double Column"),
+        ("window.workspace", json!({"name": "Painting"}), "Window › Workspace › Painting"),
+        ("window.workspace", json!({"name": "My Layout"}), "Window › Workspace › My Layout"),
+        ("window.workspace.reset", json!({}), "Window › Workspace › Reset Workspace"),
+        ("window.toolbar.custom", json!({"name": "Mine"}), "Window › Toolbars › Mine"),
+        ("window.panel", json!({"panel": "example"}), "Show Panel"),
+        ("example.unknown", json!({}), "example.unknown"),
+    ] {
+        assert_eq!(host.step_label(&ActionStep::new(command, params.clone())), want, "{command} {params}");
+    }
+}

@@ -1136,3 +1136,199 @@ fn toggling_selection_count_pref_updates_retained_control_bar_tooltip() {
     let (described, shown) = hover_tip(&mut bar);
     assert!(described.is_none() && shown.is_empty(), "pref off again: described={described:?}, shown={shown:?}");
 }
+
+/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
+#[test]
+fn the_control_slot_follows_the_interpolate_preference() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let before = super::control_version(&app, &ctx).expect("the slot has a version");
+    assert_eq!(super::control_version(&app, &ctx), Some(before));
+    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
+    assert_ne!(super::control_version(&app, &ctx), Some(before));
+}
+
+/// #8687: the framework buttons and the shared menu run the existing commands, retain their live accessible
+/// state, and leave the document, selection, history, tool, view and unconfirmed pixel options untouched.
+#[test]
+fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
+    let mut bar = status_readout_app();
+    bar.room(egui::vec2(2200.0, 300.0));
+    let (document, selection, history, tool, camera) = {
+        let mut app = bar.app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap();
+        app.ui.view.smart_guides = false;
+        app.ui.view.snap_to_point = false;
+        app.ui.view.snap_to_grid = false;
+        app.ui.view.snap_to_pixel = false;
+        app.ui.view.snap_to_glyph = false;
+        app.run("prefs.set", json!({"key": "alignmentGuides", "value": true})).unwrap();
+        let st = app.session.active().unwrap();
+        (
+            json!(st.doc.as_ref()),
+            st.selection.clone(),
+            (st.history.undo.len(), st.history.redo.len()),
+            app.session.tool_id().to_owned(),
+            app.view().map(|v| (v.zoom, v.rotation)),
+        )
+    };
+    for (name, command) in [("Smart Guides", "view.smartGuides"), ("Snap to Point", "view.snapToPoint"), ("Snap to Grid", "view.snapToGrid")] {
+        let button = bar.settle().named(name);
+        assert_eq!(bar.tree().role_of(button.node), Some(Role::BUTTON));
+        // Native IconButton exposes its active state as pressed/toggled through its BUTTON role.
+        assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)));
+        let before = bar.app().run_count;
+        bar.click_on(&button).settle();
+        assert_eq!(bar.app().run_count, before + 1, "direct {name} uses the existing command entry");
+        assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
+        let button = bar.named(name);
+        assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(true)));
+        crate::menus::invoke(&mut bar.app(), command, json!({}));
+        let button = bar.settle().named(name);
+        assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)), "reverse commands refresh the live button");
+    }
+    for (menu, name, command) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Snapping", "Snap to Point", "view.snapToPoint"),
+        ("Snapping", "Snap to Grid", "view.snapToGrid"),
+        ("Snapping", "Snap to Pixel", "view.snapToPixel"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
+    ] {
+        bar.click(menu).settle();
+        // The menu follows the direct buttons in the tree; select the checked menu row by role.
+        let row = review_8687_menu_row(&bar, name);
+        assert!(!bar.checked(&row));
+        let before = bar.app().run_count;
+        bar.click_on(&row).settle();
+        assert_eq!(bar.app().run_count, before + 1, "menu {name} uses the existing command entry");
+        assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
+        bar.key(egui::Key::Escape);
+        crate::menus::invoke(&mut bar.app(), command, json!({}));
+        bar.settle().click(menu).settle();
+        assert!(!bar.checked(&review_8687_menu_row(&bar, name)), "menu rereads external command state");
+        bar.key(egui::Key::Escape);
+    }
+    bar.click("Snapping").settle();
+    let preferences = {
+        let app = bar.app();
+        [("Snap to Tangent", app.session.prefs.snap_tangent), ("Snap to Perpendicular", app.session.prefs.snap_perpendicular)]
+    };
+    for (name, on) in preferences {
+        assert_eq!(bar.checked(&review_8687_menu_row(&bar, name)), on);
+    }
+    bar.key(egui::Key::Escape).click("Smart Guides Options").settle();
+    let row = review_8687_menu_row(&bar, "Alignment Guides");
+    assert!(bar.checked(&row));
+    bar.click_on(&row).settle();
+    assert!(!bar.app().session.prefs.alignment_guides);
+    bar.key(egui::Key::Escape).click("Snapping").settle();
+    let pixel = bar.app().session.prefs.pixel_snap;
+    bar.click(tl!("Pixel Snapping Options…")).settle();
+    {
+        let app = bar.app();
+        let dialogs = app.dialogs().expect("the native dialog host");
+        let id = craft::ui::dialog::dialog_id(crate::dialogs::pixel_snap_options::KIND);
+        dialogs.with(|host| {
+            let dialog = host.open_dialogs().into_iter().find(|dialog| dialog.id == id).expect("the existing Pixel Snapping Options dialog");
+            assert_eq!(dialog.key.as_deref(), Some(crate::dialogs::pixel_snap_options::KIND));
+            assert_eq!(dialog.fields, Some(json!({"drawing": pixel.drawing, "moving": pixel.moving, "scaling": pixel.scaling})));
+            assert!(host.cancel_by_id(bar.fixture.ctx(), id));
+            assert!(!host.open_dialogs().iter().any(|dialog| dialog.id == id));
+        });
+        assert_eq!(app.session.prefs.pixel_snap, pixel, "closing without OK changes no option");
+        let st = app.session.active().unwrap();
+        assert_eq!(json!(st.doc.as_ref()), document);
+        assert_eq!(st.selection, selection);
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), history);
+        assert_eq!(app.session.tool_id(), tool);
+        assert_eq!(app.view().map(|v| (v.zoom, v.rotation)), camera);
+    }
+    bar.settle().click("Snapping").settle();
+    bar.click(tl!("Snap to Glyph Options…")).settle();
+    let app = bar.app();
+    let glyph = app
+        .dialogs()
+        .expect("the native dialog host")
+        .with(|host| host.open_dialogs().into_iter().find(|dialog| dialog.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND)));
+    assert_eq!(glyph.expect("the Snap to Glyph Options dialog").fields, Some(json!(app.session.prefs.glyph_snap)));
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and
+/// the Tool Icons style of its button.
+#[test]
+fn the_control_slot_follows_the_point_options() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for (key, value) in [
+        ("showHandlesMultipleAnchors", json!(false)),
+        ("deleteKeepsPathsJoined", json!(true)),
+        ("doubleClickAddsAnchorPoints", json!(true)),
+        ("reshapeKeepsHandleAngles", json!(true)),
+        ("uiToolIcons", json!("current")),
+    ] {
+        let before = super::control_version(&app, &ctx).expect("the slot has a version");
+        assert_eq!(super::control_version(&app, &ctx), Some(before), "nothing changed before {key}");
+        app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
+        assert_ne!(super::control_version(&app, &ctx), Some(before), "{key}");
+    }
+}
+
+/// The rows of the Control bar's Smart Guides and Snapping menus show the shortcut their command has now: a new one
+/// after a change, and none once it is removed.
+#[test]
+fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    let shown = |bar: &mut Shown, menu: &str, row: &str| {
+        bar.click(menu).settle();
+        let node = review_8687_menu_row(bar, row).node;
+        let shortcut = bar.tree().shortcut_of(node).map(str::to_owned);
+        bar.key(egui::Key::Escape).settle();
+        shortcut
+    };
+    let chord = |text: &str| Some(crate::keymap::chord_text(text));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Smart Guides"), chord("Cmd+U"));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Object Highlighting"), None, "a command with no shortcut");
+    assert_eq!(shown(&mut bar, "Snapping", "Snap to Tangent"), None, "a row that sets a preference");
+
+    for (menu, row, id) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Smart Guides Options", "Object Highlighting", "view.smartGuides.objectHighlighting"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
+    ] {
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), chord("Shift+F11"), "{row} after a change");
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": ""})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), None, "{row} once its shortcut is removed");
+    }
+
+    // A set of angles is a choice of one command, and each has a shortcut of its own.
+    let id = craft::keymap::CommandRef::with_params("view.smartGuides.constructionAngles", json!({"angles": "30° Angles"})).key();
+    bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+    bar.settle().click("Smart Guides Options").settle().click("Construction Guide Angles").settle();
+    for (row, wanted) in [("30° Angles", chord("Shift+F11")), ("45° Angles", None)] {
+        let node = review_8687_menu_row(&bar, row).node;
+        assert_eq!(bar.tree().shortcut_of(node), wanted.as_deref(), "{row}");
+    }
+}
+
+fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
+    let tree = bar.tree();
+    let rows: Vec<_> = tree
+        .keys()
+        .into_iter()
+        .filter(|key| tree.role_of(*key) == Some(Role::MENU_ITEM_CHECK_BOX))
+        .filter(|key| tree.name_of(*key) == Some(name) && tree.toggled_of(*key).is_some())
+        .collect();
+    assert_eq!(rows.len(), 1, "one live checked menu row named {name}");
+    bar.fixture.target(rows[0]).unwrap()
+}

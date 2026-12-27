@@ -16,7 +16,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             let env = Env::of(ui);
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
-            for c in GLYPHS {
+            for &c in GLYPHS {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
                 let Some(image) = painted_image(&env, &painted, 2.0) else {
                     missed.push(format!("{c:?}: no image"));
@@ -140,7 +140,7 @@ fn tools_are_told_apart_by_their_pointer() {
 fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
-    for c in GLYPHS {
+    for &c in GLYPHS {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
         assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
@@ -160,7 +160,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            for c in GLYPHS {
+            for &c in GLYPHS {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
                 if matches!(painted, PaintedCursor::Badged { .. }) {
                     continue;

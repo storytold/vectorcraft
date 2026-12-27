@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::layer::{MAX_ROWS, NewLayers, row_roots, rows_param};
@@ -38,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. Refused for a group that is a clipping path or is inside one, until its clipping mask is released. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released. One undo step → {ids}",
             has_doc,
             release
         ),
@@ -405,6 +406,33 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": into.0, "discarded": hidden.len() }))
 }
 
+/// The members of group `n` as they go to the layer it is in, and whether the group gave them text wrap
+/// options ([`Node::members_with_text_wrap`]): its own, or those it takes along from a live object it is
+/// in ([`super::textwrap::wrap_to_take_along`]).
+fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
+    let along = d.parent_of(n.id).and_then(|from| super::textwrap::wrap_to_take_along(d, n.id, from, d.layer_containing(n.id)));
+    if along.is_none() {
+        return (n.members_with_text_wrap(), n.text_wrap_for_members().is_some());
+    }
+    let mut n = n.clone();
+    n.extras_mut().wrap = along;
+    (n.members_with_text_wrap(), n.text_wrap_for_members().is_some())
+}
+
+/// Object `o` in a layer that Build makes: itself in the top layer (`keeps`), else a copy. When a layer
+/// below holds it too, with the text wrap options its group gave it (`again`), it goes without them, so
+/// type wraps around it once. Area type keeps them: without them it would wrap around the objects above
+/// it. So does hidden area type, which can be shown later.
+fn built(d: &mut Document, o: &Arc<Node>, keeps: bool, again: bool) -> Arc<Node> {
+    let mut o = if keeps { o.clone() } else { Arc::new(d.reid(o)) };
+    let mut holds_area_type = false;
+    o.walk(&mut |c| holds_area_type |= matches!(&c.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+    if again && !holds_area_type {
+        Arc::make_mut(&mut o).clear_shown_text_wrap();
+    }
+    o
+}
+
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.releaseToLayers";
     let build = switch_or(p, "build", false, C)?;
@@ -426,7 +454,14 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "release a layer or a group")),
     };
     let layer_insert_index = usize::from(n.clips());
-    let objects: Vec<NodeId> = releasable_objects(n).map(|c| c.id).collect();
+    // Its objects, bottom first (sublayers, ruler guides and a layer's clipping path stay as they are).
+    let (objects, wraps): (Vec<Arc<Node>>, bool) = if group {
+        let (members, wraps) = group_members(&st.doc, n);
+        (members.into_iter().filter(|c| !c.is_layer() && !c.is_ruler_guide()).collect(), wraps)
+    } else {
+        (releasable_objects(n).cloned().collect(), false)
+    };
+    let ids: Vec<NodeId> = objects.iter().map(|c| c.id).collect();
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
     }
@@ -440,10 +475,13 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             (id, layer_insert_index)
         };
         let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
-            let originals = d.remove_many(&objects)?;
-            if group {
+            let removed = d.remove_many(&ids)?;
+            let originals = if group {
                 d.remove(id)?;
-            }
+                &objects
+            } else {
+                &removed
+            };
             let mut names = NewLayers::of(d);
             let mut layers = Vec::with_capacity(originals.len());
             let last = originals.len().saturating_sub(1);
@@ -451,7 +489,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut layer = names.make(d, None);
                 let held: Vec<Arc<Node>> = if build {
                     // Copies of the objects below and itself; the top layer keeps the originals.
-                    (0..=k).filter_map(|j| originals.get(j)).map(|o| if k == last { o.clone() } else { Arc::new(d.reid(o)) }).collect()
+                    let below = originals.iter().take(k).map(|o| (o, wraps));
+                    let all = below.chain(originals.get(k).map(|o| (o, false)));
+                    all.map(|(o, again)| built(d, o, k == last, again)).collect()
                 } else {
                     originals.get(k).cloned().into_iter().collect()
                 };

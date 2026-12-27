@@ -187,7 +187,8 @@ fn unembed_of_a_cmyk_image_keeps_its_colors_in_another_format() {
     let placed = blob(&s);
     assert!(placed.cmyk_icc_profile().is_some(), "the image embeds its profile");
     let doc = &s.doc().unwrap().doc;
-    let (_, _, shown) = vectorcraft_render::cmyk_rgba(&placed, vectorcraft_render::shows_embedded_profile(doc, doc.node(id).unwrap())).unwrap();
+    let embedded = vectorcraft_render::shows_embedded_profile(doc, doc.node(id).unwrap());
+    let (_, _, shown) = vectorcraft_render::cmyk_rgba(&placed, embedded).unwrap().unwrap();
     for (ext, tolerance, keeps_ppi) in [("png", 0, true), ("webp", 0, true), ("bmp", 0, true), ("jpg", 4, false)] {
         let path = dir.file(&format!("out.{ext}"));
         run(&mut s, "links.unembed", json!({"id": id.0, "path": path}));
@@ -228,7 +229,7 @@ fn unembed_of_a_cut_cmyk_image_writes_what_the_canvas_shows() {
     let past = u32::try_from(bytes.len() + 1024).unwrap();
     bytes[second..second + 4].copy_from_slice(&past.to_le_bytes());
     let cut = vectorcraft_doc::ImageBlob::new("image/tiff", bytes);
-    assert!(cut.is_cmyk() && vectorcraft_render::cmyk_rgba(&cut, false).is_none(), "its inks can't be read whole");
+    assert!(cut.is_cmyk() && vectorcraft_render::cmyk_rgba(&cut, false).unwrap().is_none(), "its inks can't be read whole");
     let shown = cut.rgba().unwrap();
 
     let pic = dir.file("photo.png");

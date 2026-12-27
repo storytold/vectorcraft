@@ -3,6 +3,11 @@ fn menu_nodes(title: &str) -> Vec<Node> {
     menu_tree().into_iter().find(|(name, _)| *name == title).map(|(_, children)| children).unwrap_or_default()
 }
 
+/// The positions of the separators among `nodes`.
+fn separators(nodes: &[Node]) -> Vec<usize> {
+    nodes.iter().enumerate().filter(|(_, n)| matches!(n, Node::Separator)).map(|(i, _)| i).collect()
+}
+
 /// The children of the submenu `label` among `nodes`.
 fn submenu_nodes<'a>(nodes: &'a [Node], label: &str) -> Option<&'a [Node]> {
     nodes.iter().find_map(|n| match n {

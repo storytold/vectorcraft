@@ -1,7 +1,4 @@
-pub(crate) use vectorcraft_ui_egui::{
-    dialogs::*,
-    testing::steps::dialogs::{simplify_slider, smooth_slider},
-};
+pub(crate) use vectorcraft_ui_egui::{dialogs::*, testing::steps::dialogs::simplify_slider};
 
 pub(crate) mod action_insert_menu_item;
 pub(crate) mod artboard_options;

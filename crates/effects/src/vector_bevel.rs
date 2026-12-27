@@ -210,10 +210,11 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
         if !before_refs.is_empty() {
             crate::reshape::reshape_leaves(&mut base_node, &before_refs, &n.appearance.effects, Some(d));
         }
+        let clipping = base_node.clipping_path_index();
         if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {
             is_clip = *clip;
             for (idx, kid) in kids.iter().enumerate() {
-                if (is_clip && idx == 0) || !kid.visible {
+                if Some(idx) == clipping || !kid.visible {
                     children.push(Arc::clone(kid));
                     continue;
                 }

@@ -2418,6 +2418,17 @@ fn confined_svg_output_checks_only_the_linked_images_it_writes() {
     let group = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
     doc.insert(Some(layer), 0, group).unwrap();
     hidden_art(&mut s, "hidden-clip");
+    // An opacity mask draws the root of its art even when that is hidden, so the file writes it.
+    let (mut s, _, a) = setup();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut art = vectorcraft_doc::Node::clone(&doc.remove(a).unwrap());
+    art.visible = false;
+    doc.node_mut(square).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    for format in ["svg", "svgz"] {
+        refused(&mut s, "document.serialize", json!({"format": format, "images": "link"}));
+        refused(&mut s, "document.export", json!({"format": format, "images": "link", "svg": {"hiddenLayers": false}}));
+    }
     // A template layer is never written, not even with hidden layers kept.
     let (mut s, layer, _) = setup();
     s.execute("layer.setProps", &json!({"ids": [layer.0], "template": true})).unwrap();
@@ -3066,7 +3077,8 @@ fn confined_svg_output_checks_the_images_of_placed_documents_brushes() {
     let away = Folder::new("svg-placed-brush-away");
     let home = Folder::new("svg-placed-brush-home");
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
-    let (outside, inside) = (away.file("photo.png"), home.file("photo.png"));
+    // A name of its own: a confined caller finds a file of the same name beside the placed document.
+    let (outside, inside) = (away.file("away-photo.png"), home.file("photo.png"));
     for photo in [&outside, &inside] {
         write(photo, &png(60, 30, RED));
     }
@@ -3166,14 +3178,14 @@ fn confined_editing_copies_check_the_images_of_placed_documents() {
     // The relative path kept of the last image leads to a folder its path does not name.
     let elsewhere = "../editing-copy-private/photo.png";
     let cases = [
-        ("inside", &home, None, false),
-        ("outside", &away, None, true),
-        ("colorized", &away, None, true),
-        ("relative path inside", &home, Some("photo.png"), false),
-        ("relative path outside", &home, Some(elsewhere), true),
+        ("inside", home.file("photo.png"), None, false),
+        // Names of their own: a confined caller finds a file of the same name beside the placed document.
+        ("outside", away.file("away-photo.png"), None, true),
+        ("colorized", away.file("away-photo.png"), None, true),
+        ("relative path inside", home.file("photo.png"), Some("photo.png"), false),
+        ("relative path outside", home.file("photo.png"), Some(elsewhere), true),
     ];
-    for (case, folder, relative, outside) in cases {
-        let photo = folder.file("photo.png");
+    for (case, photo, relative, outside) in cases {
         let src = home.file("src.vectorcraft");
         let mut inner = session();
         if case == "colorized" {

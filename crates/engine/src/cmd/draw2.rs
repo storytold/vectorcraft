@@ -32,7 +32,7 @@ mod quickpen;
 mod smooth;
 mod tip;
 
-pub(super) use anchors::remove_anchors_following;
+pub(super) use anchors::{listed_segments, remove_anchors_following};
 pub use commands::specs;
 pub(super) use common::{
     center_strokes, ids_json, keeps_pieces_in_one_path, pieces_in_place, replace_cut_pieces, replace_with_pieces, usize_opt, with_anchor_path,
