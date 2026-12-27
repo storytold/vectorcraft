@@ -230,7 +230,7 @@ fn missing(area: f64, perimeter: f64, times: f64) -> Option<f64> {
     let thick = thickness(area, perimeter);
     let long = (perimeter / 2.0 - thick).max(thick) + (LEAST - thick).max(0.0) >= LONG;
     let least = times * if long { LEAST } else { LEAST_DOT };
-    (thick >= UNSEEN && thick < least).then(|| (least - thick) / 2.0)
+    (thick >= UNSEEN && thick < least).then_some((least - thick) / 2.0)
 }
 
 /// The signed area and the perimeter of the closed polygon `ring`.
