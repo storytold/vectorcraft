@@ -66,6 +66,9 @@ pub struct Services {
     /// Reads the first of the formats on the UI thread, without making an offer that
     /// `clipboard_read_later` captured look changed (Windows). Without it, `clipboard` reads them.
     pub clipboard_check: Option<crate::sysclip::CheckClipboard>,
+    /// Captures the clipboard's offer as a paste is given, so that the paste fails when another copy
+    /// replaces it before the worker has read it (macOS and Linux; `clipboard_read_later` does both on Windows).
+    pub clipboard_offer: Option<crate::sysclip::CaptureOffer>,
     /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
     /// after a Copy that could not be written to notice a later copy of the same text, and after a
     /// `clipboard.import*` command to notice a later copy.

@@ -923,6 +923,8 @@ fn write_new_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
 pub(crate) fn services(window: Parent) -> Services {
     let probe_window = window.clone();
     let print = printing::SystemPrint::new(&window);
+    #[cfg(unix)]
+    let clipboard_offer = Some(clipboard::offer_capture(window.clone()));
     Services {
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
@@ -930,6 +932,8 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
         #[cfg(windows)]
         clipboard_check: Some(Box::new(clipboard::check_clipboard)),
+        #[cfg(unix)]
+        clipboard_offer,
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
