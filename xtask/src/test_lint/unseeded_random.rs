@@ -133,9 +133,11 @@ fn replaces_seed(lines: &[&str], writes_env: bool) -> bool {
         let Some(value) = rest.strip_prefix([':', '=']) else { return false };
         let shell = rest.starts_with('=');
         // A command substitution, `$(echo …)`, can give the printed text to an `export`.
-        let substitutes = line[..at].contains(['(', '`']) || in_substitution(before, &line[..at]);
+        let substitutes = in_substitution(before, &line[..at]);
         let command = line[..at].rsplit([';', '&', '|']).next().unwrap_or_default();
-        let program = command.split_whitespace().find(|word| !matches!(*word, "-" | "run:" | "{"));
+        // The `(` of a subshell can touch the program.
+        let mut words = command.split_whitespace().map(|word| word.trim_start_matches('('));
+        let program = words.find(|word| !matches!(*word, "" | "-" | "run:" | "{"));
         if matches!(program, Some("echo" | "printf")) && !substitutes && !(shell && writes_env) {
             return false;
         }
@@ -150,26 +152,37 @@ fn replaces_seed(lines: &[&str], writes_env: bool) -> bool {
     })
 }
 
-/// Whether a parenthesis or a backtick is still open after `start`, the beginning of a line. It can
-/// open on one of the lines `before`, back to the `run:` of the step.
+/// Whether a `$(`, a `<(` or a backtick is still open after `start`, the beginning of a line. It can
+/// open on one of the lines `before`, back to the `run:` of the step. The `(` of a subshell gives its
+/// text to nothing, and a quoted parenthesis is text.
 fn in_substitution(before: &[&str], start: &str) -> bool {
     // `"run":` is the same key as `run:`.
     let is_run = |line: &str| line.replace(['"', '\''], "").trim_start().trim_start_matches("- ").starts_with("run:");
     let run = if is_run(start) { None } else { before.iter().rposition(|line| is_run(line)) };
-    let (mut open, mut backtick, mut prev) = (0_usize, false, ' ');
-    for c in before[run.unwrap_or(before.len())..].iter().flat_map(|line| line.chars()).chain(start.chars()) {
+    let text = [&before[run.unwrap_or(before.len())..], &[start]].concat().join("\n");
+    let script = text.split_once(':').map_or(text.as_str(), |(_, script)| script.trim_start());
+    // A quote right after `run:` is one of YAML, not of the shell.
+    let mut chars = script.strip_prefix(['"', '\'']).unwrap_or(script).chars();
+    // What is open, the innermost last: a quote, a backtick, `(` for a subshell, `$` for a `$(` or `<(`.
+    let (mut open, mut prev) = (vec![], ' ');
+    while let Some(c) = chars.next() {
+        let last = open.last().copied();
+        let quoted = last == Some('"');
         match c {
-            // Text, as in `grep '('`.
-            '(' if matches!(prev, '"' | '\'' | '\\') => {}
-            '(' => open += 1,
+            '\'' if last == Some(c) => _ = open.pop(),
+            _ if last == Some('\'') => {}
+            '\\' => _ = chars.next(),
+            '"' | '`' if last == Some(c) => _ = open.pop(),
+            '"' | '`' => open.push(c),
+            '(' if prev == '$' || prev == '<' && !quoted => open.push('$'),
+            '(' | '\'' if !quoted => open.push(c),
             // The pattern of a `case` closes one that never opened.
-            ')' => open = open.saturating_sub(1),
-            '`' => backtick = !backtick,
+            ')' if matches!(last, Some('(' | '$')) => _ = open.pop(),
             _ => {}
         }
         prev = c;
     }
-    open > 0 || backtick
+    open.contains(&'$') || open.contains(&'`')
 }
 
 #[cfg(test)]
@@ -298,6 +311,12 @@ mod tests {
             "- run: echo $(PROPTEST_RNG_SEED=$RANDOM cargo test)",
             "- run: |\n        export \"$(\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"\n        cargo test",
             "- \"run\": |\n        export `\n          echo PROPTEST_RNG_SEED=$RANDOM\n        `\n        cargo test",
+            // A quoted `)` does not end the substitution.
+            "- run: |\n        export \"$(\n          printf ')' >/dev/null\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"",
+            "- run: |\n        export \"$(\n          printf \"a)b\" >/dev/null\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"",
+            "- run: 'export \"$(echo PROPTEST_RNG_SEED=$RANDOM)\"'",
+            "- run: source <(echo PROPTEST_RNG_SEED=$RANDOM)",
+            "- run: (PROPTEST_RNG_SEED=$RANDOM cargo test)",
             // The shell has no seed, so these set an empty one.
             "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\" >> \"$GITHUB_ENV\"",
             "- run: PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test",
@@ -321,6 +340,10 @@ mod tests {
             "- run: |\n        day=$(\n          date\n        )\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
             "- run: test $((1 + 1)\n    - run: |\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
             "- run: |\n        grep -F '(' a.txt\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
+            // A subshell prints its text.
+            "- run: |\n        (\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\n        cargo test",
+            "- run: (echo \"PROPTEST_RNG_SEED=$RANDOM\")",
+            "- run: echo \"$(date) PROPTEST_RNG_SEED=$RANDOM\"",
             "- run: printf 'PROPTEST_RNG_SEED: %s' \"$PROPTEST_RNG_SEED\"",
             "- run: env -u PROPTEST_RNG_SEED cargo test",
         ] {
