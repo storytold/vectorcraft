@@ -7,10 +7,8 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_flatten::own_paint::{PaintScope, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled};
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
-use vectorcraft_flatten::own_paint::{
-    PaintScope, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled,
-};
 
 use super::super::brushsym::{expandable_instances, instances_fit, sampling_makes_art};
 use super::super::edit::selected_roots;

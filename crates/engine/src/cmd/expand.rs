@@ -21,12 +21,13 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::{GradientMesh, is_live};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatSpec, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
 pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 use vectorcraft_flatten::expand::{drop_live, expand_patterns_where, expand_pieces, fill_effects, only_shapes, pattern_fill, unexpanded_copy};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
+use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
 
 use super::brushsym::InstanceClip;
 use super::dimension::EndedLink;
@@ -724,7 +725,7 @@ fn paints_around_instances(d: &Document, roots: &[NodeId], kept: &HashSet<NodeId
 /// `roots` may replace with its art, which it does to give the copies sampled colors. The group can be
 /// in the art of such an instance. Also true when there is too much art to look through.
 pub(super) fn paints_around_samples(d: &Document, roots: &[NodeId]) -> bool {
-    let mut check = SampledPaint { doc: d, checked: HashSet::new(), active: HashSet::new(), left: super::brushsym::MAX_EXPAND_NODES as u64 };
+    let mut check = SampledPaint { doc: d, checked: HashSet::new(), active: HashSet::new(), left: MAX_EXPAND_NODES as u64 };
     roots.iter().filter_map(|id| d.node(*id)).any(|n| {
         let scope = SampleScope { clip: InstanceClip::of(d, n.id), ..SampleScope::default() };
         check.in_art(n, n.visible, scope, 0)

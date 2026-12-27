@@ -1221,8 +1221,13 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     }
     let out = out.map_err(|e| bad(PRINT, e))?;
     // What the job loses, then the notes on the options: a reply lists them in that order.
-    let super::printadvanced::PreparedNotes { notes: mut setting_notes, losses: mut prepared_losses, transparency_flattened, live_text, live_strokes } =
-        prepared_notes;
+    let super::printadvanced::PreparedNotes {
+        notes: mut setting_notes,
+        losses: mut prepared_losses,
+        transparency_flattened,
+        live_text,
+        live_strokes,
+    } = prepared_notes;
     prepared_losses.extend(live_instance_warning(live_text, live_strokes));
     let areas = sheet_areas(plan.sheets.iter());
     let omits = plate_flattener.is_some_and(|o| o.preserve_overprints);
