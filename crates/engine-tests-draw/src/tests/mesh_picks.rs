@@ -1327,6 +1327,36 @@ fn a_whole_path_drag_ends_when_the_picked_mesh_points_are_renumbered() {
     assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
 }
 
+/// Mesh points stay picked when a panel selects only the square. A drag of the square moves none of them, so a
+/// `document.patch` that renumbers them leaves the drag going.
+#[test]
+fn a_drag_goes_on_when_picked_points_of_an_unselected_mesh_are_renumbered() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 2, "the mesh points stay picked");
+    let path = points(&s, square);
+    let v = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 135.0, 45.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 145.0, 60.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    let mut grown = s.doc().unwrap().doc.node(m).unwrap().clone();
+    let NodeKind::Mesh(mesh) = &mut grown.kind else { panic!("expected a gradient mesh") };
+    mesh.add_lines_at(Point::new(35.0, 35.0), 0.0).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [grown]});
+    s.execute("document.patch", &patch).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some(), "the drag goes on");
+    let patched = points(&s, m);
+    assert_eq!(patched.len(), 9);
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 158.0, 76.0), v).unwrap();
+    }
+    let (anchors_moved, by) = moved(&path, &points(&s, square));
+    assert_eq!(anchors_moved.len(), 4);
+    assert!(by.unwrap().hypot() > 20.0, "{by:?}");
+    assert_eq!(points(&s, m), patched, "no mesh point moves");
+}
+
 /// A tool's drag that previews `object.nudge` ends when a command from outside the tool renumbers the mesh points
 /// it names.
 #[test]
