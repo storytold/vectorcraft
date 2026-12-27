@@ -2109,7 +2109,8 @@ impl Exporter<'_> {
             }
         }
         // Coarser images of the part that shows, whose covered cells a PDF 1.3 clip has room for.
-        for (scale, _, size) in failed.into_iter().filter(|_| self.pdf13) {
+        let clipped = if self.pdf13 { failed } else { vec![] };
+        for (scale, _, size) in clipped {
             if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
                 && (image.width, image.height) != size
                 && self.write_contour_image(s, paint, g, style, image, page).is_some()

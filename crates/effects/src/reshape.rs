@@ -13377,17 +13377,19 @@ mod inline_frame_tests {
             let art = evaluated(Some(&doc), envelope);
             let group = &art.children().unwrap()[0];
             let [clip, fill, _shape] = group.children().unwrap().as_slice() else { panic!("the letters, their fill and the shape: {group:?}") };
-            let boxes = |n: &Node| {
+            let boxes = |n: &Node, filled: bool| {
                 let mut letters = vec![];
                 n.walk(&mut |c| {
                     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                        assert_eq!(c.appearance.has_drawn_fill(), filled, "grouped: {grouped}, {c:?}");
                         letters.push(c.geometric_bounds().unwrap());
                     }
                 });
                 letters
             };
-            assert_eq!(boxes(clip).len(), 2, "grouped: {grouped}");
-            assert_eq!(boxes(fill), boxes(clip), "grouped: {grouped}");
+            // The clipping path of the letters draws nothing.
+            assert_eq!(boxes(clip, false).len(), 2, "grouped: {grouped}");
+            assert_eq!(boxes(fill, true), boxes(clip, false), "grouped: {grouped}");
         }
     }
 

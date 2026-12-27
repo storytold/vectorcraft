@@ -228,8 +228,8 @@ fn appending_copies_external_properties_and_keeps_old_values() {
 #[test]
 fn an_empty_value_deletes_only_with_its_option() {
     let src = "n.setProperty(DC, 'source', ''); m.setProperty(DC, 'source', 'x'); U.appendProperties(n, m";
-    holds(&format!("{src}); m.getProperty(DC, 'source').value === 'x'"));
-    holds(&format!("{src}, REPLACE); m.getProperty(DC, 'source').value === ''"));
+    assert_eq!(text(&format!("{src}); m.getProperty(DC, 'source').value")), "x");
+    assert_eq!(text(&format!("{src}, REPLACE); m.getProperty(DC, 'source').value")), "");
     holds(&format!("{src}, EMPTY); !m.doesPropertyExist(DC, 'source')"));
     // Also through a path to another property.
     holds(

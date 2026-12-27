@@ -42,17 +42,18 @@ const GROUPED_TYPE_BLENDS: &str =
     "some type that clips a group has a blending mode and is in a group that has one too: the type keeps the group's only";
 
 /// The note for type that takes the place of its groups when they and it have more tags than one object can.
-const GROUPED_TYPE_TAGS: &str = "some type that clips a group is in groups with more object tags than it can take on: the last ones are left out";
+pub(crate) const GROUPED_TYPE_TAGS: &str =
+    "some type that clips a group is in groups with more object tags than it can take on: the last ones are left out";
 
 /// The note for painted type that goes out of wraparound text with a transparency of its own ([`Reader::end_wraparound`]).
 const WRAPAROUND_TRANSPARENCY: &str =
     "some wraparound text used as a mask has group transparency: the painted parts blend separately, which can change how they overlap";
 
 /// The note when a clipping path stays in wraparound text as painted type moves out.
-const WRAPAROUND_PAINT_CLIP: &str = "a clipping path in wraparound text clips its other objects but does not clip the lifted type's paint";
+pub(crate) const WRAPAROUND_PAINT_CLIP: &str = "a clipping path in wraparound text clips its other objects but does not clip the lifted type's paint";
 
 /// The note when an asset member names a group whose type masks went out of it, all of them or all but the first.
-const SHARED_TYPE_ASSET: &str = "an Asset Export asset that holds wraparound text leaves out type used as a mask in it";
+pub(crate) const SHARED_TYPE_ASSET: &str = "an Asset Export asset that holds wraparound text leaves out type used as a mask in it";
 
 impl<'a> Reader<'a> {
     // ---- frames ----------------------------------------------------------------------------

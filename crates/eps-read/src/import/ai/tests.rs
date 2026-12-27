@@ -10127,7 +10127,7 @@ fn legacy_wraparound_type_used_as_a_mask_clips_from_its_groups() {
         assert_eq!(run_paint(clip).0.is_some(), painted);
         let (path, objects) = clip_and_art(&clipped[0]);
         assert!(matches!(path.kind, NodeKind::Path { clipping: true, .. }) && objects.len() == 1, "{:?}", clipped[0]);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("does not clip the lifted type's paint")), painted, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), painted, "{:?}", r.warnings);
     }
     // A group with its own art keeps the mask and clips that art.
     let r = legacy_read(&format!("q\n*w\nu\nu\n{area}U\n{object}U\n*W\n{square}Q\n"));
@@ -10487,7 +10487,7 @@ fn legacy_wraparound_type_used_as_a_mask_merges_tags_from_its_stand_in() {
     expected.push(tag("Role", "Group"));
     assert_eq!(tags(clip).1, expected);
     assert_eq!(clipped.len(), 1, "{clipped:?}");
-    assert!(r.warnings.iter().any(|w| w.contains("more object tags than it can take on")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(read::GROUPED_TYPE_TAGS)), "{:?}", r.warnings);
 }
 
 /// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: area type in wraparound text
@@ -10696,7 +10696,7 @@ fn legacy_wraparound_keeps_only_area_masks_after_earlier_wrap_objects() {
         assert_eq!([wrap_of(outer), wrap_of(inner)], [None; 2]);
         assert!(wrap_of(&wrapped[0]).is_some());
         assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("does not clip the lifted type's paint")), painted, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), painted, "{:?}", r.warnings);
     }
 }
 
@@ -29675,7 +29675,7 @@ fn an_asset_that_names_a_group_of_type_masks_holds_the_first() {
         let record = asset_record(&[("1", "Mask", &[member])]);
         let body = format!("{record}{}q\n*w\n{area}{second}*W\n{id}{square}Q\n{END7}", begin7("A", 0));
         let r = read7(&body);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("leaves out type used as a mask")), warns, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(read::SHARED_TYPE_ASSET)), warns, "{:?}", r.warnings);
         if member == 2 {
             let a = art(&r.doc);
             let (first, _) = clip_and_art(&a[0]);
