@@ -4914,6 +4914,8 @@ mod tests {
         studio.features.slant_axis = true;
         let master = LocationMaster { weight: 400, optical_size: 72, rules: "A=B".into() };
         studio.features.set_location_master(master).unwrap();
+        // Set master takes the focus once there are rules to set.
+        studio.optical_masters.master.rules = "A=C".into();
         let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
         studio.features.set_location_instance(instance).unwrap();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
