@@ -97,9 +97,10 @@ Colored Pencil, Neon Glow, Plastic Wrap, Poster Edges, Rough Pastels and Underpa
 defaults chosen for VectorCraft. They keep coverage, paint nothing outside the object, and work in document units
 at any Document Raster Effects resolution.
 - Colored Pencil (Pencil Width 1–24, default 4; Stroke Pressure 0–15, default 8; Paper Brightness 0–50, default
-  25): crossed diagonal lines along edges and in busy areas, where some strokes are left out. An outline inside the
-  object's bounds is an edge; the sides of an image are not. The bands along edges widen with Pencil Width, and more paper shows through them at a lower Stroke
-  Pressure. Flat areas stay as gray paper, from black at Paper Brightness 0 to white at 50.
+  25): crossed diagonal lines on the dark side of edges and in busy areas. Strokes are left out over colors that are
+  lighter than those around them. An outline inside the object's bounds is an edge; the sides of an image are not. The
+  bands along edges widen with Pencil Width, and more paper shows through them at a lower Stroke Pressure. Flat areas
+  stay as gray paper, from black at Paper Brightness 0 to white at 50.
 - Neon Glow (Glow Size -24–24, default 5; Glow Brightness 0–50, default 15; Color, default blue): the object
   in grays. From size 0 up the light areas glow around darker ones and go dark farther in; below 0 the dark areas
   glow.
@@ -119,8 +120,9 @@ at any Document Raster Effects resolution.
 - Underpainting (Brush Size 0–40, default 6; Texture Coverage 0–40, default 16; Relief 0–50, default 4): soft
   brushwork that leaves out narrow marks lighter or darker than what is around them, and lets a mark that differs only
   in hue run into its ground. Only what the object covers counts, so a thin line by
-  itself keeps its color. The surface shows where tones (a color's largest channel) change, and not between two hues
-  that are as light as each other.
+  itself keeps its color. The surface shows within the brush's reach of an edge between two tones (a color's largest
+  channel), and not between two hues that are as light as each other. At a high Relief it breaks the edge up into light
+  and dark dashes.
 
 Tests: `pixel::tests_drawn::*` and `tests_rasterfilters`.
 

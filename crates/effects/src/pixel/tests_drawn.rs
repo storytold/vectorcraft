@@ -20,6 +20,11 @@ fn at(d: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
     d.as_chunks::<4>().0[y * w + x]
 }
 
+/// Whether each channel of `a` is within `by` levels of that of `b`.
+fn alike(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+    (0..4).all(|c| a[c].abs_diff(b[c]) <= by)
+}
+
 /// The tones along the middle row of a picture `w` pixels wide.
 fn row(d: &[u8], w: usize) -> Vec<u8> {
     (0..w).map(|x| tone(d, w, x)).collect()
@@ -61,13 +66,30 @@ fn colored_pencil_draws_wider_bands_with_a_wider_pencil() {
 }
 
 #[test]
-fn colored_pencil_leaves_out_strokes_in_a_busy_area() {
-    // Stripes too fine for the pencil lines, on black paper.
-    let src = image(100, 100, |x, _| grey(if x % 2 == 0 { 220 } else { 240 }));
+fn colored_pencil_leaves_paper_on_the_lighter_colors_of_a_busy_area() {
+    // Stripes too fine for the pencil lines, a square of them lighter than the rest, on black paper.
+    let inside = |v: usize| (40..60).contains(&v);
+    let src = image(100, 100, |x, y| {
+        let ground = if inside(x) && inside(y) { 200 } else { 60 };
+        grey(ground + 16 * (x % 2) as u8)
+    });
     let out = run("artistic.coloredPencil", json!({"strokePressure": 12, "paperBrightness": 0}), &src, 100, 100);
-    let tones: Vec<u8> = out.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
-    let (bare, drawn) = (tones.iter().filter(|v| **v < 120).count(), tones.iter().filter(|v| **v > 200).count());
-    assert!(bare > 100 && drawn > bare, "{bare} pixels show the paper, {drawn} don't");
+    // How much of its own tone an area ten pixels wide keeps.
+    let kept = |x0: usize, own: f64| {
+        let area = (45..55).flat_map(|y| (x0..x0 + 10).map(move |x| (x, y)));
+        area.map(|(x, y)| f64::from(at(&out, 100, x, y)[0])).sum::<f64>() / 100.0 / own
+    };
+    let (light, dark) = (kept(45, 208.0), kept(10, 68.0));
+    assert!(dark > 0.85 && light < dark - 0.2, "{light} of the light square and {dark} of the rest");
+}
+
+#[test]
+fn colored_pencil_keeps_paper_on_the_light_side_of_an_edge() {
+    let src = halves(120, 40, 60, grey(40), grey(220));
+    let out = row(&run("artistic.coloredPencil", json!({"pencilWidth": 12, "strokePressure": 12}), &src, 120, 40), 120);
+    assert_eq!(out[65], 128, "paper beside the edge: {out:?}");
+    assert_eq!(out[52], 40, "the whole tone within the band: {out:?}");
+    assert_eq!(out[30], 128, "paper past the band: {out:?}");
 }
 
 #[test]
@@ -104,21 +126,22 @@ fn plastic_wrap_does_not_fold_across_a_transparent_gap() {
     let (w, h) = (92, 64);
     let place = space(w, h);
     let f = fx("artistic.plasticWrap", json!({"highlightStrength": 20}));
-    let draw = |right| {
-        // The 12 pixel gap keeps the softened tone edge off both shapes.
-        let mut out = image(w, h, |x, _| match x {
-            0..40 => grey(60),
-            40..52 => [0; 4],
-            _ => grey(right),
-        });
-        f.apply(&mut out, w, h, &place);
-        out
-    };
-    let (same, different) = (draw(60), draw(200));
-    for y in 0..h {
-        for x in 0..40 {
-            let (a, b) = (at(&same, w, x, y), at(&different, w, x, y));
-            assert!(a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1), "at ({x}, {y}): {a:?} and {b:?}");
+    for gap in [1, 12] {
+        let draw = |right| {
+            let mut out = image(w, h, |x, _| match x {
+                0..40 => grey(60),
+                x if x < 40 + gap => [0; 4],
+                _ => grey(right),
+            });
+            f.apply(&mut out, w, h, &place);
+            out
+        };
+        let (same, different) = (draw(60), draw(200));
+        for y in 0..h {
+            for x in 0..40 {
+                let (a, b) = (at(&same, w, x, y), at(&different, w, x, y));
+                assert!(alike(a, b, 1), "a gap of {gap}, at ({x}, {y}): {a:?} and {b:?}");
+            }
         }
     }
 }
@@ -139,6 +162,7 @@ fn plastic_wrap_adds_no_black_ink() {
     let src = square(60, 255);
     let mut out = src.clone();
     fx("artistic.plasticWrap", json!({})).apply(&mut out, 100, 100, &PixelSpace { channels: Channels::KPlane, ..space(100, 100) });
+    assert_eq!(out.len(), 40_000);
     assert!(out.iter().zip(&src).all(|(o, s)| o >= s) && out != src);
 }
 
@@ -221,20 +245,21 @@ fn rough_pastels_drags_color_up_to_the_right() {
 
 #[test]
 fn rough_pastels_agree_with_edge_padding_on_a_narrow_raster() {
-    // Narrower than a stroke is long, and smaller both ways.
-    for (w, h) in [(8, 60), (8, 8)] {
-        let margin = 40;
+    // Narrower than a stroke is long, smaller both ways, and with pixels so small that a stroke starts
+    // 300 of them away.
+    for (w, h, px, margin, length) in [(8, 60, 1.0, 40, 20), (8, 8, 1.0, 40, 20), (8, 8, 0.03, 320, 0)] {
         let (wide, tall) = (w + 2 * margin, h + 2 * margin);
         let mut small = image(w, h, |x, y| [(24 + 24 * x) as u8, (32 + 3 * y) as u8, (24 + 10 * x + 2 * y) as u8, 255]);
         let mut padded = image(wide, tall, |x, y| at(&small, w, x.saturating_sub(margin).min(w - 1), y.saturating_sub(margin).min(h - 1)));
-        let effect = fx("artistic.roughPastels", json!({"strokeLength": 20, "relief": 0}));
-        effect.apply(&mut small, w, h, &space(w, h));
-        effect.apply(&mut padded, wide, tall, &space(wide, tall));
+        let effect = fx("artistic.roughPastels", json!({"strokeLength": length, "relief": 0}));
+        let sized = |w, h| PixelSpace { px, to_doc: Affine::scale(px), ..space(w, h) };
+        effect.apply(&mut small, w, h, &sized(w, h));
+        effect.apply(&mut padded, wide, tall, &sized(wide, tall));
         for y in 0..h {
             for x in 0..w {
                 let actual = at(&small, w, x, y);
                 let expected = at(&padded, wide, x + margin, y + margin);
-                assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1), "{w} x {h} ({x}, {y}): {actual:?} vs {expected:?}");
+                assert!(alike(actual, expected, 1), "{w} x {h} of {px} points ({x}, {y}): {actual:?} vs {expected:?}");
             }
         }
     }
@@ -366,14 +391,12 @@ fn a_soft_edge_throws_no_false_color_into_the_object() {
 /// Zoomed in on a narrow object, a blur is far wider than the raster.
 #[test]
 fn a_blur_wider_than_the_raster_softens_it_alike_without_padding() {
-    assert_eq!(drawn::padding([2175, 2175, 2176], 8), None);
-    assert_eq!(drawn::padding([2, 3, 3], 8), Some(8));
     for len in [1, 2, 8, 41] {
         let rows: Vec<f32> = (0..3 * len).map(|i| ((i * i * 37 + i * 11) % 256) as f32).collect();
         for boxes in [[0, 0, 1], [1, 2, 2], [5, 5, 6], [40, 41, 41], [2175, 2175, 2176]] {
             let (mut padded, mut summed) = (rows.clone(), rows.clone());
-            drawn::soft_padded(&mut padded, len, boxes, boxes.iter().sum());
-            drawn::soft_summed(&mut summed, len, boxes);
+            padded.chunks_exact_mut(len).for_each(drawn::soft_padded(boxes, len, boxes.iter().sum()));
+            summed.chunks_exact_mut(len).for_each(drawn::soft_summed(boxes, len));
             for (a, b) in padded.iter().zip(&summed) {
                 assert!((a - b).abs() < 0.05, "rows of {len}, {boxes:?}: {a} and {b}");
             }
@@ -448,13 +471,46 @@ fn underpainting_softens_edges_and_leaves_out_narrow_marks() {
     assert_eq!(out, image(60, 60, |_, _| grey(220)), "a line narrower than the brush goes");
 }
 
+/// The surface is lit within the brush's reach of an edge, and the light stops at black and white
+/// before the plain tone mixes in.
+#[test]
+fn underpainting_gathers_its_surface_along_edges() {
+    let edge = halves(120, 60, 60, grey(40), grey(220));
+    let of = |relief: f64| run("artistic.underpainting", json!({"brushSize": 20, "textureCoverage": 32, "relief": relief}), &edge, 120, 60);
+    let (rough, plain) = (of(50.0), of(0.0));
+    // How far the surface darkens and lightens the columns `from..to`.
+    let changes = |from: usize, to: usize| {
+        let by = (from..to)
+            .flat_map(|x| (0..60).map(move |y| (x, y)))
+            .map(|(x, y)| i16::from(at(&rough, 120, x, y)[0]) - i16::from(at(&plain, 120, x, y)[0]));
+        (by.clone().min().unwrap_or(0), by.max().unwrap_or(0))
+    };
+    for (from, to) in [(50, 60), (62, 72)] {
+        let (darker, lighter) = changes(from, to);
+        assert!(darker < -20 && lighter > 20, "columns {from}..{to}: {darker} and {lighter}");
+    }
+    // Past the brush's reach the ground is plain.
+    assert_eq!(changes(0, 38), (0, 0));
+    assert_eq!(changes(82, 120), (0, 0));
+}
+
+#[test]
+fn underpainting_keeps_an_isolated_pixel_in_a_large_brush_window() {
+    let (w, h, px) = (640, 3, 0.02);
+    let color = [60, 180, 120, 255];
+    let mut out = image(w, h, |x, y| if (x, y) == (w / 2, 1) { color } else { [0; 4] });
+    let place = PixelSpace { px, to_doc: Affine::scale(px), ..space(w, h) };
+    fx("artistic.underpainting", json!({"brushSize": 40, "relief": 0})).apply(&mut out, w, h, &place);
+    assert!(alike(at(&out, w, w / 2, 1), color, 1));
+}
+
 #[test]
 fn underpainting_keeps_red_where_it_removes_a_thin_black_line() {
     let red = [255, 0, 0, 255];
     let src = image(60, 60, |x, _| if (29..31).contains(&x) { grey(0) } else { red });
     let out = run("artistic.underpainting", json!({"relief": 0}), &src, 60, 60);
     for (k, pixel) in out.as_chunks::<4>().0.iter().enumerate() {
-        assert!(pixel[..3].iter().zip(red).all(|(a, b)| a.abs_diff(b) <= 6), "({}, {}): {pixel:?}", k % 60, k / 60);
+        assert!(alike(*pixel, red, 6), "({}, {}): {pixel:?}", k % 60, k / 60);
     }
 }
 
@@ -542,7 +598,8 @@ fn drawn_filters_read_no_farther_than_their_reach() {
     // A steep edge 60 pixels from those compared.
     let step = |x: usize, _: usize| grey(if x < 60 { 0 } else { 255 });
     type Art<'a> = &'a dyn Fn(usize, usize) -> [u8; 4];
-    let cases: [(&str, Value, Art); 14] = [
+    let cases: [(&str, Value, Art); _] = [
+        ("artistic.coloredPencil", json!({"pencilWidth": 8, "strokePressure": 15}), &apart),
         ("artistic.underpainting", json!({"brushSize": 40, "textureCoverage": 40, "relief": 50}), &step),
         ("artistic.plasticWrap", json!({}), &art),
         ("artistic.plasticWrap", json!({"detail": 15, "smoothness": 9}), &apart),
@@ -597,7 +654,7 @@ fn plastic_wrap_looks_across_coarse_pixels() {
     for y in 0..20 {
         for x in 0..20 {
             let (a, b) = (at(&whole, 100, x + 40, y + 30), at(&part, 20 + 2 * far, x + far, y + far));
-            assert!(a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1), "at ({x}, {y}): {a:?} and {b:?}");
+            assert!(alike(a, b, 1), "at ({x}, {y}): {a:?} and {b:?}");
         }
     }
 }

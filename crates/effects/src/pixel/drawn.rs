@@ -27,7 +27,10 @@ const PICK: f64 = 7.0;
 const PICKS: isize = 5;
 
 /// How far (points, as a softness) Colored Pencil compares a color with those around it.
-const SURROUNDINGS: f64 = 5.0;
+const SURROUNDINGS: f64 = 7.0;
+
+/// How far (points) the ends of the pencil strokes along an edge run out, each way.
+const STROKE_END: f64 = 1.8;
 
 /// The direction (document axes, y down) that Rough Pastels drags color in.
 const DRAG: Vec2 = Vec2::new(0.64, -0.768_374_908_459_1);
@@ -195,16 +198,58 @@ impl Art {
 
     /// `plane` softened by a Gaussian of `sigma` document units (three box passes per axis).
     fn soft(&self, plane: &[f32], sigma: f64) -> Plane {
+        self.boxed(plane, gauss_boxes(self.pixels(sigma)))
+    }
+
+    /// [`Self::soft`] over the pixels that `px` covers: nothing passes from one part of the object to
+    /// another across a gap, however narrow. The other pixels keep their values.
+    fn soft_apart(&self, px: &[[u8; 4]], plane: &[f32], sigma: f64) -> Plane {
         let boxes = gauss_boxes(self.pixels(sigma));
         let mut out = plane.to_vec();
         if boxes == [0; 3] {
             return out;
         }
+        let mut covers: Plane = px.iter().map(|p| if p[3] > 0 { 1.0 } else { 0.0 }).collect();
         let mut tmp = vec![0.0; out.len()];
         for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            match padding(boxes, len) {
-                Some(past) => soft_padded(&mut out, len, boxes, past),
-                None => soft_summed(&mut out, len, boxes),
+            let mut soften = soft_rows(boxes, len);
+            for (row, covers) in out.chunks_exact_mut(len).zip(covers.chunks_exact(len)) {
+                let mut rest = row;
+                for same in covers.chunk_by(|a, b| a == b) {
+                    let (run, after) = std::mem::take(&mut rest).split_at_mut(same.len());
+                    rest = after;
+                    if same[0] > 0.0 && same.len() > 1 {
+                        soften(run);
+                    }
+                }
+            }
+            transpose(&out, &mut tmp, len, other);
+            std::mem::swap(&mut out, &mut tmp);
+            transpose(&covers, &mut tmp, len, other);
+            std::mem::swap(&mut covers, &mut tmp);
+        }
+        out
+    }
+
+    /// The mean of `plane` over a square that reaches `half` document units each way.
+    fn mean(&self, plane: &[f32], half: f64) -> Plane {
+        self.boxed(plane, [0, 0, self.pixels(half).round() as usize])
+    }
+
+    /// `plane` after box passes of the radii `boxes` along both axes.
+    fn boxed(&self, plane: &[f32], boxes: [usize; 3]) -> Plane {
+        let mut out = plane.to_vec();
+        if boxes == [0; 3] {
+            return out;
+        }
+        let mut tmp = vec![0.0; out.len()];
+        let past: usize = boxes.iter().sum();
+        for (len, other) in [(self.w, self.h), (self.h, self.w)] {
+            let rows = out.chunks_exact_mut(len);
+            if past <= len {
+                rows.for_each(soft_padded(boxes, len, past));
+            } else {
+                rows.for_each(soft_summed(boxes, len));
             }
             transpose(&out, &mut tmp, len, other);
             std::mem::swap(&mut out, &mut tmp);
@@ -294,20 +339,29 @@ fn uncovered<'a>(px: &'a [[u8; 4]], place: &'a Place, space: &PixelSpace) -> imp
     (0..px.len()).filter(move |k| px[*k][3] == 0).map(move |k| (k, continued(k)))
 }
 
-/// How many pixels past each end of a row of `len` box passes of the radii `boxes` read, or `None`
-/// when that is more than the row holds: padding it would take longer than softening it.
-pub(super) fn padding(boxes: [usize; 3], len: usize) -> Option<usize> {
+/// Soften rows or runs up to `len` pixels long, reusing scratch space.
+fn soft_rows(boxes: [usize; 3], len: usize) -> impl FnMut(&mut [f32]) {
     let past: usize = boxes.iter().sum();
-    (past <= len).then_some(past)
+    let mut padded = (past <= len).then(|| soft_padded(boxes, len, past));
+    let mut summed = soft_summed(boxes, len.min(past.saturating_sub(1)));
+    move |row| {
+        if let Some(padded) = padded.as_mut().filter(|_| past <= row.len()) {
+            padded(row);
+        } else {
+            summed(row);
+        }
+    }
 }
 
-/// Soften the rows of `len` values of `plane` by box passes of the radii `boxes`, which read `past`
-/// pixels past their ends. Each row goes on there in its end pixels. The sums leave out the value of
-/// its first pixel, which keeps them short.
-pub(super) fn soft_padded(plane: &mut [f32], len: usize, boxes: [usize; 3], past: usize) {
-    let wide = len + 2 * past;
-    let (mut line, mut next) = (vec![0.0f32; wide], vec![0.0f32; wide]);
-    for row in plane.chunks_exact_mut(len) {
+/// Soften rows by extending their original ends before all three box passes.
+/// The sums leave out the first pixel's value to keep them short.
+pub(super) fn soft_padded(boxes: [usize; 3], len: usize, past: usize) -> impl FnMut(&mut [f32]) {
+    let capacity = len + 2 * past;
+    let (mut line, mut next) = (vec![0.0f32; capacity], vec![0.0f32; capacity]);
+    move |row| {
+        let len = row.len();
+        let wide = len + 2 * past;
+        let (mut line, mut next) = (&mut line[..wide], &mut next[..wide]);
         let (first, last) = (row[0], row[len - 1]);
         line[..past].fill(0.0);
         for (l, v) in line[past..].iter_mut().zip(row.iter()) {
@@ -315,7 +369,7 @@ pub(super) fn soft_padded(plane: &mut [f32], len: usize, boxes: [usize; 3], past
         }
         line[past + len..].fill(last - first);
         for r in boxes {
-            box_plane(&line, &mut next, wide, r);
+            box_plane(line, next, wide, r);
             std::mem::swap(&mut line, &mut next);
         }
         for (v, l) in row.iter_mut().zip(&line[past..]) {
@@ -327,14 +381,15 @@ pub(super) fn soft_padded(plane: &mut [f32], len: usize, boxes: [usize; 3], past
 /// What [`soft_padded`] does, in a time that doesn't depend on the radii: a box pass is a difference
 /// of two running sums, so three passes are one of eight running sums of running sums of running
 /// sums. Past the ends of a row, where its values stay the same, those are polynomials.
-pub(super) fn soft_summed(plane: &mut [f32], len: usize, boxes: [usize; 3]) {
+pub(super) fn soft_summed(boxes: [usize; 3], len: usize) -> impl FnMut(&mut [f32]) {
     // Where the eight sums are read, from a pixel's column, and whether they are added.
     let [a, b, c] = boxes.map(|r| [(r as i64 + 1, 1.0), (-(r as i64), -1.0)]);
     let ends = a.into_iter().flat_map(|(a, s)| b.map(|(b, t)| (a + b, s * t))).flat_map(|(a, s)| c.map(|(c, t)| (a + c, s * t)));
     let ends: Vec<(i64, f64)> = ends.collect();
     let share = 1.0 / boxes.iter().map(|r| (2 * r + 1) as f64).product::<f64>();
     let mut sums = Vec::with_capacity(len);
-    for row in plane.chunks_exact_mut(len) {
+    move |row| {
+        let len = row.len();
         let (first, last) = (row[0], f64::from(row[len - 1] - row[0]));
         // The sums, up to but not including each column, of the row's values less its first, of
         // those sums, and of the sums of those.
@@ -365,9 +420,9 @@ pub(super) fn soft_summed(plane: &mut [f32], len: usize, boxes: [usize; 3]) {
 
 /// Colored Pencil: the object in crossed pencil lines on gray paper. The lines along each diagonal
 /// drag its colors, so marks narrower than they are long break up into hatching. They cover its
-/// busy areas, with some strokes left out, and the dark side of its edges, over a band that widens
-/// with `width` (1..24); its flat areas stay paper, `paper` (0..50) from black to white. `pressure`
-/// (0..15) is how much paper the lines hide.
+/// busy areas and the dark side of its edges, over a band that widens with `width` (1..24), and
+/// leave paper on colors that are lighter than those around them. Its flat areas stay paper, `paper`
+/// (0..50) from black to white. `pressure` (0..15) is how much paper the lines hide.
 pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, width: f64, pressure: f64, paper: f64) {
     if ![width, pressure, paper].iter().all(|v| v.is_finite()) {
         return;
@@ -378,74 +433,56 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     let paper = (paper.clamp(0.0, 50.0) / 50.0 * 255.0) as f32;
     let tone = art.grey();
     // A band narrower than a pixel is drawn a pixel wide and fainter.
-    let narrow = 4.5 + 0.7 * width;
+    let narrow = pencil_band(width);
     let band = narrow.max(art.place.px);
     let thin = (narrow / band) as f32;
     // Light pressure shows more of the paper along an edge than in a busy area, which the lines go
     // over again.
-    let along_edges = (pressure / 12.0).powi(3).min(1.0) as f32 * thin;
-    let over_busy = (pressure / 9.0).min(1.0) as f32 * thin;
-    // The lighter the pressure, the more of the strokes are only fainter instead of left out.
-    let faint = 0.2 + 1.2 * (1.0 - pressure / 12.0).max(0.0) as f32;
-    let around = art.soft(&tone, SURROUNDINGS);
+    let along_edges = (pressure / 12.0).powi(2).min(1.0) as f32 * thin;
+    let over_busy = 0.6 * (pressure / 8.0).powf(1.25).min(1.0) as f32 * thin;
+    // How much firmer than usual the pencil is pressed.
+    let firm = ((pressure - 8.0) / 4.0).clamp(0.0, 1.0) as f32;
+    // An object has an edge where it ends within its bounds. One that fills them, such as an image,
+    // goes on past them and gets no frame.
+    let mut beside = art.soft(&tone, 0.5);
+    for (k, _) in uncovered(px, &art.place, space).filter(|(_, continued)| continued.is_none()) {
+        beside[k] = 255.0;
+    }
     let len = w * h;
     // How much of the lines the paper shows through.
-    let mut bare = vec![0.0f32; len];
+    let mut bare = Plane::new();
     let mut drawn = [0, 1, 2].map(|_| vec![0.0f32; len]);
     let mut covered = vec![0.0f32; len];
     for (n, hatch) in HATCHES.into_iter().enumerate() {
-        let taps: Vec<(isize, isize)> = (-PICKS..=PICKS).map(|i| art.step(hatch * (PICK * i as f64 / PICKS as f64))).collect();
-        // The middle three of the colors along the line, by their tone.
-        let middle = taps.len() / 2;
-        let mut lines = [0, 1, 2].map(|_| vec![0.0f32; len]);
-        // Each is one number that sorts by its tone, then by its pixel.
-        let mut found = vec![0u64; taps.len()];
-        for k in 0..len {
-            for (f, by) in found.iter_mut().zip(&taps) {
-                let at = art.shifted(k % w, k / w, *by);
-                *f = u64::from(tone[at].max(0.0).to_bits()) << 32 | at as u64;
-            }
-            found.sort_unstable();
-            let found = [found[middle - 1], found[middle], found[middle + 1]].map(|f| f as u32 as usize);
-            for (line, color) in lines.iter_mut().zip(&art.color) {
-                line[k] = found.iter().map(|at| color[*at]).sum::<f32>() / 3.0;
-            }
-        }
+        let lines = pencil_lines(&art, &tone, hatch);
         let [r, g, b] = &lines;
         let own = art.map(|_, _, k| (r[k] + g[k] + b[k]) / 3.0);
-        // An object has an edge where it ends within its bounds. One that fills them, such as an
-        // image, goes on past them and gets no frame.
-        let mut beside = own.clone();
-        for (k, _) in uncovered(px, &art.place, space).filter(|(_, continued)| continued.is_none()) {
-            beside[k] = 255.0;
+        if n == 0 {
+            bare = pencil_gaps(&art, &own, &art.soft(&tone, SURROUNDINGS), width, firm);
         }
-        let lightest = lightest_along(&art, beside, hatch, band);
+        let lightest = lightest_along(&art, beside.clone(), hatch, band);
+        let edge = art.map(|_, _, k| ((lightest[k] - own[k] - 9.0) / (10.0 + 4.0 * firm)).clamp(0.0, 1.2));
+        // The ends of the strokes run out.
+        let ends = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|part| art.step(hatch * (STROKE_END * part)));
         // Fine marks that the lines leave out show how busy an area is. A mark that stands out by
         // itself doesn't count.
         let busy = art.map(|_, _, k| {
             let lost = (tone[k] - own[k]).abs();
-            if lost < 24.0 { lost.min(8.0) } else { 0.0 }
+            if lost < 20.0 { lost.min(8.0) } else { 0.0 }
         });
         let busy = art.soft(&busy, 4.5 + 0.35 * width);
         for k in 0..len {
-            let edge = ((lightest[k] - own[k] - 14.0) / 8.0).clamp(0.0, 1.0);
-            let fill = ((busy[k] - 1.0) / 1.7).clamp(0.0, 1.0);
-            if edge.max(fill) <= 0.0 {
+            let (x, y) = (k % w, k / w);
+            let edge = (ends.iter().map(|by| edge[art.shifted(x, y, *by)]).sum::<f32>() / 5.0).min(1.0);
+            let fill = ((busy[k] - 2.0) / 2.0).clamp(0.0, 1.0);
+            let share = (edge * along_edges).max(fill * over_busy);
+            if share <= 0.0 {
                 continue;
             }
             // Each line presses a little differently.
-            let q = art.place.at(k % w, k / w).to_vec2();
-            let (across, along) = (q.cross(hatch), q.dot(hatch));
-            let uneven = 1.0 + 0.6 * (value_noise(SALT_PENCIL + n as u64, across / 0.9, along / 40.0) as f32 - 0.5);
-            // Some strokes are left out, more of them over colors that are light or lighter than those
-            // around them.
-            let gap = value_noise(SALT_PENCIL + 2 + n as u64, across / 3.0, along / 16.0) as f32;
-            let light = 0.55 * own[k] / 255.0 + 0.5 * ((own[k] - around[k]) / 25.0).clamp(-1.0, 1.0);
-            let gap = fill * (0.5 + (gap + light - 1.08) / faint).clamp(0.0, 1.0);
-            if n == 0 {
-                bare[k] = 0.6 * gap;
-            }
-            let share = ((edge * along_edges * (1.0 - fill) + fill * over_busy * (1.0 - 0.9 * gap)) * uneven).clamp(0.0, 1.0);
+            let q = art.place.at(x, y).to_vec2();
+            let uneven = 1.0 + 0.7 * (value_noise(SALT_PENCIL + n as u64, q.cross(hatch) / 0.9, q.dot(hatch) / 40.0) as f32 - 0.5);
+            let share = (share * uneven).min(1.0);
             covered[k] += share;
             for (sum, line) in drawn.iter_mut().zip(&lines) {
                 sum[k] += share * line[k];
@@ -458,8 +495,48 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
             v + (paper - v) * bare[k]
         })
     });
-    art.sharpen(1.6);
+    art.sharpen(1.3);
     art.paint(px);
+}
+
+/// How wide (document units) the bands along edges are at pencil width `width` (1..24).
+fn pencil_band(width: f64) -> f64 {
+    2.5 + 1.15 * width
+}
+
+/// The colors that pencil lines along `hatch` pick up: at each pixel the mean of the middle three
+/// along the line, by their `tone`.
+fn pencil_lines(art: &Art, tone: &[f32], hatch: Vec2) -> [Plane; 3] {
+    let taps: Vec<(isize, isize)> = (-PICKS..=PICKS).map(|i| art.step(hatch * (PICK * i as f64 / PICKS as f64))).collect();
+    let middle = taps.len() / 2;
+    let mut lines = [0, 1, 2].map(|_| vec![0.0f32; tone.len()]);
+    // Each is one number that sorts by its tone, then by its pixel.
+    let mut found = vec![0u64; taps.len()];
+    for k in 0..tone.len() {
+        for (f, by) in found.iter_mut().zip(&taps) {
+            let at = art.shifted(k % art.w, k / art.w, *by);
+            *f = u64::from(tone[at].max(0.0).to_bits()) << 32 | at as u64;
+        }
+        found.sort_unstable();
+        let found = [found[middle - 1], found[middle], found[middle + 1]].map(|f| f as u32 as usize);
+        for (line, color) in lines.iter_mut().zip(&art.color) {
+            line[k] = found.iter().map(|at| color[*at]).sum::<f32>() / 3.0;
+        }
+    }
+    lines
+}
+
+/// How much paper (0..0.5) strokes along the first hatching leave: most where a line's tone `own` is
+/// lighter than the tones `around` it, in strokes that widen with `width`. A `firm` pencil (0..1)
+/// leaves less elsewhere.
+fn pencil_gaps(art: &Art, own: &[f32], around: &[f32], width: f64, firm: f32) -> Plane {
+    let wide = 1.8 + 0.25 * width;
+    art.map(|x, y, k| {
+        let q = art.place.at(x, y).to_vec2();
+        let stroke = value_noise(SALT_PENCIL + 2, q.cross(HATCHES[0]) / wide, q.dot(HATCHES[0]) / 14.0) as f32 - 0.5;
+        let light = ((own[k] - around[k]) / 25.0).clamp(-1.0, 1.0);
+        0.5 * ((1.1 - 0.4 * firm) * stroke + 1.1 * light - 0.2 * firm).clamp(0.0, 1.0)
+    })
 }
 
 /// The lightest value of `plane` within `reach` (document units) each way along `dir`.
@@ -489,7 +566,8 @@ fn grown_reach(far: f64) -> f64 {
 
 /// How far (document units) around a pixel Colored Pencil looks at pencil width `width` (1..24).
 fn pencil_far(width: f64) -> f64 {
-    PICK + (4.5 + 0.7 * width).max(3.0 * (4.5 + 0.35 * width)) + 2.0
+    // The lines over busy areas, and the ends of those along edges, whose lightest tone is softened.
+    PICK + (STROKE_END + pencil_band(width)).max(3.0 * (4.5 + 0.35 * width)) + 2.0
 }
 
 /// How widely (document units) Colored Pencil reads around a pixel at pencil width `width`.
@@ -559,7 +637,7 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     let (fold, lean) = film_folds(smoothness);
     // The change of tone (levels per point) from which an edge tilts the film as far as it goes.
     let steepest = (14.25 - 0.75 * detail.clamp(0.0, 15.0)) as f32;
-    let tone = art.soft(&art.grey(), FILM_SOFT);
+    let tone = art.soft_apart(px, &art.grey(), FILM_SOFT);
     // Pixel steps in the document's axes, per pixel and point: the film leans the same way in a
     // turned raster.
     let [a, b, c, d, ..] = art.place.to_rel.as_coeffs().map(|v| (v / (art.place.px * art.place.px)) as f32);
@@ -568,7 +646,12 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         if p[3] == 0 {
             continue;
         }
-        let slope = |ahead, behind| 0.5 * (tone[art.shifted(k % w, k / w, ahead)] - tone[art.shifted(k % w, k / w, behind)]);
+        // Beside a gap the tone goes on as it is here.
+        let near = |by| {
+            let other = art.shifted(k % w, k / w, by);
+            tone[if px[other][3] > 0 { other } else { k }]
+        };
+        let slope = |ahead, behind| 0.5 * (near(ahead) - near(behind));
         let (across, down) = (slope((1, 0), (-1, 0)), slope((0, 1), (0, -1)));
         let (x, y) = (a * across + c * down, b * across + d * down);
         let steep = x.hypot(y);
@@ -579,6 +662,7 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
             tilt[2][k] = share;
         }
     }
+    // One film lies over the whole object, so a fold goes on over the gaps between its parts.
     let [across, down, held] = tilt.map(|plane| art.soft(&plane, fold));
     // Where no edge tilts it, the film is one bulge over the object, with the light on its middle.
     let radius = (0.5 * space.size.x.min(space.size.y)).max(art.place.px);
@@ -674,9 +758,14 @@ const ASIDE: f64 = 4.2;
 /// How far back along a stroke, as a share of half its length, its middle color lies.
 const LAG: f64 = 0.36;
 
-/// The most pixels Rough Pastels adds past the edge of a raster narrower than that: enough for every
-/// stroke at ordinary resolutions.
+/// The most pixels Rough Pastels adds past the edge of a raster narrower than that, where whole
+/// strokes would take a sheet of more than [`PASTEL_SHEET`] pixels: enough for every stroke at
+/// ordinary resolutions.
 const PASTEL_PADDING: usize = 256;
+
+/// The largest sheet (pixels) that Rough Pastels pads to the length of its strokes: about what a
+/// picture of 2000 by 2000 pixels takes without any.
+const PASTEL_SHEET: usize = 1 << 22;
 
 /// Half the length (document units) of Rough Pastels' strokes at Stroke Length `length` (0..40).
 fn drag_length(length: f64) -> f64 {
@@ -723,14 +812,21 @@ pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     let beside = Vec2::new(-DRAG.y, DRAG.x) * RIDGE;
     let ridges = (0.055 * long * detail / RIDGE) as f32;
     let ahead = DRAG * ((1.0 - LAG) * long) - Vec2::new(-DRAG.y, DRAG.x) * ASIDE;
-    let far = w.max(h).max(PASTEL_PADDING);
-    let (stroke, next) = (art.step_within(ahead, far), art.step_within(ahead + beside, far));
-    // Pad the sheet out to the stroke starts, even when they lie beyond a raster edge.
-    let past = |a: isize, b: isize, side: usize| {
-        let most = side.max(PASTEL_PADDING);
-        (a.min(b).min(0).unsigned_abs().min(most), a.max(b).max(0).unsigned_abs().min(most))
+    // Pad the sheet out to the stroke starts, even when they lie beyond a raster edge. Where that
+    // takes too large a sheet, the strokes that start past the padding start at its edge.
+    let starts = |far: usize, most: usize| {
+        let (stroke, next) = (art.step_within(ahead, far), art.step_within(ahead + beside, far));
+        let past = |a: isize, b: isize, side: usize| {
+            let most = side.max(most);
+            (a.min(b).min(0).unsigned_abs().min(most), a.max(b).max(0).unsigned_abs().min(most))
+        };
+        (stroke, next, past(stroke.0, next.0, w), past(stroke.1, next.1, h))
     };
-    let ((left, right), (up, down)) = (past(stroke.0, next.0, w), past(stroke.1, next.1, h));
+    let whole = starts(PASTEL_SHEET, PASTEL_SHEET);
+    let ((left, right), (up, down)) = (whole.2, whole.3);
+    let fits = (left + w + right).saturating_mul(up + h + down) <= PASTEL_SHEET;
+    let far = if fits { PASTEL_SHEET } else { w.max(h).max(PASTEL_PADDING) };
+    let (stroke, next, (left, right), (up, down)) = if fits { whole } else { starts(far, PASTEL_PADDING) };
     let sheet = Sheet { w: left + w + right, h: up + h + down };
     let back: Vec<(isize, isize)> = halvings(long, art.place.px, far).map(|part| art.step_within(DRAG * -part, far)).collect();
     art.color = [0, 1, 2].map(|c| {
@@ -783,47 +879,47 @@ impl Sheet {
     }
 }
 
-/// The width (points) of the window whose median tone Underpainting paints with.
-const FORGET: f64 = 11.0;
+/// The width (points) of the window in which Underpainting finds the plain tone it paints with, and
+/// the share of the tones there that are darker: a little less than half, since paint gathers in the
+/// darks.
+const FORGET: f64 = 15.0;
+const DARKER: f64 = 0.45;
 
 /// How softly (points) Underpainting lays in hues, whatever its brush.
 const HUE_SOFT: f64 = 4.0;
 
-/// The softness (document units) of Underpainting's tones and of the band along their edges that
-/// shows the surface, at Brush Size `size` (0..40).
-fn brush_softness(size: f64) -> (f64, f64) {
-    let size = size.clamp(0.0, 40.0);
-    (3.2 + 0.15 * size, 4.0 + 0.3 * size)
+/// How far (levels) a softened tone has to be from the plain one for Underpainting's brush to cover
+/// it as far as it does.
+const LAID_ON: f32 = 22.0;
+
+/// How far (document units) Underpainting's brush reaches each way at Brush Size `size` (0..40).
+fn brush_half(size: f64) -> f64 {
+    8.6 + 0.57 * size.clamp(0.0, 40.0)
 }
 
 /// How far (document units) Underpainting reads around a pixel at Brush Size `size`.
 pub(super) fn underpainting_reach(size: f64) -> f64 {
-    let (brush, band) = brush_softness(size);
-    // The band softens how the softened tones change.
-    0.5 * FORGET + (3.0 * (brush + band)).max(3.0 * HUE_SOFT) + 3.0
+    0.5 * FORGET + brush_half(size).max(3.0 * HUE_SOFT) + 3.0
 }
 
 /// Underpainting: the object laid in with a brush as wide as `brush_size` (0..40) says, which
 /// leaves out narrow marks and softens its edges. It works on tones (a color's largest channel) and
 /// lays the hues in apart from them, so a narrow mark as light as its ground only runs into it. The
-/// `surface` shows where one tone runs into another, as
-/// strongly as `texture_coverage` (0..40) and its relief say, and not in flat areas. Coverage is
-/// kept.
+/// `surface` shows within the brush's reach of an edge between two tones, as strongly as
+/// `texture_coverage` (0..40) and its relief say, and not in flat areas. Coverage is kept.
 pub(super) fn underpainting(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, brush_size: f64, texture_coverage: f64, surface: &Surface) {
     if ![brush_size, texture_coverage].iter().all(|v| v.is_finite()) || !surface.usable() {
         return;
     }
     // Only what the object covers counts, so a thin line keeps its color.
     let (Some(mut art), Some(sheet)) = (Art::new(px, w, h, space), Canvas::new(px, w, h, space)) else { return };
-    let (brush, band) = brush_softness(brush_size);
+    let brush = brush_half(brush_size);
     let cover = art.map(|_, _, k| f32::from(px[k][3]) / 255.0);
-    let softened = |plane: &dyn Fn(usize) -> f32, weights: &[f32], whole: &[f32], sigma: f64| {
-        let sum = art.soft(&art.map(|_, _, k| plane(k) * weights[k]), sigma);
-        art.map(|_, _, k| if cover[k] > 0.0 { sum[k] / whole[k].max(1e-6) } else { plane(k) })
-    };
     let own = sheet.tone();
-    let plain: Plane = sheet.rank(&own, (FORGET, FORGET), 0.5).into_iter().map(f32::from).collect();
-    let soft = softened(&|k| plain[k], &cover, &art.soft(&cover, brush), brush);
+    let plain: Plane = sheet.rank(&own, (FORGET, FORGET), DARKER).into_iter().map(f32::from).collect();
+    let (sum, whole) = (art.mean(&art.map(|_, _, k| plain[k] * cover[k]), brush), art.mean(&cover, brush));
+    // The box passes can leave a small residue outside the object.
+    let soft = art.map(|_, _, k| if cover[k] > 0.0 && whole[k] > 0.0 { sum[k] / whole[k] } else { plain[k] });
     // A mark far from the median tone leaves little of its hue: black none, a red one on white most.
     let hue_weights = art.map(|_, _, k| {
         let (tone, usual) = (f32::from(own[k]).max(1.0), plain[k].max(1.0));
@@ -832,22 +928,18 @@ pub(super) fn underpainting(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     let hue_total = art.soft(&hue_weights, HUE_SOFT);
     let hues = [0, 1, 2].map(|c| {
         let hue = |k: usize| if own[k] == 0 { 1.0 } else { f32::from(sheet.colour[c][k]) / f32::from(own[k]) };
-        softened(&hue, &hue_weights, &hue_total, HUE_SOFT)
+        let sum = art.soft(&art.map(|_, _, k| hue(k) * hue_weights[k]), HUE_SOFT);
+        art.map(|_, _, k| if cover[k] > 0.0 && hue_total[k] > 0.0 { sum[k] / hue_total[k] } else { hue(k) })
     });
-    // How fast the tones change, between pixels that the object covers.
-    let change = |x: usize, y: usize, k: usize, ahead: (isize, isize), behind: (isize, isize)| {
-        let at = |by| {
-            let other = art.shifted(x, y, by);
-            soft[if cover[other] > 0.0 { other } else { k }]
-        };
-        at(ahead) - at(behind)
-    };
-    let steep = art.map(|x, y, k| if cover[k] > 0.0 { change(x, y, k, (1, 0), (-1, 0)).hypot(change(x, y, k, (0, 1), (0, -1))) } else { 0.0 });
-    let steep = art.soft(&steep, band);
-    let per_tone = (2.5 * band / (2.0 * art.place.px)) as f32;
-    let strength = (0.36 * (texture_coverage.clamp(0.0, 40.0) / 16.0).powf(0.42) * (surface.relief.clamp(0.0, 50.0) / 4.0).sqrt()) as f32;
+    let strength = (52.0 * (texture_coverage.clamp(0.0, 40.0) / 16.0).powf(0.42) * (surface.relief.clamp(0.0, 50.0) / 4.0).powf(0.7)) as f32;
     let shades = surface.shades(&art.place);
-    let tones = art.map(|_, _, k| (0.8 * soft[k] + 0.2 * plain[k] + shades[k] * strength * (steep[k] * per_tone).min(255.0)).clamp(0.0, 255.0));
+    // The brush lays on the softened tones, with the light on the surface, where they differ from the
+    // plain ones. A fifth of the plain tone always shows, so that shapes keep a faint outline.
+    let tones = art.map(|_, _, k| {
+        let laid = (soft[k] + shades[k] * strength).clamp(0.0, 255.0);
+        let share = 0.8 * ((soft[k] - plain[k]).abs() / LAID_ON).min(1.0);
+        plain[k] + (laid - plain[k]) * share
+    });
     art.color = [0, 1, 2].map(|c| {
         art.map(|_, _, k| {
             // Hues that run together stay as light as the tone.
@@ -856,4 +948,26 @@ pub(super) fn underpainting(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
         })
     });
     art.paint(px);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests_paint::space;
+    use super::*;
+
+    #[test]
+    fn covered_runs_soften_like_rows_with_the_same_ends() {
+        let plane = [20.0, 220.0, 80.0, 60.0, 120.0, 40.0, 100.0, 80.0, 255.0];
+        let mut px = [[255; 4]; 9];
+        let art = Art::new(&px, 9, 1, &space(9, 1)).unwrap();
+        let run = Art::new(&px[..8], 8, 1, &space(8, 1)).unwrap();
+        for sigma in [1.7, 4.0] {
+            px[8][3] = 255;
+            assert_eq!(art.soft_apart(&px, &plane, sigma), art.soft(&plane, sigma));
+            px[8][3] = 0;
+            let softened = art.soft_apart(&px, &plane, sigma);
+            assert_eq!(&softened[..8], run.soft(&plane[..8], sigma));
+            assert_eq!(softened[8], plane[8]);
+        }
+    }
 }

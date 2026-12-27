@@ -441,7 +441,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.coloredPencil",
             "Colored Pencil…",
             ARTISTIC,
-            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide: in busy areas all but the strokes left out from 9 up, along edges all from 12 up), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide: most of it from 8 up in busy areas, all of it from 12 up along edges), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper, which also shows on colors lighter than those around them. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"pencilWidth": 4.0, "strokePressure": 8.0, "paperBrightness": 25.0}),
         ),
         r(
@@ -540,7 +540,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.underpainting",
             "Underpainting…",
             ARTISTIC,
-            "{brushSize: 0..40 (6; a wider brush, which leaves out more detail), textureCoverage: 0..40 (16; more of the surface shows), texture: \"brick\"|\"burlap\"|\"canvas\"|\"sandstone\" (\"canvas\"; surfaces made in code), scaling: % 50..200 (100), relief: 0..50 (4), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\"), invert: bool (false; turns the surface's heights over)} lays the object in with a broad, soft brush that leaves out thin marks, over a textured ground that shows where one tone runs into another and not in flat areas or between hues as light as each other, keeping its coverage. Slider ranges follow the documented controls; numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults. Original visual approximation.",
+            "{brushSize: 0..40 (6; a wider brush, which leaves out more detail), textureCoverage: 0..40 (16; more of the surface shows), texture: \"brick\"|\"burlap\"|\"canvas\"|\"sandstone\" (\"canvas\"; surfaces made in code), scaling: % 50..200 (100), relief: 0..50 (4), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\"), invert: bool (false; turns the surface's heights over)} lays the object in with a broad, soft brush that leaves out thin marks, over a textured ground that shows within the brush's reach of an edge between two tones and not in flat areas or between hues as light as each other, keeping its coverage. Slider ranges follow the documented controls; numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults. Original visual approximation.",
             json!({
                 "brushSize": 6.0,
                 "textureCoverage": 16.0,

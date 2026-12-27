@@ -866,8 +866,8 @@ impl PixelFx {
     /// Glowing Edges' lines read a further pixel in part, and Glass and Ocean Ripple take the pixel
     /// that holds a point, whose center lies up to half a pixel farther each way. Glowing Edges and
     /// Diffuse Glow work on tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]).
-    /// Plastic Wrap and Underpainting compare a pixel's neighbors, and Plastic Wrap gives an uncovered
-    /// one the color of the covered or less faint ones beside it.
+    /// Plastic Wrap compares a pixel's neighbors, and gives an uncovered one the color of the covered
+    /// or less faint ones beside it. Underpainting rounds its brush to whole pixels.
     pub fn pixels_around(&self) -> f64 {
         match *self {
             PixelFx::PlasticWrap { highlight, .. } if highlight > 0.0 => 3.0,
