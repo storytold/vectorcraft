@@ -3777,6 +3777,7 @@ fn an_svg_without_readable_variable_data_opens_its_art() {
     let (o, warnings) = svg_opened(&untraited, "untraited.svg");
     assert!(warnings.contains(&json!("variables that aren't text were left out: Unknown (1)")), "{warnings:?}");
     assert!(o.doc().unwrap().doc.variables.variables.is_empty());
+    assert_eq!(o.doc().unwrap().import_losses, ["variables that aren't text were left out: Unknown (1)"], "a save over the file asks");
     // The values of the other kinds aren't read, so one that Load Variable Library would refuse
     // leaves the text variables and their values as they open.
     let (o, warnings) = svg_opened(&relative, "relative.svg");
@@ -3788,6 +3789,8 @@ fn an_svg_without_readable_variable_data_opens_its_art() {
     let (o, warnings) = svg_opened(&growing, "broken.svg");
     let why = "entities expand to more than";
     assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("variable data wasn't read") && w.contains(why))), "{warnings:?}");
+    let [loss] = o.doc().unwrap().import_losses.as_slice() else { panic!("{warnings:?}") };
+    assert!(loss.contains(why), "{loss}");
     let d = &o.doc().unwrap().doc;
     assert!(d.variables.variables.is_empty());
     assert_eq!(vectorcraft_testkit::svg_shapes(&vectorcraft_svg::export(d, &Default::default())), 1, "the art opens");

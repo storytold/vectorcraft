@@ -74,6 +74,27 @@ fn every_level_opens_only_with_a_password() {
     }
 }
 
+/// The reader holds a shared file itself for as long as the PDF is in use, with either password. A
+/// file that doesn't open is not held.
+#[test]
+fn a_shared_file_opens_without_a_copy_of_it() {
+    use std::sync::Arc;
+    let bytes = Arc::new(protected(Compatibility::Pdf17, security("open sesame", "owner"), false));
+    for password in ["open sesame", "owner"] {
+        let opened = open_shared_pdf(&bytes, Some(password)).unwrap();
+        assert!(Arc::strong_count(&bytes) > 1, "{password}: the reader holds the file itself");
+        assert_eq!(opened.info(), info(&bytes, Some(password)).unwrap(), "{password}: the pages of a copied file");
+        let options = ImportOptions { password: Some(password.into()), ..Default::default() };
+        let read = import_opened(&bytes, &opened, &options).unwrap().document;
+        assert_eq!(read.layers[0].children().unwrap().len(), 1, "{password}: the art decrypts");
+        drop(opened);
+        assert_eq!(Arc::strong_count(&bytes), 1, "{password}: the file is let go with the PDF");
+    }
+    assert_eq!(open_shared_pdf(&bytes, None).map(|_| ()).unwrap_err(), PdfError::NeedsPassword);
+    assert_eq!(open_shared_pdf(&bytes, Some("guess")).map(|_| ()).unwrap_err(), PdfError::WrongPassword);
+    assert_eq!(Arc::strong_count(&bytes), 1, "a file that doesn't open is not held");
+}
+
 #[test]
 fn strings_and_streams_are_encrypted() {
     let mut sec = security("pw", "");

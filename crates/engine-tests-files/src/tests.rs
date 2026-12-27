@@ -1,7 +1,7 @@
 use vectorcraft_engine_test_support::{
     clip, history, key_guide, not_a_number, not_a_switch, not_refused, rect, select_with_a_step_to_redo, selected_guides,
 };
-pub(crate) use vectorcraft_engine_test_support::{in_own_process, unapply_typing};
+pub(crate) use vectorcraft_engine_test_support::{in_own_process, stop_font_search_clock, unapply_typing};
 
 mod ai_open_path;
 mod ai_perspective;
@@ -23,6 +23,7 @@ pub(super) mod dcs;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod docx_alternate;
 mod docx_backgrounds;
 mod docx_fields;
 mod docx_headers;
@@ -69,7 +70,9 @@ mod pdffidelity;
 mod pdfmarks;
 mod pdfpresets;
 mod pdfraster;
+mod piece_attributes;
 mod place;
+mod placed_brushes;
 mod placed_connectors;
 mod placed_document;
 mod print;
@@ -93,11 +96,13 @@ mod textedit;
 pub(super) mod textimport;
 mod trap;
 mod trap_groups;
+mod type_menu_enabled;
 mod type_paste;
 mod typearea;
 pub(super) mod typeclip;
 mod typeglyphbounds;
 mod typepath;
+mod typepathfinder;
 mod typescale;
 mod typeundo;
 mod unresolved_fonts;

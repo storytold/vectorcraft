@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeKind, SliceKind};
 
+use super::markup::{self, RAW_ELEMENTS};
 use super::{Cell, WebSettings, hex};
 use crate::cmd::fileio::imagemap::attr;
 use crate::cmd::fileio::{self, FileNameParts, fold, render_file_name, safe_file_name};
@@ -307,7 +308,7 @@ impl OutputSettings {
     }
 
     /// Refuse a cell's own HTML with characters the page's encoding has no byte for in a script, a style sheet or another
-    /// of the [`RAW_ELEMENTS`], where a numeric reference does not stand for its character.
+    /// of the [`RAW_ELEMENTS`], where a numeric reference does not stand for its character. A comment shows nothing.
     pub(super) fn check_html(&self, html: &str) -> Result<(), String> {
         if self.encoding == PageEncoding::Utf8 {
             return Ok(());
@@ -316,9 +317,9 @@ impl OutputSettings {
             Some(c) => Err(format!("a slice's {name} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8")),
             None => Ok(()),
         };
-        let html = html.to_ascii_lowercase();
-        // How many of each element may be open. Where a tag stands (a comment, an attribute, a text field) is not looked
-        // at: one that is none is taken for one, so that none is missed.
+        let html = markup::without_comments(&html.to_ascii_lowercase());
+        // How many of each element may be open. Where else a tag stands (an attribute, a text field) is not looked at:
+        // one that is none is taken for one, so that none is missed.
         let mut open = [0usize; RAW_ELEMENTS.len()];
         // A `<!--` in a script, after which `<script` and `</script` come in pairs.
         let mut escaped = false;
@@ -334,7 +335,7 @@ impl OutputSettings {
             }
             if !end && let Some(i) = raw {
                 // References in the attributes stand for their characters, when the tag's end is sure.
-                refuse(name, after_attributes(&tag[name.len()..]).unwrap_or(tag))?;
+                refuse(name, markup::attributes(&tag[name.len()..]).map_or(tag, |attributes| attributes.rest))?;
                 if open[i] == 0 || (escaped && name == "script") {
                     open[i] += 1;
                 }
@@ -348,41 +349,6 @@ impl OutputSettings {
     fn quotes(&self) -> bool {
         self.xhtml || self.always_quote
     }
-}
-
-/// The elements whose text a browser takes as it is written: a numeric reference in them stands for no character. Scripts
-/// come first ([`OutputSettings::check_html`]).
-const RAW_ELEMENTS: [&str; 6] = ["script", "style", "xmp", "iframe", "noembed", "noframes"];
-
-/// What follows the tag whose attributes `html` starts with, when it ends in `html`. A `>` in a quoted value does not end
-/// the tag.
-fn after_attributes(html: &str) -> Option<&str> {
-    enum At {
-        /// Between attributes. A `=` here starts a name.
-        Between,
-        /// In a name or after it.
-        Name,
-        /// After the `=` of a name.
-        Value,
-        Unquoted,
-        Quoted(char),
-    }
-    let mut state = At::Between;
-    for (at, c) in html.char_indices() {
-        state = match (state, c) {
-            (At::Quoted(quote), c) if c == quote => At::Between,
-            (At::Quoted(quote), _) => At::Quoted(quote),
-            (_, '>') => return Some(&html[at + 1..]),
-            (At::Value, '"' | '\'') => At::Quoted(c),
-            (At::Unquoted, c) if c.is_ascii_whitespace() => At::Between,
-            (At::Between | At::Name, '/') => At::Between,
-            (At::Name, '=') => At::Value,
-            (state, c) if c.is_ascii_whitespace() => state,
-            (At::Value | At::Unquoted, _) => At::Unquoted,
-            (At::Between | At::Name, _) => At::Name,
-        };
-    }
-    None
 }
 
 /// Whether `s` is a URL rather than a path of this computer. A single letter before the colon is a drive.
@@ -854,13 +820,13 @@ struct Placed {
 
 impl Page<'_> {
     /// The page placing the image or the slices of `doc` (absolutely positioned, so overlapping slices stack as laid
-    /// out), or showing the image as its background.
-    pub(super) fn bytes(&self, doc: &Document, s: &WebSettings) -> Vec<u8> {
+    /// out), or showing the image as its background. `warnings` gets what the page could not write as the settings say.
+    pub(super) fn bytes(&self, doc: &Document, s: &WebSettings, warnings: &mut Vec<String>) -> Vec<u8> {
         let o = &s.output_settings;
         let mut html = Html { o, out: String::new(), depth: 0 };
         let tiled = o.page_view == PageView::Background;
         let cells: Vec<Placed> =
-            if tiled { vec![] } else { self.placed.iter().enumerate().map(|(i, c)| self.cell(&html, doc, s, i + 1, c)).collect() };
+            if tiled { vec![] } else { self.placed.iter().enumerate().map(|(i, c)| self.cell(&html, doc, s, i + 1, c, warnings)).collect() };
         // XML is read as UTF-8 unless its first line names another encoding.
         if o.xhtml && o.encoding != PageEncoding::Utf8 {
             html.line(&format!("<?xml version=\"1.0\" encoding=\"{}\"?>", o.encoding.charset()));
@@ -956,7 +922,15 @@ impl Page<'_> {
     }
 
     /// The `number`th cell: the image, linked when its slice has a URL, or the text of a slice without one.
-    fn cell(&self, html: &Html<'_>, doc: &Document, s: &WebSettings, number: usize, (cell, image): &(Option<&Cell<'_>>, Option<String>)) -> Placed {
+    fn cell(
+        &self,
+        html: &Html<'_>,
+        doc: &Document,
+        s: &WebSettings,
+        number: usize,
+        (cell, image): &(Option<&Cell<'_>>, Option<String>),
+        warnings: &mut Vec<String>,
+    ) -> Placed {
         let (w, h) = self.size;
         let [x0, y0, x1, y1] = cell.map_or([0, 0, w, h], |c| c.px);
         let (cw, ch) = (x1 - x0, y1 - y0);
@@ -996,7 +970,7 @@ impl Page<'_> {
             _ => "flex-start",
         };
         let _ = write!(css, " display: flex; justify-content: {justify}; align-items: {align};");
-        // No Image: the cell's text as it is (HTML allowed); HTML Text: the type's text.
+        // No Image: the cell's text as it is (HTML allowed), as XML in XHTML; HTML Text: the type's text.
         let content = match o.kind {
             SliceKind::HtmlText => {
                 let text = cell.and_then(|c| c.area.id).and_then(|i| doc.node(i)).and_then(|n| match &n.kind {
@@ -1006,6 +980,14 @@ impl Page<'_> {
                 let lines: Vec<String> = text.unwrap_or_default().split(['\n', '\r', '\u{2029}']).map(attr).collect();
                 lines.join(&html.tag("br", &[], true))
             }
+            _ if s.output_settings.xhtml => match markup::xhtml(&o.text) {
+                Ok(text) => text,
+                Err(reason) => {
+                    let slice = cell.map(|c| doc.slice_name(c.area)).unwrap_or_default();
+                    warnings.push(format!("the HTML of slice `{slice}` could not be written as XHTML and was kept as it is: {reason}"));
+                    o.text
+                }
+            },
             _ => o.text,
         };
         Placed { name, css, tag: "div", attributes: vec![], content }

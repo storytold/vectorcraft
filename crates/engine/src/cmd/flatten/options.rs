@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_flatten::{
-    Applied, Plan, Targets, apply, apply_with_repeat_placement, can_hold_group_effects, group_clip_layers, group_flattened_layers,
-    needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
+    Applied, Plan, Targets, apply, apply_with_repeat_placement, can_hold_group_effects, flattened_clip_layers, group_clip_layers,
+    group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
@@ -61,7 +61,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
-    let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
+    o.target_clip_layers = clip_layers;
+    let clip_layers = flattened_clip_layers(&src, &o.target_clip_layers, &named, &o)?;
     let mut roots = named.clone();
     if !clip_layers.is_empty() {
         let groups;

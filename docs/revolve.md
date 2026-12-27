@@ -119,6 +119,7 @@ with the standard command.
 - Curves use sixteen samples per segment, and as few as four when a surface would otherwise pass its limits. Surfaces are limited to 16,384 profile points and 163,840 faces, the members of a group together. A straight segment takes one point, a curve takes at least four, and each contour takes one. Smooth shaded side quads become two triangles and share the face limit. A continuous cap retains its original radial mesh cost within this limit, and each region of a cut side counts as one face. Projected ring curves have a 0.001-point fitting tolerance and a shared 32,768-curve limit.
 - Axis, bounds and ordinary selection handles continue to refer to the editable 2D source profile.
 - Extrude & Bevel, Inflate and Rotate are described in [three-d.md](three-d.md). Ray-traced rendering remains outstanding. The open #13072 material catalogue PR adds optional AmbientCG materials to the existing document and local libraries.
+- Classic Map Art takes a symbol on each part of the profile between corner anchors, and on the two cut faces of a partial sweep with Cap on. See [Map Art](three-d.md#map-art).
 - Classic Map Art now uses practical offset and scale slider ranges (#13213) and displays the complete symbol using its actual bounds in the unrotated flat preview (#12873). When the map is rotated, the flat preview shows the transform box. The original #12770 report remains open for verification of the remaining live-preview, Appearance reopening and surface-artifact concerns.
 
 ## Architecture

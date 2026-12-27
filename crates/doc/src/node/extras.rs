@@ -68,16 +68,16 @@ pub struct ShapeSource {
     pub stroke: bool,
 }
 
-/// How the images that Transform effects place are counted for an object in evaluated art
-/// ([`NodeExtras::image_marks`]).
+/// How the images that Transform effects place are counted and blended for an object in evaluated
+/// art ([`NodeExtras::image_marks`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageMarks {
     /// How often the placed images around the object draw it: at least 1.
     pub draws: usize,
     /// How many placed images the object is in.
     pub images: usize,
-    /// How many of [`Self::images`] are around the symbol instance that the object is in the art of
-    /// ([`crate::symbol_overrides::dynamic_art`]).
+    /// How many of [`Self::images`] are around the symbol instance, the placed document or the type with an
+    /// inline graphic that shows the art the object is in ([`crate::symbol_overrides::count_images_around`]).
     pub symbol_images: usize,
     /// The indices, in order, of the Transform effects of the object that move the art a later
     /// Rasterize effect makes its image of, not the image of an earlier one.
@@ -85,11 +85,17 @@ pub struct ImageMarks {
     /// No image that a fill's or stroke's own Rasterize effect makes is moved: the Transform effects
     /// after it move the art the image is made of.
     pub items_stay: bool,
+    /// The raster effects of the object are those of its one stroke: Feather, Inner Glow and Rasterize
+    /// with Create Clipping Mask cut to the outline of what the stroke paints, not to the path.
+    pub cuts_to_stroke: bool,
+    /// The blend mode that the pixels of the object's raster effects are drawn with: that of the fill
+    /// or stroke the object is made of. Its shadows and glows are drawn with their own.
+    pub blend: vectorcraft_color::BlendMode,
 }
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false }
+        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false, blend: Default::default() }
     }
 }
 
@@ -171,10 +177,16 @@ pub struct NodeExtras {
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
     /// children leave it unset, so a series named "Legend" or "Axes" is not mistaken for them.
     pub series_index: Option<u32>,
+    /// This group holds a graph's generated axes.
+    pub graph_axes: bool,
     /// This object is a generated copy of a graph column or marker design.
     pub graph_design_art: bool,
-    /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
-    /// the placed gradients in it with the outlines.
+    /// A generated Filled Lines band (`Some(true)`) or another path in its series (`Some(false)`).
+    pub filled_line: Option<bool>,
+    /// Marks glyph outlines of type. Transform also marks copies of the outlines.
+    /// Reshaping uses the group bounds for its gradients. It uses separate bounds when
+    /// the group has gradient-bearing children and each is marked or holds type copies.
+    /// Inline graphics are excluded.
     pub type_outlines: bool,
     /// Child indices of the appearance rows under the characters in temporary raster effect art.
     /// The range starts after any painted type frame. Documents do not save it.
@@ -434,7 +446,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     auto_layer_name: None,
     graph: None,
     series_index: None,
+    graph_axes: false,
     graph_design_art: false,
+    filled_line: None,
     type_outlines: false,
     type_rows_below: 0..0,
     inline_art: false,

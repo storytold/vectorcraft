@@ -5,7 +5,9 @@ use serde_json::json;
 use vectorcraft_doc::NodeKind;
 
 use super::docx_notes::{FOOTNOTES, UNFOUND, note, notes_part, reference};
-use super::docx_pictures::{ART, BLUE, BOXES, RED, TRANSITIONAL, boxed, images, inline, main_part, paragraph, place, run, session, symbol, words};
+use super::docx_pictures::{
+    ART, BLUE, BOXES, RED, TRANSITIONAL, alternate, boxed, images, inline, main_part, paragraph, place, run, session, symbol, words,
+};
 use super::links::png;
 use crate::*;
 
@@ -319,4 +321,15 @@ fn section_properties_outside_the_main_text_name_no_headers() {
     let (h1, h2) = (notes_part("hdr", &again), notes_part("hdr", &paragraph(&words("Never"))));
     let docx = package(&body, &rels, &[("word/h1.xml", h1.as_bytes()), ("word/_rels/h1.xml.rels", rels.as_bytes()), ("word/h2.xml", h2.as_bytes())]);
     assert_eq!(placed(&docx), ("Inside\n\nText\nInside\nHead".to_string(), vec![BOXES.to_string(), HEADERS.to_string()]));
+}
+
+/// A section that ends in a form of the document's text has its headers when that form is the one taken,
+/// and so does one whose reference is in the form taken of its properties.
+#[test]
+fn a_section_that_ends_in_the_form_taken_has_its_headers() {
+    let [head, never] = ["h1", "h2"].map(|id| refers("header", "default", id));
+    for one in [alternate(&section(&head, "One"), &section(&never, "No")), section(&alternate(&head, &never), "One")] {
+        let docx = document(&[one, paragraph(&words("Two"))].concat(), "", &[("h1", "Head"), ("h2", "Never")]);
+        assert_eq!(placed(&docx), ("One\nTwo\nHead".to_string(), vec![HEADERS.to_string()]));
+    }
 }

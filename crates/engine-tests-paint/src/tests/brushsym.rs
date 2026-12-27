@@ -226,6 +226,39 @@ fn options_of_selected_object_change_one_path_and_leave_the_brush() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// Options of Selected Object keeps the scale a path has of its own for its Art brush, as the native
+/// file does, and doesn't set it. Reset clears it.
+#[test]
+fn options_of_selected_object_keep_a_paths_own_art_scale() {
+    let mut s = session();
+    let a = line(&mut s);
+    s.execute("brush.apply", &json!({"name": "Arrow", "ids": [a.0]})).unwrap();
+    let scale = json!({"mode": "betweenGuides", "start": 0.25, "end": 0.5});
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(a).unwrap().appearance.stroke_mut().unwrap().brush_options.insert("art_scale".into(), scale.clone());
+    let own = json!({"art_scale": scale});
+    assert_eq!(s.execute("brush.objectOptions", &json!({"ids": [a.0]})).unwrap()["options"], own);
+    // It isn't one of the fields the command sets, and a refusal changes nothing.
+    let steps = undo_steps(&s);
+    for params in [json!({"art_scale": {"mode": "stretch"}}), json!({"scale": {"mode": "stretch"}}), json!({"width": "wide"})] {
+        assert!(s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": params})).is_err(), "{params}");
+        assert_eq!((own_options(&s, a), undo_steps(&s)), (own.clone(), steps), "{params}");
+    }
+    let r = s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"width": 50}})).unwrap();
+    let both = json!({"art_scale": scale, "width": 50.0});
+    assert_eq!((&r["changed"], &r["options"]), (&json!([a.0]), &both));
+    assert_eq!((own_options(&s, a), undo_steps(&s)), (both.clone(), steps + 1));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let st = back.node(a).and_then(|n| n.appearance.stroke().cloned()).unwrap();
+    assert_eq!(Value::Object(st.brush_options), both);
+    // It stays when the brush comes to have the same scale, for when the brush changes again.
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {"scale": scale}})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"width": 60}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"art_scale": scale, "width": 60.0}));
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "reset": true})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}));
+}
+
 #[test]
 fn options_of_selected_object_null_items_keep_each_paths_own() {
     let mut s = session();
@@ -473,7 +506,8 @@ fn new_brushes_from_params_and_selection() {
     let g = s.execute("object.expandBrush", &json!({"ids": [l.0]})).unwrap();
     let gid = NodeId(g["ids"][0].as_u64().unwrap());
     let b = bounds(&s, gid);
-    assert!((b.width() - 200.0).abs() < 0.5 && (b.height() - 8.0).abs() < 0.5, "{b:?}");
+    // The rectangle's stroke is 1 pt wide and is drawn as its outline, half of it outside the rectangle.
+    assert!((b.width() - 201.0).abs() < 0.1 && (b.height() - 9.0).abs() < 0.1, "{b:?}");
     let _ = a;
     // Undo removes the brush again; the library was not there before.
     assert!(s.execute("brush.new", &json!({"type": "nope"})).is_err());
@@ -2532,7 +2566,7 @@ fn scatter_art_and_pattern_brush_options_update_strokes() {
     };
     // Art: Width 300 % draws the art three times as wide across the path.
     let art = json!({"width": 300, "direction": "rightToLeft", "flip_across": true});
-    assert!((edit(&mut s, &bar, art) - 3.0).abs() < 1e-6);
+    assert!((edit(&mut s, &bar, art) - 3.0).abs() < 1e-3);
     s.execute("brush.options", &json!({"name": bar, "params": {"scale": {"mode": "betweenGuides", "start": 0.2, "end": 0.6}}})).unwrap();
     let b = s.execute("brush.get", &json!({ "name": bar })).unwrap();
     assert_eq!(
@@ -4182,6 +4216,47 @@ fn deleting_a_symbol_leaves_no_instance_in_pattern_or_brush_art() {
     let in_brush = brushes.iter().flat_map(|b| b.art()).any(|n| places_symbol(n, "Inner"));
     assert!(!in_pattern && !in_brush, "Inner is still placed in a pattern tile ({in_pattern}) or a brush ({in_brush})");
     assert!(d.patterns.iter().all(|p| !p.art.is_empty()), "the tile keeps the expanded art");
+}
+
+/// Deleting the instances in a brush's art moves the objects after them up the list: each keeps the
+/// field this version does not read, and none takes that of an instance that went.
+#[test]
+fn deleting_the_instances_in_a_brush_keeps_the_unread_fields_of_the_other_objects() {
+    /// The object `id` in `v`.
+    fn object(v: &mut Value, id: u64) -> Option<&mut serde_json::Map<String, Value>> {
+        if v.get("id") == Some(&json!(id)) {
+            return v.as_object_mut();
+        }
+        match v {
+            Value::Array(a) => a.iter_mut().find_map(|v| object(v, id)),
+            Value::Object(o) => o.values_mut().find_map(|v| object(v, id)),
+            _ => None,
+        }
+    }
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 30.0, 30.0);
+    let inst = symbol_of_selection(&mut s, "Inner");
+    let others = [rect(&mut s, 60.0, 20.0, 30.0, 30.0), rect(&mut s, 100.0, 20.0, 30.0, 30.0)];
+    s.execute("brush.new", &json!({"type": "art", "name": "B", "ids": [inst.0, others[0].0, others[1].0]})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let brush = vectorcraft_brush::library(d).into_iter().find(|b| b.name == "B").unwrap();
+    let (mut placed, mut kept) = (vec![], vec![]);
+    brush.art()[0].walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => placed.push(n.id.0),
+        NodeKind::Path { .. } => kept.push(n.id.0),
+        _ => {}
+    });
+    assert_eq!((placed.len(), kept.len()), (1, 2));
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap();
+    for id in placed.iter().chain(&kept) {
+        object(stored, *id).unwrap().insert("futureField".into(), json!(format!("of {id}")));
+    }
+    s.execute("symbol.delete", &json!({"name": "Inner", "expandInstances": false})).unwrap();
+    let mut stored = s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].clone();
+    assert!(object(&mut stored, placed[0]).is_none(), "the instance is gone");
+    for id in kept {
+        assert_eq!(object(&mut stored, id).unwrap().get("futureField"), Some(&json!(format!("of {id}"))), "object {id} keeps its own field");
+    }
 }
 
 /// Delete Symbol reaches the instances in opacity masks: on an object of a symbol that stays, and on

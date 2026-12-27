@@ -41,7 +41,7 @@ mod tests {
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
         panel.room(egui::vec2(800.0, 600.0));
-        open(&mut panel.app());
+        open(&mut *panel.app());
         panel.frame();
         panel.frame();
         let captions: Vec<String> = panel.texts().into_iter().map(|(text, _)| text).filter(|text| text.contains("Intensity")).collect();
