@@ -3631,7 +3631,8 @@ fn a_subpixel_wide_feather_fade_preserves_thin_art() {
     coverage[11..14].fill(64);
 
     let wide = wide_feather_fade(&coverage, w, h, radius).unwrap();
-    assert!(wide[11..14].iter().all(|&fade| fade > 0));
+    let kept: Vec<usize> = (0..wide.len()).filter(|&i| wide[i] > 0).collect();
+    assert_eq!(kept, [11, 12, 13]);
     assert_eq!(wide, feather_fade(&coverage, w, h, radius).unwrap());
 }
 
