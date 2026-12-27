@@ -87,7 +87,9 @@ use vectorcraft_doc::hit::{
     selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
 use vectorcraft_doc::segment_length::segment_length;
-use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides};
+use vectorcraft_doc::{
+    AnchorRef, Dash, Document, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides,
+};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -1252,19 +1254,26 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     })
 }
 
-/// The anchors whose direction handles show, and drag, with the tools that edit anchors
-/// ([`crate::catalog::edits_anchors`]): the direct-selected anchors of a path, every anchor of a
-/// path selected as a whole. Selection & Anchor Display → Show handles when multiple anchors are
-/// selected off, none while more than one anchor is selected.
-fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+/// The most selected anchors whose direction handles show and drag ([`marked_anchors`]). The
+/// canvas's marks of the selected paths have the same limit.
+pub const MAX_MARKED_ANCHORS: usize = 20_000;
+
+/// The anchors of the selected paths, and of selected type's paths, whose direction handles can
+/// show, as (object, subpath, anchor, the anchor as drawn): the direct-selected anchors of a path,
+/// every anchor of a path selected as a whole. An anchor of a path with selected segments keeps
+/// only its handles on those. None when there are more than [`MAX_MARKED_ANCHORS`]. The canvas
+/// marks these on a selection with too many points to mark whole.
+pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
-    for &id in &cx.selection.objects {
-        let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { continue };
-        let shown = cx.selection.partial(id);
-        v.extend(pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai)))).map(|(si, ai, a)| {
+    for &id in &selection.objects {
+        let Some(pd) = drawn::drawn_part(doc, id, handle_path) else { continue };
+        let shown = selection.partial(id);
+        let picked = pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai))));
+        // One past the limit is enough to know that there are too many.
+        v.extend(picked.take(MAX_MARKED_ANCHORS + 1 - v.len()).map(|(si, ai, a)| {
             let mut a = *a;
             if let Some(sp) = pd.subpaths.get(si) {
-                let (inside, outside) = cx.selection.handle_sides(id, si, ai, sp);
+                let (inside, outside) = selection.handle_sides(id, si, ai, sp);
                 if !inside {
                     a.h_in = a.p;
                 }
@@ -1274,7 +1283,18 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
             }
             (id, si, ai, a)
         }));
+        if v.len() > MAX_MARKED_ANCHORS {
+            return vec![];
+        }
     }
+    v
+}
+
+/// The anchors whose direction handles show, and drag, with the tools that edit anchors
+/// ([`crate::catalog::edits_anchors`]): the [`marked_anchors`]. Selection & Anchor Display → Show
+/// handles when multiple anchors are selected off, none while more than one anchor is selected.
+fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+    let mut v = marked_anchors(cx.doc, cx.selection);
     if !cx.handles_multiple && v.len() > 1 {
         v.clear();
     }

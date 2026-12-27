@@ -134,11 +134,13 @@ fn corners(bp: &mut BezPath, q: [Point; 4]) {
 /// larger than the GPU takes in one buffer (#525, #2460).
 pub(super) const OVERLAY_MAX_ANCHORS: usize = 100_000;
 
-/// The most points ([`overlay_points`]) the selection's anchor squares and handles are drawn for. An
+/// The most points ([`overlay_points`]) for which every anchor square and handle of the selection is
+/// drawn; past it, only the anchors whose handles the tools drag are
+/// ([`vectorcraft_tools::direct::marked_anchors`], which has the same limit). An
 /// anchor's square and handles make a mesh many times larger than its stretch of outline: with the
 /// Direct Selection tool, ungrouping all of an opened PDF selected some 50,000 anchors whose marks
 /// were larger than the GPU takes in one buffer, which closed the app (#10697).
-pub(super) const OVERLAY_MAX_EDIT_ANCHORS: usize = 20_000;
+pub(super) const OVERLAY_MAX_EDIT_ANCHORS: usize = vectorcraft_tools::direct::MAX_MARKED_ANCHORS;
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`overlay_points`],
 /// without the members `hides` leaves out; counting stops there).

@@ -4081,6 +4081,31 @@ fn the_handles_shown_are_the_handles_dragged() {
     assert!(handle(&ToolContext { selection_tolerance: 8.0, ..cx(&d, &whole, &p) }, 106.0, 254.0));
 }
 
+/// A path with more selected anchors than the canvas marks shows no handles, so a press takes none.
+/// The handles of a few anchors selected on it show, and they drag.
+#[test]
+fn a_press_takes_no_handle_of_more_anchors_than_the_canvas_marks() {
+    let (mut d, arch) = arch_doc();
+    let p = paint();
+    let NodeKind::Path { path, .. } = &mut d.node_mut(arch).unwrap().kind else { panic!("the arch is a path") };
+    let shape = &mut path.subpaths[0];
+    // Far from the arch's handles, up to the limit exactly.
+    let far = craft_geom::SubPath::polyline(&[Point::new(900.0, 900.0), Point::new(910.0, 900.0)], false).anchors;
+    shape.anchors.extend(far.iter().copied().cycle().take(MAX_MARKED_ANCHORS - shape.anchors.len()));
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let at = Point::new(100.0, 250.0);
+    let taken = |d: &vectorcraft_doc::Document, s: &Selection| {
+        let c = cx(d, s, &p);
+        hit_handle(&c, at, c.point_tol())
+    };
+    assert_eq!(taken(&d, &whole), Some((arch, 0, 0, true)), "at the limit every handle shows");
+    let NodeKind::Path { path, .. } = &mut d.node_mut(arch).unwrap().kind else { panic!("the arch is a path") };
+    path.subpaths[0].anchors.push(far[0]);
+    assert_eq!(taken(&d, &whole), None, "past the limit none shows");
+    assert_eq!(taken(&d, &anchors_of(arch, &[(0, 0)])), Some((arch, 0, 0, true)), "a selected anchor's handle shows");
+}
+
 #[test]
 fn smart_guides_label_the_visible_direction_handle_tip() {
     let (d, arch) = arch_doc();

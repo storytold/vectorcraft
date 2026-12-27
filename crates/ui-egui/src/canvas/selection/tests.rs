@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+
 use craft_geom::Shape as _;
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -409,6 +411,59 @@ fn a_selection_with_too_many_points_to_mark_keeps_its_outlines() {
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(OVERLAY_MAX_EDIT_ANCHORS - 10))})).unwrap();
     assert_eq!(shown_paths(&marks(&app)).len(), 1, "fewer points mark their anchors");
+}
+
+/// On a path with too many points to mark, the anchors selected with Direct Selection, and the ends of a selected
+/// segment, still show with the handles that drag. Selecting the whole path marks none.
+#[test]
+fn a_path_with_too_many_points_to_mark_shows_its_selected_anchors() {
+    let mut app = blank();
+    let n = OVERLAY_MAX_EDIT_ANCHORS + 10;
+    let points = (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 200 + (i % 2) * 50)).collect::<String>();
+    app.select_tool("directSelection");
+    let dense = id_of(&app.run("path.create", json!({"d": format!("M20 100 C20 140 80 140 80 100 S140 60 140 100 {points}")})).unwrap());
+    app.session.prefs.show_handles_multiple_anchors = true;
+    let look = mark_look(2.0);
+    // Where the anchors and the handle ends are drawn, each place once.
+    let drawn = |app: &VectorcraftApp| {
+        let (squares, dots) = squares_and_dots(app, &look);
+        let place = |at: egui::Pos2| (at.x.round() as i32, at.y.round() as i32);
+        let anchors: BTreeSet<_> = squares.iter().map(|s| place(s.rect.center())).collect();
+        let ends: BTreeSet<_> = dots.iter().map(|d| place(d.center)).collect();
+        (anchors, ends)
+    };
+    let places = |at: &[(i32, i32)]| at.iter().copied().collect::<BTreeSet<_>>();
+    assert_eq!(drawn(&app), (places(&[]), places(&[])), "the whole path");
+
+    app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let one = (places(&[(80, 100)]), places(&[(80, 60), (80, 140)]));
+    assert_eq!(drawn(&app), one, "one anchor with both its handles");
+    app.session.prefs.show_handles_multiple_anchors = false;
+    assert_eq!(drawn(&app), one, "a lone anchor keeps its handles with the preference off");
+    app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    assert_eq!(drawn(&app), (places(&[(20, 100), (80, 100)]), places(&[])), "two anchors without handles with the preference off");
+
+    app.session.prefs.show_handles_multiple_anchors = true;
+    app.run("select.segments", json!({"id": dense.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    assert_eq!(drawn(&app), (places(&[(20, 100), (80, 100)]), places(&[(20, 140), (80, 140)])), "a segment's ends with the handles on it");
+
+    // The anchors of a second path selected with it show too, whole only under a tool that drags its handles.
+    let small = id_of(&app.run("path.create", json!({"d": "M300 300 C300 330 360 330 360 300"})).unwrap());
+    app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    let both = (places(&[(80, 100), (300, 300), (360, 300)]), places(&[(80, 60), (80, 140), (300, 330), (360, 330)]));
+    assert_eq!(drawn(&app), both, "the whole second path and one anchor of the first");
+    let st = app.session.active().unwrap();
+    let keys = |tool: &str| anchors(&app, st, tool, false).paths.iter().map(|p| p.key).collect::<Vec<_>>();
+    assert_eq!(keys("directSelection"), [small.0, dense.0]);
+    assert_eq!(keys("selection"), [dense.0], "the Selection tool drags no handles of a path selected whole");
+
+    // The anchors of type on a path count as selected anchors, though the tool draws them.
+    let text = id_of(&app.run("text.createInPath", json!({"path": small.0, "mode": "onPath", "text": "Along"})).unwrap());
+    app.run("select.set", json!({"ids": [text.0]})).unwrap();
+    app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    assert_eq!(drawn(&app), one, "beside type on a path");
+    app.session.prefs.show_handles_multiple_anchors = false;
+    assert_eq!(drawn(&app), (places(&[(80, 100)]), places(&[])), "beside type on a path, with the preference off");
 }
 
 #[test]
