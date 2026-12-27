@@ -211,7 +211,7 @@ fn the_preference_shapes_every_stroke_outline_and_redraws_the_canvas() {
 
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-    s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": null, "params": {"width": 150}})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": null, "params": {"width": 150, "onArt": false}})).unwrap();
     let baked = replay_outline(&mut s, "effect.expandAppearance", true);
     assert_eq!(baked.to_bezpath().winding(lobe()), 0, "Expand Appearance bakes the trimmed live effect");
     assert_ne!(baked.to_bezpath().winding(band()), 0, "and keeps the band");

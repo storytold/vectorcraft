@@ -1590,6 +1590,13 @@ impl Node {
         matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
     }
 
+    /// Can an effect in the list `item` names (a fill's or stroke's, or the object's own for `None`)
+    /// have [`ON_ART`](crate::appearance::ON_ART) on? Those of a whole path or compound path can, and
+    /// a guide's or clipping path's can't.
+    pub fn accepts_on_art(&self, item: Option<usize>) -> bool {
+        item.is_none() && !self.is_clipping_path() && matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+    }
+
     /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
     pub fn set_clipping_path(&mut self, on: bool) {
         let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {

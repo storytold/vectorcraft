@@ -47,6 +47,30 @@ impl Effect {
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
+
+    /// Whether this effect and `other` are one row of a selection of several objects: they are equal,
+    /// leaving aside the `onArt` of an effect that takes it ([`takes_on_art`]), which a new effect
+    /// has on for a path and not for type or a group.
+    pub fn same_row(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        if self.id != other.id || self.visible != other.visible || !takes_on_art(&self.id) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.params.as_object(), other.params.as_object()) else { return false };
+        let rest = |params: &serde_json::Map<String, serde_json::Value>| params.keys().filter(|key| *key != ON_ART).count();
+        rest(a) == rest(b) && a.iter().all(|(key, value)| key == ON_ART || b.get(key) == Some(value))
+    }
+}
+
+/// The option of Outline Stroke, Scribble and Convert to Shape with which they work on what an
+/// object's fills and strokes draw instead of on its path. An effect without it has it off.
+pub const ON_ART: &str = "onArt";
+
+/// Does effect `id` read [`ON_ART`]?
+pub fn takes_on_art(id: &str) -> bool {
+    matches!(id, "path.outlineStroke" | "stylize.scribble") || id.starts_with("convertToShape.")
 }
 
 fn yes() -> bool {

@@ -1144,13 +1144,29 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
         .trailing_icon(fx_icon(), Label::Empty)
         .tooltip(tl!("Double-click to edit"));
     if cx.open.contains(&key) {
-        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e));
+        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e, row_values(cx.app, cx.mix, list, k, e)));
     }
     row
 }
 
+/// The values the row of effect `e`, number `k` of list `item`, edits ([`editor_params`]). The `onArt`
+/// of a built-in effect is left out when a selected object doesn't take it there, or when the objects
+/// that share the row in selection `mix` differ in it.
+fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k: usize, e: &Effect) -> serde_json::Map<String, Value> {
+    let mut values = editor_params(e);
+    if vectorcraft_effects::takes_on_art(&e.id) {
+        let same = |i: usize, n: &Node| {
+            mix.is_none_or(|mix| mix.shared.effect_in(k, i).and_then(|at| n.appearance.effects.get(at)).is_some_and(|other| other == e))
+        };
+        if !app.session.appearance_selection().enumerate().all(|(i, n)| n.accepts_on_art(item) && same(i, n)) {
+            values.remove(vectorcraft_doc::appearance::ON_ART);
+        }
+    }
+    values
+}
+
 /// The inline editor of effect `k` of list `item`, in row `key`: the rows of the effect's dialog
-/// over its current values ([`editor_params`]), or "No options". Each edit sends the parameters it
+/// over its current `values` ([`row_values`]), or "No options". Each edit sends the parameters it
 /// changed ([`editor_edit`]) through `effect.setParams`; Free Distort's Edit… opens its dialog,
 /// where its corners are dragged.
 fn effect_editor<'r>(
@@ -1160,8 +1176,8 @@ fn effect_editor<'r>(
     item: Option<usize>,
     k: usize,
     e: &Effect,
+    mut values: serde_json::Map<String, Value>,
 ) -> impl FnOnce(&mut Ui) + 'r {
-    let mut values = editor_params(e);
     let rasterize = e.id == vectorcraft_effects::RASTERIZE;
     // Other stays picked for the effect it was picked for.
     if rasterize && app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|other| other_resolution(app, key).as_ref() == Some(other)) {
@@ -1460,7 +1476,7 @@ fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     }
     let aps: Vec<&vectorcraft_doc::Appearance> = nodes.iter().map(|n| &*n.appearance).collect();
     let fills_differ = rest.iter().any(|n| n.appearance.fill_paint() != first.appearance.fill_paint());
-    let object_effects_match = rest.iter().all(|n| n.appearance.effects == first.appearance.effects);
+    let object_effects_match = rest.iter().all(|n| n.appearance.same_effect_rows(&first.appearance));
     Some(Mixed {
         shared: vectorcraft_doc::appearance::SharedStack::of(&aps),
         transparency,

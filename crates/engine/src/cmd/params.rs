@@ -1135,10 +1135,11 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     };
     // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
     check_object(id, params)?;
-    if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
-        (id, super::effectcmd::requested_effect(params), params.get("params"))
-    {
-        check_effect_params(id, effect, given)?;
+    if matches!(id, "effect.apply" | "appearance.addEffect") {
+        super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
+        if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
+            check_effect_params(id, effect, given)?;
+        }
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.

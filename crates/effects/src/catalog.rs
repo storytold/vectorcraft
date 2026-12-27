@@ -312,7 +312,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "convertToShape.rectangle",
             "Rectangle…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), onArt?: bool (as an effect of a path: the shape is sized from the area its fills and strokes cover and painted by the topmost of them alone; a stroke with a brush counts at its weight)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), onArt?: bool (as an effect of a path: the shape is sized from the area its fills and strokes cover and painted by the topmost of them alone; a stroke with a brush counts at its weight; a new effect of a path has it on, and an effect saved without it has it off)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0}),
         ),
         g(
@@ -396,7 +396,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "path.outlineStroke",
             "Outline Stroke",
             PATH,
-            "{width?: pt (defaults to the stroke's weight), onArt?: bool (as an effect of a path: its fills stay and each stroke becomes its outline, filled with the stroke's paint; a stroke with a brush or with a gradient along or across it stays as it is)} the outline of the stroke the effect is on (on a fill or the object: the top stroke), with its caps, joins, dashes, alignment, width profile and arrowheads",
+            "{width?: pt (defaults to the stroke's weight), onArt?: bool (as an effect of a path: its fills stay and each stroke becomes its outline, filled with the stroke's paint; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} the outline of the stroke the effect is on (on a fill or the object: the top stroke), with its caps, joins, dashes, alignment, width profile and arrowheads",
             json!({}),
         ),
         g("stylize.roundCorners", "Round Corners…", STYLIZE, "{radius: pt (10)}", json!({"radius": 10.0})),
@@ -405,7 +405,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "stylize.scribble",
             "Scribble…",
             STYLIZE,
-            "{angle: deg (30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0), onArt?: bool (as an effect of a path: each fill and the area of each stroke is scribbled in its own paint, and the lines have no stroke; a stroke with a brush or with a gradient along or across it stays as it is)} (simplified: a single hatching scribble outlined to a filled shape)",
+            "{angle: deg (30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0), onArt?: bool (as an effect of a path: each fill and the area of each stroke is scribbled in its own paint, and the lines have no stroke; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} (simplified: a single hatching scribble outlined to a filled shape)",
             json!({"angle": 30.0, "overlap": 0.0, "overlapVariation": 0.5, "strokeWidth": 3.0, "curviness": 5.0, "curvinessVariation": 0.0, "spacing": 5.0, "spacingVariation": 0.5, "seed": 0}),
         ),
         r(

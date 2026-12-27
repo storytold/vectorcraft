@@ -632,6 +632,37 @@ fn mixed_appearances_share_their_equal_rows() {
     assert_eq!(SharedStack::of(&[&a, &a.clone(), &a.clone()]).items, vec![vec![0, 0, 0], vec![1, 1, 1]]);
 }
 
+/// Effects that differ only in `onArt`, which a new Scribble has on a path and not on a group, are one
+/// shared row. Another setting, another visibility, or an effect that doesn't read the option keeps them apart.
+#[test]
+fn effects_that_differ_only_in_on_art_are_one_shared_row() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let with = |e: Effect| Appearance { effects: vec![e], ..Appearance::default() };
+    let on_path = with(effect("stylize.scribble", serde_json::json!({"angle": 30, "onArt": true})));
+    let on_group = with(effect("stylize.scribble", serde_json::json!({"angle": 30})));
+    assert_eq!(SharedStack::of(&[&on_path, &on_group]).effects, vec![vec![0, 0]]);
+    assert!(on_path.same_effect_rows(&on_group) && on_group.same_effect_rows(&on_path));
+
+    let turned = with(effect("stylize.scribble", serde_json::json!({"angle": 45})));
+    let more = with(effect("stylize.scribble", serde_json::json!({"angle": 30, "seed": 1})));
+    let hidden = with(Effect { visible: false, ..on_group.effects[0].clone() });
+    for other in [turned, more, hidden, Appearance::default()] {
+        assert!(!on_path.same_effect_rows(&other) && !other.same_effect_rows(&on_path), "{other:?}");
+    }
+    // Among several, the equal one is the match, and the one that differs in the option only beside it.
+    let (on, off) = (on_path.effects[0].clone(), on_group.effects[0].clone());
+    let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
+    let two = [off.clone(), on.clone()];
+    assert_eq!(align_effects(std::slice::from_ref(&on), &two), vec![Some(1)]);
+    assert_eq!(align_effects(std::slice::from_ref(&off), &two), vec![Some(0)]);
+    // An equal effect doesn't cost a row its match.
+    let rows = align_effects(&[on.clone(), off.clone()], &[off.clone(), off.clone(), feather.clone()]);
+    assert_eq!(rows, vec![Some(0), Some(1)]);
+    assert_eq!(align_effects(&[feather.clone(), on, off.clone()], &[feather, off]), vec![Some(0), None, Some(1)]);
+    let plugin = |on: bool| with(effect("plugin.lines", serde_json::json!({"onArt": on})));
+    assert!(!plugin(true).same_effect_rows(&plugin(false)));
+}
+
 /// Matches keep their stacking order: two equal rows in the opposite order match once.
 #[test]
 fn aligned_rows_never_cross() {

@@ -558,6 +558,7 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     {
         fields.entry("offset").or_insert_with(|| json!(app.session.prefs.convert_to_artboards_offset));
     }
+    vectorcraft_engine::cmd::set_new_effect_step_defaults(command, &mut params);
     insert(app, p, ActionStep::new(command, params))
 }
 

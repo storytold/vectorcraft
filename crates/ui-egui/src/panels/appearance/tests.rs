@@ -14,6 +14,29 @@ fn halftone_inline_editor_normalizes_stored_style_case() {
     assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
 }
 
+/// The row of a new Outline Stroke edits `onArt` for a path, and for two paths that differ in their
+/// fill. With a group, whose effect doesn't take the option, the row leaves it out.
+#[test]
+fn the_on_art_row_shows_where_every_selected_object_takes_it() {
+    let mut app = app_with_a_selected_rectangle();
+    let path = node(&app).id.0;
+    let rect =
+        |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let other = rect(&mut app, 60);
+    app.run("paint.setFill", json!({"ids": [other], "color": "#ff0000"})).unwrap();
+    let member = rect(&mut app, 90);
+    let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].clone();
+    app.run("effect.apply", json!({"ids": [path, other, group], "effect": "path.outlineStroke", "item": null})).unwrap();
+    for (ids, shown) in [(json!([path]), true), (json!([path, other]), true), (json!([path, group]), false)] {
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mix = mixed(&app);
+        assert_eq!(mix.is_some(), ids.as_array().unwrap().len() > 1, "{ids}");
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        let rows = editor_rows(&app, &e, &row_values(&app, mix.as_ref(), None, 0, &e));
+        assert_eq!(rows.iter().any(|row| row.key == "onArt"), shown, "{ids}");
+    }
+}
+
 #[test]
 fn activating_shared_contents_selects_members_of_both_groups() {
     let mut app = app_with_a_selected_rectangle();

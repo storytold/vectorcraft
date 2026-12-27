@@ -11,7 +11,8 @@ mod stroke_style;
 
 pub(crate) use layers::read_miter_limit;
 pub use layers::{
-    Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
+    Effect, FillLayer, ON_ART, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds,
+    stroke_width_in_range, takes_on_art,
 };
 pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
 pub(crate) use mesh_inks::{kept_corners, kept_links};
@@ -358,6 +359,10 @@ impl Appearance {
             None => Some(&self.effects),
             Some(i) => self.items.get(i).map(AppearanceItem::effects),
         }
+    }
+    /// Does `other` have the same object-level effects in the same order ([`Effect::same_row`])?
+    pub fn same_effect_rows(&self, other: &Self) -> bool {
+        self.effects.len() == other.effects.len() && self.effects.iter().zip(&other.effects).all(|(a, b)| a.same_row(b))
     }
     pub fn effects_mut(&mut self, index: Option<usize>) -> Option<&mut Vec<Effect>> {
         match index {
@@ -796,30 +801,39 @@ pub const MAX_ALIGNED: usize = 1024;
 /// stacking order (a longest common subsequence, so the matches never cross), by index into
 /// `other`; `None` where `other` has no equal entry left for it.
 pub fn align<T>(first: &[T], other: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
+    align_weighted(first, other, |a, b| u32::from(same(a, b)))
+}
+
+/// [`align`] with a `weight` for each pair of entries, 0 for two that don't match: the matches with the
+/// greatest total weight.
+fn align_weighted<T>(first: &[T], other: &[T], weight: impl Fn(&T, &T) -> u32) -> Vec<Option<usize>> {
     let (n, m) = (first.len(), other.len());
     let mut out = vec![None; n];
     if n == 0 || m == 0 || n > MAX_ALIGNED || m > MAX_ALIGNED {
         return out;
     }
-    // `len[i][j]`: the longest match of `first[i..]` and `other[j..]`.
+    // `best[i][j]`: the greatest weight of a match of `first[i..]` and `other[j..]`.
     let w = m + 1;
-    let mut len = vec![0u16; (n + 1) * w];
+    let mut best = vec![0u32; (n + 1) * w];
+    let pair = |i: usize, j: usize| first.get(i).zip(other.get(j)).map_or(0, |(a, b)| weight(a, b));
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            let here = match (first.get(i), other.get(j)) {
-                (Some(a), Some(b)) if same(a, b) => len.get((i + 1) * w + j + 1).copied().unwrap_or(0).saturating_add(1),
-                _ => len.get((i + 1) * w + j).copied().unwrap_or(0).max(len.get(i * w + j + 1).copied().unwrap_or(0)),
+            let at = |a: usize, b: usize| best.get(a * w + b).copied().unwrap_or(0);
+            let skip = at(i + 1, j).max(at(i, j + 1));
+            let here = match pair(i, j) {
+                0 => skip,
+                weight => skip.max(at(i + 1, j + 1).saturating_add(weight)),
             };
-            if let Some(c) = len.get_mut(i * w + j) {
+            if let Some(c) = best.get_mut(i * w + j) {
                 *c = here;
             }
         }
     }
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        let at = |a: usize, b: usize| len.get(a * w + b).copied().unwrap_or(0);
-        match (first.get(i), other.get(j)) {
-            (Some(a), Some(b)) if same(a, b) && at(i, j) == at(i + 1, j + 1).saturating_add(1) => {
+        let at = |a: usize, b: usize| best.get(a * w + b).copied().unwrap_or(0);
+        match pair(i, j) {
+            weight if weight > 0 && at(i, j) == at(i + 1, j + 1).saturating_add(weight) => {
                 if let Some(o) = out.get_mut(i) {
                     *o = Some(j);
                 }
@@ -833,9 +847,27 @@ pub fn align<T>(first: &[T], other: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<
     out
 }
 
+/// [`align`] by equality. Equal stacks already have a full order-preserving match, even with repeated
+/// rows; they keep the same stack-size limit.
+fn align_equal<T: PartialEq>(first: &[T], other: &[T]) -> Vec<Option<usize>> {
+    if first.len() <= MAX_ALIGNED && first == other { (0..first.len()).map(Some).collect() } else { align(first, other, |a, b| a == b) }
+}
+
+/// Where each effect of `first` is in `other`, in stacking order ([`align`]). Two lists of the same rows
+/// ([`Effect::same_row`]) match row by row. In others as many rows match as can, and of the ways to match
+/// that many, the one with the most equal effects.
+pub fn align_effects(first: &[Effect], other: &[Effect]) -> Vec<Option<usize>> {
+    // One more row outweighs an equal effect in every row.
+    const ROW: u32 = 2 * MAX_ALIGNED as u32;
+    if first.len() <= MAX_ALIGNED && first.len() == other.len() && first.iter().zip(other).all(|(a, b)| a.same_row(b)) {
+        return (0..first.len()).map(Some).collect();
+    }
+    align_weighted(first, other, |a, b| if a.same_row(b) { ROW + u32::from(a == b) } else { 0 })
+}
+
 /// What several objects' appearances share, as the Appearance panel lists a mixed selection: the
-/// fills and strokes, and the object-level effects, that every one of them has an equal copy of, in
-/// stacking order ([`align`]), each with where it is in every object's own stack.
+/// fills and strokes, and the object-level effects ([`Effect::same_row`]), that every one of them has
+/// an equal copy of, in stacking order ([`align`]), each with where it is in every object's own stack.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SharedStack {
     /// Each shared fill or stroke, in the first object's paint order: its index in each object's
@@ -849,23 +881,11 @@ impl SharedStack {
     /// The rows `appearances` share (see [`SharedStack`]). One appearance shares all of itself.
     pub fn of(appearances: &[&Appearance]) -> Self {
         let Some((first, rest)) = appearances.split_first() else { return Self::default() };
-        fn shared<T: PartialEq>(first: &[T], rest: Vec<&[T]>) -> Vec<Vec<usize>> {
-            // Equal stacks already have a full order-preserving match, even with repeated rows.
-            // Keep the same stack-size limit as alignment.
-            let maps: Vec<Vec<Option<usize>>> = rest
-                .iter()
-                .map(|other| {
-                    if first.len() <= MAX_ALIGNED && first == *other {
-                        (0..first.len()).map(Some).collect()
-                    } else {
-                        align(first, other, |a, b| a == b)
-                    }
-                })
-                .collect();
-            (0..first.len())
+        fn shared(len: usize, maps: &[Vec<Option<usize>>]) -> Vec<Vec<usize>> {
+            (0..len)
                 .filter_map(|i| {
                     let mut at = vec![i];
-                    for m in &maps {
+                    for m in maps {
                         at.push((*m.get(i)?)?);
                     }
                     Some(at)
@@ -873,8 +893,8 @@ impl SharedStack {
                 .collect()
         }
         Self {
-            items: shared(&first.items, rest.iter().map(|a| a.items.as_slice()).collect()),
-            effects: shared(&first.effects, rest.iter().map(|a| a.effects.as_slice()).collect()),
+            items: shared(first.items.len(), &rest.iter().map(|a| align_equal(&first.items, &a.items)).collect::<Vec<_>>()),
+            effects: shared(first.effects.len(), &rest.iter().map(|a| align_effects(&first.effects, &a.effects)).collect::<Vec<_>>()),
         }
     }
 

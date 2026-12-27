@@ -534,12 +534,7 @@ pub(crate) fn painted_plugin(e: &Effect) -> Option<&str> {
 /// object's effects it works on what the object's fills and strokes draw instead of on its path
 /// ([`art_pieces`], [`art_shape`]).
 pub(crate) fn works_on_art(e: &Effect) -> bool {
-    e.visible && takes_on_art(&e.id) && e.params.get("onArt").and_then(serde_json::Value::as_bool) == Some(true)
-}
-
-/// Does effect `id` read `onArt`, with which it works on what an object's fills and strokes draw?
-pub fn takes_on_art(id: &str) -> bool {
-    matches!(id, "path.outlineStroke" | "stylize.scribble") || id.starts_with("convertToShape.")
+    e.visible && crate::takes_on_art(&e.id) && e.params.get("onArt").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 /// Is `n` a path or compound path with a live-effect plug-in that paints what it returns

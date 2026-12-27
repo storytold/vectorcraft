@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
-use vectorcraft_doc::appearance::{MAX_ALIGNED, SharedStack, align};
+use vectorcraft_doc::appearance::{MAX_ALIGNED, ON_ART, SharedStack, align_effects};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer};
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
@@ -57,7 +57,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Apply Effect",
             [],
             None,
-            "{effect: id (see effect.list, e.g. \"stylize.dropShadow\", \"distort.roughen\", \"warp.arc\", or \"plugin.<id>\" for an installed effect plug-in), params?: {…} (missing keys take the dialog defaults), item?: appearance item index|null (apply to that fill/stroke only; omitted: the Appearance panel's active item, else the whole object), ids?|id?: [..] (layers too), target?: \"object\"|\"contents\" (contents: the objects inside groups and layers), aligned?: bool (item is a row of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target gets the effect on its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, a row of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (with params bevel {custom: name}: the custom bevel's points, used in place of the bevels file's; the journal records them so a replay draws the same bevel after the file changes)} append a live effect to each selected object's appearance (a group's or layer's apply to its members as one piece: one combined shadow; a Pathfinder effect, which combines a group's contents, groups several loose selected objects first, in the same undo step); the art of a graph design in a graph series is left out, and objects that are all such art are an error (docs/mcp.md) → {ids (the object that item and index describe comes first), index, item, grouped?}",
+            "{effect: id (see effect.list, e.g. \"stylize.dropShadow\", \"distort.roughen\", \"warp.arc\", or \"plugin.<id>\" for an installed effect plug-in), params?: {…} (missing keys take the dialog defaults; without onArt, an Outline Stroke, a Scribble or a Convert to Shape gets it as true as an effect of a whole path or compound path, and stays without it elsewhere), item?: appearance item index|null (apply to that fill/stroke only; omitted: the Appearance panel's active item, else the whole object), ids?|id?: [..] (layers too), target?: \"object\"|\"contents\" (contents: the objects inside groups and layers), aligned?: bool (item is a row of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target gets the effect on its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, a row of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (with params bevel {custom: name}: the custom bevel's points, used in place of the bevels file's; the journal records them so a replay draws the same bevel after the file changes), defaultOnArt?: bool (default true: whether a new effect whose params leave onArt out gets it as above; the journal records it, and a saved step without it plays with it false)} append a live effect to each selected object's appearance (a group's or layer's apply to its members as one piece: one combined shadow; a Pathfinder effect, which combines a group's contents, groups several loose selected objects first, in the same undo step); the art of a graph design in a graph series is left out, and objects that are all such art are an error (docs/mcp.md) → {ids (the object that item and index describe comes first), index, item, grouped?}",
             has_doc,
             apply
         ),
@@ -120,7 +120,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Move Effect",
             [],
             None,
-            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step → {ids (the object that item and index describe comes first), index, item}",
+            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step (an effect moved or copied to a fill or stroke loses its onArt) → {ids (the object that item and index describe comes first), index, item}",
             has_doc,
             move_effect
         ),
@@ -438,7 +438,7 @@ fn effect_index_mapping(
     }
     #[cfg(test)]
     EFFECT_LISTS_MATCHED.set(EFFECT_LISTS_MATCHED.get() + 1);
-    let mut matches = align(first, other, PartialEq::eq);
+    let mut matches = align_effects(first, other);
     // A same-index ID match for a parameter edit must fit between the exact matches.
     if let Some(index) = positional
         && first.get(index).zip(other.get(index)).is_some_and(|(a, b)| a.id == b.id)
@@ -459,24 +459,36 @@ fn check_effect_index(anchor: Option<&Node>, at: Option<usize>, index: usize, cm
     Ok(())
 }
 
-/// One undo step (`label`) running `f` on the effect list `item` addresses on each target (an
-/// appearance item's own effects, or the object's). Errors with `none` when `f` changed no object.
-/// Returns the changed ids.
-#[allow(clippy::too_many_arguments)]
-fn edit_effects(
-    s: &mut Session,
-    p: &Value,
-    item: ItemTarget,
-    cmd: &str,
-    label: &str,
-    none: &str,
-    index: Option<usize>,
-    f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
-) -> Result<Vec<NodeId>> {
-    let targets = effect_targets(s, p, item, index, cmd)?;
-    edit_effects_on(s, &targets, cmd, label, none, f)
+/// One undo step (`label`) adding the new effect `effect` last to the effect list `item` addresses
+/// on each target (an appearance item's own effects, or the object's). With `on_art`, it has `onArt`
+/// on where the target accepts it ([`Node::accepts_on_art`]). Errors when there is no target. Returns the
+/// changed ids.
+fn add_effect(s: &mut Session, p: &Value, item: ItemTarget, cmd: &str, label: &str, effect: &Effect, on_art: bool) -> Result<Vec<NodeId>> {
+    let targets = effect_targets(s, p, item, None, cmd)?;
+    s.edit(label, |d, _| {
+        let mut done = vec![];
+        for &(id, at, _) in &targets {
+            let Some(n) = d.node_mut(id) else { continue };
+            let on_art = on_art && n.accepts_on_art(at);
+            let Some(fx) = n.appearance.effects_mut(at) else { continue };
+            let mut effect = effect.clone();
+            if on_art && let Some(params) = effect.params.as_object_mut() {
+                params.insert(ON_ART.into(), true.into());
+            }
+            fx.push(effect);
+            check_revolve_count(n, cmd)?;
+            done.push(id);
+        }
+        if done.is_empty() {
+            return Err(EngineError::Other("Apply Effect: select objects".into()));
+        }
+        Ok(done)
+    })
 }
 
+/// One undo step (`label`) running `f` on the effect list of each target (an appearance item's own
+/// effects, or the object's) with the target's index in it. Errors with `none` when `f` changed no
+/// object. Returns the changed ids.
 fn edit_effects_on(
     s: &mut Session,
     targets: &[EffectTarget],
@@ -501,7 +513,7 @@ fn edit_effects_on(
     })
 }
 
-/// [`edit_effects`] for several effects of one list (`indices`): `f` gets each target's list and
+/// [`edit_effects_on`] for several effects of one list (`indices`): `f` gets each target's list and
 /// the positions of `indices` there, ascending; with `aligned`, a position a target doesn't share
 /// is left out of it, and a target sharing none of them is left out. A position no target has is
 /// an error with `none`, and nothing changes.
@@ -572,10 +584,61 @@ pub fn pathfinder_effect_options(s: &Session) -> effects::PathfinderEffectOption
     }
 }
 
+/// The `effect.apply` parameter that says whether a new effect has `onArt` on when its `params` leave it out.
+pub(super) const DEFAULT_ON_ART: &str = "defaultOnArt";
+
+/// Gives the params `p` of a new step of `command`, made without running it, the `defaultOnArt` that the
+/// journal records when the command runs.
+pub fn set_new_effect_step_defaults(command: &str, p: &mut Value) {
+    if matches!(command, "effect.apply" | "appearance.addEffect")
+        && requested_effect(p).is_some_and(effects::takes_on_art)
+        && p.get("params").and_then(|params| params.get(ON_ART)).is_none()
+        && let Some(fields) = p.as_object_mut()
+    {
+        fields.entry(DEFAULT_ON_ART).or_insert(Value::Bool(true));
+    }
+}
+
 const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compound path (`item: null`, excluding guides and clipping paths)";
 
-fn accepts_on_art(node: &Node, item: Option<usize>) -> bool {
-    item.is_none() && matches!(node.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+/// Does new effect `id` with `params` have `onArt` on in each list that accepts it
+/// ([`Node::accepts_on_art`])? It does when `params` leaves the option out and `p`'s `defaultOnArt` is
+/// on, as it is unless given. The journal entry records `defaultOnArt`, and a saved step without it has it
+/// off, so a step from before new effects had `onArt` on draws as it did. A command that a filter plug-in
+/// calls records nothing, so its default is the same in a replay as live.
+fn new_on_art(s: &mut Session, p: &Value, id: &str, params: &Value, cmd: &str) -> Result<bool> {
+    let on = switch_or(p, DEFAULT_ON_ART, !(s.replaying() && s.keeps_notes()), cmd)?;
+    if !effects::takes_on_art(id) || params.get(ON_ART).is_some_and(|v| !v.is_null()) {
+        return Ok(false);
+    }
+    s.note_journal(DEFAULT_ON_ART, on.into());
+    Ok(on)
+}
+
+/// Refuses `onArt: true` in the `params` given for new effect `id` when one of the targets `per`, each
+/// with the list the effect goes to, doesn't accept it ([`Node::accepts_on_art`]).
+fn check_given_on_art(s: &Session, id: &str, params: &Value, per: &[(NodeId, Option<ItemTarget>)], cmd: &str) -> Result<()> {
+    if !effects::takes_on_art(id) || params.get(ON_ART) != Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    let d = &s.doc()?.doc;
+    for &(target, at) in per {
+        let Some(at) = at else { continue };
+        let n = d.node(target).ok_or(EngineError::NoNode(target))?;
+        if !n.accepts_on_art(at.effects_item(&n.appearance, cmd)?) {
+            return Err(bad(cmd, ON_ART_TARGET));
+        }
+    }
+    Ok(())
+}
+
+/// Takes `onArt` off effect `e`, when it reads it: `e` goes to a list that can't have it on.
+fn leave_art(e: &mut Effect) {
+    if effects::takes_on_art(&e.id)
+        && let Some(params) = e.params.as_object_mut()
+    {
+        params.remove(ON_ART);
+    }
 }
 
 /// The effect an apply request names, including the older `id` parameter.
@@ -625,6 +688,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`params` must be an object"));
     }
     validate_effect_params(C, id, &params)?;
+    let on_art = new_on_art(s, p, id, &params, C)?;
     // Crop Marks take their style from the preferences when applied.
     if id == effects::CROP_MARKS && params.get("style").is_none() {
         params["style"] = json!(s.crop_mark_style().id());
@@ -674,16 +738,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = edit_targets(s, p, C)?;
     let of = aligned_effect_reference(s, p, &targets, item, C)?;
     let per: Vec<(NodeId, Option<ItemTarget>)> = targets.iter().copied().zip(item.per_target_of(s, of, &targets)).collect();
-    if effects::takes_on_art(id) && params.get("onArt") == Some(&Value::Bool(true)) {
-        let d = &s.doc()?.doc;
-        for &(target, at) in &per {
-            let Some(at) = at else { continue };
-            let n = d.node(target).ok_or(EngineError::NoNode(target))?;
-            if !accepts_on_art(n, at.effects_item(&n.appearance, C)?) {
-                return Err(bad(C, ON_ART_TARGET));
-            }
-        }
-    }
+    check_given_on_art(s, id, &params, &per, C)?;
     if effects::is_three_d(id) {
         let d = &s.doc()?.doc;
         let within = effects::three_d_document(d, per.iter().filter(|(_, at)| at.is_some()).filter_map(|(target, _)| d.node(*target)));
@@ -706,12 +761,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let ids = s.edit_effect(id, |s| {
-        edit_effects(s, p, item, C, &label, "Apply Effect: select objects", None, |fx, _| {
-            fx.push(effect.clone());
-            true
-        })
-    })?;
+    let ids = s.edit_effect(id, |s| add_effect(s, p, item, C, &label, &effect, on_art))?;
     // The item the effect landed on in the object whose row the item is (the first selected object
     // for the active item, which applies where it fits), and the effect's index in that object, as a
     // later aligned command reads it.
@@ -852,7 +902,7 @@ fn shared_reorder_slots(d: &Document, ids: &[NodeId], source: ItemTarget, anchor
         ids.iter().map(|id| d.node(*id).filter(|_| seen.insert(*id) && d.is_editable(*id)).map(|n| &*n.appearance)).collect::<Option<_>>()?;
     let first = *appearances.get(anchor)?;
     if source == ItemTarget::Top {
-        return appearances.iter().all(|ap| ap.effects == first.effects).then(|| vec![None; appearances.len()]);
+        return appearances.iter().all(|ap| ap.same_effect_rows(first)).then(|| vec![None; appearances.len()]);
     }
     let item = source.effects_item(first, "effect.move").ok()??;
     appearances.swap(0, anchor);
@@ -900,33 +950,24 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
-    let item_slots = |k: usize, n: &Node| -> Result<(Option<usize>, Option<usize>)> {
-        match &slots {
-            Some(slots) => Ok((slots[k], slots[k])),
-            None => Ok((src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?)),
-        }
-    };
-    for (k, id) in roots.iter().enumerate() {
-        if let Some(n) = d.node(*id)
-            && let Ok((si, di)) = item_slots(k, n)
-            && !accepts_on_art(n, di)
-            && let Some(fx) = n.appearance.effects_at(si).filter(|fx| from.iter().all(|i| *i < fx.len()))
-            && from.iter().filter_map(|&i| fx.get(i)).any(|e| effects::takes_on_art(&e.id) && e.params.get("onArt") == Some(&Value::Bool(true)))
-        {
-            return Err(bad(C, ON_ART_TARGET));
-        }
-    }
     // Where the effect landed in each object it moved in, in the order of `ids`.
     let mut landed = vec![];
     let ids = s.edit(if copy { "Duplicate Effect" } else { "Move Effect" }, |d, _| {
         let mut done = vec![];
         for (k, id) in roots.iter().enumerate() {
             let Some(n) = d.node_mut(*id) else { continue };
-            let (si, di) = item_slots(k, n)?;
+            let (si, di) = match &slots {
+                Some(slots) => (slots[k], slots[k]),
+                None => (src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?),
+            };
+            let keeps_on_art = si == di || n.accepts_on_art(di);
             let Some(fx) = n.appearance.effects_mut(si).filter(|fx| from.iter().all(|i| *i < fx.len())) else { continue };
             // Taken out from the top down, so the lower positions stay valid; put back in order.
             let mut taken: Vec<Effect> = from.iter().rev().filter_map(|&i| if copy { fx.get(i).cloned() } else { Some(fx.remove(i)) }).collect();
             taken.reverse();
+            if !keeps_on_art {
+                taken.iter_mut().for_each(leave_art);
+            }
             let Some(fx) = n.appearance.effects_mut(di) else { continue };
             let at = to.min(fx.len());
             fx.splice(at..at, taken);
@@ -1068,7 +1109,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         for &(id, at, index) in targets {
             let Some(n) = d.node(id) else { continue };
             let effect = n.appearance.effects_at(at).and_then(|list| list.get(index));
-            if effect.is_some_and(|e| effects::takes_on_art(&e.id)) && !accepts_on_art(n, at) {
+            if effect.is_some_and(|e| effects::takes_on_art(&e.id)) && !n.accepts_on_art(at) {
                 return Err(bad(C, ON_ART_TARGET));
             }
         }
