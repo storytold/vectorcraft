@@ -797,19 +797,7 @@ fn held_cmd_click(then: &str) {
 fn menu_dialogs_open_after_a_merge_on_another_thread() {
     for route in ["menu", "ui.menuDialog", "app dialog from the menu", "app dialog from a panel"] {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
-        app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-        for k in 0..40 {
-            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-        let view = app.view_info();
-        let at =
-            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
-        app.session.tool_poll(view, true).unwrap();
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+        start_shape_builder_merge(&mut app);
         assert!(app.session.tool_editing(), "{route}");
         match route {
             "menu" => crate::menus::invoke(&mut app, "object.move", json!({})),

@@ -22,6 +22,11 @@ impl Rig {
         Self::with(app, show)
     }
 
+    /// Whether the control named `label` is disabled.
+    fn disabled(&self, label: &str) -> bool {
+        self.fixture.tree().is_disabled_key(self.target(label).node)
+    }
+
     /// `draw` (the panel, or the panel with others) over `app`.
     fn with(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
         let app = Rc::new(RefCell::new(app));

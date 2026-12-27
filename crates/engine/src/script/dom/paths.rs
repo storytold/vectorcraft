@@ -74,7 +74,6 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use kurbo::ParamCurveArea;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
 use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 use vectorcraft_tools::params::gradient_params;
@@ -1462,9 +1461,8 @@ fn set_paint(h: &super::Host, item: Item, fill: bool, color: Option<Color>) -> s
 /// The paint new art gets for its fill or stroke, as `paint.setFill` or `paint.setStroke` params for
 /// the path `item`: a solid color, linked to its global or spot swatch while the document has that
 /// swatch; a gradient, a placed one moved onto the bounds of the path or of the compound path or
-/// compound shape whose paint it shows, as new art takes it; or a pattern.
-/// A fill or stroke of none gives black. A pattern that its swatch does not give as new art has it
-/// (its own placement, or a pattern the document does not have) throws an error.
+/// compound shape whose paint it shows, as new art takes it; or a pattern where new art places it.
+/// A fill or stroke of none gives black. A pattern the document does not have throws an error.
 fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Result<Value, HostError> {
     let mut ap = h.session.borrow().new_art();
     let top = |ap: &vectorcraft_doc::Appearance| if fill { ap.fill_paint() } else { ap.stroke_paint() };
@@ -1496,18 +1494,11 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
             }
             Ok(json!({"gradient": gradient_params(&g), "keepModel": true}))
         }
-        Paint::Pattern { pattern, .. } => {
-            let given = read_path(h, item, |st, _, _| {
-                let d = &st.doc;
-                d.swatch(pattern).map(|sw| sw.paint.clone()).or_else(|| d.pattern(pattern).map(|_| pattern_paint(pattern)))
-            })?;
-            match given {
-                Some(p) if p == paint => Ok(json!({"swatch": pattern})),
-                Some(_) => Err(HostError::Error(format!(
-                    "Cannot set {what}: new art's pattern `{pattern}` has a placement of its own, which is not available yet"
-                ))),
-                None => Err(HostError::Error(format!("Cannot set {what}: new art's pattern `{pattern}` is not in this document"))),
+        Paint::Pattern { pattern, xf } => {
+            if !read_path(h, item, |st, _, _| st.doc.pattern(pattern).is_some())? {
+                return Err(HostError::Error(format!("Cannot set {what}: new art's pattern `{pattern}` is not in this document")));
             }
+            Ok(super::patterns::placed(pattern, *xf))
         }
     }
 }
@@ -1569,6 +1560,18 @@ fn set_gradient_color(h: &super::Host, a: &[Data], fill: bool, gradient: &Data) 
     Ok(Data::Undefined)
 }
 
+/// Paints the fill (`fill`) or the stroke with the Pattern `pattern` placed by `m`, unless the path
+/// draws it there already.
+fn set_pattern_color(h: &super::Host, a: &[Data], fill: bool, pattern: &Data, m: super::matrix::Matrix) -> Answer {
+    let (item, look) = this_look(h, a)?;
+    let now = if fill { &look.fill } else { &look.stroke };
+    let name = super::resources::assigned_pattern(h, pattern, item.doc)?;
+    if let Some(paint) = super::patterns::paint_params(h, item.doc, &name, m, now)? {
+        edit_paint(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, paint)?;
+    }
+    Ok(Data::Undefined)
+}
+
 /// Paints the fill (`fill`) or the stroke with the color of argument 1.
 fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     if let Some((spot, tint)) = colors::spot_parts(arg(a, 1))? {
@@ -1576,6 +1579,9 @@ fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     }
     if let Some(gradient) = colors::gradient_part(arg(a, 1)) {
         return set_gradient_color(h, a, fill, gradient);
+    }
+    if let Some((pattern, m)) = super::patterns::parts(arg(a, 1))? {
+        return set_pattern_color(h, a, fill, pattern, m);
     }
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;

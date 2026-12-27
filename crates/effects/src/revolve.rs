@@ -137,9 +137,9 @@ pub fn validate_revolve(n: &Node, p: &Value) -> Result<(), String> {
     validate_revolve_in(None, n, p)
 }
 
-/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a live object other than a
-/// placed document and a clipping group revolve the art they show ([`resolve_for`]), cut for Revolve
-/// whatever 3D effect `n` carries now.
+/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a live object and a
+/// clipping group revolve the art they show ([`resolve_for`]), cut for Revolve whatever 3D effect `n`
+/// carries now.
 pub fn validate_revolve_in(doc: Option<&Document>, n: &Node, p: &Value) -> Result<(), String> {
     validate_in(doc, n, REVOLVE, p)
 }
@@ -845,8 +845,8 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
     revolve_art_in(None, n)
 }
 
-/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group, alone or in a group, revolve the art they show ([`resolve_for`]).
+/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a live object and a clipping
+/// group, alone or in a group, revolve the art they show ([`resolve_for`]).
 /// `None` too when that art can't be resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Vector, &mut None)
@@ -961,11 +961,17 @@ fn surface_meshes(
     let meshes = surface_meshes_of(path, shape.rule, b, fx, options, (&paint, opacity, member), art)?;
     let shown = surface.is_none() && !bare;
     let traced = if shown { crate::MeshPaint::outline_art(item, shape) } else { None };
+    let mut area = None;
     Ok(meshes
         .into_iter()
         .map(|m| {
-            let art = || vectorcraft_three_d::revolve_mesh_art(&m.mesh, b, options);
-            let paint = if shown { crate::MeshPaint::of(item, shape, traced.as_ref(), opacity * member, art) } else { None };
+            let art = |mesh: &vectorcraft_three_d::Mesh| vectorcraft_three_d::revolve_mesh_art(mesh, b, options);
+            let unrolled = m.graphics.as_ref().is_some_and(|g| g.unrolled);
+            let paint = if shown {
+                crate::MeshPaint::of(item, shape, traced.as_ref(), unrolled.then_some(&mut area), opacity * member, &m.mesh, art)
+            } else {
+                None
+            };
             let averaged = shown && paint.is_none() && crate::solids::is_picture(item.paint());
             crate::SolidMesh { paint, averaged, material, surface: surface.clone(), projection, blend, ..m }
         })

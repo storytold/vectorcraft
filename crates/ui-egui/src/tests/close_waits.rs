@@ -829,3 +829,33 @@ fn a_requests_close_all_counts_as_a_waiting_close_alls() {
     let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
     assert_eq!(listed, [saving, free]);
 }
+
+/// The same when the Close All then waits for that document's own file.
+#[test]
+fn a_persons_close_counts_when_a_saved_steps_close_all_waits_again() {
+    let (mut app, held, files, saving) = modified();
+    let second = Gate::default();
+    let (first, other_gate) = (held.clone(), second.clone());
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        let gate = if p == B { &other_gate } else { &first };
+        gate.wait();
+        files.lock().unwrap().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    app.replay("file.closeAll", json!({})).unwrap();
+    answer(&mut app, CloseAnswer::Save);
+    app.session.set_active(1);
+    rect(&mut app);
+    app.run("file.save", json!({"path": B})).unwrap();
+    assert_eq!(app.run("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+    held.open();
+    background::wait_until(&mut app, |app| !app.background.writes_for(saving));
+    frame(&mut app);
+    assert_eq!(uids(&app), [other], "{}", app.ui.status);
+    release(&mut app, &second);
+    release(&mut app, &second);
+    assert!(uids(&app).is_empty(), "{}", app.ui.status);
+    assert_eq!(listed(&app), [other]);
+}

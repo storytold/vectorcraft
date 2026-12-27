@@ -29,10 +29,9 @@ fn left_task_bar(a: &VectorcraftApp, name: &str) -> bool {
     a.ui.workspaces.edited.get(id).expect("left").task_bar
 }
 
-/// Preferences open with Keyboard Increment set to `increment`, searching for the name of the preference for new
-/// Repeaters.
-fn searching_for_the_repeater_option(increment: Value) -> crate::tests::panel_harness::Panel {
-    let sp = spec("repeaterResizeChangesCount").expect("a preference");
+/// Preferences open on the page of preference `key`, with Keyboard Increment set to `increment`.
+fn opened_for(key: &str, increment: Value) -> crate::tests::panel_harness::Panel {
+    let sp = spec(key).expect("a preference");
     let mut a = app();
     a.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     open(&mut a, Some(sp.category));
@@ -40,9 +39,23 @@ fn searching_for_the_repeater_option(increment: Value) -> crate::tests::panel_ha
     let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
     panel.room(egui::vec2(900.0, 700.0));
     panel.frame();
-    assert!(!panel.shows("Open Repeater"), "no row without a search");
+    panel
+}
+
+/// Types the name of preference `key` in the search field.
+fn search_for_the_name(panel: &mut crate::tests::panel_harness::Panel, key: &str) {
+    let sp = spec(key).expect("a preference");
     set_field(&mut panel.app(), "__search", json!(sp.label)).unwrap();
     panel.frame();
+}
+
+/// Preferences open with Keyboard Increment set to `increment`, searching for the name of the preference for new
+/// Repeaters.
+fn searching_for_the_repeater_option(increment: Value) -> crate::tests::panel_harness::Panel {
+    const KEY: &str = "repeaterResizeChangesCount";
+    let mut panel = opened_for(KEY, increment);
+    assert!(!panel.shows("Open Repeater"), "no row without a search");
+    search_for_the_name(&mut panel, KEY);
     panel
 }
 

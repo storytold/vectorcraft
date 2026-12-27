@@ -123,6 +123,7 @@ fn carried(s: &CharStyle) -> bool {
         underline: s.underline,
         strikethrough: s.strikethrough,
         all_caps: s.all_caps,
+        new_type: s.new_type,
         ..CharStyle::default()
     };
     only == *s

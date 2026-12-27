@@ -85,6 +85,54 @@ fn a_character_takes_what_its_paragraph_style_gives_under_its_own_style() {
     assert_eq!(TypeChanges::new(none.clone(), none).follow(None, Some("Body"), &base), None);
 }
 
+/// What new type was given by neither a style nor a person is saved only when there is such a value.
+/// A character saved without it reads as one that has none, and an unknown language as no value.
+#[test]
+fn the_values_new_type_was_made_with_are_saved_only_when_set() {
+    use serde_json::json;
+    let plain = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, ..CharStyle::default() };
+    let mut saved = serde_json::to_value(&plain).unwrap();
+    assert_eq!(saved.get("newType"), None);
+    assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap().new_type, NewTypeDefaults::default());
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    assert_eq!(
+        serde_json::to_value(CharStyle { new_type: made, ..plain.clone() }).unwrap()["newType"],
+        json!({"language": "de", "charAlign": "emBoxCenter"})
+    );
+    for (file, read) in [
+        (json!({"language": "de", "charAlign": "emBoxCenter"}), made),
+        (json!({"language": "de"}), NewTypeDefaults { language: Some("de"), char_align: None }),
+        (json!({"language": "no such language"}), NewTypeDefaults::default()),
+    ] {
+        saved["newType"] = file;
+        assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap(), CharStyle { new_type: read, ..plain.clone() });
+    }
+}
+
+/// Type that still has the language and the Character Alignment it was made with takes a paragraph
+/// style's, and gets its own back from a style that sets none. Without a record of them, or once a
+/// person set the same values, both are overrides.
+#[test]
+fn values_nobody_set_follow_the_paragraph_style() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    let chars = attrs(json!({"language": "fr", "charAlign": "icfTop"}));
+    d.para_styles.push(TextStyleDef { char_attrs: chars, ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    let new = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, new_type: made, ..CharStyle::default() };
+    let body = changes.follow(None, Some("Body"), &new).unwrap();
+    assert_eq!((body.language.as_deref(), body.char_align, body.new_type), (Some("fr"), CharAlign::IcfTop, made));
+    assert_eq!(changes.follow(Some("Body"), None, &body), Some(new.clone()));
+    assert_eq!(changes.clear(Some("Body"), None, &CharStyle { language: Some("tr".into()), ..body }), Some(new.clone()));
+    let mut set = new.clone();
+    set.choose_language(Some("de".into()));
+    set.choose_char_align(CharAlign::EmBoxCenter);
+    assert_eq!(set, CharStyle { new_type: NewTypeDefaults::default(), ..new });
+    assert_eq!(changes.follow(None, Some("Body"), &set), None);
+}
+
 /// New type is in the document's language where no style sets one: it takes a paragraph style's
 /// language, as type in the default language does, and goes back to the document's. A language set on
 /// the character, or given by the Normal character style, is another matter.
@@ -507,18 +555,23 @@ fn character_stroke_numbers_are_kept_in_range() {
     assert_eq!(CharStyle::check_whole_numbers(saved.as_object().unwrap()), Ok(()));
 }
 
-/// A character style saved with a null miter limit holds the largest one once its file opens, as
-/// its type does, so the style commands take it. A style's other nulls and limits stay.
+/// A style saved with a null miter limit, a paragraph style's character attributes included, holds
+/// the largest one once its file opens, as its type does, so the style commands take it. A style's
+/// other nulls and limits stay.
 #[test]
 fn a_character_styles_null_miter_limit_becomes_the_largest() {
     use serde_json::{Value, json};
     let mut d = crate::Document::new(100.0, 100.0);
     for attrs in [json!({"stroke_miter_limit": null, "leading": null}), json!({"stroke_miter_limit": 4.0}), json!({"size": 12.0})] {
-        d.char_styles.push(TextStyleDef::new("Inked", attrs.as_object().cloned().unwrap()));
+        let attrs = attrs.as_object().cloned().unwrap();
+        d.para_styles.push(TextStyleDef { char_attrs: attrs.clone(), ..TextStyleDef::new("Inked", Default::default()) });
+        d.char_styles.push(TextStyleDef::new("Inked", attrs));
     }
     d.keep_values_in_range();
-    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| s.attrs.get("stroke_miter_limit").and_then(Value::as_f64)).collect();
+    let limit = |attrs: &serde_json::Map<String, Value>| attrs.get("stroke_miter_limit").and_then(Value::as_f64);
+    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| limit(&s.attrs)).collect();
     assert_eq!(limits, [Some(500.0), Some(4.0), None]);
+    assert_eq!(d.para_styles.iter().map(|s| limit(&s.char_attrs)).collect::<Vec<_>>(), limits);
     assert_eq!(d.char_styles[0].attrs.get("leading"), Some(&Value::Null));
     assert_eq!(CharStyle::check_whole_numbers(&d.char_styles[0].attrs), Ok(()));
 }
@@ -784,6 +837,20 @@ fn list_levels_count_their_own_numbers_and_save_only_past_the_first() {
     saved["listLevelCounts"] = serde_json::json!((1..=20).collect::<Vec<u32>>());
     let opened = serde_json::from_value::<TextObject>(saved).unwrap();
     assert_eq!(opened.list_level_counts, (1..=8).collect::<Vec<u32>>(), "a file keeps only the counts of levels 2 to 9");
+}
+
+/// A frame saves which of its end paragraphs are in polytonic Greek only when one of them is, so the
+/// frames of a symbol's art, which are in no thread, keep their line breaks when a file opens.
+#[test]
+fn a_frame_saves_its_polytonic_ends_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "λέγοντες", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("polytonicEnds").is_none());
+    for (first, last, saved_as) in [(true, false, r#"{"first":true}"#), (false, true, r#"{"last":true}"#)] {
+        t.polytonic_ends = PolytonicEnds { first, last };
+        let saved = serde_json::to_value(&t).unwrap();
+        assert_eq!(saved["polytonicEnds"].to_string(), saved_as);
+        assert_eq!(serde_json::from_value::<TextObject>(saved).unwrap().polytonic_ends, t.polytonic_ends);
+    }
 }
 
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
@@ -1589,6 +1656,35 @@ fn an_unchanged_overlap_is_measured_once() {
     member.transform(Affine::translate((5.0, 0.0)), false);
     assert_wraps_by(&moved, Rect::new(15.0, 0.0, 20.0, 20.0), "moved");
     assert_eq!(measured() - start, 2);
+}
+
+/// The wrap work estimate counts the marked clipping path, not the clip's bottom member.
+#[test]
+fn marked_clip_wrap_estimate_matches_the_selected_outline() {
+    use std::sync::Arc;
+
+    use crate::{Appearance, Document, Node, NodeKind};
+    use craft_geom::shapes;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.default_layer();
+    let id = doc.alloc_id();
+    doc.insert(layer, usize::MAX, Node::new(id, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let mut artwork = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+    artwork.subpaths.extend(shapes::ellipse(Rect::new(10.0, 10.0, 80.0, 80.0)).subpaths);
+    let art = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
+    let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default_art());
+    mask.set_clipping_path(true);
+    let selected = wrap_outline(&mask);
+    let mut clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+    clip.extras_mut().wrap = Some(TextWrap::default());
+    assert_eq!(wrap_outline(&clip), selected);
+    doc.insert(layer, usize::MAX, clip).unwrap();
+    let anchors: usize = selected.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    // The clip is a group, so each subpath may also end a member.
+    let member_ends = selected.subpaths.len();
+    assert_eq!(wrap_work(&doc), anchors + member_ends + 1);
+    assert_eq!(wrap_copy_units(&doc), anchors + selected.subpaths.len() + member_ends + 1);
 }
 
 #[test]

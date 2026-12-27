@@ -115,6 +115,7 @@ pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
+mod tiff_page;
 pub mod trace;
 pub mod twist;
 pub mod variables;
@@ -155,8 +156,8 @@ pub use node::Knockout;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId,
-    NodeKind, OpacityMask, ShapeSource,
+    BentType, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras,
+    NodeId, NodeKind, OpacityMask, ShapeSource, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};
@@ -179,8 +180,8 @@ pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign, TabStop, TextFlow,
-    TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign,
+    TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
@@ -195,6 +196,7 @@ use vectorcraft_color::{Swatch, SwatchGroup};
 
 mod artboard;
 mod canvas_range;
+mod clipping_paths;
 mod document;
 mod document_ext;
 mod materials;
@@ -213,6 +215,7 @@ pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
+pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
 pub use document_guides::{AngledGuides, GuideTransform};
@@ -239,13 +242,15 @@ pub struct SvgSourceId {
 pub struct BrushPlate {
     data: Arc<BrushPlateData>,
     spot_ink: bool,
+    postscript: bool,
+    /// Made by [`Self::drawn`].
+    drawn: bool,
 }
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
-    postscript: bool,
 }
 
 impl BrushPlate {
@@ -260,8 +265,8 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false };
-        Self { data: Arc::new(data), spot_ink: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false }
     }
 
     /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
@@ -290,12 +295,31 @@ impl BrushPlate {
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true };
-        Self { data: Arc::new(data), spot_ink: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols };
+        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false }
     }
 
+    /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.
     pub fn is_postscript(&self) -> bool {
-        self.data.postscript
+        self.postscript && !self.drawn
+    }
+
+    /// Whether overprinting art that puts some of the ink down replaces the ink below it, as on
+    /// every PostScript plate, drawn ([`Self::drawn`]) or not.
+    pub fn replaces_ink(&self) -> bool {
+        self.postscript
+    }
+
+    /// Whether this is a PostScript plate that is drawn before it is written ([`Self::drawn`]).
+    pub fn is_drawn(&self) -> bool {
+        self.drawn
+    }
+
+    /// The same conversion for drawing a PostScript plate where its transparency is flattened: the
+    /// drawn art shows the ink its overprints leave as it is
+    /// ([`overprint::darken_uneven_overprints`]).
+    pub fn drawn(&self) -> Self {
+        Self { drawn: true, ..self.clone() }
     }
 
     pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
@@ -315,7 +339,7 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data) && self.spot_ink == other.spot_ink
+        Arc::ptr_eq(&self.data, &other.data) && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
     }
 }
 

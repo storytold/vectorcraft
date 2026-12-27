@@ -1244,6 +1244,43 @@ fn gradient_picker_preserves_other_stops_changed_while_open() {
 }
 
 #[test]
+fn returning_to_the_opening_stop_color_keeps_its_swatch_after_another_stop_changes() {
+    let (mut app, ctx) = app_with_ink(false);
+    let stops = json!([{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    set_hex(&mut app, &ctx, "#ff0000");
+    assert_eq!(gradient_stop_hexes(&app, false)[0], "#ff0000");
+    app.run("paint.editGradient", json!({"stroke": false, "stop": {"index": 1, "color": "#223344"}})).unwrap();
+    set_hex(&mut app, &ctx, "#0066cc");
+    assert!(app.session.in_interaction());
+    ok(&mut app, &ctx);
+    let Paint::Gradient(g) = paint_of(&app, false) else { panic!("expected a gradient") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+    assert_eq!(g.gradient.stops[1].color.to_hex(), "#223344");
+}
+
+#[test]
+fn returning_to_the_opening_stop_color_keeps_its_renamed_swatch() {
+    let (mut app, ctx) = app_with_ink(false);
+    let stops = json!([{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    app.run("swatch.edit", json!({"name": "Ink", "newName": "Renamed"})).unwrap();
+
+    set_hex(&mut app, &ctx, "#ff0000");
+    assert_eq!(gradient_stop_hexes(&app, false)[0], "#ff0000");
+    set_hex(&mut app, &ctx, "#0066cc");
+    assert!(app.session.in_interaction());
+    ok(&mut app, &ctx);
+
+    let Paint::Gradient(g) = paint_of(&app, false) else { panic!("expected a gradient") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Renamed"));
+}
+
+#[test]
 fn freeform_gradient_with_no_points_stays_a_gradient_on_unchanged_ok() {
     let (mut app, ctx) = app();
     app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();

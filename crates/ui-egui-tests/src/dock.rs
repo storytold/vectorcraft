@@ -654,11 +654,15 @@ pub(crate) mod tests {
                 app.session.prefs.numbers_without_units_are_points = !points;
             }),
             ("the keyboard increment", |app| app.session.prefs.keyboard_increment = 3.0),
+            ("Constrain Angle", |app| app.session.prefs.constrain_angle = 15.0),
             ("Scale Corners", |app| app.session.prefs.scale_corners = !app.session.prefs.scale_corners),
             ("Scale Strokes & Effects", |app| app.session.prefs.scale_strokes = !app.session.prefs.scale_strokes),
             ("new art with basic appearance", |app| app.session.prefs.new_art_basic = !app.session.prefs.new_art_basic),
             ("Use Preview Bounds", |app| app.session.prefs.use_preview_bounds = !app.session.prefs.use_preview_bounds),
             ("Measure Type by Glyph Bounds", |app| app.session.prefs.type_glyph_bounds = !app.session.prefs.type_glyph_bounds),
+            ("Keep Bounding Box Square to the Page", |app| {
+                app.session.prefs.bounding_box_stays_square = !app.session.prefs.bounding_box_stays_square;
+            }),
             ("Trim Inner Stroke Lobes", |app| {
                 app.session.prefs.trim_inner_stroke_lobes = !app.session.prefs.trim_inner_stroke_lobes;
             }),

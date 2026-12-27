@@ -248,6 +248,26 @@ fn grid_prefs_apply_to_open_documents() {
     assert_eq!((g.spacing, g.subdivisions), (36.0, 4));
 }
 
+/// A native document keeps the grid it was saved with until a grid preference is set, also to the value the preference
+/// has. Another preference leaves the document's grid alone.
+#[test]
+fn setting_a_grid_pref_again_replaces_a_documents_own_grid() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("prefs.set", &json!({"values": {"gridlineEvery": 18, "gridSubdivisions": 3}})).unwrap();
+    let native = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    s.execute("prefs.set", &json!({"values": {"gridlineEvery": 36, "gridSubdivisions": 4}})).unwrap();
+    s.execute("document.open", &json!({"name": "saved.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&native)})).unwrap();
+    let grid = |s: &Session| {
+        let g = &s.doc().unwrap().doc.grid;
+        (g.spacing, g.subdivisions)
+    };
+    s.execute("prefs.set", &json!({"key": "gridsInBack", "value": false})).unwrap();
+    assert_eq!(grid(&s), (18.0, 3));
+    s.execute("prefs.set", &json!({"key": "gridlineEvery", "value": 36})).unwrap();
+    assert_eq!(grid(&s), (36.0, 4));
+}
+
 /// The grid preferences are not an undo step in the documents they apply to, so undo and redo
 /// leave the grid as the preferences set it.
 #[test]
@@ -1205,6 +1225,8 @@ fn default_language_is_the_language_of_new_type() {
     assert_eq!(s.prefs.hyphenation_language, "de", "a name is stored as its tag");
     assert_eq!(new_type(&mut s).1.as_deref(), Some("de"));
     assert_eq!(type_language(&s, before), None, "type already there stays as it is");
+    set_pref(&mut s, "hyphenationLanguage", json!("Kashmiri: Devanagari"));
+    assert_eq!(new_type(&mut s).1.as_deref(), Some("ks-Deva"), "the tag keeps its script");
 
     s.execute("document.setup", &json!({"language": "French"})).unwrap();
     assert_eq!(new_type(&mut s).1.as_deref(), Some("fr"), "the document's own language comes first");
@@ -3991,6 +4013,20 @@ fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
     }
     let mut s = Session::new();
     assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
+}
+
+/// Preferences saved with `showCenterlineCommand` and `repeatPreviewRadialMirror`, settings there no longer are, load
+/// with their other settings, and neither key is saved again.
+#[test]
+fn saved_preferences_with_the_removed_centerline_and_repeat_preview_settings_load() {
+    let saved = json!({"showCenterlineCommand": false, "repeatPreviewRadialMirror": true, "repeatOptionsOnMake": true});
+    let read: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(read.repeat_options_on_make, "the other settings are read");
+    let mut s = Session::new();
+    for key in ["showCenterlineCommand", "repeatPreviewRadialMirror"] {
+        assert!(read.to_json().get(key).is_none(), "{key} is not saved again");
+        assert!(s.execute("prefs.set", &json!({"key": key, "value": true})).is_err(), "there is no setting {key}");
+    }
 }
 
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once

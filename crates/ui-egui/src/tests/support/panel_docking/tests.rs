@@ -185,6 +185,11 @@ impl Harness {
         let focus = self.focus?;
         self.nodes.iter().find(|(id, _)| *id == focus).map(|(_, node)| node)
     }
+
+    /// The first node named `label` in the last frame.
+    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
+        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
+    }
 }
 
 /// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to

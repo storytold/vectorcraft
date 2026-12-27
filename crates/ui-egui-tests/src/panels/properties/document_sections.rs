@@ -15,7 +15,7 @@ pub(crate) mod tests {
         panel.room(egui::vec2(300.0, 200.0));
         panel.frame();
         panel.frame();
-        for name in ["Keyboard Increment", "Scale Strokes & Effects", "Snap to Grid"] {
+        for name in ["Keyboard Increment", "Constrain Angle", "Scale Strokes & Effects", "Snap to Grid"] {
             assert!(panel.shows(name), "the panel registers {name:?} below the fold");
             assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
         }

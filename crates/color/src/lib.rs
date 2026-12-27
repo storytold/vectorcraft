@@ -17,12 +17,13 @@ pub mod oklab;
 pub mod palette_io;
 pub mod recolor;
 pub mod swatch;
+pub mod value;
 pub mod wcag;
 
 pub use blend::BlendMode;
 pub use contour::{ContourDirection, ContourGradient};
 pub use freeform::{Freeform, FreeformMode, FreeformPoint};
-pub use gradient::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop};
+pub use gradient::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve};
 pub use libraries::SwatchLibrary;
 pub use swatch::{Swatch, SwatchGroup, default_swatches};
 

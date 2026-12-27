@@ -37,8 +37,13 @@ impl ParaSheets {
     pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64, mut room: impl FnMut(&V) -> bool) -> Self {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
+        // The sheets hold no character attributes.
+        let define = |d: &TextStyleDef, base: &ParaStyle, at: f64| {
+            let (style, set, held) = defined(base, &d.attrs, at);
+            (style, set, held && d.char_attrs.is_empty())
+        };
         let base = ParaStyle::default();
-        let (mut normal, _, mut held) = normals.next().map_or((base.clone(), Map::new(), true), |d| defined(&base, &d.attrs, at));
+        let (mut normal, _, mut held) = normals.next().map_or((base.clone(), Map::new(), true), |d| define(d, &base, at));
         // The attributes of Normal, and those its sheet writes: left-to-right is the key left out.
         let sheet = |normal: &ParaStyle| {
             let whole = attributes(normal, &normal.tabs, at);
@@ -59,7 +64,7 @@ impl ParaSheets {
         let mut stops = MAX_PARA_STYLE_TABS.saturating_sub(normal.tabs.len());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
-            let (mut style, mut set, mut held) = defined(&normal, &d.attrs, at);
+            let (mut style, mut set, mut held) = define(d, &normal, at);
             if style.tabs.len() > stops && set.remove("tabs").is_some() {
                 (style.tabs, held) = (normal.tabs.clone(), false);
             }

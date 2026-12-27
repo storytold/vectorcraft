@@ -721,9 +721,10 @@ struct Lifted {
 }
 
 /// Whether `n` is written as a knockout group, inside a knockout group when `enclosing`: it is one,
-/// or it is a live object whose expanded art is.
+/// or it is a blend whose steps are. The art of any other live object is not
+/// ([`Node::members_knock_out`]).
 fn written_as_knockout(n: &Node, enclosing: bool) -> bool {
-    n.knocks_out(enclosing) || (vectorcraft_doc::live::is_live(n) && n.knockout.resolve(enclosing))
+    n.members_knock_out(enclosing)
 }
 
 /// Whether SVG isolates `n` for its opacity, blend mode, clipping path or raster effects.
@@ -756,13 +757,14 @@ fn sole_member(n: &Node) -> Option<usize> {
     if n.appearance.items.iter().any(item_paints) || n.appearance.effects.iter().any(|e| e.visible) {
         return None;
     }
-    let mut shown = children.iter().enumerate().skip(usize::from(clip)).filter(|(_, c)| !paints_nothing(c));
+    let clip_at = n.clipping_path_index();
+    let mut shown = children.iter().enumerate().filter(|(i, c)| Some(*i) != clip_at && !paints_nothing(c));
     let (sole, _) = shown.next()?;
     if shown.next().is_some() {
         return None;
     }
     if clip {
-        let paint = children.first()?.clip_paint();
+        let paint = n.clipping_path()?.clip_paint();
         if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
             return None;
         }
@@ -1730,7 +1732,8 @@ impl Writer<'_> {
     /// is a picture of its own. The mask's flags name that group, so import leaves it out.
     fn mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
         let backdrop = !m.clip || m.invert;
-        let isolated = backdrop && self.blends_with_backdrop(&m.art);
+        let drawn = m.drawn_art();
+        let isolated = backdrop && self.blends_with_backdrop(&drawn);
         let mid = self.fresh_id("mask");
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // nor shares masks with the object.
@@ -1739,7 +1742,7 @@ impl Writer<'_> {
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // Nothing is below the art on the canvas.
         self.wrapped = true;
-        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&m.art));
+        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&drawn));
         self.wrapped = false;
         self.shared_masks = shared_masks;
         self.knockout = knockout;
@@ -2015,7 +2018,7 @@ impl Writer<'_> {
             if depth >= MAX_REACH_DEPTH {
                 return None;
             }
-            let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+            let (g, _) = vectorcraft_effects::expand_painted(self.doc, || vectorcraft_effects::expand_live_deep(Some(self.doc), n));
             let Some(gb) = g.visual_bounds_with(symbols) else { return Some(own) };
             let past = [b.x0 - gb.x0, b.y0 - gb.y0, gb.x1 - b.x1, gb.y1 - b.y1].into_iter().fold(0.0, f64::max);
             return Some(own + past + self.paint_reach(symbols, art_reach, &g, gb, depth + 1)?);
@@ -2084,6 +2087,17 @@ impl Writer<'_> {
         if is_isolated && !n.isolate && !self.tiny() && self.blends_in(n).written { MIXES_ATTR } else { "" }
     }
 
+    /// The art that live object or distorted image `n` is written as, with the fills and strokes of
+    /// the groups in it as elements ([`vectorcraft_effects::expand_painted`]).
+    fn live_art(&mut self, n: &Node) -> Node {
+        let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        art
+    }
+
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
     fn group_props(&self, n: &Node) -> Props {
         let mut p = css::transparency(n);
@@ -2100,7 +2114,7 @@ impl Writer<'_> {
         // A filled clipping path paints first in the clipped group, where import would take its
         // fill for one more element.
         let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-            || n.children().and_then(|c| c.first()).is_none_or(|clip| clip.clip_paint().fill.is_none());
+            || n.clipping_path().is_none_or(|clip| clip.clip_paint().fill.is_none());
         let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
         let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
         (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
@@ -2765,7 +2779,9 @@ impl Writer<'_> {
                 self.unclipped_group(n, children, isolated);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let Some((clip, rest)) = children.split_first() else { return };
+                let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
+                // The clipped members, bottom to top, wherever the clipping path sits among them.
+                let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
                 let cid = self.clip_path_id();
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
@@ -2820,7 +2836,7 @@ impl Writer<'_> {
                 }
                 let start = self.body.trim_end().len().saturating_sub(1);
                 self.wrapped = member_over_nothing(n, isolated);
-                self.group_children(n, rest, None);
+                self.group_children(n, &rest, None);
                 self.wrapped = false;
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.
                 if let Some(at) = wrapper
@@ -2904,7 +2920,11 @@ impl Writer<'_> {
                 let a = self.attrs(&props);
                 // A CMYK document draws every image's inks through its own profile.
                 let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
-                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else { return };
+                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else {
+                    // The image has neither pixels nor a file to name.
+                    self.warn(UNDECODED);
+                    return;
+                };
                 self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -3019,10 +3039,13 @@ impl Writer<'_> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { hidden: self.opts.hidden_layers, masks: !self.tiny(), ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                let (mut g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, || self.live_art(n));
+                if undistorted {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                if vectorcraft_doc::live::draws_as_one_element(n) {
+                    g.knockout = vectorcraft_doc::live::group_knockout(n, self.knockout);
+                }
                 self.wrapped = isolated;
                 self.node_body(&g);
             }
@@ -3805,5 +3828,64 @@ mod stroke_placement_tests {
             assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });
+    }
+}
+
+#[cfg(test)]
+mod placed_art_tests {
+    use super::*;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, PlacedDocument};
+    use vectorcraft_effects::REPEATER_UNDISTORTED;
+
+    /// A document prepared for export that places a file with a red square, of which baking made
+    /// `baked` blue ones.
+    fn with_placed_file(baked: Option<usize>) -> Document {
+        let square = |color| {
+            let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), look))
+        };
+        let p = PlacedDocument {
+            link: LinkInfo::new("squares.vectorcraft"),
+            key: "svg-baked-too-large".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let art = Node::group(NodeId(0), vec![square(Color::rgb8(255, 0, 0))]);
+        let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+        let (key, layer) = (p.key.clone(), d.layers[0].id);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(layer), 0, placed).unwrap();
+        let mut d = d.with_placed_art().into_owned();
+        if let Some(n) = baked {
+            d.bake_placed_art(&key, Node::group(NodeId(0), vec![square(Color::rgb8(0, 0, 255)); n]));
+        }
+        d
+    }
+
+    /// A placement whose baked art makes more objects than an expansion may is written as the file has
+    /// it, with a warning.
+    #[test]
+    fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+        let written = |d: &Document, room| {
+            let write = || super::super::write(d, &Default::default(), None, "", None).0;
+            let out = vectorcraft_doc::live::with_generation_budget(room, write);
+            let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
+            (out.svg, warned)
+        };
+        let (own, baked) = (with_placed_file(None), with_placed_file(Some(200)));
+        let (plain, warned) = written(&own, 1_000);
+        assert!(plain.contains("#ff0000") && !warned);
+        let (all, warned) = written(&baked, 1_000);
+        assert!(all.contains("#0000ff") && !all.contains("#ff0000") && !warned);
+        assert_eq!(written(&baked, 150), (plain, true));
     }
 }

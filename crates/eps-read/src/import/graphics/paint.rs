@@ -29,6 +29,12 @@ pub(crate) fn tilings_compared() -> u64 {
 /// Most items read of a colour space's array: the family name and three operands.
 const SPACE_ITEMS: usize = 4;
 
+/// The memory that listing spot ink `name` takes ([`Interp::list_spot`]): both lists keep the name until
+/// the program ends.
+pub(crate) fn spot_bytes(name: &str) -> usize {
+    2 * name.len() + std::mem::size_of::<(String, Color)>() + std::mem::size_of::<(Rc<str>, Color)>()
+}
+
 impl Interp<'_> {
     // ---------- colour ----------
 
@@ -192,17 +198,12 @@ impl Interp<'_> {
                     }
                     [one] => {
                         self.spend_bytes(one.len())?;
-                        let full = match self.out.spot_colors.get(one) {
-                            Some(c) => *c,
+                        let full = match self.spot_color(one) {
+                            Some(c) => c,
                             None => {
                                 let c = self.tint_color(alt, tint, &[1.0])?;
-                                // Both lists keep the name until the program ends.
-                                let entries = std::mem::size_of::<(String, Color)>() + std::mem::size_of::<(Rc<str>, Color)>();
-                                self.alloc(2 * one.len() + entries)?;
-                                self.out.spots.push((one.to_string(), c));
-                                // The tint transform may have listed this ink already: the color
-                                // listed first stays.
-                                self.out.spot_colors.entry(one.clone()).or_insert(c);
+                                self.alloc(spot_bytes(one))?;
+                                self.list_spot(one, c);
                                 c
                             }
                         };
@@ -221,6 +222,19 @@ impl Interp<'_> {
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
         })
+    }
+
+    /// The color at full tint of spot ink `name`, when the art used it already.
+    pub fn spot_color(&self, name: &str) -> Option<Color> {
+        self.out.spot_colors.get(name).copied()
+    }
+
+    /// List spot ink `name`, of `color` at full tint, among those the art uses. A color listed for
+    /// it already stays: its tint transform may use the ink itself. The caller counts what that takes
+    /// ([`spot_bytes`]) first.
+    pub fn list_spot(&mut self, name: &Rc<str>, color: Color) {
+        self.out.spots.push((name.to_string(), color));
+        self.out.spot_colors.entry(name.clone()).or_insert(color);
     }
 
     /// Count `bytes` that a paint or a type style takes ([`super::paint_bytes`]) in the art drawn.

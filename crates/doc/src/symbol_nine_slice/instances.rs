@@ -3,7 +3,7 @@
 
 use craft_geom::{Affine, Point, Rect};
 
-use super::{MAX_SLICE_DEPTH, NineSliceMap, finite, plain_paint};
+use super::{MAX_SLICE_DEPTH, Nesting, NineSliceMap, finite, plain_paint};
 use crate::pattern::MaskScope;
 use crate::{Node, NodeKind, SymbolBoxes};
 
@@ -32,7 +32,7 @@ impl InstancePieces {
     /// The instances in symbol art `art`, measured by `boxes` as [`NineSliceMap::place_with`]
     /// measures them.
     pub fn of(art: &Node, boxes: &SymbolBoxes) -> Self {
-        let art = Piece::of(art, MaskScope::default(), boxes, 0);
+        let art = Piece::of(art, MaskScope::default(), boxes, Nesting::default());
         let len = art.as_ref().map_or(0, Piece::len);
         Self { art, len }
     }
@@ -50,11 +50,11 @@ impl InstancePieces {
 }
 
 impl Piece {
-    /// `n`, whose masks move as `outer` says, at nesting depth `depth`, following
+    /// `n`, whose masks move as `outer` says, nested as `at` says, following
     /// [`NineSliceMap::place_at`]; `None` when it holds no instance.
-    fn of(n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32) -> Option<Self> {
+    fn of(n: &Node, outer: MaskScope, boxes: &SymbolBoxes, at: Nesting) -> Option<Self> {
         let path = matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Path { .. });
-        let splits = depth < MAX_SLICE_DEPTH && (path || matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+        let splits = at.depth < MAX_SLICE_DEPTH && (path || matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
         if !splits {
             let mut instances = vec![];
             collect(n, outer, true, &mut instances);
@@ -64,7 +64,7 @@ impl Piece {
         let mut parts = vec![];
         if let Some(mask) = n.extras().mask.as_deref() {
             if scope.moves(mask) {
-                parts.extend(Self::of(&mask.art, scope.mask_art(), boxes, depth + 1));
+                parts.extend(Self::of(&mask.art, scope.mask_art(), boxes, at.mask_art()));
             } else {
                 let mut kept = vec![];
                 collect(&mask.art, scope.mask_art(), false, &mut kept);
@@ -73,8 +73,11 @@ impl Piece {
                 }
             }
         }
-        parts.extend(n.children().into_iter().flatten().filter_map(|c| Self::of(c, scope, boxes, depth + 1)));
-        (!parts.is_empty()).then(|| Self::Split { bounds: n.geometric(Some(boxes)), parts, whole_when_clipped: path && !plain_paint(n) })
+        let clip_at = n.clipping_path_index();
+        let members = n.children().into_iter().flatten().enumerate();
+        parts.extend(members.filter_map(|(k, c)| Self::of(c, scope, boxes, at.member(clip_at == Some(k)))));
+        let whole_when_clipped = path && !at.clips && !plain_paint(n);
+        (!parts.is_empty()).then(|| Self::Split { bounds: n.geometric(Some(boxes)), parts, whole_when_clipped })
     }
 
     fn len(&self) -> usize {
@@ -212,7 +215,14 @@ mod tests {
         let children = vec![Arc::new(masked(bar, mask, true)), Arc::new(other)];
         let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero });
         compound.appearance = Appearance::basic(gradient, Paint::None, 0.0).into();
-        members.push(compound);
+        members.push(compound.clone());
+        // A clip group whose clipping path, painted with a gradient, lies above the art it clips.
+        let mut clip_path = path(&mut d, across, compound.appearance.fill().unwrap().paint.clone());
+        clip_path.set_clipping_path(true);
+        let (clip_path, clipped) = (masked(clip_path, pair(&mut d), true), dot(&mut d, 20.0, 45.0));
+        let mut clip = group(&mut d, vec![clipped, clip_path]);
+        clip.set_clips(true);
+        members.push(clip);
         for linked in [true, false] {
             let (shown, mask) = (pair(&mut d), pair(&mut d));
             members.push(masked(shown, mask, linked));

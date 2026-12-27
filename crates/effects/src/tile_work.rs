@@ -529,7 +529,7 @@ impl Measure<'_> {
             return true;
         }
         let shapes = crate::group::member_shapes(Some(self.doc), n);
-        let bounds = crate::reshape::clip_bounds(n);
+        let bounds = crate::reshape::clip_bounds(Some(self.doc), n);
         rows.into_iter().all(|row| crate::group::item_art(n.id, row, &shapes, bounds).is_none_or(|art| self.node(&art, true)))
     }
 

@@ -5,7 +5,7 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::text::TypeStyles;
+use vectorcraft_doc::text::{FileFonts, TypeStyles, text_hash};
 use vectorcraft_doc::{
     Appearance, CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, RubySpan, Selection, TextKind, TextObject, TextRun, TypeFragment,
 };
@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -243,6 +243,9 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
     // The first frame takes the whole story first, so the replace keeps the story's first style
     // and paragraph styles follow as for one type object.
     let t = text_mut(d, first).ok_or(EngineError::NoNode(first))?;
+    if let Some(fonts) = same_story_fonts(&frames, text) {
+        t.file_fonts = Some(fonts);
+    }
     t.runs = vectorcraft_text::thread::story(&refs);
     t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&refs, &[]));
     set_plain_text(d, first, text)?;
@@ -259,6 +262,24 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
         refresh_bounds(t);
     }
     Ok(last)
+}
+
+/// The fonts a file carries for the story of `frames`, for one frame to hold it whole, when `text` is
+/// the text the story has and every frame with text is drawn in the same ones.
+fn same_story_fonts(frames: &[TextObject], text: &str) -> Option<Box<FileFonts>> {
+    let mut filled = frames.iter().filter(|t| t.runs.iter().any(|r| !r.text.is_empty()));
+    let first = filled.next()?;
+    let fonts = first.file_fonts_in_use();
+    if fonts.is_empty() || !filled.all(|t| t.file_fonts_in_use() == fonts) {
+        return None;
+    }
+    let story: String = frames.iter().flat_map(|t| &t.runs).map(|r| r.text.as_str()).collect();
+    if story != text {
+        return None;
+    }
+    let mut kept = first.file_fonts.clone()?;
+    kept.text = text_hash([text]);
+    Some(kept)
 }
 
 /// The byte offset that `k` holds, read with [`index`].
@@ -334,11 +355,8 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         clear_text(d, &clear)?;
         let type_styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-        let caret = edit::replace_runs(t, a, b, &insert, styled.as_deref(), paras, &type_styles);
-        if let Some(ruby) = ruby {
-            t.ruby = ruby;
-            t.normalize_ruby();
-        }
+        let new = edit::Replacement { insert: &insert, runs: styled.as_deref(), paras, ruby };
+        let caret = edit::replace_styled(t, a, b, new, &type_styles);
         refresh_bounds(t);
         Ok(caret)
     })?;
@@ -423,10 +441,13 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             // included, which are registered once the paste is done.
             let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
             clear_text(d, &clear)?;
+            let type_styles = TypeStyles::of(d);
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
             t.first_para_continues = first_continues;
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
+            let around = edit::ParagraphEdit::of(t, a, b);
             let caret = edit::paste_range(t, a, b, &f, continues);
+            around.follow(t, caret, f.runs.is_empty(), &type_styles);
             added.set(imported.added > 0);
             refresh_bounds(t);
             Ok((caret, imported))
@@ -1176,7 +1197,7 @@ impl CharChange {
     /// [`Self::apply`].
     fn apply_cjk(&self, st: &mut CharStyle) {
         if let Some(v) = self.char_align {
-            st.char_align = v;
+            st.choose_char_align(v);
         }
         if let Some(v) = self.char_direction {
             st.char_direction = v;
@@ -1316,7 +1337,7 @@ impl CharChange {
             st.font_height_reference = v;
         }
         if let Some(v) = &self.language {
-            st.language.clone_from(v);
+            st.choose_language(v.clone());
         }
         if self.clear_glyph_alternate {
             st.glyph_alternate = None;
@@ -2258,6 +2279,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         paras: Vec::new(),
         first_para_continues: false,
         first_para_lead: None,
+        polytonic_ends: Default::default(),
         area: Default::default(),
         path_effect: Default::default(),
         path_align: Default::default(),
@@ -2360,6 +2382,56 @@ pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
     let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
     Some((id, at("start"), at("end"), story))
+}
+
+/// An ordered character range, or None at a caret. During typing, the tool's byte offsets
+/// refer to text that may not be in the document yet. Otherwise, local ranges round down
+/// to character boundaries when both offsets are within the document text.
+pub(crate) fn selected_characters(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
+    let (id, a, b, story) = selection_scope(s)?;
+    if super::edit::typing_in_progress(s) {
+        return (a != b).then_some((id, a.min(b), a.max(b), story));
+    }
+    round_character_scope(s, (id, a, b, story))
+}
+
+fn round_character_scope(s: &Session, (id, a, b, story): (NodeId, usize, usize, bool)) -> Option<(NodeId, usize, usize, bool)> {
+    if a == b {
+        return None;
+    }
+    let (start, end) = (a.min(b), a.max(b));
+    // After Select All in threaded text the range stands for the whole text of every frame.
+    let doc = &s.active()?.doc;
+    let story = story && !super::threads::story_of(doc, id).is_empty();
+    let runs = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) if !story => &t.runs,
+        _ => return Some((id, start, end, story)),
+    };
+    let (mut offset, mut rounded_start, mut rounded_end) = (0, None, None);
+    for run in runs {
+        let next = offset + run.text.len();
+        if rounded_start.is_none() && start <= next {
+            rounded_start = Some(offset + edit::floor_char(&run.text, start - offset));
+        }
+        if end <= next {
+            rounded_end = Some(offset + edit::floor_char(&run.text, end - offset));
+            break;
+        }
+        offset = next;
+    }
+    let Some(rounded_end) = rounded_end else {
+        return Some((id, start, end, story));
+    };
+    let (start, end) = (rounded_start.unwrap_or(rounded_end), rounded_end);
+    (start < end).then_some((id, start, end, story))
+}
+
+/// The characters [`selected_characters`] reads, for an edit: the typing session ends first, as for
+/// [`editing_range`].
+pub(crate) fn editing_characters(s: &mut Session) -> Result<Option<(NodeId, usize, usize)>> {
+    let raw = selection_scope(s);
+    editing_range(s)?;
+    Ok(raw.and_then(|scope| round_character_scope(s, scope)).map(|(id, start, end, _)| (id, start, end)))
 }
 
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
@@ -2605,6 +2677,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             paras: Vec::new(),
             first_para_continues: false,
             first_para_lead: None,
+            polytonic_ends: Default::default(),
             area: Default::default(),
             path_effect: Default::default(),
             path_align: Default::default(),

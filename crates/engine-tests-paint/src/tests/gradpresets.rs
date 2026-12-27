@@ -148,7 +148,7 @@ fn a_preset_applies_to_the_stroke_and_to_a_solid_paint() {
 #[test]
 fn saving_listing_applying_and_deleting_a_preset() {
     let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.4, "color": "#00ff00", "opacity": 0.5, "midpoint": 0.3}, {"offset": 1, "color": "#0000ff"}]);
-    let (mut s, id) = session_with(json!({"gradient": {"kind": "radial", "stops": stops, "method": "perceptual"}}));
+    let (mut s, id) = session_with(json!({"gradient": {"kind": "radial", "stops": stops, "method": "perceptual", "midpoints": "smooth"}}));
     // A stop linked to a document swatch is saved with its colour, unlinked.
     s.execute("swatch.new", &json!({"name": "Brand", "color": "#123456", "global": true})).unwrap();
     s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
@@ -160,6 +160,7 @@ fn saving_listing_applying_and_deleting_a_preset() {
     assert_eq!(s.execute("gradient.presets.save", &json!({})).unwrap()["name"], "Gradient Preset 1");
     let saved = &s.prefs.gradient_presets[0].gradient;
     assert_eq!((saved.kind, saved.method, saved.stops.len()), (GradientKind::Radial, GradientMethod::Perceptual, 3));
+    assert_eq!(saved.midpoints, vectorcraft_color::MidpointCurve::Smooth);
     assert_eq!((saved.stops[1].swatch.as_ref(), saved.stops[1].color), (None, Color::rgb8(0x12, 0x34, 0x56)));
     assert_eq!(s.active_saved_gradient_preset(), Some("Gradient Preset 1"), "the shown gradient is that preset");
     // Listed after the built-in ones, without a library.
