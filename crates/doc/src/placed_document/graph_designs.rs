@@ -302,6 +302,51 @@ mod tests {
         assert_eq!(designs(&d.pattern("placed:older-designs/Tile").unwrap().art[0]), ["Dot", "Coin 2"]);
     }
 
+    /// The document's own symbols and patterns, those with the names that the placed file's take
+    /// included, name its designs still.
+    #[test]
+    fn designs_saved_for_older_versions_leave_the_documents_named_resources() {
+        let chart = |marker: &str| (Arc::new(graph(marker, "Coin")), vec![Arc::new(graph(marker, "Coin"))]);
+        let give_chart = |d: &mut Document, name: &str, marker: &str| {
+            let (art, tile) = chart(marker);
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+            d.patterns.push(PatternDef::new(name, tile));
+        };
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs = vec![design("Coin", square(Color::BLACK)), design("Lost", square(Color::BLACK))];
+        give_chart(&mut file, "Chart", "Lost");
+        let mut d = Document::new(200.0, 200.0);
+        d.graph_designs = vec![design("Coin", square(Color::WHITE))];
+        // The document lacks the design `Lost`.
+        give_chart(&mut d, "placed:older-own/Chart", "Lost");
+        give(&mut d, ["older-own"; 2], file, vec![graph("Lost", "Coin")]);
+        let d = older(d, vec![placed_node(10, "older-own")]);
+        assert_eq!(held(&d), ["Coin", "Coin 2", "Lost 2"]);
+        assert_eq!(designs(&d.layers[0]), ["Lost 2", "Coin 2"]);
+        assert_eq!((d.symbols.len(), d.patterns.len()), (1, 1));
+        assert_eq!([designs(&d.symbols[0].art), designs(&d.patterns[0].art[0])], [["Lost", "Coin"], ["Lost", "Coin"]]);
+    }
+
+    /// The objects of the designs that a placed file brings get new ids where the document or its own
+    /// designs use theirs, or where they have none.
+    #[test]
+    fn designs_saved_for_older_versions_have_ids_of_their_own() {
+        let with_id = |id, color| Node { id: NodeId(id), ..square(color) };
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs =
+            [("Coin", 900), ("Dot", 901), ("Bar", 0), ("Free", 902)].map(|(name, id)| design(name, with_id(id, Color::BLACK))).to_vec();
+        let mut d = Document::new(200.0, 200.0);
+        d.graph_designs = vec![design("Own", with_id(901, Color::WHITE))];
+        give(&mut d, ["older-design-ids"; 2], file, vec![graph("Coin", "Dot"), Node { id: NodeId(3), ..graph("Bar", "Free") }]);
+        let d = older(d, vec![placed_node(10, "older-design-ids"), with_id(900, Color::WHITE)]);
+        let mut seen = BTreeSet::new();
+        d.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+        assert_eq!(d.layers[0].children().unwrap().last().unwrap().id, NodeId(900));
+        let id = |name: &str| d.graph_designs.iter().find(|g| g.name == name).unwrap().art.id;
+        assert_eq!((id("Own"), id("Free")), (NodeId(901), NodeId(902)), "ids that nothing else has stay");
+        assert_eq!(d.graph_designs.len(), 5);
+    }
+
     /// Two files, one of them placed inside the other, that use a name for different designs keep
     /// their own, and a second file with the same design shares it.
     #[test]

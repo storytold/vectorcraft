@@ -3527,8 +3527,6 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
     write(&src, &vectorcraft_format::save_file(&d));
 
     let mut s = session();
-    // The saved art keeps its ids: keep the document's apart from the file's.
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
     place(&mut s, &src);
 
     // The names of the symbols, patterns and images that placed art brought.
@@ -3569,6 +3567,89 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
     }
 }
 
+/// Checks that every stored object of the active document has an id of its own, then sets the
+/// opacity of object `id`, the last one in the first layer, by its id.
+fn fade_last_object(s: &mut Session, id: u64) {
+    let doc = &s.doc().unwrap().doc;
+    let mut seen = std::collections::HashSet::new();
+    doc.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+    assert_eq!(doc.layers[0].children().unwrap().last().unwrap().id.0, id);
+    s.execute("object.setProps", &json!({"ids": [id], "opacity": 50})).unwrap();
+    let last = s.doc().unwrap().doc.layers[0].children().unwrap().last().unwrap().clone();
+    assert_eq!((last.id.0, last.opacity), (id, 0.5), "the command reaches the document's object");
+}
+
+/// A document saved for an older version with placed art behind an object whose id the placed file
+/// uses too opens with ids that name one object each, so a command by id changes that object.
+#[test]
+fn saved_for_older_apps_every_object_has_an_id_of_its_own() {
+    let dir = Folder::new("placed-older-ids");
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+    let mut file = Document::new(100.0, 50.0);
+    let in_file = file.layers[0].id;
+    // An object with the id, and one with the id that the first placed document takes.
+    file.insert(Some(in_file), 0, rect(id.0, 0.0, 50.0, look(RED))).unwrap();
+    file.insert(Some(in_file), 1, rect(id.0 + 1, 50.0, 100.0, look(RED))).unwrap();
+    let src = dir.file("two.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&file));
+    place(&mut s, &src);
+    place(&mut s, &src);
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).insert(Some(layer), 2, rect(id.0, 0.0, 50.0, look(BLUE))).unwrap();
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    open(&mut s, &older);
+    assert!(!s.doc().unwrap().doc.has_placed());
+    fade_last_object(&mut s, id.0);
+}
+
+/// A ruler guide of a document saved for an older version keeps its id when an object of the placed
+/// file has it too.
+#[test]
+fn saved_for_older_apps_a_ruler_guide_keeps_its_id() {
+    let dir = Folder::new("placed-older-guide-id");
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+    let guide = |s: &Session| {
+        let guides = s.doc().unwrap().doc.ruler_guides();
+        assert_eq!(guides.len(), 1);
+        (guides[0].id.unwrap(), guides[0].pos)
+    };
+    let before = guide(&s);
+    let mut file = Document::new(100.0, 50.0);
+    let in_file = file.layers[0].id;
+    file.insert(Some(in_file), 0, rect(before.0.0, 0.0, 100.0, look(RED))).unwrap();
+    let src = dir.file("one.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&file));
+    place(&mut s, &src);
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    open(&mut s, &older);
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed());
+    let mut seen = std::collections::HashSet::new();
+    doc.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+    assert_eq!(guide(&s), before);
+}
+
+/// A file that already holds placed art with the ids of its file opens with ids that name one
+/// object each, and the document's own object keeps its id.
+#[test]
+fn a_file_with_repeated_ids_in_its_groups_opens_with_ids_of_their_own() {
+    let dir = Folder::new("placed-older-repeated-ids");
+    let mut d = Document::new(100.0, 50.0);
+    let art = vec![Arc::new(rect(30, 0.0, 50.0, look(RED))), Arc::new(rect(0, 50.0, 100.0, look(RED)))];
+    let group = Arc::new(Node::group(NodeId(20), vec![Arc::new(Node::group(NodeId(20), art))]));
+    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![group, Arc::new(rect(30, 0.0, 50.0, look(BLUE)))];
+    d.raise_next_id(40);
+    let path = dir.file("saved.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    open(&mut s, &path);
+    fade_last_object(&mut s, 30);
+}
+
 /// Editing a swatch of the document in a file saved for an older version leaves the color of placed
 /// art whose own file has another swatch of that name.
 #[test]
@@ -3588,7 +3669,7 @@ fn saved_for_older_apps_placed_colors_do_not_follow_the_documents_swatch() {
 
     let mut s = session();
     let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    // The saved art keeps its ids: keep the document's apart from the file's.
+    // Keep the document's ids apart from the file's.
     host.raise_next_id(5000);
     host.swatches.push(swatch(BLUE));
     let layer = host.layers[0].id;
@@ -3969,8 +4050,6 @@ fn placed_graphs_keep_the_designs_of_their_file() {
         if way == "place" {
             s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
         } else if way == "older version" {
-            // The saved art keeps its ids: keep the document's apart from the file's.
-            Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
             place(&mut s, &src);
             let older = dir.file("older.vectorcraft");
             s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();

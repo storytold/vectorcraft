@@ -22274,7 +22274,15 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   are turned to different angles. When a design would hold more than 2,000 objects all the same, opening the saved file
   drops it. The symbols, patterns and images that the art uses are saved under names that start with `placed:`. Later
   saves of the opened file keep them, in every version. A color of the art that links to a swatch the document defines
-  differently is saved without the link.
+  differently is saved without the link. The objects of the
+  art keep the ids of their file, except those without an id (0) and those whose id another object has: these get new
+  ids, and the document's own objects, its ruler guides included, keep theirs. An object with a new id can show another
+  result of a Transform effect with Random on, which its id seeds. A connector or dimension in the art that is linked to
+  an object of its file outside the art is unlinked. Opening a file in which objects have the same id, or no id, does the
+  same: one object keeps the id, the document's own before one in placed art, and the others and those without an id get
+  new ones. A connector or dimension of the document in the layers stays linked to the first of the document's own
+  objects there that had the id, also when placed art with that id comes before it. One in placed art stays linked to the
+  object of that art. Placed art saved by an earlier version is unlinked from objects outside it.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one

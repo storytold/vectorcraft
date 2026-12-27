@@ -375,6 +375,33 @@ fn a_painted_clipping_path_shows_over_a_squeezed_image() {
     assert_eq!(drawn(&d).pixel(120, 120), [0, 0, 255, 255]);
 }
 
+/// The pixels drawn again for a changed area hold all that a piece drawn wider than its own bounds
+/// covers, wherever it lies between two pixels and however the view is turned.
+#[test]
+fn the_pixels_drawn_again_hold_a_widened_piece() {
+    // GUARDS: the area grew by one pixel, less than a piece can reach past its bounds, so an edge
+    // pixel kept what a removed or moved piece had drawn there.
+    let d = warped(&|p| p, false, false, |_| {});
+    // The image's own frame does not stop this piece.
+    let piece = &d.layers[0].children().unwrap()[0].children().unwrap()[10];
+    let bounds = crate::brush_fx::cull_bounds(&d.symbol_boxes(), piece).unwrap();
+    // At this zoom a piece is drawn a point wider each way, 1.18 pixels.
+    let wide = crate::effects::widened_warp_piece(piece, 1.0).unwrap();
+    let wide = wide.knockout_outline().unwrap().path_data().unwrap().to_bezpath();
+    for turn in [0.0, 45.0_f64] {
+        for tenth in 0..10 {
+            let at = f64::from(tenth) / 10.0;
+            let view = Affine::translate((100.0 + at, 20.0 + at)) * Affine::rotate(turn.to_radians()) * Affine::scale(1.18);
+            let mut drawn = wide.clone();
+            drawn.apply_affine(view);
+            let b = craft_geom::Shape::bounding_box(&drawn);
+            let [x0, y0, x1, y1] = view_pixels(bounds, view, 200, 200).unwrap().map(f64::from);
+            let held = x0 <= b.x0.floor() && y0 <= b.y0.floor() && x1 >= b.x1.ceil() && y1 >= b.y1.ceil();
+            assert!(held, "turned {turn}, {at} between pixels: {b:?} in {:?}", [x0, y0, x1, y1]);
+        }
+    }
+}
+
 /// A piece draws past its own bounds, over its neighbors: an edit of one piece draws the whole image
 /// again.
 #[test]
