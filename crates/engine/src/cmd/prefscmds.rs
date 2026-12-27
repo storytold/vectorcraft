@@ -242,6 +242,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("alignPushTogether", "General", "Options", "Show Push Together Buttons", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
+    p!("showClippedArtInIsolation", "General", "Options", "Show Clipped Art in Isolation Mode", bool),
     p!("ungroupKeepsClippingMasks", "General", "Options", "Ungroup Keeps Clipping Masks", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),

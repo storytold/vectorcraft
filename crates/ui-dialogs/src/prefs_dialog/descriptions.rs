@@ -63,6 +63,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
+    ("showClippedArtInIsolation", "In isolation mode, the art that a clipping mask hides shows dimmed around the mask."),
     ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
         "transformPatternTiles",

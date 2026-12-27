@@ -199,6 +199,11 @@ pub struct RenderOptions {
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
     pub isolated: Option<NodeId>,
+    /// Screen view with [`Self::isolated`]: the art that clipping paths hide of the isolated object
+    /// draws dimmed ([`ISOLATION_DIM`]) over the page.
+    pub clipped_art_in_isolation: bool,
+    /// Outline the clipping paths when [`Self::clipped_art_in_isolation`] shows the art they hide.
+    pub clipped_art_outlines: bool,
     /// Composite in floating point (exports): translucent art over opaque art comes out exactly
     /// opaque, where 8-bit compositing leaves alpha 254 on some anti-aliased edges (#787). Off,
     /// the faster 8-bit pipeline (the canvas).
@@ -382,6 +387,8 @@ impl Default for RenderOptions {
             smooth_shrunk_images: false,
             hard_image_masks: true,
             isolated: None,
+            clipped_art_in_isolation: false,
+            clipped_art_outlines: false,
             precise: false,
             supersample: false,
             fine_images: false,

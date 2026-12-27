@@ -177,6 +177,9 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Show Clipped Art in Isolation Mode (off by default): on the canvas, the art that
+    /// clipping paths hide of the isolated object shows dimmed, with the outlines of those paths.
+    pub show_clipped_art_in_isolation: bool,
     /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
     /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
     /// clipping paths, whole and selected;
@@ -1110,6 +1113,7 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            show_clipped_art_in_isolation: false,
             ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
