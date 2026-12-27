@@ -936,6 +936,7 @@ fn replace(doc: &mut Document, mut node: Node, keep: bool) -> Result<()> {
             return Err(bad(CMD, format!("replace: object {stray} isn't in {id}: move it there with order, or insert it")));
         }
     }
+    number_replacement_spines(doc, &mut node);
     doc.note_links(&node);
     let old = doc.node_mut(id).ok_or_else(|| bad(CMD, format!("replace: no object {id}")))?;
     if keep {
@@ -948,6 +949,26 @@ fn replace(doc: &mut Document, mut node: Node, keep: bool) -> Result<()> {
     }
     *old = node;
     Ok(())
+}
+
+/// Keep each replacement blend's numbering when its first stored subpath and `no_spine` match.
+fn number_replacement_spines(doc: &Document, node: &mut Node) {
+    if let NodeKind::Blend { spec, .. } = &mut node.kind
+        && let Some(NodeKind::Blend { spec: was, .. }) = doc.node(node.id).map(|old| &old.kind)
+    {
+        let first = spec.spine.as_ref().and_then(|path| path.subpaths.first());
+        let old_first = was.spine.as_ref().and_then(|path| path.subpaths.first());
+        if spec.no_spine == was.no_spine && first == old_first {
+            spec.spine_numbering = was.spine_numbering;
+        } else {
+            spec.renumber_spine();
+        }
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children.iter_mut().filter(|child| child.children().is_some()) {
+            number_replacement_spines(doc, Arc::make_mut(child));
+        }
+    }
 }
 
 /// Moves each object an order lists into its parent, where it's elsewhere.

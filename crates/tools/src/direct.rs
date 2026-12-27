@@ -88,6 +88,7 @@ use vectorcraft_doc::hit::{
     AncestorClips, Hit, HitKind, HitOptions, WHOLE_SEGMENT, compound_part_hit, drawn_object, drawn_transform, hit_test, painted_stroke_hit,
     selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
+use vectorcraft_doc::live::SpineNumbering;
 use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides};
 
@@ -391,8 +392,8 @@ pub struct DirectSelectionTool {
     /// marquee picks those inside it); dragging
     /// a picked point moves them all (#5285).
     spine_more: Vec<usize>,
-    /// How many points that spine had when they were picked ([`DirectSelectionTool::spine_pick`]).
-    spine_count: Option<usize>,
+    /// What the numbers of that spine's points stood for when they were picked ([`DirectSelectionTool::spine_pick`]).
+    spine_numbers: Option<SpineNumbers>,
     spine_pin: Option<SpinePin>,
     spine_pin_committed: bool,
     mesh: MeshEdit,
@@ -564,7 +565,7 @@ impl DirectSelectionTool {
             moved: None,
             spine: None,
             spine_more: vec![],
-            spine_count: None,
+            spine_numbers: None,
             spine_pin: None,
             spine_pin_committed: false,
             mesh: MeshEdit::default(),
@@ -971,9 +972,26 @@ fn spine_path(cx: &ToolContext, id: NodeId) -> Option<PathData> {
     }
 }
 
-/// How many points blend `id`'s spine has.
-fn spine_count(cx: &ToolContext, id: NodeId) -> Option<usize> {
-    Some(spine_path(cx, id)?.subpaths.first()?.anchors.len())
+/// What the numbers of the points of a blend's spine stand for.
+struct SpineNumbers {
+    /// How many points the spine has.
+    count: usize,
+    numbering: SpineNumbering,
+}
+
+impl SpineNumbers {
+    /// Those of blend `id`; `None` when it is gone or has no spine.
+    fn of(cx: &ToolContext, id: NodeId) -> Option<Self> {
+        let NodeKind::Blend { children, spec } = &cx.doc.node(id)?.kind else { return None };
+        let count = vectorcraft_doc::live::blend_spine(children, spec)?.0.subpaths.first()?.anchors.len();
+        Some(Self { count, numbering: spec.spine_numbering })
+    }
+
+    /// Does each number still stand for the same point on the spine as it is `now`? False also when only some of
+    /// them stand for others.
+    fn hold(&self, now: &Self) -> bool {
+        self.count == now.count && self.numbering.is(now.numbering)
+    }
 }
 
 /// The anchors Direct Selection edits on `n`, in document space: a path's, area type's frame or
@@ -2176,12 +2194,12 @@ impl Tool for DirectSelectionTool {
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if what == "blendSpinePinned"
             && let Some(pin) = self.spine_pin.take()
-            && let count = spine_count(cx, pin.id)
-            && count == pin.edit.path.subpaths.first().map(|sp| sp.anchors.len())
+            && let Some(numbers) = SpineNumbers::of(cx, pin.id)
+            && pin.edit.path.subpaths.first().is_some_and(|sp| sp.anchors.len() == numbers.count)
             && let Some((_, anchor)) = self.spine.as_mut().filter(|(held, _)| *held == pin.id)
         {
             self.spine_pin_committed = true;
-            self.spine_count = count;
+            self.spine_numbers = Some(numbers);
             (*anchor, self.spine_more) = pin.picks(*anchor, &self.spine_more);
         }
         if what == FRAME_PICKED {
@@ -2202,8 +2220,8 @@ impl Tool for DirectSelectionTool {
     fn holds_numbered_points(&self) -> bool {
         self.spine.is_some()
     }
-    /// A command that added points to the spine with picked points, or removed some, lets the picks go: a
-    /// later command can bring back the count with other points.
+    /// A command that numbered the points of the spine with picked points anew lets the picks go
+    /// ([`Self::spine_renumbered`]).
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if self.spine_renumbered(cx) {
             self.pick_spine_points(cx, None, vec![]);
@@ -3087,7 +3105,7 @@ impl DirectSelectionTool {
 
     /// Pick the point `focus` (blend, anchor) of a spine, and `more` of its points with it.
     fn pick_spine_points(&mut self, cx: &ToolContext, focus: Option<(NodeId, usize)>, more: Vec<usize>) {
-        self.spine_count = focus.and_then(|(id, _)| spine_count(cx, id));
+        self.spine_numbers = focus.and_then(|(id, _)| SpineNumbers::of(cx, id));
         (self.spine, self.spine_more) = (focus, more);
     }
 
@@ -3097,11 +3115,12 @@ impl DirectSelectionTool {
         self.spine.filter(|(id, _)| cx.selection.contains(*id) && !self.spine_renumbered(cx))
     }
 
-    /// Did an edit from outside the tool add points to the spine with picked points, or remove some? The picked
-    /// numbers can name other points then. A drag that pins the spine adds points too, and its picks stay.
+    /// Did an edit from outside the tool add points to the spine with picked points, remove some, reverse the spine,
+    /// put another in its place or remove the blend? The picked numbers can name other points then, and an object
+    /// made after Undo can get the blend's id. A drag that pins the spine adds points too, and its picks stay.
     fn spine_renumbered(&self, cx: &ToolContext) -> bool {
-        let (Some((id, _)), Some(count)) = (self.spine, self.spine_count) else { return false };
-        matches!(self.state, State::Idle) && spine_count(cx, id).is_some_and(|now| now != count)
+        let (Some((id, _)), Some(numbers)) = (self.spine, &self.spine_numbers) else { return false };
+        matches!(self.state, State::Idle) && SpineNumbers::of(cx, id).is_none_or(|now| !numbers.hold(&now))
     }
 
     fn spine_pin_notification(&self) -> Option<Action> {

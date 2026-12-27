@@ -59,7 +59,7 @@ mod warp;
 
 pub use blend_spec::{
     BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
-    BlendSplit,
+    BlendSplit, SpineNumbering,
 };
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};

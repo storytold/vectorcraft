@@ -39,8 +39,11 @@ fn center(n: &Node) -> Point {
 fn blend(s: &mut Session) -> (NodeId, NodeId, NodeId) {
     let a = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
     let b = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 10, "height": 10})).unwrap());
-    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 1})).unwrap());
-    (a, b, g)
+    (a, b, make_blend(s, a, b))
+}
+
+fn make_blend(s: &mut Session, a: NodeId, b: NodeId) -> NodeId {
+    id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 1})).unwrap())
 }
 
 fn steps(s: &Session, g: NodeId) -> Vec<Node> {
@@ -198,6 +201,184 @@ fn a_picked_spine_point_is_let_go_when_another_edit_adds_one() {
     s.execute("object.blend.spine.removeAnchor", &json!({"id": g.0, "anchor": 2})).unwrap();
     assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors.len(), 3);
     assert!(!s.tool_claims_key(ToolKey::Down, view), "the picked point is gone, and another has its number");
+}
+
+/// The points of blend `g`'s spine where the canvas draws them.
+fn drawn_points(s: &Session, g: NodeId) -> Vec<Point> {
+    let NodeKind::Blend { children, spec } = node(s, g).kind else { panic!("not a blend") };
+    let (path, _) = vectorcraft_doc::live::blend_spine(&children, &spec).unwrap();
+    path.subpaths[0].anchors.iter().map(|a| a.p).collect()
+}
+
+/// Click at `at` with the active tool.
+fn click(s: &mut Session, at: Point) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, at.x, at.y), ViewInfo::default()).unwrap();
+    }
+}
+
+/// The `document.patch` that draws blend `g`'s spine from its other end, with the key objects where they are. It
+/// replaces the blend, or `group`, which holds it.
+fn reverse_spine_patch(s: &mut Session, g: NodeId, group: Option<NodeId>) -> Value {
+    let mut blend = node(s, g);
+    let NodeKind::Blend { spec, .. } = &mut blend.kind else { panic!("not a blend") };
+    spec.spine.as_mut().unwrap().reverse();
+    let last = spec.spine.as_ref().unwrap().subpaths[0].anchors.len() as u32 - 1;
+    spec.key_anchors.iter_mut().for_each(|a| *a = last - *a);
+    let replacement = if let Some(group) = group {
+        let mut group = node(s, group);
+        let child = group.children_mut().unwrap().iter_mut().find(|child| child.id == g).unwrap();
+        *child = Arc::new(blend);
+        group
+    } else {
+        blend
+    };
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [replacement]})
+}
+
+/// A point picked on a blend's spine is let go once a command gives its number to another point and the spine has
+/// as many points as before: one that reverses the spine or the key objects, restacks a key object, replaces the
+/// spine, writes another in the blend's JSON, or adds a point and removes one. Undo lets go of a point picked after
+/// that command. A move of the whole blend keeps the point picked.
+#[test]
+fn a_picked_spine_point_is_let_go_when_its_number_goes_to_another_point() {
+    use vectorcraft_tools::ToolKey;
+
+    let view = ViewInfo::default();
+    // The command, whether the spine has a point between its ends, and the number of the point picked.
+    let cases = [
+        ("object.blend.reverseSpine", false, 0),
+        ("object.blend.reverseSpine", true, 0),
+        ("object.blend.reverseFrontToBack", false, 0),
+        ("object.blend.reverseFrontToBack", true, 0),
+        ("object.blend.replaceSpine", false, 0),
+        ("object.arrange.bringToFront", false, 0),
+        ("document.patch", true, 0),
+        ("command.batch", false, 0),
+        ("command.batch", true, 1),
+    ];
+    for (cmd, drawn, picked) in cases {
+        let what = format!("{cmd}, a drawn spine: {drawn}");
+        let mut s = session();
+        let (bottom, _, g) = blend(&mut s);
+        if drawn {
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 40, "y": 5})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        s.select_tool("directSelection", view).unwrap();
+        let before = drawn_points(&s, g);
+        click(&mut s, before[picked]);
+        s.execute("object.move", &json!({"dx": 0, "dy": 50})).unwrap();
+        assert!(s.tool_claims_key(ToolKey::Down, view), "{what}: moved with the blend");
+
+        let params = match cmd {
+            "object.blend.replaceSpine" => {
+                let line = id_of(&s.execute("path.create", &json!({"d": "M0 200 L150 200"})).unwrap());
+                s.execute("select.set", &json!({"ids": [g.0, line.0]})).unwrap();
+                json!({})
+            }
+            "object.arrange.bringToFront" => json!({"ids": [bottom.0]}),
+            "document.patch" => reverse_spine_patch(&mut s, g, None),
+            // The spine gets points of its own while the key objects are the other way round.
+            "command.batch" if !drawn => json!({"commands": [
+                {"command": "object.arrange.bringToFront", "params": {"ids": [bottom.0]}},
+                {"command": "object.blend.spine.moveAnchor", "params": {"id": g.0, "anchor": 0, "x": 105, "y": 90}},
+                {"command": "object.arrange.sendToBack", "params": {"ids": [bottom.0]}},
+            ]}),
+            "command.batch" => json!({"commands": [
+                {"command": "object.blend.spine.addAnchor", "params": {"id": g.0, "x": 20, "y": 55}},
+                {"command": "object.blend.spine.removeAnchor", "params": {"id": g.0, "anchor": 2}},
+            ]}),
+            _ => json!({}),
+        };
+        s.execute(cmd, &params).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let after = drawn_points(&s, g);
+        assert_eq!(after.len(), before.len(), "{what}");
+        assert!(!s.tool_claims_key(ToolKey::Down, view), "{what}: picked before it");
+
+        click(&mut s, after[picked]);
+        assert!(s.tool_claims_key(ToolKey::Down, view), "{what}: picked after it");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        assert!(!s.tool_claims_key(ToolKey::Down, view), "{what}: picked before Undo");
+    }
+}
+
+/// Replacing a group with JSON that draws the spine of a blend in it from the other end numbers the spine anew.
+#[test]
+fn replacing_a_group_renumbers_its_reversed_blend_spine() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 40, "y": 5})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let before = spec(&s, g).spine_numbering;
+    let mut points = drawn_points(&s, g);
+    points.reverse();
+    let patch = reverse_spine_patch(&mut s, g, Some(group));
+    s.execute("document.patch", &patch).unwrap();
+    assert_eq!(drawn_points(&s, g), points);
+    let after = spec(&s, g).spine_numbering;
+    assert!(!after.is(before));
+    assert!(!after.is(BlendSpec::default().spine_numbering));
+}
+
+/// Undo of Make Blend gives the blend's id to the next one made. A point picked on the first one's spine is not
+/// picked on the next one's.
+#[test]
+fn a_picked_spine_point_is_let_go_when_its_blend_is_gone() {
+    use vectorcraft_tools::ToolKey;
+
+    let mut s = session();
+    let (a, b, g) = blend(&mut s);
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    let start = drawn_points(&s, g)[0];
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    click(&mut s, start);
+    assert!(s.tool_claims_key(ToolKey::Down, ViewInfo::default()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(g).is_none());
+    let next = make_blend(&mut s, a, b);
+    s.execute("select.set", &json!({"ids": [next.0]})).unwrap();
+    assert_eq!(next, g);
+    assert!(!s.tool_claims_key(ToolKey::Down, ViewInfo::default()));
+}
+
+/// On a spine from Replace Spine with a key object moved off it, the point the key sits on is where the lengths of
+/// the spine's segments put it. Scaling the blend can take that point past a corner, and a picked corner is let go,
+/// also when the same batch then edits the spine, which stores the point where it is.
+#[test]
+fn a_picked_spine_corner_is_let_go_when_scaling_takes_a_key_point_past_it() {
+    use vectorcraft_tools::ToolKey;
+
+    for edited in [false, true] {
+        let mut s = session();
+        let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+        let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+        let corner = id_of(&s.execute("path.create", &json!({"d": "M0 0 L80 0 L80 20"})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0, corner.0]})).unwrap();
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        s.execute("object.move", &json!({"ids": [keys[1]], "dx": 0, "dy": -10})).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let view = ViewInfo::default();
+        s.select_tool("directSelection", view).unwrap();
+        let before = drawn_points(&s, g);
+        assert!(before.len() == 4 && before[2].distance(Point::new(80.0, 0.0)) < 0.01, "the key's point is before the corner: {before:?}");
+        click(&mut s, before[2]);
+        assert!(s.tool_claims_key(ToolKey::Down, view));
+        // The second segment is now the longer one, and the middle of the spine is on it.
+        let mut commands = vec![json!({"command": "object.transform", "params": {"ids": [g.0], "matrix": [1, 0, 0, 10, 0, 0]}})];
+        if edited {
+            commands.push(json!({"command": "object.blend.spine.moveAnchor", "params": {"id": g.0, "anchor": 3, "x": 80, "y": 250}}));
+        }
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        let after = drawn_points(&s, g);
+        assert!(after.len() == 4 && after[1].distance(Point::new(80.0, 0.0)) < 0.01, "the key's point is after the corner: {after:?}");
+        assert!(!s.tool_claims_key(ToolKey::Down, view), "the spine edited too: {edited}");
+    }
 }
 
 #[test]

@@ -348,9 +348,31 @@ fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
     siblings.get(index).cloned()
 }
 
+/// Did an edit of a blend's keys give the numbers of its spine's points to other points? The points of a
+/// spine that is the straight lines between the keys are numbered in key order. On a spine from Replace
+/// Spine with a key moved off it, the points added for keys are where the lengths of its segments put them.
+fn spine_renumbered(
+    old_keys: &[Arc<Node>],
+    old_spec: &vectorcraft_doc::live::BlendSpec,
+    keys: &[Arc<Node>],
+    spec: &vectorcraft_doc::live::BlendSpec,
+) -> bool {
+    match (&old_spec.spine, &spec.spine) {
+        (None, None) => !old_keys.iter().map(|k| k.id).eq(keys.iter().map(|k| k.id)),
+        (Some(_), Some(_)) => {
+            let added = vectorcraft_doc::blend::added_key_points(old_keys, old_spec);
+            let now = vectorcraft_doc::blend::added_key_points(keys, spec);
+            // The first edit of the spine's points stores the added ones with the numbers they have.
+            !added.is_empty() && !now.is_empty() && added != now
+        }
+        _ => false,
+    }
+}
+
 /// Save the matches worked out for keys changed since `before`, so that the edit enters history
 /// with them, and keep keys on their points of the spine when others were added, removed or
-/// restacked ([`vectorcraft_doc::blend::rekeyed_spec`]). Returns whether any blend changed.
+/// restacked ([`vectorcraft_doc::blend::rekeyed_spec`]). A spine whose points the keys numbered anew
+/// ([`spine_renumbered`]) gets a new numbering. Returns whether any blend changed.
 fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
     fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, vectorcraft_doc::live::BlendSpec)>) {
         for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
@@ -362,8 +384,12 @@ fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
             {
                 let rekeyed = vectorcraft_doc::blend::rekeyed_spec(old_children, old_spec, children, spec);
                 let matches = vectorcraft_doc::blend::blend_matches(children, rekeyed.as_ref().unwrap_or(spec));
-                if rekeyed.is_some() || matches != spec.matches {
-                    let spec = rekeyed.unwrap_or_else(|| (**spec).clone());
+                let renumbered = spine_renumbered(old_children, old_spec, children, spec);
+                if rekeyed.is_some() || renumbered || matches != spec.matches {
+                    let mut spec = rekeyed.unwrap_or_else(|| (**spec).clone());
+                    if renumbered {
+                        spec.renumber_spine();
+                    }
                     updates.push((node.id, vectorcraft_doc::live::BlendSpec { matches, ..spec }));
                 }
             }

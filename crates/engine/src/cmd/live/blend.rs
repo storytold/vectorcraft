@@ -146,6 +146,7 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
             if let NodeKind::Blend { children: old, spec: old_spec } = &n.kind {
                 extend_spine(&mut spec, old, old_spec, &children);
             }
+            spec.renumber_spine();
             spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
             n.id = id;
             n.kind = NodeKind::Blend { children, spec: Box::new(spec) };
@@ -268,7 +269,11 @@ fn edit_spine<T>(
         let vectorcraft_doc::blend::EditableSpine { mut path, mut anchors, splits, displayed } =
             vectorcraft_doc::blend::pin_spine_for_edit(children, spec).ok_or_else(|| bad(&c, "the blend has no spine"))?;
         let sp = path.subpaths.first_mut().ok_or_else(|| bad(&c, "the blend has no spine"))?;
+        let count = sp.anchors.len();
         let out = f(sp, &mut anchors, children, &splits, &displayed)?;
+        if sp.anchors.len() != count {
+            spec.renumber_spine();
+        }
         spec.key_anchors = anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect();
         spec.spine = Some(path);
         Ok(out)
@@ -956,6 +961,8 @@ fn reverse_spine(spec: &mut BlendSpec) {
             *a = n.saturating_sub(1).saturating_sub(*a);
         }
     }
+    // The straight lines between the keys are reversed with the order of the keys.
+    spec.renumber_spine();
 }
 
 const REPLACE_SPINE_SELECTION: &str = "Replace Spine: select a blend and a path";
@@ -997,6 +1004,7 @@ pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
             spec.no_spine = false;
             spec.spine = Some(spine);
             spec.key_anchors.clear();
+            spec.renumber_spine();
             keys_to_spine(children, spec);
         }
         sel.set([b]);
@@ -1035,6 +1043,7 @@ pub(super) fn blend_reverse_spine(s: &mut Session, _: &Value) -> Result<Value> {
                 Arc::make_mut(k).transform(Affine::translate(centers[n - 1 - i] - centers[i]), false);
             }
         }
+        spec.renumber_spine();
     })
 }
 
