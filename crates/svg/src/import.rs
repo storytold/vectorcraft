@@ -378,6 +378,7 @@ fn import_after(
         symbols: HashMap::new(),
         symbol_names: HashMap::new(),
         symbol_suffixes: HashMap::new(),
+        pattern_names: HashSet::new(),
         pattern_suffixes: HashMap::new(),
         blends: fx::blends(&xml, &scan.markers),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
@@ -630,6 +631,8 @@ struct Importer {
     symbols: HashMap<String, SymbolMade>,
     /// The names of the symbols made so far, each with its index in the document's symbols.
     symbol_names: HashMap<String, usize>,
+    /// The names of the patterns made so far.
+    pattern_names: HashSet<String>,
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,

@@ -191,6 +191,23 @@ fn the_svg_of_many_gradients_opens_with_all_of_them() {
     assert_eq!(fills, 2000);
 }
 
+/// The same for the pattern case: each rectangle opens with a pattern of its own.
+#[test]
+fn the_svg_of_many_patterns_opens_with_all_of_them() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_patterns(2000))() else { panic!("not read") };
+    let mut fills = vec![];
+    doc.walk(|n| {
+        if let Paint::Pattern { pattern, .. } = n.appearance.fill_paint() {
+            fills.push(pattern);
+        }
+    });
+    let ids: Vec<String> = (0..2000).map(|i| format!("p{i}")).collect();
+    assert_eq!(fills, ids);
+    let made: Vec<&str> = doc.patterns.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(made, ids);
+}
+
 /// The counts show a reader that copies all it has read for each part.
 #[test]
 fn copying_what_was_read_for_each_part_shows_as_a_square() {
