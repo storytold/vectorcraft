@@ -2583,7 +2583,7 @@ impl<'p> Builder<'p> {
                 a.data,
             )
             .ok()
-            .and_then(|raw| super::state::png(&raw))
+            .and_then(super::state::png)
             .ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
             let blob = ImageBlob::new("image/png", png);
             let k = blob.content_key();
