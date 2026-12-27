@@ -194,6 +194,37 @@ mod tests {
     }
 
     #[test]
+    fn the_vertical_metrics_stand_in_pairs_where_they_fit() {
+        let mut panel = turned_on();
+        panel.click_role("Vertical origin", Role::CHECK_BOX);
+        panel.frame();
+        panel.click_role("Vertical space advance", Role::CHECK_BOX);
+        panel.frame();
+
+        let fields = |panel: &Panel| {
+            ["Vertical advance", "Vertical origin", "Vertical line gap", "Vertical space advance"]
+                .map(|name| panel.rect_role(name, Role::SPIN_BUTTON))
+        };
+        let [advance, origin, gap, space] = fields(&panel);
+        for (left, right) in [(advance, origin), (gap, space)] {
+            assert!((left.center().y - right.center().y).abs() < 1. && left.right() < right.left(), "{left:?} {right:?}");
+        }
+        assert!(advance.bottom().max(origin.bottom()) < gap.top().min(space.top()), "{advance:?} {origin:?} {gap:?} {space:?}");
+
+        panel.exact_window(egui::vec2(360., 1600.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let stacked = fields(&panel);
+        for pair in stacked.windows(2) {
+            assert!(pair[0].bottom() < pair[1].top(), "{pair:?}");
+        }
+        let edge = panel.rect("Sample").right();
+        for field in stacked {
+            assert!(field.right() < edge + 0.5, "{field:?}, the dialog ends at {edge}");
+        }
+    }
+
+    #[test]
     fn a_character_gets_metrics_to_edit_and_reset() {
         let mut panel = turned_on();
         panel.set_text("Character for vertical metrics", "A");

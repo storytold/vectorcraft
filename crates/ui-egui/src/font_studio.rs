@@ -1552,12 +1552,12 @@ fn wide_select<T: craft::behavior::Value>(ui: &mut egui::Ui, caption: &str, curr
     picked
 }
 
-/// A line of a list: `text`, and the buttons that `buttons` shows in one column at the end of the lines. The ids of the
-/// buttons belong to `key`.
+/// A list row with `text` and buttons in a trailing column. The buttons keep their natural width and wrap when needed.
+/// The button IDs belong to `key`.
 fn button_row(ui: &mut egui::Ui, key: impl egui::AsIdSalt, text: &str, mut buttons: impl FnMut(&mut egui::Ui)) {
     Grid::new(&import_fonts::LINE).fill_width().id_salt(key).show(ui, |ui, _| {
         Text::new(text.to_owned()).show(ui);
-        Row::new().show(ui, |ui, _| buttons(ui));
+        Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| buttons(ui));
     });
 }
 
@@ -1936,12 +1936,10 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     if studio.character_set >= entries.len() {
         studio.character_set = 0;
     }
-    field_pair(ui, "character-set", |ui| {
-        if let Some(picked) = wide_select(ui, tr("Character set"), &studio.character_set, &entries) {
-            pick_character_set(studio, picked);
-        }
-        pending_text(ui, tr("Character set name"), &mut studio.character_set_name);
-    });
+    if let Some(picked) = wide_select(ui, tr("Character set"), &studio.character_set, &entries) {
+        pick_character_set(studio, picked);
+    }
+    pending_text(ui, tr("Character set name"), &mut studio.character_set_name);
     let name = studio.character_set_name.trim();
     let exists = studio.character_sets.contains_key(name);
     let checked = validate_character_set(name, &studio.coverage);

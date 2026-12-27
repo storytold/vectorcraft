@@ -1147,9 +1147,14 @@ mod tests {
     #[test]
     fn the_fields_of_each_tab_stand_in_pairs_where_they_fit() {
         for (tab, section, [first, second]) in [
-            ("Glyphs", "Glyph coverage", [("Character set", Role::COMBO_BOX), ("Character set name", Role::TEXT_INPUT)]),
+            (
+                "Glyphs",
+                "Glyph components and anchors",
+                [("Base anchors (A=top:300:700)", Role::MULTILINE_TEXT_INPUT), ("Mark anchors (choose top or bottom)", Role::MULTILINE_TEXT_INPUT)],
+            ),
             ("Spacing", "Linked glyph metrics", [("Target character", Role::TEXT_INPUT), ("Target metric", Role::COMBO_BOX)]),
             ("Kerning", "Apply kerning to groups", [("Left characters", Role::TEXT_INPUT), ("Right characters", Role::TEXT_INPUT)]),
+            ("Style", "Optical size", [("Master weight", Role::SPIN_BUTTON), ("Master size (pt)", Role::SPIN_BUTTON)]),
             (
                 "Features",
                 "Unicode variation sequences",

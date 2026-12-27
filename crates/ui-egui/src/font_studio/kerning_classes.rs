@@ -250,9 +250,12 @@ mod tests {
         panel.set_text("Kerning Round, Flat", "-55");
         panel.frame();
         assert_eq!(studio(&panel).features.kerning_classes.pairs[0].amount, -55, "the list edits a pair in place");
-        panel.click("Remove class kerning Round, Flat");
+        panel.focus("Remove class kerning Round, Flat");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
         panel.frame();
         assert!(studio(&panel).features.kerning_classes.pairs.is_empty());
+        assert!(panel.focused("Set class kerning"));
         panel.click("Set class kerning");
         panel.frame();
 
@@ -270,6 +273,24 @@ mod tests {
         for action in ["Edit class", "Remove class"] {
             let [first, second] = ["First character: Round", "Second character: Flat"].map(|class| panel.rect(&format!("{action} {class}")));
             assert!((first.left() - second.left()).abs() < 0.5 && first.bottom() < second.top(), "{action}: {first:?} {second:?}");
+        }
+    }
+
+    #[test]
+    fn the_buttons_of_a_long_class_name_fit_in_a_narrow_dialog() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        open_tab(&mut panel, "Kerning");
+        open_section(&mut panel, "Kerning classes");
+        let name = "W".repeat(60);
+        add_class(&mut panel, false, &name, "A");
+        panel.advance(1.);
+        panel.frame();
+
+        let edge = panel.rect("Sample").right();
+        for action in ["Edit class", "Remove class"] {
+            let button = panel.rect(&format!("{action} First character: {name}"));
+            assert!(button.right() < edge + 0.5, "{action}: {button:?}, the dialog ends at {edge}");
         }
     }
 
