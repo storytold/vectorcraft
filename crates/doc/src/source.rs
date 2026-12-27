@@ -171,6 +171,7 @@ impl OpenFile {
 
     /// The `len` bytes at `at`, all of which were there when the file was opened.
     fn read_vec(&self, at: u64, len: u64) -> Result<Vec<u8>, SourceError> {
+        cancel::check()?;
         let len = usize::try_from(len).map_err(|_| SourceError::Memory)?;
         let mut out = Vec::new();
         out.try_reserve_exact(len).map_err(|_| SourceError::Memory)?;
@@ -291,8 +292,8 @@ impl<'a> Source<'a> {
         SourceReader { source: self, at }
     }
 
-    /// Called by a reader once it has read all it needs: fails with [`SourceError::Changed`] when a
-    /// file on disk is no longer the one that was opened.
+    /// Checks whether the file changed during the read and reports final progress.
+    /// Call this after decoding, even if decoding fails.
     pub fn finish(self) -> Result<(), SourceError> {
         match self {
             Self::File(file) => {
@@ -402,6 +403,33 @@ mod tests {
         assert!(matches!(Source::File(&open).read_at(HEAD as u64, 10), Err(SourceError::Changed)));
         let error = Source::File(&open).reader(HEAD as u64).read(&mut [0; 4]).unwrap_err();
         assert!(matches!(SourceError::from(error), SourceError::Changed), "the reader's error keeps its kind");
+    }
+
+    #[test]
+    fn a_same_length_rewrite_with_a_new_modification_time_is_an_error() {
+        use std::io::Write as _;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (_dir, path, bytes) = file_of(HEAD);
+        let mut writer = File::options().write(true).open(&path).unwrap();
+        let before = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        writer.set_modified(before).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        writer.write_all(&vec![7; bytes.len()]).unwrap();
+        writer.set_modified(before + Duration::from_secs(3600)).unwrap();
+        assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)));
+    }
+
+    #[test]
+    fn an_already_canceled_range_read_on_disk_returns_canceled() {
+        let (_dir, path, _) = file_of(HEAD);
+        let open = OpenFile::open(&path).unwrap();
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        for len in [0, 1] {
+            let read = cancel::scope(&token, None, || Source::File(&open).read_at(0, len));
+            assert!(matches!(read, Err(SourceError::Cancelled)));
+        }
     }
 
     #[test]

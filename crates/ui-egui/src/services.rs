@@ -1,5 +1,6 @@
 use craft::platform::clipboard::ClipboardBackend;
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_doc::source::{OpenFile, SourceError};
 
 use super::{Arc, Mutex, background, place, print};
 
@@ -12,7 +13,7 @@ pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<Box<dyn std::io::Read>, String>>;
 
 /// Open a regular file for a reader that takes parts of it.
-pub type OpenSourceFn = Box<dyn Fn(&str) -> Result<vectorcraft_engine::cmd::fileio::OpenFile, String>>;
+pub type OpenSourceFn = Box<dyn Fn(&str) -> Result<OpenFile, SourceError>>;
 
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.

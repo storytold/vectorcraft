@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
+use vectorcraft_doc::source::SourceError;
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_engine::cmd::fileio::FileInput;
 use vectorcraft_engine::cmd::fileio::OpenFile;
@@ -323,7 +324,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     }
     check_import_size(path, false)?;
     let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
-    let input: FileInput = match open_in_parts(app, path, &Value::Null) {
+    let input: FileInput = match open_in_parts(app, path, &Value::Null)? {
         Some(file) => file.into(),
         None => {
             let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
@@ -1074,13 +1075,17 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     read(app, path)
 }
 
-/// The document at `path`, which opens with `document.open`'s params `p`, left on disk for its reader to
-/// take in parts ([`fileio::opens_in_parts`]). `None` for a file that is read whole ([`read_for_open`]), as is one
-/// that can't be opened here: that read says why.
-fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Option<OpenFile> {
-    let file = app.services.open_source.as_ref()?(path).ok()?;
+/// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
+/// Other probe failures fall back to the whole-file read, which reports its own errors.
+fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<OpenFile>, String> {
+    let Some(open) = &app.services.open_source else { return Ok(None) };
+    let file = match open(path) {
+        Ok(file) => file,
+        Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
+        Err(_) => return Ok(None),
+    };
     let document = opens_as_content(path, file.head()).is_none();
-    (document && fileio::opens_in_parts(path, file.head(), p)).then_some(file)
+    Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
 }
 
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
@@ -1174,7 +1179,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     check_import_size(path, false)?;
     crate::opening::note_read(app, path);
     // Such a file has no options to ask for first.
-    if let Some(file) = open_in_parts(app, path, p) {
+    if let Some(file) = open_in_parts(app, path, p)? {
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
             return Ok(crate::opening::start_with(app, path, file, params));
@@ -1241,6 +1246,18 @@ fn desktop_open_uses_content_to_decide_whether_to_continue_reading() {
     assert_eq!(read_for_open(&app, "exact.bin", 9).unwrap(), b"AGD6.....");
 }
 
+#[test]
+fn a_changed_open_probe_stops_the_open() {
+    let services = crate::Services {
+        open_source: Some(Box::new(|_| Err(SourceError::Changed))),
+        read: Some(Box::new(|_| panic!("a changed file must not be read whole"))),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    assert_eq!(open_path(&mut app, "art.vectorcraft").unwrap_err(), SourceError::Changed.to_string());
+    assert!(app.ui.recent_files.is_empty());
+}
+
 /// A native file opens off the UI thread, starts a document and opens for a program without being read
 /// whole. A file that is read whole goes to the host's other reads.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1260,7 +1277,7 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
             reads.borrow_mut().push(path.to_string());
             std::fs::read(path).map_err(|e| e.to_string())
         })),
-        open_source: Some(Box::new(|path| OpenFile::open(Path::new(path)).map_err(|e| e.to_string()))),
+        open_source: Some(Box::new(|path| OpenFile::open(Path::new(path)))),
         ..Default::default()
     };
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
@@ -1422,7 +1439,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
 fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
-    if let Some(file) = open_in_parts(app, path, &Value::Null) {
+    if let Some(file) = open_in_parts(app, path, &Value::Null)? {
         if background {
             return Ok(crate::opening::start_template(app, path, file));
         }

@@ -1,10 +1,8 @@
 //! What reads the files of a format, which every format names ([`super::Format::reader`]).
 //!
-//! Open, Place, Revert, links, templates and libraries reach a format's reader through
-//! [`super::load`], which goes by this field. A format reads its files from a shared
-//! [`Source`]: it asks for the parts it needs, so a large file is not held whole beside the document
-//! made of it, and Cancel, the progress and the check for a file that changed meanwhile work the same
-//! for every format.
+//! Formats with a [`Reader::Source`] reader can take the parts they need from a shared [`Source`].
+//! The source checks for cancellation, reports progress, and detects changes to files on disk.
+//! Library load commands read the whole file before decoding it.
 
 use vectorcraft_doc::Document;
 pub use vectorcraft_doc::source::{OpenFile, Source, SourceError};
@@ -13,6 +11,7 @@ use super::super::Result;
 use super::{LoadOptions, load, share_file};
 
 /// Reads a file from the shared source.
+/// The dispatcher calls [`Source::finish`] after the reader returns, even if the read failed.
 pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
 
 /// How the files of a format are read.
@@ -52,6 +51,7 @@ pub struct Reading<'a> {
 /// A document as its reader read it.
 #[derive(Debug)]
 pub struct Read {
+    /// The decoded document.
     pub doc: Document,
     /// What the reader left out or changed.
     pub warnings: Vec<String>,
@@ -73,7 +73,9 @@ pub struct Native {
 /// A file to open: its bytes, or the file on disk, for a format whose reader takes parts of it.
 #[derive(Debug)]
 pub enum FileInput {
+    /// The whole file in memory.
     Bytes(Vec<u8>),
+    /// An open file on disk that can be read in parts.
     File(OpenFile),
 }
 

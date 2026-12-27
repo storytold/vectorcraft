@@ -85,7 +85,7 @@ mod merged;
 
 use headers::Headers;
 
-/// RTF files as `file.place` reports them (not a format `document.open` reads).
+/// RTF files supported by `file.place` and `document.open`.
 pub const FORMAT: Format = Format {
     id: "rtf",
     label: "RTF",

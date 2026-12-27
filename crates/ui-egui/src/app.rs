@@ -451,7 +451,10 @@ impl VectorcraftApp {
             s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
         }
         if let Some(open) = s.open_source.take() {
-            s.open_source = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
+            s.open_source = Some(Box::new(move |p: &str| {
+                file_access::check_read(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                open(p)
+            }));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));

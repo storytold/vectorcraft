@@ -688,9 +688,9 @@ pub fn load_file(bytes: &[u8]) -> Result<NativeFile, FormatError> {
     load_file_within(bytes, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES)
 }
 
-/// [`load_file`] of a file that may be on disk: its JSON is read, then each image and profile
-/// straight into its own buffer, so the file is not held whole beside them. A file that changes while
-/// it is read is an error ([`SourceError::Changed`]).
+/// Loads a native file and checks for changes on disk.
+/// With no blob marker, the JSON can span the whole file. If the marker is out of place,
+/// an uncompressed file on disk is buffered whole and a compressed file is unpacked whole.
 pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
     let read = unpack::Unpacked::of(file)
         .and_then(|file| load_unpacked(file, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES));

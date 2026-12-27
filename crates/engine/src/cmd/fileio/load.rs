@@ -278,6 +278,7 @@ pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_
 
 /// [`decode_native_file`] of `file`, in memory or on disk.
 pub(super) fn decode_native(file: FileSource<'_>) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
+    // This also checks that the file did not change, before its profiles are installed.
     let mut f = vectorcraft_format::load_file_from(file).map_err(|e| match e {
         vectorcraft_format::FormatError::Source(e) => e.into(),
         e => err(e),
@@ -1588,7 +1589,9 @@ fn load_through(
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
         _ if let Reader::Source(read) = format.reader => {
-            let reader::Read { doc, warnings, native } = read(source, &Reading { name, options: opts })?;
+            let result = read(source, &Reading { name, options: opts });
+            source.finish()?;
+            let reader::Read { doc, warnings, native } = result?;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
