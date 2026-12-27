@@ -610,6 +610,9 @@ interface has at that brightness, so the shades for Medium Dark are pale.
 | `blue` | `#82c5fd` | `#b3d9fe` | `#0256a9` | `#0256a9` |
 | `purple` | `#d0affe` | `#edc7ff` | `#90108b` | `#90108b` |
 
+Draw the main shape in `currentColor` and use `orange` and `blue` for accents. Keep `red` for errors and for tools that
+remove something.
+
 Do not tell two things apart by color alone. Some of the shades look alike to people with red-weak, green-weak or
 blue-weak color vision, and the pale ones are close to each other for everyone, so give the parts different shapes too.
 
@@ -621,8 +624,9 @@ blue-weak color vision, and the pale ones are close to each other for everyone, 
 - Limits: 16 KiB of text, 64 elements nested at most 8 deep, and 2,000 line and curve segments.
 
 Anything else is refused when the plug-in is installed, and the error names it: scripts, links, images, text, styles,
-classes, gradients, filters, opacity, other colors, and a drawing that paints nothing inside its `viewBox`. A disabled
-tool's icon, and one on a solid accent fill, is drawn in one ink.
+classes, gradients, filters, opacity, other colors, and a drawing with no shape whose bounds reach into its `viewBox`. A
+drawing that passes this check and still paints nothing there shows a placeholder square. A disabled tool's icon, and
+one on a solid accent fill, is drawn in one ink.
 
 A tool of any API level may give `iconSvg`. A version of VectorCraft from before API level 10 ignores the key and shows
 `icon`, so keep `"api": 8` and give both keys to support those versions. With `"api": 10` they refuse the plug-in.
