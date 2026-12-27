@@ -512,7 +512,6 @@ impl eframe::App for WebShell {
                 app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
-                let mut reads = Vec::new();
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     // The size the browser reports is checked before any byte is read; the files of a drop and the
@@ -534,27 +533,23 @@ impl eframe::App for WebShell {
                         }
                     };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
-                    reads.push((f, name, reserved, font, target));
-                }
-                if !reads.is_empty() {
                     let (inbox, place_inbox, repaint) = (self.host.inbox.clone(), self.host.place_inbox.clone(), ctx.clone());
+                    // Each file is read on its own, so a slow one holds up no other. A font has its row in the list.
                     wasm_bindgen_futures::spawn_local(async move {
-                        for (f, name, reserved, font, target) in reads {
-                            let read = f.bytes_async().await;
-                            drop(reserved);
-                            let bytes = read.inspect_err(|e| log::error!("couldn't read dropped file {name}: {e}")).ok();
-                            match (font, bytes) {
-                                (Some(row), bytes) => inbox.fonts.lock().unwrap_or_else(|e| e.into_inner()).push((row, bytes)),
-                                (None, Some(bytes)) => match target {
-                                    DropTarget::Place(d) => {
-                                        place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
-                                    }
-                                    DropTarget::Open => inbox.dropped.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
-                                },
-                                (None, None) => continue,
-                            }
-                            repaint.request_repaint();
+                        let read = f.bytes_async().await;
+                        drop(reserved);
+                        let bytes = read.inspect_err(|e| log::error!("couldn't read dropped file {name}: {e}")).ok();
+                        match (font, bytes) {
+                            (Some(row), bytes) => inbox.fonts.lock().unwrap_or_else(|e| e.into_inner()).push((row, bytes)),
+                            (None, Some(bytes)) => match target {
+                                DropTarget::Place(d) => {
+                                    place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
+                                }
+                                DropTarget::Open => inbox.dropped.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
+                            },
+                            (None, None) => return,
                         }
+                        repaint.request_repaint();
                     });
                 }
             }
