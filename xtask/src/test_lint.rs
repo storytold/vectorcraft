@@ -164,7 +164,8 @@
 //! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
 //!   fonts, whose end adds one ([`font_scan`]).
 //! - `shared-state`: a test that changes a setting of the whole process, other than the color
-//!   settings, without a lock or a process of its own ([`shared_state`]).
+//!   settings, without a lock or a process of its own, or the fonts or Language packs in an engine
+//!   crate without a process of its own ([`shared_state`]).
 //! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
 //!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
@@ -659,7 +660,7 @@ impl Rule {
                 "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
             }
             Rule::SharedState => {
-                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process. No lock holds back the tests that compare document revisions, so a change of the fonts or Language packs in an engine crate needs the process of its own"
             }
             Rule::RenderOrigin => {
                 "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
@@ -3271,6 +3272,7 @@ impl<'a> File<'a> {
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     let file = File::new(path, src);
+    let allows = allows(src, &file.m);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -3289,7 +3291,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));
     hits.extend(font_scan::hits(&file));
-    hits.extend(shared_state::hits(&file));
+    hits.extend(shared_state::hits(&file, &allows));
     hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
@@ -3326,10 +3328,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
-    let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
-        !allows.iter().any(|&(line, rule)| rule == h.rule && line + 1 >= first && line <= h.line)
+        !is_allowed(&allows, h.rule, first, h.line)
     });
     hits.sort();
     hits
@@ -3458,6 +3459,11 @@ fn allows(src: &str, m: &[u8]) -> Vec<(usize, Rule)> {
             words.next().map(|_| (lines.of(p), rule))
         })
         .collect()
+}
+
+/// Whether a comment of [`allows`] exempts a hit of `rule` on the lines `first..=last`.
+fn is_allowed(allows: &[(usize, Rule)], rule: Rule, first: usize, last: usize) -> bool {
+    allows.iter().any(|&(line, allowed)| allowed == rule && line + 1 >= first && line <= last)
 }
 
 /// What the rules read of one test.

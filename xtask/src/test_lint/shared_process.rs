@@ -1061,10 +1061,15 @@ fn shared_colors(file: &File) -> Vec<Hit> {
 /// Whether the test asserts that the call whose arguments are in `open..=close` returns an error.
 pub(super) fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
     let after = norm(&m[close + 1..statement_end(m, close + 1)]);
+    // What follows `.is_err()` or `.is_err_and(…)`.
+    let rest = || {
+        let and = ".is_err_and";
+        after.strip_prefix(".is_err()").or_else(|| after.starts_with(and).then(|| after.get(matching(after.as_bytes(), and.len())? + 1..))?)
+    };
     // `assert!(app.run(…).is_err())`, not `!app.run(…).is_err()`.
     let asserted = || {
         enclosing_open(m, open).is_some_and(|outer| m[..outer].trim_ascii_end().ends_with(b"assert!") && m[skip_ws(m, outer + 1)] != b'!')
-            && after.strip_prefix(".is_err()").is_some_and(|rest| !["||", "==", "!="].iter().any(|op| rest.starts_with(op)))
+            && rest().is_some_and(|rest| !["||", "==", "!="].iter().any(|op| rest.starts_with(op)))
     };
     [".unwrap_err()", ".expect_err("].iter().any(|e| after.starts_with(e)) || asserted()
 }
@@ -1563,6 +1568,7 @@ mod tests {
             "app.run(\"edit.colorSettings\", json!({\"intent\": \"saturation\"})).unwrap();",
             "app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).unwrap();",
             "assert!(!app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err_and(|e| e.contains(\"a\")) || fallback);",
             "app.run(\"edit.colorSettings\", json!({\"askMissingOpen\": true})).unwrap();",
             "app.run(\"command.batch\", json!([{\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}}])).unwrap();",
             "assert_eq!(s.execute(\"command.batch\", &json!([{\"command\": \"edit.assignProfile\", \"params\": {\"rgb\": name}}])).unwrap(), 1);",
@@ -1575,6 +1581,7 @@ mod tests {
             "app.run(\"edit.colorSettings\", json!({})).unwrap();",
             "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
             "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err(), \"no such policy\");",
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err_and(|e| e.contains(\"a\") || e.contains(\"b\")));",
             "let c = \"edit.colorSettings\";\n    refused(c, json!({\"rgb\": \"none\"}));",
             "assert_eq!(steps(), vec![json!({\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}})]);",
         ] {
