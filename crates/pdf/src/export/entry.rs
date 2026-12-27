@@ -167,7 +167,10 @@ fn export_with_report_inner(
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
-    ex.links_from = links_from.as_deref().map(|from| (from, super::exporter::art_boxes(from)));
+    ex.links_from = links_from.as_deref().map(|from| {
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&from.composite_fonts);
+        (from, super::exporter::art_boxes(from))
+    });
     let mut linked = false;
     for layer in links_from.as_deref().unwrap_or(doc).layers.iter().filter(|_| !links) {
         layer.walk(&mut |n| linked |= !n.is_ruler_guide() && n.url().is_some());
@@ -263,6 +266,8 @@ fn baked_for_links(from: &Document, layers: vectorcraft_effects::WrittenLayers) 
     if !holds_links {
         return Cow::Borrowed(from);
     }
+    // Its type is measured in its own composite fonts, not in the exported document's.
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&from.composite_fonts);
     let drawn = from.with_open_fills_hidden();
     let changed = {
         let scoped = vectorcraft_brush::with_placed_brushes(&drawn);

@@ -16426,6 +16426,63 @@ fn images_with_transforms_keep_their_checks_from_warped_type() {
     }
 }
 
+/// `doc` with a symbol placed on its page for each of `images`, a square with the image in its opacity
+/// mask, and with the type `First` in a Warp.
+fn put_masking_images_and_warped_type(doc: &mut Document, images: Vec<Node>) {
+    for (i, image) in images.into_iter().enumerate() {
+        let art = masked_square(doc, image);
+        doc.symbols.push(Symbol { dynamic: false, name: format!("Masked {i}"), art: Arc::new(art) });
+        let placed = instance(doc, &format!("Masked {i}"), Affine::IDENTITY);
+        put(doc, placed);
+    }
+    let mut n = label(doc, 60.0, 60.0, "First");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(doc, n);
+}
+
+/// A linked image in a symbol's art is embedded there, so one of CMYK pixels with an alpha channel,
+/// which opens as an opacity mask, takes no check from type with a Warp. Images whose alpha channel
+/// does not take theirs.
+#[test]
+fn linked_images_in_a_symbol_are_compared_as_embedded_there() {
+    let moved = || vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    for (cmyk, outlined) in [(true, false), (false, true)] {
+        let mut doc = document_with_checks_left(1);
+        let mut image = if cmyk {
+            colorized_image(&mut doc, &[(0, 255), (0, 128)], 2, solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false)
+        } else {
+            warped_photo(&mut doc, vec![])
+        };
+        image.appearance = Appearance { effects: moved(), ..Appearance::default() }.into();
+        let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+        im.link = Some(vectorcraft_doc::LinkInfo::new("/Users/someone/Job/art/photo.png"));
+        put_masking_images_and_warped_type(&mut doc, vec![image]);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), outlined, "CMYK: {cmyk}, {warnings:?}");
+    }
+}
+
+/// Once other objects take all of the reader's checks, the images in symbols aren't read to see
+/// whether they take one: each is read only to be written.
+#[test]
+fn images_in_symbols_arent_read_for_checks_that_are_all_taken() {
+    let reads = |left: usize| {
+        let mut doc = document_with_checks_left(left);
+        let images = [40u8, 80, 120].map(|level| {
+            let png = png_of(image::RgbImage::from_pixel(8, 8, image::Rgb([level, 0, 0])).into());
+            let mut n = image_node(&mut doc, ImageBlob::png(png), (8, 8), Affine::scale(10.0), None);
+            n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+            n
+        });
+        put_masking_images_and_warped_type(&mut doc, images.into());
+        // Only the image read last is kept, so a look at each of them first reads them once more.
+        export_reading(&doc, true).1
+    };
+    let (none_left, all_left) = (reads(0), reads(crate::import::ENVELOPE_CHECKS));
+    assert!(none_left >= 3, "each is read to be written: {none_left}");
+    assert!(none_left + 2 <= all_left, "{none_left} reads with no checks left, {all_left} with all of them");
+}
+
 /// Envelopes written as their art, here for a Fidelity that isn't a whole number, take none of the
 /// checks from type with a Warp; an instance written as its art, here for its isolation, takes one
 /// for each envelope in its symbol.

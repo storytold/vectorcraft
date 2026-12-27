@@ -1071,10 +1071,13 @@ fn copy_to_new(from: &Path, path: &Path, mut to: File) -> io::Result<()> {
 
 /// Remove the incomplete file that `to` is open on from `name` in the folder `dir`, after the copy into
 /// it failed with `error`, and give the error to report. No system call removes a name only while it is
-/// a given file, so the file at `name` is first moved to `aside`, over an empty file made here to hold
-/// that name, and removed there only when it is the one `to` is open on. A file that another program put
-/// at `name` meanwhile is moved back. When it can't be, it stays at `aside`, and the error says so, with
-/// the path that `shown` gives. It also says where an incomplete file that can't be moved or removed is.
+/// a given file, so the file at `name` is first moved into `aside`, a folder made here that only this
+/// user can open, and removed there only when it is the one `to` is open on. No name outside that folder
+/// is taken by the move, so it replaces no file of another program, also on a volume that has no rename
+/// that replaces nothing. A file that another program put at `name` meanwhile is moved back. When it
+/// can't be, it stays in `aside`, and the error says so, with the path that `shown` gives. It also says
+/// where an incomplete file is that can't be moved or removed, or that can't be told from another
+/// program's.
 #[cfg(unix)]
 fn remove_incomplete(
     error: io::Error,
@@ -1090,23 +1093,50 @@ fn remove_incomplete(
     }
     let noted = |note: String| io::Error::new(error.kind(), RecoveryError(format!("{error} ({note})")));
     let left_at = |file: &Path| noted(format!("an incomplete file may be left at {}", shown(file).display()));
-    let hold = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    if rustix::fs::openat(dir, aside, hold, Mode::RUSR | Mode::WUSR).is_err() {
+    let Some(file_name) = name.file_name() else { return left_at(name) };
+    if rustix::fs::mkdirat(dir, aside, Mode::RWXU).is_err() {
         return left_at(name);
     }
-    if let Err(e) = rustix::fs::renameat(dir, name, dir, aside) {
-        // Best effort: the empty file that held the name.
-        let _ = rustix::fs::unlinkat(dir, aside, AtFlags::empty());
+    // Best effort: the folder is empty when this is called.
+    let remove_folder = || {
+        let _ = rustix::fs::unlinkat(dir, aside, AtFlags::REMOVEDIR);
+    };
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_MOVE_ASIDE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    let held = aside.join(file_name);
+    // An empty file there makes the move refuse a folder that another program put at `name`.
+    let empty = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if rustix::fs::openat(dir, &held, empty, Mode::RUSR | Mode::WUSR).is_err() {
+        remove_folder();
+        return left_at(name);
+    }
+    if let Err(e) = rustix::fs::renameat(dir, name, dir, &held) {
+        // Best effort, as for the folder.
+        let _ = rustix::fs::unlinkat(dir, &held, AtFlags::empty());
+        remove_folder();
         // Nothing is at `name` when another program moved or removed it.
         return if e == rustix::io::Errno::NOENT { error } else { left_at(name) };
     }
-    let moved = rustix::fs::statat(dir, aside, AtFlags::SYMLINK_NOFOLLOW);
-    if matches!((moved, rustix::fs::fstat(to)), (Ok(a), Ok(b)) if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)) {
-        return if rustix::fs::unlinkat(dir, aside, AtFlags::empty()).is_ok() { error } else { left_at(aside) };
+    let moved = rustix::fs::statat(dir, &held, AtFlags::SYMLINK_NOFOLLOW);
+    #[cfg(test)]
+    let moved = if STAT_REFUSED.with(std::cell::Cell::get) { Err(rustix::io::Errno::IO) } else { moved };
+    // Without both, whose file it is stays unknown: it is neither removed nor moved back.
+    let (Ok(moved), Ok(ours)) = (moved, rustix::fs::fstat(to)) else { return left_at(&held) };
+    if (moved.st_dev, moved.st_ino) == (ours.st_dev, ours.st_ino) {
+        if rustix::fs::unlinkat(dir, &held, AtFlags::empty()).is_err() {
+            return left_at(&held);
+        }
+        remove_folder();
+        return error;
     }
-    match rename_no_replace_at(dir, aside, name) {
-        Ok(()) => error,
-        Err(_) => noted(format!("the file that another program put at {} is now {}", shown(name).display(), shown(aside).display())),
+    match rename_no_replace_at(dir, &held, name) {
+        Ok(()) => {
+            remove_folder();
+            error
+        }
+        Err(_) => noted(format!("the file that another program put at {} is now {}", shown(name).display(), shown(&held).display())),
     }
 }
 
@@ -1214,6 +1244,12 @@ thread_local! {
     /// Tests: run once right before the incomplete file of a failed copy is moved aside.
     #[cfg(unix)]
     static BEFORE_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: run once when the other name is held, right before the incomplete file is moved there.
+    #[cfg(unix)]
+    static BEFORE_MOVE_ASIDE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: the file moved aside can't be looked at.
+    #[cfg(unix)]
+    static STAT_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A symbolic link keeps pointing at its file: write the file it names.
@@ -2978,11 +3014,78 @@ mod tests {
             let error = r.unwrap_err();
             let left = leftovers(&folder, "");
             assert_eq!(left.len(), 1, "{what}: only the other program's file: {left:?}");
-            assert_eq!(std::fs::read(folder.join(&left[0])).unwrap(), b"theirs", "{what}");
             assert_eq!(left[0] == "doc.txt", moves_back, "{what}: {left:?}");
+            let kept = if moves_back { path.clone() } else { folder.join(&left[0]).join("doc.txt") };
+            assert_eq!(std::fs::read(&kept).unwrap(), b"theirs", "{what}");
             assert_eq!(error.to_string().contains(&left[0]), !moves_back, "{what}: {error}");
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    /// Another program's file that takes the other name once the cleanup holds it, right before the
+    /// incomplete file is moved there, is not replaced, and the incomplete file is removed.
+    #[cfg(unix)]
+    #[test]
+    fn the_cleanup_of_a_failed_copy_keeps_a_file_that_takes_its_other_name() {
+        let d = dir("copy-cleanup-name-raced");
+        let (path, aside, theirs) = (d.join("new.otf"), d.join("aside"), d.join("theirs"));
+        let mut to = create_held(&path).unwrap();
+        to.write_all(b"part").unwrap();
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let (from, taken) = (theirs.clone(), aside.clone());
+        BEFORE_MOVE_ASIDE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // Refused where the cleanup holds the name with something no file replaces.
+                let _ = std::fs::rename(&from, &taken);
+            }));
+        });
+        let error = remove_incomplete(io::ErrorKind::StorageFull.into(), rustix::fs::CWD, (&path, &aside), &to, &Path::to_path_buf);
+        assert!(BEFORE_MOVE_ASIDE.with(|h| h.borrow_mut().take()).is_none(), "the other program's file came before the move");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let kept = [&theirs, &aside].into_iter().filter(|p| std::fs::read(p).is_ok_and(|bytes| bytes == b"theirs")).count();
+        assert_eq!(kept, 1, "the other program's file: {:?}", leftovers(&d, ""));
+        assert!(!path.exists(), "the incomplete file is removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder that another program puts at the name of the incomplete file stays there, also where a
+    /// rename that replaces nothing is refused, so that it could not be moved back.
+    #[cfg(unix)]
+    #[test]
+    fn the_cleanup_of_a_failed_copy_moves_no_folder() {
+        let d = dir("copy-cleanup-folder");
+        let (path, aside) = (d.join("new.otf"), d.join("aside"));
+        let to = create_held(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"theirs").unwrap();
+        RENAME_REFUSED.with(|c| c.set(true));
+        let error = remove_incomplete(io::ErrorKind::StorageFull.into(), rustix::fs::CWD, (&path, &aside), &to, &Path::to_path_buf);
+        RENAME_REFUSED.with(|c| c.set(false));
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(path.join("inside")).unwrap(), b"theirs", "{error}");
+        assert!(!aside.exists(), "nothing is left at the other name");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file moved aside that can't be looked at is not moved back to its name as if it were another
+    /// program's: it stays, and the error says where.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_moved_aside_that_cant_be_looked_at_is_reported() {
+        let d = dir("copy-cleanup-unknown");
+        let (path, aside) = (d.join("new.otf"), d.join("aside"));
+        let mut to = create_held(&path).unwrap();
+        to.write_all(b"part").unwrap();
+        STAT_REFUSED.with(|c| c.set(true));
+        let error = remove_incomplete(io::ErrorKind::StorageFull.into(), rustix::fs::CWD, (&path, &aside), &to, &Path::to_path_buf);
+        STAT_REFUSED.with(|c| c.set(false));
+        let held = aside.join("new.otf");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains(&held.display().to_string()), "{error}");
+        assert!(!path.exists(), "the name is free");
+        assert_eq!(std::fs::read(&held).unwrap(), b"part");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The cleanup never moves the incomplete file over a file that is at the other name already: it
