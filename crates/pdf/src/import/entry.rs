@@ -91,6 +91,17 @@ pub(super) const GLYPHS_PARTED: &str =
 pub(super) const STROKES_KNOCK_OUT: &str = "some see-through text that is filled and stroked has text knockout turned off: \
      where only the stroke of a letter reaches another letter, the two do not show through each other as in the file";
 
+/// Warning: strokes that the replacement text of their glyphs can't show ([`super::builder`]) are over
+/// later letters that cover them in the file.
+pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement text has strokes that the text can't show: \
+     they come in as outlines over all of it, also over later letters that cover them in the file";
+
+/// Warning: a see-through glyph of text with replacement text is over one of its text object at the same
+/// place, which it replaces in the file, and the two could not go in one knockout group
+/// ([`super::builder`]).
+pub(super) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
+     they show the letters below them, which they replace in the file";
+
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
 /// ([`super::builder`]).

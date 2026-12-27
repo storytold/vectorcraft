@@ -177,10 +177,16 @@ pub struct NodeExtras {
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
     /// children leave it unset, so a series named "Legend" or "Axes" is not mistaken for them.
     pub series_index: Option<u32>,
+    /// This group holds a graph's generated axes.
+    pub graph_axes: bool,
     /// This object is a generated copy of a graph column or marker design.
     pub graph_design_art: bool,
-    /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
-    /// the placed gradients in it with the outlines.
+    /// A generated Filled Lines band (`Some(true)`) or another path in its series (`Some(false)`).
+    pub filled_line: Option<bool>,
+    /// Marks glyph outlines of type. Transform also marks copies of the outlines.
+    /// Reshaping uses the group bounds for its gradients. It uses separate bounds when
+    /// the group has gradient-bearing children and each is marked or holds type copies.
+    /// Inline graphics are excluded.
     pub type_outlines: bool,
     /// Child indices of the appearance rows under the characters in temporary raster effect art.
     /// The range starts after any painted type frame. Documents do not save it.
@@ -440,7 +446,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     auto_layer_name: None,
     graph: None,
     series_index: None,
+    graph_axes: false,
     graph_design_art: false,
+    filled_line: None,
     type_outlines: false,
     type_rows_below: 0..0,
     inline_art: false,

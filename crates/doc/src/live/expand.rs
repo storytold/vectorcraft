@@ -744,7 +744,7 @@ impl OutlineMarks {
                 self.live.insert(c.id);
             }
             NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
-            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer)))),
+            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer, doc)))),
             _ if c.extras().type_outlines => {
                 self.stored.insert(c.id);
             }

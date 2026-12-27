@@ -2117,6 +2117,50 @@ fn a_click_on_a_selected_frame_anchor_selects_it_alone() {
     );
 }
 
+/// A press on a frame edge between two selected frame anchors keeps all the selected ones: a drag
+/// moves them, and a click lets them go. An edge with an end that isn't selected moves alone.
+#[test]
+fn a_drag_of_an_edge_between_selected_frame_anchors_moves_them_all() {
+    let (d, text) = doc_with_area_type();
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(text);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let ev = |k, x, y| PointerEvent::new(k, x, y);
+    let kept = vec![Action::Notify(FRAME_PICKED.into())];
+    // Three corners: a marquee round the right-hand ones, then a Shift-click on (300, 340).
+    let pick = |t: &mut DirectSelectionTool| {
+        t.pointer(&c, &ev(PointerKind::Down, 400.0, 280.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 440.0, 360.0));
+        t.pointer(&c, &ev(PointerKind::Up, 440.0, 360.0));
+        t.notify(&c, FRAME_PICKED);
+        let shift = Mods { shift: true, ..Mods::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 300.0, 340.0).with_mods(shift));
+        t.pointer(&c, &ev(PointerKind::Up, 300.0, 340.0).with_mods(shift));
+        assert_eq!(frame_squares(t, &c).0.len(), 3);
+    };
+    pick(&mut t);
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 420.0, 320.0)), kept);
+    assert_eq!(
+        t.pointer(&c, &ev(PointerKind::Drag, 440.0, 320.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 1], [0, 2], [0, 3]], "dx": 20.0, "dy": 0.0}))
+    );
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 440.0, 320.0)), vec![Action::Commit, Action::Notify(FRAME_PICKED.into())]);
+    assert_eq!(frame_squares(&t, &c).0.len(), 3, "still selected after the drag");
+    // A click.
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 420.0, 320.0)), kept);
+    assert!(t.pointer(&c, &ev(PointerKind::Up, 420.0, 320.0)).is_empty());
+    assert!(frame_squares(&t, &c).0.is_empty(), "the click lets them go");
+    // The top edge: its left end isn't selected.
+    pick(&mut t);
+    assert!(t.pointer(&c, &ev(PointerKind::Down, 350.0, 301.0)).is_empty());
+    assert_eq!(
+        t.pointer(&c, &ev(PointerKind::Drag, 350.0, 281.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 0], [0, 1]], "dx": 0.0, "dy": -20.0}))
+    );
+}
+
 /// #3980: type on a path shows its path's anchors and a drag of one reshapes the path, the last
 /// one too although the end bracket stands on it; the bracket's stem above it drags the bracket.
 #[test]
@@ -5187,6 +5231,50 @@ fn shift_clicking_segment_toggles_segment() {
     // Shift-click at (150, 100) selects segment 0 with mode "toggle".
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 100.0).with_mods(shift));
     assert_eq!(a, vec![Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[0, 0]], "mode": "toggle"}))]);
+}
+
+/// A press on a straight segment between two selected anchors changes the selection only when it is
+/// released without a drag. With Shift, the press toggles the segment at once, and a plain press selects
+/// a segment at once when its ends are those of picked segments.
+#[test]
+fn a_press_between_two_selected_anchors_selects_the_segment_on_release() {
+    let (d, id) = doc_with_rect();
+    let p = paint();
+    let segment = |seg: usize| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[0, seg]]}));
+    let mut s = anchors_of(id, &[(0, 0), (0, 1)]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty());
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 100.0)), vec![segment(0)]);
+    // A change of the document before the release can number the segments anew.
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0));
+    let later = ToolContext { revision: (0, 1), ..cx(&d, &s, &p) };
+    assert!(t.pointer(&later, &PointerEvent::new(PointerKind::Up, 150.0, 100.0)).is_empty(), "the document changed");
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 150.0)), vec![segment(1)], "one end selected");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 150.0));
+    let shift = Mods { shift: true, ..Mods::default() };
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0).with_mods(shift)),
+        vec![Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[0, 0]], "mode": "toggle"}))]
+    );
+    // The top and bottom edges are picked, so the ends of the right one are ends of picked segments.
+    s.anchors.insert(id, [(0, 0), (0, 1), (0, 2), (0, 3)].into());
+    s.segments.insert(id, [(0, 0), (0, 2)].into());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 150.0)), vec![segment(1)]);
+    // Only the bottom edge is picked, beside the two selected anchors of the top one, as by a marquee.
+    s.segments.insert(id, [(0, 2)].into());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty(), "the edge between the selected anchors");
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 100.0)), vec![segment(0)]);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0)).is_empty(), "a selected anchor");
+    let alone = |ai: usize| vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, ai]], "mode": "set"}))];
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 100.0)), alone(0));
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 200.0)), alone(2), "an end of the picked edge");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 200.0));
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 150.0)), vec![segment(1)], "one end is the picked edge's");
 }
 
 /// In normal viewmode, clicking the fill of an open path in front selects the open path's shape

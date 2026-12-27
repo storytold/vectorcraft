@@ -56,8 +56,8 @@ type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>, Option<Arc<DocInputs>>)
 /// ([`Renderer::widened_piece`]).
 type WidenedKey = (usize, usize, Option<Sides>);
 /// The images of a knockout group, held weakly (the reference keeps their allocation, so no other
-/// images get its address, but none of their pieces or outlines), and the sides each of their pieces
-/// stops at.
+/// images get its address, but their pieces and outlines are freed when [`LiveCache::warp_images`]
+/// drops them), and the sides each of their pieces stops at.
 type WarpEdges = (Weak<WarpImages>, Arc<Vec<Sides>>);
 
 /// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
@@ -974,8 +974,8 @@ impl Renderer {
             return Some(kept.1.clone());
         }
         let sides = Arc::new(crate::effects::warp_pieces_edge_over(&images.pieces, &images.image_of, SPREAD * pixel));
-        // The bytes count the images' allocation that the weak reference keeps.
-        let bytes = size_of::<WarpImages>() + sides.len() * size_of::<Sides>();
+        // The weak reference keeps the allocation of the images, without their pieces and outlines.
+        let bytes = size_of::<WarpEdges>() + size_of::<WarpImages>() + sides.len() * size_of::<Sides>();
         self.live.warp_edges.insert(key, (Arc::downgrade(images), sides.clone()), bytes, self.stamp);
         Some(sides)
     }

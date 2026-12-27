@@ -136,5 +136,6 @@ pub mod testing {
     pub use super::compose::with_source_preparations;
     pub use super::families::PASSES;
     pub use super::files::{Files, Holds, places_files};
+    pub use super::placed::live_art::with_placed_art;
     pub use super::repeats::finish_copies;
 }

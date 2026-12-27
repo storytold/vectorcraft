@@ -569,7 +569,7 @@ impl<'a> Collector<'a> {
 }
 
 fn package(s: &mut Session, p: &Value) -> Result<Value> {
-    let package = prepare(s, p)?;
+    let package = prepare(s, p, None)?;
     match &mut s.package_hand_off {
         Some(slot) => {
             *slot = Some(package);
@@ -592,7 +592,7 @@ pub struct Package {
     /// The document's file when `doc` was taken: links are looked for by name beside it.
     links_beside: String,
     /// The files the document was read from whose reading left things out, those of the package it
-    /// holds the artwork of included ([`Package::holding`]): never written over.
+    /// holds the artwork of included ([`Package::refresh`]): never written over.
     lossy_sources: Vec<super::fileio::LossySource>,
     stem: String,
     name: String,
@@ -622,14 +622,51 @@ impl Session {
             (Err(e), _) => Err(e),
             (Ok(_), Some(package)) => Ok(package),
             // Every run that succeeds hands one over; otherwise the package is prepared here.
-            (Ok(_), None) => prepare(self, params),
+            (Ok(_), None) => prepare(self, params, None),
         }
     }
 }
 
+/// Refuses the `name` in `file.package`'s params `p` when it can't name the package folder, as the command does, for a
+/// caller that changes or saves the document before it prepares the package.
+pub fn check_name(p: &Value) -> Result<()> {
+    text_param(p, "name", C)?.map_or(Ok(()), names_a_folder)
+}
+
+fn names_a_folder(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(bad(C, format!("`{name}` can't name a folder")));
+    }
+    Ok(())
+}
+
 /// What `file.package` reads from the session: the options, the checks of the document and the
-/// name, the report's Document Info text and the document.
-fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
+/// name, the report's Document Info text and the document, or the artwork of the package prepared `earlier`
+/// ([`Package::refresh`]).
+fn prepare(s: &mut Session, p: &Value, earlier: Option<Package>) -> Result<Package> {
+    let given_name = text_param(p, "name", C)?;
+    let folder = text_param(p, "folder", C)?;
+    let st = s.doc()?;
+    let doc_path = st.path.clone().ok_or_else(|| bad(C, "save the document first: Package collects a saved document"))?;
+    // Before anything is collected or written, here where the request's read roots are in force.
+    let (art, art_path) = earlier.as_ref().map_or((&st.doc, doc_path.as_str()), |p| (&p.doc, p.links_beside.as_str()));
+    super::fileio::check_scripts_of(C, art, Some(art_path), || true)?;
+    let stem = Path::new(&doc_path).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+    let name = given_name.map_or_else(|| format!("{stem} Folder"), str::to_string);
+    names_a_folder(&name)?;
+    let root = folder.map(|f| Path::new(f).join(&name));
+    let scope = crate::file_access::ScopeHandle::capture();
+    let mut lossy_sources: Vec<_> = super::fileio::lossy_source(st, &Value::Null).into_iter().collect();
+    let title = st.title();
+    // The packaged document leaves out an Export for Screens folder outside the current read roots.
+    if let Some(mut earlier) = earlier {
+        earlier.rename_info(&title);
+        let doc = earlier.doc;
+        let doc =
+            if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
+        lossy_sources.splice(..0, earlier.lossy_sources);
+        return Ok(Package { doc_path, lossy_sources, stem, name, root, title, doc, scope, ..earlier });
+    }
     let o = Options {
         copy_links: switch_or(p, "copyLinks", true, C)?,
         links_folder: switch_or(p, "linksFolder", true, C)?,
@@ -637,31 +674,18 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
         copy_fonts: switch_or(p, "copyFonts", true, C)?,
         report: switch_or(p, "report", true, C)?,
     };
-    let given_name = text_param(p, "name", C)?;
-    let folder = text_param(p, "folder", C)?;
-    let doc_path = s.doc()?.path.clone().ok_or_else(|| bad(C, "save the document first: Package collects a saved document"))?;
-    // Before anything is collected or written, here where the request's read roots are in force.
-    super::fileio::check_linked_scripts(C, "vectorcraft", s.doc()?, &Value::Null)?;
-    let stem = Path::new(&doc_path).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
-    let name = given_name.map_or_else(|| format!("{stem} Folder"), str::to_string);
-    if name.trim().is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
-        return Err(bad(C, format!("`{name}` can't name a folder")));
-    }
-    let root = folder.map(|f| Path::new(f).join(&name));
     let info = if o.report { Some(super::docinfo::report(s, false)?) } else { None };
     // The package's document leaves out an Export for Screens folder outside the read roots.
     let st = s.doc()?;
     let doc = st.doc.clone();
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = st.links_from.clone().unwrap_or_else(|| doc_path.clone());
-    let lossy_sources = super::fileio::lossy_source(st, &Value::Null).into_iter().collect();
-    let scope = crate::file_access::ScopeHandle::capture();
     // The documents placed in it are read as the package is written, and their type may be drawn in
     // any open document's fonts.
     let mut places = false;
     super::links::with_brush_art(&doc).visit_placed(|_, _| places = true);
     let document_fonts = if o.copy_fonts && places { super::documentfonts::snapshot_every_font(st) } else { st.document_fonts() };
-    let (title, links_beside) = (st.title(), doc_path.clone());
+    let links_beside = doc_path.clone();
     Ok(Package {
         o,
         doc_path,
@@ -681,24 +705,27 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
 }
 
 impl Package {
+    /// This package for `file.package`'s `params`, named by the file and title that `session`'s active document has now, as
+    /// a save that ended in between left them. The artwork, its document fonts, the places its links are looked for in and
+    /// the report's Document Info text stay, checked under the file access in force now.
+    /// Only the name and folder of `params` are used. The other options stay as prepared.
+    pub fn refresh(self, session: &mut Session, params: &Value) -> Result<Self> {
+        prepare(session, params, Some(self))
+    }
+
     /// Keep the document fonts alive until the caller releases its staging lock.
     pub fn document_fonts(&self) -> Option<std::sync::Arc<super::documentfonts::DocumentFonts>> {
         self.document_fonts.clone()
     }
 
-    /// The package with the artwork and its document fonts, the places its links are looked for in and the
-    /// report's Document Info text of the one prepared `earlier`. Its names and folders stay, as a save that
-    /// ended in between left them, and the text names the document as it is named now.
-    pub fn holding(self, earlier: Self) -> Self {
-        let renamed = |text: String| {
-            ["Document Info: ", "\nName: "].iter().fold(text, |text, label| {
-                let (was, now) = (format!("{label}{}\n", earlier.title), format!("{label}{}\n", self.title));
-                text.replacen(&was, &now, 1)
-            })
-        };
-        let Self { info, doc, document_fonts, links_from, links_beside, mut lossy_sources, .. } = earlier;
-        lossy_sources.extend(self.lossy_sources);
-        Self { info: info.map(renamed), doc, document_fonts, links_from, links_beside, lossy_sources, ..self }
+    /// Names the document `title` in the report's Document Info text.
+    fn rename_info(&mut self, title: &str) {
+        if let Some(text) = &mut self.info {
+            for label in ["Document Info: ", "\nName: "] {
+                let (was, now) = (format!("{label}{}\n", self.title), format!("{label}{title}\n"));
+                *text = text.replacen(&was, &now, 1);
+            }
+        }
     }
 
     /// The package, whose [`Package::write`] writes nothing into a folder and replies

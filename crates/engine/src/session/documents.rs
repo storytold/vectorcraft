@@ -154,6 +154,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            setter: vectorcraft_doc::process_setting::Setter::unique(),
             deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
@@ -1133,7 +1134,7 @@ impl Session {
         st.document_fonts = old.document_fonts.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
-            stash.docs.push(old);
+            stash.keep(old);
         }
         if back {
             self.measure_back_document(index);
@@ -1220,7 +1221,7 @@ impl Session {
         let tabs = self.docs.iter().map(|d| d.uid).collect();
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
-            stash.docs.push(old);
+            stash.keep(old);
         } else if self.keeps_closed() {
             self.list_closed(old, tabs);
         }

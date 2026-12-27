@@ -105,6 +105,17 @@ pub(super) fn strokes_cover_later_glyphs(glyphs: &[GlyphRun], line: f32, opaciti
     any_overlap(inks.collect(), |a, b| if a.at < b.at { hidden(a, b) } else { hidden(b, a) }, work)
 }
 
+/// Does a glyph of a line paint over a stroke before it in the file that comes in over the whole line, as
+/// an outline? `over`: the indexes of those strokes among the `glyphs`. `work` and `None`: as for
+/// [`paint_over_each_other`].
+pub(super) fn outlines_cover_later_glyphs(glyphs: &[GlyphRun], over: &[usize], work: &mut usize) -> Option<bool> {
+    let places = painted_places(glyphs);
+    let over: HashSet<usize> = over.iter().filter_map(|at| places.get(*at).copied()).collect();
+    let covers = |earlier: &Ink<'_>, later: &Ink<'_>| over.contains(&earlier.at) && !over.contains(&later.at);
+    let inks = glyphs.iter().zip(places).map(|(g, at)| Ink { at, ..Ink::of(g) }).filter(|i| i.bounds.is_finite());
+    any_overlap(inks.collect(), |a, b| if a.at < b.at { covers(a, b) } else { covers(b, a) }, work)
+}
+
 /// The place of each of `glyphs` in the order the file paints them. The reader draws all the glyphs that
 /// an operator fills before those it strokes, and the file fills and strokes them one at a time
 /// (ISO 32000-1, 9.3.6): such a stroke is right after the fill of its outline.

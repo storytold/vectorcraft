@@ -64,12 +64,14 @@ pub use fontdb::{
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
     LentCompositeFonts, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
-    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, TYPE1_FONTS_NOTE,
-    UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file, is_generic_family,
-    is_suitcase, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined,
-    style_weight, system_font_dirs, user_font_dirs, with_deep_stack,
+    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
+    TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
+    is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs, user_font_dirs, with_deep_stack,
 };
-pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
+pub use hyphen::{
+    hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
+};
 pub use justify::is_format_control;
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
@@ -542,6 +544,15 @@ pub fn glyph_art_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
 }
 
 impl TextLayout {
+    /// Whether a line ending at byte `end` of the plain text breaks a word there with a hyphen
+    /// that layout draws: it is not in the text, so its glyph covers no bytes.
+    pub fn hyphenated_at(&self, end: usize) -> bool {
+        self.lines.iter().any(|l| {
+            l.end == end
+                && l.start < end
+                && self.glyphs.get(l.glyph_start..l.glyph_end).is_some_and(|gs| gs.iter().any(|g| g.len == 0 && g.byte == end))
+        })
+    }
     /// The list marker that glyph `i` of [`Self::glyphs`] belongs to, if any.
     pub fn marker_of(&self, i: usize) -> Option<&ListMarker> {
         let at = self.markers.partition_point(|m| m.glyphs.end <= i);
@@ -587,6 +598,11 @@ impl TextLayout {
         let mut bounds: Option<Rect> = None;
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
+    }
+    /// The ink of each of the lines' own glyphs in text space, without ruby and inline graphics: what
+    /// a format that writes type as text draws of it. [`Self::ink_bounds`] is one box round it all.
+    pub fn glyph_inks(&self) -> impl Iterator<Item = Rect> {
+        self.glyphs.iter().flat_map(glyph_ink)
     }
     /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
     /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that

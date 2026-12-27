@@ -319,10 +319,24 @@ pub(super) enum ImageEffects {
     /// Those with shadows, glows, feathers, blurs and Transforms, with a Warp beside the others, with
     /// several Warps, and with a Warp under an opacity mask.
     All,
+    /// Those with shadows, glows, feathers and blurs alone, for one of them that the others left no
+    /// room for its effects ([`Writer::image_effects_short`]): how many objects lost their effects then
+    /// ([`Writer::effects_left_out`]).
+    RasterTried(usize),
+    /// The same as [`Self::All`], where [`Self::RasterTried`] left other art without room, or no fewer
+    /// objects without their effects.
+    AllAgain,
     /// Those with shadows, glows, feathers and blurs alone.
     Raster,
     /// None.
     None,
+}
+
+impl ImageEffects {
+    /// Whether images with Transforms, or with a Warp and other effects, may keep them.
+    fn shapes(self) -> bool {
+        matches!(self, Self::All | Self::AllAgain)
+    }
 }
 
 /// Room within the object limit and the limit on image data.
@@ -1335,8 +1349,12 @@ impl<'a> Writer<'a> {
 
     /// The images that may keep their effects when the data is written again, fewer than now
     /// ([`Self::image_effects`]): Transforms and Warps are given up before the shadows, glows, feathers
-    /// and blurs of images without them. `None` when no image was written with effects.
+    /// and blurs of images without them. Where they were given up only for such an effect of another
+    /// image, they are kept instead. `None` when no image was written with effects.
     fn fewer_image_effects(&self) -> Option<ImageEffects> {
+        if matches!(self.image_effects, ImageEffects::RasterTried(_)) {
+            return Some(ImageEffects::AllAgain);
+        }
         if self.image_shapes_written {
             return Some(ImageEffects::Raster);
         }
@@ -1345,30 +1363,32 @@ impl<'a> Writer<'a> {
 
     /// [`Self::fewer_image_effects`] when data that holds images with effects twice or more left an
     /// image out for the limit on image data, or went past it with the first copies of other images:
-    /// without those effects the limit may have room for every image. So too where Transforms and Warps
-    /// left no room in it for the shadows, glows, feathers and blurs of another image
-    /// ([`Self::shapes_cost`]).
+    /// without those effects the limit may have room for every image.
     pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
-        let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
-        self.fewer_image_effects().filter(|_| cut || self.shapes_cost(self.image_effects_short))
+        self.fewer_image_effects().filter(|_| self.image_left_out || self.payload_bytes > images::max_image_data())
     }
 
     /// [`Self::fewer_image_effects`] when data that holds images with effects, which take two more
     /// objects each, left art out for the object limit with nothing else written in its place
     /// ([`Self::replaced`]): there is room for more of it without those effects. Art left out for the
-    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count. So too where Transforms and
-    /// Warps left no room for the shadows, glows, feathers and blurs of another image
-    /// ([`Self::shapes_cost`]).
+    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count.
     pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
-        let cut = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
-        self.fewer_image_effects().filter(|_| cut || self.shapes_cost(self.image_effects_crowded))
+        let left_out = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
+        self.fewer_image_effects().filter(|_| left_out)
     }
 
-    /// Whether the images with Transforms or a Warp are written as their drawn looks for `short` other
-    /// images without room for their shadows, glows, feathers and blurs. Not when one of the first has
-    /// such effects too, which it would lose.
-    fn shapes_cost(&self, short: usize) -> bool {
-        self.image_shapes_written && short > 0 && self.shaped_effects_written == 0
+    /// The images that may keep their effects when the data, whose layers and definitions are all
+    /// written, is written again for the shadows, glows, feathers and blurs of an image: without the
+    /// Transforms and Warps that left no room for them ([`Self::image_effects_short`],
+    /// [`Self::image_effects_crowded`]), unless an image with Transforms or a Warp has such effects too,
+    /// which it would lose; then with them again, where no fewer objects are left without their effects.
+    pub(super) fn image_effects_tried(&self) -> Option<ImageEffects> {
+        let short = self.image_shapes_written && self.image_effects_short + self.image_effects_crowded > 0 && self.shaped_effects_written == 0;
+        match self.image_effects {
+            ImageEffects::All => short.then_some(ImageEffects::RasterTried(self.effects_left_out)),
+            ImageEffects::RasterTried(before) => (self.effects_left_out >= before).then_some(ImageEffects::AllAgain),
+            _ => None,
+        }
     }
 
     /// Count an image written without its effects that has room for them without
@@ -1486,11 +1506,12 @@ impl<'a> Writer<'a> {
     /// ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`],
     /// [`Self::dash_checks_left`]), the room taken by images with Transforms or a Warp
     /// ([`Self::image_shapes`]), the images they left no room for their effects
-    /// ([`Self::image_effects_short`], [`Self::image_effects_crowded`]), the shaped images with effects ([`Self::shaped_effects_written`]) and the document's own meshes
-    /// ([`Self::own_meshes`]) are given back, except those of the definitions
-    /// written since. The spare for mesh swatch names ([`Self::mesh_link_spare`]) returns to the larger
-    /// of the spare at `c` and the spare reserved by definitions. The images `lines` marks are emptied
-    /// (the others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose
+    /// ([`Self::image_effects_short`], [`Self::image_effects_crowded`]), the shaped images with effects
+    /// ([`Self::shaped_effects_written`]), the objects written without their effects
+    /// ([`Self::effects_left_out`]) and the document's own meshes ([`Self::own_meshes`]) are given back,
+    /// except those of the definitions written since. The spare for mesh swatch names
+    /// ([`Self::mesh_link_spare`]) returns to the larger of the spare at `c` and the spare reserved by
+    /// definitions. The images `lines` marks are emptied (the others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose
     /// whole copies are all among them is no longer written whole ([`Self::whole_images`]), nor one
     /// whose previews are as a placed file ([`Self::placed_images`]). The warnings of
     /// [`Self::note_undistorted`] and
@@ -1518,6 +1539,7 @@ impl<'a> Writer<'a> {
         self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
         self.image_effects_crowded = c.image_effects_crowded + (self.definition_image_effects_crowded - c.kept_image_effects_crowded);
         self.shaped_effects_written = c.shaped_effects_written + (self.definition_shaped_effects_written - c.kept_shaped_effects_written);
+        self.effects_left_out = c.effects_left_out + (self.definition_effects_left_out - c.kept_effects_left_out);
         self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
@@ -1921,9 +1943,9 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The members `children` of group `n`: of an Objects on Path group with their part in it
-    /// ([`on_path`]), of a graph written with the records `graph`, each series' group with its tag, or
-    /// of an opaque mesh-warped image ([`Self::warp_pieces`]).
+    /// The members `children` of group `n`: of an opaque mesh-warped image with its pieces joined
+    /// ([`Self::warp_pieces`]), of an Objects on Path group with their part in it ([`on_path`]), or of
+    /// a graph written with the records `graph`, each series' group with its tag.
     fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
         self.in_graph |= graph.is_some();
         if opaque_warp_pieces(self.doc, n) {
@@ -2014,9 +2036,10 @@ impl<'a> Writer<'a> {
     /// follow each other are in a clipping group cut by the image's outline, so its outer edge is
     /// drawn once however many pieces meet there. A piece that can't be drawn so
     /// ([`vectorcraft_render::joined_warp_pieces`]) is a member of its own, inside its image's own
-    /// frame, as are all of them in art cut to a clipping object and in a group so deep that the
-    /// clipping group would put their clipping paths past [`vectorcraft_doc::MAX_DEPTH`]. The one
-    /// path of a masked piece's opacity mask is as deep as a clipping path.
+    /// frame, as are all of them in art cut to a clipping object. So is a piece in which the
+    /// clipping group would put anything past [`vectorcraft_doc::MAX_DEPTH`]: its clipping path, or
+    /// hidden art in a piece that shows nothing. The one path of a masked piece's opacity mask is as
+    /// deep as a clipping path.
     fn warp_pieces(&mut self, children: &[Arc<Node>]) {
         if self.clip.is_some() || self.depth + 3 > vectorcraft_doc::MAX_DEPTH {
             return children.iter().for_each(|c| self.wide_piece(c));
@@ -2031,7 +2054,9 @@ impl<'a> Writer<'a> {
         // The image of the pieces in `run`, and each of them with the piece it is written in place of.
         let mut run: (usize, Vec<(&Arc<Node>, Node)>) = (0, vec![]);
         for (c, piece) in children.iter().zip(joined.pieces) {
-            let piece = piece.filter(|(image, _)| outlines.get(*image).is_some_and(Option::is_some));
+            let piece = piece.filter(|(image, _)| {
+                outlines.get(*image).is_some_and(Option::is_some) && !vectorcraft_doc::depth::nested_deeper(std::slice::from_ref(c), self.depth + 2)
+            });
             if piece.as_ref().is_none_or(|(image, _)| *image != run.0) {
                 self.joined_pieces(outlines.get(run.0).and_then(Option::as_ref), std::mem::take(&mut run.1));
             }
@@ -2061,6 +2086,7 @@ impl<'a> Writer<'a> {
         }
         let outer = std::mem::replace(&mut self.widened, copies);
         self.state(false, false);
+        // The pieces are a level deeper than the clipping group.
         self.depth += 1;
         self.clip_group(&children, Xy::PLAIN);
         self.depth -= 1;

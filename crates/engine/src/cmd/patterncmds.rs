@@ -737,8 +737,9 @@ fn pattern_add_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     let paint = Paint::Pattern { pattern: target.clone(), xf: *xf };
     // The import makes an unplaced swatch with its name for a pattern it adds; one with a placement or a name of its
     // own takes its place.
-    if (paint != pattern_paint(&target) || wanted.name != *name) && patternlib::pattern_swatch(&st.doc, &target).is_none() {
-        d.swatches.retain(|w| w.paint != pattern_paint(&target));
+    let own = pattern_paint(&target);
+    if (paint != own || wanted.name != *name) && !st.doc.swatches_iter().any(|w| w.paint == own) {
+        d.swatches.retain(|w| w.paint != own);
     }
     let swatch = match super::swatchlib::library_pattern_swatch(&d, &wanted, &target) {
         Some(swatch) => swatch,

@@ -734,7 +734,7 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
             }
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
-                    let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
+                    let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer, Some(self.doc)));
                     p.art_read(Some(self.doc)).0.is_some_and(|read| {
                         let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
                         // Art made for the document, by baking too, names the resources that it holds.

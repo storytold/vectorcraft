@@ -26693,6 +26693,78 @@ fn a_definition_joins_the_pieces_of_a_warped_image_wherever_it_is_first_used() {
     }
 }
 
+/// A piece that the warp squeezed to a line can hold hidden art deeper than its clipping path. It is
+/// written outside the clipping group around the other pieces when that group would put the art too
+/// deep for the document that reads it.
+#[test]
+fn deep_hidden_art_in_a_squeezed_piece_keeps_its_clipping_path() {
+    // GUARDS: with one more group around it, the hidden clipping group read back without its path.
+    // Inside 27 groups on a layer, the pieces' own clipping paths fit in one more group.
+    for around in [26, 27] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            let square = shapes::rectangle(Rect::new(30.0, 20.0, 40.0, 30.0));
+            let mut clip = Node::path(d.alloc_id(), square.clone(), Default::default());
+            clip.set_clipping_path(true);
+            let filled = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let children = vec![Arc::new(clip), Arc::new(filled)];
+            let mut hidden = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            hidden.visible = false;
+            let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+            let parts = piece.children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("not an image") };
+            im.xf = Affine::new([2.0, 0.0, 0.0, 0.0, 20.0, 30.0]);
+            parts.push(Arc::new(hidden));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut hidden = vec![];
+        back.layers[0].walk(&mut |n| {
+            if let Some(children) = n.children().filter(|_| !n.visible) {
+                hidden.push((n.clips(), children.len()));
+            }
+        });
+        assert_eq!(hidden, [(true, 2)], "inside {around} groups");
+    }
+}
+
+/// A piece that the warp squeezed to a line can hold a hidden warped image. The pieces of that image
+/// are in a clipping group of their own only where their clipping paths fit under both groups.
+#[test]
+fn the_pieces_of_a_warped_image_hidden_in_a_piece_keep_their_clipping_paths() {
+    // GUARDS: the clipping group around the outer pieces wasn't counted, so inside 25 groups the
+    // hidden pieces read back without their clipping paths.
+    for (around, members) in [(24, 33), (25, 32)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            let hidden = Node { visible: false, ..d.reid(&warped) };
+            let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+            let parts = piece.children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("not an image") };
+            im.xf = Affine::new([2.0, 0.0, 0.0, 0.0, 20.0, 30.0]);
+            parts.push(Arc::new(hidden));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut hidden = vec![];
+        back.layers[0].walk(&mut |n| {
+            if let Some(mut children) = n.children().filter(|_| !n.visible) {
+                // The clipping group around the pieces, when there is one.
+                if let [only] = children.as_slice() {
+                    children = only.children().unwrap();
+                }
+                let pieces = children.iter().filter(|c| c.clips() && c.children().is_some_and(|c| c.len() == 2)).count();
+                hidden.push((children.len(), pieces));
+            }
+        });
+        assert_eq!(hidden, [(members, 32)], "inside {around} groups");
+    }
+}
+
 /// The pieces of an opaque warped image, written wider than they are stored, keep their visibility
 /// variables, and a piece's clipping path keeps its own. Pieces that share the id of their group, as
 /// the art of a live object does, are not taken for the object bound by that id.
@@ -28518,6 +28590,30 @@ fn a_transformed_image_leaves_a_masked_shadowed_image_its_shadow() {
     }
 }
 
+/// A linked image in the opacity mask of a shadowed image is embedded: where the data has just the room
+/// for its pixels, an image with a Transform below is written moved, and the shadow stays live.
+#[test]
+fn a_transformed_image_leaves_an_image_with_a_linked_image_in_its_mask_its_shadow() {
+    let mut doc = Document::new(200.0, 200.0);
+    let mut below = speckled_photo(&mut doc);
+    below.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    put(&mut doc, below);
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![drop_shadow()];
+    let link = Some(vectorcraft_doc::LinkInfo::new("/tmp/small.png"));
+    let art = image_node(&mut doc, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), link);
+    put(&mut doc, with_mask(above, art));
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(3 * (SPECKLED_WHOLE - 2) + 16 * 16 * 3 + 2));
+    let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let warnings = out.unwrap().warnings;
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGE_DATA), "{warnings:?}");
+    let art = back.layers[0].children().unwrap();
+    let kept: Vec<usize> = art.iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [0, 1], "{:#?}", lines(&back));
+    assert_eq!(mask_art_in(&art[1]).map(|art| images_under(&art).len()), Some(1), "{:?}", art[1]);
+}
+
 /// Where the object limit has no room for a Transform and the shadow of another image, over or under
 /// the first one, the Transform is applied and the shadow stays live.
 #[test]
@@ -28656,6 +28752,57 @@ fn a_linked_image_in_the_mask_of_a_shadowed_image_counts_as_embedded() {
     assert_eq!(kept, [0, 1], "{:#?}", lines(&back));
 }
 
+/// An image keeps its Transform where applying it would make room for the shadow of the image above it
+/// but leave a path above them out, or not make enough room for the shadow beside a path of two parts in
+/// that image's opacity mask: the shadow is left out alone, with the warning.
+#[test]
+fn a_transform_stays_live_where_a_shadow_would_cost_a_path() {
+    for in_mask in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let below = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}))]);
+        put(&mut doc, below);
+        let above = warped_photo(&mut doc, vec![drop_shadow()]);
+        let mut path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        if in_mask {
+            path.subpaths.extend(shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)).subpaths);
+        }
+        let path = Node::path(doc.alloc_id(), path, Appearance::basic(solid(SKY), Paint::None, 0.0));
+        if in_mask {
+            put(&mut doc, with_mask(above, path));
+        } else {
+            put(&mut doc, above);
+            put(&mut doc, path);
+        }
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        // The shadow takes two objects, and the Transform with its copy one.
+        let out = export_within(&doc, &opts(), all - 2).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{in_mask}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{in_mask}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+        assert_eq!(kept[..2], [1, 0], "{in_mask}: {:#?}", lines(&back));
+        assert_eq!(kept.len(), if in_mask { 2 } else { 3 }, "{in_mask}: {:#?}", lines(&back));
+    }
+}
+
+/// A hidden blur on an image with a Transform doesn't keep the Transform live where applying it makes
+/// room for the shadow of the image above it.
+#[test]
+fn a_hidden_blur_leaves_another_image_its_shadow() {
+    let mut blur = fx("blur.gaussian", serde_json::json!({"radius": 2.0}));
+    blur.visible = false;
+    let mut doc = photo_doc(|d| warped_photo(d, vec![blur, fx("distort.transform", serde_json::json!({"moveH": 20.0}))]));
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, above);
+    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(2 * large + 2 * small - 1));
+    let back = read_back(&doc);
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [0, 1], "{:#?}", lines(&back));
+}
+
 /// An image with a Warp whose alpha channel opens as an opacity mask, as that of an ink's tints does,
 /// is written as its drawn look, which opening would keep, and takes none of the reader's checks: with
 /// one left, the image after it keeps its Warp.
@@ -28679,28 +28826,66 @@ fn a_warped_image_with_an_ink_and_an_alpha_channel_takes_no_check() {
     assert_eq!(kept, [0, 1], "{notes:?}");
 }
 
+/// An image keeps its Transform beside a shadowed image without room for its shadow where an image in
+/// the opacity mask of a symbol no instance uses has a Transform after a blur, which would be lost.
+#[test]
+fn a_blur_in_an_unused_symbol_keeps_the_transforms_live() {
+    let moved = || fx("distort.transform", serde_json::json!({"moveH": 20.0}));
+    let mut doc = photo_doc(|d| warped_photo(d, vec![moved()]));
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, above);
+    let mut inside = image_node(&mut doc, ImageBlob::png(seeded_png(3, (4, 4))), (4, 4), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None);
+    inside.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0})), moved()];
+    let art = masked_square(&mut doc, inside);
+    doc.symbols.push(Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(art) });
+    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(2 * large + 2 * small - 1));
+    let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let warnings = out.unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [1, 0], "{:#?}", lines(&back));
+    let symbol = back.symbols.iter().find(|s| s.name == "Unused").expect("the unused symbol");
+    let mask = mask_art_in(&symbol.art).expect("its opacity mask");
+    assert_eq!(images_under(&mask).iter().map(|n| n.appearance.effects.len()).collect::<Vec<_>>(), [2], "{mask:?}");
+}
+
 /// An image keeps its Transform where applying it would not keep the shadow of the image above it,
-/// whose opacity mask or a nested mask takes the room, or would cost it a shadow of its own.
+/// whose opacity mask takes the room, the first of two images in it and an image in that one's own mask
+/// or in a square's too, or would cost it a shadow of its own.
 #[test]
 fn a_transform_that_saves_no_shadow_stays_live() {
     let moved = fx("distort.transform", serde_json::json!({"moveH": 20.0}));
-    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
-    let mut masked = Document::new(200.0, 200.0);
-    let below = warped_photo(&mut masked, vec![moved.clone()]);
-    put(&mut masked, below);
-    let mut above = speckled_photo(&mut masked);
-    above.appearance.effects = vec![drop_shadow()];
-    let art = image_node(&mut masked, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None);
-    put(&mut masked, with_mask(above, art));
-    let mut nested = Document::new(200.0, 200.0);
-    let below = warped_photo(&mut nested, vec![moved.clone()]);
-    put(&mut nested, below);
-    let mut above = speckled_photo(&mut nested);
+    let (large, small, inside) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2, 16 * 16 * 3 + 2);
+    let masked = |images: usize, nested: bool| {
+        let mut doc = Document::new(200.0, 200.0);
+        let below = warped_photo(&mut doc, vec![moved.clone()]);
+        put(&mut doc, below);
+        let mut above = speckled_photo(&mut doc);
+        above.appearance.effects = vec![drop_shadow()];
+        let mut art: Vec<Node> = (0..images)
+            .map(|_| image_node(&mut doc, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None))
+            .collect();
+        let art = match (images, nested) {
+            (1, _) => art.remove(0),
+            (_, true) => with_mask(art.remove(0), art.remove(0)),
+            _ => group(&mut doc, art, false),
+        };
+        put(&mut doc, with_mask(above, art));
+        doc
+    };
+    let (one, two, nested) = (masked(1, false), masked(2, false), masked(2, true));
+    let mut in_square = Document::new(200.0, 200.0);
+    let below = warped_photo(&mut in_square, vec![moved.clone()]);
+    put(&mut in_square, below);
+    let mut above = speckled_photo(&mut in_square);
     above.appearance.effects = vec![drop_shadow()];
     let at = Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]);
-    let art = image_node(&mut nested, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), at, None);
-    let outer_art = masked_square(&mut nested, art);
-    put(&mut nested, with_mask(above, outer_art));
+    let art = image_node(&mut in_square, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), at, None);
+    let outer_art = masked_square(&mut in_square, art);
+    put(&mut in_square, with_mask(above, outer_art));
     let mut shadowed = Document::new(200.0, 200.0);
     for effects in [vec![moved, drop_shadow()], vec![drop_shadow()]] {
         let mut n = speckled_photo(&mut shadowed);
@@ -28719,9 +28904,11 @@ fn a_transform_that_saves_no_shadow_stays_live() {
     let art = colorized_image(&mut tinted, &[(0, 255), (128, 255), (255, 128)], 3, ink, false);
     put(&mut tinted, with_mask(above, art));
     let cases = [
-        ("a mask", masked, 2 * large + small, [1, 0]),
-        // Two copies of the shadowed image and one of the moved image fill the limit before the nested mask.
-        ("a nested mask", nested, 2 * large + small, [1, 0]),
+        ("a mask", one, 2 * large + small, [1, 0]),
+        ("a mask of two images", two, 2 * large + small + 2 * inside - 1, [1, 0]),
+        ("a mask in a mask", nested, 2 * large + small + 2 * inside - 1, [1, 0]),
+        // Two copies of the shadowed image and one of the moved image fill the limit before the mask in the mask.
+        ("a square's mask in a mask", in_square, 2 * large + small, [1, 0]),
         ("an ink's mask", tinted, 2 * large + small + 3 * 2 + 2 - 1, [1, 0]),
         ("its own shadow", shadowed, 4 * large - 1, [2, 0]),
     ];

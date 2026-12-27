@@ -60,7 +60,7 @@ pub use symbol_nine_slice::{
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
-pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
+pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, name_template_sources, name_template_sources_in};
 pub mod action_studio;
 pub mod links;
 pub mod live;
@@ -84,6 +84,7 @@ pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALL
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
+pub mod process_setting;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;

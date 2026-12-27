@@ -2633,6 +2633,8 @@ impl Writer<'_> {
             if !past && self.has_room(twice.objects) {
                 return true;
             }
+            // Its opacity mask, whose room is estimated, may still have none then
+            // ([`Self::image_effects_tried`]).
             if self.room_without_shapes(twice, ImageRoom::default()) {
                 let whole = twice.plus(self.mask_room(orig));
                 if self.room_without_shapes(whole, ImageRoom::default()) && self.style_holds(n, orig) {
@@ -3010,7 +3012,7 @@ impl Writer<'_> {
             return self.image_readable(&shown);
         }
         let warned = self.warnings.len();
-        let compared = self.image_effects == ImageEffects::All && self.style_image_bytes(n, &shown).is_some();
+        let compared = self.image_effects.shapes() && self.style_image_bytes(n, &shown).is_some();
         self.warnings.truncate(warned);
         compared
     }
@@ -3171,7 +3173,7 @@ impl Writer<'_> {
     /// Without that room it is written as its drawn look, where what doesn't fit is left out as in
     /// other art. So is one in a graph written as a graph.
     fn shape_check_left(&mut self, n: &Node, orig: &Node, shown: &ImageObject) -> bool {
-        if self.image_effects != ImageEffects::All || (self.in_graph && self.hidden == 0) {
+        if !self.image_effects.shapes() || (self.in_graph && self.hidden == 0) {
             return false;
         }
         let Some((objects, images)) = look_size(n) else { return false };
@@ -4347,11 +4349,12 @@ impl Writer<'_> {
 
     /// Object `orig`, of drawn look `n`, is written itself with room `own`, for [`Self::styled_object`].
     /// The room for the opacity mask of a [`shaped_image`] includes its editable copy and look group.
+    /// Its drawn look leaves out only effects that are visible.
     fn shape_written(&mut self, n: &Node, orig: &Node, own: ImageRoom) {
         if shaped_image(orig) {
             let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
             self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own.objects + group, bytes: own.bytes });
-            self.shaped_effects_written += usize::from(orig.appearance.effects.iter().any(raster_effect));
+            self.shaped_effects_written += usize::from(orig.appearance.effects.iter().any(|e| e.visible && raster_effect(e)));
         }
     }
 
@@ -5536,7 +5539,8 @@ mod tests {
         assert!(!w.warnings.iter().any(|s| s == WARPED_PATHS), "{:?}", w.warnings);
     }
 
-    /// Art taken out gives back the room counted for the images with Transforms in it, except those in
+    /// Art taken out gives back the room counted for the images with Transforms in it, those of them with
+    /// effects of their own, and the objects written without their effects, except the ones in
     /// definitions.
     #[test]
     fn art_taken_out_gives_back_the_room_of_its_images() {
@@ -5544,22 +5548,23 @@ mod tests {
         let room = |objects: usize, bytes: usize| ImageRoom { objects, bytes };
         for (defined, left) in [(false, room(2, 5)), (true, room(5, 15))] {
             let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
-            w.image_shapes = room(2, 5);
+            (w.image_shapes, w.shaped_effects_written, w.effects_left_out) = (room(2, 5), 1, 1);
             let c = w.charges();
-            w.image_shapes = room(5, 15);
+            (w.image_shapes, w.shaped_effects_written, w.effects_left_out) = (room(5, 15), 2, 2);
             if defined {
                 w.keep_since(c);
             }
-            w.image_shapes = room(9, 115);
+            (w.image_shapes, w.shaped_effects_written, w.effects_left_out) = (room(9, 115), 4, 4);
             w.give_back(c, "");
-            assert_eq!(w.image_shapes, left, "defined: {defined}");
+            let kept = 1 + usize::from(defined);
+            assert_eq!((w.image_shapes, w.shaped_effects_written, w.effects_left_out), (left, kept, kept), "defined: {defined}");
         }
     }
 
-    /// An image without room for its shadow beside another image's Transform makes the Transforms be
-    /// applied: before a graph is written as its art for the limit on image data, and after it for the
-    /// object limit. Not when an image with a Transform has a shadow too, nor for an image taken out
-    /// again, except one in a definition.
+    /// An image without room for its shadow beside another image's Transform, for the limit on image
+    /// data or for the object limit, makes the data be tried with the Transforms applied, once nothing
+    /// else has it written again. Not when an image with a Transform has a shadow too, nor for an image
+    /// taken out again, except one in a definition.
     #[test]
     fn a_shadow_without_room_is_counted_for_the_limit_it_lacks() {
         let doc = Document::new(200.0, 100.0);
@@ -5568,13 +5573,15 @@ mod tests {
             w.image_shapes_written = true;
             w
         };
-        for (data, before, after) in [(true, Some(ImageEffects::Raster), None), (false, None, Some(ImageEffects::Raster))] {
+        let retries = |w: &Writer| (w.image_effects_cut(), w.image_effects_crowd(), w.image_effects_tried());
+        let tried = (None, None, Some(ImageEffects::RasterTried(0)));
+        for data in [true, false] {
             let mut w = writer();
-            assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (None, None), "data: {data}");
+            assert_eq!(retries(&w), (None, None, None), "data: {data}");
             w.count_short(data);
-            assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (before, after), "data: {data}");
+            assert_eq!(retries(&w), tried, "data: {data}");
             w.shaped_effects_written = 1;
-            assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (None, None), "data: {data}, its own shadow");
+            assert_eq!(retries(&w), (None, None, None), "data: {data}, its own shadow");
             for defined in [false, true] {
                 let mut w = writer();
                 let c = w.charges();
@@ -5591,8 +5598,8 @@ mod tests {
                 assert_eq!((w.image_effects_short, w.image_effects_crowded), counted, "data: {data}, defined: {defined}");
                 assert_eq!(w.shaped_effects_written, left, "data: {data}, defined: {defined}");
                 w.count_short(data);
-                let retry = if defined { (None, None) } else { (before, after) };
-                assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), retry, "data: {data}, defined: {defined}");
+                let retry = if defined { (None, None, None) } else { tried };
+                assert_eq!(retries(&w), retry, "data: {data}, defined: {defined}");
             }
         }
     }
@@ -5690,7 +5697,7 @@ mod tests {
         let copies = w.copies_left;
         assert!(w.styled_object(&look, &parent, "parent", None, copies, None) == Styling::Written);
         assert_eq!(w.image_effects_crowded, 1);
-        assert_eq!(w.image_effects_crowd(), Some(ImageEffects::Raster));
+        assert_eq!(w.image_effects_tried(), Some(ImageEffects::RasterTried(w.effects_left_out)));
         assert_eq!(w.image_shapes.objects, 2);
         assert!(w.image_shapes.bytes > 0);
         let lines = std::mem::take(&mut w.body);

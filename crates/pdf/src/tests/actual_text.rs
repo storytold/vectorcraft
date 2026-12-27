@@ -968,17 +968,19 @@ fn kept_glyph(c: char) -> (u32, f64) {
 /// A page showing `content` in Source Serif 4 ([`kept_glyph`]) as a TrueType font with
 /// WinAnsiEncoding.
 fn kept_pdf(content: &str) -> Vec<u8> {
-    kept_pdf_with(content, "")
+    kept_pdf_with(content, "", &[])
 }
 
-/// [`kept_pdf`], with these `resources` beside the font.
-fn kept_pdf_with(content: &str, resources: &str) -> Vec<u8> {
+/// [`kept_pdf`], with these `resources` beside the font and `extra` objects from object 8 on.
+fn kept_pdf_with(content: &str, resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
     let widths = (32u8..=126).map(|c| kept_glyph(char::from(c)).1.to_string()).collect::<Vec<_>>().join(" ");
     let font = format!(
         "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
     );
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec();
-    custom_pdf(content, font.as_bytes(), resources, &[descriptor, stream("", &crate::tests::live_text::uninstalled_serif())])
+    let mut objects = vec![descriptor, stream("", &crate::tests::live_text::uninstalled_serif())];
+    objects.extend_from_slice(extra);
+    custom_pdf(content, font.as_bytes(), resources, &objects)
 }
 
 /// Strokes over the glyphs of a span, apart from their fills, draw the replacement text again: in a
@@ -987,7 +989,7 @@ fn kept_pdf_with(content: &str, resources: &str) -> Vec<u8> {
 fn a_stroke_apart_from_its_fill_draws_the_text_again_in_a_kept_font() {
     let open = |strokes: &str| {
         let content = format!("/Span << /ActualText (ab) >> BDC 0 Tr (ab) Tj /M gs 1 Tr 1 0 0 1 20 700 Tm {strokes} Tj EMC");
-        import_with_report(&kept_pdf_with(&content, "/ExtGState << /M << /BM /Multiply >> >>"), &ImportOptions::default()).unwrap()
+        import_with_report(&kept_pdf_with(&content, "/ExtGState << /M << /BM /Multiply >> >>", &[]), &ImportOptions::default()).unwrap()
     };
     let whole = open("(ab)");
     assert_eq!(lines(&whole), ["ab", "ab"], "{:?}", whole.warnings);
@@ -1003,7 +1005,7 @@ fn a_stroke_apart_from_its_fill_draws_the_text_again_in_a_kept_font() {
 #[test]
 fn a_stroke_over_part_of_a_span_keeps_its_characters_in_place() {
     let content = "/G gs /Span << /ActualText (xabc) >> BDC 0 Tr (x) Tj 2 Tr [(a) -300 (b) 100 (c)] TJ EMC";
-    let bytes = kept_pdf_with(content, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>");
+    let bytes = kept_pdf_with(content, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &[]);
     let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(lines(&report), ["xabc", "abc"], "{:?}", report.warnings);
     // From the origin of the `x` on, in points: 20-point type, kerned in thousandths of an em.
@@ -1094,6 +1096,251 @@ fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
             .map(|(opacity, text, strokes)| (opacity, text.chars().enumerate().filter(|(i, _)| strokes.contains(i)).map(|(_, c)| c).collect()))
             .collect();
         assert_eq!(over, want.map(|(opacity, text)| (opacity, text.to_string())), "{content}");
+    }
+}
+
+/// A visible glyph after an invisible one of a span, in a font kept with the document, takes the text where
+/// it draws it. Where it is another character, at the place of the invisible one or apart from it, the
+/// invisible type keeps the text and the visible glyph is an outline.
+#[test]
+fn a_visible_glyph_after_an_invisible_one_takes_the_text_it_draws_in_a_kept_font() {
+    for (x, glyph, taken) in [(20, 'a', true), (200, 'a', true), (20, 'b', false), (200, 'b', false)] {
+        let content = format!("/Span << /ActualText (a) >> BDC 3 Tr 1 0 0 1 20 700 Tm (a) Tj 0 Tr 1 0 0 1 {x} 700 Tm ({glyph}) Tj EMC");
+        let report = import_with_report(&kept_pdf(&content), &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), ["a"], "{content}: {:?}", report.warnings);
+        assert_eq!(!texts(&report)[0].first_style().fill.is_none(), taken, "{content}: the type is visible");
+        assert_eq!(path_ink(&report).is_none(), taken, "{content}: an outline of the visible glyph");
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
+    }
+    // The kept font holds no ligature, so one that is visible doesn't take the text either.
+    let ligature = kept_glyph('\u{FB01}').0;
+    let show = format!("1 0 0 1 20 700 Tm <{ligature:04X}> Tj");
+    let content = format!("/Span << /ActualText (fi) >> BDC 3 Tr {show} 0 Tr {show} EMC");
+    let bytes = kept_cid_pdf(&content, "", "Identity-H", 1, &format!("<{ligature:04X}> <00660069>"));
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["fi"], "{:?}", report.warnings);
+    assert!(path_ink(&report).is_some(), "the visible ligature is an outline");
+}
+
+/// A visible glyph farther left on the same baseline comes in as an outline when it draws only part
+/// of the replacement. The invisible type keeps the whole text.
+#[test]
+fn a_visible_glyph_that_draws_only_part_of_the_replacement_leaves_it_in_invisible_type() {
+    let content = "/Span << /ActualText (AB) >> BDC 3 Tr 1 0 0 1 200 700 Tm (A) Tj 0 Tr 1 0 0 1 20 700 Tm (B) Tj EMC";
+    let report = import_with_report(&kept_pdf(content), &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["AB"], "{:?}", report.warnings);
+    assert!(texts(&report)[0].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some_and(|ink| ink.x0 < 100.0), "the visible B is an outline");
+}
+
+/// A painted ordinary space on the line of the invisible type, after it, before it or back over it, doesn't
+/// take the replacement away from that type, and the visible letter after the space is an outline.
+#[test]
+fn a_painted_space_on_the_invisible_line_leaves_the_replacement_there_in_a_kept_font() {
+    for (replacement, show) in
+        [("A", "3 Tr (A) Tj 0 Tr ( B) Tj"), ("A", "0 Tr ( ) Tj 3 Tr (A) Tj 0 Tr (B) Tj"), ("i", "3 Tr (i) Tj 0 Tr 1 0 0 1 20 700 Tm ( B) Tj")]
+    {
+        let content = format!("/Span << /ActualText ({replacement}) >> BDC {show} EMC");
+        let report = import_with_report(&kept_pdf(&content), &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), [replacement], "{content}: {:?}", report.warnings);
+        assert!(texts(&report)[0].first_style().fill.is_none(), "{content}: the type is invisible");
+        assert!(path_ink(&report).is_some(), "{content}: the visible B is an outline");
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
+    }
+}
+
+/// Visible glyphs that draw only the start of the replacement are outlines also where the invisible glyph
+/// comes after them. The invisible type keeps the whole text.
+#[test]
+fn visible_glyphs_before_an_invisible_one_leave_the_replacement_to_it_in_a_kept_font() {
+    let content = "/Span << /ActualText (ABC) >> BDC 0 Tr (AB) Tj 3 Tr 0 -100 Td (C) Tj EMC";
+    let report = import_with_report(&kept_pdf(content), &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["ABC"], "{:?}", report.warnings);
+    assert!(texts(&report)[0].first_style().fill.is_none());
+    let second = 20.0 + kept_glyph('A').1 * 0.02;
+    assert!(path_ink(&report).is_some_and(|ink| ink.x0 < second && ink.x1 > second), "the visible A and B are outlines");
+    assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
+/// A space drawn with the outline of a W counts toward the replacement. The visible line takes the text
+/// when it includes the space. Otherwise the invisible line keeps the text and both marks are outlines.
+#[test]
+fn a_space_with_an_outline_must_match_the_replacement_in_a_kept_font() {
+    let (letter, space) = (kept_glyph('A').0, kept_glyph('W').0);
+    let mappings = format!("<{letter:04X}> <0041> <{space:04X}> <0020>");
+    for (replacement, taken) in [("A", false), ("A ", true)] {
+        let content =
+            format!("/Span << /ActualText ({replacement}) >> BDC 3 Tr <{letter:04X}> Tj 0 Tr 1 0 0 1 20 600 Tm <{letter:04X}{space:04X}> Tj EMC");
+        let bytes = kept_cid_pdf(&content, "", "Identity-H", 2, &mappings);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), [replacement], "{content}: {:?}", report.warnings);
+        assert_eq!(!texts(&report)[0].first_style().fill.is_none(), taken, "{content}: the type is visible");
+        if taken {
+            assert_no_outline(&report);
+        } else {
+            assert!(path_ink(&report).is_some_and(|ink| ink.x0 < 30.0 && ink.x1 > 45.0), "{content}: both visible glyphs are outlines");
+        }
+    }
+}
+
+/// When a nonbreaking space has an outline, the visible glyphs take the replacement that includes both kinds of space.
+#[test]
+fn an_ordinary_space_counts_alongside_a_space_with_an_outline() {
+    let [letter, inked, blank] = ['A', 'W', ' '].map(|c| kept_glyph(c).0);
+    let mappings = format!("<{letter:04X}> <0041> <{inked:04X}> <00A0> <{blank:04X}> <0020>");
+    let replacement = "A\u{00A0} A";
+    let content = format!(
+        "/Span << /ActualText {} >> BDC 3 Tr <{letter:04X}> Tj 0 Tr 1 0 0 1 20 600 Tm <{letter:04X}{inked:04X}{blank:04X}{letter:04X}> Tj EMC",
+        utf16(replacement)
+    );
+    let bytes = kept_cid_pdf(&content, "", "Identity-H", 3, &mappings);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), [replacement], "{:?}", report.warnings);
+    assert!(!texts(&report)[0].first_style().fill.is_none());
+    assert_no_outline(&report);
+}
+
+/// A painted blank claims its character in the kept font. The later outline for that character
+/// comes in as a path, and the invisible line keeps the replacement.
+#[test]
+fn a_painted_blank_claims_its_character_before_a_visible_glyph() {
+    let [letter, blank] = ['A', ' '].map(|c| kept_glyph(c).0);
+    let mappings = format!("<{letter:04X}> <0041> <{blank:04X}> <0041>");
+    let content = format!("/Span << /ActualText (A) >> BDC 3 Tr <{letter:04X}> Tj 0 Tr 1 0 0 1 20 600 Tm <{blank:04X}{letter:04X}> Tj EMC");
+    let bytes = kept_cid_pdf(&content, "", "Identity-H", 2, &mappings);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A"], "{:?}", report.warnings);
+    assert!(texts(&report)[0].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some(), "the visible A is an outline");
+}
+
+/// An unmapped glyph with ink comes in as an outline. The invisible type keeps the replacement even
+/// when the mapped visible glyph spells the whole replacement.
+#[test]
+fn an_unmapped_visible_glyph_leaves_the_replacement_in_invisible_type() {
+    let letter = kept_glyph('A').0;
+    // Source Serif 4 draws a slashed zero at glyph 427 without a character mapping.
+    let unmapped = 427;
+    let mappings = format!("<{letter:04X}> <0041>");
+    let content = format!("/Span << /ActualText (A) >> BDC 3 Tr <{letter:04X}> Tj 0 Tr 1 0 0 1 20 600 Tm <{letter:04X}{unmapped:04X}> Tj EMC");
+    let bytes = kept_cid_pdf(&content, "", "Identity-H", 1, &mappings);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A"], "{:?}", report.warnings);
+    assert!(texts(&report)[0].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some_and(|ink| ink.x0 < 30.0 && ink.x1 > 45.0), "both visible glyphs are outlines");
+}
+
+/// The invisible type keeps the replacement where a visible glyph of a kept font and one of a Type 3 font
+/// spell it together: the first comes in as an outline and the second as its art.
+#[test]
+fn a_mixed_font_visible_line_leaves_the_replacement_in_invisible_type() {
+    let content = "/Span << /ActualText (Ab) >> BDC 3 Tr (Ab) Tj 0 Tr 1 0 0 1 20 600 Tm (A) Tj \
+                   /G gs 1 0 0 1 200 600 Tm (b) Tj EMC";
+    let type3 = super::text_placement::type3_with_to_unicode(8, 1000.0).into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    let bytes = kept_pdf_with(content, "/ExtGState << /G << /Font [8 0 R 20] >> >>", &type3);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["Ab"], "{:?}", report.warnings);
+    assert!(texts(&report)[0].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some_and(|ink| ink.x0 < 30.0 && ink.x1 > 200.0), "the outline and Type 3 art both stay");
+}
+
+/// The invisible glyph keeps the replacement when the kept font already holds another glyph for its character.
+/// The visible glyph of the span comes in as an outline, also after a painted blank that conflicts first:
+/// the replacement is lost when the glyphs after that blank aren't looked at.
+#[test]
+fn a_conflicting_visible_glyph_leaves_the_replacement_in_invisible_type() {
+    let [a, b, blank] = ['a', 'b', ' '].map(|c| kept_glyph(c).0);
+    let mappings = format!("<{a:04X}> <0061> <{b:04X}> <0061> <{blank:04X}> <0061>");
+    let show = format!("1 0 0 1 200 600 Tm <{b:04X}> Tj");
+    for first in [String::new(), format!("1 0 0 1 20 500 Tm <{blank:04X}> Tj")] {
+        let content = format!("<{a:04X}> Tj /Span << /ActualText (a) >> BDC 3 Tr {show} 0 Tr {first} {show} EMC");
+        let bytes = kept_cid_pdf(&content, "", "Identity-H", 3, &mappings);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), ["a", "a"], "{content}: {:?}", report.warnings);
+        let invisible: Vec<_> = texts(&report).iter().map(|text| text.first_style().fill.is_none()).collect();
+        assert_eq!(invisible, [false, true], "{content}");
+        assert!(path_ink(&report).is_some_and(|ink| ink.x0 > 150.0), "{content}: the visible glyph of the span is an outline");
+    }
+}
+
+/// Visible glyphs in a kept font take the whole replacement, even when they appear on separate lines.
+#[test]
+fn visible_lines_take_the_replacement_from_one_invisible_line_in_a_kept_font() {
+    let content = "/Span << /ActualText (AB) >> BDC 3 Tr (AB) Tj 0 Tr 1 0 0 1 20 700 Tm (A) Tj 0 -100 Td (B) Tj EMC";
+    let report = import_with_report(&kept_pdf(content), &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A", "B"], "{:?}", report.warnings);
+    let invisible: Vec<_> = texts(&report).iter().map(|text| text.first_style().fill.is_none()).collect();
+    assert_eq!(invisible, [false, false]);
+    assert_no_outline(&report);
+}
+
+/// Invisible type keeps the replacement when the visible glyphs cannot draw it and the Type 3 artwork comes in on another line.
+#[test]
+fn invisible_type_keeps_the_replacement_with_type3_art_on_another_line() {
+    let content = "/Span << /ActualText (AB) >> BDC 3 Tr (AB) Tj 0 Tr 1 0 0 1 200 650 Tm (C) Tj \
+                   /G gs 1 0 0 1 20 600 Tm (b) Tj EMC";
+    let type3 = super::text_placement::type3_with_to_unicode(8, 1000.0).into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    let bytes = kept_pdf_with(content, "/ExtGState << /G << /Font [8 0 R 20] >> >>", &type3);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["AB"], "{:?}", report.warnings);
+    assert!(texts(&report)[0].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some_and(|ink| ink.x0 < 100.0), "the Type 3 glyph comes in as art");
+}
+
+/// After a change of blend mode, strokes over some glyphs of a filled span in a font kept with the document
+/// are outlines without the glyph conflict warning, since the font has those glyphs. A space that the font
+/// draws with an outline, here that of a `W`, counts as one of them: a stroke on it alone stays, and strokes
+/// over the letters alone are not over all of the text.
+#[test]
+fn strokes_apart_from_the_fill_of_a_span_go_over_a_space_with_an_outline_in_a_kept_font() {
+    let (letter, space) = (kept_glyph('M').0, kept_glyph('W').0);
+    let mappings = format!("<{letter:04X}> <004D> <{space:04X}> <0020>");
+    let show = |x: usize, glyph: u32| format!("1 0 0 1 {x} 700 Tm <{glyph:04X}> Tj ");
+    let (first, second, last) = (show(20, letter), show(40, space), show(60, letter));
+    // Where the outlines of the strokes start, if any come in.
+    for (strokes, types, starts) in [
+        (second.clone(), 1, Some(38.0..50.0)),
+        (first.clone(), 1, Some(18.0..30.0)),
+        (format!("{first}{last}"), 1, Some(18.0..30.0)),
+        (format!("{first}{second}{last}"), 2, None),
+    ] {
+        let content = format!("/Span << /ActualText (M M) >> BDC 0 Tr {first}{second}{last}/M gs 1 Tr {strokes}EMC");
+        let bytes = kept_cid_pdf(&content, "/ExtGState << /M << /BM /Multiply >> >>", "Identity-H", 2, &mappings);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), vec!["M M"; types], "{content}: {:?}", report.warnings);
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
+        let left = path_ink(&report).map(|ink| ink.x0);
+        assert_eq!(left.map(|x| starts.as_ref().is_some_and(|starts| starts.contains(&x))), starts.as_ref().map(|_| true), "{content}: {left:?}");
+    }
+}
+
+/// Blend changes separate the fills at (20, 700) and (20, 600) from each other and from the strokes.
+/// The stroke over A stays type on its own and with B in the same text object. B's stroke stays an outline over its fill.
+#[test]
+fn strokes_over_a_later_outlined_glyph_stay_outlines_in_a_kept_font() {
+    let (a, b) = (kept_glyph('A').0, kept_glyph('B').0);
+    let mappings = format!("<{a:04X}> <0041> <{b:04X}> <0042>");
+    let states = "/ExtGState << /M << /BM /Multiply /TK false >> /S << /BM /Screen /TK false >> >>";
+    let first = format!("1 0 0 1 20 700 Tm <{a:04X}> Tj ");
+    let second = format!("1 0 0 1 20 600 Tm <{b:04X}> Tj ");
+    let both = format!("{first}{second}");
+    for (strokes, stroke_a, stroke_b) in [(first.as_str(), true, false), (second.as_str(), false, true), (both.as_str(), true, true)] {
+        let content = format!("0 0 1 RG /Span << /ActualText (A) >> BDC 0 Tr {first}/S gs {second}ET /M gs BT /F 20 Tf 1 Tr {strokes}EMC");
+        let bytes = kept_cid_pdf(&content, states, "Identity-H", 2, &mappings);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), vec!["A"; 1 + usize::from(stroke_a)], "{content}: {:?}", report.warnings);
+        assert_eq!(texts(&report).iter().filter(|t| t.first_style().has_stroke()).count(), usize::from(stroke_a), "{content}");
+        let mut paths = Vec::new();
+        report.document.walk(|node| {
+            let (fill, stroke) = (node.appearance.has_drawn_fill(), node.appearance.has_drawn_stroke());
+            if matches!(node.kind, NodeKind::Path { .. }) && (fill || stroke) {
+                let bounds = node.geometric_bounds().unwrap();
+                assert!((195.0..205.0).contains(&bounds.y1), "{content}: B's outline at y 200: {bounds:?}");
+                paths.push((fill, stroke));
+            }
+        });
+        let expected = [(true, false), (false, true)];
+        assert_eq!(paths, expected[..1 + usize::from(stroke_b)], "{content}");
     }
 }
 

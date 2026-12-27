@@ -62,7 +62,9 @@ const LIGATURE_SUBTABLE_BYTES: usize = 30_000;
 pub struct FileFontInfo {
     pub family: String,
     pub style: String,
-    /// The PostScript name of the file's font (without a subset's tag).
+    /// The PostScript name of the file's font (without a subset's tag). The font built is named
+    /// from `family` and `style` when this has characters outside ASCII, or none that a PostScript
+    /// name can hold.
     pub postscript: String,
     /// Ascent and descent (thousandths of an em, the descent below the baseline negative).
     pub ascent: f64,
@@ -236,8 +238,8 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
     let cmap = Cmap::from_mappings(made.iter().enumerate().map(|(i, (c, ..))| (*c, GlyphId::new(i as u32 + 1)))).ok()?;
     let hmtx = Hmtx::new(metrics, vec![]);
     let full = if info.style.is_empty() { info.family.clone() } else { format!("{} {}", info.family, info.style) };
-    let postscript = postscript_name(&info.postscript);
-    let others: Vec<String> = others.iter().take(MAX_MERGED_NAMES).map(|n| postscript_name(n)).collect();
+    let postscript = postscript_name(info);
+    let others: Vec<String> = others.iter().take(MAX_MERGED_NAMES).map(|n| written_name(n).unwrap_or_else(|| name_part("Font", n))).collect();
     let mut records = vec![(1, info.family.as_str()), (2, &info.style), (4, &full), (5, "Version 1.0"), (6, &postscript)];
     records.extend((MERGED_NAME_ID..).zip(others.iter().map(String::as_str)));
     let name = name_table(&records)?;
@@ -456,11 +458,33 @@ fn glyph(outline: &BezPath) -> Option<Glyph> {
     SimpleGlyph::from_bezpath(&out).ok().map(Glyph::Simple)
 }
 
-/// `name` as a PostScript name: printable ASCII other than the characters PostScript reserves, at
-/// most 63 of them ("Font" when none is left).
-fn postscript_name(name: &str) -> String {
-    let s: String = name.chars().filter(|c| c.is_ascii_graphic() && !"[](){}<>/%".contains(*c)).take(63).collect();
-    if s.is_empty() { "Font".to_string() } else { s }
+/// The most characters of a PostScript name.
+const MAX_POSTSCRIPT_NAME: usize = 63;
+
+/// The PostScript name of the font `info` describes: the file's name for it, or one made from its
+/// family and style when that can't be written ([`written_name`]).
+fn postscript_name(info: &FileFontInfo) -> String {
+    written_name(&info.postscript).unwrap_or_else(|| {
+        let family = name_part("Font", &info.family);
+        if info.style.is_empty() { family } else { format!("{family}-{}", name_part("Style", &info.style)) }
+    })
+}
+
+/// `name` as a PostScript name: its printable characters other than those PostScript reserves, at
+/// most [`MAX_POSTSCRIPT_NAME`] of them. `None` when none is left, or when it has characters
+/// outside ASCII: without those, two fonts could have one name.
+fn written_name(name: &str) -> Option<String> {
+    let kept: String = name.chars().filter(|c| c.is_ascii_graphic() && !"[](){}<>/%".contains(*c)).take(MAX_POSTSCRIPT_NAME).collect();
+    (name.is_ascii() && !kept.is_empty()).then_some(kept)
+}
+
+/// `text` as a part of a PostScript name: its written form ([`written_name`]) when that leaves out
+/// only whitespace and is short enough for two parts and a hyphen, else `prefix` and a hash of
+/// `text`.
+fn name_part(prefix: &str, text: &str) -> String {
+    written_name(text)
+        .filter(|name| name.len() <= MAX_POSTSCRIPT_NAME / 2 && text.chars().filter(|c| !c.is_whitespace()).eq(name.chars()))
+        .unwrap_or_else(|| format!("{prefix}{:016x}", vectorcraft_doc::text::text_hash([text])))
 }
 
 /// A `name` table of Windows English (US) records (name id, string).
@@ -550,6 +574,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A font whose file gives it no PostScript name that can be written is named from its family
+    /// and style, so that no two of them share a name.
+    #[test]
+    fn a_font_without_a_postscript_name_is_named_from_its_family_and_style() {
+        let name = |family: &str, style: &str, postscript: &str, others: &[String]| {
+            let info = FileFontInfo { family: family.into(), style: style.into(), postscript: postscript.into(), ..Default::default() };
+            let bytes = build_merged_file_font(&info, others, &[boxed('x', 400.0, 500.0)], &[]).unwrap();
+            let db = FontDb::with_font_dirs(vec![]);
+            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+            (face.postscript_name(), face.merged_postscript_names())
+        };
+        let named = |family: &str, style: &str, postscript: &str| name(family, style, postscript, &[]).0;
+        assert_eq!(named("Kept Serif", "Bold Italic", ""), "KeptSerif-BoldItalic");
+        assert_eq!(named("Kept Serif", "", "()"), "KeptSerif");
+        assert_eq!(named("Kept Serif", "Bold", "Kept (Serif)"), "KeptSerif", "the file's name, without what PostScript reserves");
+        assert_eq!(named("Nova Sans", "Regular", "NovaSans甲-Regular"), "NovaSans-Regular");
+        let long = "Long Family Name ".repeat(5);
+        let names = [
+            named("宋体", "Bold", "宋体-Bold"),
+            named("黑体", "Bold", "黑体-Bold"),
+            named("黑体", "太い", "黑体-太い"),
+            named("Nova Text", "Bold", ""),
+            named("Nova (Text)", "Bold", ""),
+            named(&format!("{long}One"), "Bold", ""),
+            named(&format!("{long}Two"), "Bold", ""),
+        ];
+        for (i, name) in names.iter().enumerate() {
+            assert!(name.is_ascii() && name.len() <= MAX_POSTSCRIPT_NAME, "{name}");
+            assert_eq!(name.ends_with("-Bold"), i != 2, "{name}");
+            assert!(!names[..i].contains(name), "{names:?}");
+        }
+        // The other names of a merged font stay apart too.
+        let (_, others) = name("Kept Serif", "Bold", "KeptSerif-Bold", &["宋体-Bold".into(), "黑体-Bold".into(), "Other-Bold".into()]);
+        assert_eq!(others.len(), 3, "{others:?}");
+        assert!(others[0] != others[1] && others[2] == "Other-Bold", "{others:?}");
     }
 
     /// The file's font's licence flags travel with the font built from its glyphs, so an export

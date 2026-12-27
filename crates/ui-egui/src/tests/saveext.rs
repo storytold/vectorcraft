@@ -288,6 +288,26 @@ fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The OK of the question about a file there saves the document that asked, also when another one was made active while
+/// the question was open.
+#[test]
+fn the_replace_question_saves_the_document_that_asked() {
+    let (mut app, picker, dir) = on_disk("front");
+    let card = dir.join("card.vectorcraft");
+    std::fs::write(&card, b"the old card").unwrap();
+    app.run("file.new", json!({"width": 200, "height": 160})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let asked = app.session.active().unwrap().uid;
+    save_with(&mut app, &picker, "file.save", json!({}), (&in_dir(&dir, "card"), None));
+    assert!(replace_asked(&app).is_some(), "Save asks before replacing card.vectorcraft");
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    answer_replace(&mut app, true);
+    assert_ne!(std::fs::read(&card).unwrap(), b"the old card", "OK replaces it");
+    let paths: Vec<_> = app.session.documents().iter().map(|d| (d.uid == asked, d.path.is_some())).collect();
+    assert_eq!(paths, [(true, true), (false, false)], "{}", app.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A name picked for an export that is canceled in its options is an ordinary name again: an export
 /// given that path replaces the file another program puts there later, without asking.
 #[test]

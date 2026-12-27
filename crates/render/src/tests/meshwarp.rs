@@ -420,6 +420,33 @@ fn the_sides_kept_for_warp_pieces_do_not_keep_the_images() {
     assert!(frame(&mut r) == first, "a frame that finds the images again");
 }
 
+/// The pixels drawn again for a changed area hold all that a piece drawn wider than its own bounds
+/// covers, wherever it lies between two pixels and however the view is turned.
+#[test]
+fn the_pixels_drawn_again_hold_a_widened_piece() {
+    // GUARDS: the area grew by one pixel, less than a piece can reach past its bounds, so an edge
+    // pixel kept what a removed or moved piece had drawn there.
+    let d = warped(&|p| p, false, false, |_| {});
+    // The image's own frame does not stop this piece.
+    let piece = &d.layers[0].children().unwrap()[0].children().unwrap()[10];
+    let bounds = crate::brush_fx::cull_bounds(&d.symbol_boxes(), piece).unwrap();
+    // At this zoom a piece is drawn a point wider each way, 1.18 pixels.
+    let wide = crate::effects::widened_warp_piece(piece, 1.0).unwrap();
+    let wide = wide.knockout_outline().unwrap().path_data().unwrap().to_bezpath();
+    for turn in [0.0, 45.0_f64] {
+        for tenth in 0..10 {
+            let at = f64::from(tenth) / 10.0;
+            let view = Affine::translate((100.0 + at, 20.0 + at)) * Affine::rotate(turn.to_radians()) * Affine::scale(1.18);
+            let mut drawn = wide.clone();
+            drawn.apply_affine(view);
+            let b = craft_geom::Shape::bounding_box(&drawn);
+            let [x0, y0, x1, y1] = view_pixels(bounds, view, 200, 200).unwrap().map(f64::from);
+            let held = x0 <= b.x0.floor() && y0 <= b.y0.floor() && x1 >= b.x1.ceil() && y1 >= b.y1.ceil();
+            assert!(held, "turned {turn}, {at} between pixels: {b:?} in {:?}", [x0, y0, x1, y1]);
+        }
+    }
+}
+
 /// A piece draws past its own bounds, over its neighbors: an edit of one piece draws the whole image
 /// again.
 #[test]
@@ -494,6 +521,20 @@ fn outline_mode_paints_a_distorted_images_pixels_once_where_its_pieces_overlap()
         }
     }
     assert_eq!(off, vec![], "outline alpha against preview alpha");
+}
+
+/// The sides kept for the pieces of bent images do not keep the pieces: they are freed when the
+/// cache that counts their bytes drops them.
+#[test]
+fn the_kept_sides_of_warp_pieces_do_not_hold_the_pieces() {
+    // GUARDS: the entry for the sides owned the images too and counted only the bytes of the sides.
+    let d = warped(&|p| p, false, false, |_| {});
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, ..Default::default() });
+    assert_eq!((r.live.warp_images.len(), r.live.warp_edges.len()), (1, 1));
+    let images = Arc::downgrade(r.live.warp_images.used_in(r.stamp).next().unwrap());
+    r.live.warp_images.clear();
+    assert!(images.upgrade().is_none(), "the sides keep the images");
 }
 
 /// The canvas cuts a distorted image's mesh for the view's scale: more pieces zoomed in, fewer

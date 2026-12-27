@@ -579,8 +579,9 @@ fn weigh_warps(w: &mut Writer, unstyled_warps: bool, definition_styles: bool) {
 /// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image, or
 /// the shadow, glow, feather or blur of one, was left out for the limit on image data
 /// ([`Writer::image_effects_cut`]), or such an effect, other art or a panel's symbol, pattern or brush
-/// for the object limit ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`]). At
-/// the object limit the graphs are written as their art first, which looks the same.
+/// had no room ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`],
+/// [`Writer::image_effects_tried`]). At the object limit the graphs are written as their art first,
+/// which looks the same.
 ///
 /// Whether no art was left out for the limits on objects and image data comes with it, apart from the
 /// patterns only graphic styles use; false after such a retry. Graphic styles with pattern fills
@@ -827,7 +828,8 @@ fn export_held_inner(
         drop(w);
         return retry((keep_wraps, false, image_effects));
     }
-    if let Some(fewer) = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels()) {
+    let fewer = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels());
+    if let Some(fewer) = fewer.or_else(|| w.image_effects_tried()) {
         drop(w);
         return retry((keep_wraps, designs_live, fewer));
     }
