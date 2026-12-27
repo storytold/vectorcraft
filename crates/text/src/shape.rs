@@ -1867,6 +1867,35 @@ pub fn is_mark(c: char) -> bool {
         || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
 }
 
+/// Give each soft hyphen of `text`, which starts at source byte `start`, a glyph of its own in `glyphs`
+/// (glyph ID, cluster, advances and offsets, in drawing order). The shaper draws a soft hyphen as the
+/// space's glyph, but in a face without a space it takes the glyph out, and the character after it can
+/// take its cluster: lines could not end there. A soft hyphen inside a ligature stays part of it.
+fn keep_soft_hyphens(glyphs: &mut Vec<(u32, u32, i32, i32, i32, i32)>, face: &FontFace, text: &str, start: usize, rtl: bool) {
+    if !text.contains(SOFT_HYPHEN) || face.glyph_for(' ') != 0 {
+        return;
+    }
+    // From the last on, so that the character after each one has its glyph.
+    for (i, hyphen) in text.rmatch_indices(SOFT_HYPHEN) {
+        let after = i + hyphen.len();
+        let (Ok(at), Ok(next)) = (u32::try_from(start + i), u32::try_from(start + after)) else { continue };
+        let first_of = |cluster: u32| glyphs.partition_point(|g| if rtl { g.1 > cluster } else { g.1 < cluster });
+        let (place, next_place) = (first_of(at), first_of(next));
+        let taken = glyphs.get(place).is_some_and(|g| g.1 == at);
+        let next_starts = after >= text.len() || glyphs.get(next_place).is_some_and(|g| g.1 == next);
+        if taken == next_starts {
+            continue;
+        }
+        let mut moved = 0;
+        for g in glyphs.iter_mut().skip(place).take_while(|g| g.1 == at) {
+            g.1 = next;
+            moved += 1;
+        }
+        // Right to left, the character after it is drawn before it.
+        glyphs.insert(if rtl { place + moved } else { place }, (0, at, 0, 0, 0, 0));
+    }
+}
+
 /// The hyphenation language of the run at `run`, set in `st`. `last` keeps the run asked for last and
 /// its language, so that a run's language tag is read once and not for each of its glyphs.
 fn run_language(last: &mut Option<(usize, crate::hyphen::Language)>, run: usize, st: &CharStyle) -> crate::hyphen::Language {
@@ -2028,7 +2057,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                     character_clusters: char_level.get(),
                     uppercase: upper,
                 };
-                craft::font_catalog::shape_run(
+                let mut glyphs = craft::font_catalog::shape_run(
                     &shaper,
                     &input,
                     |c| st.digits.map(c),
@@ -2038,7 +2067,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 .unwrap_or_default()
                 .into_iter()
                 .map(|g| (g.glyph_id, g.cluster, g.x_advance, g.y_advance, g.x_offset, g.y_offset))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+                keep_soft_hyphens(&mut glyphs, face, text_seg, range.start, direction == Direction::RightToLeft);
+                glyphs
             };
             let along = if level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
             *raw = shape(&along_features, along).into_iter().map(|(g, c, xa, _, xo, yo)| (g, c, xa, xo, yo)).collect();
