@@ -252,6 +252,22 @@ lto = "thin"
 # Give LLVM room to compile in parallel without dropping ThinLTO.
 codegen-units = 16
 
+# The interface crates are built for size, which takes about 34 MB off the Linux app. Nightly builds inherit this.
+[profile.release.package.craft-ui-contract]
+opt-level = "s"
+
+[profile.release.package.craft-ui-patterns]
+opt-level = "s"
+
+[profile.release.package.craft-ui-widgets]
+opt-level = "s"
+
+[profile.release.package.vectorcraft-ui-dialogs]
+opt-level = "s"
+
+[profile.release.package.vectorcraft-ui-egui]
+opt-level = "s"
+
 # Nightly builds (packaging/nightly-common.sh, packaging/windows/nightly.ps1 and packaging/linux/package.sh
 # in the nightly channel). Tagged releases keep [profile.release]. Binaries land in target/<triple>/nightly.
 [profile.nightly]
