@@ -528,8 +528,9 @@ const KEPT_SOURCES: usize = 4096;
 const MAX_APART_WORK: u64 = 1 << 16;
 
 /// The work [`Document::symbol_boxes_for`] gives its boxes, in the units of [`MAX_SYMBOL_NODES`].
-/// An evaluation makes such boxes several times for each object it reshapes.
-const MAX_ART_WORK: u64 = 1 << 18;
+/// An evaluation makes such boxes several times for each object it reshapes, and each of them can spend
+/// all of it: art that nests turned instances 30 deep reshapes thousands of objects.
+const MAX_ART_WORK: u64 = 1 << 16;
 
 type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
