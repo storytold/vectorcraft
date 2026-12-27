@@ -76,7 +76,8 @@ pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
     }
 }
 
-fn is_foreign(n: XNode) -> bool {
+/// Is `n` an SVG `<foreignObject>`?
+pub(super) fn is_foreign(n: XNode) -> bool {
     n.is_element() && n.tag_name().name() == "foreignObject" && matches!(n.tag_name().namespace(), None | Some(SVG_NS))
 }
 

@@ -70,6 +70,15 @@ fn panel_menu_rows_with_the_east_asian_options_show_names() {
     assert!(wrong.is_empty(), "{} rows:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The rows of the Color Themes menu on My Themes are named too.
+#[test]
+fn panel_menu_rows_on_my_themes_show_names() {
+    let mut app = app_with_rect();
+    app.ui.color_themes_panel.tab = color_themes::MY_THEMES;
+    let wrong = unnamed_rows(&mut app);
+    assert!(wrong.is_empty(), "{} rows:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The Transform panel's menu rows.
 fn transform_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     PanelMenu::new(transform::menu_rows(app), Vec::new()).show(ui);

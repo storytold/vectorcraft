@@ -1,0 +1,3 @@
+# Raster effects on what a clipping path paints
+
+PDF, EPS and metafile export and printing now write the raster effects on the fills and strokes of a clipping path, such as a Drop Shadow on its fill or a Rasterize with a white background on its stroke, as the canvas draws them. SVG export now writes the ones that need an image there, such as Rasterize; SVG 1.1 already had shadows and glows as filters, and SVG Tiny 1.2 leaves those out with a warning. This covers paths, compound paths, and type with an effect on the type as a whole. The art stays clipped to the outline of the path, and a clipping path without raster effects is written as before.

@@ -1,0 +1,77 @@
+//! What the dialogs and panels of this crate use of the app's `panels`.
+
+pub mod actions;
+pub mod artboards;
+pub mod asset_export;
+pub mod attributes;
+pub mod character;
+pub mod color;
+pub mod layers;
+pub mod learn;
+pub mod memo;
+pub mod opentype;
+pub mod properties;
+pub mod rename_key;
+pub mod repeater;
+pub mod stroke;
+pub mod svg_interactivity;
+pub mod swatches;
+pub mod symbols;
+pub mod transform;
+
+pub use vectorcraft_tools::params::color_json;
+
+use craft::color_ui::ui::ChannelRule;
+use craft::theme::Srgba;
+use craft::ui::runtime::env::Label;
+use craft::ui::sections::{HeaderStrength, Section};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+
+/// [`crate::i18n::label_or_name`] in the UI language.
+pub fn label_or_name(s: &str, built_in: bool) -> &str {
+    crate::i18n::label_or_name(crate::i18n::current(), s, built_in)
+}
+
+/// Paint as command params (`{color}`, `{swatch, tint?}`, `{none}`, `{gradient}` (lossless) or
+/// `{pattern}`).
+pub fn paint_params(p: &Paint) -> Value {
+    match p {
+        Paint::None => json!({"none": true}),
+        Paint::Solid { swatch: Some(n), tint, .. } if *tint < 1.0 => json!({"swatch": n, "tint": tint * 100.0}),
+        Paint::Solid { swatch: Some(n), .. } => json!({"swatch": n}),
+        Paint::Solid { color, .. } => json!({"color": color_json(color)}),
+        Paint::Gradient(g) => json!({"gradient": vectorcraft_tools::params::gradient_params(g)}),
+        Paint::Pattern { pattern, .. } => json!({"pattern": pattern}),
+    }
+}
+
+/// Egui colour of a document colour.
+pub fn c32(c: &Color) -> egui::Color32 {
+    let [r, g, b, _] = c.to_rgba8(1.0);
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// A document colour as the framework's colour type: its sRGB, opaque.
+pub fn srgba(c: &Color) -> Srgba {
+    let [r, g, b, _] = c.to_rgba8(1.0);
+    Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)
+}
+
+/// A colour channel row's rule over `range` in whole steps, as the alpha row steps.
+pub fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
+    let mut rule = ChannelRule::ALPHA;
+    rule.range = range;
+    rule
+}
+
+/// A section of a panel or dialog under its heading in label text: the reference app's section headings are regular
+/// weight, not bold.
+pub fn section<'a>(title: impl Into<Label>) -> Section<'a> {
+    Section::fixed(title).strength(HeaderStrength::Normal)
+}
+
+/// The active color conversions and registered profile contents used by panel pictures.
+pub fn color_key() -> u64 {
+    vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
+}

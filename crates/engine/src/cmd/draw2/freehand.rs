@@ -1,12 +1,11 @@
 use super::common::{
-    PenRecord, SIZES, Sample, brush_region, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param, size_profile,
-    smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
+    PenRecord, SIZES, Sample, brush_region, fills_part_of, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param,
+    size_profile, smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
 };
 use super::tip::{PenTip, Variations, draw_random, tip_variations};
 use super::{
-    Anchor, Appearance, BTreeSet, BoolOp, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point,
-    Result, Selection, Session, SimplifyOptions, SubPath, Value, bad, insert_look, json, number_or, object_param, po, remove_each, str_param,
-    switch_or,
+    Anchor, Appearance, BTreeSet, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point, Result,
+    Selection, Session, SimplifyOptions, SubPath, Value, bad, insert_look, json, number_or, object_param, po, remove_each, str_param, switch_or,
 };
 use vectorcraft_brush::Variation;
 
@@ -926,6 +925,35 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
     out
 }
 
+/// The paths of `ids` that a Blob Brush stroke of `paint` over `region` merges with
+/// ([`adjacent_to_topmost`]), with their geometry and fill rules. A path among them that is too complex
+/// to intersect is an error.
+fn merge_targets(doc: &Document, ids: Vec<NodeId>, region: &PathData, paint: &Paint) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+    let mut touched = vec![];
+    let mut complex = vec![];
+    for id in ids {
+        if !doc.node(id).is_some_and(|n| blob_match(n, paint)) {
+            continue;
+        }
+        let (pd, rule) = path_of(doc, id)?;
+        if !pd.is_closed() {
+            continue;
+        }
+        match fills_part_of(&pd, rule, region) {
+            Ok(true) => touched.push((id, pd, rule)),
+            Ok(false) => {}
+            Err(e) => complex.push((id, e)),
+        }
+    }
+    let candidates: Vec<NodeId> = touched.iter().map(|t| t.0).chain(complex.iter().map(|c| c.0)).collect();
+    let joining = adjacent_to_topmost(doc, &candidates, paint);
+    if let Some((_, e)) = complex.into_iter().find(|c| joining.contains(&c.0)) {
+        return Err(e);
+    }
+    touched.retain(|t| joining.contains(&t.0));
+    Ok(touched)
+}
+
 /// The area a Blob Brush stroke through `samples` paints with the tip `tip` (angle, roundness and
 /// size), which varies as `vary` says. With `fidelity`, the brush follows the stroke fitted to it.
 /// A value on Random is drawn once for the stroke, and one that follows something the pen did not
@@ -1076,18 +1104,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         let from = if only_selection { &st.selection } else { &all };
         // A fitted stroke can curve outside the points' bounds, so the area also takes in the shape.
         let area = region.control_bounds().map_or_else(|| poly_bounds(&pts, reach), |b| b.union(poly_bounds(&pts, reach)));
-        for id in target_paths(st, from, area) {
-            let Some(n) = st.doc.node(id) else { continue };
-            if !blob_match(n, &paint) {
-                continue;
-            }
-            let (pd, rule) = path_of(&st.doc, id)?;
-            if pd.is_closed() && po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) > 1e-6 {
-                merge_ids.push((id, pd, rule));
-            }
-        }
-        let joining = adjacent_to_topmost(&st.doc, &merge_ids.iter().map(|m| m.0).collect::<Vec<_>>(), &paint);
-        merge_ids.retain(|m| joining.contains(&m.0));
+        merge_ids = merge_targets(&st.doc, target_paths(st, from, area), &region, &paint)?;
     }
     let ap = NewArt::plain(Appearance::basic(paint, Paint::None, 1.0));
     if merge_ids.is_empty() {

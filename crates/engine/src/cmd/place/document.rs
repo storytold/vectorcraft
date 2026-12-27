@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::cms;
+use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for, unread_links};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -30,6 +30,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 
+use super::super::expand::{clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -388,6 +389,22 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// The file that `p`, a placed document read earlier, shows, with its content `blob`, to show again
+    /// in a document of `color_mode`. Its key tells the PSD spot settings it was read with already.
+    pub(crate) fn shown_by(p: &PlacedDocument, blob: ImageBlob, color_mode: ColorMode) -> Self {
+        Self {
+            blob,
+            key: p.key.clone(),
+            page_box: p.page_box,
+            frame: Rect::new(0.0, 0.0, p.width, p.height),
+            warnings: vec![],
+            color_mode,
+            spot_psd_settings: None,
+            spot_psd_profile_ids: (None, None),
+            editing_data: false,
+        }
+    }
+
     /// Whether reading the file with the color settings `active` gives its PSD spot channels the
     /// same process equivalents.
     fn same_spot_settings(&self, active: &cms::Cms) -> bool {
@@ -464,8 +481,10 @@ fn read_source(
     // The same bytes, which the documents that place the file go on sharing.
     let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
     let kept_unread = kept.as_ref().map(|m| m.unread);
-    // Inks read under other color settings show other colors: the file is read again.
-    if let Some(Remembered { mut source, inks, .. }) = kept
+    let colors = ColorsShown::of(&active);
+    // Inks read under other color settings show other colors, and the preview shows the colors of the
+    // settings it was drawn with: under others, the file is read again.
+    if let Some(Remembered { mut source, inks, .. }) = kept.filter(|m| m.colors == colors)
         && inks.as_ref().is_none_or(|inks| !inks.changed(&active))
     {
         // The copy given is kept instead, so the pages that share it go on sharing.
@@ -540,7 +559,7 @@ fn read_source(
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push(Remembered { path: path.map(str::to_string), key, scope, inks, unread, source: s.clone() });
+        m.push(Remembered { path: path.map(str::to_string), key, scope, colors, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -558,6 +577,23 @@ pub(crate) fn says_no_preview(warning: &str) -> bool {
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
+/// What decides the colors a read shows: the identities of the RGB and CMYK profiles, the intent and
+/// the black point compensation. It does not keep the profiles loaded.
+#[derive(Clone, PartialEq, Eq)]
+struct ColorsShown {
+    profiles: [Option<String>; 2],
+    intent: Intent,
+    bpc: bool,
+}
+
+impl ColorsShown {
+    /// Those of the color settings `cms`.
+    fn of(cms: &cms::Cms) -> Self {
+        let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+        Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
+    }
+}
+
 /// A file read for placing.
 #[derive(Clone)]
 struct Remembered {
@@ -568,6 +604,8 @@ struct Remembered {
     key: String,
     /// What the caller that placed it may read: its linked files were read, or not, by that.
     scope: ScopeHandle,
+    /// The colors its preview shows.
+    colors: ColorsShown,
     /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
     inks: Option<InkSource>,
     /// How many of its linked files show their stored previews ([`unread_links`]).
@@ -1148,9 +1186,10 @@ fn verified_placed_file(
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name, transparency and effects, but for the visible
-/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
-/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
-/// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]), and for the fills and
+/// strokes of its own, which a placed document does not draw: Break Link and Object › Expand. In a
+/// clipping path, the copy of a document placed at the bounds of its art is clipped to its frame, so
+/// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
 /// does, and `warnings` get the notes of that, each once.
@@ -1161,7 +1200,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, c
     done
 }
 
-/// What the [`expand_all`] calls of one command share.
+/// What the [`expand_all`] calls of one command share, and what to do about paint.
 #[derive(Default)]
 pub(crate) struct Passes {
     /// What they have taken of the limits on fitting the symbols of each file, by the file's
@@ -1169,6 +1208,16 @@ pub(crate) struct Passes {
     spent: BTreeMap<(String, String), super::symbols::Spent>,
     /// The notes of art that nested too deep, each once.
     pub(crate) warnings: Vec<String>,
+    /// Refuse a placed document whose own paint an effect can read, instead of dropping that paint.
+    pub(crate) discard_paint: bool,
+    /// The placed documents and blends that Object › Expand leaves as they are.
+    pub(crate) kept: HashSet<NodeId>,
+}
+
+impl Passes {
+    pub(crate) fn new(discard_paint: bool) -> Self {
+        Self { discard_paint, ..Self::default() }
+    }
 }
 
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
@@ -1261,6 +1310,11 @@ fn expand_copies(
         }
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        if passes.discard_paint {
+            discard_own_paint(&mut out)?;
+        } else {
+            clear_own_paint(&mut out);
+        }
         out.appearance.effects = out.effects_as_group();
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));

@@ -958,7 +958,8 @@ fn a_single_key_shortcut_opens_the_dialog_its_menu_item_opens() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Smooth on F opens its slider without smoothing the path; Enter keeps the result as one undo step.
+/// Smooth on F opens its slider at 0 without smoothing the path; running Auto-Smooth and pressing
+/// Enter keeps the result as one undo step.
 #[test]
 fn smooth_on_a_single_key_waits_for_its_slider() {
     let mut app = app_with_shortcut("object.path.smooth", "F");
@@ -972,9 +973,14 @@ fn smooth_on_a_single_key_waits_for_its_slider() {
     idle(&mut app, &ctx, 1);
     assert!(crate::dialogs::smooth_slider::showing(&app), "{}", app.ui.status);
     assert_eq!(undo_len(&app), before, "the path is not smoothed yet");
+    crate::dialogs::smooth_slider::auto(&mut app).unwrap();
+    idle(&mut app, &ctx, 1);
+    assert_eq!(undo_len(&app), before, "Auto-Smooth previews without committing an undo step");
+    let previewed = app.session.active().unwrap().doc.clone();
     key_frame(&mut app, &ctx, press(Key::Enter, Modifiers::NONE));
     idle(&mut app, &ctx, 1);
     assert!(!crate::dialogs::smooth_slider::showing(&app));
+    assert_eq!(app.session.active().unwrap().doc, previewed, "Enter keeps the previewed geometry");
     assert_eq!(undo_len(&app), before + 1, "the slider's result is one undo step");
 }
 
@@ -1787,8 +1793,9 @@ fn quick_pen_arrows_choose_an_arc_side_with_nudge_and_shortcut_fallbacks() {
     bind(&mut app, "view.rulers", "Up");
     key_frame(&mut app, &ctx, vec![]);
     let rows = app.run("shortcuts.list", json!({"query": "view.rulers"})).unwrap();
-    assert_eq!(rows[0]["id"], "view.rulers");
-    assert_eq!(rows[0]["overridden"], true);
+    // Another row shows the rulers while its key is held.
+    let row = rows.as_array().unwrap().iter().find(|row| row["id"] == "view.rulers").expect("the command's own row");
+    assert_eq!(row["overridden"], true);
     let rulers = app.ui.view.rulers;
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::NONE));
     assert_ne!(app.ui.view.rulers, rulers, "the reassigned key toggled rulers");

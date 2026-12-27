@@ -1018,7 +1018,8 @@ pub fn envelope_expand(content: &[Arc<Node>], kind: &EnvelopeKind, fidelity: f64
 }
 
 /// An envelope's content pushed through its map: Fidelity sets how finely curves are cut (and
-/// into how many pieces images are), the options what bends with the art.
+/// into how many pieces images are), the options what bends with the art. Type bends without a frame
+/// that only its Crop Marks draw.
 pub(super) fn expand_envelope(
     content: &[Arc<Node>],
     kind: &EnvelopeKind,
@@ -1027,6 +1028,7 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
+    let _frames = crate::marks::MarkedFramesLeftOut::enter();
     // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
     let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
     let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
@@ -1060,6 +1062,7 @@ pub(super) fn expand_envelope(
         mask_plane: None,
         member_mask_plane: None,
         baked: false,
+        stands_for_instance: false,
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
