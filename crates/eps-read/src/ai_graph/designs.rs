@@ -400,11 +400,12 @@ impl<'a> Designs<'a> {
     }
 
     /// Whether definitions in the version 7 form hold all the pattern paints `patterns` ([`Self::pattern`]), and the
-    /// numbers written place them in a file drawn through `to_art`.
+    /// numbers written place them in a file drawn through `to_art`. A flat placement isn't held: the file's own drawing
+    /// of the graph would paint the plain color that stands in for the pattern.
     pub(super) fn hold_patterns(&mut self, patterns: &[Paint], to_art: Affine) -> bool {
         patterns.iter().all(|paint| {
             let Paint::Pattern { pattern, xf } = paint else { return false };
-            let placed = self.doc.pattern(pattern).is_some_and(|def| ai_ops::written_places(to_art * pattern_placement(def, *xf)));
+            let placed = self.doc.pattern(pattern).is_some_and(|def| ai_ops::written_inverts(to_art * pattern_placement(def, *xf)));
             placed && self.pattern(pattern).is_some()
         })
     }

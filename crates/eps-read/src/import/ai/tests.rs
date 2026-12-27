@@ -8800,6 +8800,24 @@ fn legacy_type_keeps_its_patterns_where_a_path_has_them() {
     }
 }
 
+/// Legacy type and a path keep a pattern whose matrix flattens its tile to a point, with which the
+/// pattern paints nothing: the type isn't black, and nothing is reported as unread.
+#[test]
+fn legacy_art_keeps_a_pattern_that_paints_nothing() {
+    // GUARDS: the characters came in black, and the path's fill as one that couldn't be read.
+    let ops = "0 0 1 1 0 0 0 0 0 [0 0 0 0 30 40]";
+    let r = legacy_grid(&format!(
+        "(Grid) {ops} p\n{}f\n0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Grid) {ops} p\n(Clear) Tx\nTO\n",
+        rect_path(10.0, 10.0, 90.0, 90.0)
+    ));
+    assert!(!r.warnings.iter().any(|w| w == TYPE_PATTERN_BLACK || w.contains("pattern fills")), "{:?}", r.warnings);
+    let path = placement(&fill(&art(&r.doc)[0]));
+    assert!(path.determinant() == 0.0, "{path:?}");
+    let texts = art_texts(&r.doc);
+    let [t] = texts.as_slice() else { panic!("one text object: {texts:?}") };
+    assert!(same_matrix(t.xf * placement(&t.runs[0].style.fill), path), "{:?}", t.runs);
+}
+
 /// The story of linked areas has its patterns placed by the first frame, which holds it, and the
 /// style that each later frame starts with has them in the same place in the document.
 #[test]

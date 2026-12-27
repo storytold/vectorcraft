@@ -3217,11 +3217,11 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
     }
 }
 
-/// Does a pattern's tile place by `xf`: a transform of finite numbers that can be inverted? One whose
-/// determinant is past the range of numbers can't.
+/// Does a fill or stroke keep its pattern placed by `xf`: a transform that can be inverted, or one that
+/// flattens the tile, with which the pattern paints nothing? A transform that is nearly flat, or whose
+/// numbers or determinant are past the range of numbers, does not.
 pub(super) fn pattern_places(xf: &Affine) -> bool {
-    let det = xf.determinant();
-    det.is_finite() && det.abs() >= 1e-12 && xf.is_finite()
+    crate::ai_ops::pattern_inverts(*xf) || crate::ai_ops::pattern_paints_nothing(*xf)
 }
 
 /// The character style of character attributes `s`: its font from the fonts the app has (the
@@ -4890,6 +4890,25 @@ mod tests {
             Affine::new([5e-7, 0.0, 0.0, 5e-7, 0.0, 0.0]),
         ] {
             assert_eq!(char_style(&texts.style(Some(&run)), 1.0, to_text).fill, black_paint.clone(), "{to_text:?}");
+        }
+    }
+
+    /// A pattern whose matrix flattens its tile to a line stays flat in turned type, whose matrix would
+    /// round the line to a thin sliver.
+    #[test]
+    fn a_pattern_flattened_to_a_line_stays_flat_in_turned_type() {
+        // GUARDS: the characters took the black of key 0.
+        let line = Paint::Pattern { pattern: "Dots".into(), xf: Affine::new([0.3, 0.7, 0.6, 1.4, 10.0, 20.0]) };
+        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(line))]));
+        let run = "/6 << /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> >>";
+        let run = read(run.as_bytes()).unwrap();
+        for turn in [0.0, 0.1, 0.5, 1.0, 2.0] {
+            let fill = char_style(&texts.style(Some(&run)), 1.0, Affine::rotate(turn)).fill;
+            let Paint::Pattern { pattern, xf } = &fill else { panic!("{turn}: {fill:?}") };
+            assert_eq!(pattern, "Dots");
+            assert!(xf.determinant() == 0.0, "{turn}: {xf:?}");
+            let want = Affine::rotate(turn) * craft_geom::Point::new(10.0, 20.0);
+            assert!((*xf * craft_geom::Point::ZERO - want).hypot() < 1e-9, "{turn}: {xf:?}");
         }
     }
 

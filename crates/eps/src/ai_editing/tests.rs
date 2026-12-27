@@ -10376,6 +10376,56 @@ fn type_painted_with_a_pattern_reads_back_with_the_pattern_in_place() {
     assert_same_patterns(&read_back(&doc), &doc);
 }
 
+/// Type and a path whose pattern is placed by a matrix that flattens it, so that it paints nothing,
+/// are written with that pattern and read back with it, with no warning.
+#[test]
+fn a_pattern_that_paints_nothing_is_kept_on_type_and_on_a_path() {
+    // GUARDS: the type was written as its outlines in gray, and the path in gray.
+    let flat = patterned("Dots", Affine::new([0.0, 0.0, 0.0, 0.0, 30.0, 40.0]));
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let look = vectorcraft_doc::CharStyle { fill: flat.clone(), ..style(24.0, Color::BLACK) };
+    let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Clear", look));
+    put(&mut doc, n);
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), vec![AppearanceItem::Fill(FillLayer::new(flat.clone()))]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(patterned_letters(&doc).iter().filter(|(_, [fill, _])| fill.is_some()).count(), "Clear".len());
+    assert_same_patterns(&back, &doc);
+    let kept = back.layers[0].children().unwrap().iter().filter(|n| n.appearance.fill_paint() == flat).count();
+    assert_eq!(kept, 1, "{:?}", lines(&back));
+
+    // Turned type with a tile flattened to a line, which the type's matrix would round to a sliver.
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let line = patterned("Dots", Affine::new([0.25, 0.5, 0.75, 1.5, 0.0, 0.0]));
+    let look = vectorcraft_doc::CharStyle { fill: line, ..style(24.0, Color::BLACK) };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Turned", look);
+    t.xf = Affine::translate((100.0, 100.0)) * Affine::rotate(1.0);
+    let n = text_node(&mut doc, t);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let letters = patterned_letters(&read_back(&doc));
+    assert_eq!(letters.iter().map(|(c, _)| *c).collect::<String>(), "Turned");
+    for (c, [fill, _]) in &letters {
+        let Some((name, at)) = fill else { panic!("{c}: no pattern") };
+        assert_eq!(name, "Dots");
+        assert!(at.determinant().abs() < 1e-12, "{c}: {at:?}");
+    }
+
+    // A path on a large canvas, whose art is written at a tenth of its size.
+    let mut doc = on_large_canvas(named_patterns(&["Dots"], vec![]));
+    let line = patterned("Dots", Affine::new([1.0, 3.0, 3.0, 9.0, 0.0, 0.0]));
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(100.0, 40.0, 140.0, 80.0)), vec![AppearanceItem::Fill(FillLayer::new(line))]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let flat = |n: &&Arc<Node>| matches!(n.appearance.fill_paint(), Paint::Pattern { pattern, xf } if pattern == "Dots" && xf.determinant() == 0.0);
+    assert_eq!(back.layers[0].children().unwrap().iter().filter(flat).count(), 1, "{:?}", lines(&back));
+}
+
 /// On a large canvas, whose art is written at a tenth of its size, type keeps its patterns where
 /// they were.
 #[test]
@@ -18714,9 +18764,9 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![tiled_stroke("Dots", Affine::IDENTITY, 2.0)], vec![]);
             put(doc, n);
         }),
-        ("a pattern with a flat placement", |doc| {
+        ("a pattern with a placement that is flat only as it is written", |doc| {
             *doc = tiled_document(200.0, 100.0, &["Dots"]);
-            let n = with(doc, vec![tiled_fill("Dots", Affine::scale_non_uniform(1.0, 0.0))], vec![]);
+            let n = with(doc, vec![tiled_fill("Dots", Affine::scale_non_uniform(1.0, 1e-13))], vec![]);
             put(doc, n);
         }),
         ("one pattern at two places", |doc| {
@@ -19872,13 +19922,12 @@ fn symbol_pattern_matrices_stay_readable_or_use_the_bounded_fallback() {
                 }
             }
         });
-        if scale == 0.00001 {
-            assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine must survive serialization");
-        } else if scale == 0.0 {
-            assert!(!paints.is_empty() && paints.iter().all(|xf| xf.determinant() == 0.0), "a flat placement stays flat: {paints:?}");
-            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
-        } else {
+        if scale == 1e-9 {
             assert!(paints.is_empty() && out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+        } else {
+            // GUARDS: a pattern that paints nothing was written as a gray fill.
+            assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine and a flat one must survive serialization");
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{scale}: {:?}", out.warnings);
         }
     }
 }

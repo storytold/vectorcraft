@@ -14,6 +14,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
+use crate::ai_ops::keep_flat;
 use crate::import::ai::envelope::{Shared, WeighedStroke, aligns_dashes, show_members};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect};
@@ -1757,7 +1758,7 @@ pub(super) fn path_rule(n: &Node) -> FillRule {
 /// → the document (`space`). The tile's lower left is the pattern's origin wherever the
 /// definition drew it, as the file's PDF part tiles it. `None` when it can't be inverted.
 fn pattern_xf(space: Affine, matrix: Option<Affine>, tile: Rect) -> Option<Affine> {
-    Some(tile_xf(space, matrix, tile)).filter(crate::import::ate::pattern_places)
+    Some(tile_xf(space, matrix, tile)).filter(|xf| crate::ai_ops::pattern_inverts(*xf))
 }
 
 /// [`pattern_xf`], whether or not it can be inverted.
@@ -1835,11 +1836,10 @@ pub(super) fn carried_pattern(
     space: Affine,
 ) -> Option<Paint> {
     let tile = tiles.get(name).copied()?;
-    let mut matrix = matrix.and_then(|m| paint::affine(&m));
-    if v7.contains(name) {
-        matrix = Some(matrix.unwrap_or(Affine::IDENTITY) * pattern_controls(controls)?);
-    }
-    Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf: tile_xf(space, matrix, tile) })
+    let own = matrix.and_then(|m| paint::affine(&m)).unwrap_or(Affine::IDENTITY);
+    let controls = if v7.contains(name) { pattern_controls(controls)? } else { Affine::IDENTITY };
+    let xf = keep_flat(controls, keep_flat(own, tile_xf(space, Some(own * controls), tile)));
+    Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf })
 }
 
 /// Take the pattern fills and strokes of the characters `runs`, placed in the document as they were
@@ -1848,7 +1848,7 @@ pub(super) fn carried_pattern(
 pub(super) fn place_character_patterns(runs: &mut [vectorcraft_doc::TextRun], to_type: Affine) {
     for paint in runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]) {
         if let Paint::Pattern { xf, .. } = paint {
-            let placed = to_type * *xf;
+            let placed = keep_flat(*xf, to_type * *xf);
             if placed.is_finite() {
                 *xf = placed;
             }
@@ -5193,8 +5193,9 @@ pub fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
 
 /// The name of the pattern type takes from art style `parsed` when a character's fill or stroke
 /// names it (key 5 of its paint, `ate`): a style of one paint whose paint is a pattern placed by a
-/// matrix that can be inverted ([`crate::import::ai::style::ArtStyle::simple_pattern`],
-/// [`style_pattern`]). `None` for any other style.
+/// matrix that can be inverted, or that flattens the pattern so that it paints nothing
+/// ([`crate::import::ai::style::ArtStyle::simple_pattern`], [`style_pattern`]). `None` for any other
+/// style.
 pub fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
     let crate::import::ai::style::StyleItem::Pattern { name, matrix, .. } = parsed.style.simple_pattern.as_ref()? else { return None };
     let xf = paint::affine(matrix.as_ref()?)?;
