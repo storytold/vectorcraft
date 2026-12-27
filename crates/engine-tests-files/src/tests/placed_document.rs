@@ -3841,9 +3841,10 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     host.swatches.push(spot("Ink", GREEN));
     host.patterns.push(tile(801, RED));
     give(host, 1);
-    // An entry that this version does not read stays in the stored brush library.
+    // A field and an entry that this version does not read stay in the stored brush library.
     let entries = |d: &Document| d.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
     let stored = host.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
     stored.push(json!({"name": "Later", "type": "later"}));
     let before = entries(host);
     let id = place(&mut s, &src);
@@ -3900,7 +3901,9 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     let brushes = vectorcraft_brush::library(doc);
     let kind = |name: &str| brushes.iter().find(|b| b.name == name).map(|b| &b.kind);
     assert_eq!((kind("Nib"), kind("Nib 2")), (Some(&nib(1).kind), Some(&nib(0).kind)));
-    assert_eq!(entries(doc)[..before.len()], before[..], "the stored brushes stay as they were");
+    let after = entries(doc);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
     // The art has no id of an object outside it.
     doc.symbols.iter().flat_map(|s| [s.art.id]).chain(doc.layers.iter().map(|l| l.id)).for_each(|id| assert!(!ids.contains(&id), "{id:?}"));
     assert!(ids.iter().all(|id| id.0 < doc.peek_next_id()));
