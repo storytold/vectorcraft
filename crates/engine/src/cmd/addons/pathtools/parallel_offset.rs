@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_tools::addons::parallel_offset as tool;
-use vectorcraft_tools::addons::parallel_offset::geom::{CornerJoin, offset_subpath_copies, within_limit};
+use vectorcraft_tools::addons::parallel_offset::geom::{CornerJoin, OffsetError, try_offset_subpath_copies, within_limit};
 
 use super::super::super::draw2::usize_opt;
 use super::super::super::{CommandSpec, bad, checked_id, cmd, has_doc, number_or, switch_or, text_param};
@@ -104,6 +104,12 @@ struct Planned {
     copies: Vec<GeneratedCopy>,
 }
 
+fn offset_err(err: OffsetError) -> EngineError {
+    match err {
+        OffsetError::TooComplex => bad(COMMAND, "the curve is too complex to offset safely"),
+    }
+}
+
 /// Update existing offset path(s) in place from `source` at the new distance (for Up/Down arrows).
 fn replace_offsets(
     s: &mut Session,
@@ -127,7 +133,7 @@ fn replace_offsets(
         replace_ids.push(id);
     }
     let source: SubPath = serde_json::from_value(source_val.clone()).map_err(|_| bad(COMMAND, "`source` must be a valid subpath"))?;
-    let generated = offset_subpath_copies(&source, signed, count, joins, miter_limit);
+    let generated = try_offset_subpath_copies(&source, signed, count, joins, miter_limit).map_err(offset_err)?;
     if generated.is_empty() {
         return Err(bad(COMMAND, "the offset left no curve"));
     }
@@ -277,7 +283,7 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
         let mut succeeded_subpaths = Vec::new();
         for &i in &indices {
             let sp = &src_path.subpaths[i];
-            let generated = offset_subpath_copies(sp, signed, count, joins, miter_limit);
+            let generated = try_offset_subpath_copies(sp, signed, count, joins, miter_limit).map_err(offset_err)?;
             if generated.is_empty() {
                 continue;
             }
@@ -684,6 +690,38 @@ mod tests {
         let (mut s, line_id) = session_with_line();
         assert!(s.execute(COMMAND, &json!({"id": line_id.0, "distance": 10, "side": 0})).is_err());
         assert!(s.execute(COMMAND, &json!({"id": line_id.0, "distance": 10, "side": 2})).is_err());
+    }
+
+    #[test]
+    fn too_complex_subpath_rejects_command_before_deleting_source() {
+        use craft_geom::{Anchor, Point};
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let line = SubPath::new(vec![Anchor::corner(Point::new(0.0, 0.0)), Anchor::corner(Point::new(100.0, 0.0))], false);
+        let zigzag = SubPath::new((0..4200).map(|k| Anchor::corner(Point::new(0.1 * f64::from(k), 100.0 + f64::from(k % 2)))).collect(), false);
+        let id = s
+            .edit("test", |d, _| {
+                let id = d.alloc_id();
+                let node = Node::new(
+                    id,
+                    NodeKind::Path {
+                        path: PathData { subpaths: vec![line, zigzag] },
+                        rule: FillRule::NonZero,
+                        live: None,
+                        clipping: false,
+                        guide: false,
+                    },
+                );
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), usize::MAX, node)?;
+                Ok(id)
+            })
+            .unwrap();
+        let res = s.execute(COMMAND, &json!({"id": id.0, "distance": 0.01, "side": 1, "count": 1, "joins": "bevel", "deleteOriginal": true}));
+        assert!(res.is_err(), "over-cap subpath must reject the command instead of omitting it");
+        let kept = s.doc().unwrap().doc.node(id).expect("source path must stay intact");
+        let NodeKind::Path { path, .. } = &kept.kind else { panic!("expected path") };
+        assert_eq!(path.subpaths.len(), 2, "both source contours remain untouched");
     }
 
     #[test]

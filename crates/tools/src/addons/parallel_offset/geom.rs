@@ -147,20 +147,56 @@ impl SegBox {
     }
 }
 
+/// Error returned when an open-path offset exceeds the interactive complexity limit rather than
+/// collapsing legitimately to nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffsetError {
+    /// The simplified raw offset polyline exceeded [`MAX_POLY_PTS`].
+    TooComplex,
+}
+
 /// Compute `count` parallel offset copies of `sp` at `1*signed_distance, 2*signed_distance, ...,
-/// count*signed_distance`, each computed from the original `sp` to avoid cumulative drift.
-pub fn offset_subpath_copies(sp: &SubPath, signed_distance: f64, count: u32, join: CornerJoin, miter_limit: f64) -> Vec<PathData> {
+/// count*signed_distance`, returning [`OffsetError::TooComplex`] if any copy exceeds the point cap.
+pub fn try_offset_subpath_copies(
+    sp: &SubPath,
+    signed_distance: f64,
+    count: u32,
+    join: CornerJoin,
+    miter_limit: f64,
+) -> Result<Vec<PathData>, OffsetError> {
     if !signed_distance.is_finite() || signed_distance.abs() < 1e-6 || count == 0 {
-        return vec![];
+        return Ok(vec![]);
     }
     let mut out = Vec::with_capacity(count as usize);
     for k in 1..=count {
         let d = signed_distance * f64::from(k);
-        if let Some(path) = offset_subpath(sp, d, join, miter_limit) {
+        if let Some(path) = try_offset_subpath(sp, d, join, miter_limit)? {
             out.push(path);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Compute `count` parallel offset copies of `sp` at `1*signed_distance, 2*signed_distance, ...,
+/// count*signed_distance`, each computed from the original `sp` to avoid cumulative drift.
+pub fn offset_subpath_copies(sp: &SubPath, signed_distance: f64, count: u32, join: CornerJoin, miter_limit: f64) -> Vec<PathData> {
+    try_offset_subpath_copies(sp, signed_distance, count, join, miter_limit).unwrap_or_default()
+}
+
+/// Offset a single subpath by `signed_distance`, distinguishing complexity-limit rejection from a
+/// legitimately collapsed offset (`Ok(None)`).
+pub fn try_offset_subpath(sp: &SubPath, signed_distance: f64, join: CornerJoin, miter_limit: f64) -> Result<Option<PathData>, OffsetError> {
+    if !signed_distance.is_finite() || signed_distance.abs() < 1e-6 || sp.anchors.len() < 2 {
+        return Ok(None);
+    }
+    let miter = miter_limit.clamp(1.0, 500.0);
+    if sp.closed {
+        let Ok(res) = try_offset_path(&PathData::single(sp.clone()), signed_distance, join.to_kurbo(), miter) else {
+            return Ok(None);
+        };
+        return Ok((!res.is_empty()).then_some(res));
+    }
+    offset_open_subpath(sp, signed_distance, join, miter)
 }
 
 /// Offset a single subpath by `signed_distance`.
@@ -169,15 +205,7 @@ pub fn offset_subpath_copies(sp: &SubPath, signed_distance: f64, count: u32, joi
 /// - For open subpaths, `signed_distance > 0` shifts along `tangent.turn_90()` and `< 0` shifts
 ///   along `-tangent.turn_90()`.
 pub fn offset_subpath(sp: &SubPath, signed_distance: f64, join: CornerJoin, miter_limit: f64) -> Option<PathData> {
-    if !signed_distance.is_finite() || signed_distance.abs() < 1e-6 || sp.anchors.len() < 2 {
-        return None;
-    }
-    let miter = miter_limit.clamp(1.0, 500.0);
-    if sp.closed {
-        let res = try_offset_path(&PathData::single(sp.clone()), signed_distance, join.to_kurbo(), miter).ok()?;
-        return (!res.is_empty()).then_some(res);
-    }
-    offset_open_subpath(sp, signed_distance, join, miter)
+    try_offset_subpath(sp, signed_distance, join, miter_limit).ok().flatten()
 }
 
 /// Snap tiny endpoint handles onto their anchors so `offset_cubic` never divides by near-zero speed.
@@ -256,10 +284,10 @@ fn flatten_to_points(bp: &BezPath, tol: f64) -> Vec<Point> {
 
 /// Offset a single open subpath along one side by `d`, trimming all cusp loops and inner-corner
 /// self-intersections and refitting smooth runs into clean cubic Béziers.
-fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64) -> Option<PathData> {
+fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64) -> Result<Option<PathData>, OffsetError> {
     let n = sp.anchors.len();
     if n < 2 {
-        return None;
+        return Ok(None);
     }
     let abs_d = d.abs();
     let flat_tol = (abs_d * 0.004).clamp(0.03, 0.15);
@@ -298,7 +326,7 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
         }
     }
     if pieces.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Assemble one continuous raw offset polyline with explicit hard-corner flags at joins.
@@ -358,7 +386,7 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
     }
 
     if raw.len() < 2 {
-        return None;
+        return Ok(None);
     }
     raw[0].corner = true;
     if let Some(last) = raw.last_mut() {
@@ -368,8 +396,11 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
     // Collapse redundant collinear vertices on straight runs before loop trimming so finely
     // subdivided polylines keep minimal point counts and never exceed `MAX_POLY_PTS` needlessly.
     let raw = simplify_collinear_pts(raw);
-    if raw.len() < 2 || raw.len() > MAX_POLY_PTS {
-        return None;
+    if raw.len() < 2 {
+        return Ok(None);
+    }
+    if raw.len() > MAX_POLY_PTS {
+        return Err(OffsetError::TooComplex);
     }
 
     // Flatten the source curve tightly once for accurate distance-to-source loop validation.
@@ -382,7 +413,7 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
     let trim_ctx = LoopTrimCtx { src_segs: &src_segs, radius: abs_d, flat_tol, src_flat_tol };
     let trimmed = if !src_segs.is_empty() { trim_invalid_loops(&raw, &trim_ctx) } else { raw };
     if trimmed.len() < 2 {
-        return None;
+        return Ok(None);
     }
 
     // Stage 4: Refit smooth runs into clean cubic Béziers while keeping straight runs and hard corners exact.
@@ -391,10 +422,11 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
     for sub in &mut path.subpaths {
         sub.closed = false;
     }
-    (!path.is_empty()).then_some(path)
+    Ok((!path.is_empty()).then_some(path))
 }
 
-/// Drop redundant collinear interior vertices along straight runs while preserving every real turn.
+/// Drop redundant collinear interior vertices along straight runs while preserving every real turn
+/// whose positional error from the replacement segment exceeds [`STRAIGHT_TOL`].
 fn simplify_collinear_pts(pts: Vec<PolyPt>) -> Vec<PolyPt> {
     if pts.len() < 3 {
         return pts;
@@ -408,6 +440,7 @@ fn simplify_collinear_pts(pts: Vec<PolyPt>) -> Vec<PolyPt> {
         if let (Some(u0), Some(u1)) = (unit(cur.p - prev), unit(next - cur.p))
             && u0.dot(u1) > 1.0 - 1e-9
             && u0.cross(u1).abs() < 1e-6
+            && SegBox::new(prev, next).dist_sq(cur.p) <= STRAIGHT_TOL * STRAIGHT_TOL
         {
             continue;
         }
@@ -974,15 +1007,27 @@ mod tests {
     }
 
     #[test]
-    fn over_cap_wavy_open_path_returns_none_instead_of_untrimmed_folds() {
-        // Non-collinear zigzag exceeding MAX_POLY_PTS cannot be collapsed and must return None.
+    fn over_cap_wavy_open_path_returns_error_instead_of_untrimmed_folds() {
+        // Non-collinear zigzag exceeding MAX_POLY_PTS cannot be collapsed and must return TooComplex.
         let mut anchors = Vec::with_capacity(MAX_POLY_PTS + 200);
         for i in 0..MAX_POLY_PTS + 200 {
             let y = if i % 2 == 0 { 0.0 } else { 20.0 };
             anchors.push(Anchor::corner(Point::new(i as f64 * 5.0, y)));
         }
         let sp = SubPath::new(anchors, false);
-        assert!(offset_subpath(&sp, 10.0, CornerJoin::Miter, 4.0).is_none());
+        assert_eq!(try_offset_subpath(&sp, 10.0, CornerJoin::Miter, 4.0), Err(OffsetError::TooComplex));
+    }
+
+    #[test]
+    fn shallow_turn_on_long_span_keeps_middle_vertex_within_positional_tolerance() {
+        let sp = SubPath::new(
+            vec![Anchor::corner(Point::new(0.0, 0.0)), Anchor::corner(Point::new(2_000_000.0, 0.0)), Anchor::corner(Point::new(4_000_000.0, 1.0))],
+            false,
+        );
+        let out = offset_subpath(&sp, 10.0, CornerJoin::Miter, 4.0).expect("offset long shallow turn");
+        assert_eq!(out.subpaths[0].anchors.len(), 3, "middle vertex must be kept when dropping it shifts the path by ~0.5 pt");
+        let mid = out.subpaths[0].anchors[1].p;
+        assert!((mid.x - 2_000_000.0).abs() < 0.01 && (mid.y - 10.0).abs() < 0.01, "unexpected middle vertex: {mid:?}");
     }
 
     #[test]
