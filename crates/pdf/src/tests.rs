@@ -27,6 +27,7 @@ mod fx;
 mod import_color;
 pub(super) mod import_fidelity;
 mod import_knockout;
+mod import_layer_clips;
 mod import_layer_nesting;
 mod import_layers;
 mod import_lines;

@@ -6,6 +6,7 @@ use super::entry::{
     PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
     UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
 };
+use super::layer_clips::{Part, SharedClip};
 use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes};
 use super::reshaped;
 use super::state::{
@@ -103,6 +104,7 @@ impl<'p> Builder<'p> {
             stack: vec![],
             root_groups: vec![],
             drawn: vec![],
+            shared_clips: vec![],
             blend: BlendMode::Normal,
             page: Rect::ZERO,
             page_boxes: vec![],
@@ -812,7 +814,7 @@ impl<'p> Builder<'p> {
     fn stop_opacity(&self, one: &Node, mask: &OpacityMask) -> Option<Node> {
         // The clips still open cut `one` too.
         let clips = self.stack.iter().rev().filter_map(|f| match &f.kind {
-            FrameKind::Clip(clip) => Some(&**clip),
+            FrameKind::Clip(clip, _) => Some(&**clip),
             _ => None,
         });
         fold_stop_opacity(one, mask).filter(|_| super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page, &self.page_boxes))
@@ -1127,7 +1129,7 @@ impl<'p> Builder<'p> {
                 self.pop_covering(&clip.0, clip.1, f.children, f.child_groups);
                 None
             }
-            FrameKind::Clip(clip) => {
+            FrameKind::Clip(clip, opened) => {
                 let area = clip.path_data().map(|p| p.to_bezpath()).filter(is_rectangle).map(|p| p.bounding_box().inflate(0.01, 0.01));
                 let noop = area.is_some_and(|r| bounds(&f.children).is_some_and(|b| contains(r, b)));
                 let art = grouped(f.children, f.child_groups, rest);
@@ -1135,7 +1137,7 @@ impl<'p> Builder<'p> {
                     // A rectangle around all of its art (a form's box) clips nothing.
                     art.for_each(|(c, g)| self.emit_in(c, g));
                 } else {
-                    self.pop_clip(*clip, art.collect(), whole);
+                    self.pop_clip(*clip, art.collect(), whole, opened);
                 }
                 None
             }
@@ -1301,13 +1303,18 @@ impl<'p> Builder<'p> {
     /// there is no room for the copies, on the first of its layers that shows most; [`Self::split_mixed`]
     /// still parts it by what prints when there is room for that. Art on hidden layers then goes on
     /// without its clip.
-    fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>) {
+    ///
+    /// A clip that starts in the group `opened` and cuts art of another one goes to
+    /// [`Self::shared_clips`], unless its art is composited together or shares a clip group.
+    fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>, opened: Option<usize>) {
         if art.is_empty() {
             return;
         }
         let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
-        if copies > 0 && self.open_groups.is_whole() {
-            self.emit_clipped(clip, art, whole);
+        let is_whole = self.open_groups.is_whole();
+        if copies > 0 && is_whole {
+            let node = self.clipped_art(clip, art);
+            self.emit_in(node, whole);
             return;
         }
         // The file doesn't draw the copies, so each counts as two objects, the clip group and its path.
@@ -1318,12 +1325,15 @@ impl<'p> Builder<'p> {
             let (hidden, shown): (Vec<_>, Vec<_>) = art.into_iter().partition(|(_, g)| self.shows(*g) == Shows::Nowhere);
             hidden.into_iter().for_each(|(n, g)| self.emit_in(n, g));
             if let Some(group) = shown.iter().map(|(_, g)| *g).min_by_key(|g| self.shows(*g)) {
-                self.emit_clipped(clip, shown, group);
+                let node = self.clipped_art(clip, shown);
+                self.emit_in(node, group);
             }
             return;
         }
         self.objects_left -= objects;
         self.clip_anchors_left -= anchors;
+        let shared = !is_whole && art.iter().any(|(_, g)| *g != opened);
+        let (clip_id, mut parts) = (clip.id, vec![]);
         let mut art = art.into_iter().peekable();
         for (i, mut clip) in std::iter::repeat_n(clip, copies + 1).enumerate() {
             let Some((first, group)) = art.next() else { break };
@@ -1334,16 +1344,23 @@ impl<'p> Builder<'p> {
             if i > 0 {
                 clip.id = self.id();
             }
-            self.emit_clipped(clip, run, group);
+            let only = if let [(only, _)] = run.as_slice() { Some(Arc::clone(only)) } else { None };
+            let node = self.clipped_art(clip, run);
+            if shared {
+                parts.push(Part::new(&node, group, only.as_deref()));
+            }
+            self.emit_in(node, group);
+        }
+        if shared {
+            let closed = self.current_group();
+            self.shared_clips.push(SharedClip { opened, closed, clip: clip_id, art: parts });
         }
     }
 
-    /// Emit `art`, each object with the group it was drawn in, in one [`Self::clip_group`] of `clip`
-    /// on the layer of `group`.
-    fn emit_clipped(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, group: Option<usize>) {
+    /// `art`, each object with the group it was drawn in, in one [`Self::clip_group`] of `clip`.
+    fn clipped_art(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>) -> Arc<Node> {
         let (art, drawn) = art.into_iter().unzip();
-        let node = self.clip_group(clip, art, drawn);
-        self.emit_in(Arc::new(node), group);
+        Arc::new(self.clip_group(clip, art, drawn))
     }
 
     /// The art `children` of a clip `path` of a `.ai` page that covers the artboard, each drawn in
@@ -5151,7 +5168,7 @@ mod tests {
                     let square = PathData::from_bezpath(&Rect::new(20.0, 0.0, 90.0, 40.0).to_path(0.1));
                     (Arc::new(Node::path(b.id(), square, Appearance::default())), group)
                 });
-                b.pop_clip(clip, Vec::from(art), Some(0));
+                b.pop_clip(clip, Vec::from(art), Some(0), Some(0));
                 let mut ids = HashSet::new();
                 let frame = b.stack.last().unwrap();
                 for n in &frame.children {

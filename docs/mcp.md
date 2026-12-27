@@ -3924,7 +3924,10 @@ Art of a form or image whose own group (or membership dictionary) doesn't print 
 round it is marked; one whose own group has a view state that is off comes in on the hidden layer of that group. One whose own
 group leaves it as the art round it shows and prints stays on that art's layer, and so does one that a membership dictionary
 would hide by a view state alone.
-A clip around the art of several layers comes in as a clip group on each of them for each run of objects drawn on it. A gradient
+A clip around the art of several layers
+comes in as a clip group on each of them for each run of objects drawn on it, or as the clipping path of their parent layer when it goes round all the art of
+that layer and its sublayers and nothing else. For that, the clip has to start and end in that layer's own content, or outside
+all layers. Outside a clipping layer, a gradient
 that fills the whole clip comes in as one path in the clip's shape. In a transparency group that is see-through, blended, masked or
 a knockout group, the clipped art stays together on one layer. A rectangular clip that cuts nothing off is left out. When a file
 needs too many copies of its clips, or too long ones, the import warns: the art that shows can then share one clip group on one

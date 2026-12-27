@@ -40,6 +40,7 @@ mod cid;
 mod cover;
 mod device;
 mod entry;
+mod layer_clips;
 mod overlap;
 mod reshaped;
 mod state;

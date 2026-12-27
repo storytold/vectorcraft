@@ -214,7 +214,7 @@ fn sublayers_are_nested_pdf_layers_and_import_back() {
 }
 
 /// The clip path of a clipping layer goes round all its sublayers in the PDF. The art of each one
-/// imports back on its own sublayer, in a clip group, a hidden one's too.
+/// imports back on its own sublayer, a hidden one's too, under the clipping path of their layer.
 #[test]
 fn the_sublayers_of_a_clipping_layer_import_back_with_their_art() {
     let mut d = Document::new(200.0, 100.0);
@@ -242,12 +242,12 @@ fn the_sublayers_of_a_clipping_layer_import_back_with_their_art() {
     let r = export(&d, json!({"createLayers": true}));
     let mut got = vec![];
     tree(&import(&r.bytes).unwrap().layers, 0, &mut got);
-    // A clip group has no fill of its own.
-    assert_eq!(got, ["0 Main true", "1 Below true", "2 None", "1 Above false", "2 None"]);
+    // The clipping path has no fill of its own.
+    let fill = |c: Color| format!("2 {:?}", Some(c));
+    assert_eq!(got, ["0 Main true".to_string(), "1 None".into(), "1 Below true".into(), fill(RED), "1 Above false".into(), fill(BLUE)]);
     let back = import(&r.bytes).unwrap();
-    let art: Vec<_> = back.layers[0].children().unwrap().iter().map(|l| l.children().unwrap()[0].children().unwrap()[1].clone()).collect();
-    let fills: Vec<_> = art.iter().map(|n| n.appearance.fill().and_then(|f| f.paint.color())).collect();
-    assert_eq!(fills, [Some(RED), Some(BLUE)]);
+    assert!(matches!(back.layers[0].kind, NodeKind::Layer { clip: true, .. }));
+    assert!(back.layers[0].children().unwrap()[0].is_clipping_path());
 }
 
 #[test]
