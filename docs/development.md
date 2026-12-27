@@ -900,6 +900,24 @@ CI runs a few dozen cases each. Before touching an importer, run a deeper search
 `PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
 panic, fix the code and add the input as a regular test.
 
+Every run of the tests, in CI and on your machine, takes the inputs of its property tests from the
+fixed `PROPTEST_RNG_SEED` in `.cargo/config.toml`, so running the test again repeats a failure. To try
+other inputs, set the variable to another number: `PROPTEST_RNG_SEED=$RANDOM cargo test …`. The
+scheduled runs of `ci.yml` and `windows-tests.yml` use the number of the workflow run as the seed. To
+repeat a failure of one, copy the command with the seed from its log, or run the one test:
+`PROPTEST_RNG_SEED=<seed> cargo nextest run -p <crate> <test>`. In PowerShell, set the variable first:
+`$env:PROPTEST_RNG_SEED = "<seed>"`.
+
+`cargo xtask test-lint` fails on a hit of `unseeded-random`, which reports test code that takes random
+input from anywhere else: `rand::rng()`, `thread_rng()`, `from_os_rng()`, `getrandom::fill(…)`,
+`RandomState::new()`, or a config with its own `RngSeed`. Start a config from
+`ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test
+(`StdRng::seed_from_u64(7)`). When a test needs a random value, write
+`// test-lint: allow unseeded-random <reason>` on the line above. The lint also fails when
+`.cargo/config.toml` has no fixed seed, or when a workflow that a pull request or a push starts names
+the variable, even in a comment. When such a workflow has to name it, write
+`# test-lint: allow unseeded-random <reason>` on the line above.
+
 ### Time and memory in proportion to the file
 
 `crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:

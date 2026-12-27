@@ -331,7 +331,7 @@ pub mod dialogs {
         }
 
         pub mod adjustment {
-            pub const KEY: &str = crate::dialogs::repeater_style::adjustment::KEY;
+            pub const KEY: &str = vectorcraft_ui_dialogs::repeater_style::adjustment::testing::KEY;
         }
     }
 
@@ -381,7 +381,7 @@ pub mod dialogs {
     }
 
     pub mod transform_each {
-        pub const EACH_KEY: craft::ui::runtime::memory::SaveKey = crate::dialogs::transform_each::EACH_KEY;
+        pub const EACH_KEY: craft::ui::runtime::memory::SaveKey = vectorcraft_ui_dialogs::transform_each::testing::EACH_KEY;
 
         pub fn open(app: &mut crate::VectorcraftApp) {
             crate::dialogs::transform_each::open(app);

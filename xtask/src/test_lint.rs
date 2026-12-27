@@ -236,6 +236,7 @@
 //!   draws ([`private_guides`]).
 //! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
 //!   merge into a list that does not compile ([`counted_rows`]).
+//! - `unseeded-random`: random input that the seed of the test run does not set ([`unseeded_random`]).
 //! - `copied-message`: a test that looks for words copied from a message that has a constant, so a
 //!   change of the message breaks the test, or leaves it looking for words that nothing gives
 //!   ([`copied_message`]).
@@ -345,6 +346,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseeded_random;
 mod unseen_move;
 mod value_skip;
 mod written_id;
@@ -469,6 +471,7 @@ pub enum Rule {
     NameScanInLoop,
     PairedSearch,
     RefusedBoolean,
+    UnseededRandom,
 }
 
 impl Rule {
@@ -547,6 +550,7 @@ impl Rule {
         Rule::NameScanInLoop,
         Rule::PairedSearch,
         Rule::RefusedBoolean,
+        Rule::UnseededRandom,
     ];
 
     pub fn id(self) -> &'static str {
@@ -625,6 +629,7 @@ impl Rule {
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
+            Rule::UnseededRandom => "unseeded-random",
         }
     }
 
@@ -803,6 +808,9 @@ impl Rule {
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
+            Rule::UnseededRandom => {
+                "take the input from a `proptest!` whose config starts from `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test (`StdRng::seed_from_u64(7)`): new input on every run can fail a change that has nothing to do with the test"
+            }
             Rule::RefusedBoolean => {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
             }
@@ -961,8 +969,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
+        if let Err(problems) = unseeded_random::check(root, &crate::repo_files(root)?) {
+            println!("{problems}");
+        }
         return Ok(());
     }
+    unseeded_random::check(root, &crate::repo_files(root)?)?;
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
     finish(&found.counted, found.older, found.files, &base)
@@ -3517,6 +3529,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
+    hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

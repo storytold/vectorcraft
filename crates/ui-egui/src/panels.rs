@@ -36,7 +36,7 @@ pub mod libraries;
 pub mod library_panel;
 pub mod links;
 pub mod magic_wand;
-pub(crate) mod memo;
+pub(crate) use vectorcraft_ui_dialogs::panels::memo;
 pub(crate) mod menu_options;
 pub mod mockup;
 pub mod navigator;
@@ -50,7 +50,9 @@ pub mod plugin_panel;
 pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
-pub(crate) mod rename_key;
+pub(crate) mod rename_key {
+    pub use vectorcraft_ui_dialogs::panels::rename_key::*;
+}
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
@@ -71,6 +73,7 @@ pub mod variables;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, section, srgba, whole_steps};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
@@ -924,7 +927,12 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!(svg_interactivity::ID, svg_interactivity),
     menu!("colorThemes", color_themes),
     menu!(color_wheel::ID, color_wheel),
-    menu!("layers", layers),
+    PanelMenuSource {
+        id: "layers",
+        rows: |app| layers::menu_rows(app),
+        states: |app, states| layers::menu_states(app, states),
+        run: |app, id, p| layers::run(app, id, p),
+    },
     menu!(links::ID, links),
     menu!(asset_export::ID, asset_export),
     menu!(css_properties::ID, css_properties),
@@ -2029,11 +2037,6 @@ fn set_shown_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> 
     Ok(json!({ "panel": panel, "view": view }))
 }
 
-/// [`crate::i18n::label_or_name`] in the UI language.
-pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
-    crate::i18n::label_or_name(crate::i18n::current(), s, built_in)
-}
-
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
@@ -2105,19 +2108,6 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
 /// A colour as command JSON, keeping its model.
 pub(crate) use vectorcraft_tools::params::color_json;
 
-/// Paint as command params (`{color}`, `{swatch, tint?}`, `{none}`, `{gradient}` (lossless) or
-/// `{pattern}`).
-pub(crate) fn paint_params(p: &Paint) -> Value {
-    match p {
-        Paint::None => json!({"none": true}),
-        Paint::Solid { swatch: Some(n), tint, .. } if *tint < 1.0 => json!({"swatch": n, "tint": tint * 100.0}),
-        Paint::Solid { swatch: Some(n), .. } => json!({"swatch": n}),
-        Paint::Solid { color, .. } => json!({"color": color_json(color)}),
-        Paint::Gradient(g) => json!({"gradient": vectorcraft_tools::params::gradient_params(g)}),
-        Paint::Pattern { pattern, .. } => json!({"pattern": pattern}),
-    }
-}
-
 /// [`paint_params`] for a swatch made from paint the app shows: a color and a gradient's stops
 /// and points keep their color models (`keepModel`), in a CMYK document too.
 pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
@@ -2128,25 +2118,6 @@ pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
     v
 }
 
-/// Egui colour of a document colour.
-pub(crate) fn c32(c: &Color) -> egui::Color32 {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    egui::Color32::from_rgb(r, g, b)
-}
-
-/// A document colour as the framework's colour type: its sRGB, opaque.
-pub(crate) fn srgba(c: &Color) -> Srgba {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)
-}
-
-/// A colour channel row's rule over `range` in whole steps, as the alpha row steps.
-pub(crate) fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
-    let mut rule = ChannelRule::ALPHA;
-    rule.range = range;
-    rule
-}
-
 /// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
 /// `InkDecimals` gives an ink percent. The decimals come from the framework's rule for the Grayscale K, an ink percent
 /// like C, M, Y and K, so rows the app builds itself read the same setting as the Color panel's.
@@ -2155,12 +2126,6 @@ pub(crate) fn ink_steps(ui: &Ui, range: std::ops::RangeInclusive<f64>) -> Channe
     let mut rule = whole_steps(range);
     rule.typed_decimals = GrayModel.channels().first().and_then(|k| ChannelRule::in_scope(ui, &GrayModel, k).typed_decimals);
     rule
-}
-
-/// A section of a panel or dialog under its heading in label text: the reference app's section headings are regular
-/// weight, not bold.
-pub(crate) fn section<'a>(title: impl Into<Label>) -> Section<'a> {
-    Section::fixed(title).strength(HeaderStrength::Normal)
 }
 
 /// A sub-heading over a group of a panel's controls ("Align Objects:", "Shape Modes:"): label text in the normal ink,
@@ -2200,11 +2165,6 @@ pub(crate) fn popover_body<R>(ui: &mut Ui, mut body: impl FnMut(&mut Ui) -> R) -
     let mut out = None;
     Stack::new().pad(Pad::Regular).gap(Gap::Stack).show(ui, |ui, _| out = Some(body(ui)));
     out
-}
-
-/// The active color conversions and registered profile contents used by panel pictures.
-pub(crate) fn color_key() -> u64 {
-    vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
 }
 
 #[cfg(test)]

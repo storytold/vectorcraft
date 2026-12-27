@@ -10653,9 +10653,14 @@ dependencies = [
 name = "vectorcraft-ui-dialogs"
 version = "0.25.3"
 dependencies = [
+ "bytemuck",
+ "chrono",
  "craft",
  "craft-geom",
+ "craft-pathops",
  "egui",
+ "log",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "vectorcraft-brush",
@@ -10663,9 +10668,15 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-engine",
+ "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
+ "vectorcraft-svg",
+ "vectorcraft-text",
+ "vectorcraft-three-d",
  "vectorcraft-tools",
+ "vectorcraft-ui-dialogs",
+ "web-time",
 ]
 
 [[package]]
