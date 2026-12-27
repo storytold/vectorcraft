@@ -1,6 +1,7 @@
 use super::actual_text::Waiting;
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
+use super::reshaped::CarriedType;
 use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
@@ -853,6 +854,8 @@ pub(super) struct Builder<'p> {
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).
     pub(super) file_glyphs: FileFontGlyphs,
+    /// The lines of type in those fonts whose letters reorder and join, and the fonts to set them in.
+    pub(super) carried: CarriedType,
     /// Font (cache key) → its font among `file_glyphs`; `None`: its type takes the font it names.
     pub(super) file_fonts: HashMap<u128, Option<usize>>,
     /// Font (cache key) → its characters by glyph, for CID-keyed fonts embedded without a
@@ -921,6 +924,7 @@ pub(super) struct Builder<'p> {
     pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
+    pub(super) scans_repeatable: bool,
     pub(super) tag_at: usize,
     /// The fills and strokes of paths drawn so far ([`Scan::paints`]).
     pub(super) paint_at: usize,
