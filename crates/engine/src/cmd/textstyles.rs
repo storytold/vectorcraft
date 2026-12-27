@@ -17,9 +17,12 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+#[cfg(test)]
+use vectorcraft_doc::Node;
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
-use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 
 use super::clipboard::resources::import_text_styles;
@@ -672,67 +675,7 @@ fn para_names(t: &TextObject) -> Vec<Option<String>> {
 }
 
 #[cfg(test)]
-thread_local! {
-    /// How many times this thread went through a document's type ([`each_node_with_text_mut`]).
-    static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Change text in layers, symbols, graph designs, pattern tiles, saved pattern tiles restored by
-/// Cancel, and brush art, including opacity masks in those trees.
-pub(crate) fn each_text_mut(d: &mut Document, f: &mut impl FnMut(&mut vectorcraft_doc::TextObject) -> Result<()>) -> Result<()> {
-    each_node_with_text_mut(d, &mut |n| match &mut n.kind {
-        NodeKind::Text(t) => f(t),
-        _ => Ok(()),
-    })
-}
-
-/// Change the nodes [`each_text_mut`] reaches: each type object and each node holding one, and each
-/// graph keeping character or paragraph attributes for its labels, with or without labels drawn.
-pub(crate) fn each_node_with_text_mut(d: &mut Document, f: &mut impl FnMut(&mut Node) -> Result<()>) -> Result<()> {
-    fn has_text(n: &Node) -> bool {
-        matches!(n.kind, NodeKind::Text(_))
-            || n.extras().graph.as_deref().is_some_and(|g| {
-                let l = &g.label_styles;
-                let chars = [&l.values, &l.categories, &l.legend].into_iter().any(Option::is_some);
-                chars || l.values_para.is_some() || l.categories_para.is_some() || l.legend_para.is_some()
-            })
-            || n.extras().mask.as_ref().is_some_and(|mask| has_text(&mask.art))
-            || n.children().is_some_and(|children| children.iter().any(|child| has_text(child)))
-    }
-
-    fn visit(n: &mut Node, f: &mut impl FnMut(&mut Node) -> Result<()>) -> Result<()> {
-        f(n)?;
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-            && has_text(&mask.art)
-        {
-            visit(std::sync::Arc::make_mut(&mut mask.art), f)?;
-        }
-        for child in n.children_mut().into_iter().flatten() {
-            if has_text(child) {
-                visit(std::sync::Arc::make_mut(child), f)?;
-            }
-        }
-        Ok(())
-    }
-    #[cfg(test)]
-    PASSES.with(|n| n.set(n.get() + 1));
-    let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
-    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-    for root in trees.chain(patterns.flat_map(|p| &mut p.art)) {
-        if has_text(root) {
-            visit(std::sync::Arc::make_mut(root), f)?;
-        }
-    }
-    let mut brushes = vectorcraft_brush::library(d);
-    let original_brushes = brushes.clone();
-    for art in brushes.iter_mut().flat_map(|b| b.art_mut()) {
-        visit(art, f)?;
-    }
-    if brushes != original_brushes {
-        vectorcraft_brush::store(d, &brushes);
-    }
-    Ok(())
-}
+use vectorcraft_flatten::testing::PASSES;
 
 fn text_mut(d: &mut Document, id: NodeId) -> Option<&mut vectorcraft_doc::TextObject> {
     match d.node_mut(id).map(|n| &mut n.kind) {

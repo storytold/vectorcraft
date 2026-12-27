@@ -3,8 +3,8 @@
 //! hosts run.
 //!
 //! This crate's tests use it, and so does `vectorcraft-ui-egui-tests`, the crate of the interface
-//! tests that need only public items, which turns on the feature `testing`. A test that needs a
-//! private item stays in this crate, beside the code it tests.
+//! tests that need only public items and the [`steps`], which turns on the feature `testing`. A test
+//! that needs another private item stays in this crate, beside the code it tests.
 
 // Test support only: a failed setup or assertion must panic, like `assert!`, so the shipped-code
 // ban on panicking (AGENTS.md › Robustness) doesn't apply here.
@@ -14,6 +14,7 @@ pub mod folder;
 pub mod labels;
 pub mod panel_harness;
 pub mod picks;
+pub mod steps;
 pub mod synthetic;
 
 use craft::ui::runtime::frame::{FrameInput, set_input, take_output};

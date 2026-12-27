@@ -202,7 +202,7 @@ fn take() {
 }
 
 /// Wait for the reads under way, however long they take, and take them in.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn finish() {
     {
         let state = state();

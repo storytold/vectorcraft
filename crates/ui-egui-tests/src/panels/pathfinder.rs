@@ -1,4 +1,4 @@
-use craft::behavior::Mixed;
+use craft::{behavior::Mixed, keymap::CommandRef};
 use serde_json::{Value, json};
 use vectorcraft_engine::doc::ShapeMode;
 use vectorcraft_ui_egui::VectorcraftApp;
@@ -8,8 +8,11 @@ pub(crate) use vectorcraft_ui_egui::panels::pathfinder::*;
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog};
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
     use egui::Modifiers;
     use vectorcraft_engine::doc::{NodeId, NodeKind};
+    use vectorcraft_ui_egui::testing::steps::AppSteps;
 
     include!("../../../ui-egui/src/tests/support/panels/pathfinder/tests.rs");
 
@@ -179,6 +182,58 @@ mod tests {
         assert_eq!(shape_mode_states(&mut p), [OFF; 4], "nothing selected");
     }
 
+    /// The panel menu's Pathfinder Options… is enabled and opens the options as they are; OK keeps
+    /// them, and the next Divide leaves out the pieces of the object with no fill.
+    #[test]
+    fn pathfinder_options_open_and_ok_sets_what_the_next_divide_uses() {
+        let mut app = windowed();
+        let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        let b = app.run("shape.rectangle", json!({"x": 60, "y": 30, "width": 100, "height": 50})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"none": true})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        assert!(crate::menus::enabled(&app, "object.pathfinder.options"));
+        crate::menus::invoke(&mut app, "object.pathfinder.options", json!({}));
+        let id = open_dialog(&mut app);
+        let fields = dialog_fields(&app, id);
+        assert_eq!(fields.number("precision"), Some(0.01));
+        assert_eq!(fields.bool("removeRedundantPoints"), Some(false));
+        assert_eq!(fields.bool("removeUnpainted"), Some(false));
+        confirm_dialog(&mut app, id, &[("removeUnpainted", json!(true)), ("precision", json!(0.1))]);
+        assert!(host(&app).with(|h| h.stack().is_empty()));
+        let o = app.session.prefs.pathfinder;
+        assert!(o.remove_unpainted && !o.remove_redundant_points && o.precision == 0.1, "{o:?}");
+        let id = app.run("object.pathfinder.divide", json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        let group = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+        let pieces = group.children().unwrap();
+        assert_eq!(pieces.len(), 1, "only the square's piece outside the unfilled rectangle");
+        assert!(pieces.iter().all(|p| !p.appearance.fill_paint().is_none()));
+    }
+
+    /// Repeat Pathfinder as the panel menu's row fires it.
+    fn menu_repeat(p: &Panel) {
+        let fired = Fired::new(CommandRef::new("pathfinder.repeat"), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut p.app(), p.ctx(), &fired);
+    }
+
+    /// After Unite from the panel, Repeat Pathfinder unites the two squares selected next, and the
+    /// panel menu's Repeat Unite row, which runs the same command, unites a third pair.
+    #[test]
+    fn cmd_4_repeats_the_operation_a_panel_button_ran_last() {
+        let mut p = Panel::new(two_squares(), show);
+        p.click("Unite");
+        let first = ("path", [10.0, 10.0, 90.0, 90.0]);
+        assert_eq!(objects(&p.app()), [first], "the panel's Unite merged the first pair");
+        select_two_squares(&mut p.app(), 110.0);
+        assert!(crate::menus::enabled(&p.app(), "pathfinder.repeat"));
+        press_repeat(&mut p.app());
+        let second = ("path", [110.0, 10.0, 190.0, 90.0]);
+        assert_eq!(objects(&p.app()), [first, second], "the key's command merged the second pair");
+        select_two_squares(&mut p.app(), 210.0);
+        menu_repeat(&p);
+        assert_eq!(objects(&p.app()), [first, second, ("path", [210.0, 10.0, 290.0, 90.0])], "the menu row merged the third pair");
+    }
+
     /// Before a repeatable operation has run, Repeat Pathfinder is disabled and leaves the selected
     /// squares as they are, with a message in the status bar. After an operation has run, the
     /// command is disabled again while nothing is selected.
@@ -197,6 +252,29 @@ mod tests {
         assert!(p.app().run("pathfinder.repeat", json!({})).is_err());
     }
 
+    /// Swedish calls View › Outline by another word than the Pathfinder operation. The panel's button, the Repeat
+    /// row, the undo step and the Effect menu use the operation's word, and the View menu keeps its own. It runs in
+    /// a process of its own ([`crate::testing::in_own_process`]): the interface language is the whole process's.
+    #[test]
+    fn outline_the_operation_and_outline_the_view_have_their_own_names() {
+        if !crate::testing::in_own_process("panels::pathfinder::tests::outline_the_operation_and_outline_the_view_have_their_own_names") {
+            return;
+        }
+        use crate::i18n::LangExt as _;
+        let sv = crate::i18n::Lang::from_code("sv").expect("sv registered");
+        crate::i18n::set_current(sv);
+        let view = crate::menus::display_label(&two_squares(), "view.outline", "Outline");
+        let name = crate::i18n::effect_menu_label(sv, "pathfinder.outline").expect("a built-in effect");
+        assert_ne!(name, view, "the Effect menu");
+        let mut p = Panel::new(two_squares(), show);
+        assert!(!p.shows(&view), "no button has the view's name");
+        p.click(&name);
+        assert_eq!(p.app().last_pathfinder.as_deref(), Some("outline"));
+        let shown = |p: &Panel, id: &str| crate::menus::display_label(&p.app(), id, "");
+        assert!(shown(&p, "pathfinder.repeat").ends_with(&name), "{}", shown(&p, "pathfinder.repeat"));
+        assert_eq!(shown(&p, "edit.undo"), crate::i18n::fmt(tl!("Undo {name}"), &[("name", &name)]));
+    }
+
     /// One selected path cannot supply the operands for Minus Front; the command reports the failure.
     #[test]
     fn repeat_with_one_path_keeps_art_and_history() {
@@ -209,6 +287,20 @@ mod tests {
         assert_eq!(objects(&p.app()), before);
         assert!(!p.app().ui.status.is_empty(), "the status says why");
         assert_eq!(p.app().last_pathfinder.as_deref(), Some("minusFront"));
+    }
+
+    /// A direct command replaces the panel's previous operation and supplies the menu name.
+    #[test]
+    fn direct_operation_becomes_the_one_repeated() {
+        let mut p = Panel::new(two_squares(), show);
+        p.click("Unite");
+        select_two_squares(&mut p.app(), 110.0);
+        p.app().run("object.pathfinder.intersect", json!({})).unwrap();
+        assert_eq!(p.app().last_pathfinder.as_deref(), Some("intersect"));
+        select_two_squares(&mut p.app(), 210.0);
+        menu_repeat(&p);
+        assert_eq!(objects(&p.app()).last(), Some(&("path", [240.0, 40.0, 260.0, 60.0])));
+        assert_eq!(p.app().last_pathfinder.as_deref(), Some("intersect"));
     }
 
     /// A successful batch records its last repeatable Pathfinder step.
@@ -253,6 +345,18 @@ mod tests {
         assert_eq!(p.app().last_pathfinder.as_deref(), Some("unite"));
         assert_eq!(objects(&p.app()), before);
         press_repeat(&mut p.app());
+        assert_eq!(objects(&p.app()).last(), Some(&("path", [110.0, 10.0, 190.0, 90.0])));
+    }
+
+    /// A rejected operation leaves the prior successful operation available to repeat.
+    #[test]
+    fn failed_operation_keeps_history() {
+        let mut p = Panel::new(two_squares(), show);
+        p.click("Unite");
+        assert!(p.app().run("object.pathfinder.intersect", json!({"precision": -1.0})).is_err());
+        assert_eq!(p.app().last_pathfinder.as_deref(), Some("unite"));
+        select_two_squares(&mut p.app(), 110.0);
+        menu_repeat(&p);
         assert_eq!(objects(&p.app()).last(), Some(&("path", [110.0, 10.0, 190.0, 90.0])));
     }
 

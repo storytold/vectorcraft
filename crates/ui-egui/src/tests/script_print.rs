@@ -16,54 +16,7 @@ use crate::print::{PrintJob, PrintService, Printer};
 use crate::script_palettes::PaletteWindow;
 use crate::{Services, VectorcraftApp, menus, script_runs};
 
-/// What the service was sent: (printer, title, bytes).
-type Sent = Rc<RefCell<Vec<(Option<String>, String, Vec<u8>)>>>;
-
-/// A print service that records the jobs it is sent, with the printers `names` (the first one the
-/// default), which lets scripts print when `scripts` is true.
-struct Spool {
-    sent: Sent,
-    names: Rc<RefCell<Vec<String>>>,
-    scripts: bool,
-    /// When set, jobs go to the desktop's worker, which fails to spool them with this message, or
-    /// sends them when it is empty.
-    spool_error: Option<&'static str>,
-    /// How many times the printers were listed.
-    lists: Rc<std::cell::Cell<usize>>,
-}
-
-impl PrintService for Spool {
-    fn printers(&mut self) -> Vec<Printer> {
-        self.lists.set(self.lists.get() + 1);
-        self.names.borrow().iter().enumerate().map(|(i, name)| Printer::new(name.clone()).is_default(i == 0)).collect()
-    }
-
-    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.sent.borrow_mut().push((job.printer.map(str::to_string), job.title.to_string(), job.pdf.to_vec()));
-        Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
-    }
-
-    fn scripts_may_print(&self) -> bool {
-        self.scripts
-    }
-
-    fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
-        let error = self.spool_error?;
-        Some(std::sync::Arc::new(move |_| if error.is_empty() { Ok("Sent".to_string()) } else { Err(error.to_string()) }))
-    }
-}
-
-/// An app in a window, with a document, a print service listing Office (the default) and Lab, and
-/// no warning before a script runs.
-fn print_app(scripts: bool) -> (VectorcraftApp, Sent, Rc<RefCell<Vec<String>>>) {
-    let sent = Sent::default();
-    let names = Rc::new(RefCell::new(vec!["Office".to_string(), "Lab".to_string()]));
-    let spool = Spool { sent: sent.clone(), names: names.clone(), scripts, spool_error: None, lists: Default::default() };
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
-    app.run("file.new", json!({})).unwrap();
-    app.session.prefs.show_external_script_warning = false;
-    (app, sent, names)
-}
+include!("../tests/support/tests/script_print.rs");
 
 fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()
@@ -370,55 +323,6 @@ fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
     }
 }
 
-/// Cmd and Alt held (Ctrl and Alt off macOS).
-fn cmd_alt() -> egui::Modifiers {
-    craft::keymap::Mods::CMD.to_egui(crate::keymap::platform()) | egui::Modifiers::ALT
-}
-
-/// A press and release of `key` with `modifiers` held, and the text its press types.
-fn tap(key: egui::Key, modifiers: egui::Modifiers, text: Option<&str>) -> Vec<egui::Event> {
-    use egui::Event;
-    let event = |pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
-    let mut events = vec![Event::ModifiersChanged(modifiers), event(true)];
-    events.extend(text.map(|text| Event::Text(text.into())));
-    events.extend([event(false), Event::ModifiersChanged(egui::Modifiers::NONE)]);
-    events
-}
-
-/// A press or release of the right Alt key with Cmd and Alt held.
-fn right_alt(pressed: bool) -> egui::Event {
-    let key = egui::Key::AltRight;
-    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: cmd_alt() }
-}
-
-/// An app whose script left "one two" in edit with "one" selected, after the frame that gets `events`, and the text's id.
-/// `after_pass` runs at the end of each pass of that frame.
-fn frame_of_first_text(events: Vec<egui::Event>, mut after_pass: impl FnMut(&VectorcraftApp, &egui::Context)) -> (VectorcraftApp, u64) {
-    let (mut app, _, _) = print_app(true);
-    let ctx = app.ui_ctx.clone().unwrap();
-    let input = |time: f64, events| {
-        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
-        egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() }
-    };
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].as_u64().unwrap();
-    app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
-    crate::testing::app_frame(&mut app, &ctx, input(0.1, vec![]));
-    crate::testing::app_frame(&mut app, &ctx, input(0.2, vec![]));
-    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
-    (0..10_000).find(|_| {
-        app.session.script_pump();
-        !app.session.script_running()
-    });
-    assert!(app.session.script_left_text(), "{events:?}: the run left its type in edit");
-    crate::testing::part_frame(&mut app, &ctx, input(0.3, events), |app, ui| {
-        app.tick(ui.ctx());
-        app.ui(ui);
-        after_pass(app, ui.ctx());
-    });
-    (app, id)
-}
-
 /// A chord that waits until the frame that types the first text ends is still told from AltGr by the right Alt key's
 /// state at its place, also when another chord ran the pass again and the key was released in the frame.
 #[test]
@@ -456,41 +360,6 @@ fn the_right_alt_state_of_the_first_typed_text_outlasts_its_pass() {
         out.fired.push(chord);
         let _ = app.frame_input(out);
         assert_eq!(app.ui.view.pixel_preview != before, runs, "{as_ctrl_alt} {place}: {kept:?}");
-    }
-}
-
-/// In the frame that types the first text in the type a run left in edit, a Cmd+Alt chord (Ctrl+Alt off macOS) runs its
-/// command, whether it comes before or after the text. A character typed with AltGr goes to the type and runs nothing,
-/// and so does a key with Alt alone.
-#[test]
-fn a_command_chord_with_alt_runs_in_the_frame_of_the_first_typed_text() {
-    use egui::{Key, Modifiers};
-    let none = Modifiers::NONE;
-    let cmd_alt = cmd_alt();
-    // Cmd+Alt+Y is Pixel Preview, and nothing is bound to Cmd+Alt+U.
-    let mut cases = vec![
-        ([tap(Key::A, none, Some("a")), tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
-        ([tap(Key::Y, cmd_alt, None), tap(Key::A, none, Some("a"))].concat(), "a two", true),
-        // A desktop window reports AltGr as no modifier.
-        (tap(Key::E, none, Some("\u{20ac}")), "\u{20ac} two", false),
-        (tap(Key::U, cmd_alt, Some("\u{fc}")), "\u{fc} two", false),
-        // On the desktop, a command chord can use the right Alt key.
-        ([tap(Key::A, none, Some("a")), vec![right_alt(true)], tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
-        ([tap(Key::A, none, Some("a")), vec![right_alt(true), right_alt(false)], tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
-        ([tap(Key::A, none, Some("a")), tap(Key::Y, cmd_alt, None), vec![right_alt(true), right_alt(false)]].concat(), "a two", true),
-        ([tap(Key::A, none, Some("a")), tap(Key::P, Modifiers::ALT, None)].concat(), "a two", false),
-    ];
-    if !crate::keymap::platform().is_mac() {
-        // The text that comes with a chord that runs is the chord's, as in every other frame.
-        cases.push(([tap(Key::Y, cmd_alt, Some("\u{fd}")), tap(Key::A, none, Some("a"))].concat(), "a two", true));
-    }
-    for (events, text, runs) in cases {
-        let (mut app, id) = frame_of_first_text(events.clone(), |_, _| {});
-        assert_eq!(app.ui.view.pixel_preview, runs, "{events:?}");
-        assert_eq!(app.session.tool_id(), "type", "{events:?}");
-        app.session.keep_typing().unwrap();
-        let st = app.session.active().unwrap();
-        assert_eq!(st.doc.story_text(vectorcraft_doc::NodeId(id)), text, "{events:?}");
     }
 }
 

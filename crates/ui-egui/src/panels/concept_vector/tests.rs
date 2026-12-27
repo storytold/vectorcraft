@@ -12,11 +12,10 @@ use vectorcraft_engine::Session;
 use vectorcraft_engine::concept_vector::{Capabilities, Provider, ProviderError, Request, Steps, Style, Variation, VectorPath, offline};
 
 use super::{
-    CANCEL, GENERATE, ID, OPEN, PREVIEW_H, PREVIEW_POINTS, Work, art_rect, cancel, elements, finish, generate, insert, poll, preview, preview_width,
-    show, show_job, within_budget,
+    CANCEL, GENERATE, PREVIEW_H, PREVIEW_POINTS, Work, art_rect, cancel, elements, finish, generate, insert, poll, preview, preview_width, show,
+    show_job, within_budget,
 };
 use crate::tests_labels::painted_text;
-use crate::tests_removeanchors::{at, click_control, control_frame, has, properties_frame};
 use crate::{VectorcraftApp, menus};
 
 include!("../../tests/support/panels/concept_vector/tests.rs");
@@ -35,60 +34,6 @@ fn made_so_far(app: &VectorcraftApp) -> Option<usize> {
         Work::Frames(_, made) => Some(made.styles_done()),
         Work::Thread(_) | Work::Queued(_) => None,
     }
-}
-
-#[test]
-fn the_panel_is_registered_with_a_bundled_icon_and_opens_from_window() {
-    let row = crate::state::ICON_PANELS.iter().find(|(id, ..)| *id == ID).expect("registered");
-    assert_eq!(row.1, "Concept to Vector");
-    crate::icons::register();
-    assert!(craft::ui::primitives::has_icon(&craft::behavior::IconId::new(row.2)), "{}", row.2);
-    let mut app = app();
-    let item = menus::menu_entries(&app).into_iter().find(|e| e.path == ["Window"] && e.label == "Concept to Vector").expect("Window item");
-    let (id, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
-    menus::invoke(&mut app, &id, p);
-    assert!(crate::panel_docking::showing(&app.ui, ID));
-}
-
-/// Object › Concept to Vector… and the context menu need one image (or Image Trace object) that is
-/// shown and unlocked; without one the Object item is disabled, the context menu leaves it out and
-/// the command says why.
-#[test]
-fn object_and_context_menus_open_it_for_one_image_only() {
-    let mut app = app();
-    let object = |app: &VectorcraftApp| {
-        menus::menu_entries(app).into_iter().find(|e| e.path == ["Object"] && e.label == "Concept to Vector…").expect("Object item")
-    };
-    let in_context = |app: &VectorcraftApp| menus::context_entries(app).iter().any(|e| e.label == "Concept to Vector…");
-    assert!(object(&app).enabled && in_context(&app));
-    let item = object(&app);
-    let (id, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
-    menus::invoke(&mut app, &id, p);
-    assert!(crate::panel_docking::showing(&app.ui, ID), "{}", app.ui.status);
-
-    app.run("object.lock", json!({})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    assert!(!object(&app).enabled && !in_context(&app));
-    let e = app.run(OPEN, json!({})).unwrap_err();
-    assert!(e.contains("select one image or an unexpanded Image Trace object"), "{e}");
-
-    app.run("object.unlockAll", json!({})).unwrap();
-    app.run("shape.rectangle", json!({"x": 250, "y": 200, "width": 20, "height": 20})).unwrap();
-    assert!(!object(&app).enabled && !in_context(&app), "a rectangle is not a source");
-    app.run("select.all", json!({})).unwrap();
-    assert!(!object(&app).enabled, "two objects are not one source");
-}
-
-/// Properties' Quick Actions and the Control bar offer it for a selected image, and the Control
-/// bar's button opens the panel.
-#[test]
-fn properties_and_the_control_bar_offer_it() {
-    let mut app = app();
-    assert!(has(&properties_frame(&mut app, 280.0), "Concept to Vector"));
-    let ctx = crate::testing::ui_context();
-    let bar = control_frame(&mut app, &ctx, vec![]);
-    click_control(&mut app, &ctx, at(&bar, "Concept to Vector"));
-    assert!(crate::panel_docking::showing(&app.ui, ID), "{}", app.ui.status);
 }
 
 /// Generate at once (no thread): a preview for each ticked style, every one ticked, the document

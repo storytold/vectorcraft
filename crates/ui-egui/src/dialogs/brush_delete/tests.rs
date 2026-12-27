@@ -5,10 +5,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
-/// An app with a window context for the dialog host and no document.
-pub(in crate::dialogs) fn app() -> VectorcraftApp {
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-}
+include!("../../tests/support/dialogs/brush_delete/tests.rs");
 
 /// Writes a native file for the test to revert to.
 pub(in crate::dialogs) fn save_for_revert(app: &mut VectorcraftApp, tag: &str) -> std::path::PathBuf {

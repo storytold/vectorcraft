@@ -42,17 +42,17 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc};
 
-mod inks;
 mod lost;
 mod masks;
 mod report;
 mod shadow_cache;
-mod spots;
-pub(super) use inks::InkPixels;
+#[cfg(test)]
+mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
-pub(super) use spots::{FlattenedSpots, blends_inks, coverage, stops_need_color_mix};
+pub(super) use vectorcraft_flatten::inks::InkPixels;
+use vectorcraft_flatten::{inks, spots};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(

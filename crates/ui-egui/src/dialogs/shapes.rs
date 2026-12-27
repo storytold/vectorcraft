@@ -834,167 +834,7 @@ mod tests {
     use vectorcraft_color::Color;
     use vectorcraft_engine::Session;
 
-    /// An app whose window's dialog host shows in a fixture, over a new 300 × 300 document.
-    fn shown() -> (VectorcraftApp, Fixture) {
-        // PLAN: assumed `dialogs::host::window_dialogs(ctx) -> WindowDialogs` (wg.S1, hub-w2).
-        let fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.ui_ctx = Some(fixture.ctx().clone());
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        (app, fixture)
-    }
-
-    fn is_open(app: &VectorcraftApp, kind: &str) -> bool {
-        app.dialogs().expect("a window").with(|host| host.get_by_id::<HostedParamDialog>(dialog_id(kind)).is_some())
-    }
-
-    /// The values the open `kind` dialog holds.
-    fn open_fields(app: &VectorcraftApp, kind: &str) -> DialogFields {
-        app.dialogs()
-            .expect("a window")
-            .with(|host| host.get_by_id::<HostedParamDialog>(dialog_id(kind)).map(|dialog| dialog.fields().clone()))
-            .expect("the dialog is open")
-    }
-
-    /// Sets `key` of the open `kind` dialog as automation does.
-    fn set(app: &VectorcraftApp, fx: &Fixture, kind: &str, key: &str, value: Value) -> Result<(), String> {
-        let ctx = fx.ctx().clone();
-        app.dialogs().expect("a window").with(|host| host.set_json_field(&ctx, dialog_id(kind), key, value))
-    }
-
-    /// Two frames of the window, each followed by the module pumps: the held OK is filed in the first and answered
-    /// in the second.
-    fn settle(app: &mut VectorcraftApp, fx: &mut Fixture) {
-        let ctx = fx.ctx().clone();
-        for _ in 0..2 {
-            fx.frame(vec![]);
-            crate::dialogs::host::pump(app, &ctx);
-        }
-    }
-
-    fn says(fx: &Fixture, text: &str) -> bool {
-        let tree = fx.tree();
-        tree.keys()
-            .into_iter()
-            .any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key).is_some_and(|name| name.contains(text)))
-    }
-
-    fn press_ok(app: &mut VectorcraftApp, fx: &mut Fixture, kind: &str) {
-        let ctx = fx.ctx().clone();
-        // Whether OK filed its answer shows in the asserts of the trial that pressed it.
-        let _ = app.dialogs().expect("a window").with(|host| host.confirm_by_id(&ctx, dialog_id(kind)));
-        settle(app, fx);
-    }
-
-    fn cancel(app: &mut VectorcraftApp, fx: &mut Fixture, kind: &str) {
-        let ctx = fx.ctx().clone();
-        let _ = app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, dialog_id(kind)));
-        settle(app, fx);
-    }
-
-    fn drawn(app: &VectorcraftApp) -> usize {
-        app.session.doc().unwrap().doc.layers[0].children().unwrap().len()
-    }
-
-    #[test]
-    fn rectangle_click_respects_the_new_shape_selection_preference() {
-        let (mut app, mut fx) = shown();
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
-        press_ok(&mut app, &mut fx, "rectangle");
-        assert_eq!(drawn(&app), 1);
-        let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
-        assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "selected by default");
-
-        app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 180.0, "y": 60.0}));
-        press_ok(&mut app, &mut fx, "rectangle");
-        assert!(!is_open(&app, "rectangle"));
-        assert_eq!(drawn(&app), 2);
-        assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "the dialog keeps the prior selection");
-    }
-
-    /// The Spiral and Rectangular Grid size dialogs follow Select Newly Drawn Objects as well.
-    #[test]
-    fn spiral_and_grid_clicks_respect_the_new_object_selection_preference() {
-        for kind in ["spiral", "rectangularGrid"] {
-            let (mut app, mut fx) = shown();
-            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-            let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
-            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
-            super::super::open_tool_dialog(&mut app, kind, json!({"x": 180.0, "y": 60.0}));
-            press_ok(&mut app, &mut fx, kind);
-            assert!(!is_open(&app, kind), "{kind}");
-            assert_eq!(drawn(&app), 2, "{kind}: the dialog draws");
-            assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "{kind}: the dialog keeps the prior selection");
-        }
-    }
-
-    #[test]
-    fn rectangle_click_waits_for_its_opening_document() {
-        let (mut app, mut fx) = shown();
-        let opening = app.session.doc().unwrap().uid;
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
-        set(&app, &fx, "rectangle", "width", json!(32.0)).unwrap();
-        app.run("file.new", json!({"width": 350, "height": 200})).unwrap();
-        assert_ne!(app.session.doc().unwrap().uid, opening);
-
-        press_ok(&mut app, &mut fx, "rectangle");
-        assert_eq!(drawn(&app), 0, "OK must leave the other document unchanged");
-        assert!(is_open(&app, "rectangle"));
-
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        press_ok(&mut app, &mut fx, "rectangle");
-        assert!(!is_open(&app, "rectangle"));
-        let doc = &app.session.doc().unwrap().doc;
-        let bounds = doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
-        assert!((bounds.x0 - 40.0).abs() < 1e-6 && (bounds.y0 - 60.0).abs() < 1e-6);
-        assert!((bounds.width() - 32.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn rectangle_click_draws_nothing_after_file_revert() {
-        let (mut app, mut fx) = shown();
-        let dir = vectorcraft_testkit::TempDir::new("shape-click-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
-        set(&app, &fx, "rectangle", "width", json!(32.0)).unwrap();
-
-        app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        let undo = app.session.doc().unwrap().history.undo.len();
-        press_ok(&mut app, &mut fx, "rectangle");
-        assert_eq!(drawn(&app), 0, "OK must not draw on the restored drawing");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(dialog_id("rectangle"))),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
-        ));
-
-        cancel(&mut app, &mut fx, "rectangle");
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
-        press_ok(&mut app, &mut fx, "rectangle");
-        assert_eq!(drawn(&app), 1, "a click after the revert draws");
-    }
-
-    #[test]
-    fn a_reopened_rectangle_uses_the_replacement_click_and_modifier() {
-        let (mut app, mut fx) = shown();
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
-        app.run("file.new", json!({"width": 350, "height": 200})).unwrap();
-        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 120.0, "y": 130.0, "alt": true}));
-        set(&app, &fx, "rectangle", "width", json!(20.0)).unwrap();
-        set(&app, &fx, "rectangle", "height", json!(30.0)).unwrap();
-
-        press_ok(&mut app, &mut fx, "rectangle");
-
-        assert!(!is_open(&app, "rectangle"));
-        assert_eq!(drawn(&app), 1);
-        let doc = &app.session.doc().unwrap().doc;
-        let bounds = doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
-        assert!((bounds.center().x - 120.0).abs() < 1e-6 && (bounds.center().y - 130.0).abs() < 1e-6);
-    }
+    include!("../tests/support/dialogs/shapes/tests.rs");
 
     #[test]
     fn tool_options_can_be_confirmed_after_switching_documents() {
@@ -1008,56 +848,6 @@ mod tests {
         assert!(!is_open(&app, "lineSegment"));
         assert_eq!(drawn(&app), 0);
         assert_eq!(app.session.tool_options_of("lineSegment")["length"], json!(72.0));
-    }
-
-    #[test]
-    fn spiral_click_dialog_uses_and_updates_tool_options() {
-        let (mut app, mut fx) = shown();
-        app.run("tool.select", json!({"tool": "spiral"})).unwrap();
-        app.run("tool.setOption", json!({"tool": "spiral", "values": {"decay": 72.0, "segments": 14, "clockwise": false}})).unwrap();
-
-        super::super::open_tool_dialog(&mut app, "spiral", json!({"x": 40.0, "y": 60.0}));
-        let opened = open_fields(&app, "spiral");
-        assert_eq!(
-            (opened.number("radius"), opened.number("decay"), opened.number("segments"), opened.bool("clockwise")),
-            (Some(50.0), Some(72.0), Some(14.0), Some(false))
-        );
-        for (key, value) in [("radius", json!(35.0)), ("decay", json!(65.0)), ("segments", json!(12)), ("clockwise", json!(true))] {
-            set(&app, &fx, "spiral", key, value).unwrap();
-        }
-        press_ok(&mut app, &mut fx, "spiral");
-
-        assert!(!is_open(&app, "spiral"));
-        assert_eq!(drawn(&app), 1);
-        assert_eq!(app.session.tool_options_of("spiral"), json!({"decay": 65.0, "segments": 12, "clockwise": true}));
-
-        // A decay typed past 99.99 % draws the spiral at 99.99 %, the most a spiral draws, and
-        // keeps that decay.
-        super::super::open_tool_dialog(&mut app, "spiral", json!({"x": 40.0, "y": 60.0}));
-        set(&app, &fx, "spiral", "decay", json!(120.0)).unwrap();
-        press_ok(&mut app, &mut fx, "spiral");
-        assert!(!is_open(&app, "spiral"));
-        assert_eq!(drawn(&app), 2);
-        assert_eq!(app.session.tool_options_of("spiral")["decay"], json!(99.99));
-    }
-
-    /// With General › Constrain Angle at 90°, the Spiral dialog's spiral starts straight up from the
-    /// click, and the tool's options keep no turn.
-    #[test]
-    fn spiral_click_dialog_starts_along_the_constrain_angle() {
-        let (mut app, mut fx) = shown();
-        app.run("prefs.set", json!({"key": "constrainAngle", "value": 90})).unwrap();
-        app.run("tool.select", json!({"tool": "spiral"})).unwrap();
-        super::super::open_tool_dialog(&mut app, "spiral", json!({"x": 40.0, "y": 60.0}));
-        set(&app, &fx, "spiral", "radius", json!(35.0)).unwrap();
-        press_ok(&mut app, &mut fx, "spiral");
-
-        let st = app.session.doc().unwrap();
-        let id = *st.selection.objects.first().unwrap();
-        let path = st.doc.node(id).unwrap().path_data().unwrap();
-        let outer = path.subpaths[0].anchors.last().unwrap().p;
-        assert_eq!(outer, Point::new(40.0, 25.0));
-        assert!(app.session.tool_options_of("spiral").get("rotation").is_none());
     }
 
     /// The arc dialog's fields as the Arc's Tool Options hold them, with `fields` over them.
@@ -1348,23 +1138,6 @@ mod tests {
         assert_eq!(open_fields(&app, "roundedRectangle").number("radius"), Some(36.0));
     }
 
-    /// A radius General › Corner Radius would refuse is answered with an error: the dialog stays open, nothing
-    /// is drawn and the preference is kept.
-    #[test]
-    fn rounded_rectangle_click_dialog_refuses_a_radius_out_of_range() {
-        let (mut app, mut fx) = shown();
-        let before = app.session.prefs.corner_radius;
-        for bad in [json!(-1.0), json!(1297.0)] {
-            super::super::open_tool_dialog(&mut app, "roundedRectangle", json!({"x": 40.0, "y": 60.0}));
-            set(&app, &fx, "roundedRectangle", "radius", bad.clone()).unwrap();
-            press_ok(&mut app, &mut fx, "roundedRectangle");
-            assert!(is_open(&app, "roundedRectangle"), "{bad}");
-            assert_eq!(drawn(&app), 0, "{bad}");
-            assert_eq!(app.session.prefs.corner_radius, before, "{bad}");
-            cancel(&mut app, &mut fx, "roundedRectangle");
-        }
-    }
-
     /// The size row refuses a value it cannot hold, so OK does not draw another size in its place.
     #[test]
     fn the_size_row_refuses_what_is_not_a_length_or_a_switch() {
@@ -1425,56 +1198,75 @@ mod tests {
         assert!((b.width() - 80.0).abs() < 1e-6 && (b.height() - 40.0).abs() < 1e-6, "{b:?}");
     }
 
-    /// The Ellipse dialog opens with Anchors 4, which draws a live ellipse; OK with 6 draws a plain
-    /// path of 6 anchors, and the next Ellipse dialog opens on 6.
+    /// Pressing the Ellipse dialog's Height caption copies Width into Height, as one undo step once OK draws the
+    /// circle; Cancel draws nothing.
     #[test]
-    fn the_ellipse_dialog_draws_and_keeps_its_anchor_count() {
+    fn clicking_height_in_the_ellipse_dialog_copies_width_into_height() {
         let (mut app, mut fx) = shown();
-        app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
-        let last = |app: &VectorcraftApp| {
+        let click = Some(Click { at: Point::new(10.0, 10.0), alt: false });
+        let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+        let before = undo(&app);
+
+        open(&mut app, "ellipse", click);
+        cancel(&mut app, &mut fx, "ellipse");
+        assert_eq!((drawn(&app), undo(&app)), (0, before));
+
+        open(&mut app, "ellipse", click);
+        set(&app, &fx, "ellipse", "width", json!(64.0)).unwrap();
+        set(&app, &fx, "ellipse", "height", json!(30.0)).unwrap();
+        settle(&mut app, &mut fx);
+        // The caption, a link, not the Height field its name also labels.
+        let height = fx
+            .by_role(craft::ui::contract::Role::LINK)
+            .into_iter()
+            .find(|t| fx.tree().name_of(t.node) == Some("Height:"))
+            .expect("the Height caption");
+        fx.click(&height);
+        settle(&mut app, &mut fx);
+        assert_eq!(open_fields(&app, "ellipse").number("height"), Some(64.0));
+        press_ok(&mut app, &mut fx, "ellipse");
+
+        assert_eq!(undo(&app), before + 1);
+        let doc = &app.session.doc().unwrap().doc;
+        let b = doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+        assert!((b.width() - 64.0).abs() < 1e-6 && (b.height() - 64.0).abs() < 1e-6, "{b:?}");
+    }
+
+    /// A negative Line Segment length draws the same line the other way, and the options OK keeps are the line
+    /// the other way too, in a click dialog and in Tool Options.
+    #[test]
+    fn a_negative_line_length_draws_and_keeps_the_same_direction() {
+        let (mut app, mut fx) = shown();
+        app.run("tool.select", json!({"tool": "lineSegment"})).unwrap();
+        let line_bounds = |app: &VectorcraftApp, i: usize| {
             let doc = &app.session.doc().unwrap().doc;
-            doc.layers[0].children().unwrap().last().cloned().expect("an ellipse")
+            let n = &doc.layers[0].children().unwrap()[i];
+            n.path_data().and_then(|p| p.bounds()).expect("line bounds")
         };
 
-        super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 10.0}));
-        assert_eq!(open_fields(&app, "ellipse").number("anchors"), Some(4.0));
-        press_ok(&mut app, &mut fx, "ellipse");
-        let n = last(&app);
-        assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { .. })), "{:?}", n.live_shape());
+        super::super::open_tool_dialog(&mut app, "lineSegment", json!({"x": 100.0, "y": 60.0}));
+        set(&app, &fx, "lineSegment", "length", json!(-80.0)).unwrap();
+        set(&app, &fx, "lineSegment", "angle", json!(0.0)).unwrap();
+        press_ok(&mut app, &mut fx, "lineSegment");
+        let first = line_bounds(&app, 0);
+        assert!((first.x0 - 20.0).abs() < 1e-6 && (first.x1 - 100.0).abs() < 1e-6, "{first:?}");
+        let kept = app.session.tool_options_of("lineSegment");
+        assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(80.0), Some(180.0)));
 
-        super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 150.0, "y": 150.0}));
-        set(&app, &fx, "ellipse", "anchors", json!(6)).unwrap();
-        press_ok(&mut app, &mut fx, "ellipse");
-        let n = last(&app);
-        assert!(n.live_shape().is_none());
-        assert_eq!(n.path_data().unwrap().anchor_count(), 6);
-        let b = n.geometric_bounds().unwrap();
-        assert!((b.width() - 100.0).abs() < 1e-6 && (b.height() - 100.0).abs() < 1e-6, "{b:?}");
+        // The next click opens at what was kept and draws the same way.
+        super::super::open_tool_dialog(&mut app, "lineSegment", json!({"x": 100.0, "y": 120.0}));
+        press_ok(&mut app, &mut fx, "lineSegment");
+        let second = line_bounds(&app, 1);
+        assert!((second.x0 - 20.0).abs() < 1e-6 && (second.x1 - 100.0).abs() < 1e-6, "{second:?}");
 
-        // Kept as the Ellipse tool's `anchors` option for the next click, after another tool too.
-        assert_eq!(app.session.tool_options_of("ellipse")["anchors"], json!(6));
-        app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
-        app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
-        super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
-        assert_eq!(open_fields(&app, "ellipse").number("anchors"), Some(6.0));
-
-        // Keep Ellipses with Other Anchor Counts Live: OK draws a live ellipse of the 6 and stores the preference.
-        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(false));
-        set(&app, &fx, "ellipse", "live", json!(true)).unwrap();
-        press_ok(&mut app, &mut fx, "ellipse");
-        let n = last(&app);
-        assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", n.live_shape());
-        assert_eq!(n.path_data().unwrap().anchor_count(), 6);
-        assert!(app.session.prefs.keep_ellipse_anchors_live);
-
-        // The next dialog opens on it. Turned off, it is stored too, and an ellipse of 4 anchors stays live.
-        super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
-        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(true));
-        set(&app, &fx, "ellipse", "live", json!(false)).unwrap();
-        set(&app, &fx, "ellipse", "anchors", json!(4)).unwrap();
-        press_ok(&mut app, &mut fx, "ellipse");
-        assert!(last(&app).live_shape().is_some());
-        assert!(!app.session.prefs.keep_ellipse_anchors_live);
+        // Tool Options keep the same turned line and draw nothing.
+        open_options(&mut app, "lineSegment").unwrap();
+        set(&app, &fx, "lineSegment", "length", json!(-50.0)).unwrap();
+        set(&app, &fx, "lineSegment", "angle", json!(90.0)).unwrap();
+        press_ok(&mut app, &mut fx, "lineSegment");
+        let kept = app.session.tool_options_of("lineSegment");
+        assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(50.0), Some(270.0)));
+        assert_eq!(drawn(&app), 2);
     }
 
     /// Ease Arc Ends Toward the Chord in the Arc's dialogs is the `easeArcEnds` preference: Tool Options and the click
@@ -1707,74 +1499,10 @@ mod tests {
         assert!(app.session.prefs.ease_arc_ends);
     }
 
-    /// Pressing the Ellipse dialog's Height caption copies Width into Height, as one undo step once OK draws the
-    /// circle; Cancel draws nothing.
-    #[test]
-    fn clicking_height_in_the_ellipse_dialog_copies_width_into_height() {
-        let (mut app, mut fx) = shown();
-        let click = Some(Click { at: Point::new(10.0, 10.0), alt: false });
-        let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
-        let before = undo(&app);
-
-        open(&mut app, "ellipse", click);
-        cancel(&mut app, &mut fx, "ellipse");
-        assert_eq!((drawn(&app), undo(&app)), (0, before));
-
-        open(&mut app, "ellipse", click);
-        set(&app, &fx, "ellipse", "width", json!(64.0)).unwrap();
-        set(&app, &fx, "ellipse", "height", json!(30.0)).unwrap();
-        settle(&mut app, &mut fx);
-        // The caption, a link, not the Height field its name also labels.
-        let height = fx
-            .by_role(craft::ui::contract::Role::LINK)
+    fn says(fx: &Fixture, text: &str) -> bool {
+        let tree = fx.tree();
+        tree.keys()
             .into_iter()
-            .find(|t| fx.tree().name_of(t.node) == Some("Height:"))
-            .expect("the Height caption");
-        fx.click(&height);
-        settle(&mut app, &mut fx);
-        assert_eq!(open_fields(&app, "ellipse").number("height"), Some(64.0));
-        press_ok(&mut app, &mut fx, "ellipse");
-
-        assert_eq!(undo(&app), before + 1);
-        let doc = &app.session.doc().unwrap().doc;
-        let b = doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
-        assert!((b.width() - 64.0).abs() < 1e-6 && (b.height() - 64.0).abs() < 1e-6, "{b:?}");
-    }
-
-    /// A negative Line Segment length draws the same line the other way, and the options OK keeps are the line
-    /// the other way too, in a click dialog and in Tool Options.
-    #[test]
-    fn a_negative_line_length_draws_and_keeps_the_same_direction() {
-        let (mut app, mut fx) = shown();
-        app.run("tool.select", json!({"tool": "lineSegment"})).unwrap();
-        let line_bounds = |app: &VectorcraftApp, i: usize| {
-            let doc = &app.session.doc().unwrap().doc;
-            let n = &doc.layers[0].children().unwrap()[i];
-            n.path_data().and_then(|p| p.bounds()).expect("line bounds")
-        };
-
-        super::super::open_tool_dialog(&mut app, "lineSegment", json!({"x": 100.0, "y": 60.0}));
-        set(&app, &fx, "lineSegment", "length", json!(-80.0)).unwrap();
-        set(&app, &fx, "lineSegment", "angle", json!(0.0)).unwrap();
-        press_ok(&mut app, &mut fx, "lineSegment");
-        let first = line_bounds(&app, 0);
-        assert!((first.x0 - 20.0).abs() < 1e-6 && (first.x1 - 100.0).abs() < 1e-6, "{first:?}");
-        let kept = app.session.tool_options_of("lineSegment");
-        assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(80.0), Some(180.0)));
-
-        // The next click opens at what was kept and draws the same way.
-        super::super::open_tool_dialog(&mut app, "lineSegment", json!({"x": 100.0, "y": 120.0}));
-        press_ok(&mut app, &mut fx, "lineSegment");
-        let second = line_bounds(&app, 1);
-        assert!((second.x0 - 20.0).abs() < 1e-6 && (second.x1 - 100.0).abs() < 1e-6, "{second:?}");
-
-        // Tool Options keep the same turned line and draw nothing.
-        open_options(&mut app, "lineSegment").unwrap();
-        set(&app, &fx, "lineSegment", "length", json!(-50.0)).unwrap();
-        set(&app, &fx, "lineSegment", "angle", json!(90.0)).unwrap();
-        press_ok(&mut app, &mut fx, "lineSegment");
-        let kept = app.session.tool_options_of("lineSegment");
-        assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(50.0), Some(270.0)));
-        assert_eq!(drawn(&app), 2);
+            .any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key).is_some_and(|name| name.contains(text)))
     }
 }
