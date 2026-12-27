@@ -63,6 +63,8 @@ const POST: Tag = Tag::new(b"post");
 const OS2_LEN: usize = 78;
 /// The length of the header of a `post` table.
 const POST_LEN: usize = 32;
+/// The version of a `post` table with a list of glyph names.
+const POST_V2: [u8; 4] = [0, 2, 0, 0];
 
 /// The embedding permissions (`fsType`) of `font`'s `OS/2` table, also of one that ends before the
 /// last field of version 0, as those of some old Mac fonts do. `None` when it has no such table or
@@ -109,6 +111,35 @@ impl FontFace {
             },
         }
     }
+
+    /// The font file to take a subset of the face from, and the face's index in it: the face's own
+    /// file ([`Self::file_data`]), or a copy of the face alone when its `post` table is damaged: cut
+    /// inside its header, or of version 2 without a name index for every glyph. The subsetter can fail
+    /// on such a table. The copy has one without glyph names, which keeps the header's whole fields. `None` when the copy can't be made.
+    pub fn subset_source(&self) -> Option<(Cow<'_, [u8]>, u32)> {
+        let font = self.skrifa()?;
+        let glyphs = font.maxp().map_or(0, |m| m.num_glyphs());
+        if font.table_data(POST).is_none_or(|post| post_is_whole(post.as_bytes(), glyphs)) {
+            return Some((Cow::Borrowed(self.data()), self.index()));
+        }
+        let mut tables = tables(&font);
+        put(&mut tables, POST, Cow::Owned(nameless_post(&font)?));
+        Some((Cow::Owned(sfnt(font.table_directory.sfnt_version(), tables)?), 0))
+    }
+}
+
+/// Whether the `post` table `post` of a font with `glyphs` glyphs has every field of its header and,
+/// in version 2, a name index for every glyph.
+fn post_is_whole(post: &[u8], glyphs: u16) -> bool {
+    if post.len() < POST_LEN {
+        return false;
+    }
+    if !post.starts_with(&POST_V2) {
+        return true;
+    }
+    let Some((count, indices)) = post.get(POST_LEN..).and_then(|names| names.split_first_chunk::<2>()) else { return false };
+    let count = u16::from_be_bytes(*count);
+    count >= glyphs && indices.len() >= 2 * usize::from(count)
 }
 
 /// Every table of `font`, by tag.
@@ -179,13 +210,26 @@ fn add_post(tables: &mut Vec<([u8; 4], Cow<'_, [u8]>)>, font: &skrifa::FontRef<'
     if tables.iter().any(|(tag, data)| *tag == POST.to_be_bytes() && data.len() >= POST_LEN) {
         return;
     }
+    if let Some(data) = nameless_post(font) {
+        put(tables, POST, Cow::Owned(data));
+    }
+}
+
+/// A `post` table without glyph names for `font`, with the header fields its own table has in full.
+fn nameless_post(font: &skrifa::FontRef<'_>) -> Option<Vec<u8>> {
     // Thousandths of an em.
     let em = font.head().map_or(1000, |h| i32::from(h.units_per_em()));
     let units = |n: i32| FWord::new(i16::try_from(em * n / 1000).unwrap_or(0));
     let post = Post { version: Version16Dot16::VERSION_3_0, underline_position: units(-75), underline_thickness: units(50), ..Post::default() };
-    if let Ok(data) = dump_table(&post) {
-        put(tables, POST, Cow::Owned(data));
+    let mut out = dump_table(&post).ok()?;
+    let own = font.table_data(POST).map_or(&[][..], |t| t.as_bytes());
+    // Where each field after the version ends: a field that is cut in the middle is not kept.
+    let ends = [8, 10, 12, 16, 20, 24, 28, POST_LEN];
+    if let Some(end) = ends.into_iter().rfind(|end| *end <= own.len()) {
+        let kept = POST_V2.len()..end;
+        out.get_mut(kept.clone())?.copy_from_slice(own.get(kept)?);
     }
+    Some(out)
 }
 
 /// The tables of `font` for a copy with all its glyphs: its own, with a Unicode `cmap` in place of
@@ -228,20 +272,12 @@ fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool
         .collect();
     map.sort_unstable();
     map.dedup_by_key(|m| m.0);
-    let repaired;
-    let (source, index) = if font.table_data(POST).is_some_and(|post| post.as_bytes().len() < POST_LEN) {
-        let mut tables = tables(font);
-        add_post(&mut tables, font);
-        repaired = sfnt(font.table_directory.sfnt_version(), tables)?;
-        (repaired.as_slice(), 0)
-    } else {
-        (face.data(), face.index())
-    };
+    let (source, index) = face.subset_source()?;
     let data = if face.variations().is_empty() {
-        subsetter::subset(source, index, &remapper).ok()?
+        subsetter::subset(&source, index, &remapper).ok()?
     } else {
         let coords: Vec<(subsetter::Tag, f32)> = face.variations().iter().map(|(t, v)| (subsetter::Tag::new(t), *v)).collect();
-        subsetter::subset_with_variations(source, index, &coords, &remapper).ok()?
+        subsetter::subset_with_variations(&source, index, &coords, &remapper).ok()?
     };
     let sub = skrifa::FontRef::new(&data).ok()?;
     let cff = [b"CFF ", b"CFF2"].iter().any(|t| sub.table_data(Tag::new(t)).is_some());

@@ -2504,6 +2504,24 @@ pub fn with_fs_type(mut data: Vec<u8>, fs_type: u16) -> Option<Vec<u8>> {
     Some(data)
 }
 
+/// The font `font` with the bytes of `changes` as those tables, or without them (`None`).
+pub fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(font).ok()?;
+    let mut builder = FontBuilder::new();
+    for (tag, data) in changes {
+        if let Some(data) = data {
+            builder.add_raw(Tag::new(tag), data.as_slice());
+        }
+    }
+    for r in font.table_directory.table_records() {
+        let tag = r.tag().to_be_bytes();
+        if changes.iter().all(|(changed, _)| **changed != tag) {
+            builder.add_raw(Tag::new(&tag), font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The bundled Source Sans 3 Regular named `family`, with `cmap` in place of its own (none when
 /// `cmap` is `None`), and its other tables kept.
 fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<Vec<u8>>) -> Option<Vec<u8>> {

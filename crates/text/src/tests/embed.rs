@@ -112,21 +112,9 @@ fn cmaps_map_runs_and_characters_beyond_the_basic_plane() {
     assert!(embed::cmap(&[]).is_none());
 }
 
-/// `font` with each table of `changes` replaced by its bytes, or left out (`None`).
+/// `font` with the tables `changes` ([`crate::test_fonts::with_tables`]).
 fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Vec<u8> {
-    let f = skrifa::FontRef::new(font).unwrap();
-    let mut builder = write_fonts::FontBuilder::new();
-    for r in f.table_directory.table_records() {
-        let tag = r.tag().to_be_bytes();
-        let data = match changes.iter().find(|(changed, _)| **changed == tag) {
-            Some((_, data)) => data.clone(),
-            None => f.table_data(r.tag()).map(|d| d.as_bytes().to_vec()),
-        };
-        if let Some(data) = data {
-            builder.add_raw(write_fonts::types::Tag::new(&tag), data);
-        }
-    }
-    builder.build()
+    crate::test_fonts::with_tables(font, changes).unwrap()
 }
 
 /// The table `tag` of `font`.
@@ -168,6 +156,70 @@ fn a_named_instance_with_a_short_post_table_can_be_embedded() {
     let embedded = bold.embed(&['l']).unwrap();
     assert!(embedded.subset);
     assert!(skrifa::FontRef::new(&embedded.data).unwrap().post().is_ok());
+}
+
+/// A subset is taken from the font's own file when the subsetter reads its `post` table. A table
+/// with a cut header or name index list is replaced by one of version 3 that keeps its header fields.
+#[test]
+fn a_damaged_post_table_is_replaced_before_subsetting() {
+    let licensed = licensed_font("Postcut Sans3", 0);
+    // Version 2, an italic angle of -12 degrees and an underline at -100 units, 50 thick.
+    let mut header = vec![0; 32];
+    header[..12].copy_from_slice(&[0, 2, 0, 0, 0xFF, 0xF4, 0, 0, 0xFF, 0x9C, 0, 50]);
+    let nameless = [&[0, 3, 0, 0], &header[4..]].concat();
+    let list = |count: u16, indices: usize| [&header[..], &count.to_be_bytes(), &vec![0; 2 * indices]].concat();
+    let glyphs = skrifa::FontRef::new(&licensed).unwrap().maxp().unwrap().num_glyphs();
+    let whole = usize::from(glyphs);
+    for (what, post, damaged) in [
+        ("a whole list", list(glyphs, whole), false),
+        ("no names", nameless.clone(), false),
+        ("a cut header", header[..12].to_vec(), true),
+        ("no list", header.clone(), true),
+        ("a list that ends early", list(glyphs, whole - 1), true),
+        ("a list for fewer glyphs", list(glyphs - 1, whole - 1), true),
+    ] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(with_tables(&licensed, &[(b"post", Some(post.clone()))])), 1, "{what}");
+        let face = db.face("Postcut Sans3", "Regular").unwrap();
+        let (source, index) = face.subset_source().unwrap();
+        assert_eq!((source.as_ref() == face.file_data(), index), (!damaged, 0), "{what}");
+        assert_eq!(table_of(&source, b"post"), if damaged { nameless.clone() } else { post }, "{what}");
+        assert!(face.embed(&['H']).unwrap().subset, "{what}");
+    }
+}
+
+/// The copy of a font collection's face with a damaged `post` table is of that face alone.
+#[test]
+fn a_damaged_post_table_in_a_collection_is_replaced_in_its_own_face() {
+    let second = with_tables(&licensed_font("Posttwo Sans3", 0), &[(b"post", Some(vec![0, 3]))]);
+    let db = FontDb::with_font_dirs(vec![]);
+    let faces = [licensed_font("Postone Sans3", 0), second.clone(), licensed_font("Postthr Sans3", 0)];
+    assert_eq!(db.add_font(super::sysfonts::collection(&faces)), 3);
+    let face = db.face("Posttwo Sans3", "Regular").unwrap();
+    assert_eq!(face.face_index(), 1);
+    let (source, index) = face.subset_source().unwrap();
+    assert_eq!(index, 0);
+    assert_eq!(table_of(&source, b"name"), table_of(&second, b"name"));
+    assert_eq!(table_of(&source, b"post").len(), 32);
+    // A face whose table is whole is read from the collection.
+    let third = db.face("Postthr Sans3", "Regular").unwrap();
+    let (source, index) = third.subset_source().unwrap();
+    assert_eq!((source.as_ref() == third.file_data(), index), (true, 2));
+}
+
+/// A header field of a `post` table that is cut in the middle is not kept, and those before it are.
+#[test]
+fn a_cut_post_header_keeps_its_complete_fields() {
+    let bytes = [0, 3, 0, 0, 0xFF, 0xF4, 0x80, 0, 0xFF, 0x9C, 0, 50];
+    for (len, angle, underline) in [(6, 0.0, -75), (9, -11.5, -75), (11, -11.5, -100)] {
+        let font = with_tables(&licensed_font("Posthdr Sans3", 0), &[(b"post", Some(bytes[..len].to_vec()))]);
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(font), 1);
+        let (source, _) = db.face("Posthdr Sans3", "Regular").unwrap().subset_source().map(|(s, i)| (s.into_owned(), i)).unwrap();
+        let post = skrifa::FontRef::new(&source).unwrap().post().unwrap();
+        let got = (post.italic_angle().to_f64(), post.underline_position().to_i16(), post.underline_thickness().to_i16());
+        assert_eq!(got, (angle, underline, 50), "{len} bytes");
+    }
 }
 
 /// The 68-byte `OS/2` table of old Mac fonts keeps its fields and gets the ones it lacks.
