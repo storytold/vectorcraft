@@ -1130,6 +1130,10 @@ pub struct UiState {
     /// swatches) or "" (none) (`ui.colorGuideLimit`).
     #[serde(default)]
     pub color_guide_limit: String,
+    /// Color Guide panel: Show None, Black and White in its panel menu, which draws the three
+    /// swatches beside the harmony rule (`colorGuide.plain_colors`).
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub color_guide_plain_colors: bool,
     /// Color Guide panel: the base color, set by a color chosen in the Color panel, the Swatches
     /// panel or the Color Picker and by the panel's base chip (none: the current color). Not
     /// saved.
@@ -1971,6 +1975,7 @@ impl Default for UiState {
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
+            color_guide_plain_colors: true,
             color_guide_base: None,
             color_guide_spot: None,
             align_to: Default::default(),
