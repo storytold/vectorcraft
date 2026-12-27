@@ -81,6 +81,9 @@ pub struct LoadOptions {
     /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
     /// found from its folder.
     pub path: Option<String>,
+    /// Keeps the external references that a DXF or DWG drawing's read finds, for a later read with the
+    /// same value.
+    pub xrefs: Option<super::dxfimport::KeptXrefs>,
 }
 
 impl Default for LoadOptions {
@@ -109,6 +112,7 @@ impl Default for LoadOptions {
             link_pages: false,
             load_document_fonts: false,
             path: None,
+            xrefs: None,
         }
     }
 }
@@ -228,6 +232,7 @@ impl LoadOptions {
             link_pages,
             load_document_fonts,
             path: None,
+            xrefs: None,
         })
     }
 

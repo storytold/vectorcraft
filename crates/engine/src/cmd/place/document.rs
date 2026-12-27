@@ -389,6 +389,22 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// The file that `p`, a placed document read earlier, shows, with its content `blob`, to show again
+    /// in a document of `color_mode`. Its key tells the PSD spot settings it was read with already.
+    pub(crate) fn shown_by(p: &PlacedDocument, blob: ImageBlob, color_mode: ColorMode) -> Self {
+        Self {
+            blob,
+            key: p.key.clone(),
+            page_box: p.page_box,
+            frame: Rect::new(0.0, 0.0, p.width, p.height),
+            warnings: vec![],
+            color_mode,
+            spot_psd_settings: None,
+            spot_psd_profile_ids: (None, None),
+            editing_data: false,
+        }
+    }
+
     /// Whether reading the file with the color settings `active` gives its PSD spot channels the
     /// same process equivalents.
     fn same_spot_settings(&self, active: &cms::Cms) -> bool {
