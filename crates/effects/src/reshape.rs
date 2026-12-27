@@ -5877,6 +5877,12 @@ fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx:
 /// ([`crate::staged`]). `None` for any other object, for one in perspective or drawn through other art
 /// ([`places_no_image`]), when its art is empty, and for an instance when `doc` does not have its symbol.
 pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize]) -> Option<Vec<Affine>> {
+    art_stage_maps_within(doc, stage, n, at, usize::MAX)
+}
+
+/// [`art_stage_maps`], or `None` when it would give more than `most` maps
+/// ([`crate::raster::stage_maps_within`]).
+pub(crate) fn art_stage_maps_within(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize], most: usize) -> Option<Vec<Affine>> {
     if !places_art_images(stage) || stage.projection().is_some() || places_no_image(stage) {
         return None;
     }
@@ -5887,7 +5893,7 @@ pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usiz
         }
         _ => None,
     };
-    crate::stage_maps(n, at, &|fx| measured_art(doc, stage, shown.as_ref(), fx))
+    crate::raster::stage_maps_within(n, at, &|fx| measured_art(doc, stage, shown.as_ref(), fx), most)
 }
 
 /// The group that draws `n`, a path, compound path, type, image or symbol instance, with images that
