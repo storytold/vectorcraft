@@ -7,7 +7,7 @@ use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
     closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    matching, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -87,7 +87,7 @@ pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let equals = let_pattern_end(m, at + "let".len());
     let pattern = m.get(at + "let".len()..equals).filter(|_| m.get(equals) == Some(&b'='))?.trim_ascii();
     let pattern = pattern.strip_prefix(b"mut ").unwrap_or(pattern).trim_ascii_start();
-    let name = pattern.iter().take_while(|&&c| is_ident(c)).count();
+    let name = pattern.iter().take_while(|&&c| name_byte(c)).count();
     let rest = pattern[name..].trim_ascii_start();
     let typed = rest.first() == Some(&b':') && rest.get(1) != Some(&b':');
     (name > 0 && (rest.is_empty() || typed))

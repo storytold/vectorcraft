@@ -19,7 +19,7 @@
 
 use super::flow::{Callable, Source, Span, arguments, binding, callables, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_ws, stringify_args, words};
+use super::{File, Hit, Rule, blank, calls_at, contains, enclosing_open, matching, name_byte, norm, skip_ws, stringify_args, words};
 
 /// The types whose `new` keeps the bytes it gets.
 const KEEPERS: &[&str] = &["Arc", "DialogFile"];
@@ -31,7 +31,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !has_copy || !has_bytes {
         return vec![];
     }
-    let Some(m) = shipped(file, module_cfgs) else { return vec![] };
+    let Some(mut m) = shipped(file, module_cfgs) else { return vec![] };
+    // `r#bytes` is the same name as `bytes`. Spaces in place of the `r#` keep every offset.
+    for at in words(&m, b"r", 0, m.len()) {
+        if m[at + 1..].starts_with(b"#") && m.get(at + 2).is_some_and(|&c| name_byte(c)) {
+            blank(&mut m, at, at + 2);
+        }
+    }
     let texts = stringify_args(&m, 0, m.len());
     let runs = |at: usize| !texts.iter().any(|&(open, close)| open < at && at < close);
     let copies: Vec<_> = calls_at(&m, 0, m.len())
@@ -104,15 +110,14 @@ fn is_bytes_field(place: &str) -> bool {
     let mut depth = 0i32;
     let is_place = place.bytes().all(|c| {
         depth += i32::from(c == b'[') - i32::from(c == b']');
-        depth > 0 || matches!(c, b']' | b'.' | b'#') || is_ident(c) || c >= 0x80
+        depth > 0 || matches!(c, b']' | b'.') || name_byte(c)
     });
     is_place && !place.starts_with('.') && place.ends_with(".bytes")
 }
 
-/// Whether the text is one name, which can be raw (`r#type`) or have letters outside ASCII.
+/// Whether the text is one name, which can have letters outside ASCII.
 fn is_name(text: &str) -> bool {
-    let bare = text.strip_prefix("r#").unwrap_or(text);
-    !bare.is_empty() && bare.bytes().all(|c| is_ident(c) || c >= 0x80)
+    !text.is_empty() && text.bytes().all(name_byte)
 }
 
 /// The place whose bytes the value borrows whole: `blob.bytes` in `blob.bytes.as_slice()` and `blob.bytes[..]`.
@@ -132,7 +137,7 @@ fn keeper(m: &[u8], at: usize) -> Option<&'static str> {
         })?;
         head = head[..open].trim_ascii_end().strip_suffix(b"::")?.trim_ascii_end();
     }
-    let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let name = head.iter().rev().take_while(|&&c| name_byte(c)).count();
     KEEPERS.iter().copied().find(|keeper| keeper.as_bytes() == &head[head.len() - name..])
 }
 
@@ -172,17 +177,22 @@ fn takes_bytes(m: &[u8], name: &str, of: &Callable) -> bool {
         let open = enclosing_open(m, at);
         if of.scope.is_some() { open == around } else { open.is_some_and(|open| enclosing_open(m, open) == around) }
     };
-    let param = words(m, name.as_bytes(), from, to).into_iter().find(|&at| m[..at].last() != Some(&b'\'') && own(at));
+    // The name with a type after it. A lifetime and a module in the type of another parameter
+    // (`bytes::Header`) can have the same name.
+    let typed = |at: &usize| {
+        let colon = skip_ws(m, at + name.len());
+        m[..*at].last() != Some(&b'\'') && m.get(colon) == Some(&b':') && m.get(colon + 1) != Some(&b':')
+    };
+    let param = words(m, name.as_bytes(), from, to).into_iter().find(|at| typed(at) && own(*at));
     param.is_some_and(|at| {
         let advances = m[from..at].trim_ascii_end().ends_with(b"mut");
-        let colon = skip_ws(m, at + name.len());
-        let borrow = skip_ws(m, colon + 1);
-        if advances || m.get(colon) != Some(&b':') || m.get(borrow) != Some(&b'&') {
+        let borrow = skip_ws(m, skip_ws(m, at + name.len()) + 1);
+        if advances || m.get(borrow) != Some(&b'&') {
             return false;
         }
         let mut open = skip_ws(m, borrow + 1);
         if m.get(open) == Some(&b'\'') {
-            let lifetime = m[open + 1..].iter().take_while(|&&c| is_ident(c)).count();
+            let lifetime = m[open + 1..].iter().take_while(|&&c| name_byte(c)).count();
             open = skip_ws(m, open + 1 + lifetime);
         }
         m.get(open) == Some(&b'[') && matching(m, open).is_some_and(|close| norm(&m[open..=close]) == "[u8]")
@@ -210,6 +220,8 @@ mod tests {
             PLAIN,
             "fn open<'a>(name: &str, file: &'a [u8]) -> Kept {\n    Kept { file: std::sync::Arc::new(file.to_owned()) }\n}\n",
             "fn open<'bytes>(tag: &'bytes str, bytes: &'bytes [u8]) {\n    Arc::new(bytes.to_vec());\n}\n",
+            "fn open<'é>(app: &mut App<'é>, bytes: &'é [u8]) {\n    app.file = Arc::new(bytes.to_vec());\n}\n",
+            "fn read(_: bytes::Header, r#bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(r#bytes.to_vec())\n}\n",
             "fn ask(\n    bytes: &[u8]) {\n    show(DialogFile::new(bytes.to_vec()));\n}\n",
             "impl Page {\n    fn read(&self, bytes: &[u8]) {\n        self.keep(Arc::new(Vec::from(bytes)));\n    }\n}\n",
             "fn read<R: Into<Kept>>(\n    bytes: &[u8]) {\n    keep(Arc::new(Vec::from(\n        bytes,\n    )));\n}\n",
@@ -217,6 +229,7 @@ mod tests {
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n\n    Arc::<Vec<u8>>::new(bytes.to_vec())\n}\n",
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(\n        bytes.to_vec(),\n    )\n}\n",
             "fn read(r#type: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(r#type.to_vec())\n}\n",
+            "fn read(r#bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(bytes.to_vec())\n}\n",
             "fn read(größe: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(Vec::from(größe))\n}\n",
         ] {
             let found = lines(src);
@@ -273,6 +286,14 @@ mod tests {
             let what = if line == 3 { "`bytes`, which borrows `blob.bytes`" } else { "`blob.bytes`, which stays in memory as well" };
             assert!(found[0].note.ends_with(&format!("a copy of all of {what}")), "{}", found[0].note);
         }
+        // The local that borrows the field has a raw name or one with letters outside ASCII.
+        for name in ["r#type", "größe"] {
+            for pattern in [name.to_owned(), format!("{name}: &'é [u8]")] {
+                let src =
+                    format!("fn embed(blob: &ImageBlob) -> Data {{\n    let {pattern} = blob.bytes.as_slice();\n    {name}.to_vec().into()\n}}\n");
+                assert_eq!(lines(&src), [3], "{src}");
+            }
+        }
         // A change to the line of the `to_vec` changes the copy.
         let chain = "fn embed(blob: &ImageBlob) {\n    keep(Arc::new(\n        blob.bytes\n            .to_vec(),\n    ))\n}\n";
         let found = hits_in("crates/x/src/open.rs", chain);
@@ -326,11 +347,13 @@ mod tests {
             "fn read(bytes: &[u8]) {\n    if let Some(bytes) = icon(bytes) {\n        keep(Arc::new(bytes.to_vec()));\n    }\n}\n",
             "impl Bytes<'_> {\n    fn shared(self, bytes: &[u8]) -> Arc<Vec<u8>> {\n        match self {\n            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),\n        }\n    }\n}\n",
             "fn read(r#type: &[u8]) {\n    let r#type = unpacked(r#type);\n    keep(Arc::new(r#type.to_vec()));\n}\n",
+            "fn read(r#bytes: &[u8]) -> Arc<Vec<u8>> {\n    let bytes = &r#bytes[4..];\n    Arc::new(r#bytes.to_vec())\n}\n",
             // The text of a call, which copies nothing.
             "fn describe(bytes: &[u8]) -> &'static str {\n    stringify!(Arc::new(bytes.to_vec()))\n}\n",
             // Not shared, and more than the bytes.
             "fn read(bytes: &[u8]) {\n    keep(Box::new(bytes.to_vec()));\n}\n",
             "fn read(bytes: &[u8]) {\n    keep(Arc::new(parsed(bytes)));\n}\n",
+            "fn read(bytes: &[u8]) {\n    keep(ÉArc::new(bytes.to_vec()));\n}\n",
             // The parameter of `new` can have another type.
             "fn read(bytes: &[u8]) -> Arc<Header> {\n    Arc::new(bytes.into())\n}\n",
             "fn read(bytes: &[u8]) -> Arc<[u8]> {\n    Arc::from(bytes)\n}\n",

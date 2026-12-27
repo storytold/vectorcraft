@@ -872,7 +872,7 @@ fn route_gate_changed(
 /// `base` is read under `base_ctx`. A loop is known by the line of its hit, which the diff follows to the
 /// base, so a module that gets another name keeps its loops, and an equal loop elsewhere in the file does
 /// not stand in for one. A copied file is also known by its note, which names what is copied, since a line
-/// can copy two of them.
+/// can copy two of them, and each one at the base stands for one now: two parameters can have one name.
 fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::CopiedFile);
     if !hits.iter().any(slow) {
@@ -881,9 +881,17 @@ fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx)
     // With the blank lines at its start, which the lines of the diff count.
     let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
     let key = |h: &Hit, line: usize| (h.rule, line, if h.rule == Rule::CopiedFile { h.note.clone() } else { String::new() });
-    let known: HashSet<_> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| key(h, h.line)).collect();
+    let mut known: HashMap<_, usize> = HashMap::new();
+    for h in lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)) {
+        *known.entry(key(h, h.line)).or_default() += 1;
+    }
     let diff = line_diff(root, base, &format!(":(literal){path}"))?;
-    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&key(h, line)));
+    let mut is_known = |h: &Hit| {
+        let Some(line) = base_line(&diff, h.line) else { return false };
+        let Some(left) = known.get_mut(&key(h, line)).filter(|left| **left > 0) else { return false };
+        *left -= usize::from(h.rule == Rule::CopiedFile);
+        true
+    };
     Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
 }
 
@@ -1008,9 +1016,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
+        let mut slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
+            // Two copies on one line can be equal hits, of which one is new.
+            let mut is_slow = || slow.iter().position(|h| *h == hit).map(|at| slow.swap_remove(at)).is_some();
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || is_slow() {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -22253,6 +22263,21 @@ mod tests {
         let new = newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap();
         let notes: Vec<_> = new.iter().map(|h| h.note.as_str()).collect();
         assert_eq!(notes, ["`Arc::new` gets a copy of all of `b`, which the caller still holds"]);
+        // Line 4 copies two parameters with one name: that of the closure on line 3 and that of the function.
+        let same = "fn keep(bytes: &[u8]) {\n    let own = |\n        bytes: &[u8]\n    | Arc::new(bytes.to_vec()); keep_both(own, Arc::new(bytes.to_vec()));\n}\n";
+        let hits = lint_file(path, same, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 4), (Rule::CopiedFile, 4)]);
+        for (base, count, case) in [
+            (same.to_owned(), 0, "both copies were there"),
+            (same.replace("        bytes: &[u8]", "        bytes: &Page"), 1, "the parameter of the closure had another type"),
+            (same.replace("&[u8]", "&Page"), 2, "both parameters had another type"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), same).unwrap();
+            assert_eq!(newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap().len(), count, "{case}");
+        }
     }
 
     #[test]
