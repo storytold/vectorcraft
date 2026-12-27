@@ -237,13 +237,14 @@ pub(super) fn source_breaks(
     let mut sim = pen.clone();
     sim.keep_lines(true);
     let mut placed = true;
-    let found: Vec<(usize, bool)> = match lines.within(pr.start, pr.end) {
-        Some(found) => found.collect(),
+    let within = lines.within(pr.start, pr.end);
+    let one = match &within {
+        Some(_) => None,
         // A paragraph of one line has no break, but where the line goes depends on the frame's shape.
-        None if !constant_width(pen.regions) && lines.one_line(pr.start, pr.end) => vec![(pr.end, false)],
+        None if !constant_width(pen.regions) && lines.one_line(pr.start, pr.end) => Some((pr.end, false)),
         None => return None,
     };
-    for (byte, hyphenated) in found {
+    for (byte, hyphenated) in within.into_iter().flatten().chain(one) {
         let from = out.last().map_or(0, |&(end, _)| end);
         let end = marker + sg.get(marker..)?.partition_point(|g| g.byte < byte);
         if end <= from || sg.get(end).map_or(pr.end, |g| g.byte) != byte {
