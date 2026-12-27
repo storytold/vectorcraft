@@ -319,6 +319,26 @@ fn type_in_the_legacy_format_is_the_layers_own_and_the_page_has_text() {
     assert!(r.warnings.iter().any(|w| w.starts_with("1 text objects of the page are outlines on the layers")), "{:?}", r.warnings);
 }
 
+/// Type that the page only measures in a CMap read by a stand-in gives its own note, unless the
+/// layers have type read that way: their warning is then the only one.
+#[test]
+fn a_page_that_measures_what_the_layers_show_in_a_stand_in_cmap_warns_once() {
+    use crate::import::text::{NEAR_CMAP, UNSHOWN_CMAP};
+    let page = format!(
+        "{}\n0 0 0 1 setcmykcolor /X /78-RKSJ-H [/Ryumin-Light] composefont 12 scalefont setfont <93fa> stringwidth pop pop\n\
+         /Y /90ms-RKSJ-H [/Ryumin-Light] composefont 12 scalefont setfont 10 50 moveto <93fa> show",
+        page_square(10, 10)
+    );
+    for (cmap, note) in [("78-RKSJ-H", NEAR_CMAP), ("90ms-RKSJ-H", UNSHOWN_CMAP)] {
+        let words = legacy_text(10, 50, "\\223\\372").replace("/_Helvetica", &format!("/_Ryumin-Light-{cmap}"));
+        let art = native(&(layer("Art", true, &square(10, 10)) + &layer("Words", true, &words)));
+        let r = crate::import_trusting(&eps(&page, &art), true, true).unwrap();
+        assert_eq!(names(&r.document), ["Art", "Words"], "{cmap}: {:?}", r.warnings);
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| [NEAR_CMAP, UNSHOWN_CMAP].contains(&w.as_str())).collect();
+        assert_eq!(notes, [note], "{cmap}: {:?}", r.warnings);
+    }
+}
+
 /// The warning about fonts that aren't available names the fonts of the type the document keeps,
 /// wherever it came from: type the editing copy sets in a font that isn't available is named
 /// though the page sets it in one that is, and type only the page sets in such a font is not. A

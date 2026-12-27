@@ -91,6 +91,72 @@ fn a_file_the_import_read_whole_is_written_over_as_before() {
     std::fs::remove_dir_all(d).ok();
 }
 
+/// What opening `file`, named `name` in a folder of its own, and exporting it over itself in its own
+/// format gives: the error, or `None` when the file was written over.
+fn error_over_itself(folder: &str, name: &str, file: &str) -> Option<String> {
+    let d = dir(folder);
+    let src = d.join(name);
+    std::fs::write(&src, file).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    let format = name.rsplit('.').next().unwrap();
+    let error = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": format })).err().map(|e| e.to_string());
+    let unchanged = std::fs::read(&src).unwrap() == file.as_bytes();
+    assert_eq!(unchanged, error.is_some(), "{name}: {error:?}");
+    std::fs::remove_dir_all(d).ok();
+    error
+}
+
+/// Type in a CMap that VectorCraft reads with the nearest one it has (`78-RKSJ-H`) may be other
+/// characters in the document, so writing over its EPS file asks. Type the file only measures is not
+/// in the document, and `90ms-RKSJ-H` and `GB-H` give the file's own characters.
+#[test]
+fn an_eps_file_whose_type_was_read_with_a_stand_in_cmap_is_not_written_over_unasked() {
+    let eps = |cmap: &str, uses: &str| {
+        format!(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 5 5 rectfill\n\
+             /X /{cmap} [/Ryumin-Light] composefont 20 scalefont setfont 10 20 moveto\n{uses}\nshowpage\n%%EOF\n"
+        )
+    };
+    for (i, (cmap, uses, asks)) in [
+        ("78-RKSJ-H", "<93fa> show", true),
+        ("78-RKSJ-H", "<93fa> stringwidth pop pop", false),
+        ("90ms-RKSJ-H", "<93fa> show", false),
+        ("GB-H", "<5650> show", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = error_over_itself(&format!("cmap-eps-{i}"), "type.eps", &eps(cmap, uses));
+        assert_eq!(error.is_some(), asks, "{cmap} {uses}: {error:?}");
+        if let Some(e) = error {
+            assert!(e.contains("may show other characters") && e.contains("acknowledgeLoss"), "{e}");
+        }
+    }
+}
+
+/// The same for point type in a legacy `.ai` file.
+#[test]
+fn a_legacy_ai_file_whose_type_was_read_with_a_stand_in_cmap_is_not_written_over_unasked() {
+    let ai = |cmap: &str, chars: &str| {
+        format!(
+            "%!PS-Adobe-3.0\n%%Creator: test\n%AI5_FileFormat 3.0\n%AI3_Cropmarks: 0 0 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n\
+             %%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n0 A\n0 Xw\n\
+             0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n0 0 0 1 k\n/_Test-W3-{cmap} 12 Tf\n({chars}) Tx\nTO\n\
+             LB\n%AI5_EndLayer--\n%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n"
+        )
+    };
+    for (i, (cmap, chars, asks)) in
+        [("78-RKSJ-H", "\\223\\372", true), ("90ms-RKSJ-H", "\\223\\372", false), ("GB-H", "VP", false)].into_iter().enumerate()
+    {
+        let error = error_over_itself(&format!("cmap-ai-{i}"), "type.ai", &ai(cmap, chars));
+        assert_eq!(error.is_some(), asks, "{cmap}: {error:?}");
+        if let Some(e) = error {
+            assert!(e.contains("may show other characters") && e.contains("acknowledgeLoss"), "{e}");
+        }
+    }
+}
+
 #[test]
 fn the_other_ways_of_writing_a_file_ask_too() {
     let d = dir("c");
