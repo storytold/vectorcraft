@@ -73,7 +73,7 @@ impl Exporter<'_> {
         let own = n.appearance.items.iter().any(|i| self.item_shows(i));
         let characters = art.painted_box(|run| {
             own || art.text.runs.get(run).is_none_or(|r| {
-                let stroke = || Some(r.style.stroke_layer()).filter(|_| r.style.has_stroke());
+                let stroke = || r.style.has_stroke().then(|| r.style.stroke_layer());
                 self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
             })
         });
