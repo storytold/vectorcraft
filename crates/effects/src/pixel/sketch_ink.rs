@@ -156,9 +156,13 @@ pub(super) fn stamp(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, 
     }
     let Some(place) = Place::new(space, w, h) else { return };
     let cover = Field { v: px.iter().map(|p| f32::from(p[3]) / 255.0).collect(), w, h };
+    let opaque = px.iter().all(|p| p[3] == 255);
     // Softens `f`, whose values are multiplied by the coverage. What is not covered doesn't count.
     let soften = |f: Field, sigma: f64| {
         let mut f = f.blur(sigma / place.px);
+        if opaque {
+            return f;
+        }
         for (v, a) in f.v.iter_mut().zip(cover.clone().blur(sigma / place.px).v) {
             *v = if a > 1e-4 { (*v / a).clamp(0.0, 1.0) } else { 1.0 };
         }
@@ -181,7 +185,7 @@ pub(super) fn stamp(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, 
     /// The share of paper at which ink and paper meet.
     const MEET: f64 = 0.655;
     // An edge about a pixel wide, whatever the softening.
-    let sharp = 8.2 * soft / place.px.min(1.0);
+    let sharp = 8.2 * soft / place.px.clamp(1e-6, 1.0);
     place.each(px, |x, y, p| {
         if p[3] > 0 {
             paint(p, 0.5 + sharp * (paper.get(x as isize, y as isize) - MEET));

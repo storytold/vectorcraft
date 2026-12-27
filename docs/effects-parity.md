@@ -237,7 +237,8 @@ Effect › Sketch › Chalk & Charcoal, Graphic Pen, Reticulation and Water Pape
 light areas in strokes of white chalk that rise to the right and the dark areas in strokes of black
 charcoal that fall to the right, on mid-gray paper. Graphic Pen fills the dark areas with black ink, leaves
 the light ones white and breaks the midtones into fine lines. Reticulation breaks the shadows into dark
-clumps between darker cracks and leaves light areas lightly speckled; an object of nearly even tones stays dark.
+clumps between darker cracks and leaves light areas lightly speckled; an object of nearly even dark or
+middle tones stays dark.
 Water Paper blends the object's colors into each other, and the white of what it leaves open within its bounds
 into them, and lets the dark ones creep along horizontal and vertical fibers. Sizes are in document
 points at any Document Raster Effects resolution. The filters are original visual approximations guided by

@@ -738,7 +738,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.reticulation",
             "Reticulation…",
             SKETCH,
-            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the gray grain of wrinkled film: the shadows are dark clumps between darker cracks and the highlights are light with a sparse grain, keeping its coverage. An object of nearly even tones stays dark all over. Original visual approximation; chosen VectorCraft defaults.",
+            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the gray grain of wrinkled film: the shadows are dark clumps between darker cracks and the highlights are light with a sparse grain, keeping its coverage. An object of nearly even dark or middle tones stays dark all over. Original visual approximation; chosen VectorCraft defaults.",
             json!({"density": 12.0, "foregroundLevel": 40.0, "backgroundLevel": 5.0}),
         ),
         r(

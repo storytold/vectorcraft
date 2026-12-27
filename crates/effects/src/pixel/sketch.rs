@@ -221,7 +221,7 @@ pub(super) fn chalk_carry() -> f64 {
 /// `field` moved by the share `by` towards the least (or, for `most`, the greatest) of the values
 /// a point above, below and to each side of a pixel and its own.
 fn spread_tones(field: &Field, place: &Place, by: f64, most: bool) -> Field {
-    let step = (CHALK_SPREAD * finest(place) / place.px).round().max(1.0) as isize;
+    let step = (CHALK_SPREAD * finest(place) / place.px).round().min(field.w.max(field.h) as f64).max(1.0) as isize;
     let at = |i: usize| {
         let (x, y) = ((i % field.w) as isize, (i / field.w) as isize);
         let around = [field.get(x - step, y), field.get(x + step, y), field.get(x, y - step), field.get(x, y + step)];
