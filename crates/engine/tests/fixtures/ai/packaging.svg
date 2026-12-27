@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180pt" height="120pt" viewBox="0 0 180 120">
+  <g id="Artwork" data-vc-layer="true">
+    <path d="M20 22H160V98H20Z" fill="#f1dbb6"/>
+    <g id="Front-panel" data-name="Front panel">
+      <g id="Label">
+        <path d="M42 44L50 35L58 44L50 53Z" fill="#24796d"/>
+        <text x="66" y="49" font-family="Source Sans 3" font-size="16" fill="#213549">Mint tea</text>
+      </g>
+      <path d="M42 62H132" fill="none" stroke="#24796d"/>
+    </g>
+  </g>
+  <g id="Dieline" data-vc-layer="true">
+    <path d="M18 20H162V100H18Z" fill="none" stroke="#d13b7b"/>
+  </g>
+</svg>
