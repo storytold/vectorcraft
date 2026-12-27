@@ -226,6 +226,39 @@ fn options_of_selected_object_change_one_path_and_leave_the_brush() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// Options of Selected Object keeps the scale a path has of its own for its Art brush, as the native
+/// file does, and doesn't set it. Reset clears it.
+#[test]
+fn options_of_selected_object_keep_a_paths_own_art_scale() {
+    let mut s = session();
+    let a = line(&mut s);
+    s.execute("brush.apply", &json!({"name": "Arrow", "ids": [a.0]})).unwrap();
+    let scale = json!({"mode": "betweenGuides", "start": 0.25, "end": 0.5});
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(a).unwrap().appearance.stroke_mut().unwrap().brush_options.insert("art_scale".into(), scale.clone());
+    let own = json!({"art_scale": scale});
+    assert_eq!(s.execute("brush.objectOptions", &json!({"ids": [a.0]})).unwrap()["options"], own);
+    // It isn't one of the fields the command sets, and a refusal changes nothing.
+    let steps = undo_steps(&s);
+    for params in [json!({"art_scale": {"mode": "stretch"}}), json!({"scale": {"mode": "stretch"}}), json!({"width": "wide"})] {
+        assert!(s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": params})).is_err(), "{params}");
+        assert_eq!((own_options(&s, a), undo_steps(&s)), (own.clone(), steps), "{params}");
+    }
+    let r = s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"width": 50}})).unwrap();
+    let both = json!({"art_scale": scale, "width": 50.0});
+    assert_eq!((&r["changed"], &r["options"]), (&json!([a.0]), &both));
+    assert_eq!((own_options(&s, a), undo_steps(&s)), (both.clone(), steps + 1));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let st = back.node(a).and_then(|n| n.appearance.stroke().cloned()).unwrap();
+    assert_eq!(Value::Object(st.brush_options), both);
+    // It stays when the brush comes to have the same scale, for when the brush changes again.
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {"scale": scale}})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"width": 60}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"art_scale": scale, "width": 60.0}));
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "reset": true})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}));
+}
+
 #[test]
 fn options_of_selected_object_null_items_keep_each_paths_own() {
     let mut s = session();

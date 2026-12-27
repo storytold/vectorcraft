@@ -908,7 +908,15 @@ struct ArtOptions {
     flip_across: bool,
     overlap: bool,
     colorization: Colorization,
+    /// The field [`ART_SCALE`].
+    art_scale: ArtScale,
 }
+
+/// The field of [`StrokeLayer::brush_options`] that holds a scale of an Art brush stroke's own, guides
+/// included ([`ArtBrush::scale`]): a path of a `.ai` file can have one that isn't its brush's. It isn't
+/// among [`BrushKind::stroke_option_keys`]: Options of Selected Object keeps it and doesn't set it. A
+/// Pattern brush's `scale` is another field, a percentage.
+pub const ART_SCALE: &str = "art_scale";
 
 /// The Pattern brush fields a stroke can set for itself.
 #[derive(Serialize, Deserialize)]
@@ -924,9 +932,9 @@ struct PatternOptions {
 }
 
 impl BrushKind {
-    /// The definition fields, by their `brush.options` names, that one stroke can set for itself
-    /// (the Brushes panel's Options of Selected Object, [`StrokeLayer::brush_options`]). A Bristle
-    /// brush has none.
+    /// The definition fields, by their `brush.options` names, that the Brushes panel's Options of
+    /// Selected Object sets for one stroke ([`StrokeLayer::brush_options`]). A Bristle brush has none.
+    /// A stroke with an Art brush can hold [`ART_SCALE`] too ([`Self::holds_stroke_option`]).
     pub fn stroke_option_keys(&self) -> &'static [&'static str] {
         match self {
             BrushKind::Calligraphic(_) => &["angle", "roundness", "size", "variation", "modes"],
@@ -948,8 +956,31 @@ impl BrushKind {
         }
     }
 
-    /// The values of [`Self::stroke_option_keys`], as a JSON object. Calligraphic modes left to the
-    /// values are a `null` `modes`, so a stroke that sets them so keeps that setting.
+    /// Does field `key` of a stroke's own settings replace this brush's value on that stroke: one of
+    /// [`Self::stroke_option_keys`], or [`ART_SCALE`] for an Art brush?
+    pub fn holds_stroke_option(&self, key: &str) -> bool {
+        self.stroke_option_keys().contains(&key) || (key == ART_SCALE && matches!(self, BrushKind::Art(_)))
+    }
+
+    /// An error when `options` has a field that isn't one of [`Self::stroke_option_keys`].
+    pub fn check_stroke_options_set(&self, options: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        let keys = self.stroke_option_keys();
+        options.keys().find(|k| !keys.contains(&k.as_str())).map_or(Ok(()), |k| Err(self.not_a_stroke_option(k)))
+    }
+
+    /// The error for field `key`, which a stroke with this brush doesn't set.
+    fn not_a_stroke_option(&self, key: &str) -> String {
+        let (label, keys) = (self.label().to_lowercase(), self.stroke_option_keys());
+        if keys.is_empty() {
+            format!("a {label} brush has no options of its own on a stroke")
+        } else {
+            format!("a {label} brush's stroke options do not include `{key}` (they are {})", keys.join(", "))
+        }
+    }
+
+    /// The values a stroke can hold for itself ([`Self::holds_stroke_option`]), as a JSON object.
+    /// Calligraphic modes left to the values are a `null` `modes`, so a stroke that sets them so keeps
+    /// that setting.
     fn option_values(&self) -> serde_json::Value {
         let v = match self {
             BrushKind::Calligraphic(c) => serde_json::to_value(c).map(|mut v| {
@@ -978,6 +1009,7 @@ impl BrushKind {
                 flip_across: a.flip_across,
                 overlap: a.overlap,
                 colorization: a.colorization,
+                art_scale: a.scale,
             }),
             BrushKind::Pattern(p) => serde_json::to_value(PatternOptions {
                 scale: p.scale,
@@ -994,8 +1026,8 @@ impl BrushKind {
         v.unwrap_or_default()
     }
 
-    /// Set the values of [`Self::stroke_option_keys`] from `v` (as [`Self::option_values`] gives
-    /// them). An error when a value is of the wrong kind.
+    /// Set the values from `v` (as [`Self::option_values`] gives them). An error when a value is of
+    /// the wrong kind.
     fn set_option_values(&mut self, v: serde_json::Value) -> Result<(), serde_json::Error> {
         match self {
             BrushKind::Calligraphic(c) => *c = serde_json::from_value(v)?,
@@ -1008,7 +1040,7 @@ impl BrushKind {
             BrushKind::Art(a) => {
                 let o: ArtOptions = serde_json::from_value(v)?;
                 (a.width, a.width_mode, a.width_max, a.flip_along, a.flip_across) = (o.width, o.width_mode, o.width_max, o.flip_along, o.flip_across);
-                (a.overlap, a.colorization) = (o.overlap, o.colorization);
+                (a.overlap, a.colorization, a.scale) = (o.overlap, o.colorization, o.art_scale);
             }
             BrushKind::Pattern(p) => {
                 let o: PatternOptions = serde_json::from_value(v)?;
@@ -1035,18 +1067,17 @@ pub fn keep_items(new: &serde_json::Value, current: &serde_json::Value) -> serde
 }
 
 impl Brush {
-    /// The brush as a stroke whose own settings are `options` draws it: each field of
-    /// [`BrushKind::stroke_option_keys`] in `options` replaces the brush's value (a `colorization`
+    /// The brush as a stroke whose own settings are `options` draws it: each field a stroke can hold
+    /// ([`BrushKind::holds_stroke_option`]) in `options` replaces the brush's value (a `colorization`
     /// object changes only the fields it gives), and the settings are kept within their ranges, as
     /// [`Brush::sanitize`] keeps them; the art stays as it is. A `null` item of an array keeps the
-    /// brush's item there ([`keep_items`]). Fields the type does not take are passed over. An error
-    /// when a value is of the wrong kind.
+    /// brush's item there ([`keep_items`]). Other fields are passed over. An error when a value is of
+    /// the wrong kind.
     pub fn with_stroke_options(&self, options: &serde_json::Map<String, serde_json::Value>) -> Result<Brush, String> {
-        let keys = self.kind.stroke_option_keys();
         let mut values = self.kind.option_values();
         let Some(o) = values.as_object_mut() else { return Ok(self.clone()) };
         for (k, v) in options {
-            if !keys.contains(&k.as_str()) {
+            if !self.kind.holds_stroke_option(k) {
                 continue;
             }
             match (o.get_mut(k).and_then(serde_json::Value::as_object_mut), v.as_object()) {
@@ -1074,7 +1105,7 @@ impl Brush {
         let mut b = self.clone();
         b.kind.set_option_values(values.clone()).map_err(|e| e.to_string())?;
         if let Some(m) = options.get("modes")
-            && keys.contains(&"modes")
+            && self.kind.holds_stroke_option("modes")
         {
             // A null item keeps the mode the brush with the other settings has: modes it leaves to
             // its values follow the stroke's values, as they are kept within their ranges. Modes
@@ -1098,29 +1129,25 @@ impl Brush {
         Ok(b)
     }
 
-    /// The stroke options of `options` that make the brush draw differently: each field of
-    /// [`BrushKind::stroke_option_keys`] whose value, after [`Self::with_stroke_options`], differs
-    /// from the brush's own, with that value (kept within its range). An error for a field the
-    /// type does not take and for a value of the wrong kind.
+    /// The stroke options of `options` that make the brush draw differently: each field a stroke can
+    /// hold ([`BrushKind::holds_stroke_option`]) whose value, after [`Self::with_stroke_options`],
+    /// differs from the brush's own, with that value (kept within its range). An error for a field
+    /// the type does not take and for a value of the wrong kind.
     pub fn stroke_options_that_differ(
         &self,
         options: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-        let keys = self.kind.stroke_option_keys();
-        if let Some(k) = options.keys().find(|k| !keys.contains(&k.as_str())) {
-            return Err(if keys.is_empty() {
-                format!("a {} brush has no options of its own on a stroke", self.kind.label().to_lowercase())
-            } else {
-                format!("a {} brush's stroke options do not include `{k}` (they are {})", self.kind.label().to_lowercase(), keys.join(", "))
-            });
+        if let Some(k) = options.keys().find(|k| !self.kind.holds_stroke_option(k)) {
+            return Err(self.kind.not_a_stroke_option(k));
         }
         let edited = self.with_stroke_options(options)?.kind.option_values();
         let own = self.kind.option_values();
+        // Only an Art brush's values have `ART_SCALE`.
+        let keys = self.kind.stroke_option_keys().iter().copied().chain([ART_SCALE]);
         Ok(keys
-            .iter()
             .filter_map(|k| {
-                let v = edited.get(*k)?;
-                (own.get(*k) != Some(v)).then(|| ((*k).to_string(), v.clone()))
+                let v = edited.get(k)?;
+                (own.get(k) != Some(v)).then(|| (k.to_string(), v.clone()))
             })
             .collect())
     }
@@ -1739,11 +1766,12 @@ pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize
     // the tolerance the path is flattened to.
     let (each, joint, subpath, tol) = match &brush.kind {
         BrushKind::Calligraphic(c) => {
-            let profile = warp::active_profile(stroke);
-            let samples = if c.uses_pen() || profile.is_some_and(|p| !p.is_even()) { calli::MAX_STEPS as usize } else { 0 };
-            // A width profile's points and its seam are sampled on both sides, and a turn either way
-            // on a closed subpath ([`warp::profile_marks`]).
-            let marks = profile.map_or(0, |p| 3 * (2 * p.points.len() + 2));
+            // A nib that changes is sampled along the path.
+            let samples = if calli::nib_varies(c, stroke) { calli::MAX_STEPS as usize } else { 0 };
+            // One that takes its size from a width profile is sampled at the profile's points too, up to
+            // two each and two at a closed path's start, with their copies a turn either way
+            // ([`warp::profile_marks`]).
+            let marks = warp::active_profile(stroke).map_or(0, |p| 6 * (p.points.len() + 1));
             // Each point, each of up to 19 directions fanned in at a corner and each sample has an
             // anchor on both sides; the caps have 15 each.
             let seed = track::seed_of(bp, &brush.name, craft_geom::Vec2::ZERO);

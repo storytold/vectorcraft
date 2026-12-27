@@ -209,7 +209,7 @@ pub(crate) use ops::LOOKS_LIMIT;
 pub(crate) use ops::array_slots;
 pub use ops::{
     ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style,
-    read_parsed_style, read_style_list,
+    read_parsed_style, read_style_list, reshapes_whole,
 };
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};

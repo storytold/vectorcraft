@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, union_opt};
-use vectorcraft_brush::{ArtScale, BrushKind};
+use vectorcraft_brush::{ART_SCALE, ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, symbol_overrides::dynamic_art};
@@ -574,8 +574,11 @@ impl Measure<'_, '_> {
         let unprepared = |c: &Node| stroked(c, &|s| s.brush.is_some() && s.brush_placement.as_ref().is_some_and(|key| !doc.prepared_placement(key)));
         let proportional = |c: &Node| {
             stroked(c, &|s| {
-                let brush = self.brushes.stroke(doc, s);
-                brush.is_some_and(|b| matches!(&b.kind, BrushKind::Art(a) if a.scale == ArtScale::Proportional))
+                let Some(brush) = self.brushes.stroke(doc, s) else { return false };
+                // A stroke can have a scale of its own.
+                let own = s.brush_options.contains_key(ART_SCALE).then(|| brush.with_stroke_options(&s.brush_options).ok()).flatten();
+                let kind = own.as_ref().map_or(&brush.kind, |b| &b.kind);
+                matches!(kind, BrushKind::Art(a) if a.scale == ArtScale::Proportional)
             })
         };
         let whole = |c: &Node| matches!(c.kind, NodeKind::PlacedDocument(_)) || effects::has_raster_effects(c);

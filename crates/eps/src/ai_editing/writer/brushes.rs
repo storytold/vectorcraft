@@ -27,6 +27,8 @@ use crate::ps;
 
 pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
 
+pub(in crate::ai_editing) const BRUSH_EFFECTS: &str = "brushed paths with Feather or Inner Glow keep their effects in their live styles, but their drawn looks omit these two; reopening the editing data in VectorCraft keeps those looks and loses the paths' brushes and live effects";
+
 /// Most brushes written (the reader's limit).
 const MAX_BRUSHES: usize = 4096;
 
@@ -163,11 +165,14 @@ pub(super) struct Brushes {
     pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
+    /// Objects whose live styles keep effects omitted from their drawn looks.
+    pub outline_effects: HashSet<NodeId>,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
     /// Whether a brush, by name, colors its art on a stroke of a paint as it is drawn once both are
-    /// read back ([`Writer::shades_as_drawn`]), by the brush's name and the paint.
+    /// read back ([`Writer::shades_as_drawn`]), by the brush's name, and the stroke's own colorization
+    /// and the paint.
     as_drawn: HashMap<(String, String), bool>,
 }
 
@@ -710,7 +715,8 @@ impl Writer<'_> {
 
     /// Does the reader read the brushed strokes of style text `text` with their brushes on them, at
     /// the strokes' settings, on object `n` of `parts` subpaths
-    /// ([`crate::import::BrushesRead::style_reads`])?
+    /// ([`crate::import::BrushesRead::style_reads`])? Settings that differ take none of the
+    /// reader's budget.
     pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize, n: &Node) -> bool {
         self.brush_set();
         let Some(parsed) = self.styles.parsed.get(text) else { return false };
@@ -727,7 +733,7 @@ impl Writer<'_> {
             .filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
             .filter(|s| s.brush.is_some() && !s.paint.is_none())
             .collect();
-        read.style_reads(parsed, parts, n).is_some_and(|own| {
+        let reads = read.style_reads(parsed, parts, n, |own| {
             // A style lists the top stroke first, and the reader its strokes from the bottom up.
             own.len() == strokes.len()
                 && own.iter().zip(&strokes).all(|(own, st)| {
@@ -740,29 +746,37 @@ impl Writer<'_> {
                         _ => false,
                     }
                 })
-        })
+        });
+        if reads == Some(true) {
+            self.brush_set.outline_effects.insert(n.id);
+        }
+        reads.is_some()
     }
 
     /// Do the live brushes on the strokes of `n` color their art, once the file is read back, as they
-    /// are drawn in the document ([`ArtColors::shades_kept`])? Worked out once for each brush and paint,
-    /// while there are at most [`MAX_AS_DRAWN`] of them. A path that is one point shows none of a brush's art.
+    /// are drawn in the document ([`ArtColors::shades_kept`]), by the stroke's own colorization where it
+    /// has one? Worked out once for each brush, colorization and paint, while there are at most
+    /// [`MAX_AS_DRAWN`] of them. A path that is one point shows none of a brush's art.
     pub(super) fn shades_as_drawn(&mut self, n: &Node) -> bool {
         if self.doc.color_mode != ColorMode::Cmyk || is_point(n) {
             return true;
         }
         self.brush_set();
         super::visible_items(n).into_iter().all(|i| {
-            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), paint, brush_options, .. }) = i else { return true };
-            // The stroke can have a colorization of its own.
-            let key = (name.clone(), format!("{paint:?} {brush_options:?}"));
+            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), brush_options, paint, .. }) = i else { return true };
+            let own = brush_options.get("colorization");
+            let key = (name.clone(), format!("{own:?} {paint:?}"));
             if let Some(&kept) = self.brush_set.as_drawn.get(&key) {
                 return kept;
             }
-            let kept = self.live_brush(name).is_none_or(|b| match (b.brush.with_stroke_options(brush_options).map(|b| b.kind), &b.art) {
-                (Ok(BrushKind::Art(a)), Some(art)) => {
-                    b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, a.colorization, paint)
-                }
-                _ => true,
+            let kept = self.live_brush(name).is_none_or(|b| {
+                let (BrushKind::Art(a), Some(art)) = (&b.brush.kind, &b.art) else { return true };
+                let stroked = own.and_then(|_| b.brush.with_stroke_options(brush_options).ok());
+                let mode = match stroked.as_ref().map(|b| &b.kind) {
+                    Some(BrushKind::Art(own)) => own.colorization,
+                    _ => a.colorization,
+                };
+                b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, mode, paint)
             });
             if self.brush_set.as_drawn.len() >= MAX_AS_DRAWN {
                 self.brush_set.as_drawn.clear();
