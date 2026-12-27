@@ -7,7 +7,7 @@ use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AreaFit, Node, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{Appearance, AreaFit, Node, NodeKind, TextObject};
 
 use super::super::super::{CommandSpec, bad, cmd, has_doc};
 use crate::{Result, Session};
@@ -135,7 +135,7 @@ fn legend(s: &mut Session, p: &Value) -> Result<Value> {
             // name or value line stays on its chip.
             let mut t = TextObject::point(Point::new(x + pad, y + pad), &text, label_style);
             let inner = (size - 2.0 * pad).max(1.0);
-            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, inner, inner)) };
+            t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, inner, inner)));
             t.area.fit = AreaFit::ShrinkText { min_percent: AreaFit::MIN_PERCENT };
             t.para = super::super::super::create::new_type_para();
             t.system_layout = system_layout;

@@ -1118,6 +1118,40 @@ fn a_round_frame_keeps_the_files_lines_from_its_top() {
     assert!(heading.is_some_and(|(end, b)| end == 3 && (b - 8.6).abs() < 1e-6), "{heading:?}");
 }
 
+/// New type in a round frame is measured by its cap height, as lines kept from a file are: its first
+/// line stands at the frame's top. Without the setting, as in a document from before it, the first
+/// line goes down to where its ascent has room. The setting changes no line of a rectangle or of
+/// vertical type.
+#[test]
+fn new_type_in_a_round_frame_starts_at_its_top() {
+    use vectorcraft_doc::{Composer, FirstBaseline};
+    const FIRST: f64 = 8.6;
+    let made = |round: bool, vertical: bool, caps: bool| {
+        let mut t = area(&"nnn ".repeat(60), style(12.0), Rect::new(0.0, 0.0, 200.0, 200.0), Justify::Left);
+        if round {
+            t.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Circle::new((100.0, 100.0), 100.0).to_path(0.01)) };
+        }
+        (t.para.hyphenate, t.para.composer) = (false, Composer::SingleLine);
+        (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, FIRST);
+        (t.vertical, t.cap_height_lines) = (vertical, caps);
+        t
+    };
+    let lines = |t: &TextObject| layout(db(), t).lines.iter().map(|l| (l.end, l.baseline)).collect::<Vec<_>>();
+    let top = |t: &TextObject| lines(t).first().map_or(f64::NAN, |l| l.1);
+    let (new, mut old) = (made(true, false, true), made(true, false, false));
+    assert!((top(&new) - FIRST).abs() < 1e-6, "{}", top(&new));
+    assert!(top(&old) > FIRST + 1.0, "{}", top(&old));
+    // The same lines, kept from a file, are placed alike with the setting off.
+    old.keep_source_lines(line_ends(&new), vec![]);
+    assert_eq!(line_ends(&old), line_ends(&new));
+    assert!((top(&old) - FIRST).abs() < 1e-6, "{}", top(&old));
+    for (round, vertical) in [(false, false), (false, true), (true, true)] {
+        let same = lines(&made(round, vertical, false));
+        assert!(same.len() > 1, "round {round}, vertical {vertical}: {same:?}");
+        assert_eq!(lines(&made(round, vertical, true)), same, "round {round}, vertical {vertical}");
+    }
+}
+
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its
 /// bottom by its lines' deepest descent plus 0.05 pt, so that line shows, and only as many lines as
 /// the source has.

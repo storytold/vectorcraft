@@ -1775,6 +1775,7 @@ impl Reader<'_> {
             // Point type has no type path to paint.
             obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
+            obj.cap_height_lines = matches!(obj.kind, TextKind::Area { .. });
             obj.vertical = vertical;
             obj.xf = to_doc * m * FLIP;
             match story.take() {

@@ -630,6 +630,30 @@ fn a_thread_onto_a_path_stays_linked_and_converts_its_colors() {
     }
 }
 
+/// Type in a round frame pastes as type whose lines are measured by their cap height. Type from an
+/// older document isn't measured so, and carries its outlines for a paste to keep its lines.
+#[test]
+fn type_in_a_round_frame_needs_its_outlines_only_when_its_lines_would_move() {
+    let mut new = TextObject::point(Point::ZERO, "In a circle", styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
+    new.set_new_frame(shapes::ellipse(Rect::new(0.0, 0.0, 150.0, 150.0)));
+    let mut old = new.clone();
+    old.cap_height_lines = false;
+    let mut old_rect = old.clone();
+    let anchors = [(0.0, 0.0), (75.0, 0.0), (150.0, 0.0), (150.0, 150.0), (0.0, 150.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+    old_rect.kind = TextKind::Area { frame: SubPath::to_geom(&[SubPath::new(anchors.to_vec(), true)]) };
+    let clip = Clipboard {
+        nodes: vec![text_node(1, new), text_node(2, old), text_node(3, old_rect)],
+        source_artboard: Some(ARTBOARD),
+        ..Clipboard::default()
+    };
+    let payload = to_objects(&clip);
+    let needs: Vec<bool> = payload.nodes.iter().map(|n| !n.requires.is_empty()).collect();
+    assert_eq!(needs, [false, true, false]);
+    let (back, _) = round_trip(&clip);
+    assert!(text_of(&back.nodes[0]).cap_height_lines);
+    assert!(!matches!(back.nodes[1].kind, NodeKind::Text(_)), "{:?}", back.nodes[1].kind);
+}
+
 /// An image placed by a transform, with an effect, pastes as its fallback where it was.
 #[test]
 fn a_placed_image_with_an_effect_pastes_where_it_was() {

@@ -1471,9 +1471,9 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
     // The tall line is set at the small line's leading, so it may share the small line's baseline.
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0 };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
     // An object down the middle of the frame splits every line in two, and `above` lies right of
     // it over y 20 to 40. A small line after a baseline of 50 is set at 64, over y 54 to 67, clear
     // of `above`; a tall line in the span right of it on that baseline covers y 34 to 73.
@@ -1494,7 +1494,7 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
-            kept_lines: false,
+            cap_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         pen.settled(64.0, small);
@@ -1536,8 +1536,8 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &wraps);
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0 };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
     let set = |prev: Option<f64>, model: LeadingModel, next: breaking::Metrics| {
         let mut pen = breaking::Pen {
             regions: Some(&regions),
@@ -1553,7 +1553,7 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
-            kept_lines: false,
+            cap_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         let at = left.map_or(f64::NAN, |l| l.0);
@@ -1617,7 +1617,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search,
-        kept_lines: false,
+        cap_lines: false,
     };
     let compose = |pen: &breaking::Pen<'_>| {
         let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, pen);
@@ -1681,7 +1681,7 @@ fn source_pen(regions: &[region::Region]) -> breaking::Pen<'_> {
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
-        kept_lines: false,
+        cap_lines: false,
     }
 }
 
@@ -1842,7 +1842,7 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Rc::new(Budget::default()),
-        kept_lines: false,
+        cap_lines: false,
     };
     let first_line = |para: &ParaStyle| {
         let mut measure = Shaped::new(&glyphs, &[], para, &|_| 0.0, false, false, &pen);

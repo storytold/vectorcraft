@@ -2870,6 +2870,7 @@ impl Story {
         }
         t.vertical = self.vertical;
         t.kind = kind;
+        t.cap_height_lines = matches!(t.kind, TextKind::Area { .. });
         t.xf = xf;
         self.keep_lines(&mut t);
         Some(Node::new(id, NodeKind::Text(Box::new(t))))
@@ -6934,11 +6935,17 @@ mod tests {
         s.laid_out = vec![(4, false), (20, false)];
         let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
         assert!(s.place_first_line(&mut node, 0, template, to_doc));
-        let NodeKind::Text(t) = node.kind else { panic!("area type") };
+        let NodeKind::Text(mut t) = node.kind else { panic!("area type") };
         assert_eq!(t.area.first_baseline, vectorcraft_doc::FirstBaseline::Fixed);
-        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
-        let lines: Vec<(usize, i64)> = laid.lines.iter().map(|l| (l.end, (l.baseline * 10.0).round() as i64)).collect();
-        assert_eq!(lines, [(4, -907), (19, -751)]);
+        let lines = |t: &TextObject| -> Vec<(usize, i64)> {
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            laid.lines.iter().map(|l| (l.end, (l.baseline * 10.0).round() as i64)).collect()
+        };
+        assert_eq!(lines(&t), [(4, -907), (19, -751)]);
+        // Its lines aren't the file's any more once it is edited, and the first one stays there.
+        t.runs[0].text.push_str(" nnn");
+        assert!(t.source_lines_in_use().is_none());
+        assert_eq!(lines(&t).first(), Some(&(4, -907)));
     }
 
     #[test]

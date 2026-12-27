@@ -1440,7 +1440,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = p.get("area") {
         let w = f64_or(a, "width", 200.0);
         let h = f64_or(a, "height", 100.0);
-        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, w, h)) };
+        t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, w, h)));
         new_area_fit(s, a, "text.create", &mut t)?;
     }
     t.system_layout = s.doc()?.doc.setup.system_layout;

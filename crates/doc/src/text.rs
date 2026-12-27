@@ -183,6 +183,15 @@ pub struct TextObject {
     /// them is edited ([`SourceLines`]); `None` for other type.
     #[serde(default, rename = "sourceLines", skip_serializing_if = "Option::is_none")]
     pub source_lines: Option<Box<SourceLines>>,
+    /// Area type in a frame that isn't a rectangle: a horizontal line is as wide as the frame is from
+    /// nine tenths of its cap height above its baseline down to the baseline, not across the font's
+    /// full ascent and descent. On for area type made in a new frame ([`Self::set_new_frame`]) or
+    /// read from an `.ai` file, off for documents from before it, and saved only when on. Editing
+    /// the type keeps it. A line beside a wrap object is measured across its full height either way.
+    /// Even without `capHeightLines`, lines kept from an `.ai` file (`sourceLines`) are measured by
+    /// their cap height until the type is edited.
+    #[serde(default, rename = "capHeightLines", skip_serializing_if = "crate::skip::is_default")]
+    pub cap_height_lines: bool,
     /// Threaded text: as [`Self::list_count`], the counts the earlier frames carry into this frame
     /// at list levels 2 on, level 2 first ([`ListCounts::from_parts`]). Empty when they are all 0,
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.

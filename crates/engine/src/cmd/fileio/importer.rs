@@ -457,7 +457,7 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
     }
     let mut text = TextObject::point(Point::ZERO, &t.text, style);
     if let Some(rect) = t.frame {
-        text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(rect) };
+        text.set_new_frame(craft_geom::shapes::rectangle(rect));
     } else if let Some(on_path) = t.on_path {
         text.kind = vectorcraft_doc::TextKind::OnPath { path: on_path.path, start: on_path.start, end: on_path.end };
     }
