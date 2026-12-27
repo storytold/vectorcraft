@@ -66,10 +66,11 @@ impl FileFontGlyphs {
 
     /// Font `font` also draws type of a font program with license flags `fs_type` (OS/2 `fsType`):
     /// it takes the stricter of those and its own, so that no glyph of a restricted program is
-    /// kept under another program's permissive flags.
+    /// kept under another program's permissive flags. A font without glyphs takes `fs_type`: it
+    /// draws no type of the program it was made for.
     pub fn restrict(&mut self, font: usize, fs_type: Option<u16>) {
         if let Some(f) = self.fonts.get_mut(font) {
-            f.info.fs_type = stricter_fs_type(f.info.fs_type, fs_type);
+            f.info.fs_type = if f.glyphs.is_empty() { fs_type } else { stricter_fs_type(f.info.fs_type, fs_type) };
         }
     }
 

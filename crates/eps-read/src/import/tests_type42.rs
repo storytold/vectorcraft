@@ -148,23 +148,29 @@ fn boxed_in_plain42(ch: char, width: f64, fs_type: u16, y: u32) -> String {
 
 /// Two font programs of one family and style share one kept font, and its license flags are the
 /// stricter of theirs whichever the file shows first. A program whose glyph the kept font can't
-/// take, which is drawn as outlines, leaves the flags as they were.
+/// take, which is drawn as outlines, or that shows only spaces leaves the flags as they were.
 #[test]
 fn two_type42_programs_of_one_font_keep_the_stricter_license() {
     use vectorcraft_text::embed::Embedding;
 
     let (editable, restricted, whole) = (0x0008, 0x0002, 0x0100);
-    for (first, (ch, width, second), shown, want) in [
-        (editable, ('I', 300.0, restricted), "HI", Embedding::Forbidden),
-        (restricted, ('I', 300.0, editable), "HI", Embedding::Forbidden),
-        (editable, ('I', 300.0, whole), "HI", Embedding::Whole),
-        (editable, ('I', 300.0, editable), "HI", Embedding::Subset),
+    for (first, second, shown, outlined, want) in [
+        (('H', 400.0, editable), ('I', 300.0, restricted), "HI", 0, Embedding::Forbidden),
+        (('H', 400.0, restricted), ('I', 300.0, editable), "HI", 0, Embedding::Forbidden),
+        (('H', 400.0, editable), ('I', 300.0, whole), "HI", 0, Embedding::Whole),
+        (('H', 400.0, editable), ('I', 300.0, editable), "HI", 0, Embedding::Subset),
         // The glyph the kept font has already.
-        (editable, ('H', 400.0, restricted), "HH", Embedding::Forbidden),
+        (('H', 400.0, editable), ('H', 400.0, restricted), "HH", 0, Embedding::Forbidden),
         // Another glyph for its character.
-        (editable, ('H', 300.0, restricted), "H", Embedding::Subset),
+        (('H', 400.0, editable), ('H', 300.0, restricted), "H", 1, Embedding::Subset),
+        // Nothing but a space, after the type and before it.
+        (('H', 400.0, editable), (' ', 300.0, restricted), "H", 0, Embedding::Subset),
+        ((' ', 300.0, restricted), ('H', 400.0, editable), "H", 0, Embedding::Subset),
     ] {
-        let r = read(&(boxed_in_plain42('H', 400.0, first, 20) + &boxed_in_plain42(ch, width, second, 90)));
+        let program = |(ch, width, fs_type), y| boxed_in_plain42(ch, width, fs_type, y);
+        let r = read(&(program(first, 10) + &program(second, 55)));
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, outlined, "{first:?} {second:?}");
         let texts = texts(&r);
         assert_eq!(texts.iter().map(TextObject::plain_text).collect::<String>(), shown, "{:?}", r.warnings);
         let keys: std::collections::BTreeSet<&str> =
