@@ -210,9 +210,8 @@ fn strokes_of_any_length_find_the_darkest_covered_value() {
         .collect();
     let art = Canvas::new(&px, w, h, &space(w, h)).unwrap();
     let plane = art.tone();
-    // Only the clear pixels are not read, so their neighbours' outlines aren't either.
-    let read = |k: usize| art.darkest_along(&plane, (0.0, 0.0), Point::ZERO)[k];
-    assert!((0..w * h).all(|k| read(k) == plane[k]));
+    // A stroke of no length changes nothing.
+    assert_eq!(art.darkest_along(&plane, (0.0, 0.0), Point::ZERO), plane);
     let solid = Canvas::new(&vec![grey(9); w * h], w, h, &space(w, h)).unwrap();
     for n in [1isize, 2, 3, 6, 12, 40] {
         let found = solid.darkest_along(&plane, (n as f64, n as f64), Point::ZERO);
@@ -231,7 +230,8 @@ fn a_larger_sponge_leaves_black_clean() {
     let (w, h) = (64, 48);
     let black = image(w, h, |_, _| grey(0));
     let dabbed = |brush: f64| run("artistic.sponge", json!({ "brushSize": brush }), &black, w, h);
-    assert!(dabbed(2.0).as_chunks::<4>().0.iter().all(|p| p[0] > 10), "a small one evens the tones out");
+    let darkest = dabbed(2.0).as_chunks::<4>().0.iter().map(|p| p[0]).min();
+    assert!(darkest > Some(10), "a small one evens the tones out: {darkest:?}");
     assert_eq!(dabbed(10.0), black);
 }
 
@@ -246,7 +246,8 @@ fn the_lift_reads_the_whole_object_and_the_strokes_only_their_reach() {
         let cut = 20 + fx(id, p.clone()).reach(1.0).unwrap().ceil() as usize + 1;
         let other = image(w, h, |x, y| if x >= cut { grey(0) } else { grey((x * 37 % 200 + y * 2) as u8) });
         let (a, b) = (run(id, p.clone(), &base, w, h), run(id, p, &other, w, h));
-        assert!((0..w * h).filter(|k| k % w < 20).all(|k| a[k * 4] == b[k * 4]), "{id}");
+        let left = |px: &[u8]| Vec::from_iter((0..w * h).filter(|k| k % w < 20).map(|k| px[k * 4]));
+        assert_eq!(left(&a), left(&b), "{id}");
         assert_ne!(a, b, "{id}");
     }
 }
