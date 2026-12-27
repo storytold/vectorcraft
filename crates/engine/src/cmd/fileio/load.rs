@@ -3242,7 +3242,8 @@ fn finish_type(
     // be named like this one's fonts.
     crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
     let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
-    let line_heights = (use_fonts && matches!(loaded.format.id, "cdr" | "cdt")).then(|| line_heights(&loaded.doc)).unwrap_or_default();
+    let reads_lines = use_fonts && matches!(loaded.format.id, "cdr" | "cdt");
+    let line_heights = if reads_lines { line_heights(&loaded.doc) } else { Default::default() };
     let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
     vectorcraft_doc::cancel::check()?;
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
