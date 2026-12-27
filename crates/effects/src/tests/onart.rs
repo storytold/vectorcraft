@@ -51,6 +51,43 @@ fn outline_stroke_on_art_keeps_the_fill_and_fills_the_strokes_area() {
     assert_eq!(stroke_paint, &[(true, Some(RED))]);
 }
 
+/// Copies that a Transform effect makes after Outline Stroke each keep their fill under their own
+/// stroke, above the whole copy below.
+#[test]
+fn copies_of_an_outlined_stroke_keep_each_fill_with_its_stroke() {
+    let mut n = square("path.outlineStroke", json!({"onArt": true}));
+    n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30.0, "copies": 1}), visible: true });
+    let colors: Vec<Option<Color>> = drawn(&n).iter().flat_map(|(_, paint)| paint.iter().map(|p| p.1)).collect();
+    assert_eq!(colors, [Some(BLUE), Some(RED), Some(BLUE), Some(RED)]);
+}
+
+/// The object opacity of a path stays on the group its pieces become, and a path at 0% opacity gives
+/// Convert to Shape no paint.
+#[test]
+fn on_art_pieces_keep_one_object_opacity() {
+    let on_group = |id: &str, opacities: [f32; 2]| {
+        let member = |k: usize| {
+            let mut m = square(id, json!({}));
+            m.appearance.effects.clear();
+            m.opacity = opacities[k];
+            std::sync::Arc::new(m)
+        };
+        let mut art = Node::group(NodeId(9), vec![member(0), member(1)]);
+        let effect = Effect { id: id.into(), params: json!({"onArt": true}), visible: true };
+        crate::reshape::reshape_leaves(&mut art, &[&effect], std::slice::from_ref(&effect), None);
+        art
+    };
+    let art = on_group("path.outlineStroke", [0.5, 1.0]);
+    let outlined = &art.children().unwrap()[0];
+    assert_eq!(outlined.opacity, 0.5);
+    let pieces = outlined.children().unwrap();
+    assert!(pieces.len() == 2 && pieces.iter().all(|p| p.opacity == 1.0), "{pieces:?}");
+
+    let art = on_group("convertToShape.rectangle", [1.0, 0.0]);
+    let painted: Vec<bool> = art.children().unwrap().iter().map(|c| c.appearance.items.iter().any(crate::paints)).collect();
+    assert_eq!(painted, [true, false]);
+}
+
 /// The geometry effects of a stroke of its own run before its area is outlined.
 #[test]
 fn outline_stroke_on_art_follows_the_strokes_own_offset() {

@@ -7686,7 +7686,7 @@ pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], d
 /// box from `drawn`, which the effects before it reshaped the same way, on a budget of its own, or
 /// from `art` once those left nothing of `drawn`.
 pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
-    let copy_whole = copies_whole(art);
+    let mut copy_whole = copies_whole(art);
     let mut used = art_cost(art);
     let max = Budget::EFFECTS.at_least(used);
     let wholes = HashMap::new();
@@ -7717,6 +7717,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             offset_later,
         };
         let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);
+        copy_whole = copy_whole || (works_on_art(e) && copies_whole(art));
         if !ran.complete() && strict {
             crate::note_incomplete_effect();
         }
@@ -8185,8 +8186,9 @@ fn reshape_linked_leaves(
     let max = budget.at_least(used);
     // Read before the effects run: a path's own copies don't make it art of several objects. The
     // same holds for the art of each mask, listed by the object it masks. When objects share an id
-    // and their masks differ in it, each object is marked with its own.
-    let copy_whole = copies_whole(art);
+    // and their masks differ in it, each object is marked with its own. The pieces an effect that
+    // [`works_on_art`] makes of a path are copied together too.
+    let mut copy_whole = copies_whole(art);
     let mut wholes = HashMap::new();
     let mut differ = false;
     each_linked_mask(art, false, 0, &mut |id, m| {
@@ -8227,6 +8229,7 @@ fn reshape_linked_leaves(
         // as the art it masks did, so no mask is left apart from its art.
         let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
         let ran = step.run(art, max, &mut used, copy_whole, Some(&mut warped), false, 0);
+        copy_whole = copy_whole || (works_on_art(e) && copies_whole(art));
         if !ran.complete()
             && let Some(complete) = complete.as_deref_mut()
         {
@@ -8439,7 +8442,7 @@ impl Step<'_> {
                 if marks.contains(&place) {
                     return;
                 }
-                let Some((path, _)) = leaf_geometry(leaf) else { return };
+                let Some((path, _)) = leaf_geometry(leaf).filter(|_| leaf.opacity > 0.0) else { return };
                 let before = Budget::of(&path);
                 let room = max.minus(used.minus(before));
                 if let Some(made) = art_leaf(leaf, (e.id.as_str(), params), &path, room) {
@@ -9875,7 +9878,7 @@ fn art_shape(art: &mut Node, (id, params): (&str, &serde_json::Value), marks: &H
     for_each_leaf_outside(art, PATHS, &mut |leaf| {
         let place = at;
         at += 1;
-        let Some((path, rule)) = leaf_geometry(leaf).filter(|_| !marks.contains(&place)) else { return };
+        let Some((path, rule)) = leaf_geometry(leaf).filter(|_| !marks.contains(&place) && leaf.opacity > 0.0) else { return };
         let ctx = GeomContext::of(leaf);
         for item in leaf.appearance.items.iter().filter(|i| shows(i)) {
             let (path, item) = row_drawn(item, &path, &ctx);
@@ -10014,8 +10017,8 @@ fn art_pieces(
 }
 
 /// Effect `effect` (its id and merged params), one that [`works_on_art`], run on `leaf`, a path or
-/// compound path with geometry `path`: `leaf` becomes a group with its id, name and attributes of
-/// one object for each of the [`art_pieces`]. Returns what the pieces cost; `None`
+/// compound path with geometry `path`: `leaf` becomes a group with its id, name, attributes, opacity,
+/// blend mode and effects of one object for each of the [`art_pieces`]. Returns what the pieces cost; `None`
 /// (the leaf stays as it is) when they would pass `budget` or the placement limit has no room for them.
 fn art_leaf(leaf: &mut Node, effect: (&str, &serde_json::Value), path: &PathData, budget: Budget) -> Option<Budget> {
     let (pieces, made) = art_pieces(effect, path, &GeomContext::of(leaf), &leaf.appearance.items, budget)?;
@@ -10028,15 +10031,21 @@ fn art_leaf(leaf: &mut Node, effect: (&str, &serde_json::Value), path: &PathData
         one.name = None;
         drop_attributes(&mut one);
         one.appearance.items = items;
+        one.appearance.effects.clear();
         one.appearance.contents_index = None;
+        one.opacity = 1.0;
+        one.blend = Default::default();
+        one.isolate = false;
+        one.knockout = Default::default();
+        one.extras_mut().mask = None;
         set_geometry(&mut one, path, rule);
         crate::member_images::refuse(&mut one);
         children.push(Arc::new(one));
     }
-    let mut g = Node::group(leaf.id, children);
-    g.name = leaf.name.clone();
-    move_attributes(leaf, &mut g);
-    *leaf = g;
+    leaf.appearance.items.clear();
+    leaf.appearance.contents_index = None;
+    leaf.knockout = vectorcraft_doc::Knockout::Off;
+    leaf.kind = NodeKind::Group { children, clip: false };
     Some(made)
 }
 
