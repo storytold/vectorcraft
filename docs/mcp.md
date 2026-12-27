@@ -4178,16 +4178,22 @@ the numbered name.
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
 its noise). PDF exports write it the same way, except for a linear, radial, conic or diamond gradient with spot color
-stops that is not a dithered fill and has at most 4,096 stops on its curve. A diamond is four such shadings when its
-stops are opaque: with a translucent stop it is an image in process colors, without the spot plate. So is a conic
-gradient with more than 97 stops on its curve, and any conic gradient in a PDF/A file. PDF
+stops that is not a dithered fill and has at most 4,096 stops on its curve. PDF
 writes tints of one spot ink (and paper white) as a Separation shading in that ink, and spot inks mixed with each other
 or with other colors as a DeviceN shading of the spot and process inks, RGB and Lab stops in their CMYK amounts. A
-shading that needs more than 32 inks, process inks included, is written without the spot inks, with a warning. A PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
-other than paper white that the file writes in RGB or Lab in opacity mask art and in a composite print job. Along or
+spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or `Black` is the exception described under gradient stops below. A
+diamond is four such shadings when its stops are opaque. A Classic or Perceptual spot gradient that PDF writes as an
+image can keep its plates. This includes dithered fills, diamonds with translucent stops, conic gradients with more than
+97 stops on their curve, and Perceptual gradients with more than 4,096. These DeviceN images carry the spot and process
+ink tints, with dither's noise in each ink's own tint and the opacity of the stops as a soft mask. Curves with more
+than 65,536 stops and spot gradient images in PDF/A, opacity mask art, composite print jobs, or gradients along or
+across strokes use process colors with a warning. PDF/A also writes mixed-ink gradients in process colors because it
+forbids the calculator functions used by DeviceN. In opacity mask art and composite print jobs, a Perceptual gradient
+that mixes a spot color with a stop other than paper white that the file writes in RGB or Lab, or with a tint of a spot
+swatch of one of those four names, also uses a process-color image. Along or
 across a stroke, the gradient is written as slices of linear gradients, not as an image. The points a slice needs
 between the gradient's stops are process colors. A slice leaves the spot ink out when it has a color other than paper
-white that the file writes in RGB or Lab, and in a PDF/A export when it has any other color than the ink and paper
+white that the file writes in RGB or Lab, or mixes a tint of a spot swatch of one of those four names with another ink, and in a PDF/A export when it has any other color than the ink and paper
 white. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
 of their own, in process colors (at most 256, with a warning).
 `hue-clockwise` and `hue-counterclockwise` (VectorCraft's own methods) mix a linear, radial, conic or diamond
@@ -14707,15 +14713,27 @@ give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
-colors exports as a DeviceN shading of the spot and process inks. A shading that needs more than 32 inks, process inks
-included, is written without the spot inks, with a warning. RGB and Lab stops of a DeviceN shading are written in
+colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
+`Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
+over the amount a stop has there already, and a gradient of that swatch alone is a DeviceN shading of the process ink,
+so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
+no ink: a gradient with it is written in the colors its stops store, without the other spot inks. A PDF/A export, opacity mask art and a
+composite print job write a gradient of that swatch alone as a Separation shading, in the swatch's own color, and so is
+each slice of one along or across a stroke that needs no points between the stops. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
+space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
+draws with more is written in process colors, with a warning. Each slice of a gradient along or across a stroke has a
+space of its own. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
-the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
+the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a
+spot swatch with one of those four names, at a tint above 0 % or with process `plates` above 0, with other inks, also when no stop is RGB or Lab: one from
+`Gold` to `Black` has no Gold ink there. So is each slice with such a color or mix of a
 gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
-a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Freeform gradients, dithered fills, diamond gradients with a translucent
-stop, and conic gradients with more than 97 stops on their curve or in a PDF/A file export to PDF as images in process
-colors, and Method above covers Perceptual gradients and gradients mixed around the hue wheel.
+a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Dithered fills, diamond gradients
+with a translucent stop, and conic gradients with more than 97 stops on their curve can export as images in the spot and
+process inks. Spot gradient images use process colors with a warning in PDF/A, opacity mask art, composite print jobs,
+and gradients along or across strokes. Freeform and contour gradients export as images in process colors, and Method
+above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stops":[{"offset":0,"swatch":"Ink"},{"offset":1,"swatch":"Ink","tint":20}]}}}
@@ -15033,7 +15051,9 @@ Colours can be CIE Lab (D50): give `{"l": 55, "a": 60, "b": 40}` (L 0–100, a a
 colour is taken; documents store them as `{"model": "lab", …}`. `swatch.new {color, spot: true}` or
 `swatch.edit {name, mode: "lab"}` defines a spot colour in Lab (Swatch Options' Lab mode). `swatch.spotOptions
 {useLab}` sets the document's Spot Colors options: with `true` (the default) Lab spot colours show and print from
-their Lab values and PDF export writes their Separation spaces with a Lab alternate; with `false` art linked to them
+their Lab values and PDF export writes their Separation spaces, and the DeviceN space of an image in one of them
+alone, with a Lab alternate (where an image or a gradient in a spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or
+`Black` is written in that process ink, its space gets no Lab alternate); with `false` art linked to them
 takes their working-CMYK equivalents and PDF uses a DeviceCMYK alternate. Without `useLab` it answers the current
 setting.
 
@@ -15046,7 +15066,7 @@ setting.
 alternate, and a CMYK one in a gradient or image that mixes it with process inks or with a spot color not defined in
 RGB. A CMYK document, a PDF/X file and an export that converts colors to a CMYK destination always use a CMYK alternate,
 and so does a spot color named Cyan, Magenta, Yellow or Black, which prints on that process plate. A gradient that PDF
-export writes as an image in process colors, such as a dithered fill, has no spot ink and no alternate space.
+export writes as an image in process colors, such as a freeform one, has no spot ink and no alternate space.
 
 ## Attributes, URLs and image maps
 
@@ -29139,10 +29159,14 @@ by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch th
 `swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
 at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
-Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
-32 total colorants, including process inks, and writes RGB and Lab points in their CMYK amounts. A mesh that mixes a
+Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading holds at most
+8 inks in PDF 1.3 and 1.4 files and 32 in later versions, process inks included, and writes RGB and Lab points in their
+CMYK amounts. A mesh that draws with more is written in process colors, with a warning. A mesh that mixes a
 spot ink with colors other than paper white is written in process colors in a PDF/A export, and so is one with a point
-other than paper white that the file writes in RGB or Lab in opacity mask art or a composite print job. PDF export warns when inks cannot share that space or when expansion of a
+other than paper white that the file writes in RGB or Lab in opacity mask art or a composite print job. A point linked to
+a spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or `Black` prints on that process plate and the other spot inks
+keep theirs, but in opacity mask art and a composite print job a mesh that mixes such a point with other inks is written
+in process colors as well. PDF export warns when inks cannot share that space or when expansion of a
 translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.

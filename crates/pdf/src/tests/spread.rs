@@ -185,8 +185,8 @@ fn a_run_too_long_for_pdf_is_an_image() {
 }
 
 /// A Perceptual gradient of a spot ink stays Separation shadings in that ink while its repeated
-/// stops' ink curve fits, and is an image (rather than tints mixed the Classic way) once it no
-/// longer does, for a linear and a diamond gradient.
+/// stops' ink curve fits, and is an image in that ink (rather than tints mixed the Classic way)
+/// once it no longer does, for a linear and a diamond gradient.
 #[test]
 fn a_perceptual_spot_gradient_too_long_once_repeated_is_an_image() {
     let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
@@ -233,7 +233,9 @@ fn a_perceptual_spot_gradient_too_long_once_repeated_is_an_image() {
             d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), ap)).unwrap();
             let text = uncompressed(&d, &PdfOptions::uncompressed());
             assert_eq!(image(&text), image_wanted, "{kind:?} {repeats}");
-            assert_eq!(text.contains("[/Separation/Gold"), !image_wanted, "{kind:?} {repeats}");
+            assert_eq!(text.contains("/ShadingType"), !image_wanted, "{kind:?} {repeats}");
+            assert_eq!(text.contains("/DeviceN[/Gold]"), image_wanted, "{kind:?} {repeats}: the image's color space");
+            assert!(text.contains("[/Separation/Gold"), "{kind:?} {repeats}: the ink");
         }
     }
 }

@@ -457,6 +457,125 @@ fn a_gray_stop_in_an_opacity_mask_is_not_black_ink_alone() {
     assert!(text.contains("/C0[") && !text.contains("/C1[0 0 0 1]"), "{text}");
 }
 
+/// [`gold_gradient_doc`] with spot swatches of `names` too, each orange, whatever its name.
+fn named_inks_doc(names: &[&str], stops: Vec<GradientStop>, perceptual: bool) -> Document {
+    let mut d = gold_gradient_doc(stops, perceptual);
+    d.swatches.retain(|w| !names.contains(&w.name.as_str()));
+    d.swatches.extend(names.iter().map(|&name| Swatch { name: name.into(), paint: Paint::solid(ORANGE), global: true, spot: true }));
+    d
+}
+
+const ORANGE: Color = Color::Cmyk { c: 0.0, m: 0.5, y: 1.0, k: 0.0 };
+
+/// A gradient stop at `offset` linked to spot swatch `name` of [`named_inks_doc`] at `tint`.
+fn named_stop(name: &str, offset: f32, tint: f32) -> GradientStop {
+    GradientStop { swatch: Some(name.into()), tint, ..GradientStop::new(offset, ORANGE.tinted(tint)) }
+}
+
+/// A spot ink named for a process plate is that process ink in a gradient with other inks, which
+/// keep their plates: its tint is on that plate, over the amount a stop has there already.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_joins_that_plate_in_a_gradient() {
+    let process = GradientStop::new(1.0, Color::cmyk(0.5, 0.25, 0.0, 0.0));
+    let text_of = |stops: Vec<GradientStop>, perceptual: bool| {
+        let r = export_with_report(&named_inks_doc(&["Cyan"], stops, perceptual), &PdfOptions::uncompressed()).unwrap();
+        assert!(r.warnings.is_empty(), "perceptual {perceptual}: {:?}", r.warnings);
+        String::from_utf8_lossy(&r.bytes).into_owned()
+    };
+    for perceptual in [false, true] {
+        let text = text_of(vec![gold_stop(0.0, 1.0), named_stop("Cyan", 0.5, 0.75), process.clone()], perceptual);
+        assert!(text.contains("[/DeviceN[/Cyan/Magenta/Gold]"), "perceptual {perceptual}: {text}");
+        assert!(!text.contains("[/Separation/Cyan"), "perceptual {perceptual}: {text}");
+    }
+    let text = text_of(vec![gold_stop(0.0, 1.0), named_stop("Cyan", 0.5, 0.75), process.clone()], false);
+    for (key, tints) in [("/C0", [0.0, 0.0, 1.0]), ("/C1", [0.75, 0.0, 0.0]), ("/C0", [0.75, 0.0, 0.0]), ("/C1", [0.5, 0.25, 0.0])] {
+        assert!(has_tints(&text, key, &tints), "{key} {tints:?}: {text}");
+    }
+    // Half a tint over half the plate covers three quarters of it, and the stop's black stays.
+    let plated = GradientStop { plates: Some([0.5, 0.0, 0.0, 0.25]), ..named_stop("Cyan", 1.0, 0.5) };
+    let text = text_of(vec![gold_stop(0.0, 1.0), plated], false);
+    assert!(text.contains("[/DeviceN[/Cyan/Black/Gold]") && has_tints(&text, "/C1", &[0.75, 0.25, 0.0]), "{text}");
+    // Beside process colors alone, every ink is a process ink.
+    let text = text_of(vec![named_stop("Cyan", 0.0, 0.75), process], false);
+    assert!(text.contains("[/DeviceN[/Cyan/Magenta]") && has_tints(&text, "/C0", &[0.75, 0.0]), "{text}");
+}
+
+/// A spot swatch named for a process plate whose paint is not a solid color is no ink: a gradient of
+/// it, alone or with other inks, is in the colors its stops store.
+#[test]
+fn a_gradient_of_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_colors() {
+    let paper = || GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, ORANGE), paper()]))));
+    for paint in [gradient, Paint::None] {
+        for (what, stops, ends) in [
+            ("alone", vec![named_stop("Cyan", 0.0, 1.0), paper()], [[0.0, 0.5, 1.0, 0.0], [0.0; 4]]),
+            ("with Gold", vec![named_stop("Cyan", 0.0, 1.0), gold_stop(1.0, 1.0)], [[0.0, 0.5, 1.0, 0.0], [0.0, 0.2, 0.8, 0.1]]),
+        ] {
+            let mut d = named_inks_doc(&["Cyan"], stops, false);
+            let Some(swatch) = d.swatches.iter_mut().find(|w| w.name == "Cyan") else { panic!("the Cyan swatch") };
+            swatch.paint = paint.clone();
+            let text = String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned();
+            assert!(text.contains("/ShadingType 2") && !text.contains("/DeviceN"), "{what}, {paint:?}: {text}");
+            assert!(has_tints(&text, "/C0", &ends[0]) && has_tints(&text, "/C1", &ends[1]), "{what}, {paint:?}: {text}");
+        }
+    }
+}
+
+/// A stop at a tint of 0 on such a swatch adds none of the ink of the color it stores.
+#[test]
+fn a_clear_stop_of_a_plate_named_swatch_without_a_solid_color_adds_no_ink() {
+    let clear = GradientStop { color: ORANGE, ..named_stop("Cyan", 0.5, 0.0) };
+    let stops = vec![gold_stop(0.0, 1.0), clear, GradientStop::new(1.0, Color::cmyk(0.5, 0.25, 0.0, 0.0))];
+    let mut d = named_inks_doc(&["Cyan"], stops, false);
+    let Some(swatch) = d.swatches.iter_mut().find(|w| w.name == "Cyan") else { panic!("the Cyan swatch") };
+    swatch.paint = Paint::None;
+    let text = String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned();
+    assert!(text.contains("[/DeviceN[/Cyan/Magenta/Gold]"), "{text}");
+    assert!(has_tints(&text, "/C1", &[0.0, 0.0, 0.0]), "{text}");
+}
+
+/// Only a process plate's exact name is that plate: a name in another case, and one of every plate or
+/// of none, keep a plate of their own.
+#[test]
+fn a_spot_ink_named_nearly_like_a_process_plate_keeps_its_own_plate() {
+    for (name, written) in [("cyan", "/cyan"), ("BLACK", "/BLACK"), ("All", "/All#20Spot"), ("None", "/None#20Spot")] {
+        let stops = vec![gold_stop(0.0, 1.0), named_stop(name, 0.5, 1.0), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))];
+        let r = pdf(&named_inks_doc(&[name], stops, false), json!({}));
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert!(text.contains(&format!("[/DeviceN[/Cyan/Gold{written}]")), "{name}: {text}");
+        assert!(r.warnings.is_empty(), "{name}: {:?}", r.warnings);
+    }
+}
+
+/// A gradient of one spot ink named for a process plate is a shading in that process ink. In PDF/A,
+/// and where the file keeps the colors shown, it is a Separation shading in the swatch's color, and
+/// one with other inks is in the colors of its stops.
+#[test]
+fn a_gradient_of_one_spot_ink_named_for_a_process_plate_is_in_that_ink() {
+    let paper = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let d = named_inks_doc(&["Black"], vec![named_stop("Black", 0.0, 0.75), paper], false);
+    let r = pdf(&d, json!({}));
+    let text = String::from_utf8_lossy(&r.bytes);
+    assert!(text.contains("[/DeviceN[/Black]/DeviceCMYK") && !text.contains("[/Separation/Black"), "{text}");
+    assert!(has_tints(&text, "/C0", &[0.75]) && has_tints(&text, "/C1", &[0.0]), "{text}");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+    let mixed = named_inks_doc(&["Black"], vec![named_stop("Black", 0.0, 0.75), gold_stop(1.0, 1.0)], false);
+    let composite = |d: &Document| print(d, &PrintOptions { colors: DocumentColors::Profile, uncompressed: true, ..Default::default() }).unwrap();
+    let archival = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    let archived = |d: &Document| export_with_report(d, &PdfOptions { settings: archival.clone(), ..Default::default() }).unwrap();
+    let (one, two, a_one, a_two) = (composite(&d), composite(&mixed), archived(&d), archived(&mixed));
+    for (what, one, two, warnings, lost) in [
+        ("composite print", one.bytes, two.bytes, two.warnings, "with a spot color named for a process ink, lose the spot ink"),
+        ("PDF/A", a_one.bytes, a_two.bytes, a_two.warnings, "without the spot ink in PDF/A files"),
+    ] {
+        let (one, two) = (String::from_utf8_lossy(&one), String::from_utf8_lossy(&two));
+        assert!(one.contains("[/Separation/Black") && !one.contains("/DeviceN"), "{what}: {one}");
+        assert!(two.contains("/ShadingType 2") && !two.contains("/DeviceN") && !two.contains("/Gold"), "{what}: {two}");
+        assert!(warnings.iter().any(|w| w.contains(lost)), "{what}: {warnings:?}");
+    }
+}
+
 /// The uncompressed PDF of [`gold_gradient_doc`].
 fn gold_gradient_pdf(stops: Vec<GradientStop>, perceptual: bool) -> String {
     let d = gold_gradient_doc(stops, perceptual);
@@ -639,10 +758,38 @@ fn gold_to(mode: ColorMode, other: Color, perceptual: bool, settings: Value) -> 
 
 /// Does an array under `key` (`/C0` or `/C1`) of a function in `text` hold the numbers `want`?
 fn has_tints(text: &str, key: &str, want: &[f32]) -> bool {
-    text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).any(|array| {
-        let got: Vec<f32> = array.split_whitespace().map(|v| v.parse().unwrap()).collect();
-        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4)
-    })
+    // Every array is read before one is compared, so a value that isn't a number always fails.
+    let numbers = |array: &str| array.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    let arrays: Vec<Vec<f32>> = text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).map(numbers).collect();
+    arrays.iter().any(|got| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4))
+}
+
+/// A Gold stop at a tint of 0 whose process plates are all 0 adds no ink: beside an RGB stop the
+/// gradient keeps the RGB colors its stops store. One at a tint above 0 is that tint of Gold alone.
+#[test]
+fn a_spot_stop_with_empty_process_plates_prints_only_its_tint() {
+    let bare = |offset: f32, tint: f32, color: Color| GradientStop { color, plates: Some([0.0; 4]), ..gold_stop(offset, tint) };
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual] {
+        let written = |stops: Vec<GradientStop>| {
+            let mut d = doc(ColorMode::Rgb, &[]);
+            d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+            let g = Gradient { method, ..Gradient::new(GradientKind::Linear, stops) };
+            let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+            let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let r = pdf(&d, json!({}));
+            (String::from_utf8_lossy(&r.bytes).into_owned(), r.warnings)
+        };
+        let (text, warnings) = written(vec![bare(0.0, 0.0, Color::WHITE), GradientStop::new(1.0, Color::rgb(0.2, 0.4, 0.8))]);
+        assert!(!text.contains("/Gold") && !text.contains("/DeviceN"), "{method:?}: {text}");
+        if method == GradientMethod::Classic {
+            assert!(has_tints(&text, "/C0", &[1.0, 1.0, 1.0]) && has_tints(&text, "/C1", &[0.2, 0.4, 0.8]), "{text}");
+        }
+        assert!(!warnings.iter().any(|w| w.contains("spot")), "{method:?}: {warnings:?}");
+        let (text, _) = written(vec![bare(0.0, 1.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)]);
+        assert!(text.contains("[/Separation/Gold") && !text.contains("/DeviceN"), "{method:?}: {text}");
+    }
 }
 
 const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";

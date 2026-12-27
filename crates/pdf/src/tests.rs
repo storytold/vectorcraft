@@ -52,6 +52,7 @@ mod reshaped;
 mod rgb_spot;
 mod see_through_overprint;
 mod settings;
+mod spot_gradient_images;
 mod spread;
 mod stretched_strokes;
 pub(super) mod stroke;
