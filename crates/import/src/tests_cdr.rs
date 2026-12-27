@@ -1004,11 +1004,14 @@ fn text_of_version_16_opens_on_its_path_and_in_its_frame() {
     }
 }
 
-/// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
-/// them, and the warnings say so. A line whose outline names none gives no warning.
+/// The arrowheads at the start and the end of a line are arrowheads of its stroke in the size the
+/// drawing gives, with their tips on the line's ends and their wider side on the same side of the
+/// line at both, and the line stops under them where the drawing says.
 #[test]
-fn arrowheads_are_named_in_the_warnings() {
-    let triangle = [(0.0, 0.0, 0x0C), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)];
+fn arrowheads_open_on_the_ends_of_the_line() {
+    use vectorcraft_doc::arrow::stroke_pieces;
+    // Three widths to the left of the way the line runs and two to the right.
+    let triangle = [(0.0, 0.0, 0x0C), (-6.0, 3.0, 0x44), (-6.0, -2.0, 0x44), (0.0, 0.0, 0x48)];
     for version in [600, 1300] {
         let v = V(version);
         for ids in [[7, 0], [0, 7], [7, 7], [0, 0]] {
@@ -1020,10 +1023,35 @@ fn arrowheads_are_named_in_the_warnings() {
             let line = synth::object(v, 3, &[(10, 1u32.to_le_bytes().to_vec()), (30, points)], None);
             let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![line])]);
             let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![styles, page])).unwrap();
+            assert!(warnings.is_empty(), "{version} {ids:?}: {warnings:?}");
             let [line] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{version} {ids:?}: {p:?}"));
             assert_eq!(line.appearance.items.len(), 1, "{version} {ids:?}: {:?}", line.appearance);
-            let expected: &[&str] = if ids == [0, 0] { &[] } else { &["CDR outline arrowheads were left out"] };
-            assert_eq!(warnings, expected, "{version} {ids:?}");
+            let stroke = line.appearance.stroke().unwrap();
+            let path = line.path_data().unwrap().to_bezpath();
+            let ends = path.control_box();
+            let pieces = stroke_pieces(&path, stroke);
+            // The outline is 2 pt wide, and y points down.
+            let head = |x0: f64| kurbo::Rect::new(x0, ends.y0 - 6.0, x0 + 12.0, ends.y0 + 4.0);
+            let mut expected = Vec::new();
+            let mut drawn = (ends.x0, ends.x1);
+            if ids[0] != 0 {
+                expected.push(head(ends.x0));
+                drawn.0 += 10.0;
+            }
+            if ids[1] != 0 {
+                expected.push(head(ends.x1 - 12.0));
+                drawn.1 -= 10.0;
+            }
+            assert_eq!(pieces.heads.len(), expected.len(), "{version} {ids:?}");
+            for (arrow, want) in pieces.heads.iter().zip(expected) {
+                let got = arrow.outline.control_box();
+                assert!(
+                    (got.origin() - want.origin()).hypot() < 1e-3 && (got.size() - want.size()).to_vec2().hypot() < 1e-3,
+                    "{version} {ids:?}: {got:?} {want:?}"
+                );
+            }
+            let line = pieces.line.control_box();
+            assert!((line.x0 - drawn.0).abs() < 1e-3 && (line.x1 - drawn.1).abs() < 1e-3, "{version} {ids:?}: {line:?}");
         }
     }
 }

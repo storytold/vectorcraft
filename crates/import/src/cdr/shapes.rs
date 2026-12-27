@@ -105,6 +105,10 @@ pub(super) struct Builder {
     pub(super) line_heights: HashMap<(String, String), f64>,
     /// An editable fountain was kept without applying an unverified placement field.
     pub(super) fountain_approximated: bool,
+    /// The arrowheads made for outlines.
+    pub(super) arrows: super::arrows::Made,
+    /// An arrowhead is on a stroke thinner than the least weight arrowheads are drawn at.
+    pub(super) thin_heads: bool,
     /// Placed copies of a shared CDR paint each take their own editable stops.
     fountain_stops_left: usize,
 }
@@ -144,6 +148,8 @@ impl Builder {
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
+            arrows: super::arrows::Made::new(),
+            thin_heads: false,
             fountain_stops_left: MAX_FOUNTAIN_STOPS,
         }
     }
@@ -291,7 +297,7 @@ impl Builder {
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
     fn shape(&mut self, s: &cd::Shape, to_doc: Affine, clipping: bool) -> Option<Arc<Node>> {
         let m = to_doc * affine(&s.matrix);
-        let (path, live) = outline_of(&s.geometry, m)?;
+        let (mut path, live) = outline_of(&s.geometry, m)?;
         if path.is_empty() || !in_range(&path) {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
@@ -300,7 +306,7 @@ impl Builder {
         // In paint order: an outline behind the fill comes first.
         let mut items = Vec::new();
         if let Some(o) = s.outline.as_ref().filter(|o| o.behind_fill) {
-            items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
+            items.push(AppearanceItem::Stroke(self.arrowed_stroke(o, s, &mut path)));
         }
         let fill = if let Some(f) = &s.fountain {
             let bounds = match &s.geometry {
@@ -323,12 +329,8 @@ impl Builder {
         if s.vector_tiles.is_some() {
             self.note(Warning::UnsupportedFills);
         }
-        // The reader gives the arrowheads it read without a warning.
-        if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
-            self.note(Warning::Arrowheads);
-        }
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
-            items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
+            items.push(AppearanceItem::Stroke(self.arrowed_stroke(o, s, &mut path)));
         }
         // Without the winding flag, a curve of several subpaths is filled with holes where they
         // overlap: VectorCraft's own choice of rule for it.
