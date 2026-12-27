@@ -53,6 +53,16 @@ fn opened(bytes: &[u8]) -> Vec<String> {
     rows(&r.document)
 }
 
+/// The rows of `bytes` as they open, with the one warning that art on a layer that doesn't print shares
+/// a group that prints.
+#[track_caller]
+fn opened_printing_whole(bytes: &[u8]) -> Vec<String> {
+    let r = import_with_report(bytes, &ImportOptions::default()).unwrap();
+    let layers: Vec<&String> = r.warnings.iter().filter(|w| w.contains("layer")).collect();
+    assert!(matches!(layers[..], [w] if w.contains("went to that art's layer, which prints")), "{:?}", r.warnings);
+    rows(&r.document)
+}
+
 /// Draws the form `/X0`.
 const DRAWN: &str = "q /X0 Do Q";
 /// Draws the image `/X0` in the top right corner.
@@ -131,19 +141,20 @@ fn an_image_that_does_not_print_leaves_the_form_round_it() {
     assert_eq!(opened(&withheld), ["0 Notes withheld", "1 red", "1 other"]);
 }
 
-/// A transparency group is one object on one layer. With art that prints in it, all of it does.
+/// A transparency group is one object on one layer. With art that prints in it, all of it does, with a
+/// warning.
 #[test]
 fn a_transparency_group_prints_unless_all_of_it_does_not() {
     let entries = "/Group << /S /Transparency >> /Resources << /XObject << /X0 {x1} >> >>";
     let content = format!("/Half gs {DRAWN}");
     let around = form(entries, &format!("{DRAWN_IMAGE} {RED}"));
-    let rows = opened(&file(&NOTES_AND_CHILD, &[around, image("/OC {0}")], &content, ""));
+    let rows = opened_printing_whole(&file(&NOTES_AND_CHILD, &[around, image("/OC {0}")], &content, ""));
     assert_eq!(rows, ["0 Page 1", "1 other", "0 Notes withheld"]);
     // A tag of another group that doesn't print comes before the art that does.
     let groups = [("Notes", NO_PRINT), ("Proof", NO_PRINT)];
     let entries = "/Group << /S /Transparency >> /Resources << /XObject << /X0 {x1} >> /Properties << /G1 {1} >> >>";
     let around = form(entries, &format!("{DRAWN_IMAGE} /OC /G1 BDC {GREEN} EMC {RED}"));
-    let rows = opened(&file(&groups, &[around, image("/OC {0}")], &content, ""));
+    let rows = opened_printing_whole(&file(&groups, &[around, image("/OC {0}")], &content, ""));
     assert_eq!(rows, ["0 Page 1", "1 other", "0 Notes withheld", "0 Proof withheld"]);
     let own = form("/Group << /S /Transparency >> /OC {0}", &format!("{RED} {GREEN}"));
     let rows = opened(&file(&NOTES_AND_CHILD, &[own], &content, ""));

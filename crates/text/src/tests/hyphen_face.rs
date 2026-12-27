@@ -43,6 +43,46 @@ fn a_font_without_a_hyphen_takes_the_fallback_fonts() {
     }
 }
 
+/// In a font without a space, a line still ends at a soft hyphen, with the hyphen drawn, and the
+/// characters beside a soft hyphen keep their widths, left to right and right to left.
+#[test]
+fn a_soft_hyphen_in_a_font_without_a_space_keeps_its_place() {
+    use crate::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, right_to_left_optical_font};
+    const FAMILY: &str = "Spaceless Sans";
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(limited_font(FAMILY, "SpacelessSans-Regular", "internatolz-").expect("the test font builds")), 1);
+    assert_eq!(db.add_font(right_to_left_optical_font().expect("the test font builds")), 1);
+    let point = |family: &str, text: &str| {
+        let style = CharStyle { font_family: family.into(), size: 20.0, ..CharStyle::default() };
+        TextObject::point(Point::ZERO, text, style)
+    };
+    let mut t = point(FAMILY, "internation\u{AD}alization");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 120.0, 300.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    t.para.hyphenate = false;
+    for composer in [Composer::SingleLine, Composer::EveryLine] {
+        t.para.composer = composer;
+        let lay = layout(&db, &t);
+        assert_eq!(lay.lines[0].end, "internation\u{AD}".len(), "{composer:?}: {:?}", lay.lines);
+        assert_eq!(lay.glyphs.iter().filter(|g| g.len == 0 && g.gid != 0).count(), 1, "{composer:?}: one hyphen is drawn");
+    }
+    for (family, hyphenated, plain) in [
+        (FAMILY, "\u{AD}lone", "lone"),
+        (FAMILY, "lo\u{AD}\u{AD}ne", "lone"),
+        (FAMILY, "lone\u{AD}", "lone"),
+        (RIGHT_TO_LEFT_OPTICAL_FAMILY, "א\u{AD}ב", "אב"),
+        (RIGHT_TO_LEFT_OPTICAL_FAMILY, "אב\u{AD}", "אב"),
+    ] {
+        // The glyph and advance of each character that is drawn, in drawing order.
+        let drawn = |text: &str| -> Vec<(u32, f64)> {
+            let lay = layout(&db, &point(family, text));
+            lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| (g.gid, g.advance)).collect()
+        };
+        assert_eq!(drawn(plain).len(), plain.chars().count(), "{plain}");
+        assert_eq!(drawn(hyphenated), drawn(plain), "{hyphenated:?}");
+    }
+}
+
 /// A centered line that ends at a soft hyphen with no room for the hyphen is aligned without the
 /// tracking after its last letter, in a font that has a hyphen too.
 #[test]
