@@ -12,7 +12,22 @@ User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
 
 ## Cutting a release
 
-1. **Bump the version** on `main`. It lives in exactly one place, `[workspace.package] version`
+1. **Update What's New** on `main`, for a new major or minor version. In
+   `crates/ui-egui/src/whats_new/features.rs`, set `RELEASE` to the release (`0.4` for 0.4.0 and its
+   release candidates), remove the last release's entries and their pictures in `assets/whats-new/`,
+   and add the main new features. The comment at the top of the file says what an entry needs. A
+   patch release keeps the list. Then run the check:
+
+   ```sh
+   cargo xtask whats-new --version 0.4.0
+   ```
+
+   It fails when the list is for another release or has no entries, and when an entry is left from an
+   earlier release or has no picture. The Release workflow runs it before it builds anything, with the
+   version it builds, and stops there when it fails; the nightly dry run on `main` only warns. The job's
+   summary lists the merged pull requests with the `enhancement` label since the last published release
+   that no entry names in its `// Pull requests:` comment.
+2. **Bump the version** on `main`. It lives in exactly one place, `[workspace.package] version`
    in the root `Cargo.toml`; every crate inherits it and the packaging scripts read it from there:
 
    ```sh
@@ -20,15 +35,16 @@ User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
    cargo xtask version set 0.4.0       # or 0.4.0-rc.1; updates Cargo.toml and Cargo.lock
    ```
 
-   Commit the change (`Cargo.toml` + `Cargo.lock`) through the normal review flow, as a
+   `version set` prints a reminder when What's New is for another release. Commit the change
+   (`Cargo.toml` + `Cargo.lock`) through the normal review flow, as a
    `Release: VectorCraft v0.4.0` commit whose message says what changed for users.
-2. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
-3. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
+3. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
+4. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
    Releases page has a draft `VectorCraft v0.4.0`, targeting the pushed commit, with every
    artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests.
-4. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there
+5. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there
    means a signing secret was missing and that artifact is unsigned.
-5. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
+6. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
    pre-release suffix (`-rc.1`) is marked as a pre-release.
 
 Pushing to `release` again before you publish rebuilds the same draft and replaces its assets.

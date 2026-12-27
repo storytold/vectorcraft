@@ -27,6 +27,7 @@ mod test_lint;
 mod ui_commands;
 mod version;
 mod web_fonts;
+mod whats_new;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -111,6 +112,12 @@ commands:
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
                   interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
                   hook; a no-op without CRAFT_FONTS_DIR)
+  whats-new [--version X.Y.Z[-pre]]
+                  fail when the entries of What's New are not for the release of the workspace
+                  version, or of --version, when there are none, or when one has no picture
+  whats-new uncovered <file>
+                  list the pull requests in <file>, one [number, \"title\"] a line, that no entry
+                  covers, as Markdown
 ";
 
 fn main() -> ExitCode {
@@ -153,6 +160,7 @@ fn main() -> ExitCode {
         Some("font-folder") => font_folder::run(&root(), &rest),
         Some("ico") => ico::run(&rest),
         Some("version") => version::run(&root(), &rest),
+        Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("test262") => test262::run_suite(),
         Some("web-fonts") => web_fonts::run(&root()),
