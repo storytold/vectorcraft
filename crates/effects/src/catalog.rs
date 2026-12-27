@@ -674,7 +674,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.charcoal",
             "Charcoal…",
             SKETCH,
-            "{thickness: 1..7 (1; above 1, dark flat areas get an outline inside their edges, which widens with it), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas full of detail are hatched along both diagonals with thin lines around the strokes, and an edge that rises to the right gets a line. What is left of flat areas and light ones stays white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{thickness: 1..7 (1; above 1, dark flat areas get an outline inside their edges with lighter art, which widens with it), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas full of detail are hatched along both diagonals with thin lines around the strokes, and an edge that rises to the right gets a line. What is left of flat areas and light ones stays white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"thickness": 1.0, "detail": 5.0, "lightDarkBalance": 50.0}),
         ),
         r(
@@ -745,7 +745,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.stamp",
             "Stamp…",
             SKETCH,
-            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it: the darkest areas print whole, and lighter ones where they are darker than their surroundings, so a large even area prints as an outline. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it: the darkest areas print whole, and lighter ones where they are darker than their surroundings, so a large even area beside lighter art prints as an outline. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"lightDarkBalance": 25.0, "smoothness": 5.0}),
         ),
         r(

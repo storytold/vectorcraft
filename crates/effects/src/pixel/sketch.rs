@@ -170,6 +170,10 @@ pub(super) fn halftone_pattern(px: &mut [[u8; 4]], w: usize, h: usize, space: &P
     let strength = |tone: f64| if even { ((0.04 + 0.025 * size + 0.0056 * contrast) * tone).min(0.27) } else { depth + more * tone };
     let wave = |v: f64| (TAU * (v / period).rem_euclid(1.0)).cos();
     for (i, v) in tones.v.iter_mut().enumerate() {
+        // Only the ends of uneven tones read what the object leaves open.
+        if even && px[i][3] == 0 {
+            continue;
+        }
         let q = place.at(i % w, i / w);
         // From -1 in the middle of the dark marks to 1 in the middle of the light ones.
         let screen = match kind {

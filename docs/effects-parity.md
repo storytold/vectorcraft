@@ -216,12 +216,12 @@ Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
 and keep its coverage. Charcoal hatches dark areas full of detail along both diagonals, with thin
 lines around the strokes; flat areas stay paper, outlined where their edge rises to the right and, above
-Thickness 1, all the way round inside dark ones (Thickness, Detail, Light/Dark Balance).
+Thickness 1, all the way round inside dark ones beside lighter art (Thickness, Detail, Light/Dark Balance).
 Photocopy prints where a pixel is darker than its surroundings, so large dark areas copy darkest along
 their edges and fade to paper inside (Detail widens the surroundings, Darkness sets the density of the
 black). Stamp reduces the object to solid black and white: the darkest areas print whole and lighter ones
-where they are darker than their surroundings, so a large even area prints as an outline (Light/Dark Balance,
-Smoothness). Sizes are in document points at any Document Raster Effects
+where they are darker than their surroundings, so a large even area beside lighter art prints as an outline (Light/Dark Balance,
+Smoothness). Neither filter compares the object with what is transparent around it. Sizes are in document points at any Document Raster Effects
 resolution, strokes and noise lie in document space around the object's centre, and all three preview
 live. Behaviour is an original visual approximation based on
 [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
