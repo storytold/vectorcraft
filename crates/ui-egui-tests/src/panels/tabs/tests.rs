@@ -3,6 +3,86 @@ use vectorcraft_engine::Session;
 
 include!("../../../../ui-egui/src/tests/support/panels/tabs/tests.rs");
 
+#[test]
+fn reset_panels_keep_a_tabs_x_wheel_as_a_separate_undo_step() {
+    for panel_name in ["character", "paragraph"] {
+        let (mut panel, id) = stops_panel(&[30.0], 0);
+        panel.app().run("text.setFormat", json!({"id": id, "underline": true, "spaceBefore": 8})).unwrap();
+        let before = panel.app().session.active().unwrap().doc.clone();
+        let steps = undo_steps(&panel.app());
+        panel.wheel_field("X:", 1);
+        assert_eq!(led_stops(&panel, id), led(&[(31.0, "a")]));
+        assert_eq!(undo_steps(&panel.app()), steps);
+        let moved = panel.app().session.active().unwrap().doc.clone();
+
+        panel.app().run(&format!("ui.{panel_name}.reset"), json!({})).unwrap();
+        assert_eq!(undo_steps(&panel.app()), steps + 2, "{panel_name}: the tab move and reset have separate undo steps");
+        let reset = panel.app().session.active().unwrap().doc.clone();
+        panel.end_wheel();
+        assert_eq!(panel.app().session.active().unwrap().doc, reset, "{panel_name}: the wheel's release leaves the reset in place");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().session.active().unwrap().doc, moved);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().session.active().unwrap().doc, before);
+    }
+}
+
+/// A wheel run over X moves the picked stop at each notch, past a neighbor that keeps its place, also after the two met.
+/// The panel shows the moving stop, which stays picked after the run, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_x_moves_the_picked_stop_past_its_neighbor_as_it_turns() {
+    use craft::ui::contract::Role;
+    let (mut panel, id) = stops_panel(&[30.0, 32.0], 0);
+    let before = undo_steps(&panel.app());
+    panel.wheel_field("X:", 1);
+    assert_eq!(led_stops(&panel, id), led(&[(31.0, "a"), (32.0, "b")]), "the first notch shows");
+    panel.wheel_on("X:", 1);
+    assert_eq!(led_stops(&panel, id).len(), 1, "the two stops meet at 32 pt");
+    panel.wheel_on("X:", 2);
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (34.0, "a")]), "the neighbor is back in its place");
+    assert_eq!(panel.value_role("Leader:", Role::TEXT_INPUT).as_deref(), Some("a"), "the panel shows the moving stop");
+    let revision = panel.app().session.active().unwrap().revision;
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.app().session.active().unwrap().revision, revision, "a still pointer changes nothing");
+    assert_eq!(undo_steps(&panel.app()), before, "the run is not over");
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (34.0, "a")]));
+    let finished = {
+        let app = panel.app();
+        (undo_steps(&app), app.ui.tabs_stop())
+    };
+    assert_eq!(finished, (before + 1, 1), "one undo step, the moved stop picked");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(led_stops(&panel, id), led(&[(30.0, "a"), (32.0, "b")]));
+}
+
+/// The text follows a value as it is typed in X. Escape and an emptied field put the stop back with no undo step and keep
+/// it picked, and Enter keeps the typed position as one undo step.
+#[test]
+fn typing_in_x_moves_the_picked_stop_as_it_is_typed() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut panel, id) = stops_panel(&[30.0, 50.0], 0);
+    let before = undo_steps(&panel.app());
+    let at_first = led(&[(30.0, "a"), (50.0, "b")]);
+    let moved = led(&[(50.0, "b"), (70.0, "a")]);
+    for (clears, end, stops, steps, picked) in
+        [(false, Key::Escape, &at_first, before, 0), (true, Key::Enter, &at_first, before, 0), (false, Key::Enter, &moved, before + 1, 1)]
+    {
+        draft(&mut panel, "X:", Role::SPIN_BUTTON, "70");
+        assert_eq!((led_stops(&panel, id), undo_steps(&panel.app())), (moved.clone(), before), "the typed position shows");
+        if clears {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        panel.key(end, Modifiers::NONE);
+        assert_eq!((&led_stops(&panel, id), undo_steps(&panel.app())), (stops, steps), "{end:?}, emptied: {clears}");
+        assert_eq!(panel.app().ui.tabs_stop(), picked, "{end:?}, emptied: {clears}");
+        assert!(!panel.app().session.in_interaction(), "{end:?}, emptied: {clears}: no preview is open");
+    }
+}
+
 /// A format command changes the stops during the X preview and shares its Undo step. The old draft cannot overwrite the new stops.
 #[test]
 fn an_x_draft_does_not_replace_stops_changed_by_a_format_command() {
@@ -34,6 +114,41 @@ fn an_x_draft_does_not_replace_stops_changed_by_a_format_command() {
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(stops_of(&panel.app(), ids[0]), fresh, "a fresh X edit applies after Undo");
     assert_eq!(stops_of(&panel.app(), ids[1]), before);
+}
+
+/// A wheel run over X in a paragraph with no stops adds one stop at its first notch and moves it.
+#[test]
+fn a_wheel_run_on_x_without_stops_adds_one_stop() {
+    let (mut panel, id) = stops_panel(&[], 0);
+    let before = undo_steps(&panel.app());
+    panel.wheel_field("X:", 2);
+    let shown = led_stops(&panel, id);
+    assert!(shown.len() == 1 && shown[0].0 > 0.0, "the stop shows before the run ends: {shown:?}");
+    panel.end_wheel();
+    assert_eq!((led_stops(&panel, id), undo_steps(&panel.app())), (shown, before + 1));
+}
+
+/// A wheel run over X ends where another command changes the stops, and leaves that command's stops alone. One whose text
+/// is no longer selected keeps what it set there and leaves the newly selected text alone.
+#[test]
+fn a_wheel_run_on_x_ends_with_the_stops_it_moves() {
+    let (mut panel, id) = stops_panel(&[30.0, 50.0], 0);
+    panel.wheel_field("X:", 1);
+    panel.app().run("text.tabs.set", json!({"stops": [{"position": 80, "leader": "c"}, {"position": 90, "leader": "d"}]})).unwrap();
+    panel.wheel_on("X:", 2);
+    panel.end_wheel();
+    assert_eq!(led_stops(&panel, id), led(&[(80.0, "c"), (90.0, "d")]), "the command's stops stay");
+
+    let (app, ids) = decimal_stops_app(2, &[40.0]);
+    let other = stops_of(&app, ids[1]);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.wheel_field("X:", 1);
+    panel.app().run("select.set", json!({"ids": [ids[1]]})).unwrap();
+    panel.frame();
+    panel.wheel_on("X:", 2);
+    panel.end_wheel();
+    assert_eq!(stops_of(&panel.app(), ids[0])[0].0, 41.0, "the first text keeps the notch it took");
+    assert_eq!(stops_of(&panel.app(), ids[1]), other, "the second takes none");
 }
 
 /// A value typed in the X, Leader or Align On field and not yet entered is dropped when the
@@ -166,6 +281,24 @@ fn a_field_value_typed_before_other_texts_join_the_selection_does_not_reach_them
             ids[0],
             ids[2]
         );
+    }
+}
+
+/// A Leader or Align On value typed for one stop and not yet entered is dropped when the ruler
+/// picks another stop of the paragraph with the same leader and alignment character.
+#[test]
+fn a_field_value_typed_before_another_stop_is_picked_does_not_reach_that_stop() {
+    use craft::ui::contract::Role;
+    for (label, typed) in [("Leader:", "-"), ("Align On:", ",")] {
+        let (app, ids) = decimal_stops_app(1, &[30.0, 60.0]);
+        let before = stops_of(&app, ids[0]);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.app().ui.set_tabs_stop(0);
+        draft(&mut panel, label, Role::TEXT_INPUT, typed);
+        panel.app().ui.set_tabs_stop(1);
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(stops_of(&panel.app(), ids[0]), before, "{label} {typed:?} typed for the first stop, entered after picking the second");
     }
 }
 

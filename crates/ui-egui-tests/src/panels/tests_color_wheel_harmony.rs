@@ -2,12 +2,45 @@
 //! rule's other colors, `ui.colorWheel`'s `harmony` and `harmonyRule`, and the saved settings.
 
 use serde_json::json;
-use vectorcraft_color::harmony::Harmony;
+use vectorcraft_color::Color;
+use vectorcraft_color::harmony::{self, Harmony};
 use vectorcraft_engine::Session;
 
 use super::color_wheel::{Settings, harmony_rules};
+use super::tests_color_wheel::Panel;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
+
+include!("../../../ui-egui/src/tests/support/panels/tests_color_wheel_harmony.rs");
+
+/// With the complementary rule and a red fill, the marker is the complement the rule gives, and
+/// picking it sets the fill to that color, as one undo step.
+#[test]
+fn a_complementary_marker_sits_opposite_and_a_click_applies_it() {
+    let mut p = Panel::new(app(json!("#ff0000"), "complementary"));
+    assert_eq!(p.value("Harmony color").as_deref(), Some("#00ffff"));
+    let undo = undo_len(&p.app());
+    p.click("Harmony color");
+    let want = harmony::apply(Harmony::Complementary, Color::rgb(1.0, 0.0, 0.0))[1];
+    assert_eq!(fill(&p.app()).to_hex(), want.to_hex());
+    assert_eq!(undo_len(&p.app()), undo + 1);
+}
+
+/// No markers show with Show Harmony off, in the box view, or with no color to edit.
+#[test]
+fn markers_show_only_on_the_wheel_with_a_color() {
+    let shown = |p: &Panel| p.fx.by_label("Harmony color").is_some();
+    assert!(shown(&Panel::new(app(json!("#ff0000"), "triad"))));
+    let mut a = app(json!("#ff0000"), "triad");
+    a.run("ui.colorWheel", json!({"harmony": false})).unwrap();
+    assert!(!shown(&Panel::new(a)));
+    let mut a = app(json!("#ff0000"), "triad");
+    a.run("ui.colorWheel", json!({"view": "box"})).unwrap();
+    assert!(!shown(&Panel::new(a)));
+    let mut a = app(json!("#ff0000"), "triad");
+    a.run("paint.setFill", json!({"none": true})).unwrap();
+    assert!(!shown(&Panel::new(a)));
+}
 
 /// `ui.colorWheel` sets and answers `harmony` and `harmonyRule`, takes a rule's label as well as its
 /// id, and answers an error that changes nothing for a value that is not a boolean or a rule

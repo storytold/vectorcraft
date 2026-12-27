@@ -158,7 +158,7 @@ thread_local! {
 pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
 
 /// The first selected Repeater's options as `object.repeater.info` reports them.
-fn selected(app: &mut VectorcraftApp) -> Option<Value> {
+pub(crate) fn selected(app: &mut VectorcraftApp) -> Option<Value> {
     let st = app.session.active()?;
     let key = (st.uid, st.revision, st.selection.clone(), app.session.prefs.repeater_resize_changes_count);
     let preview = app.session.in_interaction();
@@ -1057,44 +1057,6 @@ mod tests {
 
     include!("../tests/support/panels/repeater/tests.rs");
 
-    fn option(panel: &Panel, key: &str) -> Value {
-        let mut app = panel.app();
-        selected(&mut app).unwrap()[key].clone()
-    }
-
-    #[test]
-    fn ring_spacing_edits_only_the_shape_options() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({"geometry":"shapes","shapeOptions":{"rings":2}})).unwrap();
-        panel.frame();
-        let spacing = option(&panel, "shapeOptions")["ringSpacing"].clone();
-        let path = option(&panel, "pathOptions");
-        panel.type_into("Ring Spacing", "18");
-        assert_eq!(option(&panel, "shapeOptions")["ringSpacing"], 18.0);
-        assert_eq!(option(&panel, "shapeOptions")["rings"], 2);
-        assert_eq!(option(&panel, "pathOptions"), path);
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(option(&panel, "shapeOptions")["ringSpacing"], spacing);
-    }
-
-    #[test]
-    fn repeater_review_linked_edit_targets_only_the_displayed_repeater() {
-        let mut panel = panel();
-        let first = selected(&mut panel.app()).unwrap()["id"].as_u64().unwrap();
-        panel.app().run("edit.duplicate", json!({"dx":200})).unwrap();
-        let second = selected(&mut panel.app()).unwrap()["id"].as_u64().unwrap();
-        panel.app().run("object.repeater.options", json!({"extentW":10,"extentH":20})).unwrap();
-        panel.app().run("select.all", json!({})).unwrap();
-        let displayed = selected(&mut panel.app()).unwrap()["id"].as_u64().unwrap();
-        let other = if displayed == first { second } else { first };
-        panel.app().session.prefs.constrain_proportions = true;
-        let before = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other)).unwrap().clone();
-        panel.frame();
-        panel.type_into("Extent W", "30");
-        assert_eq!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other)).unwrap(), &before);
-        assert_eq!(option(&panel, "extentW"), json!(30.0));
-    }
-
     #[test]
     fn repeater_review_repeat_options_keeps_a_visible_panel_open() {
         let panel = panel();
@@ -1710,146 +1672,6 @@ mod tests {
         assert!(panel.enabled("Make"), "the default settings fit the selection");
     }
 
-    #[test]
-    fn a_field_sets_the_selected_repeaters_option_as_one_undo_step() {
-        let mut panel = panel();
-        panel.frame();
-        panel.type_into("Space X", "4");
-        assert_eq!(option(&panel, "spaceX"), json!(4.0));
-        panel.type_into("Shift X", "50");
-        assert_eq!(option(&panel, "shiftX"), json!(50.0));
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(option(&panel, "shiftX"), json!(0.0), "one step undoes the shift alone");
-        assert_eq!(option(&panel, "spaceX"), json!(4.0));
-    }
-
-    #[test]
-    fn the_hex_grid_sets_the_spacing_until_a_space_is_edited() {
-        let mut panel = panel();
-        panel.frame();
-        assert!(!panel.shows("Gap"));
-        panel.click("Hex Grid");
-        panel.click("Automatic");
-        assert_eq!(option(&panel, "hexGrid"), json!("auto"));
-        // The source is wider than it is tall, so its hexagons line up in columns.
-        assert_eq!((option(&panel, "shiftX"), option(&panel, "shiftY")), (json!(0.0), json!(50.0)));
-        panel.type_into("Gap", "2");
-        assert_eq!((option(&panel, "hexGap"), option(&panel, "spaceY")), (json!(2.0), json!(2.0)));
-        // One extent alone keeps the source's proportions.
-        panel.app().session.prefs.constrain_proportions = false;
-        panel.type_into("Extent W", "40");
-        assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(20.0)));
-        assert_eq!(option(&panel, "hexGrid"), json!("auto"));
-        panel.type_into("Space X", "4");
-        assert_eq!((option(&panel, "hexGrid"), option(&panel, "spaceX")), (json!("none"), json!(4.0)));
-        assert_eq!(option(&panel, "shiftY"), json!(50.0), "the rest of the spacing stays");
-        assert!(!panel.shows("Gap"));
-    }
-
-    /// Artwork edited after the hex grid was set has other proportions than the cell, and the typed extent holds.
-    #[test]
-    fn a_linked_extent_in_a_hex_grid_keeps_the_typed_length() {
-        let mut panel = panel();
-        {
-            let mut app = panel.app();
-            app.session.prefs.constrain_proportions = true;
-            app.run("object.repeater.options", json!({ "hexGrid": "auto" })).unwrap();
-            let id = NodeId(selected(&mut app).unwrap()["id"].as_u64().unwrap());
-            let tall = app.run("shape.rectangle", json!({"x": 150, "y": 50, "width": 10, "height": 20})).unwrap();
-            let tall = NodeId(tall["id"].as_u64().unwrap());
-            let kind = app.session.active().unwrap().doc.node(tall).unwrap().kind.clone();
-            app.session
-                .edit("Edit Artwork", |doc, _| {
-                    let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!("a Repeater") };
-                    std::sync::Arc::make_mut(&mut spec.source[0]).kind = kind;
-                    Ok(())
-                })
-                .unwrap();
-            app.run("select.set", json!({ "ids": [id.0] })).unwrap();
-        }
-        panel.frame();
-        panel.type_into("Extent W", "40");
-        assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(80.0)));
-    }
-
-    #[test]
-    fn linked_extents_keep_a_non_square_sources_proportions_and_undo_together() {
-        let mut panel = panel();
-        panel.app().session.prefs.constrain_proportions = true;
-        let steps = panel.app().session.active().unwrap().history.undo.len();
-        panel.frame();
-        let w = option(&panel, "extentW").as_f64().unwrap();
-        let h = option(&panel, "extentH").as_f64().unwrap();
-        panel.type_into("Extent W", "40");
-        let new_w = option(&panel, "extentW").as_f64().unwrap();
-        let new_h = option(&panel, "extentH").as_f64().unwrap();
-        assert!(new_w > w && new_h > h);
-        assert!((new_h / new_w - h / w).abs() < 1e-9);
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(option(&panel, "extentW"), json!(w));
-        assert_eq!(option(&panel, "extentH"), json!(h));
-    }
-
-    #[test]
-    fn the_flip_buttons_and_check_boxes_toggle_their_options() {
-        let mut panel = panel();
-        panel.frame();
-        panel.click("Flip Alternate Columns Vertically");
-        assert_eq!(option(&panel, "flipColumnsVertical"), json!(true));
-        assert_eq!(option(&panel, "flipRowsHorizontal"), json!(false));
-        panel.click("Clipped Content");
-        assert_eq!(option(&panel, "clipped"), json!(false));
-    }
-
-    /// The grid of the selected Repeater.
-    fn grid(panel: &Panel) -> vectorcraft_doc::repeater::RepeaterGrid {
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        let grid = st.selection.objects.iter().find_map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-            Some(vectorcraft_doc::NodeKind::Repeat(spec)) => match &spec.kind {
-                vectorcraft_doc::RepeatKind::Repeater(grid) => Some((**grid).clone()),
-                _ => None,
-            },
-            _ => None,
-        });
-        grid.unwrap()
-    }
-
-    /// What the selected Repeater's flip does to its copies on the page, read from the layout:
-    /// whether the mirrored copies make up every other row of the page rather than every other
-    /// column, read from the nearest mirrored and kept copies and meaningful only while Shift X and
-    /// Shift Y leave those lines straight; whether they mirror nearer left to right than top to
-    /// bottom; and whether the mirror is tilted off the page's axes.
-    fn page_flip(panel: &Panel) -> (bool, bool, bool) {
-        use craft_geom::{Affine, FillRule, Rect, shapes};
-        use vectorcraft_doc::repeater::repeater_transforms;
-        let source = Rect::new(0.0, 0.0, 20.0, 10.0);
-        let grid = vectorcraft_doc::repeater::RepeaterGrid { clipped: false, ..grid(panel) };
-        let boundary = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
-        let copies = repeater_transforms(&grid, source, &boundary, FillRule::NonZero);
-        let (mirrored, kept): (Vec<_>, Vec<_>) = copies.iter().partition(|m| m.determinant() < 0.0);
-        assert!(!mirrored.is_empty() && !kept.is_empty(), "the flip mirrors some copies and keeps the others");
-        // A mirror along the page's axes keeps x and y apart: its matrix has no `b` term.
-        let look = |m: &Affine| {
-            let [a, b, ..] = m.as_coeffs();
-            (a < 0.0, b.abs() > 1e-9)
-        };
-        let (left_right, tilted) = look(mirrored[0]);
-        assert!(mirrored.iter().all(|&m| look(m) == (left_right, tilted)), "every mirrored copy mirrors the same way");
-        // Each transform takes the document point that the grid's source frame measures as the
-        // source's center to the middle of the copy's cell. The nearest mirrored and kept copies are
-        // in neighboring rows (or columns) of the grid, so the step between them runs nearer up and
-        // down the page when the mirrored copies make up page rows.
-        let middle = grid.source_frame().inverse() * source.center();
-        let step = mirrored
-            .iter()
-            .flat_map(|m| kept.iter().map(move |k| **k * middle - **m * middle))
-            .min_by(|a, b| a.hypot2().total_cmp(&b.hypot2()))
-            .unwrap();
-        (step.y.abs() > step.x.abs(), left_right, tilted)
-    }
-
     /// On a grid without Shift X or Shift Y, each flip button's icon shows how its mirrored lines
     /// lie on the page, as read from the layout. Its description names the grid rows or columns it
     /// flips and the page direction of the mirror, with "tilted with the grid" when the angle is off
@@ -1958,137 +1780,6 @@ mod tests {
         }
     }
 
-    /// The layout turns the grid by a whole number of quarter turns exactly, however large the angle
-    /// is, so the flip description keeps to the page's axes and gives the direction the copies mirror.
-    #[test]
-    fn a_huge_multiple_of_a_quarter_turn_keeps_the_flip_descriptions_on_the_page_axes() {
-        for (angle, expected) in [
-            (90.0 * 2f64.powi(54), "Mirror every other grid row left to right"),
-            (90.0 * (2f64.powi(40) + 1.0), "Mirror every other grid row top to bottom"),
-        ] {
-            let mut panel = panel();
-            panel.app().run("object.repeater.options", json!({ "angle": angle })).unwrap();
-            panel.frame();
-            panel.click("Flip Alternate Rows Horizontally");
-            let (_, left_right, tilted) = page_flip(&panel);
-            assert!(!tilted, "the layout keeps the grid on the page's axes at {angle}°");
-            assert_eq!(left_right, expected.ends_with("left to right"), "the direction the copies mirror at {angle}°");
-            panel.frame();
-            assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some(expected), "at {angle}°");
-        }
-    }
-
-    /// A huge angle that is no multiple of 90 degrees turns the grid off the page's axes. The flip
-    /// description then says "tilted with the grid".
-    #[test]
-    fn a_huge_angle_that_turns_the_grid_off_the_page_axes_is_described_as_tilted() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "angle": (90.0 * 2f64.powi(54)).next_up() })).unwrap();
-        panel.frame();
-        panel.click("Flip Alternate Rows Horizontally");
-        let (_, left_right, tilted) = page_flip(&panel);
-        assert!(tilted, "the layout turns the grid off the page's axes");
-        panel.frame();
-        let expected = if left_right {
-            "Mirror every other grid row left to right, tilted with the grid"
-        } else {
-            "Mirror every other grid row top to bottom, tilted with the grid"
-        };
-        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some(expected));
-    }
-
-    #[test]
-    fn geometry_select_shows_properties_of_the_selected_path_layout() {
-        let mut panel = panel();
-        panel.frame();
-        panel.click("Geometry");
-        panel.click("Offset Path");
-        assert_eq!(option(&panel, "geometry"), json!("offsetPath"));
-        panel.type_into("Spacing", "8");
-        assert_eq!(option(&panel, "pathOptions")["spacing"], json!(8.0));
-        panel.click("Rotate by Path");
-        assert_eq!(option(&panel, "pathOptions")["rotateByPath"], json!(true));
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(option(&panel, "geometry"), json!("offsetPath"));
-        assert_eq!(option(&panel, "pathOptions")["rotateByPath"], json!(false));
-    }
-
-    #[test]
-    fn fixed_segment_gap_raises_a_zero_gap_in_the_same_undo_step() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({"geometry": "waves", "pathOptions": {"gap": 0}})).unwrap();
-        let steps = panel.app().session.active().unwrap().history.undo.len();
-        panel.frame();
-        panel.click("Fixed Segment Gap");
-        let path = option(&panel, "pathOptions");
-        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(MIN_FIXED_SEGMENT_GAP)));
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
-        panel.app().run("edit.undo", json!({})).unwrap();
-        let path = option(&panel, "pathOptions");
-        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(false), json!(0.0)));
-
-        // A positive gap stays as it is.
-        panel.app().run("object.repeater.options", json!({"pathOptions": {"gap": 7}})).unwrap();
-        panel.frame();
-        panel.click("Fixed Segment Gap");
-        let path = option(&panel, "pathOptions");
-        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(7.0)));
-    }
-
-    #[test]
-    fn automatic_segments_raise_a_zero_fixed_segment_gap() {
-        let mut panel = panel();
-        let fixed = json!({"geometry": "waves", "pathOptions": {"fixedSegments": 4, "fixedSegmentGap": true, "gap": 0}});
-        panel.app().run("object.repeater.options", fixed).unwrap();
-        let steps = panel.app().session.active().unwrap().history.undo.len();
-        panel.frame();
-        panel.type_into("Fixed Segments (0 = Auto)", "0");
-        let path = option(&panel, "pathOptions");
-        assert_eq!((path["fixedSegments"].clone(), path["gap"].clone()), (json!(0), json!(MIN_FIXED_SEGMENT_GAP)));
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
-    }
-
-    #[test]
-    fn a_radial_fixed_segment_gap_keeps_a_zero_path_gap() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({"geometry": "concentric", "pathOptions": {"gap": 0}})).unwrap();
-        panel.frame();
-        panel.click("Fixed Segment Gap");
-        let path = option(&panel, "pathOptions");
-        assert_eq!((path["fixedSegmentGap"].clone(), path["gap"].clone()), (json!(true), json!(0.0)));
-    }
-
-    #[test]
-    fn switching_to_waves_raises_a_zero_gap_left_by_a_radial_fixed_gap() {
-        let mut panel = panel();
-        let radial = json!({"geometry": "concentric", "pathOptions": {"gap": 0, "fixedSegmentGap": true}});
-        panel.app().run("object.repeater.options", radial).unwrap();
-        let steps = panel.app().session.active().unwrap().history.undo.len();
-        panel.frame();
-        panel.click("Geometry");
-        panel.click("Waves");
-        assert_eq!(option(&panel, "geometry"), json!("waves"));
-        assert_eq!(option(&panel, "pathOptions")["gap"], json!(MIN_FIXED_SEGMENT_GAP));
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
-    }
-
-    #[test]
-    fn the_backdrop_pickers_and_fields_edit_the_repeaters_options() {
-        let mut panel = panel();
-        panel.frame();
-        panel.click("Scaling");
-        panel.click("Backdrop Content");
-        assert_eq!(option(&panel, "scaling"), json!("backdropContent"));
-        panel.type_into("Scale Min", "32");
-        assert_eq!(option(&panel, "scaleMin"), json!(32.0));
-        panel.click("Rotate by Tone");
-        panel.type_into("Tone Rotation", "90");
-        assert_eq!(option(&panel, "toneRotation"), json!(90.0));
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(option(&panel, "toneRotation"), json!(45.0));
-        assert_eq!(option(&panel, "rotateByTone"), json!(true));
-    }
-
     /// The Repeater's own `resizeChangesCount`, set to `choice` when the caller gives one.
     fn resize_choice(panel: &Panel, choice: Option<Option<bool>>) -> Option<bool> {
         let mut app = panel.app();
@@ -2154,36 +1845,6 @@ mod tests {
         assert_eq!(resize_choice(&panel, None), Some(false), "the click turned the shown option off");
     }
 
-    #[test]
-    fn sunflower_uses_spacing_and_fixed_count_with_path_nodes_mode() {
-        let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({"geometry": "sunflower", "pathOptions": {"mode": "nodes", "fixedCount": 0}})).unwrap();
-        panel.frame();
-        assert_eq!(option(&panel, "pathOptions")["mode"], json!("nodes"));
-        assert!(panel.enabled_role("Spacing", Role::SPIN_BUTTON));
-        assert!(panel.enabled_role("Fixed Count (0 = Auto)", Role::SPIN_BUTTON));
-    }
-
-    /// A dimmed option takes no edit and records no undo step, and says which option turns it on.
-    #[test]
-    fn a_dimmed_option_takes_no_edit_and_names_the_option_that_turns_it_on() {
-        let mut panel = panel();
-        panel.frame();
-        let steps = panel.app().session.active().unwrap().history.undo.len();
-        let before = option(&panel, "toneRotation");
-        panel.type_into("Tone Rotation", "90");
-        assert_eq!(option(&panel, "toneRotation"), before);
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps);
-
-        let at = panel.rect_role("Tone Rotation", Role::SPIN_BUTTON).center();
-        panel.frame_with(vec![egui::Event::PointerMoved(at)]);
-        panel.advance(2.0);
-        panel.frame();
-        panel.frame();
-        let shown: Vec<String> = panel.texts().into_iter().map(|(text, _)| text).collect();
-        assert!(shown.iter().any(|text| text.contains("Turn on Rotate by Tone")), "{shown:?}");
-    }
-
     /// Use Selected Template Group keeps its place, dimmed until one group of named areas is selected with the Repeater.
     #[test]
     fn the_template_group_button_stays_and_dims_without_a_template_group() {
@@ -2229,42 +1890,5 @@ mod tests {
         panel.frame();
         assert!(!panel.enabled_role(RESIZE_COUNT, Role::CHECK_BOX));
         assert!(panel.enabled_role("Vertical First", Role::CHECK_BOX));
-    }
-
-    #[test]
-    fn copy_rotation_is_offered_in_every_layout() {
-        let mut panel = panel();
-        panel.frame();
-        let steps = panel.app().session.active().unwrap().history.undo.len();
-        panel.type_into("Copy Rotation", "30");
-        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
-        assert_eq!(option(&panel, "angle"), json!(0.0), "the grid's angle stays as it was");
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
-        panel.app().run("object.repeater.options", json!({"geometry": "alongPath"})).unwrap();
-        panel.frame();
-        panel.type_into("Copy Rotation", "-15");
-        assert_eq!(option(&panel, "copyRotation"), json!(-15.0));
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
-        panel.app().run("object.repeater.options", json!({"geometry": "recursion"})).unwrap();
-        panel.frame();
-        panel.type_into("Copy Rotation", "45");
-        assert_eq!(option(&panel, "copyRotation"), json!(45.0));
-    }
-
-    #[test]
-    fn with_no_repeater_selected_make_builds_one_from_the_selection() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
-        let mut panel = Panel::new(app, show);
-        panel.frame();
-        assert!(!panel.enabled("Make"), "one object selected");
-        panel.app().run("select.all", json!({})).unwrap();
-        panel.frame();
-        panel.click("Make");
-        let mut app = panel.app();
-        assert!(selected(&mut app).is_some());
     }
 }

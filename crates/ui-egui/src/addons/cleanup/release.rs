@@ -52,6 +52,3 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             .values(Bind::bound(fields))
     })
 }
-
-#[cfg(test)]
-mod tests;

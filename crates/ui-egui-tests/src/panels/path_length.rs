@@ -115,4 +115,14 @@ mod tests {
         assert!(!field(&panel).1);
         assert!(panel.texts().iter().any(|(text, _)| text.contains("nothing selected")), "{:?}", panel.texts());
     }
+
+    #[test]
+    fn the_window_menu_command_shows_the_panel() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
+        assert!(crate::panel_docking::showing(&app.ui, ID));
+        let panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, ID));
+        assert!(panel.shows_role("Length", Role::SPIN_BUTTON), "{:?}", panel.read_out());
+    }
 }
