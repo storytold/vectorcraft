@@ -91,7 +91,9 @@ use vectorcraft_doc::hit::{
     selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
 use vectorcraft_doc::segment_length::segment_length;
-use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides};
+use vectorcraft_doc::{
+    AnchorRef, Dash, Document, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides,
+};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -105,7 +107,7 @@ use crate::select::{
     selection_bounds, unselected_center_at,
 };
 use crate::shared::{self, SharedAnchors, SharedSegment, TakenAlong};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn, marks};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
 #[derive(Clone, Debug)]
@@ -1375,19 +1377,29 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     })
 }
 
-/// The anchors whose direction handles show, and drag, with the tools that edit anchors
-/// ([`crate::catalog::edits_anchors`]): the direct-selected anchors of a path, every anchor of a
-/// path selected as a whole. Selection & Anchor Display → Show handles when multiple anchors are
-/// selected off, none while more than one anchor is selected.
-fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+/// The most selected anchors whose direction handles show and drag ([`marked_anchors`]). The
+/// canvas's marks of the selected paths have the same limit.
+pub const MAX_MARKED_ANCHORS: usize = 20_000;
+
+/// The anchors of the selected paths, and of selected type's paths, whose direction handles can
+/// show, as (object, subpath, anchor, the anchor as drawn): the direct-selected anchors of a path,
+/// every anchor of a path selected as a whole. An anchor of a path with selected segments keeps
+/// only its handles on those. None when there are more than [`MAX_MARKED_ANCHORS`]. The canvas
+/// marks these on a selection with too many points to mark whole.
+pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
-    for &id in &cx.selection.objects {
-        let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { continue };
-        let shown = cx.selection.partial(id);
-        v.extend(pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai)))).map(|(si, ai, a)| {
+    for &id in &selection.objects {
+        let Some(pd) = drawn::drawn_part(doc, id, handle_path) else { continue };
+        let shown = selection.partial(id);
+        // The picked anchors are looked up, so that a few of a long path do not take a pass over all of it.
+        let every = shown.is_none().then(|| pd.anchors()).into_iter().flatten();
+        let named = shown.into_iter().flatten().filter_map(|&(si, ai)| Some((si, ai, pd.subpaths.get(si)?.anchors.get(ai)?)));
+        let picked = every.chain(named);
+        // One past the limit is enough to know that there are too many.
+        v.extend(picked.take(MAX_MARKED_ANCHORS + 1 - v.len()).map(|(si, ai, a)| {
             let mut a = *a;
             if let Some(sp) = pd.subpaths.get(si) {
-                let (inside, outside) = cx.selection.handle_sides(id, si, ai, sp);
+                let (inside, outside) = selection.handle_sides(id, si, ai, sp);
                 if !inside {
                     a.h_in = a.p;
                 }
@@ -1397,7 +1409,18 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
             }
             (id, si, ai, a)
         }));
+        if v.len() > MAX_MARKED_ANCHORS {
+            return vec![];
+        }
     }
+    v
+}
+
+/// The anchors whose direction handles show, and drag, with the tools that edit anchors
+/// ([`crate::catalog::edits_anchors`]): the [`marked_anchors`]. Selection & Anchor Display → Show
+/// handles when multiple anchors are selected off, none while more than one anchor is selected.
+fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+    let mut v = marked_anchors(cx.doc, cx.selection);
     if !cx.handles_multiple && v.len() > 1 {
         v.clear();
     }
@@ -1463,6 +1486,7 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
 /// subpath, anchor, is_out). The canvas paints the anchors of the selected objects over the
 /// handle ends, so an end with one of those anchors that [`hit_anchor`] picks no farther from
 /// `p` is left to the anchor; a press nearer to the end than to that anchor still takes the end.
+/// Anchors that the canvas does not mark leave the end to the press ([`shown_path_anchors`]).
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
     hit_handle_over(cx, p, tol, || picked_anchor_owners(cx))
 }
@@ -1491,14 +1515,29 @@ pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl
     (!selected_anchor_within(cx, p, d, owners())).then_some(handle)
 }
 
-/// Whether an anchor of one of `owners` that is selected (a member of a selected group included)
-/// and that no clipping mask hides lies no farther than `d` from `p`.
+/// The anchors of paths that the canvas marks when the selection has too many points for it to mark
+/// them all ([`marked_anchors`], as (path, subpath, anchor)). None when it marks every anchor.
+fn shown_path_anchors(cx: &ToolContext) -> Option<HashSet<(NodeId, usize, usize)>> {
+    let hides = marks::ViewHides { templates: cx.hide_templates, guides: !cx.guides_visible };
+    let selected = cx.selection.objects.iter().filter_map(|&id| cx.doc.node(id));
+    marks::over_limit(selected, |_| 0, hides, MAX_MARKED_ANCHORS)
+        .then(|| marked_anchors(cx.doc, cx.selection).into_iter().map(|(id, si, ai, _)| (id, si, ai)).collect())
+}
+
+/// Whether an anchor of one of `owners` that is selected (a member of a selected group included),
+/// that the canvas or the tool marks ([`shown_path_anchors`]) and that no clipping mask hides lies
+/// no farther than `d` from `p`.
 fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>) -> bool {
     let selected = in_selection_all(cx);
     let masks = Masks::new(cx);
+    // Counted only once an anchor lies within reach.
+    let shown = LazyCell::new(|| shown_path_anchors(cx));
     owners.into_iter().filter(|id| selected.contains(id)).any(|id| {
         let shows = masks.show(id);
-        drawn_editable_path(cx, id).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d && shows(a.p)))
+        // The tools mark the anchors of type themselves, however many points are selected.
+        let by_tool = !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }));
+        let marked = |si, ai| by_tool || (*shown).as_ref().is_none_or(|set| set.contains(&(id, si, ai)));
+        drawn_editable_path(cx, id).is_some_and(|pd| pd.anchors().any(|(si, ai, a)| a.p.distance(p) <= d && shows(a.p) && marked(si, ai)))
     })
 }
 

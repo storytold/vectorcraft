@@ -19,7 +19,7 @@ use craft::ui::canvas::{CanvasSpace, canvas_space};
 use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
-use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
+use craft_geom::{Anchor, AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
@@ -32,7 +32,7 @@ use crate::panels::memo::Memo;
 use super::cursor::ViewKey;
 use super::outline::{
     ViewHides, c32, linked_crosses, node_outline, node_outline_with_baselines, selection_hit_at, too_many_anchors, too_many_marks,
-    too_many_to_mark_anchors, walk_drawn,
+    too_many_to_mark_anchors, view_hides, walk_drawn,
 };
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
@@ -267,13 +267,13 @@ fn hidden(app: &VectorcraftApp, st: &DocState) -> bool {
 
 /// Whether the selection has too many points to outline and cross in `app`'s view: its bounds stand for it.
 fn too_big(app: &VectorcraftApp, st: &DocState) -> bool {
-    too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
+    too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), view_hides(app))
 }
 
-/// Whether the selection has too many points for its anchors and handles to be marked in `app`'s view: its outlines
-/// still show.
+/// Whether the selection has too many points for all its anchors and handles to be marked in `app`'s view: its outlines
+/// still show, and so do the anchors of [`dense_anchors`].
 fn too_many_to_mark(app: &VectorcraftApp, st: &DocState) -> bool {
-    too_many_to_mark_anchors(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
+    too_many_to_mark_anchors(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), view_hides(app))
 }
 
 /// The rectangle of `bounds` as a path.
@@ -298,7 +298,7 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
     if hidden(app, st) {
         return out;
     }
-    let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), ViewHides::of(app));
+    let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), view_hides(app));
     let color_of = |id: NodeId| c32(st.doc.layer_color(id));
     if too_big(app, st) {
         // The cache is warmed by `show`; a test or a miss measures again.
@@ -405,6 +405,33 @@ fn hides_whole_anchors(prefs: &Prefs, tool: &str) -> bool {
     prefs.hide_anchors_with_selection_and_shape_tools && (tool == "selection" || vectorcraft_tools::shape::shows_shape_widgets(tool))
 }
 
+/// The anchors that show for a selection with too many points to mark, all selected: those of its paths whose handles
+/// the tools drag ([`vectorcraft_tools::direct::marked_anchors`]), each a subpath of its own. A path selected whole has
+/// them only when the tool `drags_handles`. The anchors have no handles when there are several and not `several_handles`
+/// (Show Handles When Multiple Anchors Are Selected). Type on a path is left out, since the tools draw its handles, but
+/// its anchors count.
+fn dense_anchors(st: &DocState, drags_handles: bool, several_handles: bool) -> (Vec<EditPath>, PathSelection) {
+    let marked = vectorcraft_tools::direct::marked_anchors(&st.doc, &st.selection);
+    let handles = several_handles || marked.len() <= 1;
+    let knot = |a: &Anchor| if handles { Knot::new(a.p, a.h_in, a.h_out, a.kind == AnchorKind::Smooth) } else { Knot::corner(a.p) };
+    let mut paths = vec![];
+    let mut chosen: Vec<(u64, Vec<KnotRef>)> = vec![];
+    for of_path in marked.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(id, ..)) = of_path.first() else { continue };
+        let is_path = st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }));
+        if !is_path || !(drags_handles || st.selection.partial(id).is_some()) {
+            continue;
+        }
+        let subpaths: Vec<EditSubpath> = of_path.iter().map(|(.., a)| EditSubpath::new(vec![knot(a)], false)).collect();
+        chosen.push((id.0, (0..subpaths.len()).map(|at| KnotRef::new(at, 0)).collect()));
+        paths.push(EditPath::new(id.0, subpaths).colored(Some(srgba(c32(st.doc.layer_color(id))))));
+    }
+    let mut chosen = chosen.into_iter();
+    let mut selection = chosen.next().map(|(key, knots)| PathSelection::new(Some(key), knots, None)).unwrap_or_default();
+    selection.others = chosen.collect();
+    (paths, selection)
+}
+
 /// The anchors and handles of the selection. An object selected whole has every anchor selected, and so do the
 /// paths inside a group, compound path or clip group selected whole; with Direct Selection's partial selection only
 /// the chosen anchors are, and a selected segment hollows the others. Direction handles show for a partial selection's
@@ -413,8 +440,8 @@ fn hides_whole_anchors(prefs: &Prefs, tool: &str) -> bool {
 /// without handles. Where `tool` hides them ([`hides_whole_anchors`]), an object selected whole shows no anchors except
 /// those of [`points_only`], and a blend's spine shows none. `tool_points` is whether the tool draws its own points
 /// (the Curvature tool while it draws), which leaves nothing here. `tool` is the tool whose marks show
-/// ([`super::shown_tool`]). Nothing when the selection has too many points to mark ([`too_many_to_mark`]), and nothing
-/// during Halftone Preview.
+/// ([`super::shown_tool`]). When the selection has too many points to mark ([`too_many_to_mark`]), only the anchors
+/// whose handles can be dragged show ([`dense_anchors`]). Nothing during Halftone Preview.
 pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> Anchors {
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
@@ -436,10 +463,14 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
     // segments'.
     out.options.thickness = Some(0.0);
-    if hidden(app, st) || too_many_to_mark(app, st) || (curvature && tool_points) {
+    if hidden(app, st) || (curvature && tool_points) {
         return out;
     }
-    let (sel, hides) = (&st.selection, ViewHides::of(app));
+    if too_many_to_mark(app, st) {
+        (out.paths, out.selection) = dense_anchors(st, drags_handles, shows_handles);
+        return out;
+    }
+    let (sel, hides) = (&st.selection, view_hides(app));
     let hides_whole = hides_whole_anchors(prefs, tool);
     // The selected anchors by path, and the first selected segment with its path.
     let mut chosen: Vec<(u64, Vec<KnotRef>)> = vec![];
@@ -593,7 +624,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app), false)
+    outline_of(&app.canvas.hover_outline, st, id, view_hides(app), false)
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
@@ -645,7 +676,7 @@ fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovere
     }
     let info = app.view_info();
     let target = hover_object_at(app, at, mods, info)?;
-    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app), true)?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, view_hides(app), true)?;
     Some((outline, target.arrow))
 }
 
@@ -668,7 +699,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
-    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app), false)
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app), false)
 }
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
@@ -1750,7 +1781,7 @@ fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool)
 /// and the Selection & Anchor Display preferences.
 fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
     let mut h = DefaultHasher::new();
-    let hides = ViewHides::of(app);
+    let hides = view_hides(app);
     (st.uid, hides.templates, hides.guides, hidden(app, st), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
     (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str(), hides_whole_anchors(prefs, tool)).hash(&mut h);
