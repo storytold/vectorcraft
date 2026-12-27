@@ -5,13 +5,15 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_doc::TextWrap;
 use vectorcraft_doc::coverage;
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
-use vectorcraft_doc::open_fills::OpenFill;
-use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::open_fills::{OpenFill, fills_only_closed, is_part_effect};
+use vectorcraft_doc::overprint::{image_row_draws, refuses_colorize};
+use vectorcraft_doc::pattern::{MaskScope, row_has_shape};
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
+use vectorcraft_doc::{TextRun, TextWrap};
 use vectorcraft_engine_art::clip_group;
+use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
@@ -101,9 +103,10 @@ impl Plan {
 
     /// Puts the objects of each of `groups` of `d` that flattening keeps in the place of the group, as
     /// [`Self::with_art_of_kept_layers`] does the art of a layer. A group stays one object when `o` can
-    /// change more than those objects: its clipping path, or overprints of its own fills and strokes.
+    /// change more than those objects: its clipping path, or overprints of its own fills and strokes
+    /// that show.
     pub(super) fn with_objects_of_kept_groups(mut self, d: &Document, o: &FlattenOptions, groups: &HashMap<NodeId, LayerGroup>) -> Result<Self> {
-        let whole = |id: &NodeId| d.node(*id).is_some_and(|g| g.clips() || (!o.preserve_overprints && overprints(g)));
+        let whole = |id: &NodeId| d.node(*id).is_some_and(|g| g.clips() || drops_shown_overprint(d, g, o));
         let gone: HashSet<NodeId> = self.kept.iter().copied().filter(|id| groups.contains_key(id) && !whole(id)).collect();
         let (shown, mut transparent): (Vec<_>, Vec<_>) = self.transparent.iter().copied().partition(|id| gone.contains(id));
         // A group with one child shows transparency through that child, so only the other groups need another planning pass.
@@ -1096,6 +1099,8 @@ pub struct Kept {
     pub(super) id: NodeId,
     /// Whether the options change it.
     pub changes: bool,
+    /// Whether dropping overprints is all that the options do to it.
+    only_overprints: bool,
     /// The type the text option outlines and the stroked paths the stroke option outlines, those
     /// that show and are not pieces of a compound path: what the Flattener Preview highlights. A
     /// placed document whose file holds some is listed for it.
@@ -1166,6 +1171,7 @@ impl Kept {
         let mut k = Kept {
             id: root,
             changes: false,
+            only_overprints: false,
             shown_text: vec![],
             shown_strokes: vec![],
             steps: vec![],
@@ -1180,7 +1186,64 @@ impl Kept {
         if let Some(n) = d.node(root) {
             k.visit(d, n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false, file: None }, files);
         }
+        k.only_overprints = !k.changes && !k.overprinted.is_empty();
+        k.changes |= k.only_overprints;
         k
+    }
+
+    /// Whether what the options change in this object shows: an object that only loses
+    /// overprints looks different where one of them shows ([`shows_overprint`]).
+    pub(super) fn changes_look(&self, report: &mut OverprintReport<'_>) -> bool {
+        if !self.changes || !self.only_overprints {
+            return self.changes;
+        }
+        let d = report.symbols.document();
+        let Some(n) = d.node(self.id) else { return false };
+        let ancestry = d.ancestry(self.id).unwrap_or_default();
+        let mut around = OverprintAround::UNBOUNDED;
+        let mut clip = None;
+        let (mut opacity, mut knockout) = (1.0_f32, false);
+        for pair in ancestry.windows(2) {
+            let Some(parent) = d.node(pair[0]) else { continue };
+            // The boundary of a Repeater is not drawn.
+            if matches!(&parent.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|boundary| boundary.id == pair[1])) {
+                return false;
+            }
+            if !knockout {
+                opacity *= parent.opacity;
+            }
+            knockout = parent.knocks_out(knockout);
+            let children = report.children.entry(parent.id).or_insert_with(|| {
+                if finite(&around.clip) && reshapes_clip_bounds(parent) && !around.reaches_clip(&report.symbols, &d.with_open_fills_hidden_in(parent))
+                {
+                    return None;
+                }
+                Some(around.for_children(parent))
+            });
+            let Some(children) = children else { return false };
+            if clip.is_none() && children.path == Some(pair[1]) {
+                clip = d.node(pair[1]);
+            }
+            around = children.for_child(pair[1]);
+        }
+        if opacity <= 0.0 {
+            return false;
+        }
+        let left = Cell::new(MAX_STEP_NODES);
+        let shows = |n: &Node| shows_overprint(&report.symbols, &d.with_open_fills_hidden_in(n), around, &left);
+        if let Some(clip) = clip {
+            let paint = clip.clip_paint();
+            return paint.fill.iter().chain(paint.stroke.iter()).any(|part| {
+                let mut target = None;
+                part.walk(&mut |node| {
+                    if node.id == self.id {
+                        target = Some(node);
+                    }
+                });
+                target.is_some_and(shows)
+            });
+        }
+        shows(n)
     }
 
     /// Place geometry-dependent repetitions before outlining their source type, and replace the
@@ -1307,7 +1370,6 @@ impl Kept {
             }
         }
         if !o.preserve_overprints && overprints(n) {
-            self.changes = true;
             self.overprinted.push((n.id, holder));
         }
         if shown && o.is_overprinting_colorize(n) {
@@ -1640,6 +1702,17 @@ fn clip_paints(n: &Node) -> bool {
 fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
     let Some(path) = n.children().and_then(|children| children.first()).filter(|_| n.clips()) else { return Some(shown) };
     effects::clip_outline(path).map(|(outline, _)| craft_geom::Shape::bounding_box(&outline).intersect(shown))
+}
+
+/// The bounds of the area inside clipping path `clip`. `None` when it encloses no area, which hides the
+/// art it clips. A path too complex to measure counts as one with an area.
+fn clip_area_bounds(clip: &Node) -> Option<Rect> {
+    let (outline, rule) = effects::clip_outline(clip)?;
+    let has_area = match po::try_area(&PathData::from_bezpath(&outline), rule) {
+        Ok(area) => area > 1e-6,
+        Err(e) => e == po::PathOpsError::TooComplex,
+    };
+    has_area.then(|| craft_geom::Shape::bounding_box(&outline))
 }
 
 /// Whether no image in `n` (plain art of `src`) that [`FlattenOptions::draws_see_through_image`]
@@ -4420,8 +4493,8 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
     draws(n, counts, &mut left)
 }
 
-/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`] and [`setting_changes_art`] look at in the
-/// steps of blends.
+/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`] and
+/// [`shows_overprint`] look at in the steps of blends.
 const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
@@ -4433,101 +4506,38 @@ fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &Cell<usize>) -> bo
         && (counts(n) || (!matches!(n.kind, NodeKind::Compound { .. }) && any_drawn_member(n, |c| any_shown(c, counts, left), left)))
 }
 
-/// Whether `counts` holds for a member of `n`. The keys of a blend count with the stroke widths that they
-/// gain in the steps to the next or previous key ([`key_with_gained_widths`]), and the hidden objects
-/// and guides in them as the steps draw them. True too when the steps hold more than `left` objects.
+/// Whether `counts` holds for a member of `n`. The hidden objects and guides in the keys of a blend, and
+/// the painted strokes without width in them, count as the steps draw them: a step can give such a stroke
+/// a width, and can take its other settings from the other key. True too when the steps hold more than
+/// `left` objects.
 fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
+    /// Whether `holds` accepts a stroke of `key` or of a member of a group. A step copies the blends in its
+    /// keys as they are, and those look at their own keys.
+    fn has_stroke(key: &Node, holds: fn(&vectorcraft_doc::StrokeLayer) -> bool) -> bool {
+        key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if holds(s)))
+            || matches!(&key.kind, NodeKind::Group { children, .. } if children.iter().any(|child| has_stroke(child, holds)))
+    }
+
     let NodeKind::Blend { children: keys, spec } = &n.kind else {
         return n.children().into_iter().flatten().any(|member| counts(member));
     };
-    keys.iter().enumerate().any(|(i, key)| {
-        let next_to = [i.checked_sub(1), i.checked_add(1)].into_iter().flatten().filter_map(|k| keys.get(k)).map(Arc::as_ref);
-        match key_with_gained_widths(key, &next_to.collect::<Vec<&Node>>()) {
-            Some(wider) => counts(&wider),
-            None => counts(key),
-        }
-    }) || vectorcraft_doc::blend::any_blend_step_from_undrawn(
-        keys,
-        spec,
-        |m| !m.visible || m.is_guide(),
-        |_| false,
-        |step| {
-            let count = step.count_with_masks();
-            let fits = count <= left.get();
-            left.set(left.get().saturating_sub(count));
-            !fits || counts(&step)
-        },
-    )
-}
-
-/// What the steps blend a key with: the objects whose fills and strokes pair with the key's own, and,
-/// by address, those that each member of the key pairs with.
-#[derive(Default)]
-struct StepPairs<'n> {
-    own: Vec<&'n Node>,
-    members: HashMap<*const Node, Vec<&'n Node>>,
-}
-
-impl<'n> StepPairs<'n> {
-    fn of(key: &'n Node, others: &[&'n Node]) -> Self {
-        let mut found = Self::default();
-        for &other in others {
-            found.add(key, other);
-        }
-        found
-    }
-
-    fn add(&mut self, key: &'n Node, other: &'n Node) {
-        let is_group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
-        let pairs = vectorcraft_doc::blend::member_pairs_of(key, other);
-        match pairs {
-            // A path stands in for a group of one: its strokes blend with those of the group's members.
-            Some(pairs) if !is_group(key) => {
-                for with in pairs.into_iter().filter_map(|(_, with)| with) {
-                    self.add(key, with);
-                }
-            }
-            Some(pairs) => {
-                for (member, with) in pairs.into_iter().filter_map(|(member, with)| member.zip(with)) {
-                    self.members.entry(std::ptr::from_ref(member)).or_default().push(with);
-                }
-                // The strokes of a group have none to blend with in a path that stands in for one.
-                if is_group(other) {
-                    self.own.push(other);
-                }
-            }
-            None => self.own.push(other),
-        }
-    }
-}
-
-/// A copy of a key of a blend in which each painted stroke without width that gains one in the steps to
-/// `others`, the objects that the steps blend the key with, has a width, also in the members of a
-/// group. `None` when the key has no such stroke.
-fn key_with_gained_widths(key: &Node, others: &[&Node]) -> Option<Node> {
-    let pairs = StepPairs::of(key, others);
-    let mut copy = None;
-    let empty = |s: &vectorcraft_doc::StrokeLayer| s.width <= 0.0 && s.visible && !s.paint.is_none();
-    if key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if empty(s))) {
-        for row in pairs.own.iter().flat_map(|other| vectorcraft_doc::blend::rows_taking_width(&key.appearance, &other.appearance)) {
-            if key.appearance.stroke_at(Some(row)).is_some_and(empty)
-                && let Some(s) = copy.get_or_insert_with(|| key.clone()).appearance.stroke_at_mut(Some(row))
-            {
-                s.width = 1.0;
-            }
-        }
-    }
-    if let NodeKind::Group { children, .. } = &key.kind {
-        for (index, child) in children.iter().enumerate() {
-            let with = pairs.members.get(&Arc::as_ptr(child)).map_or(&[][..], Vec::as_slice);
-            if let Some(wider) = key_with_gained_widths(child, with)
-                && let NodeKind::Group { children, .. } = &mut copy.get_or_insert_with(|| key.clone()).kind
-            {
-                children[index] = Arc::new(wider);
-            }
-        }
-    }
-    copy
+    // Matched rows can borrow width from a hidden stroke or, for a pattern, an unpainted stroke.
+    let gives_width = keys.iter().any(|key| has_stroke(key, |s| s.width > 0.0));
+    let gains_width = |key: &&Arc<Node>| has_stroke(key, |s| s.width <= 0.0 && s.visible && !s.paint.is_none());
+    let gaining: HashSet<*const Node> = keys.iter().filter(|_| gives_width).filter(gains_width).map(Arc::as_ptr).collect();
+    keys.iter().any(|key| counts(key))
+        || vectorcraft_doc::blend::any_blend_step_from_undrawn(
+            keys,
+            spec,
+            |m| !m.visible || m.is_guide() || gaining.contains(&std::ptr::from_ref(m)),
+            |_| false,
+            |step| {
+                let count = step.count_with_masks();
+                let fits = count <= left.get();
+                left.set(left.get().saturating_sub(count));
+                !fits || counts(&step)
+            },
+        )
 }
 
 /// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
@@ -5646,10 +5656,237 @@ fn drop_own_overprints(n: &mut Node) {
     }
 }
 
-pub(super) fn overprints(n: &Node) -> bool {
+/// Whether `n` itself has an overprint, one that shows or not.
+fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
         || n.extras().colorize_overprint
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+}
+
+/// Whether `o` drops an overprint of `n` itself that shows ([`shows_own_overprint`]).
+pub(super) fn drops_shown_overprint(d: &Document, n: &Node, o: &FlattenOptions) -> bool {
+    !o.preserve_overprints && shows_own_overprint(d, n, false)
+}
+
+/// A fill needs an area in the subpaths it paints, unless a shape-changing effect can give it one.
+fn overprint_row_has_shape(n: &Node, row: &AppearanceItem, reshaped: bool) -> bool {
+    if !row.is_fill() {
+        return row_has_shape(n, row, reshaped, &|_| true);
+    }
+    let has_open = |path: &PathData| path.subpaths.iter().any(|sp| !sp.closed);
+    let omit_open =
+        fills_only_closed(row) && n.path_data().into_iter().chain(n.children().into_iter().flatten().filter_map(|c| c.path_data())).any(has_open);
+    let keeps_shape = |e: &Effect| e.visible && !changes_shape(e);
+    let mut shape = Cow::Borrowed(n);
+    let mut item = Cow::Borrowed(row);
+    if omit_open {
+        let close = |path: &mut PathData| path.subpaths.retain(|sp| sp.closed);
+        match &mut shape.to_mut().kind {
+            NodeKind::Path { path, .. } => close(path),
+            NodeKind::Compound { children, .. } => {
+                for child in children.iter_mut().filter(|c| c.path_data().is_some_and(has_open)) {
+                    if let NodeKind::Path { path, .. } = &mut Arc::make_mut(child).kind {
+                        close(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if n.appearance.effects.iter().any(keeps_shape) {
+        shape.to_mut().appearance.effects.retain(|e| !keeps_shape(e));
+    }
+    if row.effects().iter().any(keeps_shape) {
+        item.to_mut().effects_mut().retain(|e| !keeps_shape(e));
+    }
+    row_has_shape(&shape, &item, reshaped, &|_| true)
+}
+
+/// Whether an overprint of `n` itself ([`overprints`]) can change how `n` looks: the fill or stroke is
+/// visible, has a paint and an opacity above 0, and reaches art. The own fills and strokes of a group or
+/// layer paint its member shapes after Pathfinder and geometry effects, and those of a live compound shape
+/// paint its Boolean result when available. The fills and strokes of an image need a shape of their own
+/// ([`image_row_draws`]). Those of symbol instances and of other live objects are not drawn. A fill needs a
+/// shape with an area ([`row_has_shape`]), but a straight line can gain one where something around `n`
+/// draws it in another shape (`reshaped`).
+fn shows_own_overprint(d: &Document, n: &Node, reshaped: bool) -> bool {
+    let shows = |i: &AppearanceItem| i.overprint() && effects::paints(i) && i.opacity() > 0.0;
+    let mut rows = n.appearance.items.iter().filter(|i| shows(i));
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => rows.any(|i| overprint_row_has_shape(n, i, reshaped)),
+        NodeKind::Text(t) => {
+            let own = rows.next().is_some();
+            let characters = |r: &TextRun| {
+                let s = &r.style;
+                (s.overprint_fill && !s.fill.is_none()) || (s.overprint_stroke && s.has_stroke())
+            };
+            // Spaces and the characters that do not fit draw nothing.
+            (own || t.runs.iter().any(characters)) && drawn_runs(d, t).into_iter().any(|run| own || t.runs.get(run).is_some_and(characters))
+        }
+        NodeKind::Image(_) => (n.colorize_overprints() && !refuses_colorize(n, &d.images)) || rows.any(image_row_draws),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            if rows.clone().next().is_none() {
+                return false;
+            }
+            let solid = effects::has_solid(n) || effects::has_revolve(n);
+            let geometry = !solid && (effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects));
+            let art = geometry.then(|| effects::evaluate_container(Some(d), n)).flatten();
+            let art = art.as_ref().unwrap_or(n);
+            // The clipping path hides the container's own paint too.
+            if art.clips() && art.children().and_then(|children| children.first()).and_then(|clip| clip_area_bounds(clip)).is_none() {
+                return false;
+            }
+            if solid {
+                return true;
+            }
+            let outlined = |c: &Node| effects::outline_object(Some(d), c);
+            if n.is_compound_shape()
+                && let Some(path) = effects::compound_shape_area(Some(d), n, Some(&outlined))
+            {
+                let shape = Node::path(n.id, path, Appearance::default());
+                return rows.any(|i| overprint_row_has_shape(&shape, i, reshaped));
+            }
+            effects::member_shapes(Some(d), art).into_iter().any(|(path, rule)| {
+                let kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+                let shape = Node::new(n.id, kind);
+                rows.clone().any(|i| overprint_row_has_shape(&shape, i, reshaped))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn changes_shape(e: &Effect) -> bool {
+    effects::is_three_d(&e.id) || effects::is_geometry(&e.id) && e.id != "distort.transform" && !is_part_effect(&e.id)
+}
+
+/// Whether what `n` holds is drawn in another shape: by an effect of `n`, or because `n` is a blend, an
+/// envelope or another shape-changing live object. Repeats and Transform preserve their members' shapes.
+fn reshapes_members(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Repeat(_))
+        || effects::has_pathfinder(n)
+        || n.appearance.effects.iter().any(|e| e.visible && changes_shape(e))
+}
+
+/// Whether `n` draws what it holds in another shape or place, so that only the bounds of all of `n` tell
+/// what a clipping path around it hides. This includes repeats, which move copies of their members.
+fn reshapes_clip_bounds(n: &Node) -> bool {
+    n.children().is_some() && (matches!(n.kind, NodeKind::Repeat(_)) || reshapes_members(n) || effects::has_geometry(&n.appearance.effects))
+}
+
+/// Symbol bounds and the clipping state of each ancestor container encountered in one report.
+pub(super) struct OverprintReport<'a> {
+    symbols: vectorcraft_doc::SymbolBoxes<'a>,
+    /// `None` when the container's painted bounds miss its enclosing clip.
+    children: HashMap<NodeId, Option<OverprintChildren>>,
+}
+
+impl<'a> OverprintReport<'a> {
+    pub(super) fn new(d: &'a Document) -> Self {
+        Self { symbols: d.symbol_boxes(), children: HashMap::new() }
+    }
+}
+
+struct OverprintChildren {
+    path: Option<NodeId>,
+    on_path: OverprintAround,
+    members: OverprintAround,
+}
+
+impl OverprintChildren {
+    fn for_child(&self, child: NodeId) -> OverprintAround {
+        if self.path == Some(child) { self.on_path } else { self.members }
+    }
+}
+
+/// What the groups, layers and live objects around an object do to its art ([`shows_overprint`]).
+#[derive(Clone, Copy)]
+struct OverprintAround {
+    /// One of them draws it in another shape ([`reshapes_members`]).
+    reshaped: bool,
+    /// The bounds of the clipping paths in the object's space ([`clip_area_bounds`]), unbounded when none
+    /// apply and empty when one encloses no area.
+    clip: Rect,
+}
+
+impl OverprintAround {
+    const UNBOUNDED: Self = Self { reshaped: false, clip: Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY) };
+
+    /// Whether the painted bounds reach the clip within one point, or the bounds are unknown.
+    fn reaches_clip(self, symbols: &vectorcraft_doc::SymbolBoxes<'_>, n: &Node) -> bool {
+        !finite(&self.clip)
+            || self.clip.area() > 0.0
+                && vectorcraft_render::painted_bounds_with(symbols, n)
+                    .is_none_or(|b| !finite(&b) || b.inflate(1.0, 1.0).intersect(self.clip).area() > 0.0)
+    }
+
+    /// What is around each member of `n`. Repeats and geometry effects discard enclosing clip bounds.
+    /// The container's own clipping path clips its other members unless their shapes change.
+    fn for_children(self, n: &Node) -> OverprintChildren {
+        let reshaped = self.reshaped || reshapes_members(n);
+        let clip = if reshaped || matches!(n.kind, NodeKind::Repeat(_)) || effects::has_geometry(&n.appearance.effects) {
+            Self::UNBOUNDED.clip
+        } else {
+            self.clip
+        };
+        let on_path = Self { reshaped, clip };
+        let path = n.children().filter(|_| n.clips()).and_then(|children| children.first());
+        let inside = |path: &Arc<Node>| clip_area_bounds(path).map_or(Rect::ZERO, |b| b.intersect(clip));
+        let members = Self { clip: path.filter(|_| !reshaped).map_or(clip, inside), ..on_path };
+        OverprintChildren { path: path.map(|c| c.id), on_path, members }
+    }
+}
+
+/// Whether an overprint of `n`, with `around` around it, or of an object it draws shows
+/// ([`shows_own_overprint`]). Clipping compares the clipping path's bounds with the object's bounds,
+/// or with the whole container's bounds when it reshapes or moves its members. A hidden key of a blend
+/// counts where a step draws it. True too when the steps of blends that hold an overprint hold more than
+/// `left` objects ([`any_drawn_member`]).
+fn shows_overprint(symbols: &vectorcraft_doc::SymbolBoxes<'_>, n: &Node, around: OverprintAround, left: &Cell<usize>) -> bool {
+    if !n.visible || n.is_guide() || n.opacity <= 0.0 {
+        return false;
+    }
+    let pathfinder = effects::has_pathfinder(n);
+    if pathfinder || matches!(n.kind, NodeKind::Blend { .. }) {
+        let mut found = false;
+        n.walk(&mut |m| found |= overprints(m));
+        if !found {
+            return false;
+        }
+    }
+    let d = symbols.document();
+    let own = shows_own_overprint(d, n, around.reshaped);
+    let reshapes = reshapes_clip_bounds(n);
+    let reaches = (own || reshapes) && around.reaches_clip(symbols, n);
+    if reshapes && !reaches {
+        return false;
+    }
+    if own && reaches {
+        return true;
+    }
+    // A Pathfinder effect paints with the paint its result keeps.
+    let art = pathfinder.then(|| effects::evaluate_container(Some(d), n)).flatten();
+    let n = art.as_ref().unwrap_or(n);
+    let children = around.for_children(n);
+    if let NodeKind::Repeat(spec) = &n.kind {
+        return spec.repeated().iter().any(|c| shows_overprint(symbols, c, children.for_child(c.id), left));
+    }
+    let outlined = |c: &Node| effects::outline_object(Some(d), c);
+    !matches!(n.kind, NodeKind::Compound { .. })
+        && any_drawn_member(
+            n,
+            |c| {
+                let around = children.for_child(c.id);
+                if children.path == Some(c.id) {
+                    let paint = c.clip_paint();
+                    paint.fill.iter().chain(paint.stroke.iter()).any(|part| shows_overprint(symbols, part, around, left))
+                } else {
+                    shows_overprint(symbols, c, around, left)
+                }
+            },
+            left,
+        )
+        && (!n.is_compound_shape() || effects::compound_shape_area(Some(d), n, Some(&outlined)).is_none())
 }
 
 /// Drop the overprints of `n` and of everything under it.
@@ -5765,13 +6002,17 @@ mod tests {
         with_effect.stroke_mut().unwrap().effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
         let mut thin_brush = brushed.clone();
         thin_brush.stroke_mut().unwrap().width = 0.0;
+        // The one step takes the blend mode and the brush of the second key.
+        let one_step = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
         let blend = |left, right| {
             let children = vec![Arc::new(left), Arc::new(right)];
-            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Box::new(one_step.clone()) })
         };
+        // The steps nearest to a key take its blend mode.
+        let three_steps = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
         let three_keys = |looks: [Appearance; 3]| {
             let children = looks.map(|look| Arc::new(square(look))).to_vec();
-            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Box::new(three_steps.clone()) })
         };
         let two_members = |a, b| Node::group(NodeId(13), vec![Arc::new(square(a)), Arc::new(square(b))]);
         let mut unpainted = stroke(1.0);
@@ -5849,9 +6090,6 @@ mod tests {
             ("a zero-width Multiply stroke with a visible effect", square(with_effect), (true, true)),
             ("a blend with two zero-width Multiply strokes", blend(square(multiply(0.0)), square(multiply(0.0))), (false, false)),
             ("a blend with two zero-width brush strokes", blend(square(thin_brush.clone()), square(thin_brush.clone())), (false, false)),
-            ("a blend with a zero-width Multiply stroke on a key", blend(square(multiply(0.0)), square(stroke(1.0))), (true, true)),
-            ("a blend with a zero-width brush stroke on a key", blend(square(thin_brush.clone()), square(stroke(1.0))), (true, true)),
-            ("a blend with a zero-width brush stroke in a group key", blend(group_key(thin_brush.clone()), group_key(stroke(1.0))), (true, true)),
             (
                 "a wide stroke two keys from a zero-width Multiply stroke",
                 three_keys([multiply(0.0), Appearance::default(), stroke(10.0)]),
@@ -5895,9 +6133,15 @@ mod tests {
             ),
             (
                 "a zero-width brush stroke on a path that blends with a group with a wide stroke",
-                blend(square(thin_brush), group_key(stroke(10.0))),
+                blend(group_key(stroke(10.0)), square(thin_brush.clone())),
                 (true, true),
             ),
+            ("a zero-width Multiply stroke that a step draws", blend(square(stroke(1.0)), square(multiply(0.0))), (true, true)),
+            ("a zero-width Multiply stroke that no step draws", blend(square(multiply(0.0)), square(stroke(1.0))), (false, false)),
+            ("a zero-width brush stroke that a step draws", blend(square(stroke(1.0)), square(thin_brush.clone())), (true, true)),
+            ("a zero-width brush stroke that no step draws", blend(square(thin_brush.clone()), square(stroke(1.0))), (false, false)),
+            ("a zero-width brush stroke in a group that a step draws", blend(group_key(stroke(1.0)), group_key(thin_brush.clone())), (true, true)),
+            ("a zero-width brush stroke in a group that no step draws", blend(group_key(thin_brush), group_key(stroke(1.0))), (false, false)),
             ("a compound path with a patterned member", compound_path(square(Appearance::basic(pattern(), Paint::None, 0.0))), (false, false)),
             ("a compound path with a member at half opacity", compound_path(faint_member), (false, false)),
             ("a compound path with its own pattern", patterned_compound, (true, true)),
@@ -6016,6 +6260,78 @@ mod tests {
                 assert_eq!(setting_changes_art(&layer), want, "{what} with Knockout Group");
             }
         }
+    }
+
+    /// The overprint of a hidden key shows when the step of a blend draws that key, and counts too when the
+    /// steps hold more objects than the walk looks at. A blend without an overprint never counts.
+    #[test]
+    fn an_overprint_of_a_hidden_blend_key_shows_where_a_step_draws_it() {
+        let d = Document::new(10.0, 10.0);
+        let symbols = d.symbol_boxes();
+        let square = |id, overprint| {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            look.fill_mut().unwrap().overprint = overprint;
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        for overprint in [true, false] {
+            let mut hidden = Node::group(NodeId(1), vec![square(2, overprint)]);
+            hidden.visible = false;
+            let mut clip = Node::group(NodeId(3), vec![square(4, false), square(5, false)]);
+            clip.set_clips(true);
+            let (hidden, clip) = (Arc::new(hidden), Arc::new(clip));
+            // The one step copies the second key.
+            for (children, drawn) in [(vec![hidden.clone(), clip.clone()], false), (vec![clip, hidden], true)] {
+                let blend = Node::new(NodeId(6), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+                let shows = |left| shows_overprint(&symbols, &blend, OverprintAround::UNBOUNDED, &Cell::new(left));
+                assert_eq!(shows(MAX_STEP_NODES), overprint && drawn, "overprint {overprint}, drawn {drawn}");
+                assert_eq!(shows(0), overprint, "past the limit: overprint {overprint}, drawn {drawn}");
+            }
+        }
+    }
+
+    /// The overprint of a stroke without width shows when a step of a blend gives that stroke a width, and
+    /// not when the step takes the overprint setting of the other key.
+    #[test]
+    fn an_overprint_of_a_blend_key_without_stroke_width_shows_where_a_step_draws_it() {
+        let d = Document::new(10.0, 10.0);
+        let symbols = d.symbol_boxes();
+        let square = |id, width, overprint| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            look.stroke_mut().unwrap().overprint = overprint;
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let (thin, wide) = (square(1, 0.0, true), square(2, 4.0, false));
+        // The one step takes the overprint setting of the second key.
+        for (children, drawn) in [
+            (vec![thin.clone(), wide.clone()], false),
+            (vec![wide.clone(), thin.clone()], true),
+            (vec![thin.clone(), thin.clone()], false),
+            (vec![square(3, 4.0, true), wide], true),
+        ] {
+            let keys: Vec<u64> = children.iter().map(|key| key.id.0).collect();
+            let blend = Node::new(NodeId(6), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+            let shows = shows_overprint(&symbols, &blend, OverprintAround::UNBOUNDED, &Cell::new(MAX_STEP_NODES));
+            assert_eq!(shows, drawn, "keys {keys:?}");
+        }
+    }
+
+    /// A blend whose keys are blends looks at steps of its own only for strokes that its steps can change:
+    /// a stroke without width in a key of an inner blend counts in the steps of that blend.
+    #[test]
+    fn a_blend_of_blends_looks_at_the_strokes_without_width_once() {
+        let square = |id, width| {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = |id, children| Arc::new(Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec.clone()) }));
+        let inner = |id| blend(id, vec![square(id + 1, 0.0), square(id + 2, 4.0)]);
+        let outer = blend(1, vec![inner(10), inner(20)]);
+        let left = Cell::new(2);
+        assert!(!reads_backdrop_within(&outer, &left), "nothing in it blends");
+        assert_eq!(left.get(), 0, "one step of each inner blend");
     }
 
     /// A see-through member of a hidden key counts when the step of a blend copies that key, and not when
