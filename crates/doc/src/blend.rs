@@ -5078,7 +5078,7 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// reach past both keys' own, as a narrow stroke against a wide one with a thin width profile does
 /// halfway.
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).0
+    point_pair_reach_with(a, b, &pair_outset(symbols), (0.0, false), &Node::geometric_bounds).0
 }
 
 /// How far a stroke interpolated between `x` and `y` by [`lerp_stroke`] can paint from its path,
@@ -5159,7 +5159,22 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 /// amount by which [`point_pair_reach`] grows a box. Content whose reach misses the clipping masks'
 /// bounds contributes no padding. 0 when there is no such pair.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).1
+    point_pair_reach_with(a, b, &pair_outset(symbols), (0.0, false), &Node::geometric_bounds).1
+}
+
+/// How far the paint in two keys reaches from its paths ([`crate::live::max_outset`]).
+fn pair_outset(symbols: Option<&crate::SymbolBoxes>) -> impl Fn(&Arc<Node>, &Arc<Node>) -> f64 {
+    move |a, b| crate::live::max_outset(&[a.clone(), b.clone()], symbols)
+}
+
+/// The farthest the strokes of the steps between `keys` paint from their paths, for the pairs that
+/// [`point_pair_pad`] is not 0 for: the most it can be wherever the keys lie. The paint in the keys
+/// reaches `inner` at most.
+pub(crate) fn steps_outset(keys: &[Arc<Node>], inner: f64) -> f64 {
+    let inner = |_: &Arc<Node>, _: &Arc<Node>| inner;
+    // All objects lie in one place, so art counts whether or not a clipping path cuts it.
+    let one_place = |_: &Node| Some(Rect::ZERO);
+    keys.windows(2).map(|pair| point_pair_reach_with(&pair[0], &pair[1], &inner, (0.0, false), &one_place).1).fold(0.0, f64::max)
 }
 
 /// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame. The paint
@@ -5172,10 +5187,11 @@ pub(crate) fn visual_bounds(
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
+    let inner = pair_outset(symbols);
     let steps = crate::live::blend_step_room(keys, symbols);
     outset += steps;
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
-        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
+        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], &inner, (0.0, false), &measure);
         outset = outset.max(pad);
         craft_geom::union_opt(acc, reach)
     });
@@ -5186,11 +5202,11 @@ pub(crate) fn visual_bounds(
 /// For a pair whose enclosing paired groups' strokes reach `extra`, return the step bounds and the
 /// largest amount it grows a box by ([`point_pair_pad`]). `outgrown` says whether the strokes of
 /// one of those groups reach past both its keys' own, or paint steps of a hidden member
-/// or a guide.
+/// or a guide. `inner` measures how far the paint in two objects reaches from its paths.
 fn point_pair_reach_with(
     a: &Arc<Node>,
     b: &Arc<Node>,
-    symbols: Option<&crate::SymbolBoxes>,
+    inner: &impl Fn(&Arc<Node>, &Arc<Node>) -> f64,
     (extra, outgrown): (f64, bool),
     measure: &impl Fn(&Node) -> Option<Rect>,
 ) -> (Option<Rect>, f64) {
@@ -5216,7 +5232,7 @@ fn point_pair_reach_with(
                     // The strokes of these groups paint the steps of a hidden member or a guide, not
                     // the member.
                     let shown = extra.0 > 0.0 && [x, y].iter().any(|n| !n.visible || n.is_guide());
-                    let (r, p) = point_pair_reach_with(x, y, symbols, (extra.0, extra.1 || shown), measure);
+                    let (r, p) = point_pair_reach_with(x, y, inner, (extra.0, extra.1 || shown), measure);
                     (craft_geom::union_opt(acc, r), pad.max(p))
                 })
             };
@@ -5230,7 +5246,7 @@ fn point_pair_reach_with(
             let (content, content_pad) = reach(1);
             let content = content.zip(masks).map(|(r, m)| Rect::new(r.x0.max(m.x0), r.y0.max(m.y0), r.x1.min(m.x1), r.y1.min(m.y1)));
             let content = content.filter(|r| r.x0 <= r.x1 && r.y0 <= r.y1);
-            let (mask, mask_pad) = point_pair_reach_with(ma, mb, symbols, extra, measure);
+            let (mask, mask_pad) = point_pair_reach_with(ma, mb, inner, extra, measure);
             (craft_geom::union_opt(mask, content), content.map_or(mask_pad, |_| mask_pad.max(content_pad)))
         }
         _ => {
@@ -5241,7 +5257,7 @@ fn point_pair_reach_with(
                     step_stroke_reach(&painted, &shape.appearance)
                 } else {
                     let own = step_stroke_reach(&point.appearance, &shape.appearance);
-                    own + crate::live::max_outset(&[a.clone(), b.clone()], symbols)
+                    own + inner(a, b)
                 }
             };
             let both = || craft_geom::union_opt(measure(a), measure(b));
@@ -5264,8 +5280,7 @@ fn point_pair_reach_with(
                         return (None, 0.0);
                     }
                     let paths = supplies_point_paint(a) && supplies_point_paint(b);
-                    let inner = if paths { 0.0 } else { crate::live::max_outset(&[a.clone(), b.clone()], symbols) };
-                    let o = extra + step + inner;
+                    let o = extra + step + if paths { 0.0 } else { inner(a, b) };
                     (both().map(|r| r.inflate(o, o)), o)
                 }
             }
@@ -19223,6 +19238,35 @@ mod tests {
             Arc::new(Node::new(NodeId(1), NodeKind::Group { children: vec![clip, Arc::new(n.clone())], clip: true }))
         };
         assert_eq!(point_pair_reach(&clipped(&wide), &clipped(&line(0.0, 8.0, None)), None), Some(Rect::new(0.0, 0.0, 2.0, 2.0)));
+    }
+
+    /// The weight and the miter limit of a step are both between those of the keys, so between a heavy
+    /// stroke with a low limit and a light one with a high limit the miters of the steps are longer
+    /// than either key's. Objects that hold the blend have room for them.
+    #[test]
+    fn live_objects_have_room_for_the_strokes_of_the_steps_in_them() {
+        let key = |x: f64, width: f64, miter_limit: f64| {
+            let mut n = segment((x, 0.0), (x + 50.0, 5.0));
+            let mut s = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            (s.join, s.miter_limit) = (LineJoin::Miter, miter_limit);
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(s)], ..Appearance::default() }.into();
+            n
+        };
+        let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], None);
+        let (heavy, light) = (key(0.0, 40.0, 1.0), key(100.0, 2.0, 20.0));
+        assert_eq!((outset(&heavy), outset(&light)), (20.0, 20.0));
+        let widest = widest_step_outset(&heavy, &light);
+        assert!(widest > 100.0, "halfway, a 21 pt stroke with a limit of 10.5: {widest}");
+        let blend = blend_of(heavy, light, BlendSpacing::Steps(3));
+        let nested = blend_of(blend.clone(), filled_square(300.0, 0.0, 10.0), BlendSpacing::Steps(1));
+        for n in [&blend, &group_of(vec![blend.clone()]), &nested] {
+            assert!(outset(n) >= widest, "{} holds {widest}", outset(n));
+        }
+        let repeat = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec::radial(vec![Arc::new(blend)], 3, Some(100.0))));
+        let (paths, painted) = (repeat.geometric_bounds().unwrap(), repeat.visual_bounds().unwrap());
+        assert!(painted.x0 <= paths.x0 - widest && painted.y1 >= paths.y1 + widest, "{painted:?} round {paths:?}");
+        // Steps whose strokes only change weight take no more room than the keys.
+        assert_eq!(outset(&blend_of(key(0.0, 40.0, 1.0), key(100.0, 2.0, 1.0), BlendSpacing::Steps(3))), 20.0);
     }
 
     /// Early steps from a group with a long width profile on its own stroke hold a copy of that
