@@ -6016,7 +6016,9 @@ pub(crate) fn split_parts_within(art: &mut Node, doc: Option<&Document>, budget:
         let paints = |id: &str| original.appearance.items.iter().any(|i| i.effects().first().is_some_and(|e| e.id == id));
         let mut pieces: Vec<Arc<Node>> = vec![];
         let mut plain: Vec<AppearanceItem> = vec![];
-        let whole = original.appearance.items.iter().any(|i| !crate::geometry::paints_part(i));
+        // A run of rows that draw nothing makes no path of its own.
+        let draws = |i: &AppearanceItem| crate::group::makes_piece(i) || (crate::draws_effects(&original, i) && !i.effects().is_empty());
+        let whole = original.appearance.items.iter().any(|i| !crate::geometry::paints_part(i) && draws(i));
         if !whole && !(paints(open_fills::OPEN_PARTS) && paints(open_fills::CLOSED_PARTS)) {
             // The later effects of the art around it measure the whole path.
             if !fits(cost) {
@@ -6029,11 +6031,12 @@ pub(crate) fn split_parts_within(art: &mut Node, doc: Option<&Document>, budget:
                 plain.push(item.clone());
                 continue;
             }
-            if !plain.is_empty() {
+            let plain = std::mem::take(&mut plain);
+            if plain.iter().any(draws) {
                 if !fits(cost) {
                     return;
                 }
-                pieces.push(Arc::new(piece(std::mem::take(&mut plain))));
+                pieces.push(Arc::new(piece(plain)));
             }
             let (part, item) = crate::bake::apply_item(item, item, &path, &ctx);
             if part.is_empty() {
@@ -6049,7 +6052,7 @@ pub(crate) fn split_parts_within(art: &mut Node, doc: Option<&Document>, budget:
             set_geometry(&mut p, part, rule);
             pieces.push(Arc::new(p));
         }
-        if !plain.is_empty() {
+        if plain.iter().any(draws) {
             if !fits(cost) {
                 return;
             }

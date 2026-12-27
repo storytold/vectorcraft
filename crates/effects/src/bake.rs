@@ -3471,12 +3471,16 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(m);
     }
     // Per-item geometry: one path per fill/stroke, grouped under the object's transparency and
-    // raster effects.
+    // raster effects. Of a path drawn with its open and closed subpaths apart, a row that draws nothing
+    // makes no path, which would be one more of the same subpaths.
+    let apart = n.appearance.items.iter().any(crate::geometry::paints_part);
+    let kept = |i: &AppearanceItem| !apart || makes_piece(i) || (crate::draws_effects(n, i) && !item_effects(i).is_empty());
     let children = n
         .appearance
         .items
         .iter()
         .zip(&m.appearance.items)
+        .filter(|(item, _)| kept(item))
         .map(|(item, carried)| {
             let ((ig, mut it), item_fallback) = capture_baked_lobes(|| apply_item(item, carried, &g, &ctx));
             clear_item_effects(&mut it, ctx.seed);
