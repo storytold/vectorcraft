@@ -3,11 +3,13 @@
 //! The filters work on neighboring cells instead of neighboring pixels, so their strokes and
 //! lines are as thick at any resolution of 72 ppi or more. Below that a cell is a pixel, and the
 //! lines are drawn fainter instead ([`Grid::fine`]). A cell holds the object's straight color averaged by
-//! coverage. Cells without paint take no part in anything: no filter mixes in what lies beyond the
-//! object or beyond the raster, and the object keeps its coverage.
+//! coverage. No filter mixes in what lies beyond the object or beyond the raster, and the object
+//! keeps its coverage. Cells without paint only count as white where a share of the object's tones
+//! is taken ([`Grid::levels`]).
 
 use craft_geom::{Point, Vec2};
 
+use super::PixelSpace;
 use super::pixelate::Place;
 
 /// The least average coverage (0..255) of a cell that holds paint; below it the straight color is
@@ -20,8 +22,8 @@ const PLAIN_SPREAD: u8 = 3;
 /// The cells beside a cell and at its corners.
 pub(super) const AROUND: [(isize, isize); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
 
-/// The lightest tone of the dark half of the tones.
-const MIDDLE: usize = 127;
+/// The most cells the clear part of an object's bounds counts for.
+const MOST_CLEAR: f64 = 1e15;
 
 /// The most cells a stroke's window reaches each way.
 const MAX_HALF: f64 = 256.0;
@@ -137,6 +139,15 @@ impl<'a> Grid<'a> {
     pub(super) fn at(&self, x: usize, y: usize) -> Point {
         let mid = |v: usize, phase: usize| (v * self.step) as f64 - phase as f64 + 0.5 * self.step as f64;
         self.place.to_rel * Point::new(mid(x, self.phase.0), mid(y, self.phase.1))
+    }
+
+    /// The cells beside a cell on a line along `dir` (document axes).
+    pub(super) fn beside(&self, dir: Vec2) -> [(isize, isize); 2] {
+        let d = self.place.to_px * dir.to_point() - self.place.to_px * Point::ORIGIN;
+        let long = d.x.abs().max(d.y.abs());
+        // Without a direction the cell itself, which changes no average.
+        let (x, y) = if long.is_finite() && long > 0.0 { ((d.x / long).round() as isize, (d.y / long).round() as isize) } else { (0, 0) };
+        [(x, y), (-x, -y)]
     }
 
     fn holds(&self, x: isize, y: isize) -> Option<usize> {
@@ -276,6 +287,70 @@ impl<'a> Grid<'a> {
         out
     }
 
+    /// Each cell's surroundings: its average with the painted cells of `src` up to `reach` cells away
+    /// along each axis, taken twice. The time doesn't depend on `reach`.
+    pub(super) fn surroundings<const N: usize>(&self, src: &[[u8; N]], reach: usize) -> Vec<[u8; N]> {
+        let once = self.square_mean(src, reach);
+        self.square_mean(&once, reach)
+    }
+
+    /// Each cell's average with the painted cells of `src` in the square reaching `reach` cells each
+    /// way.
+    fn square_mean<const N: usize>(&self, src: &[[u8; N]], reach: usize) -> Vec<[u8; N]> {
+        let mut out = src.to_vec();
+        if reach == 0 || src.len() != self.solid.len() {
+            return out;
+        }
+        // The sums and the painted cells of each column over the rows in reach.
+        let mut columns = vec![([0u64; N], 0u64); self.w];
+        let tally = |(sum, n): &mut ([u64; N], u64), i: usize, add: bool| {
+            if !self.solid[i] {
+                return;
+            }
+            let step = |s: &mut u64, v: u64| *s = if add { *s + v } else { s.saturating_sub(v) };
+            for (s, v) in sum.iter_mut().zip(src[i]) {
+                step(s, u64::from(v));
+            }
+            step(n, 1);
+        };
+        let row = |columns: &mut Vec<([u64; N], u64)>, y: usize, add: bool| {
+            for (x, c) in columns.iter_mut().enumerate() {
+                tally(c, y * self.w + x, add);
+            }
+        };
+        for y in 0..reach.min(self.h) {
+            row(&mut columns, y, true);
+        }
+        for y in 0..self.h {
+            if y + reach < self.h {
+                row(&mut columns, y + reach, true);
+            }
+            if let Some(gone) = y.checked_sub(reach + 1) {
+                row(&mut columns, gone, false);
+            }
+            let (mut sum, mut n) = ([0u64; N], 0u64);
+            for (s, m) in columns.iter().take(reach) {
+                sum = std::array::from_fn(|c| sum[c] + s[c]);
+                n += m;
+            }
+            for x in 0..self.w {
+                if let Some((s, m)) = columns.get(x + reach) {
+                    sum = std::array::from_fn(|c| sum[c] + s[c]);
+                    n += m;
+                }
+                if let Some((s, m)) = x.checked_sub(reach + 1).and_then(|gone| columns.get(gone)) {
+                    sum = std::array::from_fn(|c| sum[c].saturating_sub(s[c]));
+                    n = n.saturating_sub(*m);
+                }
+                let i = y * self.w + x;
+                if self.solid[i] && n > 0 {
+                    out[i] = sum.map(|s| ((s + n / 2) / n) as u8);
+                }
+            }
+        }
+        out
+    }
+
     /// Each cell averaged with its eight painted neighbors, itself weighing twice as much as a
     /// neighbor beside it and those weighing twice as much as one at its corner.
     pub(super) fn softened<const N: usize>(&self, src: &[[u8; N]]) -> Vec<[u8; N]> {
@@ -327,21 +402,48 @@ impl<'a> Grid<'a> {
         }
     }
 
-    /// The tones below which `black` (0..1) of the object lies and above which `white` of it lies,
-    /// for [`Self::stretch`]; a share of 0 leaves that end of the tones as it is, and all of a tone
-    /// goes along with any part of it. The light half of the tones never turns fully black nor the
-    /// dark half as light as it can be, so a light fill with a few dark lines stays lighter than
-    /// they are. `None` for an object of a single tone.
-    pub(super) fn levels(&self, black: f64, white: f64) -> Option<[f32; 2]> {
+    /// How many cells of the object's bounds, `space.size`, hold no paint.
+    fn clear(&self, space: &PixelSpace) -> u64 {
+        let side = self.cell();
+        let [a, b, c, d, ..] = self.place.to_rel.as_coeffs();
+        let aligned = (b.abs() <= 1e-12 * a.abs() && c.abs() <= 1e-12 * d.abs()) || (a == 0.0 && d == 0.0);
+        let [far_x, far_y] = [space.size.x, space.size.y].map(|size| if aligned { 0.5 * (size + side) - 1e-6 * side } else { size / 2.0 });
+        // On a grid along the document axes every cell that holds some of the bounds counts.
+        let mut painted = 0;
+        self.each(|x, y, _| {
+            let q = self.at(x as usize, y as usize);
+            painted += u64::from(q.x.abs() <= far_x && q.y.abs() <= far_y);
+        });
+        let all = if aligned {
+            // The cells whose centers, `side` apart from `from` on, lie within `far`.
+            let within = |from: f64, far: f64| ((far - from) / side).floor() - ((-far - from) / side).ceil() + 1.0;
+            let first = self.at(0, 0);
+            within(first.x, far_x).max(0.0) * within(first.y, far_y).max(0.0)
+        } else {
+            // On a turned grid, the area in cell units gives the number of centers inside, up to a few.
+            space.size.x * space.size.y / (side * side)
+        };
+        if all.is_finite() { (all.round().clamp(0.0, MOST_CLEAR) as u64).saturating_sub(painted) } else { 0 }
+    }
+
+    /// The tones below which `black` (0..1) of the object's bounds lies and above which `white` of
+    /// them lies, for [`Self::stretch`]; what the object leaves clear of its bounds counts as white,
+    /// and paint an earlier effect laid beyond them, such as a shadow, counts with the object.
+    /// A share of 0 leaves that end of the tones as it is, and all of a tone goes along with any
+    /// part of it, but white never turns black. `None` for an object of a single tone.
+    pub(super) fn levels(&self, space: &PixelSpace, black: f64, white: f64) -> Option<[f32; 2]> {
         if self.plain {
             return None;
         }
         let mut count = [0u64; 256];
         self.each(|_, _, i| count[usize::from(brightest(self.rgb[i]))] += 1);
-        let all: u64 = count.iter().sum();
-        if all == 0 {
+        let painted: u64 = count.iter().sum();
+        if painted == 0 {
             return None;
         }
+        let clear = self.clear(space);
+        count[255] += clear;
+        let all = painted + clear;
         // The tone of the cell that has `below` darker cells before it.
         let tone = |below: u64| {
             let mut left = below.min(all - 1);
@@ -360,17 +462,18 @@ impl<'a> Grid<'a> {
         // How many cells lie before the last one in a share, counted from the share's end of the
         // tones: a share that ends with a tone takes none of the next.
         let before = |s: f64| ((s.clamp(0.0, 1.0) * all as f64 - 1e-6).ceil() as u64).saturating_sub(1);
-        let low = if black > 0.0 { tone(before(black)).min(MIDDLE) } else { 0 };
-        let high = if white > 0.0 { tone(all.saturating_sub(before(white) + 1)).max(MIDDLE + 1) } else { 255 };
+        let low = if black > 0.0 { tone(before(black)).min(254) } else { 0 };
+        let high = if white > 0.0 { tone(all.saturating_sub(before(white) + 1)) } else { 255 };
         Some([low as f32, high as f32])
     }
 
     /// Stretch the tones so that `low` becomes black and `high` as light as its hue allows,
-    /// keeping each color's hue.
+    /// keeping each color's hue. Where the two shares meet, `low` and all below it turn black.
     pub(super) fn stretch(&mut self, [low, high]: [f32; 2]) {
+        let range = (high - low).max(1.0);
         for c in &mut self.rgb {
             let v = f32::from(brightest(*c));
-            *c = toned(*c, 255.0 * (v - low) / (high - low));
+            *c = toned(*c, 255.0 * (v - low) / range);
         }
     }
 

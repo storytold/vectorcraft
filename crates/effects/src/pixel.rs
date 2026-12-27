@@ -342,7 +342,8 @@ pub struct PixelSpace {
     /// where the Pixelate filters' patterns are anchored (so they move with the object).
     pub center: Point,
     /// The width and height of the object's bounds (document units), centred on `center`: Radial
-    /// Blur's Blur Center lies at a share of them.
+    /// Blur's Blur Center lies at a share of them, and Dark Strokes, Ink Outlines and Sumi-e turn a
+    /// share of them black and white.
     pub size: Vec2,
     /// What the colour channels hold.
     pub channels: Channels,
@@ -757,7 +758,7 @@ impl PixelFx {
             PixelFx::Photocopy { detail, .. } => 3.0 * sketch_ink::copy_surroundings(detail),
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
-            PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
+            PixelFx::SumiE { width, pressure, .. } => brushstrokes::sumi_carry(width, pressure),
             PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
@@ -796,7 +797,7 @@ impl PixelFx {
             // The strokes, and the softened tones that choose them.
             PixelFx::AngledStrokes { length, .. } => Some(brushstrokes::diagonal_reach(length, 1)),
             PixelFx::RoughPastels { length, .. } => Some(drawn::rough_pastels_reach(length)),
-            PixelFx::Crosshatch { length, strength, .. } => Some(brushstrokes::diagonal_reach(length, strength)),
+            PixelFx::Crosshatch { length, strength, .. } => Some(brushstrokes::crosshatch_reach(length, strength)),
             // Which tones turn black and white depends on how much of the whole object has them.
             PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => None,
             PixelFx::Spatter { radius, .. } => Some(brushstrokes::spatter_reach(radius)),
@@ -878,7 +879,8 @@ impl PixelFx {
             PixelFx::AccentedEdges { .. } => brushstrokes::ACCENT_CELLS,
             PixelFx::AngledStrokes { .. } => brushstrokes::diagonal_cells(1),
             PixelFx::Crosshatch { strength, .. } => brushstrokes::diagonal_cells(strength),
-            PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => brushstrokes::diagonal_cells(1),
+            PixelFx::DarkStrokes { .. } => brushstrokes::diagonal_cells(1),
+            PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => brushstrokes::INK_CELLS,
             PixelFx::Spatter { .. } | PixelFx::SprayedStrokes { .. } => brushstrokes::SCATTER_CELLS,
             _ => 0.0,
         }

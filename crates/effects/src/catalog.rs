@@ -590,21 +590,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.crosshatch",
             "Crosshatch…",
             BRUSH_STROKES,
-            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
+            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, lines thinner than the strokes are long can go, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
             json!({"strokeLength": 9.0, "sharpness": 6.0, "strength": 1.0}),
         ),
         r(
             "brushStrokes.darkStrokes",
             "Dark Strokes…",
             BRUSH_STROKES,
-            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes and the light areas in long ones, and stretches the tones to black and white. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object's bounds per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes that thicken their dark lines and the light areas in long ones, and stretches the tones to black and white. What the object leaves clear of its bounds counts as white. A flat fill turns as a whole, a light one too when the share reaches into it, and white stays white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"balance": 5.0, "blackIntensity": 6.0, "whiteIntensity": 2.0}),
         ),
         r(
             "brushStrokes.inkOutlines",
             "Ink Outlines…",
             BRUSH_STROKES,
-            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: fine strokes over its detail, and its strong edges, where the brightest channel changes, as a black line with a finer one beside it. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object's bounds that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: its strong edges, where the brightest channel changes, as a black line on each side, the one on white only along soft edges, and its dark detail as fine gray lines. What the object leaves clear of its bounds counts as white. A flat fill turns as a whole, a light one too when the share reaches into it, and white stays white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"strokeLength": 4.0, "darkIntensity": 20.0, "lightIntensity": 10.0}),
         ),
         r(
@@ -625,7 +625,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.sumiE",
             "Sumi-e…",
             BRUSH_STROKES,
-            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors keeping their hue and the object its shape. Lines thinner than the strokes are long can go. At contrast 0 the tones stay as they are, and an object of a single tone keeps its color",
+            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors running a little into each other and the object keeping its shape. What the object leaves clear of its bounds counts as white. Lines thinner than the strokes are long can go. At contrast 0 the tones stay as they are, and an object of a single tone keeps its color",
             json!({"strokeWidth": 10.0, "strokePressure": 2.0, "contrast": 16.0}),
         ),
         r(
