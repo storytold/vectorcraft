@@ -1,12 +1,14 @@
-//! Type in the art of a `.ai` file's opacity masks. The reader keeps each text object of a mask's art
-//! as an empty text slot ([`super::ai::slot_of`]), and the import fills it with the type the file's text
-//! document makes of its story. A mask's art is in the same space as the layers.
+//! Type in the art of a `.ai` file's opacity masks and patterns' tiles. The reader keeps each text
+//! object of such art as an empty text slot ([`super::ai::slot_of`]), and the import fills it with the
+//! type the file's text document makes of its story. A mask's art is in the same space as the layers or
+//! the tile it is in; a tile's is in the pattern's space, art space with y down.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kurbo::BezPath;
-use vectorcraft_doc::TextObject;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
+use vectorcraft_doc::{PatternDef, TextObject};
 
 use super::build::{SlotFonts, clip_by_type, frame_path, frames_join_slots, place_frame_paint};
 use super::plan::{StoryReads, blank_frame, make_slots};
@@ -14,10 +16,10 @@ use super::slots::{Content, Filled, SlotInfo, collect_slots, fill_slots};
 use super::symbol_type::holds_slot;
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, ai};
 
-/// Why a file whose masks hold more type than an import makes isn't read from its layers.
+/// Why a file whose masks or patterns hold more type than an import makes isn't read from its layers.
 const MASK_TYPE_TOO_LONG: &str = "it has too much text";
 
-/// Where the text objects of the file's opacity masks are placed.
+/// Where the text objects of the file's opacity masks, or of its patterns' tiles, are placed.
 #[derive(Clone, Copy)]
 pub(super) struct MaskPlaces<'a> {
     /// The text objects' own frames and paths, by their slot's id ([`super::Structure::slot_frames`]).
@@ -26,7 +28,7 @@ pub(super) struct MaskPlaces<'a> {
     pub(super) scanned: &'a HashMap<(u32, usize), BezPath>,
     /// The center of the file's template box.
     pub(super) template: Option<(f64, f64)>,
-    /// Art space → the document.
+    /// Art space → the document, or the patterns' space.
     pub(super) to_doc: Affine,
 }
 
@@ -89,6 +91,12 @@ impl MaskPlaces<'_> {
             left = left.checked_sub(self.slots(art, read).1)?;
         }
         Some(budget - left)
+    }
+
+    /// Whether the text document makes the type of every text slot in `arts`. This decodes stories, as
+    /// [`Self::content`] does.
+    fn all_made(&self, arts: &[&Arc<Node>], read: &mut StoryReads<'_>) -> bool {
+        arts.iter().all(|art| !matches!(self.content(art, read, &mut |_| false), Some(MaskContent { left_out: 1.., .. })))
     }
 }
 
@@ -170,11 +178,131 @@ pub(super) fn mask_type_made(
     budget: usize,
 ) -> bool {
     let arts = mask_arts(layers.iter().map(|l| &**l), own_art);
-    places.fit(&arts, read, budget).is_some()
-        && arts.iter().all(|art| !matches!(places.content(art, read, &mut |_| false), Some(MaskContent { left_out: 1.., .. })))
+    places.fit(&arts, read, budget).is_some() && places.all_made(&arts, read)
 }
 
-/// What [`take_mask_type`] filled.
+/// Does the art of a pattern's tile, or of a mask there, hold a text slot?
+fn tile_holds_type(pattern: &PatternDef) -> bool {
+    pattern.art.iter().any(|a| holds_slot(a, 0) || masks_hold_type(a))
+}
+
+/// The art that an object which shows can draw, looked through once each for paint with a pattern whose
+/// tile holds type ([`tiles_show_type`]).
+struct ShownArt<'a> {
+    /// The patterns whose tiles hold type.
+    typed: HashSet<&'a str>,
+    /// The art of the symbols and brushes that nothing looked through so far draws, by name.
+    symbols: HashMap<&'a str, &'a Node>,
+    brushes: HashMap<&'a str, Vec<&'a Node>>,
+    /// The art still to look through.
+    todo: Vec<&'a Node>,
+}
+
+impl ShownArt<'_> {
+    /// Is an object in `n` that shows painted with a pattern whose tile holds type? Adds the art of the
+    /// symbols and brushes that those objects draw to the art to look through.
+    fn typed_paint(&mut self, n: &Node) -> bool {
+        n.visible && self.typed_paint_in(n)
+    }
+
+    /// [`Self::typed_paint`] of `n` as if it isn't hidden.
+    fn typed_paint_in(&mut self, n: &Node) -> bool {
+        let typed = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if self.typed.contains(pattern.as_str()));
+        if node_paints(n).chain(override_paints(n)).any(typed) {
+            return true;
+        }
+        for brush in n.appearance.painted_strokes().filter_map(|s| s.brush.as_deref()) {
+            self.todo.extend(self.brushes.remove(brush).into_iter().flatten());
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            self.todo.extend(self.symbols.remove(symbol.as_str()));
+        }
+        n.extras().mask.as_deref().is_some_and(|m| !m.disabled && self.typed_paint(&m.art))
+            || n.children().into_iter().flatten().any(|c| self.typed_paint(c))
+    }
+}
+
+/// Is an object that shows painted with a pattern whose tile holds type: one on `doc`'s layers, in the
+/// art of a symbol or brush that such an object draws, or in a mask there that isn't disabled?
+pub(super) fn tiles_show_type(doc: &Document) -> bool {
+    let typed: HashSet<&str> = doc.patterns.iter().filter(|p| tile_holds_type(p)).map(|p| p.name.as_str()).collect();
+    if typed.is_empty() {
+        return false;
+    }
+    let library = vectorcraft_brush::library(doc);
+    let mut art = ShownArt {
+        typed,
+        symbols: doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect(),
+        brushes: library.iter().map(|b| (b.name.as_str(), b.art())).collect(),
+        todo: vec![],
+    };
+    if doc.layers.iter().any(|l| art.typed_paint(l)) {
+        return true;
+    }
+    // The canvas draws a symbol's art even when its root is hidden.
+    while let Some(root) = art.todo.pop() {
+        if art.typed_paint_in(root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text slots in the tiles of `doc`'s patterns and in the masks there.
+pub(super) fn tile_slots(doc: &Document, out: &mut Vec<SlotInfo>) {
+    for art in tile_arts(&doc.patterns) {
+        collect_slots(std::slice::from_ref(art), true, out);
+    }
+}
+
+/// The art of `patterns`' tiles, and of the opacity masks there.
+fn tile_arts<'a>(patterns: impl IntoIterator<Item = &'a PatternDef>) -> Vec<&'a Arc<Node>> {
+    let mut arts: Vec<&Arc<Node>> = patterns.into_iter().flat_map(|p| &p.art).collect();
+    let masks = mask_arts(arts.iter().map(|a| &***a), &HashSet::new());
+    arts.extend(masks);
+    arts
+}
+
+/// What the slots in the tiles of `patterns` and in the masks there count towards the text limit
+/// ([`MaskPlaces::slots`]). No story is decoded.
+pub(super) fn tile_type_size(patterns: &[PatternDef], read: &mut StoryReads<'_>, places: MaskPlaces<'_>) -> usize {
+    tile_arts(patterns).into_iter().fold(0, |sum, art| sum.saturating_add(places.slots(art, read).1))
+}
+
+/// Is the type of every slot made in the tiles, and in the masks there, of the patterns that can paint
+/// `doc`'s art: those that an object of the layers or symbols or the art of a brush is painted with, and
+/// those in `text_patterns`, the patterns the file's characters name? This decodes stories: the caller
+/// first checks [`tile_type_size`].
+pub(super) fn tile_type_made<'a>(
+    doc: &Document,
+    text_patterns: impl Iterator<Item = &'a str>,
+    read: &mut StoryReads<'_>,
+    places: MaskPlaces<'_>,
+) -> bool {
+    if !doc.patterns.iter().any(tile_holds_type) {
+        return true;
+    }
+    let mut painted: HashSet<String> = text_patterns.map(str::to_string).collect();
+    for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        painted.extend(patterns_painting(art));
+    }
+    painted.extend(vectorcraft_brush::library(doc).iter().flat_map(|b| b.art()).flat_map(patterns_painting));
+    places.all_made(&tile_arts(doc.patterns.iter().filter(|p| painted.contains(&p.name))), read)
+}
+
+/// The patterns that the objects of `art`, those in opacity masks included, are painted with.
+fn patterns_painting(art: &Node) -> HashSet<String> {
+    let mut painted = HashSet::new();
+    walk_with_masks(art, &mut |n| {
+        painted.extend(node_paints(n).chain(override_paints(n)).filter_map(|p| match p {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    painted
+}
+
+/// What [`take_mask_type`] or [`take_tile_type`] filled.
 #[derive(Default)]
 pub(super) struct MaskType {
     /// The text objects made: the story, the frame's place in it, and the object's id.
@@ -204,12 +332,21 @@ impl MaskType {
     /// The text objects made that `doc`'s layers still have in their opacity masks, each with its own
     /// scale ([`StoryReads::own_scale`]).
     pub(super) fn in_masks<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
+        self.in_art(doc.layers.iter(), read)
+    }
+
+    /// [`Self::in_masks`] for the text objects made in patterns' tiles and in the masks there.
+    pub(super) fn in_tiles<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
+        self.in_art(doc.patterns.iter().flat_map(|p| p.art.iter()), read)
+    }
+
+    fn in_art<'a>(&self, art: impl Iterator<Item = &'a Arc<Node>>, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
         if self.made.is_empty() {
             return vec![];
         }
         let mut texts = HashMap::new();
-        for layer in &doc.layers {
-            walk_with_masks(layer, &mut |n| {
+        for root in art {
+            walk_with_masks(root, &mut |n| {
                 if let NodeKind::Text(t) = &n.kind {
                     texts.insert(n.id, &**t);
                 }
@@ -264,7 +401,64 @@ pub(super) fn take_mask_type(
     Ok(taken)
 }
 
-/// The filling of masks' text slots ([`take_mask_type`]).
+/// Fills the text slots in the art of `doc`'s patterns and in the opacity masks there as
+/// [`take_mask_type`] fills those of the layers' masks, `places` taking art space to the patterns'
+/// space (y down). Art that the type then makes reach past its tile is clipped to it
+/// ([`ai::cut_to_tile`]). The caller first holds the slots' size ([`tile_type_size`]) to the text limit.
+pub(super) fn take_tile_type(
+    doc: &mut Document,
+    read: &mut StoryReads<'_>,
+    places: MaskPlaces<'_>,
+    names: &HashMap<NodeId, String>,
+    type_clips: &HashMap<NodeId, NodeId>,
+    fonts: &mut SlotFonts<'_>,
+    notes: &mut Vec<String>,
+) -> Result<MaskType, String> {
+    if !doc.patterns.iter().any(tile_holds_type) {
+        return Ok(MaskType::default());
+    }
+    let layers = std::mem::take(&mut doc.layers);
+    let mut patterns = std::mem::take(&mut doc.patterns);
+    let clipping = type_clips.values().copied().collect();
+    let mut fill = Fill {
+        doc: &mut *doc,
+        read,
+        places,
+        names,
+        type_clips,
+        clipping,
+        fonts,
+        notes: &mut *notes,
+        done: HashMap::new(),
+        taken: MaskType::default(),
+    };
+    let mut typed = vec![];
+    for pattern in &mut patterns {
+        let mut changed = false;
+        for art in &mut pattern.art {
+            if let Some(filled) = fill.art(art, 1)? {
+                (*art, changed) = (filled, true);
+            }
+        }
+        typed.push(changed);
+    }
+    let taken = fill.taken;
+    doc.layers = layers;
+    for (pattern, _) in patterns.iter_mut().zip(typed).filter(|(_, typed)| *typed) {
+        let (art, cut) = ai::cut_to_tile(doc, std::mem::take(&mut pattern.art), pattern.tile);
+        pattern.art = art;
+        if let Err(note) = cut
+            && !notes.iter().any(|n| n == note)
+        {
+            notes.push(note.into());
+        }
+    }
+    doc.patterns = patterns;
+    Ok(taken)
+}
+
+/// The filling of the text slots of masks ([`take_mask_type`]) and of patterns' tiles
+/// ([`take_tile_type`]).
 struct Fill<'a, 'r, 'f> {
     doc: &'a mut Document,
     read: &'a mut StoryReads<'r>,
@@ -299,9 +493,9 @@ impl Fill<'_, '_, '_> {
         Ok(Some(Arc::new(ai::with_parts(n, mask, changed))))
     }
 
-    /// Mask art `art` on an object `depth` deep with its slots filled, those in the masks of its
-    /// objects first, and with the paint of their frames ([`place_frame_paint`]); `None` when it has
-    /// none.
+    /// Mask art `art` on an object `depth` deep, or a tile's art, with its slots filled, those in the
+    /// masks of its objects first, and with the paint of their frames ([`place_frame_paint`]); `None`
+    /// when it has none.
     fn art(&mut self, art: &Arc<Node>, depth: usize) -> Result<Option<Arc<Node>>, String> {
         if let Some((_, done)) = self.done.get(&Arc::as_ptr(art)) {
             return Ok(done.clone());

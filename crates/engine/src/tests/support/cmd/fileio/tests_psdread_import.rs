@@ -75,6 +75,29 @@ pub(super) fn black_ink_only_profile() -> Vec<u8> {
     table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab), ([b"B2A0", b"B2A1"], to_inks)])
 }
 
+/// A well-formed CMYK profile at the color engine's 10 MiB size limit.
+pub(super) fn large_ink_profile() -> Vec<u8> {
+    let len = 10 << 20;
+    let mut icc = black_ink_only_profile();
+    icc.resize(len, 0);
+    icc[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    icc
+}
+
+/// [`black_ink_only_profile`] with its second tag, `A2B1`, named `A2B0` like the first one.
+fn repeated_tag_ink_profile() -> Vec<u8> {
+    let mut icc = black_ink_only_profile();
+    assert_eq!((&icc[132..136], &icc[144..148]), (b"A2B0".as_slice(), b"A2B1".as_slice()));
+    icc[144..148].copy_from_slice(b"A2B0");
+    icc
+}
+
+/// [`black_ink_only_profile`] without its table from Lab, so nothing converts into it.
+pub(super) fn one_way_ink_profile() -> Vec<u8> {
+    let to_lab = lookup_table(4, 3, [255, 128, 128, 0, 128, 128].repeat(8));
+    table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
 /// A scanner's RGB profile whose lightness is 100 × red, neutral, whatever green and blue are. It
 /// has no table from Lab, so nothing converts into it.
 pub(crate) fn one_way_rgb_profile() -> Vec<u8> {

@@ -51,19 +51,23 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
     let view = menu_nodes("View");
     let items = submenu_nodes(&view, "Snapping").expect("View › Snapping");
     let expected = [
-        ("Smart Guides", "view.smartGuides"),
+        ("Allow Snapping", "view.allowSnapping"),
         ("Snap to Point", "view.snapToPoint"),
         ("Snap to Grid", "view.snapToGrid"),
         ("Snap to Pixel", "view.snapToPixel"),
         ("Snap to Glyph", "view.snapToGlyph"),
+        ("Snap Only to the Active Artboard", "view.snapActiveArtboardOnly"),
+        ("Snap Only Inside the Isolated Group", "view.snapIsolatedGroupOnly"),
         ("Pixel Snapping Options…", "view.snapToPixel.options"),
+        ("Snap to Glyph Options…", "view.snapToGlyph.options"),
     ];
-    assert_eq!(items.len(), 8);
-    assert_eq!(separators(items), [5]);
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
+    let after_a_separator = |first: &dyn Fn(&Node) -> bool| items.windows(2).any(|pair| matches!(pair[0], Node::Separator) && first(&pair[1]));
+    assert!(after_a_separator(&|n| matches!(n, Node::Item(it) if it.label == "Snap to Point")), "the modes are a group");
+    assert!(after_a_separator(&|n| matches!(n, Node::Submenu { label, .. } if label == "Presets")), "the presets start a group");
     let entries = menu_entries(&app);
-    for (_, id) in expected.iter().take(5) {
+    for (_, id) in &expected[1..5] {
         let top = entries.iter().find(|e| e.path == ["View"] && e.command.as_deref() == Some(id)).unwrap();
         let nested = entries.iter().find(|e| e.path == ["View", "Snapping"] && e.command.as_deref() == Some(id)).unwrap();
         assert_eq!(top.shortcut, nested.shortcut, "{id}");
@@ -78,6 +82,146 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
     crate::i18n::set_current(previous_lang);
     assert!(localized, "the built menu uses the localized Snapping label");
     assert_ne!(translated, "Snapping");
+}
+
+/// View › Smart Guides starts with the switch, which keeps its shortcut there, and ends with the way to the Preferences
+/// page. It lists the rotation choices once and leaves the snapping limits to View › Snapping.
+#[test]
+fn view_smart_guides_submenu_has_the_switch_first_and_preferences_last() {
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let rows = command_rows(items);
+    assert_eq!(rows.first().map(|r| (r.0, r.1)), Some(("Smart Guides", "view.smartGuides")));
+    assert_eq!(rows.last().map(|r| (r.0, r.1)), Some(("Smart Guides Preferences…", "view.smartGuides.preferences")));
+    assert_eq!(ids_labelled(items, "Angle Ticks While Rotating"), ["view.smartGuides.rotationAngleTicks"]);
+    assert_eq!(ids_labelled(items, "Level Guides While Rotating"), ["view.smartGuides.rotationLevelGuides"]);
+    // The snapping limits are in View › Snapping alone.
+    assert!(ids_labelled(items, "Snap Only to the Active Artboard").is_empty());
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests_synthetic::key_frame(&mut app, &ctx, vec![]);
+    let entries = menu_entries(&app);
+    let switch = entries.iter().find(|e| e.path == ["View", "Smart Guides"] && e.command.as_deref() == Some("view.smartGuides")).unwrap();
+    assert!(!switch.shortcut.is_empty(), "the switch shows its shortcut");
+    assert_eq!(switch.shortcut, shortcut_of(&app, "view.smartGuides").map(|c| c.to_string()).unwrap_or_default());
+}
+
+/// Every group heading in View › Smart Guides and View › Snapping starts after a separator, so it reads as the title of
+/// the rows under it and not as one more row of the group above.
+#[test]
+fn the_headings_of_the_smart_guides_and_snapping_submenus_follow_a_separator() {
+    let view = menu_nodes("View");
+    for (submenu, wanted) in [("Smart Guides", "Angles"), ("Snapping", super::smart_guides::SCOPE_HEADING)] {
+        let items = submenu_nodes(&view, submenu).unwrap_or_else(|| panic!("View › {submenu}"));
+        let headings: Vec<(usize, &str)> =
+            items.iter().enumerate().filter_map(|(i, n)| if let Node::Heading(title) = n { Some((i, title.as_str())) } else { None }).collect();
+        assert!(headings.iter().any(|(_, title)| *title == wanted), "{submenu} has {wanted}: {headings:?}");
+        let breaks = separators(items);
+        for (i, title) in headings {
+            assert!(i > 0 && breaks.contains(&(i - 1)), "{submenu}: a separator comes before {title}");
+        }
+    }
+}
+
+/// A choice's command flips the preference that `prefs.get` reads, keeps Smart Guides as they are, adds no undo step and
+/// refuses parameters without changing anything.
+#[test]
+fn a_smart_guides_choice_flips_its_preference_alone() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.smart_guides = false;
+    let undo = app.session.active().unwrap().history.undo.len();
+    for (id, key) in [
+        ("view.smartGuides.rotationAngleTicks", "rotationAngleTicks"),
+        ("view.smartGuides.transformTools", "transformToolsGuides"),
+        ("view.allowSnapping", "allowSnapping"),
+        ("view.snapActiveArtboardOnly", "snapActiveArtboardOnly"),
+    ] {
+        let before = app.run("prefs.get", json!({"key": key})).unwrap().as_bool().unwrap();
+        assert!(app.run(id, json!({"value": true})).is_err(), "{id} takes no parameters");
+        assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(before), "{id}: a refused call changes nothing");
+        assert_eq!(app.run(id, json!({})).unwrap(), json!(!before), "{id} returns the new state");
+        assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(!before), "{id} sets {key}");
+        assert_eq!(checked(&app, id, &Value::Null), Some(!before), "{id}: the row shows it");
+        assert_eq!(app.ui.engine_prefs[key], json!(!before), "{id}: the preferences to save hold it");
+    }
+    assert!(!app.ui.view.smart_guides, "no choice turns Smart Guides on");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+/// View › Smart Guides › Construction Guide Angles follows Construction Guides: it sets the angles that `prefs.get` and
+/// the Preferences window read, checks the set in use, and is dimmed with a reason while Construction Guides is off. With
+/// no parameters the command reads the set, and a refused call changes nothing.
+#[test]
+fn construction_guide_angles_sets_the_preference_and_checks_the_set_in_use() {
+    let command = super::smart_guides::ANGLES;
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let guides = items.iter().position(|n| matches!(n, Node::Item(it) if it.command.id == "view.smartGuides.construction")).unwrap();
+    assert!(matches!(&items[guides + 1], Node::Submenu { .. }), "the angles are right under Construction Guides");
+    let angles = submenu_nodes(items, "Construction Guide Angles").expect("the angles submenu");
+    let rows = command_rows(angles);
+    assert!(rows.iter().all(|(_, id, _)| *id == command));
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.construction_guides = true;
+    let undo = app.session.active().unwrap().history.undo.len();
+    let shown = |app: &VectorcraftApp| -> Vec<String> {
+        rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()
+    };
+    assert_eq!(shown(&app), ["90° & 45° Angles"], "the default");
+    assert_eq!(checked(&app, command, &json!({})), None, "no set named, nothing to check");
+
+    assert_eq!(app.run(command, json!({"angles": "30° Angles"})).unwrap(), json!({"angles": "30° Angles"}));
+    assert_eq!(app.run("prefs.get", json!({"key": "constructionAngles"})).unwrap(), json!("30° Angles"));
+    assert_eq!(app.ui.engine_prefs["constructionAngles"], json!("30° Angles"), "the preferences to save hold it");
+    assert_eq!(shown(&app), ["30° Angles"]);
+    for bad in
+        [json!({"angles": "35° Angles"}), json!({"angles": 30}), json!({"set": "90° Angles"}), json!({"angles": "90° Angles", "x": 1}), json!([])]
+    {
+        assert!(app.run(command, bad.clone()).is_err(), "{bad}");
+        assert_eq!(app.run(command, json!({})).unwrap(), json!({"angles": "30° Angles"}), "{bad} changes nothing");
+    }
+
+    let (_, id, params) = rows[0];
+    assert!(enabled(&app, id));
+    app.run("view.smartGuides.construction", json!({})).unwrap();
+    assert!(!app.session.prefs.construction_guides);
+    assert_eq!(super::state::shown_state(&app, id, params), Some((false, Some(false))), "dimmed, and the check stays readable");
+    assert_eq!(super::why_off(&app, id), Some(Some("turn on Construction Guides first".into())));
+    // A shortcut of a dimmed row runs it too: it says why and changes nothing.
+    for params in [params.clone(), json!({})] {
+        app.ui.status.clear();
+        invoke(&mut app, id, params.clone());
+        assert!(app.ui.status.contains("turn on Construction Guides first"), "{params}: {}", app.ui.status);
+        assert_eq!(app.session.prefs.construction_angles, "30° Angles", "{params}");
+    }
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+/// While Smart Guides is off, a choice that needs them stays available and its row says why it has no effect; the other
+/// choices, and every choice while Smart Guides is on, say nothing.
+#[test]
+fn a_choice_that_needs_smart_guides_says_so_while_they_are_off() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let mut row = |guides: bool, id: &str| {
+        app.ui.view.smart_guides = guides;
+        model::refresh(&mut app, &ctx);
+        let item = app.menus.bar.items().into_iter().find(|it| it.command.id == id).unwrap_or_else(|| panic!("no {id}"));
+        assert!(enabled(&app, id), "{id}");
+        item.tooltip.clone()
+    };
+    let ticks = "view.smartGuides.rotationAngleTicks";
+    assert_eq!(row(false, ticks).as_deref(), Some("Has no effect while Smart Guides is off."));
+    assert_eq!(row(true, ticks), None);
+    assert_eq!(row(false, "view.smartGuides.measurementLabels"), None);
+    // Construction Guides is on by default, so the angles are available.
+    assert_eq!(row(false, super::smart_guides::ANGLES).as_deref(), Some("Has no effect while Smart Guides is off."));
 }
 
 #[test]
@@ -96,7 +240,7 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     }
     let states = |app: &VectorcraftApp| {
         let v = &app.ui.view;
-        [v.smart_guides, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph]
+        [app.session.prefs.allow_snapping, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph]
     };
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -104,7 +248,7 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     let mut menu = Panel::new(app, draw);
     menu.click("Snapping");
     for (index, (label, id)) in [
-        ("Smart Guides", "view.smartGuides"),
+        ("Allow Snapping", "view.allowSnapping"),
         ("Snap to Point", "view.snapToPoint"),
         ("Snap to Grid", "view.snapToGrid"),
         ("Snap to Pixel", "view.snapToPixel"),
@@ -1713,11 +1857,168 @@ fn edit_selection_opens_its_dialog_on_the_saved_selections() {
 #[test]
 fn the_preference_toggles_refuse_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    for id in ["view.preciseCursors", "file.saveToFileAutomatically"] {
+    for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically"] {
         assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
     }
     assert!(!app.session.prefs.use_precise_cursors);
+    assert!(!app.session.prefs.bounding_box_stays_square);
     assert!(!app.session.prefs.save_to_file_automatically);
+}
+
+/// The commands of the Pen, Curvature and Scissors switches turn the switch the other way, return whether it is on and
+/// are checked by it. They make no undo step, refuse parameters, and take a shortcut under Window › Control.
+#[test]
+fn tool_switch_commands_turn_their_preference() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let none = json!({});
+    let id = "penOptions.autoAddDelete";
+    assert_eq!(checked(&app, id, &none), Some(true), "on by default");
+    assert_eq!(app.run(id, json!({})).unwrap(), json!(false));
+    assert!(app.session.prefs.disable_auto_add_delete, "the preference holds the opposite");
+    assert_eq!(checked(&app, id, &none), Some(false));
+    assert_eq!(app.run(id, json!({})).unwrap(), json!(true), "a second run turns it on");
+    assert!(!app.session.prefs.disable_auto_add_delete);
+
+    let id = "scissorsOptions.nearestCutPoint";
+    assert!(app.run(id, json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(!app.session.prefs.highlight_nearest_scissors_cut, "a refused command changes nothing");
+    assert_eq!(app.run(id, json!({})).unwrap(), json!(true));
+    assert!(app.session.prefs.highlight_nearest_scissors_cut);
+
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+    let entry = crate::shortcut_editor::entry(id).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Scissors Tool: Show Nearest Cut Point", "Window › Control"));
+}
+
+/// The commands that turn a preference the other way ask the host to save it, and an open Preferences window shows it.
+#[test]
+fn preference_commands_update_an_open_preferences_window() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    crate::prefs_dialog::open(&mut app, None);
+    for (id, key) in [
+        ("view.preciseCursors", "usePreciseCursors"),
+        ("view.boundingBoxStaysSquare", "boundingBoxStaysSquare"),
+        ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("penOptions.rubberBand", "penRubberBand"),
+        ("penOptions.autoAddDelete", "disableAutoAddDelete"),
+        ("curvatureOptions.rubberBand", "curvatureRubberBand"),
+        ("scissorsOptions.nearestCutPoint", "highlightNearestScissorsCut"),
+    ] {
+        let before = app.session.prefs.to_json()[key].clone();
+        app.take_prefs_changed();
+        app.run(id, json!({})).unwrap();
+        let now = app.session.prefs.to_json()[key].clone();
+        assert_ne!(now, before, "{id}");
+        assert_eq!(crate::prefs_dialog::fields(&app).unwrap()[key], now, "{id}: the window shows it");
+        assert!(app.take_prefs_changed(), "{id}: the host is asked to save it");
+    }
+}
+
+/// A Point Options command turns its preference the other way, returns the new value and is checked by it. It makes no
+/// undo step and refuses parameters, which change nothing.
+#[test]
+fn point_options_commands_turn_the_preferences() {
+    const ID: &str = "pointOptions.keepHandleAngles";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for on in [true, false] {
+        assert_eq!(app.run(ID, json!({})).unwrap(), json!(on));
+        assert_eq!(app.session.prefs.reshape_keeps_handle_angles, on);
+        assert_eq!(app.ui.engine_prefs["reshapeKeepsHandleAngles"], json!(on), "saved with the UI state");
+        assert_eq!(checked(&app, ID, &json!({})), Some(on));
+    }
+    for params in [json!({"on": true}), json!([true])] {
+        assert!(app.run(ID, params.clone()).is_err(), "{params}");
+    }
+    assert!(!app.session.prefs.reshape_keeps_handle_angles, "a refused command changes nothing");
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+}
+
+/// Print Size at 100% turns Display Print Size at 100% Zoom off and on, reports the new state, and shows it as the
+/// checked state the palette reads.
+#[test]
+fn the_print_size_command_toggles_the_preference() {
+    const ID: &str = "view.printSize";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let start = app.session.prefs.display_print_size;
+    assert_eq!(checked(&app, ID, &json!({})), Some(start));
+    for on in [!start, start] {
+        assert_eq!(app.run(ID, json!({})).unwrap(), json!(on), "the new state");
+        assert_eq!(app.session.prefs.display_print_size, on);
+        assert_eq!(checked(&app, ID, &json!({})), Some(on));
+        assert_eq!(app.ui.engine_prefs["displayPrintSize"], json!(on), "saved with the UI state");
+    }
+    assert!(UI_COMMANDS.iter().any(|c| c.0 == ID && c.2.is_empty()), "assignable, no default key");
+}
+
+/// Reset Constrain Angle sets the angle to 0, and at 0 it changes nothing.
+#[test]
+fn the_reset_constrain_angle_command_sets_the_angle_to_0() {
+    const ID: &str = "view.resetConstrainAngle";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let untouched = app.ui.engine_prefs.clone();
+    assert_eq!(app.run(ID, json!({})).unwrap(), Value::Null);
+    assert_eq!(app.ui.engine_prefs, untouched, "nothing to save at 0");
+    app.run("prefs.set", json!({"key": "constrainAngle", "value": 30.0})).unwrap();
+    crate::prefs_dialog::snapshot(&mut app);
+    assert_eq!(app.run(ID, Value::Null).unwrap(), Value::Null);
+    assert_eq!(app.session.prefs.constrain_angle, 0.0);
+    assert_eq!(app.ui.engine_prefs["constrainAngle"], json!(0.0), "saved with the UI state");
+    assert!(UI_COMMANDS.iter().any(|c| c.0 == ID && c.2.is_empty()), "assignable, no default key");
+}
+
+/// Print Size at 100% and Reset Constrain Angle take no parameters: a call with one is refused and changes nothing.
+#[test]
+fn the_print_size_and_reset_constrain_angle_commands_refuse_parameters() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let print_size = app.session.prefs.display_print_size;
+    // At 0 there is nothing to reset, and a parameter is refused all the same.
+    for angle in [30.0, 0.0] {
+        app.run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
+        for id in ["view.printSize", "view.resetConstrainAngle"] {
+            for params in [json!({"on": true}), json!(5)] {
+                let refused = app.run(id, params.clone()).unwrap_err().to_string();
+                assert!(refused.contains("takes no parameters"), "{id} {params}: {refused}");
+            }
+        }
+        assert_eq!((app.session.prefs.display_print_size, app.session.prefs.constrain_angle), (print_size, angle));
+    }
+}
+
+/// Edit › Keyboard Shortcuts lists the Point Options commands under Window › Control, with no key of their own.
+#[test]
+fn point_options_commands_are_listed_for_a_shortcut() {
+    use crate::shortcut_editor as ed;
+    const ID: &str = "pointOptions.doubleClickAddsAnchors";
+    let entry = ed::entry(ID).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Double-Click Adds Anchor Points", "Window › Control"));
+    assert_eq!(ed::default_of(ID), None, "no default key");
+}
+
+/// View › Keep Bounding Box Square to the Page is checked while the preference is on, is no undo step, has no
+/// default key and can be a step of an action.
+#[test]
+fn keep_bounding_box_square_is_a_checked_view_item() {
+    const ID: &str = "view.boundingBoxStaysSquare";
+    let mut app = app_with_a_rectangle();
+    let menu = menu_nodes("View");
+    let rows = command_rows(&menu);
+    let at = |id: &str| rows.iter().position(|(_, row, _)| *row == id).expect("a row of the View menu");
+    assert_eq!(at(ID), at("view.boundingBox") + 1, "it follows Hide Bounding Box");
+    let steps = app.session.active().unwrap().history.undo.len();
+    for on in [true, false] {
+        assert_eq!(app.run(ID, json!({})), Ok(json!(on)));
+        assert_eq!((app.session.prefs.bounding_box_stays_square, checked(&app, ID, &Value::Null)), (on, Some(on)));
+    }
+    app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": true})).unwrap();
+    assert_eq!(checked(&app, ID, &Value::Null), Some(true), "the check follows a change made in Preferences");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    assert!(UI_COMMANDS.iter().any(|c| c.0 == ID && c.2.is_empty()), "assignable, no default key");
+    assert!(plays_in_app(ID));
 }
 
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.
@@ -1894,8 +2195,8 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
 }
 
 /// The View menu rows whose label names what they do (Hide Rulers and Show Rulers, Hide Grid and Show Grid, Preview and
-/// Outline) draw no check mark in either state, while Smart Guides, which keeps one label, shows a check that is on or
-/// off.
+/// Outline) draw no check mark in either state, while Snap to Point, which keeps one label, shows a check that is on
+/// or off.
 #[test]
 fn show_and_hide_rows_draw_no_check_mark() {
     use crate::tests::panel_harness::Panel;
@@ -1910,7 +2211,7 @@ fn show_and_hide_rows_draw_no_check_mark() {
     app.run("file.new", json!({})).unwrap();
     app.ui.view.rulers = true;
     app.ui.view.grid = true;
-    app.ui.view.smart_guides = true;
+    app.ui.view.snap_to_point = true;
     app.run("view.outline", json!({})).unwrap();
     let mut menu = Panel::new(app, draw);
     menu.click("View");
@@ -1918,21 +2219,21 @@ fn show_and_hide_rows_draw_no_check_mark() {
         assert!(menu.shows(label), "{label} in {:?}", menu.texts());
         assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
     }
-    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(true)), "a row with one label keeps its check");
+    assert_eq!(menu.toggled("Snap to Point"), Some(Mixed::Same(true)), "a row with one label keeps its check");
     menu.click("Rulers");
     assert!(menu.shows("Hide Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Hide Rulers"), None, "Hide Rulers draws no check mark");
     menu.click_menu_item("Hide Rulers");
     assert!(!menu.app().ui.view.rulers, "the row hides the rulers");
     menu.app().ui.view.grid = false;
-    menu.app().ui.view.smart_guides = false;
+    menu.app().ui.view.snap_to_point = false;
     menu.app().run("view.outline", json!({})).unwrap();
     menu.click("View");
     for label in ["Show Grid", "Outline"] {
         assert!(menu.shows(label), "{label} in {:?}", menu.texts());
         assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
     }
-    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(false)), "a row with one label shows it is off");
+    assert_eq!(menu.toggled("Snap to Point"), Some(Mixed::Same(false)), "a row with one label shows it is off");
     menu.click("Rulers");
     assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");

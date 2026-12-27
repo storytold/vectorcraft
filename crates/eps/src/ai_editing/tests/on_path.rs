@@ -114,6 +114,30 @@ fn objects_on_path_groups_are_read_back_live() {
     }
 }
 
+/// A group with a Drop Shadow along the path that fits the object limit only without its art style is
+/// written without it and keeps its place on the path.
+#[test]
+fn an_object_on_a_path_keeps_its_place_without_room_for_its_art_style() {
+    let mut doc = Document::new(200.0, 200.0);
+    let (path, mut members) = (spine(&mut doc, ring()), tags(&mut doc));
+    let last = members.pop().unwrap();
+    let mut shadowed = group(&mut doc, vec![last], false);
+    shadowed.appearance.effects.push(drop_shadow());
+    members.push(shadowed);
+    let g = attached(&mut doc, path, members, CENTER, 0.0);
+    let doc = holding(doc, g);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (room, effects) in [(read, 1), (read - 1, 0)] {
+        let out = export_within(&doc, &opts(), room).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH), "room for {room}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let is = first(&back);
+        assert_eq!(record(is).map(|r| r.members.len()), Some(3), "room for {room}");
+        assert_eq!(is.children().unwrap()[3].appearance.effects.len(), effects, "room for {room}");
+        assert_near(&along(is), &along(first(&doc)), "in their places");
+    }
+}
+
 /// The ids and the record are written in the reader's form, the objects' angles counterclockwise in
 /// art space.
 #[test]

@@ -143,17 +143,45 @@ fn entry_offset(off: usize) -> Option<String> {
     (u64::try_from(off).ok()? < 10_000_000_000).then(|| format!("{off:010}"))
 }
 
+/// The body of a new object.
+enum Body<'a> {
+    Written(Vec<u8>),
+    /// A stream of these bytes without a filter, written straight from where they are held.
+    Stream(&'a [u8]),
+}
+
+impl Body<'_> {
+    /// The most bytes [`Self::write`] adds.
+    fn room(&self) -> usize {
+        match self {
+            Self::Written(body) => body.len(),
+            Self::Stream(data) => data.len() + 64,
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Written(body) => out.extend_from_slice(body),
+            Self::Stream(data) => {
+                out.extend_from_slice(format!("<< /Length {} >>\nstream\n", data.len()).as_bytes());
+                out.extend_from_slice(data);
+                out.extend_from_slice(b"\nendstream");
+            }
+        }
+    }
+}
+
 /// The edits of one PDF, applied together by [`Self::apply`].
-pub(crate) struct Patch {
+pub(crate) struct Patch<'a> {
     edits: Vec<Edit>,
     /// New objects' bodies, numbered from the table's size on.
-    objects: Vec<Vec<u8>>,
+    objects: Vec<Body<'a>>,
     /// Entries added to the trailer dictionary.
     trailer: Vec<u8>,
     size: usize,
 }
 
-impl Patch {
+impl<'a> Patch<'a> {
     pub fn new(xref: &Xref) -> Self {
         Self { edits: vec![], objects: vec![], trailer: vec![], size: xref.count }
     }
@@ -165,6 +193,15 @@ impl Patch {
 
     /// Add an object of `body` (a dictionary, array or stream with its dictionary) → its number.
     pub fn add_object(&mut self, body: Vec<u8>) -> u32 {
+        self.add(Body::Written(body))
+    }
+
+    /// Add a stream object of `data`, not filtered → its number.
+    pub fn add_stream(&mut self, data: &'a [u8]) -> u32 {
+        self.add(Body::Stream(data))
+    }
+
+    fn add(&mut self, body: Body<'a>) -> u32 {
         self.objects.push(body);
         u32::try_from(self.size + self.objects.len() - 1).unwrap_or(u32::MAX)
     }
@@ -186,8 +223,9 @@ impl Patch {
         let edits = &self.edits;
         let moves = Moves::new(edits).ok_or_else(|| bad("edits too large"))?;
         let too_far = || bad("an object lies past what the cross-reference table holds");
-        let added: usize = self.edits.iter().map(|e| e.2.len()).sum::<usize>() + self.objects.iter().map(|o| o.len() + 32).sum::<usize>();
-        let mut out = Vec::with_capacity(pdf.len() + added + 64);
+        let added: usize = self.edits.iter().map(|e| e.2.len()).sum::<usize>() + self.objects.iter().map(|o| o.room() + 32).sum::<usize>();
+        // The new objects' entries in the table are 20 bytes each.
+        let mut out = Vec::with_capacity(pdf.len() + added + 20 * self.objects.len() + self.trailer.len() + 64);
         let mut at = 0;
         for (start, end, new) in edits.iter() {
             out.extend_from_slice(pdf.get(at..*start).ok_or_else(|| bad("bad edit"))?);
@@ -199,7 +237,7 @@ impl Patch {
         for (i, body) in self.objects.iter().enumerate() {
             offsets.push(out.len());
             out.extend_from_slice(format!("{} 0 obj\n", self.size + i).as_bytes());
-            out.extend_from_slice(body);
+            body.write(&mut out);
             out.extend_from_slice(b"\nendobj\n");
         }
         // The table: the old entries moved (free ones as they are), then the new objects'.
@@ -313,7 +351,7 @@ mod tests {
         out
     }
 
-    fn patch(xref: &Xref, edits: &[Edit], objects: bool) -> Patch {
+    fn patch(xref: &Xref, edits: &[Edit], objects: bool) -> Patch<'static> {
         let mut patch = Patch::new(xref);
         for (start, end, with) in edits {
             patch.replace(*start, *end, with.clone());
@@ -339,7 +377,7 @@ mod tests {
         }
         let edits = &patch.edits;
         let moved = |off: usize| -> usize { scan(edits, off) };
-        let added: usize = patch.edits.iter().map(|e| e.2.len()).sum::<usize>() + patch.objects.iter().map(|o| o.len() + 32).sum::<usize>();
+        let added: usize = patch.edits.iter().map(|e| e.2.len()).sum::<usize>() + patch.objects.iter().map(|o| o.room() + 32).sum::<usize>();
         let mut out = Vec::with_capacity(pdf.len() + added + 64);
         let mut at = 0;
         for (start, end, new) in edits.iter() {
@@ -352,7 +390,7 @@ mod tests {
         for (i, body) in patch.objects.iter().enumerate() {
             offsets.push(out.len());
             out.extend_from_slice(format!("{} 0 obj\n", patch.size + i).as_bytes());
-            out.extend_from_slice(body);
+            body.write(&mut out);
             out.extend_from_slice(b"\nendobj\n");
         }
         let table = out.len();

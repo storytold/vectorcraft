@@ -246,7 +246,7 @@ fn reach(pd: &PathData) -> Rect {
 }
 
 /// `pd ∩ region`, dropping slivers.
-fn intersect(pd: &PathData, rule: FillRule, region: &PathData) -> std::result::Result<PathData, po::PathOpsError> {
+pub(super) fn intersect(pd: &PathData, rule: FillRule, region: &PathData) -> std::result::Result<PathData, po::PathOpsError> {
     let mut r = po::try_boolean(pd, rule, region, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)?;
     // Where the region ends along a slanted edge of the art, rounding leaves strips up to about 1e-6 pt wide.
     r.subpaths.retain(|sp| {

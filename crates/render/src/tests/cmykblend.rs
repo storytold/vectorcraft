@@ -364,6 +364,51 @@ fn sketch_filters_are_independent_of_visible_separations() {
     }
 }
 
+/// Separations Preview gives a filter listed after a copying Transform effect the copies in their
+/// own colors, also when the copies carry crop marks: Stamp prints a dark violet square (12..22
+/// across, 24..34 down) and its copy 20 pt to the right black on the Black plate, though violet
+/// holds no black ink.
+#[test]
+fn sketch_filters_on_copies_with_crop_marks_are_independent_of_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let opts = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let violet = Color::cmyk(1.0, 1.0, 0.0, 0.0);
+    let marks = ("cropMarks", serde_json::json!({}));
+    let copies = ("distort.transform", serde_json::json!({"moveH": 20, "copies": 1}));
+    let stamp = ("sketch.stamp", serde_json::json!({}));
+    for on_path in [false, true] {
+        let draw = |effects: &[_]| {
+            let mut d = filtered(ColorMode::Cmyk, &[(Rect::new(12.0, 24.0, 22.0, 34.0), violet)], effects);
+            if on_path {
+                let layer = d.layers[0].id;
+                let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+                let effects = std::mem::take(&mut group.appearance.effects);
+                Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects = effects;
+            }
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts)
+        };
+        // The mark above the square's left side (15 pt down and up) lies on the edge of two pixels.
+        let marked = |img: &Rendered| (11..=12).any(|x| img.pixel(x, 8)[3] > 0);
+        let plain = draw(&[copies.clone(), stamp.clone()]);
+        assert!(!marked(&plain), "on a path: {on_path}: no marks without Crop Marks");
+        for effects in [vec![marks.clone(), copies.clone(), stamp.clone()], vec![marks.clone(), copies.clone(), marks.clone(), stamp.clone()]] {
+            let img = draw(&effects);
+            assert!(marked(&img), "on a path: {on_path}, {effects:?}: the square has its marks");
+            for x in [17, 37] {
+                let (got, want) = (img.pixel(x, 29), plain.pixel(x, 29));
+                assert!(want[3] == 255 && want[0] < 128, "on a path: {on_path}: the copies without marks print black at {x}: {want:?}");
+                assert!(near(got, want, 2), "on a path: {on_path}, {effects:?} at {x}: {got:?}, expected {want:?}");
+            }
+        }
+    }
+}
+
 /// Separations Preview shows a Darkness shadow of filtered art on the visible plates: the shadow
 /// of black art holds no cyan, and the shadow of a group darkens the art a member's filter reads.
 #[test]

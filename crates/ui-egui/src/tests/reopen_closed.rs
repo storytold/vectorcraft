@@ -354,6 +354,72 @@ fn a_canceled_wait_for_import_options_leaves_the_closed_version_listed() {
     assert_eq!(listed(&app), ["a.ai"]);
 }
 
+/// So does Cancel in the file's own import options, while another file asks for its own next.
+#[test]
+fn canceled_import_options_leave_the_closed_version_listed() {
+    let folder = TempDir::new("reopen-asks");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.ai");
+    let page = || vectorcraft_testkit::pdf::PdfPage::new(50.0, 50.0, "");
+    let pages = vectorcraft_testkit::pdf::pdf(&[page(), page()], None);
+    close(&mut app, 0);
+    std::fs::write(&path, &pages).unwrap();
+    run(&mut app, LAST, json!({}));
+    answer_changed(&mut app, PromptChoice::Alternate);
+    assert!(io::being_opened(&app, &path), "the file asks for its pages: {}", app.ui.status);
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})));
+    assert!(!app.import_opens.is_empty(), "the other file waits");
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.dialogs().unwrap().with(|h| {
+        for d in h.open_dialogs() {
+            h.cancel_by_id(&ctx, d.id);
+        }
+    });
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert!(app.import_opens.is_empty() && app.asking_dialog_open(), "the other file asks");
+
+    // With one page there is nothing to ask about it.
+    std::fs::write(&path, vectorcraft_testkit::pdf::pdf(&[page()], None)).unwrap();
+    io::open_path_with(&mut app, &path, &json!({})).unwrap();
+    assert_eq!(titles(&app).len(), 1);
+    assert_eq!(listed(&app), ["a.ai"]);
+}
+
+/// Clear Recent Files while the file of a closed document is read empties the list, and the document still opens in its
+/// tab place with its view. After Cancel Opening, the file opens as any other.
+#[test]
+fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
+    for cancel in [false, true] {
+        let folder = TempDir::new("reopen-cleared");
+        let mut app = app();
+        let path = saved(&mut app, &folder, "a.vectorcraft");
+        new_doc(&mut app, "B");
+        app.sync_views();
+        (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+        close(&mut app, 0);
+        change_on_disk(&path);
+        crate::opening::tests::with_threads(|| {
+            run(&mut app, LAST, json!({}));
+            answer_changed(&mut app, PromptChoice::Alternate);
+            assert_eq!(app.opening.pending.len(), 1);
+            run(&mut app, "file.clearRecent", json!({}));
+            assert!(listed(&app).is_empty() && !menus::enabled(&app, LAST));
+            if cancel {
+                run(&mut app, "file.cancelOpen", json!({}));
+            } else {
+                crate::opening::tests::open_ready(&mut app);
+            }
+        });
+        if cancel {
+            io::open_path(&mut app, &path).unwrap();
+            assert_eq!(titles(&app), ["B", "a.vectorcraft"]);
+            assert!(app.views[1].zoom != 3.0);
+        } else {
+            assert_eq!((titles(&app), app.views[0].zoom), (vec!["a.vectorcraft".to_owned(), "B".into()], 3.0));
+        }
+    }
+}
+
 /// A document made from the file as a template while the closed one's file is read is a new one: the closed document
 /// stays on the list for the file still being read.
 #[test]

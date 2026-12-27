@@ -38,6 +38,7 @@ use craft::ui::sections::Section;
 use craft::ui::style::{ComponentStyle, StyleCx};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::cmd::TracePresetChange;
 
@@ -102,6 +103,9 @@ pub(crate) struct TraceUi {
     synced: Value,
     /// The document contents and object `synced` came from.
     object: Option<ObjectKey>,
+    /// The Image Trace object the settings came from is gone with its document or by Revert. Its AI Enlarge setting is
+    /// still among them until [`sync_with_object`] takes it out.
+    object_gone: bool,
     /// Preview was off at the panel's last frame.
     preview_off: bool,
     /// The settings that wait for objects no longer selected, by document contents and object: the preset,
@@ -130,9 +134,28 @@ impl ImageTraceUi {
     pub(crate) fn retain_open_drawings(&mut self, open: &[u64]) {
         self.shown.drafts.retain(|(uid, _, _), _| open.contains(uid));
         if self.shown.object.is_some_and(|(uid, _, _)| !open.contains(&uid)) {
-            self.shown.object = None;
-            self.shown.synced = Value::Null;
+            self.shown.forget_object();
         }
+    }
+}
+
+impl TraceUi {
+    /// The object shown is gone: nothing is read from it any more.
+    fn forget_object(&mut self) {
+        self.object_gone |= !self.synced.is_null();
+        self.object = None;
+        self.synced = Value::Null;
+    }
+}
+
+/// A trace that the panel started on the object `node` of the document `doc` is done, and AI Enlarge was set to `on`
+/// elsewhere for it: the panel shows that too when it has a setting of its own for the object.
+pub(crate) fn enlarge_was_set(app: &mut VectorcraftApp, doc: u64, node: NodeId, on: bool) {
+    let st = &mut app.ui.image_trace_panel.shown;
+    if st.object.is_some_and(|(uid, _, id)| (uid, id) == (doc, node))
+        && let Some(own) = st.params.get_mut("enlarge")
+    {
+        *own = json!(on);
     }
 }
 
@@ -502,8 +525,8 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
     }
 }
 
-/// Sample the source in the color space Image Trace uses for its raster.
-fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
+/// The pixel of the source that the click `p` is on.
+fn ignore_color_pixel(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<craft_geom::Point> {
     let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
@@ -523,8 +546,7 @@ fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampl
     {
         return None;
     }
-    let [r, g, b] = app.session.trace_ignore_sample(s.target, pixel)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some(pixel)
 }
 
 /// A miss keeps the pick armed; only a valid source color, Escape or invalid binding ends it.
@@ -544,7 +566,14 @@ pub(crate) fn apply_ignore_color_sample(app: &mut VectorcraftApp, p: &Value) {
     }
     // Outside the source or over a transparent pixel there is no color to accept. Keep the
     // binding and previous tool so the next canvas click can still complete this pick.
-    let Some(color) = sampled_ignore_color(app, s, p) else { return };
+    let Some(pixel) = ignore_color_pixel(app, s, p) else { return };
+    // The source is sampled in the color space Image Trace uses for its raster.
+    let color = match app.session.try_trace_ignore_sample(s.target, pixel) {
+        Ok(Some([r, g, b])) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Ok(None) => return,
+        // The status the Eyedropper sets for such an image.
+        Err(TooLarge) => return app.status("No color was sampled: there isn't enough memory for the CMYK image's inks"),
+    };
     let s = s.clone();
     cancel_ignore_sampler(app, false);
     let list = presets(app);
@@ -720,6 +749,7 @@ fn adopt(st: &mut TraceUi, target: &Target) {
         }
         st.synced = stored.clone();
         st.object = target.object_key();
+        st.object_gone = false;
     }
 }
 
@@ -797,8 +827,7 @@ fn discard_retired_drafts(st: &mut TraceUi, document: Option<(u64, u64)>) {
     let Some((uid, reverts)) = document else { return };
     st.drafts.retain(|(doc, generation, _), _| *doc != uid || *generation == reverts);
     if st.object.is_some_and(|(doc, generation, _)| doc == uid && generation != reverts) {
-        st.object = None;
-        st.synced = Value::Null;
+        st.forget_object();
     }
 }
 
@@ -821,9 +850,10 @@ fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: 
         st.drafts.insert(left, (st.preset.clone(), st.params.clone(), st.synced.clone()));
     }
     // A plain image (or nothing) keeps the panel's settings, which no longer wait for the object left.
-    if stored.is_none() && object != st.object {
+    let object_gone = std::mem::take(&mut st.object_gone);
+    if stored.is_none() && (object != st.object || object_gone) {
         // AI Enlarge was the setting of the object left: the image has its preset's, else the preference.
-        if !st.synced.is_null()
+        if (object_gone || !st.synced.is_null())
             && let Some(params) = st.params.as_object_mut()
         {
             params.remove("enlarge");
@@ -1090,6 +1120,8 @@ fn delete_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64) {
 
 fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: &PresetList, t: &Target) -> (bool, bool) {
     let mut retrace = false;
+    // The person chose a preset or AI Enlarge here.
+    let mut chosen = false;
 
     // A preset button chooses its preset as the Preset row does; the button of the panel's
     // preset shows as on.
@@ -1099,7 +1131,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             let mut on = was;
             ToggleButton::new(label, Bind::bound(&mut on)).tooltip(preset_label(name)).show(ui);
             if on && !was {
-                retrace |= choose_preset(st, &list.presets, name);
+                chosen |= choose_preset(st, &list.presets, name);
             }
         }
     });
@@ -1124,7 +1156,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
         match event {
             NamedPresetEvent::Apply(key) => {
                 if let Some(name) = st.keys.name(key).map(str::to_owned) {
-                    retrace |= choose_preset(st, &list.presets, &name);
+                    chosen |= choose_preset(st, &list.presets, &name);
                 }
             }
             NamedPresetEvent::Create { name, .. } => {
@@ -1168,7 +1200,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
                 } else if let Some(params) = st.params.as_object_mut() {
                     params.remove("enlarge");
                 }
-                retrace = true;
+                chosen = true;
             }
             Some(enlarge::Asked::SignIn) => crate::artcraft_account::ask_sign_in(app),
             Some(enlarge::Asked::TryAgain) => {
@@ -1180,6 +1212,10 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             None => {}
         }
         Divider::horizontal().show(ui);
+    }
+    if chosen {
+        retrace = true;
+        crate::trace_runs::keep_enlarge_of_panel(app, t.object, !t.is_trace);
     }
     let (mut picked, mut held) = (None, false);
     Row::new().show(ui, |ui, _| {

@@ -94,7 +94,7 @@ pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use rows::end_removed_sweep;
 #[cfg(test)]
 pub(crate) use thumbs::layer_thumbnails;
-pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
+pub(crate) use thumbs::{LINK_THUMBS, NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// The key that locks and unlocks rows while the rows have the keys, VectorCraft's own choice: every highlighted row the
 /// panel lists takes the new state of the row with the focus ring, and a row outside the highlighted ones changes alone.
@@ -294,6 +294,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The last click in the rows left the keys with the canvas.
     let canvas_keys = app.ui.layers_ui.handed.is_some();
     let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
+    let source = crate::ink_retry::InkRetry::new(ui.ctx(), thumbs::layer_store(uid), &source);
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)
