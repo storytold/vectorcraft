@@ -16962,15 +16962,24 @@ fn an_object_with_convert_to_shape_comes_in_as_itself_with_the_effect_live() {
     assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
 }
 
+fn offset_path_filter(offset: &str, visible: u8) -> String {
+    format!(
+        "/BasicFilter :\n(Adobe Offset Path) 1 0 /Filter ,\n{visible} /Visible ,\n(OffsetPath.aip) /PluginFileName ,\n(Offset Path) /Title ,\n\
+         /Dictionary : /NotRecorded ,\n{offset}; /Dict ;\n /Part ,\n"
+    )
+}
+
+const OFFSET_PATH_KEYS: &str = "4 /Real (ofst) ,\n6 /Real (mlim) ,\n1 /Int (jntp) ,\n";
+
 #[test]
 fn an_object_with_path_effects_comes_in_as_itself_with_them_live() {
     // GUARDS: an object with Offset Path, Outline Object or Outline Stroke came in as its drawn look.
     let styles = |offset: &str| {
+        let offset = offset_path_filter(offset, 1);
         format!(
             "%AI9_BeginArtStyles\n\
             /KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-            /BasicFilter :\n(Adobe Offset Path) 1 0 /Filter ,\n1 /Visible ,\n(OffsetPath.aip) /PluginFileName ,\n(Offset Path) /Title ,\n\
-            /Dictionary : /NotRecorded ,\n{offset}; /Dict ;\n /Part ,\n\
+            {offset}\
             /BasicFilter :\n(Adobe Outline Type) 1 0 /Filter ,\n0 /Visible ,\n(ArtConverters.aip) /PluginFileName ,\n(Outline Object) /Title ,\n\
             /Dictionary : /NotRecorded ,\n; /Dict ;\n /Part ,\n\
             /BasicFilter :\n(Adobe Outline Stroke) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n; /Dict ;\n /Part ,\n\
@@ -16982,8 +16991,7 @@ fn an_object_with_path_effects_comes_in_as_itself_with_them_live() {
     };
     let hidden_rect = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{hidden_rect}f\n%_0 BB\n1 (Rim) XW\n", rect_path(16.0, 16.0, 64.0, 54.0));
-    let offset = "4 /Real (ofst) ,\n6 /Real (mlim) ,\n1 /Int (jntp) ,\n";
-    let r = read_ok(&format!("{}{}", styles(offset), layer(&art_)));
+    let r = read_ok(&format!("{}{}", styles(OFFSET_PATH_KEYS), layer(&art_)));
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
@@ -17004,6 +17012,79 @@ fn an_object_with_path_effects_comes_in_as_itself_with_them_live() {
     let a = art(&r.doc);
     assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{a:#?}");
     assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+}
+
+/// Outline Stroke, Scribble and Convert to Shape over a fill under a stroke work on what these draw
+/// (`onArt`) where the drawn look has the paints that gives, and on the path where the look is one
+/// shape with both paints. The style's fill and stroke come in either way.
+#[test]
+fn an_effect_on_a_fill_and_stroke_works_on_what_its_drawn_look_shows() {
+    let styles = |name: &str, keys: &str| {
+        format!(
+            "%AI9_BeginArtStyles\n\
+            /KnownStyle :\n(Drawn) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+            /StrokeStyle : 0 R\n0 1 1 0 1 0 0 XA\n0 J 0 j 4 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+            /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n\
+            /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+            ;\n /Part ,\n\
+            /BasicFilter :\n({name}) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{keys}; /Dict ;\n /Part ,\n;\n\
+            %AI9_EndArtStyles\n"
+        )
+    };
+    let blue = "0 0 0 0 0 0 1 Xa\n";
+    let red_line = "0 1 1 0 1 0 0 XA\n";
+    let own = rect_path(20.0, 20.0, 60.0, 50.0);
+    let (outer, inner) = (rect_path(18.0, 18.0, 62.0, 52.0), rect_path(22.0, 22.0, 58.0, 48.0));
+    let scribble = "0 /Real (SpacingVariation) ,\n0 /Real (ScribbleVariation) ,\n0 /Real (EdgeOverlapVariation) ,\n30 /Real (Angle) ,\n\
+        1.5 /Real (StrokeWidth) ,\n0 /Real (EdgeOverlap) ,\n0 /Real (Scribbliness) ,\n5 /Real (Spacing) ,\n";
+    let shape = "0 /Int (Shape) ,\n0 /Real (Absolute) ,\n10 /Real (RelWidth) ,\n10 /Real (RelHeight) ,\n";
+    let lines = "20 20 m\n60 50 L\n";
+    let outlined = format!("{blue}{own}f\n{RED}1 XR\n*u\n{outer}f\n{inner}f\n*U\n0 XR\n");
+    let hatched = format!("1.5 w\n0 0 0 0 0 0 1 XA\n{lines}S\n{red_line}{lines}S\n");
+    for (name, keys, id, on_art, whole) in [
+        ("Adobe Outline Stroke", "", "path.outlineStroke", outlined, &outer),
+        ("Adobe Scribble Fill", scribble, "stylize.scribble", hatched, &own),
+        (
+            "Adobe Shape Effects",
+            shape,
+            "convertToShape.rectangle",
+            format!("{red_line}4 w\n{}S\n", rect_path(8.0, 8.0, 72.0, 62.0)),
+            &rect_path(10.0, 10.0, 70.0, 60.0),
+        ),
+    ] {
+        for (look, on) in [(on_art, true), (format!("{blue}{red_line}4 w\n{whole}B\n"), false)] {
+            let object = format!("0 Ae\nu\n{look}U\n%_{blue}%_{}f\n1 (Drawn) XW\n", own.replace('\n', "\n%_"));
+            let r = read_ok(&format!("{}{}", styles(name, keys), layer(&object)));
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{id}: {a:#?}");
+            assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{id}: the object, not its look: {a:#?}");
+            let [e] = a[0].appearance.effects.as_slice() else { panic!("{id}: {:?}", a[0].appearance.effects) };
+            assert_eq!((e.id.as_str(), e.params["onArt"].as_bool()), (id, on.then_some(true)), "{:?}", e.params);
+            assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{id}");
+            let stroke = a[0].appearance.stroke().unwrap();
+            assert_eq!((stroke.paint.color(), stroke.width), (Some(Color::rgb(1.0, 0.0, 0.0)), 4.0), "{id}");
+            if on && id == "path.outlineStroke" {
+                let style = styles(name, keys);
+                let effect = format!("/BasicFilter :\n({name})");
+                for (before, visible) in [(true, 1), (false, 1), (false, 0)] {
+                    let offset = offset_path_filter(OFFSET_PATH_KEYS, visible);
+                    let style = if before {
+                        style.replacen(&effect, &format!("{offset}{effect}"), 1)
+                    } else {
+                        style.replacen(";\n%AI9_EndArtStyles", &format!("{offset};\n%AI9_EndArtStyles"), 1)
+                    };
+                    let r = read_ok(&format!("{style}{}", layer(&object)));
+                    let a = art(&r.doc);
+                    let [first, second] = a[0].appearance.effects.as_slice() else { panic!("{a:#?}") };
+                    let (offset, outline) = if before { (first, second) } else { (second, first) };
+                    assert_eq!((offset.id.as_str(), offset.visible, outline.id.as_str()), ("path.offsetPath", visible == 1, id));
+                    assert_eq!(outline.params["onArt"].as_bool(), (visible == 0).then_some(true));
+                }
+            }
+        }
+    }
 }
 
 /// The paint of a blue fill in a style.

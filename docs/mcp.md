@@ -4843,7 +4843,10 @@ switch), is refused the same way:
 
 A key the effect has a default for takes a value of its default's type. A key only the `params` text names takes the
 type the effect reads: the earlier 3D `perspective`, `lightAzimuth` and `lightElevation` and Scribble's `variation` are
-numbers, an Outline Stroke's `width` is a number and a Gaussian Blur's `linear` is true or false. A number written as
+numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear` and the `onArt` of Outline Stroke,
+Scribble and Convert to Shape are true or false. With `onArt` on, these effects work on what the fills and strokes draw.
+`effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`).
+The option defaults to false. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
 default. The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's parameters take the
 types its manifest gives them. A step of `command.batch` gets the same error, and the document and its undo history

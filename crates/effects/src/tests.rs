@@ -11,6 +11,7 @@ mod imageoutline;
 mod loneanchor;
 mod maskart;
 mod offsetfx;
+mod onart;
 mod painted;
 mod placedfx;
 mod rasterfollow;
