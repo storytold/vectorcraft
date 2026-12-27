@@ -162,6 +162,8 @@ impl Exporter<'_> {
     fn links(&self, area: Rect, to_page: Affine) -> Found {
         let mut found = Found::default();
         let (doc, symbols) = self.links_from.as_ref().map_or((self.doc, &self.symbols), |(doc, symbols)| (*doc, symbols));
+        let fonts = self.links_from.as_ref().map(|(doc, _)| &doc.composite_fonts);
+        let _fonts = fonts.map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
         for layer in &doc.layers {
             self.link_node(layer, symbols, to_page, Place { within: area, link: None, copied: None, clipping_path: false }, &mut found);
         }

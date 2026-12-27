@@ -15,10 +15,10 @@ use crate::DocState;
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
-use super::encode::with_single_artboard;
+use super::encode::{encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
 use super::{
-    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
+    ARTBOARD_PARAMS, Encoded, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
 };
 
@@ -121,6 +121,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     {
         o.insert("_displayDocTitle".into(), json!(display_doc_title));
     }
+    if let Some(path) = path.filter(|_| writes_native(f)) {
+        let (mut enc, bytes) = write_native(path, doc, f, &q, lossy.as_ref().map(|source| (source, "document.export")))?;
+        enc.add_setting_notes(unused);
+        return Ok(json!({ "path": path, "bytes": bytes, "format": f.id, "warnings": enc.notes() }));
+    }
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if path.is_none() && f.raster {
@@ -128,6 +133,34 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let lossy = lossy.as_ref().map(|source| (source, "document.export"));
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
+}
+
+/// Writes `doc` to `path` in the native format `f` ([`writes_native`]) as it is encoded, so the file
+/// is never held whole in memory → the notes, without the file, and its size. The file at `path`
+/// stays as it was when the encoder fails, when the work is canceled, and when `path` leads to the
+/// file of `lossy` (as in [`super::access::write_export_file`]) as the writing starts or once the
+/// document is encoded.
+fn write_native(path: &str, doc: &Document, f: &Format, p: &Value, lossy: Option<(&super::LossySource, &str)>) -> Result<(Encoded, u64)> {
+    write_native_with(path, &mut |path, fill| super::write_file_with(path, fill), doc, f, p, lossy)
+}
+
+/// [`write_native`] through `stream`.
+fn write_native_with(
+    path: &str,
+    stream: super::StreamWrite,
+    doc: &Document,
+    f: &Format,
+    p: &Value,
+    lossy: Option<(&super::LossySource, &str)>,
+) -> Result<(Encoded, u64)> {
+    let check = || lossy.map_or(Ok(()), |(source, cmd)| super::check_files_not_lossy_overwrite(source, [path], cmd));
+    super::save::stream_file(path, stream, |w| {
+        // The writer has just followed the links of `path`: it replaces the file they lead to now.
+        check()?;
+        let enc = encode_native_to(doc, f, p, w)?;
+        check()?;
+        Ok(enc)
+    })
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -1377,6 +1410,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
+    let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
     let f = writable(C, text_param(p, "format", C)?, path)?;
     if f.id == "eps" {
         super::eps::check_scoped_export(p, C)?;
@@ -1395,7 +1429,19 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &p)?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &p)?;
+    let d = for_format(C, f, &p, &d).unwrap_or(d);
+    // A native file goes into the file at `path` as it is encoded: `bytes` holds any other one.
+    let (bytes, size, mut warnings) = match path.filter(|_| writes_native(f)) {
+        Some(path) => {
+            let (enc, size) = write_native(path, &d, f, &p, lossy.as_ref().map(|source| (source, C)))?;
+            (None, size, enc.notes())
+        }
+        None => {
+            let (bytes, warnings) = encode_with_warnings(&d, f.id, &p)?;
+            let size = bytes.len() as u64;
+            (Some(bytes), size, warnings)
+        }
+    };
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
@@ -1405,9 +1451,13 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if path.is_none() && f.raster {
-        check_reply(bytes.len() as u64, 0)?;
+        check_reply(size, 0)?;
     }
-    write_or_return(path, &bytes, json!({ "format": f.id, "warnings": warnings, "bounds": [bounds.x0, bounds.y0, bounds.width(), bounds.height()] }))
+    let extra = json!({ "format": f.id, "warnings": warnings, "bounds": [bounds.x0, bounds.y0, bounds.width(), bounds.height()] });
+    match bytes {
+        Some(bytes) => write_or_return(path, &bytes, extra),
+        None => Ok(merge(json!({ "path": path, "bytes": size }), extra)),
+    }
 }
 
 /// File → Save for Office Documents: one artboard as a PNG at `ppi`, on white unless
@@ -1435,4 +1485,61 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     // The pixel size, from the PNG header.
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
     write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Moves `link` to lead to `to` with each write.
+    struct MovesLink<'a> {
+        inner: &'a mut dyn std::io::Write,
+        link: &'a std::path::Path,
+        to: &'a std::path::Path,
+    }
+
+    impl std::io::Write for MovesLink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::fs::remove_file(self.link)?;
+            std::os::unix::fs::symlink(self.to, self.link)?;
+            self.inner.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    /// A native export through a link that leads to the file that reading left things out of is
+    /// refused, also when the link comes to lead there, or away from it, while the file is written.
+    #[test]
+    fn a_link_moved_while_a_native_file_is_written_does_not_replace_a_lossy_source() {
+        let dir = vectorcraft_testkit::TempDir::new("native-export-link");
+        let (source, other, link) = (dir.join("source.vectorcraft"), dir.join("other.vectorcraft"), dir.join("link.vectorcraft"));
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden layers".to_owned()];
+        let lossy = super::super::lossy_source(st, &json!({})).unwrap();
+        let doc = Document::new(100.0, 100.0);
+        let format = super::super::format("vectorcraft").unwrap();
+        for (from, to) in [(&source, &other), (&other, &source)] {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(from, &link).unwrap();
+            let written = write_native_with(
+                &link.to_string_lossy(),
+                &mut |path, fill| super::super::write_file_with(path, &mut |w| fill(&mut MovesLink { inner: w, link: &link, to })),
+                &doc,
+                format,
+                &json!({"preview": false}),
+                Some((&lossy, "document.export")),
+            );
+            assert!(written.is_err_and(|e| e.to_string().contains("acknowledgeLoss")), "{from:?} to {to:?}");
+            assert_eq!(std::fs::read(&source).unwrap(), b"source");
+            assert_eq!(std::fs::read(&other).unwrap(), b"other");
+        }
+    }
 }

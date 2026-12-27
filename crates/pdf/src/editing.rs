@@ -67,14 +67,14 @@ pub(crate) fn fits(len: usize) -> bool {
 }
 
 /// The embedded file for `native`, its description ([`description`], with `active`) holding the hash
-/// placeholder [`seal`] fills.
-pub(crate) fn embedded_file(native: &[u8], active: Option<usize>, compress: bool, date: Option<DateTime>) -> EmbeddedFile {
+/// placeholder [`seal`] fills. It shares `native`'s bytes.
+pub(crate) fn embedded_file(native: &Arc<Vec<u8>>, active: Option<usize>, compress: bool, date: Option<DateTime>) -> EmbeddedFile {
     EmbeddedFile {
         path: EDITING_FILE.into(),
         mime_type: MimeType::new("application/json"),
         description: Some(description(active) + PLACEHOLDER),
         association_kind: AssociationKind::Source,
-        data: native.to_vec().into(),
+        data: native.clone().into(),
         modification_date: date,
         compress: Some(compress),
         location: None,

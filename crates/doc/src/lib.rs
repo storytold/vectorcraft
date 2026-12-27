@@ -80,9 +80,10 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
+pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
@@ -90,6 +91,13 @@ mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
+mod raster_limit;
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub use raster_limit::with_max_raster_alloc;
+pub use raster_limit::{
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, raster_allowance, too_large_to_draw,
+};
 pub mod rastersettings;
 mod reach;
 pub mod recolor;

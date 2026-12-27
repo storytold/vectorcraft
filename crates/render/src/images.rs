@@ -60,6 +60,12 @@ pub fn installed_memory() -> Option<u64> {
     physical_memory()
 }
 
+/// Lets one image take more memory on a computer with more of it ([`vectorcraft_doc::follow_memory`]
+/// with [`installed_memory`]). The desktop app and the command line tool call it as they start.
+pub fn follow_installed_memory() {
+    vectorcraft_doc::follow_memory(installed_memory);
+}
+
 /// Installed memory in bytes (`MemTotal` in `/proc/meminfo`), or the memory limit of the process's
 /// cgroups where that is lower.
 #[cfg(target_os = "linux")]

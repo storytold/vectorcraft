@@ -6859,18 +6859,21 @@ fn crop_image_trim_no_op_and_transparent_failure_keep_the_original() {
 fn crop_image_trim_checks_the_rgba_size_before_decoding() {
     // 1-bit gray PNGs, header only: their samples are within the decoder's limit, and as RGBA
     // (4 bytes a pixel) they are just over or just within the 2 GB allowance.
-    let trim = |w: u32, h: u32| {
-        let png = crate::tests_linkspanel::png_header(w, h);
+    let trim_file = |png: &[u8]| {
         let mut s = Session::new();
-        s.execute("document.open", &json!({"name": "wall.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("document.open", &json!({"name": "wall.png", "dataBase64": vectorcraft_format::base64_encode(png)})).unwrap();
         s.execute("select.all", &json!({})).unwrap();
         s.execute("object.cropImage", &json!({"trim": true})).unwrap_err().to_string()
     };
+    let trim = |w: u32, h: u32| trim_file(&crate::tests_linkspanel::png_header(w, h));
     let over = trim(23_171, 23_170);
     assert!(over.contains("an image of 23171 × 23170 pixels is too large to draw"), "{over}");
     // One column fewer is within the allowance: it is decoded, and its missing rows can't be read.
     let within = trim(23_170, 23_170);
     assert!(within.contains("the image's pixels can't be read"), "{within}");
+    // 16-bit RGBA samples take eight bytes a pixel: past the allowance, though the RGBA pixels fit.
+    let deep = trim_file(&crate::tests_linkspanel::png_header_as(20_000, 20_000, [16, 6, 0, 0, 0]));
+    assert!(deep.contains("an image of 20000 × 20000 pixels is too large to draw: it needs 3 GB of memory"), "{deep}");
 }
 
 #[test]

@@ -29,6 +29,7 @@ use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::export_progress::Shown;
+use crate::placing::ReadOrigin;
 
 /// A file being read.
 pub struct Pending {
@@ -124,7 +125,7 @@ pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
 /// What converting a DWG drawing hands back: its bytes, and its layouts and units with the
 /// conversion kept for its dialog's reads, or why it can't be read.
-pub(crate) type Conversion = (Vec<u8>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
+pub(crate) type Conversion = (Arc<Vec<u8>>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
 
 /// A DWG drawing being converted to DXF off the UI thread before its import options open
 /// ([`convert_drawing`]).
@@ -133,6 +134,8 @@ pub struct Converting {
     pub label: String,
     /// Where it is, when it was read from a file.
     pub path: Option<String>,
+    /// What that file was when it was read, for a drawing being placed.
+    origin: ReadOrigin,
     /// Its name (or path).
     name: String,
     /// The `file.place` params when it is being placed, else `None` (it opens).
@@ -202,7 +205,7 @@ pub struct Opening {
 }
 
 /// Notes the stamp of the file at `path`, whose bytes are read next to open it: a file replaced
-/// from here on counts as changed ([`ReadFile::read_when`]). A file already being opened, such as one
+/// from here on counts as changed ([`fileio::ReadFrom`]). A file already being opened, such as one
 /// that waits for its import options, keeps its first stamp, which is no later than any read of it.
 /// The stamps of files that no longer open are dropped.
 pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
@@ -210,6 +213,13 @@ pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
     stamps.retain(|noted, _| crate::io::being_read(app, noted, None));
     stamps.entry(path.to_string()).or_insert_with(|| SourceFile::stamp_of(path));
     app.opening.read_stamps = stamps;
+}
+
+/// The file at `path` whose bytes are decoded next to open it, with the stamp [`note_read`] noted, else
+/// its stamp now.
+pub(crate) fn read_from(app: &VectorcraftApp, path: Option<String>) -> fileio::ReadFrom {
+    let stamp = path.as_deref().and_then(|path| app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path)));
+    fileio::ReadFrom { path, stamp }
 }
 
 /// A file picked with others that waits for the one before it ([`open_queued`]).
@@ -256,7 +266,7 @@ pub(crate) fn open_queued(app: &mut VectorcraftApp) {
         let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
         scope.run(|| {
             crate::file_asks::as_automated(app, automated, |app| match bytes {
-                Some(bytes) => crate::io::open_bytes_reporting(app, &name, &bytes),
+                Some(bytes) => crate::io::open_bytes_reporting(app, &name, &fileio::share_file(bytes)),
                 None => {
                     let _ = crate::io::open_reporting(app, &name);
                 }
@@ -308,15 +318,26 @@ pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
 pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Value {
-    start_with_visibility(app, path, bytes, params, false)
+    start_shared(app, path, Arc::new(bytes), params)
 }
 
-pub(crate) fn start_with_visibility(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, hidden: bool) -> Value {
-    start_with_then(app, path, bytes, params, hidden, None)
+/// Like [`start_with`], with a shared file. The job keeps its buffer unless it has much spare room
+/// at the end ([`trimmed`]).
+pub(crate) fn start_shared(app: &mut VectorcraftApp, path: &str, bytes: Arc<Vec<u8>>, params: Value) -> Value {
+    start_with_then(app, path, bytes, params, false, None)
+}
+
+/// Gives back excess spare room in `bytes` by shrinking the buffer when held exclusively or
+/// copying the bytes when shared. The job does this off the UI thread because it can move the whole file.
+fn trimmed(bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    match Arc::try_unwrap(bytes) {
+        Ok(bytes) => fileio::share_file(bytes),
+        Err(shared) => fileio::FileBytes::Shared(&shared).to_shared(),
+    }
 }
 
 /// Start a read with its completion already attached to the pending file.
-fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, hidden: bool, then: Option<Then>) -> Value {
+fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Arc<Vec<u8>>, params: Value, hidden: bool, then: Option<Then>) -> Value {
     // A plug-in still loading may be the importer that reads the file.
     app.session.finish_plugin_loads();
     let name = path.to_string();
@@ -326,12 +347,11 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     let open_params = app.session.prefs.with_open_import_choices(&params);
     let scope = ScopeHandle::capture();
     // Another program may replace the file from its read on, also before the job starts.
-    let stamp = app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path));
+    let from = read_from(app, Some(path.to_string()));
     let reading = read_on_job(app, scope.clone(), move || {
-        let bytes = fileio::share_file(bytes);
+        let bytes = trimmed(bytes);
         // A profile question Edit › Color Settings asks waits for the UI thread.
-        fileio::read_shared_for_open(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
-            .map(|file| file.read_when(stamp))
+        fileio::read_stamped_for_open(&name, (&bytes).into(), from, &open_params, update_links, low_res_proxy_eps, true)
     });
     track(app, path, reading, scope, false, hidden, then)
 }
@@ -376,12 +396,12 @@ fn read_on_job(app: &VectorcraftApp, scope: ScopeHandle, read: impl FnOnce() -> 
     Reading { done, token, pages }
 }
 
-/// [`start_with`], then `then` once the file opens, after any profile question and remaining read.
+/// [`start_shared`], then `then` once the file opens, after any profile question and remaining read.
 /// `then` does not run when opening fails or is canceled.
 pub(crate) fn start_then(
     app: &mut VectorcraftApp,
     path: &str,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     params: Value,
     hidden: bool,
     then: impl FnOnce(&mut VectorcraftApp) + Send + 'static,
@@ -411,12 +431,18 @@ pub(crate) fn continue_read(
     track(app, path, reading, scope, template, hidden, then)
 }
 
-/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
-/// layouts and units on a job of its own. Its DXF Import Options open once that is done
-/// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
-/// `place` in the document active now, where new art goes now and, with `replace`, in place of the
-/// object selected now, or else to open it.
-pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u8>, path: Option<String>, place: Option<Value>) {
+/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file, with what it was when
+/// it was read), to DXF and read its layouts and units on a job of its own. Its DXF Import Options
+/// open once that is done ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the
+/// `file.place` params `place` in the document active now, where new art goes now and, with
+/// `replace`, in place of the object selected now, or else to open it.
+pub(crate) fn convert_drawing(
+    app: &mut VectorcraftApp,
+    name: &str,
+    bytes: Arc<Vec<u8>>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<Value>,
+) {
     let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
     let placed_in = match place {
         Some(_) => app.session.doc().ok().map(|st| Placement {
@@ -447,14 +473,14 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
                 })
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             // The app may have quit meanwhile: nothing to hand it to.
-            let _ = tx.send((bytes, info));
+            let _ = tx.send((trimmed(bytes), info));
         }),
     );
     // Named `{name}`, whose value `i18n::message` shows as it is, also when a file is named like a message.
     let label = format!("Converting {name}", name = fileio::file_name(name));
     app.status(format!("{label}…"));
     let started = crate::export_progress::now(app);
-    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
+    app.opening.converting.push(Converting { label, path, origin, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
 }
 
 /// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
@@ -538,7 +564,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 i += 1;
                 continue;
             }
-            Err(TryRecvError::Disconnected) => (Vec::new(), Err("the drawing stopped being converted (please report this bug)".to_string())),
+            Err(TryRecvError::Disconnected) => (Arc::default(), Err("the drawing stopped being converted (please report this bug)".to_string())),
         };
         let c = app.opening.converting.remove(i);
         // The status bar no longer says it is converting.
@@ -558,7 +584,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 continue;
             }
         }
-        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref(), c.placed_in));
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in));
         if !may_switch(app) {
             return;
         }

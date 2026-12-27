@@ -3,9 +3,9 @@
 
 use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType, pattern_paint};
-use vectorcraft_doc::{Document, Node, NodeKind, RepeatSpec};
+use vectorcraft_doc::{Document, Node, NodeKind, RepeatSpec, Symbol};
 
-use super::{Affine, Arc, LegacyAiOptions, Paint, Rect, STROKES, Writer, export_legacy_ai, shape, shapes, write};
+use super::{Affine, Arc, DEEP_ART, LegacyAiOptions, MAX_NEST, Paint, Rect, STROKES, Writer, export_legacy_ai, red, shape, shapes, write};
 use crate::brush_samples::{brushed, place, put, with_nibs};
 
 /// The live objects that [`live`] makes.
@@ -87,6 +87,39 @@ fn brush_art_the_file_has_no_room_for_is_an_outline() {
         w.brush_room = room;
         assert!(doc.layers.iter().any(|l| w.layer(l)));
         assert_eq!(w.warnings.iter().any(|w| w == STROKES), outlined, "room for {room}: {:?}", w.warnings);
+    }
+}
+
+/// The symbols in a brush's art count as the art they are written as: a stroke whose stamps have more
+/// than the file has room for, or whose symbols would be too deep to be written, is an outline, with a
+/// warning, and none of its stamps is left out.
+#[test]
+fn the_symbols_in_brush_art_count_as_their_own_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut doc = Document::new(300.0, 100.0);
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+    let mut squares: Vec<Arc<Node>> = (0..200).map(|_| Arc::new(square.clone())).collect();
+    // An instance at opacity 0 is not written, so it is not too deep.
+    let mut clear = Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf: Affine::IDENTITY });
+    clear.opacity = 0.0;
+    squares.push(Arc::new(clear));
+    let art = Arc::new(Node::group(vectorcraft_doc::NodeId(0), squares));
+    doc.symbols.push(Symbol { dynamic: false, name: "Squares".into(), art });
+    let art = Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf: Affine::IDENTITY });
+    let stamps = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    vectorcraft_brush::store(&mut doc, &[stamps]);
+    let node = brushed(&mut doc, "Stamps", 20.0);
+    put(&mut doc, node);
+    let room = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default()).brush_room;
+    for (room, nest, outlined) in [(room, 0, false), (900, 0, true), (room, MAX_NEST - 2, false), (room, MAX_NEST - 1, true)] {
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        (w.brush_room, w.nest) = (room, nest);
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        let what = format!("room for {room} at {nest}: {:?}", w.warnings);
+        assert_eq!(w.warnings.iter().any(|w| w == STROKES), outlined, "{what}");
+        assert!(!w.warnings.iter().any(|w| w == DEEP_ART), "{what}");
+        // The room is what is left once the art of the symbols is written.
+        assert_eq!(room - w.brush_room >= 200, !outlined, "{what}");
     }
 }
 

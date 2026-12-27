@@ -334,7 +334,7 @@ fn tiffs_whose_samples_pass_the_allowance_are_too_large() {
         file[at..at + 4].copy_from_slice(&side.to_le_bytes());
     }
     let e = raster_image(&file).err().expect("refused");
-    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw");
+    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw: it needs 2.3 GB of memory, and one image can use up to 2 GB");
 }
 
 /// A planar CMYK TIFF opens and places with its ink amounts, stored as a TIFF the image decoder
@@ -1030,6 +1030,32 @@ fn a_save_refuses_disagreeing_options_and_names_unread_native_ones() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A native export that the encoder refuses, or that is canceled, leaves the file at its path as it
+/// was, and no temporary file behind.
+#[test]
+fn a_native_export_that_fails_leaves_the_file_as_it_was() {
+    let d = vectorcraft_testkit::TempDir::new("native-export-fails");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let path = d.join("a.vectorcraft");
+    std::fs::write(&path, b"before").unwrap();
+    let canceled = crate::cancel::CancelToken::new();
+    canceled.cancel();
+    for command in ["document.export", "document.exportSelection"] {
+        let e = s.execute(command, &json!({"path": path, "version": 1, "compress": true})).unwrap_err();
+        assert!(!matches!(e, EngineError::Cancelled), "{command}: {e}");
+        let e = crate::cancel::scope(&canceled, None, || s.execute(command, &json!({"path": path}))).unwrap_err();
+        assert!(matches!(e, EngineError::Cancelled), "{command}: {e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{command}");
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1, "{command} left a temporary file");
+    }
+    // With options the encoder takes, both write the file.
+    for command in ["document.export", "document.exportSelection"] {
+        let r = s.execute(command, &json!({"path": path})).unwrap();
+        assert_eq!(r["bytes"], std::fs::metadata(&path).unwrap().len(), "{command}: {r}");
+    }
+}
+
 /// A native save whose file write fails partway (a full disk) leaves the file as it was, and no
 /// temporary file behind.
 #[test]
@@ -1066,7 +1092,7 @@ fn a_save_that_fails_while_streaming_leaves_the_file_as_it_was() {
         let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "compress": compress})).unwrap();
         let job = save_job(&mut s, plan).unwrap();
         let e = job.write_streamed(&mut |p, fill| super::write_file_with(p, &mut |w| fill(&mut FailAfter { inner: w, left: 10_000 }))).unwrap_err();
-        assert!(e.to_string().contains("disk full") || e.to_string().contains("couldn't be encoded"), "{e}");
+        assert_eq!(e.to_string(), format!("{path}: disk full"), "compress: {compress}");
         assert_eq!(std::fs::read(&path).unwrap(), before, "compress: {compress}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
     }
