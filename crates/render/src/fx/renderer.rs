@@ -1039,6 +1039,13 @@ impl Renderer {
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
         // Object filters cover paint moved or spread by fill and stroke effects. Rasterize also
         // uses the same painted bounds for its image.
+        let stroke = (effects::cuts_to_stroke(n) && cuts_to_outline(&rfx)).then(|| self.stroke_cut(f, n, paints, g)).flatten();
+        // Brush art that the effects cut to is measured with its outline.
+        let brush_art = stroke.as_ref().and_then(|cut| cut.brush_art);
+        let measure = || match brush_art {
+            Some(art) => craft_geom::union_opt(crate::brush_fx::without_brush_art(|| measure_shape_bounds(f.symbols, n)), Some(art)),
+            None => measure_shape_bounds(f.symbols, n),
+        };
         let drawn = if rfx.is_empty() {
             None
         } else if let Some(cache) = cached.as_deref_mut().filter(|_| keeps_painted_bounds(n)) {
@@ -1048,9 +1055,9 @@ impl Renderer {
                 _ => {
                     #[cfg(test)]
                     {
-                        self.brushes.measured += usize::from(with.brush_art.is_some());
+                        self.brushes.measured += usize::from(with.brush_art.is_some() && brush_art.is_none());
                     }
-                    let bounds = measure_shape_bounds(f.symbols, n);
+                    let bounds = measure();
                     cache.painted_bounds = Some((with, bounds));
                     bounds
                 }
@@ -1058,8 +1065,8 @@ impl Renderer {
         } else {
             // The places of a stage take them once.
             match self.fx_places.as_ref().filter(|p| std::ptr::eq(&*p.stage, n)) {
-                Some(places) => *places.painted.get_or_init(|| measure_shape_bounds(f.symbols, n)),
-                None => measure_shape_bounds(f.symbols, n),
+                Some(places) => *places.painted.get_or_init(measure),
+                None => measure(),
             }
         };
         let bounds = drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))));
@@ -1069,7 +1076,6 @@ impl Renderer {
         self.fx_placed = None;
         let kept = placement.as_deref();
         let slot = self.fx_place << PLACEMENT_SLOT_SHIFT;
-        let stroke = (effects::cuts_to_stroke(n) && cuts_to_outline(&rfx)).then(|| self.stroke_cut(f, n, paints, g)).flatten();
         let content = Content {
             node: n,
             owner: None,
@@ -1077,8 +1083,8 @@ impl Renderer {
             cache: Some(slot),
             reach,
             object: reach,
-            outline: Some(stroke.as_ref().map_or((g, rule), |(outline, _)| (&**outline, FillRule::NonZero))),
-            loose: stroke.as_ref().is_some_and(|(_, loose)| *loose),
+            outline: Some(stroke.as_ref().map_or((g, rule), |cut| (&*cut.outline, FillRule::NonZero))),
+            loose: stroke.as_ref().is_some_and(|cut| cut.loose),
             bounds,
             kept,
             split: None,

@@ -2181,27 +2181,28 @@ impl Renderer {
     }
 
     /// What the raster effects of the one stroke of `n`, drawn as effects of `n` on its geometry `g`
-    /// ([`effects::cuts_to_stroke`]), cut to: the outline of the stroke or of its brush art, and whether
-    /// that art can leave parts of the outline clear ([`Content::loose`]). `None` when `n`, with the
-    /// fills and strokes it paints in `paints`, paints no stroke. The places of a stage drawn one after
-    /// another at the same size share the outline of its line.
-    pub(super) fn stroke_cut(&mut self, f: &Frame, n: &Node, paints: &Node, g: &BezPath) -> Option<(Arc<BezPath>, bool)> {
+    /// ([`effects::cuts_to_stroke`]), cut to: the outline of the stroke or of its brush art. `None` when
+    /// `n`, with the fills and strokes it paints in `paints`, paints no stroke. The places of a stage
+    /// drawn one after another at the same size share the outline of its line.
+    pub(super) fn stroke_cut(&mut self, f: &Frame, n: &Node, paints: &Node, g: &BezPath) -> Option<StrokeCut> {
         let item = paints.appearance.items.iter().find(|i| !i.is_fill())?;
-        if let Some(brushed) = self.item_brush_area(f, paints, item, item, g, true).and_then(|art| art.outline) {
-            return Some(brushed);
+        if let Some(art) = self.item_brush_area(f, paints, item, item, g, true)
+            && let Some((outline, loose)) = art.outline
+        {
+            return Some(StrokeCut { outline, loose, brush_art: Some(art.bounds) });
         }
         let AppearanceItem::Stroke(st) = item else { return None };
         let places = self.fx_places.as_ref().filter(|p| std::ptr::eq(&*p.stage, n));
         if let Some((px, outline)) = places.and_then(|p| p.stroke.borrow().clone())
             && (px - f.px).abs() <= f.px * 1e-9
         {
-            return Some((outline, false));
+            return Some(StrokeCut { outline, loose: false, brush_art: None });
         }
         let outline = Arc::new(stroke_silhouette(f, st, g, GeomContext::of(n).rule, true));
         if let Some(places) = places {
             places.stroke.replace(Some((f.px, outline.clone())));
         }
-        Some((outline, false))
+        Some(StrokeCut { outline, loose: false, brush_art: None })
     }
 
     /// Where the brush art that `item`, drawn for the item `source` of `n`, paints along `ig`
@@ -2270,6 +2271,15 @@ impl Renderer {
             }
         }
     }
+}
+
+/// What the raster effects of a stroke cut to ([`Renderer::stroke_cut`]).
+pub(super) struct StrokeCut {
+    pub(super) outline: Arc<BezPath>,
+    /// Whether the art can leave parts of the outline clear ([`Content::loose`]).
+    pub(super) loose: bool,
+    /// Where the brush art of a brushed stroke lies.
+    pub(super) brush_art: Option<Rect>,
 }
 
 /// Whether one of `fx` cuts to the outline of the content: Feather, Inner Glow, or Rasterize with
