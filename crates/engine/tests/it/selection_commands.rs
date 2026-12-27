@@ -386,6 +386,24 @@ fn select_segments_mode_toggle_and_add() {
     assert!(sel.anchors.is_empty());
 }
 
+/// On a path with a picked segment, `select.anchors` with toggle or add starts from the anchors
+/// selected themselves: the segment is let go with its ends, and the other anchors stay.
+#[test]
+fn toggling_an_anchor_beside_a_picked_segment_keeps_the_other_anchors() {
+    // Anchors 2 and 3 are selected, and segment 0 with its ends 0 and 1.
+    for (mode, anchor, expected) in
+        [("toggle", 3, vec![(0, 2)]), ("toggle", 0, vec![(0, 0), (0, 2), (0, 3)]), ("add", 1, vec![(0, 1), (0, 2), (0, 3)])]
+    {
+        let (mut s, a, _) = session();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 2], [0, 3]], "mode": "set"})).unwrap();
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, anchor]], "mode": mode})).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!(sel.partial(a), Some(&expected.into_iter().collect()), "{mode} of anchor {anchor}");
+        assert!(!sel.segments.contains_key(&a), "{mode} of anchor {anchor}");
+    }
+}
+
 #[test]
 fn one_point_brush_freehand_keeps_the_key_when_the_path_stays_selected() {
     for keep in [true, false] {
