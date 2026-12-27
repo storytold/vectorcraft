@@ -1285,7 +1285,7 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
     use image::DynamicImage::ImageRgba8;
     use vectorcraft_doc::cmyk::Group3Error;
-    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes)? {
+    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes, u64::MAX)? {
         return Ok(Some((ImageRgba8(img), None)));
     }
     if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_rgba(bytes) {

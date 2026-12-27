@@ -684,6 +684,15 @@ fn kept_inks_count_their_profile_against_the_allowance() {
     assert!(e.as_deref().is_some_and(|e| e.contains("take more memory to read than allowed")), "{e:?}");
 }
 
+/// The layers of a file are read within the limit one image has now.
+#[test]
+fn layers_are_read_within_the_current_limit() {
+    let f = file(64, 64, &[layer("Art", [0, 0, 64, 64], [10, 20, 30, 255])], 8, false, false);
+    let read = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || psdlayers::import_active(&f, false, None)).map(|d| d.is_some());
+    assert_eq!(read(1 << 20), Ok(true));
+    assert_eq!(read(1 << 10), Err("a layer of the PSD file is too large to read".into()));
+}
+
 /// Inks are kept only when they, the TIFF made from them and three copies of the profile fit the
 /// allowance for one image together: beside the profiles and the TIFF's headroom, 8 bytes for a
 /// 1 × 1 layer and 16 for a fill over a 2 × 1 canvas. Past that, each comes in as RGB.

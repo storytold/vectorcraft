@@ -46,18 +46,42 @@ fn for_memory(memory: Option<u64>) -> u64 {
     memory.map_or(MAX_RASTER_ALLOC, |m| (m / 5).max(MAX_RASTER_ALLOC))
 }
 
+/// The most bytes the ink samples of one image may take: they are stored in TIFFs with 32-bit
+/// offsets, which hold 4 GiB with the image's ICC profile, description and tables.
+pub(crate) const MAX_INK_BYTES: u64 = u32::MAX as u64 - (64 << 20);
+
+/// The most memory the ink samples of one CMYK image may take: [`max_raster_alloc`], and no more
+/// than a TIFF with 32-bit offsets holds.
+pub fn max_ink_alloc() -> u64 {
+    max_raster_alloc().min(MAX_INK_BYTES)
+}
+
 /// The most memory decoding the image file `bytes` may take. Past [`MAX_RASTER_ALLOC`] it is
-/// [`max_raster_alloc`], and no more than a file of that length can stand for, so a short file that
-/// declares a huge size is refused before memory is reserved for it. CMYK images, Lab TIFFs, and
-/// TIFFs with extra channels other than an RGB image's alpha keep [`MAX_RASTER_ALLOC`]: past it
-/// they would be read without their inks or their extra channels.
+/// [`file_allowance`], and for a CMYK JPEG or TIFF no more than [`max_ink_alloc`]. A TIFF that
+/// would lose a channel keeps [`MAX_RASTER_ALLOC`]. This includes Lab TIFFs, CMYK BigTIFFs, and
+/// RGB, gray, or CMYK TIFFs with extra channels other than a single alpha channel. Gray or CMYK
+/// TIFFs also keep that limit if their alpha doesn't fit with the rest of the decode.
 pub fn raster_allowance(bytes: &[u8]) -> u64 {
+    let allowance = file_allowance(bytes);
+    if allowance <= MAX_RASTER_ALLOC {
+        return allowance;
+    }
+    match channels(bytes, allowance) {
+        Channels::Whole => allowance,
+        Channels::Inks => allowance.min(max_ink_alloc()),
+        Channels::Partial => MAX_RASTER_ALLOC,
+    }
+}
+
+/// The most memory reading any channels of the image file `bytes` may take: [`max_raster_alloc`],
+/// and past [`MAX_RASTER_ALLOC`] no more than a file of that length can stand for, so a short file
+/// that declares a huge size is refused before memory is reserved for it.
+pub fn file_allowance(bytes: &[u8]) -> u64 {
     let max = max_raster_alloc();
     if max <= MAX_RASTER_ALLOC {
         return max;
     }
-    let allowance = allowance_for_len(bytes.len().saturating_mul(pixels_per_byte(bytes)));
-    if allowance > MAX_RASTER_ALLOC && !reads_whole(bytes) { MAX_RASTER_ALLOC } else { allowance }
+    allowance_for_len(bytes.len().saturating_mul(pixels_per_byte(bytes)))
 }
 
 /// How many pixels a byte of the samples of image `bytes` holds: 8, 4 or 2 in a PNG, TIFF or PSD of
@@ -97,22 +121,33 @@ pub fn allowance_for_len(len: usize) -> u64 {
     max_raster_alloc().min((len as u64).saturating_mul(MAX_EXPANSION).max(MAX_RASTER_ALLOC))
 }
 
-/// Whether the image decoder gives all the channels of image `bytes`, in gray or RGB.
-fn reads_whole(bytes: &[u8]) -> bool {
+/// How much of an image file its readers give ([`channels`]).
+enum Channels {
+    /// Every channel, in gray or RGB.
+    Whole,
+    /// Its CMYK inks.
+    Inks,
+    /// Not every channel.
+    Partial,
+}
+
+/// Which channels of image `bytes` are read within `allowance` bytes.
+fn channels(bytes: &[u8], allowance: u64) -> Channels {
     use craft_image_codecs::{Format as F, RasterColorType as T};
-    // A layered document (PSD or PSB) says its color mode at 24; 4 is CMYK.
-    if bytes.starts_with(b"8BPS") {
-        return bytes.get(24..26) != Some(&[0, 4]);
-    }
     let format = craft_image_codecs::detect(bytes);
-    if !matches!(format, Some(F::Tiff | F::Jpeg)) {
-        return true;
+    // The reader of a layered document (PSD or PSB) reads its inks itself.
+    if bytes.starts_with(b"8BPS") || !matches!(format, Some(F::Tiff | F::Jpeg)) {
+        return Channels::Whole;
     }
-    craft_image_codecs::inspect_raster(bytes).ok().flatten().is_some_and(|i| match i.color_type {
-        T::Bitmap | T::Gray | T::Indexed => i.channels == 1,
+    let Some(i) = craft_image_codecs::inspect_raster(bytes).ok().flatten() else { return Channels::Partial };
+    let whole = match i.color_type {
+        T::Cmyk if format == Some(F::Jpeg) || crate::cmyk::reads_tiff_channels(bytes, allowance) => return Channels::Inks,
+        T::Bitmap | T::Gray | T::Indexed if i.channels == 1 => true,
+        T::Bitmap | T::Gray => crate::cmyk::reads_tiff_channels(bytes, allowance),
         T::Rgb => i.channels == 3 || (i.channels == 4 && crate::cmyk::tiff_first_extra_is_alpha(bytes)),
         _ => false,
-    })
+    };
+    if whole { Channels::Whole } else { Channels::Partial }
 }
 
 /// What to say of an image of `w` × `h` pixels, `per_pixel` bytes each decoded, that takes more than
@@ -216,14 +251,23 @@ mod tests {
         with_max_raster_alloc(1000, || assert_eq!(raster_allowance(&tiff(2, 3, 8 << 20)), 1000, "a lower limit holds for every file"));
     }
 
-    /// Past the usual limit the decoder would drop the inks of a CMYK image and the alpha of a gray
-    /// TIFF, so those keep it.
+    /// An image whose inks or extra channels are read past the usual limit gets the larger one, CMYK
+    /// images no more than a TIFF with 32-bit offsets holds. One that would lose a channel keeps the
+    /// usual limit.
     #[test]
-    fn images_the_decoder_would_not_read_whole_keep_the_usual_limit() {
+    fn images_read_without_a_channel_keep_the_usual_limit() {
+        // 30,000 × 30,000 pixels with one extra channel take 5.0 GiB with their RGBA.
+        with_max_raster_alloc(4 * GB, || {
+            assert_eq!(raster_allowance(&tiff_of(8, 1, 2, Some(2), 8 << 20)), MAX_RASTER_ALLOC, "gray whose alpha doesn't fit");
+        });
+        with_max_raster_alloc(3 * GB, || assert_eq!(raster_allowance(&tiff(5, 4, 8 << 20)), 3 * GB, "CMYK"));
         with_max_raster_alloc(16 * GB, || {
             assert_eq!(raster_allowance(&tiff(1, 1, 8 << 20)), 16 * GB, "gray");
-            assert_eq!(raster_allowance(&tiff(5, 4, 8 << 20)), MAX_RASTER_ALLOC, "CMYK");
-            assert_eq!(raster_allowance(&tiff(1, 2, 8 << 20)), MAX_RASTER_ALLOC, "gray with an extra channel");
+            let inks = raster_allowance(&tiff(5, 4, 8 << 20));
+            assert!(inks == max_ink_alloc() && inks > 3 * GB && inks < 4 * GB, "CMYK: {inks}");
+            assert_eq!(raster_allowance(&tiff(5, 4, 0)), MAX_RASTER_ALLOC, "a short CMYK file");
+            assert_eq!(raster_allowance(&tiff_of(8, 1, 2, Some(2), 8 << 20)), 16 * GB, "gray with alpha");
+            assert_eq!(raster_allowance(&tiff_of(8, 1, 2, Some(0), 8 << 20)), MAX_RASTER_ALLOC, "gray with an unnamed channel");
             assert_eq!(raster_allowance(&tiff_of(8, 2, 4, Some(2), 8 << 20)), 16 * GB, "RGB with alpha");
             assert_eq!(raster_allowance(&tiff_of(8, 2, 4, Some(0), 8 << 20)), MAX_RASTER_ALLOC, "RGB with an unnamed channel");
             // The header up to the depth and the color mode: 0 is bitmap, 3 is RGB and 4 is CMYK.
@@ -233,7 +277,7 @@ mod tests {
                 out
             };
             assert_eq!(raster_allowance(&psd(8, 3, 8 << 20)), 16 * GB, "RGB in layers");
-            assert_eq!(raster_allowance(&psd(8, 4, 8 << 20)), MAX_RASTER_ALLOC, "CMYK in layers");
+            assert_eq!(raster_allowance(&psd(8, 4, 8 << 20)), 16 * GB, "CMYK in layers");
             assert_eq!(raster_allowance(&psd(1, 0, 1 << 20)), 16 * GB, "bitmap in layers");
         });
     }

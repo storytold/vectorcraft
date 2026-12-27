@@ -115,6 +115,20 @@ const MAX_LAYERS: usize = 10_000;
 /// The most spot colors kept as swatches: VectorCraft's own limit. The others become process colors.
 const MAX_SPOTS: usize = 10_000;
 
+/// Raise the bitmap limits when the file qualifies for a larger raster allowance.
+pub(super) fn limits_for_len(len: usize) -> Limits {
+    let mut limits = Limits::default();
+    let allowance = vectorcraft_doc::allowance_for_len(len);
+    if allowance > vectorcraft_doc::MAX_RASTER_ALLOC
+        && let Ok(allowance) = usize::try_from(allowance)
+    {
+        limits.image_bytes = limits.image_bytes.max(allowance);
+        limits.bitmap_bytes = limits.bitmap_bytes.max(allowance);
+        limits.tile_bytes = limits.tile_bytes.max(allowance);
+    }
+    limits
+}
+
 /// Is `bytes` a `.cdr` drawing this importer reads?
 pub fn is_cdr(bytes: &[u8]) -> bool {
     craft_cdr::is_cdr(bytes)
@@ -122,7 +136,7 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
 
 /// The drawing of a `.cdr` or `.cdt` file, with its warnings.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
+    let d = craft_cdr::read(bytes, limits_for_len(bytes.len())).map_err(|e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
@@ -144,7 +158,7 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
 /// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
+    let d = craft_cdr::read_cmx(bytes, limits_for_len(bytes.len())).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
     let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT);
     Ok((doc, warnings))
 }

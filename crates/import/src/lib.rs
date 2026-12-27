@@ -66,6 +66,7 @@ mod tests_raster;
 #[cfg(test)]
 mod tests_tiffbmp;
 
+#[cfg(test)]
 use load::MAX_RASTER_ALLOC;
 use vectorcraft_doc::MAX_COORD;
 use vectorcraft_engine_base::{EngineError, MAX_ARTBOARDS, Result};

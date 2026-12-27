@@ -26,7 +26,7 @@
 //! In an 8- or 16-bit CMYK file, a layer that comes in alone, stores its four ink channels and whose
 //! pixels are opaque keeps its ink amounts, at the file's depth, as a CMYK image carrying the file's
 //! CMYK ICC profile; so does a solid color fill drawn over the canvas in a CMYK color, at 8 bits.
-//! Layers with transparency, layers of more than [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels,
+//! Layers with transparency, layers whose inks take more than [`vectorcraft_doc::max_ink_alloc`],
 //! layers whose inks need more memory than allowed, and the images merges make come in as RGB,
 //! their inks converted through the CMYK profile the file embeds or, when it has no usable one,
 //! through the color settings.
@@ -1804,8 +1804,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// Record `i`'s pixels as their ink amounts, at their place on the canvas, in a CMYK file of 8
     /// or 16 bits: a layer that stores its four inks and either no transparency or transparency that
     /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
-    /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one of more than
-    /// [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels or that needs more than the memory allowed:
+    /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one whose inks take more than
+    /// [`vectorcraft_doc::max_ink_alloc`] or that needs more than the memory allowed:
     /// [`Self::image_with`] reads those as RGBA. An error once the import is canceled, before
     /// anything is decoded.
     fn inks(&self, i: usize) -> Result<Inks, String> {
@@ -1816,7 +1816,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             return Ok(Inks::Rgb(None, false));
         }
         cancel::check().map_err(|e| e.to_string())?;
-        let too_many = |w: usize, rows: usize| w as u64 * rows as u64 > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+        let too_many = |inks: u64| inks > vectorcraft_doc::max_ink_alloc();
         // The inks with their copy of the profile, the TIFF made from them with another, and the
         // tag writer's temporary copy, held together.
         let encoded = |inks: u64| ink_tiff_bytes(inks, self.icc.map_or(0, |p| p.len() as u64));
@@ -1829,7 +1829,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 if w == 0 || rows == 0 {
                     return Ok(Inks::Rgb(None, false));
                 }
-                if too_many(w, rows) || encoded(bytes) > self.max_alloc {
+                if too_many(bytes) || encoded(bytes) > self.max_alloc {
                     return Ok(Inks::Rgb(None, true));
                 }
                 self.spend(bytes)?;
@@ -1858,7 +1858,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let Some(inked) = (0..4).map(find).collect::<Option<Vec<_>>>() else { return Ok(Inks::Rgb(None, false)) };
         // The four ink channels and the inks put together; then the inks and their TIFF. The
         // transparency plane is dropped before the inks are read.
-        let native_fits = !too_many(w, rows) && (4 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len)) <= self.max_alloc;
+        let native_fits = !too_many(out_len) && (4 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len)) <= self.max_alloc;
         // When the inks don't fit, the layer is read as RGBA whether it is opaque or not. Check
         // that budget before reading transparency so transparent layers aren't counted as memory fallbacks.
         if !native_fits {
@@ -4167,7 +4167,7 @@ pub fn import(bytes: &[u8], hidden: bool, max_alloc: u64, cmyk: impl Fn([f32; 4]
 /// `file.place` read a PSD or PSB file's layers with.
 pub fn import_active(bytes: &[u8], hidden: bool, comp: Option<&LayerComp>) -> Result<Option<(Document, Vec<String>)>, String> {
     let h = header(&mut Reader::new(bytes))?;
-    import_comp(bytes, hidden, comp, super::MAX_RASTER_ALLOC, ink_converter(&h))
+    import_comp(bytes, hidden, comp, vectorcraft_doc::raster_allowance(bytes), ink_converter(&h))
 }
 
 /// Applies the visibility, position and appearance settings recorded for `comp`. A layer's
