@@ -1,16 +1,16 @@
 //! The Artistic filters that light or darken a share of the object's tones, Smudge Stick's strokes
 //! and Sponge's tones.
 
-use craft_geom::Affine;
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::json;
 
 use super::patches::Canvas;
 use super::tests_paint::{fx, grey, image, run, space, tone};
-use super::*;
+use super::{Channels, PixelSpace};
 
 /// The object's bounds four times as large as the `w` × `h` raster of it: the rest is clear.
 fn mostly_clear(w: usize, h: usize) -> PixelSpace {
-    PixelSpace { size: craft_geom::Vec2::new(2.0 * w as f64, 2.0 * h as f64), ..space(w, h) }
+    PixelSpace { size: Vec2::new(2.0 * w as f64, 2.0 * h as f64), ..space(w, h) }
 }
 
 fn applied(id: &str, p: serde_json::Value, src: &[u8], w: usize, h: usize, space: &PixelSpace) -> Vec<u8> {
@@ -48,6 +48,23 @@ fn clear_parts_of_the_bounds_count_as_white() {
     let flat = image(w, h, |_, _| grey(100));
     assert_eq!(run("artistic.watercolor", json!({}), &flat, w, h), flat);
     assert_eq!(applied("artistic.watercolor", json!({}), &flat, w, h, &mostly_clear(w, h)), image(w, h, |_, _| grey(0)));
+}
+
+#[test]
+fn pure_cyan_counts_as_ink_for_the_lift() {
+    let (w, h) = (60, 20);
+    let inks = PixelSpace { channels: Channels::CmyPlane, ..space(w, h) };
+    let lifted = |light| {
+        let src = image(w, h, |x, _| match x {
+            0..42 => grey(120),
+            42..54 => grey(150),
+            _ => light,
+        });
+        tone(&applied("artistic.filmGrain", json!({"grain": 0}), &src, w, h, &inks), w, 48)
+    };
+    let (cyan, bare) = (lifted([0, 255, 255, 255]), lifted(grey(255)));
+    assert_eq!(bare, 255);
+    assert!(cyan > 150 && cyan < bare, "{cyan}");
 }
 
 #[test]
@@ -94,14 +111,16 @@ fn smudge_stick_keeps_a_specks_own_or_neighboring_hue() {
     let src = image(w, h, |x, y| if (x, y) == (12, 12) { [200, 30, 30, 255] } else { paint });
     let out = run("artistic.smudgeStick", json!({"intensity": 0}), &src, w, h);
     let p = out.as_chunks::<4>().0[12 * w + 12];
-    assert!(p[0].max(p[1]) > 120, "{p:?}");
+    let strong = p[0].max(p[1]);
+    let weak = p[0].min(p[1]).max(p[2]);
+    assert!(strong > 120 && strong.saturating_sub(weak) > 80, "{p:?}");
 }
 
 #[test]
 fn a_zoomed_out_view_shows_grain_that_changes_little_as_it_moves() {
     let (w, h) = (48, 48);
     let grey_out = |shift: f64| {
-        let center = craft_geom::Point::new(2.0 * w as f64 + shift, 2.0 * h as f64);
+        let center = Point::new(2.0 * w as f64 + shift, 2.0 * h as f64);
         let s = PixelSpace { to_doc: Affine::scale(4.0), px: 4.0, center, ..space(4 * w, 4 * h) };
         applied("artistic.filmGrain", json!({"grain": 20}), &image(w, h, |_, _| grey(128)), w, h, &s)
     };
@@ -118,7 +137,7 @@ fn shallow_strokes_reach_their_ends() {
     let mut plane = vec![200u8; w * h];
     plane[10 * w + 15] = 0;
     for (half, end) in [((4.0, 0.8), (4, 1)), ((9.0, 2.0), (9, 2)), ((-2.2, 7.0), (-2, 7))] {
-        let found = art.darkest_along(&plane, half);
+        let found = art.darkest_along(&plane, half, space(w, h).center);
         let dark = |across: isize, down: isize| found[((10 + down) * w as isize + 15 + across) as usize] == 0;
         assert!(dark(end.0, end.1) && dark(-end.0, -end.1), "{half:?}");
         // Everything it darkens lies within a pixel of the line.
@@ -128,6 +147,41 @@ fn shallow_strokes_reach_their_ends() {
             assert!((across * half.1 - down * half.0).abs() / length <= 1.0, "{half:?}: {across}, {down}");
         }
     }
+}
+
+#[test]
+fn slanted_strokes_match_after_cropping() {
+    let (w, h) = (32, 26);
+    let (dx, dy) = (3, 4);
+    let (cw, ch) = (w - 2 * dx, h - 2 * dy);
+    let centre = Point::new(14.25, 10.75);
+    let src = |x, y| grey(((x * 37 + y * 61) % 251) as u8);
+    let full = image(w, h, src);
+    let crop = image(cw, ch, |x, y| src(x + dx, y + dy));
+    let full = Canvas::new(full.as_chunks::<4>().0, w, h, &space(w, h)).unwrap();
+    let crop = Canvas::new(crop.as_chunks::<4>().0, cw, ch, &space(cw, ch)).unwrap();
+    for half in [(5.0, 1.7), (-2.3, 5.0)] {
+        let tone = full.tone();
+        let whole = full.darkest_along(&tone, half, centre);
+        let part = crop.darkest_along(&crop.tone(), half, centre - Vec2::new(dx as f64, dy as f64));
+        assert_ne!(whole, tone);
+        for y in 5..ch - 5 {
+            for x in 5..cw - 5 {
+                assert_eq!(part[y * cw + x], whole[(y + dy) * w + x + dx], "{half:?} at {x}, {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn strokes_read_covered_white() {
+    let px = [grey(255), [40, 40, 40, 80], [0; 4], [0; 4]];
+    let art = Canvas::new(&px, 4, 1, &space(4, 1)).unwrap();
+    let tone = art.tone();
+    let found = art.darkest_along(&tone, (1.0, 0.0), Point::ZERO);
+    assert!(tone[1] < 255);
+    assert_eq!(found[1], 255);
+    assert_eq!(found[2], tone[2]);
 }
 
 #[test]
@@ -157,11 +211,11 @@ fn strokes_of_any_length_find_the_darkest_covered_value() {
     let art = Canvas::new(&px, w, h, &space(w, h)).unwrap();
     let plane = art.tone();
     // Only the clear pixels are not read, so their neighbours' outlines aren't either.
-    let read = |k: usize| art.darkest_along(&plane, (0.0, 0.0))[k];
+    let read = |k: usize| art.darkest_along(&plane, (0.0, 0.0), Point::ZERO)[k];
     assert!((0..w * h).all(|k| read(k) == plane[k]));
     let solid = Canvas::new(&vec![grey(9); w * h], w, h, &space(w, h)).unwrap();
     for n in [1isize, 2, 3, 6, 12, 40] {
-        let found = solid.darkest_along(&plane, (n as f64, n as f64));
+        let found = solid.darkest_along(&plane, (n as f64, n as f64), Point::ZERO);
         for y in 0..h as isize {
             for x in 0..w as isize {
                 let on = |d: isize| (0..w as isize).contains(&(x + d)) && (0..h as isize).contains(&(y + d));

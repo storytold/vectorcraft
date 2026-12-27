@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 
+use craft_geom::Point;
+
 use super::texture::{premultiply, straight};
 use super::{Channels, PixelSpace};
 
@@ -187,31 +189,52 @@ impl Canvas {
     /// The darkest covered value of `plane` on the line through each pixel that reaches `half`
     /// (columns, rows) to either side; a pixel with none covered there keeps its own. The time per
     /// pixel doesn't depend on the length.
-    pub(super) fn darkest_along(&self, plane: &[u8], half: (f64, f64)) -> Plane {
+    pub(super) fn darkest_along(&self, plane: &[u8], half: (f64, f64), centre: Point) -> Plane {
         let steep = half.1.abs() > half.0.abs();
         let (far, side) = if steep { (half.1, half.0) } else { (half.0, half.1) };
         let reach = far.abs().round().clamp(0.0, self.w.max(self.h) as f64) as usize;
         let mut out = plane.to_vec();
-        if reach == 0 {
+        if reach == 0 || !far.is_finite() || !side.is_finite() {
             return out;
         }
-        // Lines of pixels at the stroke's slope, side by side, hold each pixel once.
-        let (long, wide) = if steep { (self.h, self.w) } else { (self.w, self.h) };
-        let shifts: Vec<isize> = (0..long).map(|n| (side / far * n as f64).round() as isize).collect();
-        let drift = shifts.last().copied().unwrap_or(0);
+        // Start the shifts at the object's centre. Read across in reverse on a negative slope
+        // so the shifts always increase.
+        let (long, wide, centre) = if steep { (self.h, self.w, centre.y) } else { (self.w, self.h, centre.x) };
+        let slope = side / far;
+        let rise = slope.abs();
+        let offset = 0.5 - centre;
+        let (offset, phase) = if offset.abs() < 1e15 {
+            (offset, 0.0)
+        } else {
+            // Only the fractional shift matters when the centre is far from the raster.
+            (0.0, if offset.is_finite() { (rise * offset).fract() } else { 0.0 })
+        };
+        let shift = |n: usize| (rise * (n as f64 + offset) + phase + 0.5).floor();
+        let shifts: Vec<isize> = (0..long).map(|n| (shift(n) - shift(0)) as isize).collect();
         let mut line = Vec::with_capacity(long);
         // The pixels of the line, by their place on it, that no darker one follows.
         let mut darkest: VecDeque<usize> = VecDeque::new();
-        for start in -drift.max(0)..wide as isize - drift.min(0) {
+        // As the lines move across the raster, both ends of the part inside move forward.
+        let (mut first, mut end) = (0, 0);
+        for start in (-shifts[long - 1]..wide as isize).rev() {
+            while first < long && start + shifts[first] < 0 {
+                first += 1;
+            }
+            while end < long && start + shifts[end] < wide as isize {
+                end += 1;
+            }
             line.clear();
-            line.extend(shifts.iter().enumerate().filter_map(|(n, shift)| {
-                let across = usize::try_from(start + shift).ok().filter(|across| *across < wide)?;
-                Some(if steep { n * self.w + across } else { across * self.w + n })
+            line.extend(shifts[first..end].iter().enumerate().map(|(n, shift)| {
+                let n = first + n;
+                let across = (start + shift) as usize;
+                let across = if slope < 0.0 { wide - 1 - across } else { across };
+                if steep { n * self.w + across } else { across * self.w + n }
             }));
-            let read = |n: usize| if self.covered[line[n]] { plane[line[n]] } else { 255 };
+            let read = |n: usize| plane[line[n]];
             darkest.clear();
+            let reach = reach.min(line.len().saturating_sub(1));
             for n in 0..line.len() + reach {
-                if n < line.len() {
+                if n < line.len() && self.covered[line[n]] {
                     while darkest.back().is_some_and(|last| read(*last) >= read(n)) {
                         darkest.pop_back();
                     }
@@ -221,7 +244,7 @@ impl Canvas {
                 while darkest.front().is_some_and(|first| first + reach < at) {
                     darkest.pop_front();
                 }
-                if let Some(v) = darkest.front().map(|first| read(*first)).filter(|v| *v < 255) {
+                if let Some(v) = darkest.front().map(|first| read(*first)) {
                     out[line[at]] = v;
                 }
             }
@@ -444,11 +467,8 @@ impl Canvas {
     /// missing, which may be paper or black ink, they don't count.
     fn shares(&self, tone: &[u8], at: [f64; 2]) -> [f32; 2] {
         let mut counts = [0u64; 256];
-        for (v, covered) in tone.iter().zip(&self.covered) {
-            counts[usize::from(*v)] += u64::from(*covered);
-        }
-        if self.channels == Channels::CmyPlane {
-            counts[255] = 0;
+        for ((v, covered), bare) in tone.iter().zip(&self.covered).zip(self.bare()) {
+            counts[usize::from(*v)] += u64::from(*covered && !bare);
         }
         counts[255] += self.paper;
         let all: u64 = counts.iter().sum();

@@ -147,8 +147,8 @@ fn film_grain_pattern_survives_redraws_moves_resolution_changes_and_tiles() {
     }
     let mean_delta = difference as f64 / (w * h) as f64;
     let fine_deviation = film_grain_deviation(two.as_chunks::<4>().0.iter().map(|p| f64::from(p[0])));
-    // Two diagonal samples approximate the four point samples in the finer raster. Bound
-    // their error relative to grain strength, so a stronger tonal curve does not fail it.
+    // Compare each pixel's grain with the mean of the four finer pixels it covers.
+    // Measure the difference relative to grain strength.
     assert!(mean_delta < 0.25 * fine_deviation, "the field keeps its document scale: mean delta {mean_delta}, point deviation {fine_deviation}");
     let (tw, th) = (13, 11);
     let mut tile = image(tw, th, |_, _| grey(128));
@@ -252,7 +252,7 @@ fn film_grain_minification_quiets_the_noise_instead_of_aliasing_at_full_strength
 fn film_grain_sampling_modes_blend_without_a_zoom_threshold_pop() {
     let (w, h) = (64, 48);
     let grain = fx("artistic.filmGrain", json!({"grain": 20}));
-    for boundary in [0.5, 0.75, 1.0, 1.5, 2.0] {
+    for boundary in [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0] {
         // Hold sample coordinates fixed to isolate the footprint-mode boundary. Changing
         // to_doc as well moves the texture, which can exceed this limit far from the origin.
         let render = |scale| {
@@ -384,8 +384,7 @@ fn film_grain_does_not_imprint_a_periodic_contrast_grid_at_close_zoom() {
     for (scale, period) in [(0.25, 4), (0.125, 8)] {
         let mut out = image(w, h, |_, _| grey(128));
         grain.apply(&mut out, w, h, &PixelSpace { to_doc: Affine::scale(scale), px: scale, center: Point::new(32.0, 32.0), ..space(w, h) });
-        // Bin by location within a document-unit lattice cell. An axis-aligned value field
-        // puts stronger noise at corners than between them; rotated normalised fields do not.
+        // Compare grain strength at each position within a square point of the grain grid.
         let mut deviations = Vec::new();
         for dy in 0..period {
             for dx in 0..period {

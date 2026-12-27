@@ -9,6 +9,8 @@
 //! All three keep the object's coverage, so they paint nothing outside it. Their patterns lie in
 //! document space around the object's centre, as the Brush Strokes' and Texture filters' do.
 
+use craft_geom::Point;
+
 use super::PixelSpace;
 use super::brushstrokes::{LEFT, MARGIN};
 use super::patches::{Canvas, JUDGE};
@@ -86,7 +88,7 @@ pub(super) fn smudge_stick(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     }
     let along = LEFT * smudge_length(stroke);
     let [a, b, c, d, ..] = place.to_px.as_coeffs();
-    let smudged = art.darkest_along(&art.tone(), (a * along.x + c * along.y, b * along.x + d * along.y));
+    let smudged = art.darkest_along(&art.tone(), (a * along.x + c * along.y, b * along.x + d * along.y), place.to_px * Point::ZERO);
     // A few of the bristles leave much lighter marks, a sixth of the lightest on average.
     let marks = |i: i64, j: i64| {
         let mark = |d: i64| rand(SALT_SMUDGE, i.wrapping_add(d), j.wrapping_add(d), 0).powi(5);
