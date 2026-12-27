@@ -50,8 +50,11 @@ pub(crate) fn inks_fit(w: u32, h: u32) -> Result<(), paint::Undecoded> {
 
 /// Whether the inks of `blob` can be read beside the images paints hold. Reading those of a deeper
 /// TIFF, or of one with alpha, can hold more than the two buffers [`inks_fit`] counts; the others
-/// always pass.
+/// always pass. Inks past the limit for one image never fit.
 pub(crate) fn deep_inks_fit(blob: &vectorcraft_doc::ImageBlob) -> bool {
+    if blob.inks_past_limit() {
+        return false;
+    }
     let counted = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) * 8;
     let held = blob.inks_memory().filter(|held| blob.header_size().is_some_and(|size| *held > counted(size)));
     held.is_none_or(paint::fits_beside_pinned)
@@ -95,7 +98,7 @@ pub(crate) fn blob_pixmap_with(
                     ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
                 }
                 Some(_) => {
-                    paint::refuse_inks_for_room(&key.content);
+                    paint::refuse_inks_for_room(&key);
                     return None;
                 }
             };
@@ -104,7 +107,7 @@ pub(crate) fn blob_pixmap_with(
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {
                     Ok(pm) => pm,
                     Err(why) => {
-                        paint::note_undecoded(&key.content, why);
+                        paint::note_undecoded(&key, why);
                         return None;
                     }
                 },

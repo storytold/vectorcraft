@@ -1699,6 +1699,24 @@ impl ImageBlob {
         Some(held.unwrap_or_else(|| (u64::from(width) * u64::from(height)).saturating_mul(4)))
     }
 
+    /// Whether [`Self::try_cmyk`] refuses this 16-bit CMYK TIFF however much memory is free, because
+    /// its samples take more than [`crate::MAX_RASTER_ALLOC`] and decoding it whole more than
+    /// [`crate::max_raster_alloc`]. Reads only the file's header.
+    pub fn inks_past_limit(&self) -> bool {
+        let bytes = self.bytes.as_slice();
+        if has_cmyk_alpha(bytes) {
+            return false;
+        }
+        cmyk_page(bytes).and_then(|page| page.deep_size().map(|size| (page.index, size))).is_some_and(|(index, size)| {
+            let samples = (u64::from(size.0) * u64::from(size.1)).saturating_mul(8);
+            if samples <= crate::MAX_RASTER_ALLOC {
+                return false;
+            }
+            let DeepRead { bands, held } = deep_read(bytes, index, size);
+            bands.is_none() && check_deep_inks_room(samples, held).is_err()
+        })
+    }
+
     /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
     /// bits: a sample too small for the 8-bit inks counts, also in a file of 32-bit samples. `None`
     /// for other images and ones whose inks can't be read.

@@ -784,6 +784,11 @@ impl SourceProfile {
         self.generation
     }
 
+    /// The CMS address and profile used to find this conversion in the registry.
+    pub(crate) fn registry_key(&self) -> (*const Cms, &str) {
+        (Arc::as_ptr(&self.active), &self.profile)
+    }
+
     pub(crate) fn table(&self) -> Arc<InkLut> {
         let find = |kept: &[(u64, Arc<InkLut>)]| kept.iter().find(|(g, _)| *g == self.generation).map(|(_, t)| t.clone());
         if let Some(t) = find(&SOURCE.lock().unwrap_or_else(|e| e.into_inner())) {
@@ -1025,15 +1030,15 @@ pub(crate) fn ink_key(key: &ImageKey, ink: Ink) -> ImageKey {
 /// [`key_inks`] for pixels of `size`. `None` when the inks have another size (pixels decoded
 /// reduced), read from the file's header without reading them. An error when there isn't enough
 /// memory for the inks: the image then counts as one there was no room for, since separating its
-/// display pixels instead would change its inks.
-pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u16, u16)) -> Result<Option<Inks>, TooLarge> {
+/// display pixels instead would change its inks. The refusal is recorded for the output key `want`.
+pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u16, u16), want: &ImageKey) -> Result<Option<Inks>, TooLarge> {
     let size = (u32::from(size.0), u32::from(size.1));
     let halved = |side: u32| (0..key.mip).fold(side, |side, _| side.div_ceil(2));
     if blob.and_then(ImageBlob::header_size).is_some_and(|(w, h)| (halved(w), halved(h)) != size) {
         return Ok(None);
     }
     if !blob.filter(|_| shows_own_inks(key)).is_none_or(crate::blobs::deep_inks_fit) {
-        crate::paint::refuse_inks_for_room(&key.content);
+        crate::paint::refuse_inks_for_room(want);
         return Err(TooLarge);
     }
     let inks = key_inks(key, blob).inspect_err(|_| crate::paint::refuse_inks(&key.content))?;
@@ -1054,7 +1059,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
     let base = ink.base();
     let display = matches!(base, Ink::Display | Ink::RichBlack | Ink::Proofed(_));
     // Fully darkened pixels are black whatever their inks.
-    let raw_cmyk = if ink.black_endpoint() { None } else { sized_key_inks(key, blob, (pm.width(), pm.height())).ok()? };
+    let raw_cmyk = if ink.black_endpoint() { None } else { sized_key_inks(key, blob, (pm.width(), pm.height()), &want).ok()? };
     let sep = (!display).then(separation);
     // Through the table the pixels were shown with: the image's own profile's, or the working one.
     let shown = (display && raw_cmyk.is_some()).then(|| shown_lut(key));
@@ -1124,7 +1129,7 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
         return Some((want, p));
     }
     // CMYK images (shown through the display table) paint their own inks; the others are separated.
-    let inks = sized_key_inks(key, blob, (pm.width(), pm.height())).ok()?;
+    let inks = sized_key_inks(key, blob, (pm.width(), pm.height()), &want).ok()?;
     let planes = [Ink::Cmy, Ink::K].map(|plane| {
         let mut out = Pixmap::new(pm.width(), pm.height());
         if let Some(inks) = &inks {
@@ -1373,6 +1378,31 @@ mod tests {
             assert!(weak.upgrade().is_none(), "neither registry nor sampled tables retain conversions");
             let recreated = source_profile(&blob, &content).unwrap();
             assert_ne!(recreated.generation, generation, "an expired conversion cannot reuse unrelated pixel keys");
+        });
+    }
+
+    #[test]
+    fn image_key_id_survives_embedded_conversion_recreation() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let mut icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+            icc[84..96].copy_from_slice(b"image-key-id");
+            let blob = tagged_image(Some(&icc)).unwrap();
+            let (id, generation) = {
+                let key = crate::blobs::blob_key_with(&blob, true).0;
+                (key.id(), key.source.as_ref().unwrap().generation())
+            };
+            let key = crate::blobs::blob_key_with(&blob, true).0;
+            assert_ne!(key.source.as_ref().unwrap().generation(), generation);
+            assert_eq!(key.id(), id);
+
+            let other_icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+            let other_blob = tagged_image(Some(&other_icc)).unwrap();
+            let other = source_profile(&other_blob, &images::blob_id(&other_blob).content).unwrap();
+            let other_profile = ImageKey { luts: (other.generation(), key.luts.1), source: Some(other), ..key.clone() };
+            let no_source = ImageKey { luts: (0, key.luts.1), source: None, ..key };
+            assert_ne!(other_profile.id(), id);
+            assert_ne!(no_source.id(), id);
         });
     }
 

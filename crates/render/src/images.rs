@@ -235,6 +235,23 @@ pub(crate) struct ImageKey {
     pub stack: u64,
 }
 
+impl ImageKey {
+    /// A hash that names the key without keeping what it refers to alive.
+    /// An embedded conversion is identified by its CMS and profile, regardless of generation.
+    pub(crate) fn id(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        if let Some(source) = &self.source {
+            let key = Self { luts: (0, self.luts.1), source: None, ..self.clone() };
+            key.hash(&mut hasher);
+            source.registry_key().hash(&mut hasher);
+        } else {
+            self.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
 /// A blob's content key and whether it holds CMYK inks, worked out once per blob allocation, and
 /// the size of its pixels once they have been decoded ([`remember_size`]).
 #[derive(Clone)]
@@ -248,6 +265,8 @@ struct Entry {
     pm: Arc<Pixmap>,
     /// [`ImageStore::tick`] of the last request.
     used: u64,
+    /// [`ImageKey::id`] of its key.
+    id: u64,
 }
 
 /// Decoded images within a byte budget (see the module docs).
@@ -375,7 +394,8 @@ impl ImageStore {
         note_taken(&key, &pm);
         self.bytes += pixmap_bytes(&pm);
         self.added += 1;
-        self.entries.insert(key, Entry { pm: pm.clone(), used: tick });
+        let id = key.id();
+        self.entries.insert(key, Entry { pm: pm.clone(), used: tick, id });
         self.evict();
         pm
     }
@@ -441,6 +461,11 @@ impl ImageStore {
                 raster.room = Some(raster.room.map_or(room, |least| least.min(room)));
             }
         });
+    }
+
+    /// Whether the store holds pixels whose key has one of `ids` ([`ImageKey::id`]), in order.
+    pub(crate) fn holds_any(&self, ids: &[u64]) -> bool {
+        !ids.is_empty() && self.entries.values().any(|e| ids.binary_search(&e.id).is_ok())
     }
 
     pub(crate) fn set_budget(&mut self, budget: usize) {

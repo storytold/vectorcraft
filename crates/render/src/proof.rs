@@ -877,7 +877,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
     // A proof that preserves the numbers shows darkened pixels (a shadow's) as they are drawn,
     // not the image's own inks.
     let darkened = lut.proof.separations.is_none() && key.ink.is_darkened();
-    let raw = if darkened { None } else { crate::ink::sized_key_inks(key, blob, (pm.width(), pm.height())).ok()? };
+    let raw = if darkened { None } else { crate::ink::sized_key_inks(key, blob, (pm.width(), pm.height()), &want).ok()? };
     let mut out = pm.clone();
     match raw {
         Some(inks) => {
