@@ -17,7 +17,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, Symb
 
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
-use super::clipboard::resources::SwatchChoices;
+use super::clipboard::resources::{Imported, SwatchChoices};
 use super::swatch::str_list;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Symbols",
             ["Window", "Symbol Libraries"],
             None,
-            "{library: id or name, name? | names?: [symbol names in the library] (default: all of it), place?: false (also place an instance of the first one, its registration point at x, y: default the first artboard's centre, in the stacking order symbol.place gives it, Draw Behind included), x?, y?, swatchConflict? (as edit.paste)} copy library symbols into the document's Symbols as one undo step (with the place), with their Symbol Options and the resources they use (the symbols they nest, patterns, swatches, brushes, graphic styles, images). A symbol the document already has (same name and art) isn't added again; a name another symbol has gets a number (\"Star 2\"). The first one becomes the current symbol → {library, names: [each symbol's name in the document], added: [names added], existing: [names already there], placed?: id}",
+            "{library: id or name, name? | names?: [symbol names in the library] (default: all of it), place?: false (also place an instance of the first one, its registration point at x, y: default the first artboard's centre, in the stacking order symbol.place gives it, Draw Behind included), x?, y?, swatchConflict? (as edit.paste)} copy library symbols into the document's Symbols as one undo step (with the place), with their Symbol Options and the resources they use (the symbols they nest, patterns, swatches, brushes, graphic styles, images). A symbol the document already has (same name and art) isn't added again; a name another symbol has gets a number (\"Star 2\"). The first one becomes the current symbol → {library, names: [each symbol's name in the document], added: [names added], existing: [names already there], placed?: id, warning?: what the import left out, such as Text Wrap shapes kept as saved}",
             has_doc,
             add
         ),
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Symbol Instance",
             [],
             None,
-            "{sourceDocument: uid, name: a symbol of that document, x?, y?} place an instance of a symbol of another open document so its registration point is at (x, y) (default: the first artboard's center), in the stacking order symbol.place gives it (Draw Behind included), as a symbol dragged from that document's Symbols panel onto the canvas is placed. The symbol, the symbols it nests and the resources they use are added as a drop of art from that document adds them, in the same undo step as the instance: a symbol the active document already has with the same name, art and Symbol Options is used, and one with the same name but other art or Symbol Options gets a number (\"Leaf 2\"); each symbol added takes its Symbol Options along. When sourceDocument is the active document, its own symbol is placed, as symbol.place places it. An error, with no edit, when that document is no longer open or has no symbol `name` → {id, name: the symbol's name in the active document}",
+            "{sourceDocument: uid, name: a symbol of that document, x?, y?} place an instance of a symbol of another open document so its registration point is at (x, y) (default: the first artboard's center), in the stacking order symbol.place gives it (Draw Behind included), as a symbol dragged from that document's Symbols panel onto the canvas is placed. The symbol, the symbols it nests and the resources they use are added as a drop of art from that document adds them, in the same undo step as the instance: a symbol the active document already has with the same name, art and Symbol Options is used, and one with the same name but other art or Symbol Options gets a number (\"Leaf 2\"); each symbol added takes its Symbol Options along. When sourceDocument is the active document, its own symbol is placed, as symbol.place places it. An error, with no edit, when that document is no longer open or has no symbol `name` → {id, name: the symbol's name in the active document, warning?: as symbol.addFromLibrary}",
             has_doc,
             place_from_document
         ),
@@ -1327,6 +1327,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if imported.added > 0 || place {
         let placed = s.edit("Add to Symbols", |d, sel| {
             let imported = clip.import_into(d, &choices, false)?;
+            Imported::warn(&imported.warnings, &mut out);
             // Every symbol brought in (nested ones too) takes its Symbol Options along.
             for sym in &clip.symbols {
                 let to = target(&imported.renamed, &sym.name);
@@ -1378,11 +1379,13 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = (!same).then(|| Clipboard::gather(&src, vec![instance(name)]));
     // The source's colors are kept even where the active document has swatches of the same names.
     let choices = SwatchChoices::parse(C, &json!({"swatchConflict": "add"}))?;
+    let mut warnings = vec![];
     let (id, placed) = s.edit("Place Symbol Instance", |d, sel| {
         let placed = match &clip {
             // Each symbol added takes its Symbol Options along.
             Some(clip) => {
-                let imported = clip.import_into(d, &choices, false)?;
+                let mut imported = clip.import_into(d, &choices, false)?;
+                warnings.append(&mut imported.warnings);
                 let renamed = imported.renamed.iter().find(|r| r["kind"] == "symbol" && r["from"] == name).and_then(|r| r["to"].as_str());
                 renamed.unwrap_or(name).to_string()
             }
@@ -1394,7 +1397,9 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id]);
         Ok((id, placed))
     })?;
-    Ok(json!({ "id": id.0, "name": placed }))
+    let mut out = json!({ "id": id.0, "name": placed });
+    Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {

@@ -82,14 +82,18 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         swaps.sort_by(|a, b| a.path.cmp(&b.path));
         plan.push((*id, base.to_string(), swaps));
     }
-    crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
+    let warning = crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
         let mut wrap = WrapRefreshBudget::new();
         for (id, base, swaps) in &plan {
             let to = if swaps.is_empty() { base.clone() } else { variant_for(d, base, swaps, &mut wrap)? };
             show_symbol(d, *id, &to);
         }
-        Ok(((), plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id))))
+        let changed = plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id));
+        Ok((wrap.warning().filter(|_| changed), changed))
     })?;
+    if let Some(warning) = warning {
+        s.note_settled_warning(warning);
+    }
     Ok(json!({ "ids": ids_json(ids) }))
 }
 

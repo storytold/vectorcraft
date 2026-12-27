@@ -69,9 +69,6 @@ impl Clipboard {
         let mut imported = self.import_into(d, choices, same_doc)?;
         // Graph labels and inline graphics are measured in the document's composite fonts.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
-        if !imported.kept_designs.is_empty() {
-            crate::cmd::graph::redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
-        }
         if !imported.added_designs.is_empty() {
             crate::cmd::graph::refresh_graphs(d, &imported.added_designs, &[], &imported.added_symbols)?;
         }

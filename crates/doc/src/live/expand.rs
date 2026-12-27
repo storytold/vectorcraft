@@ -3003,9 +3003,13 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does. Unpainted Repeater boundary subtrees are excluded.
+/// does. The strokes of a blend's steps count where they reach past those of its keys
+/// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
+/// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
+/// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
+/// are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, Some(false), Reshaping::Keeps)
+    outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
 }
 
 /// [`max_outset`] where the nodes, when `turned`, can also be drawn at any angle and smaller: as a
@@ -3017,60 +3021,84 @@ pub(crate) fn max_outset_turned(nodes: &[Arc<Node>], symbols: Option<&crate::Sym
 
 /// [`max_outset_turned`] of the contents of an object that does `around` to the corners of brushed art.
 pub(crate) fn max_outset_reshaped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: bool, around: Reshaping) -> f64 {
-    outset_of(nodes, symbols, Some(turned), around)
+    outset_of(nodes, symbols, Some(turned), 0.0, around)
 }
 
 /// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics and
 /// can bend brushed art into corners of any turn.
 pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, None, Reshaping::Makes)
+    outset_of(nodes, symbols, None, 0.0, Reshaping::Makes)
 }
 
 /// [`max_outset`], without the strokes in the inline graphics of the type in `nodes` when `turned` is
 /// `None`, and otherwise [`max_outset_turned`]. The Repeats and blends in `nodes` that turn their art
-/// turn the type in it too. `around` is what the objects around the nodes do to the corners of the
-/// brushed art in them.
-fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
+/// turn the type in it too. The paint of the groups and layers that `nodes` are in reaches `outer`, and
+/// `around` is what the objects around the nodes do to the corners of the brushed art in them.
+fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, outer: f64, around: Reshaping) -> f64 {
+    let brush_room = symbols.is_some_and(|s| s.leaves_brush_room());
     let mut o = 0.0f64;
     for c in nodes {
-        o = o.max(c.appearance.outset());
+        let own = c.appearance.outset();
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
-        if let NodeKind::Text(t) = &c.kind {
-            o = o.max(t.char_paint_outset());
-            // The plane draws outlined strokes, which it can widen ([`Node::char_stroke_outsets`]).
-            if c.projection().is_some() {
-                let strokes = c.char_stroke_outsets();
-                o = o.max(t.outlined_char_paint_outset()).max(strokes.x).max(strokes.y);
-            }
-            if c.extras().perspective.is_none() {
-                o = o.max(t.type_path_outset());
-            }
-            if let (Some(s), Some(turned)) = (symbols, turned) {
-                o = o.max(if turned { s.inline_reach(t) } else { s.inline_outset(t) });
-            }
+        let art_turned = turned.map(|turned| turned || turns);
+        let art_around = if brush_room && !art.is_empty() { around.max(Reshaping::of(c)) } else { around };
+        let container = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !c.clips();
+        if container && !c.is_compound_shape() {
+            // Its paint goes along the paths in it, as that of the containers around it does.
+            o = o.max(own).max(outset_of(art, symbols, art_turned, outer.max(own), art_around));
+            continue;
         }
-        if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
-            && let Some(art) = s.art(symbol)
-        {
+        let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 }, art_around);
+        let mut reach = own.max(inner).max(content_outset(c, symbols, turned, around));
+        if let NodeKind::Blend { children, .. } = &c.kind {
+            reach = reach.max(crate::blend::steps_outset(children, inner));
+        }
+        o = o.max(match c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),
+            NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => reach,
+            _ => outer + reach,
+        });
+    }
+    o
+}
+
+/// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
+/// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
+fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
+    match (&n.kind, symbols) {
+        (NodeKind::Text(t), _) => {
+            let path = if n.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
+            let inline = match (symbols, turned) {
+                (Some(s), Some(true)) => s.inline_reach(t),
+                (Some(s), Some(false)) => s.inline_outset(t),
+                _ => 0.0,
+            };
+            // The plane draws outlined strokes, which it can widen ([`Node::char_stroke_outsets`]).
+            let plane = if n.projection().is_some() {
+                let strokes = n.char_stroke_outsets();
+                t.outlined_char_paint_outset().max(strokes.x).max(strokes.y)
+            } else {
+                0.0
+            };
+            t.char_paint_outset().max(plane).max(path).max(inline)
+        }
+        (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
+            let Some(art) = s.art(symbol) else { return 0.0 };
             let reach = if s.art_strokes() {
-                let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
-                let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                let (stretch, k) = (s.placed_stretch(symbol, *xf), n.art_stroke_scale());
+                let shown = s.shown_art(n, symbol, true).map_or(0.0, |shown| shown.placed_reach(stretch, k));
                 art.placed_reach(stretch, k).max(shown)
             } else {
                 0.0
             };
-            o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf, || around));
+            reach + s.scaled_brush_pad(n, symbol, *xf, || around)
         }
-        if !art.is_empty() {
-            let around = if symbols.is_some_and(|s| s.leaves_brush_room()) { around.max(Reshaping::of(c)) } else { around };
-            o = o.max(outset_of(art, symbols, turned.map(|turned| turned || turns), around));
-        }
+        _ => 0.0,
     }
-    o
 }
 
 /// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
@@ -3099,7 +3127,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
         NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()).max(symbols.inline_reach(t)),
         NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
-            let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
+            let shown = symbols.shown_art(art, symbol, true).map_or(0.0, |shown| shown.char_reach);
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),

@@ -471,6 +471,36 @@ fn a_group_used_as_the_clipping_path_adds_none_of_its_own_fills() {
     assert!((b.width() - 4.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "the square alone: {b:?}");
 }
 
+/// Instances draw the root of their symbol's art even when it is hidden, so such a symbol is the head
+/// it is with a visible root, geometry effects included. Hidden members of the art stay out.
+#[test]
+fn a_symbol_whose_root_is_hidden_is_the_same_head_as_with_a_visible_root() {
+    let wedge = || polygon(&[(0.0, -10.0), (20.0, 0.0), (0.0, 10.0)], filled());
+    let mut grown = filled();
+    grown.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true });
+    let grown = polygon(&[(0.0, 0.0), (8.0, 0.0), (8.0, 4.0), (0.0, 4.0)], grown);
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    let far = hidden(polygon(&[(0.0, -40.0), (80.0, -40.0), (80.0, 40.0)], filled()));
+    let group = Node::group(NodeId(0), vec![Arc::new(wedge()), Arc::new(far)]);
+    let mut d = Document::new(100.0, 100.0);
+    for (name, art) in [("Wedge", wedge()), ("Grown", grown), ("Group", group)] {
+        add_symbol(&mut d, name, art.clone());
+        add_symbol(&mut d, &format!("{name} hidden"), hidden(art));
+    }
+    add_symbol(&mut d, "Nothing", Node::group(NodeId(0), vec![Arc::new(hidden(wedge()))]));
+    let read = heads_of(&d);
+    let names: Vec<&str> = read.heads.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["Wedge", "Wedge hidden", "Grown", "Grown hidden", "Group", "Group hidden"], "{:?}", read.skipped);
+    for pair in read.heads.as_chunks::<2>().0 {
+        assert_eq!(pair[1].path, pair[0].path, "{}", pair[1].name);
+    }
+    let skipped: Vec<&str> = read.skipped.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(skipped, ["Nothing"]);
+}
+
 /// An arrowheads file over the size limit is refused from its size: no heads are listed, and the
 /// error says why.
 #[test]

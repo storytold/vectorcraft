@@ -12918,8 +12918,8 @@ what the file has. A save writes the whole library file, so it overwrites anothe
 place, size or thumbnail, or to another item; the size and the thumbnail are made again from the art. A library file that is
 there but can't be read (larger than 512 MB, damaged, no permission) is an error too: the file, the library and the document
 stay as they are. A library whose file was deleted is written again. The graphic keeps the document's color mode. Layers come back
-as their contents; a hidden or clipping layer, or one with opacity, a mask or an appearance of its own, comes back as an
-unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides, template layers in
+as their contents, on one layer or, as `library.add` stores them, on several; a hidden or clipping layer, or one with
+opacity, a mask or an appearance of its own, comes back as an unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides, template layers in
 a symbol's art and instances of symbols that draw nothing are kept but do not count in the size, and a save with nothing else is an error. In
 a blend, envelope or repeat that draws something, a symbol counts with its guides and template layers, since the size of
 the whole symbol can place the copies. A stroke
@@ -13023,10 +13023,19 @@ path), its perspective, flow around wrap objects, text wrap, slice options and a
 kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
 add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
 removing the resolved wrap moves the lines, or moves words from one frame of a threaded text to another; to keep that flow, add the wrap objects the type flows around with the text as a graphic. Type flows only around wrap
-objects above it in its own top-level layer, and a placed graphic is in one layer, so a wrap object added from another
-top-level layer can change the flow. So can a clipping path added without its clip group, or one
-that clips a layer, since a graphic doesn't keep layers. A graphic stacks the objects it copies as the document does,
-whatever the order of `ids` (an object inside a group that is named too stays in the group).
+objects above it in its own top-level layer
+([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/wrap-or-unwrap-text-around-objects.html)).
+A graphic with area type and a wrap object from different top-level layers is stored on several layers. It is placed on
+one layer, and a wrap object that would change the lines of type from another layer is placed without its text wrap
+options. One that reaches a frame of threaded text from another layer always counts as changing its lines, also where
+the frame has no lines. The objects in a group that loses its options keep their own, unless they would then change
+lines too. When objects still change lines after four levels of such objects have lost theirs, or when there are too many to
+check, all objects in the group lose theirs. An object keeps them when it also changes the lines of type from its own layer, reaches a frame of threaded text
+there or holds area type, and the `warning` of `library.use` then tells that type can flow around it. When more than 8
+of the wrap objects checked for a frame reach it and together change its lines, each of them counts as changing them. A
+clipping path added without its clip group, or one that clips a layer, can change the flow, since a graphic doesn't keep
+those. A graphic stacks the objects it copies as the document does, whatever the order of `ids` (an object inside a
+group that is named too stays in the group).
 When a file ends a frame of a threaded text early and a wrap object moves words out of a later frame, the `warning` can leave out this flow until the text is edited,
 so its absence does not show that the item keeps the flow of such a text.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
@@ -21225,16 +21234,26 @@ type, the PNG goes before it. Type written as outlines and patterns written as t
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
 bar says so; its EMF is then offered whether or not it shows the art as it looks.
 The Craft apps' objects have no symbols, so an instance is copied as the art it shows. One copy holds at most 262,144
-objects of such art, VectorCraft's own limit. Past it an object is copied as a PNG, unless it is too large for one or
-the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose its art, its
-effects or a group's own fill or stroke, Copy leaves out the Craft apps' objects and keeps the other formats.
+objects of such art, VectorCraft's own limit. A path counts as one more object for each 32 anchor points, an image for
+each 65,536 bytes, and type for each byte of its text. Past the limit an object is copied as a PNG, unless it is too large for one or
+the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose part of its
+look, such as its effects, a blending mode or a group's own fill or stroke, Copy leaves out the Craft apps' objects and
+keeps the other formats.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default),
 `application/x-vectorcraft-legacy-paths` (eligible paths in the Windows app), `image/emf` (where the
 system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
 looks), `image/png` (whatever the preferences, up to the size above; PDF, EMF and PNG need objects with an area) and
-`text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds total at most
-1 MiB, so a paste never reads a photo back as text, #2213). When one of them fails to be made, Copy leaves it out and
+`text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds, those of
+effects drawn as pixels too, total at most 1 MiB, so a paste never reads a photo back as text, #2213). The SVG, PDF, EMF
+and PNG are made with the color settings and the Document Raster Effects Settings of the document the objects came from.
+They show colors through the profiles that document had at the copy, or through the working spaces of that moment. The PDF
+of a CMYK document's art is exported in CMYK, and the PNG is always RGB. A copy that another VectorCraft window reads
+brings the profiles that the document's own file carried, unless they would take it past the clipboard's size limit.
+A copy that is too large for a paste to read even without them has no `application/x-vectorcraft-clip-v1` data.
+Linked files that the clipboard holds only as previews
+are read again for the SVG, the PDF, the EMF and the PNG, when the caller that copied may read them; when that takes the SVG's images past 1 MiB, Copy leaves out the
+markup as text, and so does the list. When one of these formats fails to be made, Copy leaves it out and
 the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
@@ -21247,13 +21266,14 @@ the largest canvas, the PDF, the PNG and the EMF are the size of the objects' vi
 when art, such as brush art or effects, lies outside those bounds. The PNG that Copy offers is scaled
 down to at most 4096 pixels a side. Art too large for that at 0.01 pixels a point gets no PNG, and the notes say so.
 When only its brush art or effects make it that large, `clipboard.flavours` still lists `image/png`.
-As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
-(type written in the fallback font…; the PNG's also say when an image couldn't be decoded). After Copy or Cut the app
-shows the first note of the PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
+As in `document.export`, the SVG's, the PDF's and the PNG's replies list their notes in `warnings`
+(type that doesn't fit its frame; the PDF's and the PNG's also name type written in the fallback font, the SVG's say what
+SVG can't hold, such as conic gradients, and the PNG's say when an image couldn't be decoded). After Copy or Cut the app
+shows the first note of the SVG, PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
 lists them all, unless another message has replaced the Copy or Cut's while the formats were made. In the Windows app
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
-notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
-replies still list every note of their own format.
+notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
+`clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
 
 The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
 group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
@@ -24298,6 +24318,10 @@ handles scale by one factor along their own lines, as in `path.setHandle`; it ca
 
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
+Area type inside such a group flows around the wrap objects above it in the group and above the group.
+When Auto Size changes the frame of that type, the type below the group is wrapped again. If that takes too much work
+for one edit, the type below keeps its shapes and the command's result has a `warning`, or a `previewWarning` beside
+the command's own `warning`.
 A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
 members there keep no text away. When a clip group clips to where the members of its clipping path overlap, as Make
 Clipping Mask does with a group on top, it is wrapped by that overlap: paths and compound paths count by their shapes,
