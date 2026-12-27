@@ -10,6 +10,10 @@
 //! tool's `state` (at most [`MAX_STATE`] bytes of JSON) and hands it back with the next event. It
 //! runs a tool only for an event, never to draw a frame. A run gets a small budget of its own
 //! ([`limits`]), since the user waits for each answer. These limits are the host's own choice.
+//!
+//! A tool whose manifest lists `ui.hover` also gets the pointer while no button is held
+//! ([`EventKind::Hover`]), with a smaller budget still ([`hover_limits`]). It answers those events
+//! with guides and state only.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -69,6 +73,12 @@ pub const FUEL_PER_BYTE: u64 = 200;
 /// Wall-clock budget of one event, in milliseconds.
 pub const WALL_TIME_MS: u64 = 200;
 
+/// Instructions one hover event may use, instead of [`FUEL`]; [`FUEL_PER_BYTE`] comes on top.
+pub const HOVER_FUEL: u64 = 5_000_000;
+
+/// Wall-clock budget of one hover event, in milliseconds, instead of [`WALL_TIME_MS`].
+pub const HOVER_WALL_TIME_MS: u64 = 50;
+
 /// Cap on a tool's linear memory, in bytes.
 pub const MAX_MEMORY: usize = 64 << 20;
 
@@ -87,6 +97,10 @@ pub const MAX_INPUT_OBJECTS: usize = 64;
 /// Most bytes of JSON those objects take together; one that doesn't fit is left out.
 pub const MAX_INPUT_OBJECT_BYTES: usize = 64 << 10;
 
+/// Most objects of one event written only to be left out as too large. The ones under them are left
+/// out unwritten, so that a crowded place doesn't hold up the pointer.
+const MAX_TOO_LARGE_OBJECTS: usize = 16;
+
 /// The fewest bytes an anchor point takes in an object's JSON: an object with more anchors than
 /// fit at this size is left out without being written.
 const MIN_ANCHOR_BYTES: usize = 8;
@@ -100,7 +114,8 @@ pub const MAX_GUIDES: usize = 256;
 /// Most points the guides of one answer have together.
 pub const MAX_GUIDE_POINTS: usize = 10_000;
 
-/// Failed gestures in a row after which a tool isn't run again until it is chosen again.
+/// Failed gestures and hover events in a row after which a tool isn't run again until it is chosen
+/// again.
 pub const MAX_FAILURES: u32 = 3;
 
 /// The keys a tool's output may have.
@@ -128,9 +143,20 @@ pub enum EventKind {
     /// A double click, after the press and the release of its second click: the objects of the
     /// answer are kept.
     DoubleClick,
+    /// The pointer moved with no button held, or a modifier key or the view changed under it: only
+    /// for a tool with the permission `ui.hover`.
+    Hover,
+    /// The pointer left the canvas after a [`EventKind::Hover`], which had the same position.
+    HoverEnd,
 }
 
 impl EventKind {
+    /// Whether it comes with no button held: it is part of no gesture, and its answer has no
+    /// objects.
+    pub fn hovers(self) -> bool {
+        matches!(self, EventKind::Hover | EventKind::HoverEnd)
+    }
+
     /// Its name in the input's `event.type`.
     pub fn name(self) -> &'static str {
         match self {
@@ -139,15 +165,18 @@ impl EventKind {
             EventKind::Up => "up",
             EventKind::Key => "key",
             EventKind::DoubleClick => "doubleClick",
+            EventKind::Hover => "hover",
+            EventKind::HoverEnd => "hoverEnd",
         }
     }
 }
 
-/// The gesture an event is part of, as it is now. Positions are in document points, y down.
+/// The gesture an event is part of, as it is now, or the pointer of a hover event. Positions are in
+/// document points, y down.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gesture {
     pub kind: EventKind,
-    /// Where the button was pressed.
+    /// Where the button was pressed; for a hover event [`Gesture::pos`].
     pub press: Point,
     /// Where the pointer is.
     pub pos: Point,
@@ -168,13 +197,17 @@ pub struct Gesture {
 }
 
 impl Gesture {
-    /// The input's `event`.
+    /// The input's `event`. A hover event has no `press`, `pressure`, `steps` and `moved`.
     pub fn to_json(&self) -> Value {
+        let modifiers = json!({"shift": self.shift, "alt": self.alt, "cmd": self.cmd});
+        if self.kind.hovers() {
+            return json!({"type": self.kind.name(), "pos": [self.pos.x, self.pos.y], "modifiers": modifiers, "tolerance": self.tolerance});
+        }
         json!({
             "type": self.kind.name(),
             "press": [self.press.x, self.press.y],
             "pos": [self.pos.x, self.pos.y],
-            "modifiers": {"shift": self.shift, "alt": self.alt, "cmd": self.cmd},
+            "modifiers": modifiers,
             "pressure": self.pressure,
             "steps": self.steps,
             "tolerance": self.tolerance,
@@ -190,15 +223,15 @@ pub struct Given<'a> {
     pub state: &'a Value,
     /// Its parameters ([`resolve`]d).
     pub params: &'a Map<String, Value>,
-    /// The document as it was at the press and the objects near the pointer in paint order, which
-    /// a tool with `doc.read` is given.
+    /// The document as it was at the press (for a hover event, as it is) and the objects near the
+    /// pointer in paint order, which a tool with `doc.read` is given.
     pub objects: Option<(&'a Document, &'a [NodeId])>,
-    /// The document's selection at the press, whose picked anchors and segments the objects come
+    /// The document's selection at that time, whose picked anchors and segments the objects come
     /// with.
     pub selection: Option<&'a Selection>,
 }
 
-/// One line a tool shows on the canvas while its gesture lasts.
+/// One line a tool shows on the canvas until its next answer or the end of its gesture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guide {
     /// At least two points.
@@ -249,6 +282,11 @@ pub(crate) fn limits(limits: &Limits) -> Limits {
     }
 }
 
+/// What each hover event of a tool may use, of the tool's `limits`: never more than they give.
+fn hover_limits(limits: &Limits) -> Limits {
+    Limits { fuel_base: limits.fuel_base.min(HOVER_FUEL), wall_time_ms: limits.wall_time_ms.min(HOVER_WALL_TIME_MS), ..limits.clone() }
+}
+
 /// The options of tool `plugin` with `params` set over the `saved` ones: `params` is checked
 /// strictly (a name the manifest doesn't declare, `null`, a value of the wrong type and a number
 /// outside its range are errors), the saved values it still declares fill in the rest, brought into range,
@@ -274,19 +312,28 @@ pub fn resolve(plugin: &Plugin, saved: &Map<String, Value>, params: &Value) -> R
 }
 
 /// Runs tool `plugin` on the event `given` describes → its answer, checked: objects only with
-/// `doc.write`, in the form and range a filter's are.
+/// `doc.write`, in the form and range a filter's are. A hover event needs `ui.hover`, runs within
+/// [`hover_limits`] and is answered without objects.
 pub fn run(plugin: &Plugin, given: &Given) -> Result<Answer> {
     let m = plugin.manifest();
     if m.kind != Kind::Tool {
         return Err(not_tool(m));
     }
     let permissions = m.permissions();
+    let hovers = given.gesture.kind.hovers();
+    if hovers && !permissions.contains(&Permission::UiHover) {
+        return Err(Error::Params(format!("`{}` doesn't have the permission `ui.hover`", m.id)));
+    }
     let mut params = Value::Object(given.params.clone());
     params["_context"] = json!({"mode": "tool"});
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
     let objects = given.objects.filter(|_| permissions.contains(&Permission::DocRead));
     let (input, handed) = input(given, objects)?;
-    let answer = Answer { handed, ..decode(&plugin.run(&input, &params)?)? };
+    let output = if hovers { plugin.run_limited(&input, &params, &hover_limits(plugin.limits())) } else { plugin.run(&input, &params) };
+    let answer = Answer { handed, ..decode(&output?)? };
+    if hovers && !answer.objects.is_empty() {
+        return Err(Error::Output("the tool returned `objects` with no button held; a hover event takes `guides` and `state`".into()));
+    }
     if !answer.objects.is_empty() && !permissions.contains(&Permission::DocWrite) {
         return Err(Error::Output("the tool returned `objects` without the permission `doc.write`".into()));
     }
@@ -332,8 +379,9 @@ impl InputObjects {
     fn within_limits(doc: &Document, ids: &[NodeId], selection: Option<&Selection>) -> InputObjects {
         let mut list = InputObjects { objects: Vec::new(), ids: Vec::new(), omitted: false };
         let mut left = MAX_INPUT_OBJECT_BYTES;
+        let mut too_large = 0usize;
         for n in ids.iter().rev().filter_map(|id| doc.node(*id)) {
-            if list.objects.len() >= MAX_INPUT_OBJECTS {
+            if list.objects.len() >= MAX_INPUT_OBJECTS || too_large >= MAX_TOO_LARGE_OBJECTS {
                 list.omitted = true;
                 break;
             }
@@ -344,6 +392,7 @@ impl InputObjects {
             };
             let size = serde_json::to_vec(&o).map_or(usize::MAX, |b| b.len()).saturating_add(1);
             if size > left {
+                too_large += 1;
                 list.omitted = true;
                 continue;
             }
@@ -545,6 +594,17 @@ mod tests {
         }
     }
 
+    /// A hover event is the pointer alone: nothing is pressed.
+    #[test]
+    fn a_hover_event_has_no_press() {
+        for (kind, name) in [(EventKind::Hover, "hover"), (EventKind::HoverEnd, "hoverEnd")] {
+            assert_eq!(
+                gesture(kind).to_json(),
+                json!({"type": name, "pos": [30.0, 40.5], "modifiers": {"shift": true, "alt": false, "cmd": false}, "tolerance": 3.0})
+            );
+        }
+    }
+
     /// Past the limits the topmost objects stay, an object too large is left out, and the input
     /// says that some are missing.
     #[test]
@@ -558,6 +618,21 @@ mod tests {
         let v = input_of(Some((&doc, &ids)));
         assert_eq!((&v["objects"], &v["objectsOmitted"]), (&json!([]), &json!(true)), "too large when written");
         assert!(!anchors_within(doc.node(ids[0]).unwrap(), 10), "counted without writing it");
+    }
+
+    /// An object under several that are too large is given, and one under many of them is not looked
+    /// for.
+    #[test]
+    fn few_objects_are_written_to_be_left_out() {
+        for (above, given) in [(MAX_TOO_LARGE_OBJECTS - 1, 1), (MAX_TOO_LARGE_OBJECTS, 0)] {
+            let (mut doc, mut ids) = squares(above, MAX_INPUT_OBJECT_BYTES / 10);
+            let small = doc.alloc_id();
+            let path: PathData = serde_json::from_value(json!({"subpaths": [{"closed": true, "anchors": [{"p": [0, 0]}, {"p": [9, 9]}]}]})).unwrap();
+            let layer = doc.default_layer();
+            ids.insert(0, doc.insert(layer, 0, Node::path(small, path, Appearance::default())).unwrap());
+            let v = input_of(Some((&doc, &ids)));
+            assert_eq!((v["objects"].as_array().unwrap().len(), &v["objectsOmitted"]), (given, &json!(true)), "under {above}");
+        }
     }
 
     /// Objects that fit only without the picks come without them and the input says so, whichever
@@ -650,5 +725,8 @@ mod tests {
         let tight =
             Limits { fuel_base: 10, wall_time_ms: 5, max_memory_bytes: 1 << 20, max_output_bytes: 100, fuel_per_byte: 1, ..Limits::default() };
         assert_eq!(limits(&tight), tight);
+        let hover = hover_limits(&usual);
+        assert_eq!(hover, Limits { fuel_base: HOVER_FUEL, wall_time_ms: HOVER_WALL_TIME_MS, ..usual });
+        assert_eq!(hover_limits(&tight), tight);
     }
 }

@@ -1462,6 +1462,38 @@ fn a_test_build_gives_events_time_on_a_loaded_machine() {
     assert_eq!(with_time_passed(half, || filter.run_limited(b"{}", b"{}", &short)), Err(out_of_time()));
 }
 
+/// Work that a press has the instructions for is too much for a hover event, and a tool without
+/// `ui.hover` gets none.
+#[test]
+fn a_hover_event_has_a_smaller_budget_than_a_press() {
+    use vectorcraft_plugins::tool::{self, EventKind, Gesture, Given};
+    let run = |permissions: &str, kind: EventKind, turns: u32| {
+        let manifest = format!(
+            r#"{{"id":"test.tool.hovers","name":"T","version":"1.0.0","abi":1,"api":10,"kind":"tool","toolGroup":"pen","permissions":{permissions}}}"#
+        );
+        let burn = format!(
+            "(local $k i32) (local.set $k (i32.const {turns}))
+    (loop $l (br_if $l (local.tee $k (i32.sub (local.get $k) (i32.const 1)))))"
+        );
+        let plugin = Plugin::load(&build(&tpl::with_imports(&manifest, "", &burn, "{}")), Limits::default()).unwrap();
+        let at = craft_geom::Point::new(1.0, 2.0);
+        let gesture =
+            Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 1.0, steps: [0, 0], tolerance: 4.0, moved: false };
+        let params = serde_json::Map::new();
+        tool::run(&plugin, &Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None }).map(drop)
+    };
+    let hovers = r#"["ui.tool","ui.hover"]"#;
+    let mut turns = 1u32 << 16;
+    while run(hovers, EventKind::Hover, turns).is_ok() {
+        turns *= 2;
+        assert!(turns < 1 << 30, "a hover event that never runs out of its budget");
+    }
+    assert_eq!(run(hovers, EventKind::Hover, turns), Err(Error::Limit(INSTRUCTION_BUDGET.into())));
+    assert_eq!(run(hovers, EventKind::Down, turns), Ok(()));
+    let refused = run(r#"["ui.tool"]"#, EventKind::Hover, 1).unwrap_err().to_string();
+    assert!(refused.contains("ui.hover"), "{refused}");
+}
+
 /// The start function, both `vc_alloc` calls and `vc_run` of a tool share one event's budget of
 /// 200,000 instructions: work that fits it in any one of them doesn't fit twice.
 #[test]

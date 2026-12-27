@@ -3,8 +3,9 @@
 //! Its tool joins the Rectangle tool's group. A drag from the center draws a burst of rays out to
 //! the pointer, the first one pointing at it; Shift turns the burst by steps of 45 degrees, and the
 //! Up and Down arrow keys add and take away a ray while the button is held. Dashed guides show the
-//! circle the rays reach and the one between them. A click draws nothing. It asks for `doc.write`
-//! and `ui.tool` only, so it is given no objects of the document. Only `serde_json` is used: no
+//! circle the rays reach and the one between them. A click draws nothing. With no button held, a
+//! small square marks the center a press would take. It asks for `doc.write`, `ui.tool` and
+//! `ui.hover` only, so it is given no objects of the document. Only `serde_json` is used: no
 //! imports, no WASI.
 
 use std::f64::consts::{FRAC_PI_4, TAU};
@@ -14,10 +15,10 @@ use serde_json::{Value, json};
 const MANIFEST: &str = r#"{
   "id": "org.vectorcraft.example.burst",
   "name": "Burst",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "tool",
-  "api": 8,
-  "permissions": ["doc.write", "ui.tool"],
+  "api": 10,
+  "permissions": ["doc.write", "ui.tool", "ui.hover"],
   "toolGroup": "rectangle",
   "icon": "sparkles",
   "author": "VectorCraft contributors",
@@ -59,7 +60,16 @@ pub unsafe extern "C" fn vc_run(input: *const u8, input_len: u32, params: *const
     // SAFETY: see the function's contract.
     let (input, params) = unsafe { (std::slice::from_raw_parts(input, input_len as usize), std::slice::from_raw_parts(params, params_len as usize)) };
     let (Ok(input), Ok(params)) = (serde_json::from_slice::<Value>(input), serde_json::from_slice::<Value>(params)) else { return -1 };
-    output(&burst(&input["event"], &params))
+    let event = &input["event"];
+    output(&if event["type"] == "hover" { center_mark(event) } else { burst(event, &params) })
+}
+
+/// The mark of a hover event: a square around the pointer, as large on the screen at every zoom. The
+/// `hoverEnd` that follows the last one is answered without guides, which clears it.
+fn center_mark(event: &Value) -> Value {
+    let number = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let (x, y, r) = (number(&event["pos"][0]), number(&event["pos"][1]), number(&event["tolerance"]));
+    json!({"guides": [{"points": [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r]], "closed": true}]})
 }
 
 /// What the tool draws and shows for `event`: the whole burst as it is now, each time.
@@ -131,6 +141,13 @@ mod tests {
         assert_eq!(anchors(&burst(&event([40.0, 60.0], false, 2), &params)).len(), 14, "Up adds rays");
         let turned = anchors(&burst(&event([40.0, 60.0], true, 0), &params));
         assert!((turned[0][0] - 10.0 - (turned[0][1] - 20.0)).abs() < 1e-9, "Shift turns by 45 degrees");
+    }
+
+    #[test]
+    fn a_hover_marks_the_pointer_until_it_leaves() {
+        let mark = center_mark(&json!({"type": "hover", "pos": [10, 20], "tolerance": 2}));
+        assert_eq!(mark, json!({"guides": [{"points": [[8.0, 18.0], [12.0, 18.0], [12.0, 22.0], [8.0, 22.0]], "closed": true}]}));
+        assert_eq!(burst(&json!({"type": "hoverEnd", "pos": [10, 20], "tolerance": 2}), &json!({})), json!({}));
     }
 
     #[test]

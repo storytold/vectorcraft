@@ -279,6 +279,65 @@ fn a_finger_has_one_brush_tip() {
     assert!(shows_tip(&ctx), "the mouse again");
 }
 
+/// A plug-in's tool with `ui.hover` shows its guides while the pointer is over the canvas with no button held. It hears
+/// that the hover ended when the pointer leaves, and when it moves with a popup open somewhere else.
+#[test]
+fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    let (id, permissions) = ("test.ui.tool.hovers", serde_json::json!(["ui.tool", "ui.hover"]));
+    let manifest = serde_json::json!({
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+    });
+    let answers = [("hover", r#"{"guides":[{"points":[[0,0],[50,50]],"dashed":true}]}"#), ("hoverEnd", "{}")];
+    let module = wat::parse_str(vectorcraft_plugins::wat::tool(&manifest.to_string(), &answers)).unwrap();
+    app.session.allow_plugin_grants_from_requests();
+    let data = vectorcraft_format::base64_encode(&module);
+    app.run("plugin.install", serde_json::json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
+    app.run("tool.select", serde_json::json!({"tool": format!("plugin.{id}")})).unwrap();
+
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, popup: bool, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |app, ui| {
+            if popup {
+                Popover::new("Options", Bind::given(true)).at_point(egui::pos2(600.0, 450.0)).show(ui, |ui, _| {
+                    Text::new("Elsewhere").show(ui);
+                });
+            }
+            crate::canvas::show(app, ui);
+        });
+    };
+    let guides = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
+    };
+    for _ in 0..3 {
+        step(&mut app, false, vec![]);
+    }
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let moved = |by: f32| vec![egui::Event::PointerMoved(at + egui::vec2(by, 0.0))];
+    step(&mut app, false, moved(0.0));
+    assert_eq!(guides(&mut app), 1, "over the canvas");
+    for _ in 0..2 {
+        step(&mut app, true, vec![]);
+    }
+    step(&mut app, true, moved(3.0));
+    assert_eq!(guides(&mut app), 0, "a popup is open");
+    for _ in 0..3 {
+        step(&mut app, false, vec![]);
+    }
+    step(&mut app, false, moved(6.0));
+    assert_eq!(guides(&mut app), 1, "the popup closed");
+    step(&mut app, false, vec![egui::Event::PointerGone]);
+    assert_eq!(guides(&mut app), 0, "the pointer left");
+    app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();
+}
+
 /// The moves of a Pencil stroke that leaves the canvas still reach it together: no art is carried, so a pass of 4 moves
 /// off the canvas previews the stroke once, as a pass of one move does.
 #[test]

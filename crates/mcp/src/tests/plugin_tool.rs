@@ -55,6 +55,30 @@ fn a_pointer_gesture_draws_with_a_plugin_s_tool() {
     assert_eq!(doc["history"].as_array().unwrap().last().unwrap(), "Ray", "{}", doc["history"]);
 }
 
+/// `pointer_gesture` hovers with `move` events: the third in a row that fails stops the tool, and
+/// the reply says why.
+#[test]
+fn a_pointer_gesture_hovers_with_a_plugin_s_tool() {
+    let mut h = Headless::with_document();
+    h.session.allow_plugin_grants_from_requests();
+    let permissions = ["ui.tool", "ui.hover"];
+    let manifest = json!({
+        "id": "mcp.tool.hovers", "name": "Ray", "version": "1.0.0", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle",
+        "permissions": permissions,
+    });
+    let wat = module::tool(&manifest.to_string(), &[("hover", r#"{"error":"No anchor here."}"#)]);
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(&wat).unwrap());
+    h.session.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
+    command(&mut h, "tool.select", json!({"tool": "plugin.mcp.tool.hovers"})).unwrap();
+    let mut hover = |xs: &[u32]| {
+        let events: Vec<Value> = xs.iter().map(|x| json!({"kind": "move", "x": x, "y": 100})).collect();
+        reply(&mut h, "pointer_gesture", &json!({"events": events})).unwrap()["requests"].clone()
+    };
+    assert_eq!(hover(&[100, 110]), json!([]));
+    let said = hover(&[120]);
+    assert!(said[0]["status"].as_str().is_some_and(|m| m.starts_with("Ray: No anchor here.")), "{said}");
+}
+
 #[test]
 fn a_removed_plugin_s_tool_cannot_be_chosen() {
     let (id, tool) = ("mcp.tool.removed", "plugin.mcp.tool.removed");

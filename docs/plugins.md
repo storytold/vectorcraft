@@ -476,7 +476,7 @@ host's own commands from its `commandAllowlist`, rather than to commands the plu
 
 A tool plug-in (`"kind": "tool"`, `"api": 8`) is a tool in the toolbar, and its answers can draw and change paths. It
 never runs a command, and it sees a press, a drag, a release, an arrow key or a double click only while it is chosen.
-A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can't be one.
+With the permission `ui.hover` it also [follows the pointer](#hover-events-api-level-10) between presses. A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can't be one.
 
 ```json
 {"id": "org.example.burst", "name": "Burst", "version": "1.0.0", "kind": "tool", "api": 8,
@@ -492,8 +492,9 @@ A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can'
   `flame`, `gauge`, `grid`, `network`, `pencil`, `pentagon`, `ruler`, `scan`, `sparkles`, `spline`, `square`, `stamp`,
   `star`, `target`, `triangle`, `wand` or `zigzag`.
 - `cursor`: the pointer over the canvas: `crosshair` (the default), `arrow`, `pen` or `move`.
-- `permissions` (required): `ui.tool`, and any of `doc.read`, which hands the tool the objects near the pointer, and
-  `doc.write`, which lets it return `objects`. A tool without `doc.write` can only show guides. It may list no other
+- `permissions` (required): `ui.tool`, and any of `doc.read`, which hands the tool the objects near the pointer,
+  `doc.write`, which lets it return `objects`, and at `api` 10 `ui.hover`, which sends it
+  [hover events](#hover-events-api-level-10). A tool without `doc.write` can only show guides. It may list no other
   permission, so installing a tool always asks the user, as a [panel](#panels) does.
 
 **In the app.** The tool joins the end of its group in the toolbar, the All Tools drawer and Edit › Keyboard Shortcuts
@@ -517,7 +518,8 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
 
 - `type`: `down` (a press), `drag` (the pointer moved or a modifier key changed with the button held), `key` (an arrow
   key was pressed with the button held), `up` (the release) or `doubleClick` (sent after the `down` and `up` of both
-  clicks). Moving without the button held sends nothing. A `doubleClick` is a gesture of one event.
+  clicks). Moving without the button held sends nothing, except to a tool with `ui.hover`
+  ([hover events](#hover-events-api-level-10)). A `doubleClick` is a gesture of one event.
 - `press` and `pos`: where the button was pressed and where the pointer is, in points, y down. They are the pointer's own
   position: nothing is snapped to guides, the grid or objects.
 - `modifiers`: `alt` is Option on macOS, and `cmd` is Command on macOS and Ctrl elsewhere. A press made with `cmd` held
@@ -552,28 +554,30 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
   built-in drawing tools put them, Draw Behind and Draw Inside included. In a list that also changes an object, whatever
   the drawing mode, a new object goes just above the object listed before it, or just below the first changed one when it
   is listed ahead of it.
-- `guides`: lines shown over the art until the next answer, with at least two points each. They are not part of the
-  document.
+- `guides`: lines shown over the art until the next answer or the end of the gesture, with at least two points each.
+  They are not part of the document.
 - `state`: kept for the next event. Left out, the last one is kept; `null` forgets it.
 - `error`: a message for the status bar. It takes the gesture back, as a failure does.
 
 **When a gesture ends with nothing.** Escape, choosing another tool, switching to another document or an edit made from
 elsewhere during the drag take the preview back and add no undo step. So does removing or replacing the plug-in during
 the drag. A trap, a limit, an answer that can't be read, an object the tool was not given or may no longer change, and
-`error` do the same and show why in the status bar, on the release too. After three failed gestures in a row the tool
-does not run again until it is chosen again or its plug-in is replaced.
+`error` do the same and show why in the status bar, on the release too. After three failures in a row (gestures and
+[hover events](#hover-events-api-level-10) together) the tool does not run again until it is chosen again or its plug-in
+is replaced. A gesture that succeeds starts the count again; a hover event that succeeds takes back only the failed
+hover events.
 
 **Limits.** These are VectorCraft's own values, for each event:
 
 | Limit | Value |
 |---|---|
-| Instructions | 20 M + 200 per input byte, for the module's start function, `vc_alloc` and `vc_run` together |
-| Wall clock | 200 ms |
+| Instructions | 20 M + 200 per input byte, for the module's start function, `vc_alloc` and `vc_run` together; 5 M + 200 per input byte for a [hover event](#hover-events-api-level-10) |
+| Wall clock | 200 ms; 50 ms for a hover event |
 | Linear memory | 64 MiB |
 | Answer | 1 MiB of JSON, 1,000 `objects`, 256 `guides` with 10,000 points together |
 | `state` | 64 KiB of JSON |
 | Options | 64 KiB of JSON; a manifest whose defaults take more is refused |
-| `objects` in the input | 64, with 64 KiB of JSON together |
+| `objects` in the input | 64, with 64 KiB of JSON together; the search for ones that fit ends after 16 that don't |
 
 **Automation.** `tool.select {"tool": "plugin.<id>"}` chooses the tool, `tool.setOption {"key": "params", "value":
 {"rays": 5}}` sets its options and keeps the ones not named (an unknown name or a value out of range is an error), and
@@ -582,6 +586,43 @@ objects a gesture returned, as `plugin.toolEdit {id, objects, select?}`, so repl
 `plugin.toolEdit` is refused for a plug-in that isn't an installed tool with `doc.write`.
 
 **On the web** a tool works the same way, under the same limits. Its events run on the page, not in a worker.
+
+#### Hover events (API level 10)
+
+A tool whose `permissions` list `ui.hover` (`"api": 10`) is also called while no button is held, so that a tool made of
+separate clicks can move a guide with the pointer and mark the anchor the next click would take. Without `ui.hover`, a
+tool is never called for a move. `input` is:
+
+```json
+{"event": {"type": "hover", "pos": [150, 120],
+           "modifiers": {"shift": false, "alt": false, "cmd": false}, "tolerance": 4},
+ "state": {"pivot": [100, 100]}, "objects": [], "objectsOmitted": false}
+```
+
+- `type`: `hover` when the pointer moved, or when a modifier key or the view changed under it, and `hoverEnd` once when
+  the pointer leaves the canvas after a `hover`. A `hoverEnd` has the `pos`, `modifiers` and `tolerance` of that
+  `hover`. A tool chosen away or a press ends the hover without a `hoverEnd`.
+- `state` is what the last event of either sort kept, and what a hover event keeps goes to the next press.
+- `objects`: with `doc.read`, the objects near the pointer as a gesture gets them, as they are now.
+- `modifiers`: with `cmd` held, a press goes to a selection tool and not to the plug-in.
+
+The answer has `guides` and `state` only: an object in `objects` is an error. A hover event adds no undo step and changes neither
+the document nor the selection. The guides show until the next answer, so an answer without `guides` clears them. To
+mark an anchor, return a short closed guide around it, sized by `tolerance`, which keeps it as large on the screen at
+every zoom:
+
+```json
+{"guides": [{"points": [[100, 100], [150, 120]], "dashed": true},
+            {"points": [[146, 116], [154, 116], [154, 124], [146, 124]], "closed": true}]}
+```
+
+The app sends at most one `hover` a frame, for the latest position, and none for a position it already sent. It sends none during a
+gesture, over a panel, in Presentation Mode or while a menu or another popup is open. When the pointer moves over the
+canvas with a popup open, the tool gets its `hoverEnd`. A hover event has a smaller budget than the events of a gesture
+([limits](#tools)). One that fails, `error` included, clears the guides and keeps `state`. It counts toward the three
+failures in a row after which the tool stops, and only the one that stops the tool shows its message in the status bar. When that one is the `hoverEnd`, the message
+shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) is a hover. It has no event for
+the pointer leaving, so it sends no `hoverEnd`.
 
 ## The sandbox
 
@@ -738,6 +779,7 @@ capability model proposed for PhotoCraft plug-ins
 | `events` | all but tool | Run on its own when the selection, a document or a layer changes, for the `events` it names ([events](#events-api-level-2)). Needs `api` 2. |
 | `ui.panel` | panel | Show a panel of its own in Window › Plug-ins ([panels](#panels)). |
 | `ui.tool` | tool | Add a tool to the toolbar and follow clicks and drags on the canvas while it is chosen ([tools](#tools)). Needs `api` 8. |
+| `ui.hover` | tool | Follow the pointer over the canvas while its tool is chosen, also with no button held ([hover events](#hover-events-api-level-10)). Needs `api` 10. |
 | `files.read` | filter, effect with `commands` | Read the files a person chooses for a run in its dialog, for that run only ([chosen files](#chosen-files-api-level-8)). Needs `api` 8 and a parameter of type `file`. |
 
 - A manifest without `permissions` gets the ones its kind implies, as plug-ins did before the key existed: a filter
@@ -750,7 +792,7 @@ capability model proposed for PhotoCraft plug-ins
   `state`, which only its commands use. A filter may list any of its three, and `commands` with a `commandAllowlist`.
   A panel always lists `permissions`, with `ui.panel`, and may add `doc.read`, `state` and `commands` with a
   `commandAllowlist`, so installing a panel asks as installing any plug-in that lists permissions does.
-  A tool always lists `permissions` too, with `ui.tool`, and may add `doc.read` and `doc.write` only.
+  A tool always lists `permissions` too, with `ui.tool`, and may add `doc.read`, `doc.write` and `ui.hover` only.
   Any other kind may add `progress`, `settings`, `cache` and `events`, which no kind implies. A filter, and an effect
   with commands, may add `files.read`, which no kind implies either. An unknown name, a name listed twice, a name that
   doesn't apply to the kind, more than 16 names, `progress`, `settings`, `cache`, `commands` or `events` with an `api`
@@ -870,7 +912,8 @@ capability model proposed for PhotoCraft plug-ins
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
   filter and command [input scopes](#input); `8`, which adds [tools](#tools) and [chosen files](#chosen-files-api-level-8);
-  and `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs). A higher level is
+  `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); and `10`, which adds a
+  tool's [hover events](#hover-events-api-level-10). A higher level is
   refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -2174,7 +2217,8 @@ take more than the 4 MiB the panel may keep, or with a quoted cell that isn't cl
 [`crates/plugins/tests/fixtures/example-tool`](../crates/plugins/tests/fixtures/example-tool) is a complete
 [tool](#tools), **Burst**: a drag from the center draws a burst of rays out to the pointer, Shift turns it by steps of
 45 degrees, the Up and Down arrow keys add and take away a ray during the drag, and dashed guides show the circles the
-rays reach. It lists `doc.write` and `ui.tool` only. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
+rays reach. With no button held, a small square marks the center a press would take. It lists `doc.write`, `ui.tool`
+and `ui.hover` only. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
 Open of the `.wasm` installs it, and the tool is then in the Rectangle tool's group. It is not a workspace member.
 
 ## JavaScript filters
@@ -2248,8 +2292,7 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 ## Not in v1
 
-- Tools that make or change type, images or symbol instances, that delete objects, or that follow the pointer with no
-  button held, a drawing surface a panel paints itself, and placed importer files that stay linked to their source
+- Tools that make or change type, images or symbol instances or that delete objects, a drawing surface a panel paints itself, and placed importer files that stay linked to their source
   file.
 - Writing files a person names, reading a folder they choose, and network access.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
