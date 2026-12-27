@@ -6191,7 +6191,10 @@ through `$`:
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint, fill rule,
   transparency (opacity, blend mode and opacity mask among it) and pixel alignment, as one does that
   `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A path with an opacity mask of its own keeps that mask
-  when the compound path has none. A pixel-aligned compound path snaps a path it takes to
+  when the compound path has none. Each path has a copy of the compound path's opacity mask. When the
+  copies of it that one command makes for the paths would hold more than 250,000 objects in all, the command is refused and
+  changes nothing, and the Layers panel turns Merge Selected and Collect in New Layer off; `object.compoundPath.release`
+  has the same limit. A pixel-aligned compound path snaps a path it takes to
   the pixel grid. `node.move` leaves the
   clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
   is released, and puts a row given index 0 there directly above the clipping path.
@@ -9218,7 +9221,10 @@ whose art holds one there, with `parent` or `replace` too, and places a linked d
 holds. A member moved out of the group (also by
 `object.arrange.sendToCurrentLayer`) drops its arranged areas. A group left with one member is replaced by that member, or
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
-state of its own. A group left with none is removed. Each of these happens in the move's undo step.
+state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over the limit
+under "Text Wrap around groups". When the outlines of such plain groups are too much work for the area type
+below them, the largest ones lose their text wrap, and the member replaces a group that has nothing else of its own. A
+group left with none is removed. Each of these happens in the move's undo step.
 
 Commands that would put other art in an Intertwine group, or in a group inside it, refuse the same objects with the same
 error, and leave the document and its undo history as they were:
@@ -24472,9 +24478,9 @@ of them. When the options differ, or one of the objects has none, the new object
 keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
 when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
 takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
-objects, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
+objects, the faces and edges of a Live Paint group, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
 copied out of it, or put in a new group or live object outside it, takes its options, unless the object already has
-options, which it keeps. Art drawn in a Live Paint group takes them too, and the group's faces and edges do not. The path on top in Make with Top Object, the boundary of a
+options, which it keeps, or was in a hidden live object or compound path inside it. Art drawn in a Live Paint group takes them too, and the group's faces and edges do not. The path on top in Make with Top Object, the boundary of a
 Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint group that takes more
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
@@ -24503,7 +24509,9 @@ Link to Symbol and Expand give the shown objects of the art that share options t
 when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
 does not count, so the result can have the options of the clipped objects when the clipping path has none or different
 ones, and Break Link to Symbol and Expand leave the clipping path its own. Make Compound Path looks in such groups too, and counts
-the clipping path like the other paths.
+the clipping path like the other paths. It drops the options of a hidden group and of the plain groups in it. The paths there
+count with their own options, those of a shown compound path or live object they are in, or those of a shown group around
+the hidden one.
 
 The image that Rasterize makes of several objects or of a group, and the path that Stencil Bridges makes, have options by
 the same rule as a Pathfinder result. With `clippingMask`, the clip group that Rasterize returns as `id` has them, and

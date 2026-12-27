@@ -2358,6 +2358,7 @@ fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: 
     let was_tracing = is_tracing(d);
     let live_paint = super::buildcmds::LivePaintMove::plan(d, &[pid], Some(parent), false)?;
     let left = super::intertwine::groups_of(d, &[pid]);
+    let before = (!left.is_empty()).then(|| d.clone());
     let id = n.id;
     d.keep_template_sources(&[pid], |d| {
         d.remove(pid)?;
@@ -2366,7 +2367,7 @@ fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: 
     if is_tracing(d) && !was_tracing {
         return Err(bad(C, "Only Image Trace can make a tracing: rename the group the path is in first"));
     }
-    super::intertwine::settle_members(d, &[], &left)?;
+    super::intertwine::settle_members(d, &[], &left, before.as_ref())?;
     live_paint.finish(d, sel, &[id])?;
     Ok(())
 }
