@@ -3784,7 +3784,7 @@ impl<'a> Writer<'a> {
         // own space, which a large canvas's scale leaves as it is.
         let in_tile = self.tile_level.is_some_and(|tile| tile == self.hidden || self.mask_level.is_some_and(|(hidden, _)| hidden == self.hidden))
             && !self.in_symbol
-            && self.texts.canvas_scale == 1.0
+            && self.canvas_scale == 1.0
             && !self.defining.last().is_some_and(|pattern| self.distorted_patterns.contains(pattern));
         let apart = in_mask || in_tile;
         // A tile's art may hold an object with the id of a wrap object on the layers. Drawn art, such as

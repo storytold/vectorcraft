@@ -15574,7 +15574,20 @@ fn type_the_reader_doesnt_make_in_a_patterns_tile_is_written_as_its_outlines() {
         vec![text_node(doc, t)]
     });
     let large = on_large_canvas(typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Large")]));
-    for (what, doc) in [("a thread", threaded), ("a painted frame", framed), ("pattern paint", patterned), ("a large canvas", large)] {
+    // The symbol's art, at its own size on a large canvas, is the first painted with the pattern.
+    let mut first_in_symbol = typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Large")]);
+    let art = words_rectangle(&mut first_in_symbol, Rect::new(0.0, 0.0, 20.0, 20.0));
+    first_in_symbol.symbols.push(Symbol { dynamic: false, name: "Patterned".into(), art: Arc::new(art) });
+    let one = instance(&mut first_in_symbol, "Patterned", Affine::translate((20.0, 20.0)));
+    put(&mut first_in_symbol, one);
+    let cases = [
+        ("a thread", threaded),
+        ("a painted frame", framed),
+        ("pattern paint", patterned),
+        ("a large canvas", large),
+        ("a symbol of a large canvas", on_large_canvas(first_in_symbol)),
+    ];
+    for (what, doc) in cases {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
         assert_eq!(program(&doc).matches("/AI11Text :").count(), 0, "{what}");
@@ -25827,7 +25840,8 @@ fn mask_art_in_definitions_keeps_its_appearance_on_both_canvases() {
         ),
         (
             "an applied Pathfinder group",
-            |doc| squares_with(doc, 0.0, vec![fx("pathfinder.trim", serde_json::json!({"precision": 1.0})), drop_shadow()]),
+            // Under the Mixing Rate the reader reads.
+            |doc| squares_with(doc, 0.0, vec![fx("pathfinder.softMix", serde_json::json!({"mixingRate": 0.5})), drop_shadow()]),
             Appearance { effects: vec![drop_shadow()], ..Appearance::default() },
         ),
     ];
