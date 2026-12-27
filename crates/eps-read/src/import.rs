@@ -110,6 +110,7 @@ pub use ai::ART_STYLE_PARSES;
 pub use ai::ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_TYPE_DRAWN;
+pub use ai::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::MAX_COPY_CHECKS;
 pub use ai::blend_lays_turned;
@@ -117,6 +118,7 @@ pub use ai::blend_lays_turned;
 pub use ai::blend_work;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::objects_read;
+pub(crate) use ai::principal_axes;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::with_type_paint_limit;
 pub use ai::{

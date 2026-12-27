@@ -73,9 +73,11 @@ pub use image_look::image_draws_as;
 pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
 pub(crate) use obj::SWATCH_NAMES_SHORTENED;
 pub use obj::{NameEncoding, Names, short_swatch_name};
+pub(crate) use paint::principal_axes;
 pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
+pub use read::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
 #[cfg(test)]

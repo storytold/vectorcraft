@@ -162,7 +162,7 @@ const DEEP_DISTORTED: &str =
 const OMITTED_SYMBOL: &str = "a symbol instance is left out because its sliced art exceeds the object limit";
 const DEEP_ART: &str = "art more than 8 deep in symbols and live objects is left out";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
-const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out";
+const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients and patterns among them, are left out of the graph's records, where the drawn art keeps those it shows";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";

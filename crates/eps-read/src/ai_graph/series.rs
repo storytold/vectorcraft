@@ -1,7 +1,9 @@
 //! The fill and stroke a live graph keeps for a series, as its records give them (version 7 specification,
 //! appendix A.3): a customization names the series (`Gl`) and the part of it (`Gx`: 2 all of it with its
 //! legend, 6 its marks and its legend's mark), and says that it sets a paint style (`1 Gp`), which the paint
-//! operators and `Gf` give. A series in the paint the graph draws it in by default has none.
+//! operators and `Gf` give. A series in the paint the graph draws it in by default has none, and neither has one with a
+//! gradient, as a paint style is black or white, a process or custom color or a pattern (`Gf`'s styles 0 to 3), or in the
+//! Windows version 4.0 alone a blend (4).
 
 use std::fmt::Write;
 
@@ -11,7 +13,8 @@ use vectorcraft_doc::{
     default_series_color,
 };
 
-use super::{Records, columns_per_series, default_fill, draws_design, draws_lines, ink_style};
+use super::inks::writes_pattern;
+use super::{EditingForm, Records, columns_per_series, default_fill, draws_design, draws_lines, ink_style};
 use crate::ai_ops::{dash_fits, line_style};
 
 /// Most customizations one graph applies.
@@ -43,14 +46,14 @@ pub(super) struct SeriesLook {
 }
 
 /// The series paint customizations and whether they leave out any series paint.
-/// A series drawn by default or with a graph design needs no paint customization.
-pub(super) fn looks(g: &GraphSpec, series: usize, mode: ColorMode) -> (Vec<SeriesLook>, bool) {
+/// A series drawn by default or with a graph design needs no paint customization. `form` as in [`super::records`].
+pub(super) fn looks(g: &GraphSpec, series: usize, mode: ColorMode, form: Option<&EditingForm>) -> (Vec<SeriesLook>, bool) {
     let mut left_out = false;
-    let looks = (0..series).filter_map(|s| series_look(g, s, mode, &mut left_out)).collect();
+    let looks = (0..series).filter_map(|s| series_look(g, s, mode, form, &mut left_out)).collect();
     (looks, left_out)
 }
 
-fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, left_out: &mut bool) -> Option<SeriesLook> {
+fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, form: Option<&EditingForm>, left_out: &mut bool) -> Option<SeriesLook> {
     let slot = g.series_paints.get(s)?;
     (!draws_design(g, s)).then_some(())?;
     let kind = g.series_kind(s);
@@ -69,7 +72,8 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, left_out: &mut bool) ->
     let held = |p: &Paint| match p {
         Paint::None => true,
         Paint::Solid { swatch, .. } => swatch.as_ref().is_none_or(|name| name.len() <= MAX_SWATCH_NAME),
-        Paint::Gradient(_) | Paint::Pattern { .. } => false,
+        Paint::Pattern { .. } => writes_pattern(p, form),
+        Paint::Gradient(_) => false,
     };
     if !slot.fill.iter().chain(&slot.stroke).all(held) {
         *left_out = true;
@@ -322,6 +326,27 @@ mod tests {
             let styles = customizations("filled lines with a widthless stroke", &doc);
             assert!(styles.starts_with(&format!("%_0 Gl\n{band}")));
             assert!(styles.ends_with("%_0 1 0 Xa\n%_0 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n%_GT\n"));
+        }
+    }
+
+    /// A pattern the file defines is a series' paint style, 2 in `Gf`, on its fill and on its stroke. Another one, and
+    /// any in the form without patterns, is left out.
+    #[test]
+    fn a_pattern_the_file_defines_is_a_series_paint_style() {
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: craft_geom::Affine::IDENTITY };
+        let paint = SeriesPaint { fill: Some(pattern("Dots")), stroke: Some(pattern("Dots")), stroke_width: Some(2.0), ..SeriesPaint::default() };
+        let doc = painted_in_records(spec(GraphKind::Column), vec![paint]);
+        let art = &doc.layers[0].children().expect("a layer")[0];
+        let with = |patterns: Vec<Paint>| EditingForm { patterns, ..EditingForm::default() };
+        for (form, written) in [(Some(with(vec![pattern("Dots")])), true), (Some(with(vec![pattern("Lines")])), false), (None, false)] {
+            let mut r = records(art, craft_geom::Affine::IDENTITY, false, &mut Designs::new(&doc), form.as_ref()).expect("graph records");
+            assert_eq!(r.paint_left_out, !written, "{form:?}");
+            r.paint_series(|p, stroke| {
+                assert_eq!(p, &pattern("Dots"));
+                format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] {}\n", if stroke { 'P' } else { 'p' })
+            });
+            let style = "%_(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n%_0 O\n%_(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n%_0 R\n";
+            assert_eq!((r.head.contains(style), r.head.contains("%_1 1 2 2 0 Gf\n")), (written, written), "{form:?}: {}", r.head);
         }
     }
 
