@@ -3177,13 +3177,14 @@ warning says so. `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
-Each reason an `<image>` is left out gives one of the `warnings`: a damaged data URL or one of a type that isn't read, a
-TIFF with more pixels than may be decoded, an SVG image that can't be read or has no size, and a file linked from an
-embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP (a BMP, say), and an image its
-orientation turns is converted, and left out when its pixels can't be read (a linked one becomes a placeholder). Any
-other raster image whose pixels can't be read is kept, with a warning, but for one with more pixels than may be
-decoded, which is kept without one and does not count toward the limit below. One
-with `visibility="hidden"` gives that warning too and is not imported. Import checks a limited amount of pixels of these
+Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
+one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
+size, and a file linked from an embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP
+(a BMP, say), and an image its orientation turns is converted, and left out when its pixels can't be read
+(a linked one becomes a placeholder). So is a raster image whose size can't be read. Any other raster image whose pixels
+can't be read is kept, with a warning, but for one with more pixels than may be decoded, which is kept without one and
+does not count toward the limit below. An image with `visibility="hidden"` is not imported, without a warning when it can
+be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
 other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
 others give no warning.
 A color import can't read
