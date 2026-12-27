@@ -2786,6 +2786,17 @@ fn joins_resources(d: &Document, n: &Node) -> bool {
     solids && effects::shows_placed_document(&d.symbol_boxes(), n)
 }
 
+/// The art of symbol instance `n` when it has a color adjustment: the instance's fill tints its art
+/// before the adjustment, as the canvas draws it.
+fn adjusted_symbol_art(d: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    if !effects::has_adjustment(n) {
+        return None;
+    }
+    let symbol = d.symbols.iter().find(|s| s.name == *symbol)?;
+    Some(vectorcraft_render::instance_art(&symbol.art, n))
+}
+
 /// Expand an ordinary node after separating any expandable type-path appearance.
 fn expanded_art(
     d: &mut Document,
@@ -2803,13 +2814,7 @@ fn expanded_art(
     let mut changed = false;
     // Is `n` in `out` yet?
     let mut listed_n = false;
-    // A symbol instance's fill tints its art before the adjustment, as the canvas draws it.
-    let symbol_art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } if effects::has_adjustment(&n) => {
-            d.symbols.iter().find(|s| s.name == *symbol).map(|s| vectorcraft_render::instance_art(&s.art, &n))
-        }
-        _ => None,
-    };
+    let symbol_art = adjusted_symbol_art(d, &n);
     // If expansion leaves `n` as it is, discard the images made for it and its pieces.
     let images_before = (effects::has_adjustment(&n)
         || !rasterfx::raster_fx(&n).is_empty()

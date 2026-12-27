@@ -3430,14 +3430,12 @@ impl Writer<'_> {
             return true;
         }
         let hidden_live = |n: &Node| matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. });
-        if (self.hidden > 0 && holds(orig, hidden_live)) || (self.in_symbol && holds(orig, is_instance)) {
-            return false;
-        }
+        let held = !(self.hidden > 0 && holds(orig, hidden_live)) && !(self.in_symbol && holds(orig, is_instance));
         #[cfg(test)]
-        if !self.in_graph || self.hidden > 0 {
+        if held && (!self.in_graph || self.hidden > 0) {
             GROUP_STYLES_TRIED.set(GROUP_STYLES_TRIED.get() + 1);
         }
-        true
+        held
     }
 
     /// Write the definitions that the opacity masks of `orig` and those in its brushes' art ask for: they

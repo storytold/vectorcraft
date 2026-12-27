@@ -280,6 +280,10 @@ pub(super) fn names_same_parts(live: &Node, art: &Node, overrides: &[SymbolOverr
     })
 }
 
+/// Paths of changes to a symbol's art that name another place in its definition, each with the index of
+/// its change.
+type MovedPaths = Vec<(usize, Vec<u32>)>;
+
 /// The paths of the changes `overrides` to `art` that name another place once a clipping path is
 /// written first, each with the index of its change, or `None` when the targets of the changes don't
 /// remain safe after import. `held`: symbol space → the art as its definition holds it
@@ -292,7 +296,7 @@ fn changes_kept(
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     held: Affine,
     version: AiVersion,
-) -> Option<Vec<(usize, Vec<u32>)>> {
+) -> Option<MovedPaths> {
     let mut moved = vec![];
     for (at, o) in overrides.iter().enumerate() {
         let (n, path) = kept_part(art, &o.path, !o.is_empty(), omissions, version)?;
@@ -565,7 +569,7 @@ impl Writer<'_> {
     /// ([`Self::unbaked_art`]), whose parts the changes `overrides` name, with what [`changes_kept`]
     /// gives for them there. `None` when they aren't kept, or change parts that baking made other art
     /// of ([`names_same_parts`]).
-    fn changes_moved(&mut self, sym: &Symbol, overrides: &[SymbolOverride], to_held: Affine) -> Option<(Arc<Node>, Vec<(usize, Vec<u32>)>)> {
+    fn changes_moved(&mut self, sym: &Symbol, overrides: &[SymbolOverride], to_held: Affine) -> Option<(Arc<Node>, MovedPaths)> {
         let (art, _) = self.unbaked_art(&sym.name, &sym.art);
         let live = self.live.symbols.iter().find(|s| s.name == sym.name);
         if live.is_some_and(|live| !names_same_parts(&live.art, &art, overrides)) {

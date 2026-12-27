@@ -2596,7 +2596,7 @@ impl<'p> Builder<'p> {
         if opacities.is_empty() || self.warnings.iter().any(|w| w == SPAN_STROKES_OVER_FILLS) {
             return;
         }
-        if strokes_cover_later_glyphs(glyphs, opacity, &opacities, in_group, &mut self.overlap_work_left) != Some(false) {
+        if strokes_cover_later_glyphs(glyphs, opacity, opacities, in_group, &mut self.overlap_work_left) != Some(false) {
             self.warn(SPAN_STROKES_OVER_FILLS);
         }
     }

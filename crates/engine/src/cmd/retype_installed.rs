@@ -1203,7 +1203,7 @@ impl RetypeSearch {
         let (keys, near, index, parts) = match (pieces, &self.work) {
             // Near matches of the outlines share the index's comparisons with the letters traced.
             (Some((pieces, at)), Some(Work { images: true, .. })) if tolerance > 0.0 => {
-                let (pieces, others) = super::inks::split(pieces.to_vec());
+                let (pieces, others) = super::inks::split(Vec::from(pieces));
                 let super::Lookup { groups, wanted, near, .. } = super::Lookup::new(&pieces, tolerance, at);
                 let index = build(&wanted, &near);
                 let (found, _) = super::match_pieces(&pieces, &groups, &[&index], tolerance, at, None, !others.is_empty());

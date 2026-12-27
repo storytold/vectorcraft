@@ -412,12 +412,7 @@ fn import_after(
         found: HashMap::new(),
     };
     im.doc.svg_scripts = found.scripts;
-    if im.files.nested_text() {
-        im.warn("text inside an SVG image isn't imported".into());
-    }
-    for note in im.files.left_out().into_iter().chain(im.files.unread_colors(unread)) {
-        im.warn(note);
-    }
+    im.note_files(unread);
 
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
