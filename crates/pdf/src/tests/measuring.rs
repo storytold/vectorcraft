@@ -77,7 +77,7 @@ fn an_object_in_nested_groups_is_measured_once() {
     assert_eq!(measures(&d), 3);
 }
 
-/// A group in PDF layers, where a layer's box is not used, is measured once as well.
+/// A group in PDF layers, where the layer's box is the box of its form, is measured once as well.
 #[test]
 fn an_object_in_a_pdf_layer_is_measured_once() {
     let mut d = doc(200.0, 200.0);

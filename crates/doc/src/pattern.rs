@@ -900,7 +900,7 @@ impl StandInSearch<'_> {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
             NodeKind::Group { .. } if n.is_compound_shape() => None,
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                let (path, clipped) = children.split_first()?;
+                let (path, mut clipped) = crate::split_clipping_path(children)?;
                 let paint = path.clip_paint_on(self.plate);
                 if let Some(found) = paint.background.and_then(|b| self.object(&b, clip)) {
                     return Some(found);
@@ -918,7 +918,7 @@ impl StandInSearch<'_> {
                     (b, c) => b.or(c),
                 };
                 if area.is_none_or(|a| !a.is_zero_area())
-                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.iter().find_map(|c| self.object(c, area)))
+                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.find_map(|c| self.object(c, area)))
                 {
                     return Some(found);
                 }
