@@ -1,0 +1,1 @@
+Horizontal Character Rotation centers each turned cluster in a cell sized to its projected width. Tracking, manual kerning, and Insert Aki add space outside the cell. SVG text positions turned characters at their drawn pens and preserves pen positions when importing rotation lists.

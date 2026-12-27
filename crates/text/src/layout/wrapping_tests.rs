@@ -30,6 +30,8 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
+            turn: None,
+            flat_turn_center: None,
             ascent: 8.0,
             descent: 2.0,
             leading: 0.0,
@@ -145,6 +147,7 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             glyph.bshift = 4.0;
             glyph.kern_shift = 3.0;
             glyph.rotation = rotation;
+            glyph.turn = (rotation != 0.0).then_some(crate::shape::Turn { cell: 15.0, own: 10.0, up: 6.0, width: 30.0 });
             glyph.lead = lead;
             let mut cx = Ctx {
                 on_path: angle != 0.0,
@@ -172,11 +175,13 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             assert!(!trimmed.outline.elements().is_empty(), "fixture has drawn geometry");
             let shift = trimmed.xf * Point::ZERO - plain.xf * Point::ZERO;
             assert!((shift - expected).hypot() < 1e-9, "line {angle}, character {rotation}: {shift:?} versus {expected:?}");
-            let pivot_shift = trimmed.xf * trimmed.pivot - plain.xf * plain.pivot;
-            assert!((pivot_shift - expected).hypot() < 1e-9, "composition moves the turning point along the line: {pivot_shift:?}");
+            let center_shift = trimmed.xf * trimmed.turn_center - plain.xf * plain.turn_center;
+            assert!((center_shift - expected).hypot() < 1e-9, "composition moves the turning center along the line: {center_shift:?}");
             let unrotated = draw(0.0, 5.0);
             let actual = (trimmed.xf * trimmed.unturned).as_coeffs();
-            assert!(actual.iter().zip(unrotated.xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "removing rotation keeps composition placement");
+            let center = if rotation == 0.0 { 0.0 } else { 5.0 };
+            let centered = Affine::translate(Vec2::new(angle.cos(), angle.sin()) * center) * unrotated.xf;
+            assert!(actual.iter().zip(centered.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "removing rotation keeps composition placement");
         }
     }
 }

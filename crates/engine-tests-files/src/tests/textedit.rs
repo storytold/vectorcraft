@@ -1188,6 +1188,26 @@ fn touch_type_moves_a_right_to_left_character_along_its_line_and_up() {
 }
 
 #[test]
+fn touch_type_rotation_moves_the_next_character_by_the_advance_change() {
+    let mut s = session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 100, "y": 100, "text": "HHH", "size": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "kerning": 0})).unwrap();
+    let t = obj(&s, id);
+    let flat = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let before = glyph_pens(&s, id);
+    s.execute("text.touchType", &json!({"id": id.0, "start": 1, "rotation": 90})).unwrap();
+    let after = glyph_pens(&s, id);
+    let grown = t.runs[0].style.size - flat.glyphs[1].advance;
+    assert!(grown > 0.1);
+    assert!(near(moved_by(&before, &after, 0), (0.0, 0.0)));
+    assert!(near(moved_by(&before, &after, 2), (grown, 0.0)));
+    s.execute("text.touchType", &json!({"id": id.0, "start": 1, "dx": 5, "dy": 3})).unwrap();
+    let moved = glyph_pens(&s, id);
+    assert!(near(moved_by(&after, &moved, 1), (5.0, -3.0)));
+    assert!(near(moved_by(&after, &moved, 2), (0.0, 0.0)));
+}
+
+#[test]
 fn touch_type_scales_and_rotates_one_character() {
     let mut s = session();
     let id = NodeId(s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Type", "size": 40})).unwrap()["id"].as_u64().unwrap());
@@ -3553,7 +3573,7 @@ fn touch_type_rtl_move_keeps_neighbors_and_undo_restores_the_original() {
 }
 
 #[test]
-fn touch_type_rtl_move_keeps_rotated_font_placement() {
+fn touch_type_rtl_moves_a_turned_character_without_pair_placement() {
     use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
     vectorcraft_text::FontDb::global().add_font(pair_kerning_font().unwrap());
     let mut s = session();
@@ -3569,7 +3589,7 @@ fn touch_type_rtl_move_keeps_rotated_font_placement() {
     let original = obj(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &original);
     let glyph = lay.glyphs.iter().find(|g| g.byte == 4).unwrap();
-    assert!(glyph.rtl && glyph.width_start.abs() > 0.1, "fixture needs RTL font x-placement");
+    assert!(glyph.rtl && (glyph.xf * glyph.pivot).distance(glyph.xf * Point::ZERO) < 1e-6, "the rotated pair has no font offset");
     let before = glyph_pens(&s, id);
     s.execute("text.touchType", &json!({"id": id.0, "start": 4, "dx": 5, "dy": 3})).unwrap();
     let after = glyph_pens(&s, id);

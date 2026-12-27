@@ -274,6 +274,31 @@ fn single_word_full_justify_keeps_combining_mark_with_base() {
     assert!((z.origin.x + at(&natural, 4).advance - 300.0).abs() < 1e-6, "{:?}", z.origin);
 }
 
+#[test]
+fn glyph_scaling_keeps_a_turned_base_and_mark_together() {
+    let rotate = |mut t: TextObject| {
+        t.runs[0].style.rotation = 30.0;
+        edit::style_range(&mut t.runs, 1, 4, |st| {
+            st.aki_left = 150.0;
+            st.aki_right = 200.0;
+        });
+        t
+    };
+    let natural = layout(db(), &rotate(point(MARKED, JustificationOptions::default())));
+    let width = natural.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    for glyph_scaling in [[100.0, 110.0, 110.0], [100.0, 100.0, 120.0]] {
+        let options = JustificationOptions { glyph_scaling, word_spacing: [100.0; 3], letter_spacing: [0.0; 3], ..JustificationOptions::default() };
+        let scaled = layout(db(), &rotate(area(MARKED, width * 1.11, Justify::JustifyAll, options)));
+        let cluster: Vec<_> = scaled.glyphs.iter().filter(|g| g.byte == 1).collect();
+        assert_eq!(cluster.len(), 2);
+        let (base, mark) = (cluster[0], cluster[1]);
+        assert!(mark.advance > 0.0 && mark.width == 0.0, "the mark carries Insert Aki");
+        assert!(base.scale > 1.0);
+        assert!((mark.scale - base.scale).abs() < 1e-6);
+        assert!((base.xf * base.turn_center).distance(mark.xf * mark.turn_center) < 1e-6);
+    }
+}
+
 /// Desired Letter Spacing on a ragged line, and the letter spacing range of a justified one, go
 /// after each cluster, not between a letter and its mark.
 #[test]

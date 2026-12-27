@@ -768,13 +768,10 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             PathAlign::Center => h.center * em,
         }
     };
-    let mut x = 0.0;
-    for (g, &step) in sg.iter().zip(&steps).take(fit) {
-        let rise = rise_of(g);
-        let s = s0 + x;
+    let frame = |s: f64, step: f64, advance: f64, rise: f64| {
         let (p, dir) = ap.at(s + step * 0.5);
         let angle = dir.y.atan2(dir.x);
-        let half = Affine::translate((-g.adv * 0.5, rise));
+        let half = Affine::translate((-advance * 0.5, rise));
         // Glyph space: x along the advance, y down from the baseline; `pre` maps it onto the path.
         let pre = match t.path_effect {
             PathEffect::Rainbow => Affine::translate(p.to_vec2()) * Affine::rotate(angle) * half,
@@ -802,8 +799,35 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
                 Affine::translate(p.to_vec2()) * Affine::new([dir.x, dir.y, -up.x, -up.y, 0.0, 0.0]) * half
             }
         };
-        // The caret's baseline moves with the type.
-        let origin = p - dir * (g.adv * 0.5) + Vec2::new(-dir.y, dir.x) * rise;
+        let origin = p - dir * (advance * 0.5) + Vec2::new(-dir.y, dir.x) * rise;
+        (pre, origin, dir, angle)
+    };
+    let mut x = 0.0;
+    // A turned cluster shares one path frame.
+    let mut shared = None;
+    for (i, (g, &step)) in sg.iter().zip(&steps).take(fit).enumerate() {
+        let rise = rise_of(g);
+        let s = s0 + x;
+        let (pre, origin, angle, middle) = match shared {
+            Some((end, pre, origin, dir, angle, middle, pen)) if i < end => {
+                shared = Some((end, pre, origin, dir, angle, middle, pen + g.adv));
+                (pre * Affine::translate((pen, 0.0)), origin + dir * pen, angle, middle)
+            }
+            _ => {
+                let count = if g.turn.is_some() {
+                    1 + sg.iter().take(fit).skip(i + 1).take_while(|h| h.byte == g.byte && h.turn.is_some()).count()
+                } else {
+                    1
+                };
+                let end = (i + count).min(steps.len());
+                let advance = sg[i..end].iter().map(|h| h.adv).sum();
+                let step = steps[i..end].iter().sum();
+                let (pre, origin, dir, angle) = frame(s, step, advance, rise);
+                let middle = s + step * 0.5;
+                shared = (count > 1).then_some((end, pre, origin, dir, angle, middle, g.adv));
+                (pre, origin, angle, middle)
+            }
+        };
         // A list marker's glyphs (the only glyphs here with no length) are in a row at the byte of
         // their paragraph's start.
         if g.len == 0 {
@@ -824,13 +848,13 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         let at = cx.out.glyphs.len();
         cx.emit(g, pre, origin, angle, g.adv, 0);
         record_scale(cx, g, &scales);
-        let hidden = hide_before_open_path(cx, &ap, lead, at, s + step * 0.5, rise);
+        let hidden = hide_before_open_path(cx, &ap, lead, at, middle, rise);
         if !hidden && let Some(mark) = repeat.take_if(|&mut (byte, _)| g.len > 0 && g.byte == byte) {
             cx.out.repeat_marks.push(mark);
         }
         // A glyph of a script whose letters join is bent along a curved path (Rainbow), so its
         // joining strokes meet its neighbours' instead of standing off the curve.
-        if !hidden && t.path_effect == PathEffect::Rainbow && g.cursive && !cx.vertical && g.inline.is_none() {
+        if !hidden && t.path_effect == PathEffect::Rainbow && g.cursive && !cx.vertical && g.inline.is_none() && g.turn.is_none() {
             let bend = GlyphBend { s, step, advance: g.adv, rise };
             if let Some(last) = cx.out.glyphs.last_mut()
                 && last.image.is_none()

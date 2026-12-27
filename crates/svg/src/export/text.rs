@@ -226,6 +226,25 @@ impl Writer<'_> {
         if unwritable_hyphen {
             self.warn("type with a hyphen without a printable character is exported as outlines");
         }
+        let turned_cluster = !t.vertical && t.runs.iter().any(|r| r.style.rotation != 0.0) && {
+            let plain = t.plain_text();
+            lay.glyphs.iter().enumerate().any(|(i, g)| {
+                g.len > 0
+                    && t.runs.get(g.run).is_some_and(|r| {
+                        r.style.rotation != 0.0
+                            && (plain.get(g.byte..g.byte + g.len).is_some_and(|src| shown_text(src, &r.style).chars().count() > 1)
+                                || lay.glyphs.get(i + 1).is_some_and(|h| h.len > 0 && h.byte == g.byte))
+                    })
+            })
+        };
+        let turned_decoration = !lay.vertical
+            && !lay.on_path
+            && t.runs.iter().any(|r| !r.text.is_empty() && r.style.rotation != 0.0 && (r.style.underline || r.style.strikethrough));
+        if turned_decoration && !self.opts.outline_text {
+            self.warn("type with rotated characters and text decorations is exported as outlines to preserve straight bars");
+        } else if turned_cluster && !self.opts.outline_text {
+            self.warn("type with rotated clusters is exported as outlines to preserve glyph placement");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
@@ -234,7 +253,9 @@ impl Writer<'_> {
             || contour_text
             || unwritable
             || retained_boundaries
-            || unwritable_hyphen;
+            || unwritable_hyphen
+            || turned_cluster
+            || turned_decoration;
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -877,13 +898,14 @@ impl Writer<'_> {
             // A reader takes a position or a `dy` with a character: a segment without one can't carry
             // them, and the next segment with one takes the position.
             if !text.is_empty() {
-                if place {
+                if place || seg.turn_dy.is_some() {
                     let (x, y) = if base.anchored { start } else { (seg.x, seg.y) };
                     attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
                     (placed_y, shift) = (y, 0.0);
                     place = false;
                 }
-                attrs.push_str(&self.shift_dy(&mut shift, st.baseline_shift + (placed_y - seg.y)));
+                let rise = seg.turn_dy.map_or(st.baseline_shift, |dy| -dy);
+                attrs.push_str(&self.shift_dy(&mut shift, rise + (placed_y - seg.y)));
             }
             // After a tab, an inline graphic or a justified word space, and before a character that a
             // reader would draw elsewhere, the next segment is placed.
@@ -1400,6 +1422,8 @@ struct Segment {
     /// The next segment needs its own position (after a tab, a word space of a justified line, or
     /// the next segment starts with a character the layout draws elsewhere than a reader would).
     brk: bool,
+    /// The turned pen's offset from the baseline, including baseline shift.
+    turn_dy: Option<f64>,
     /// Glyph Scaling of the segment's one glyph (Justification…), which a reader stretches it to
     /// (`textLength`); 1 for other segments.
     scale: f64,
@@ -1509,7 +1533,10 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Each cluster's advance and drawing offset as a reader gives them, by its byte offset.
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
-        let spaced = !fewer && !t.layout_justification(style).desired_is_default();
+        let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+        let scaled_turns =
+            fewer && glyphs.iter().any(|g| g.scale != 1.0) && glyphs.iter().any(|g| t.runs.get(g.run).is_some_and(|r| r.style.rotation != 0.0));
+        let spaced = scaled_turns || (!fewer && !t.layout_justification(style).desired_is_default());
         let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
         let reader = if aki || split_words || spaced || (!fewer && mojikumi) {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
@@ -1527,7 +1554,6 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             lay.marker_text(i)
                 .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
         };
-        let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
         // Spaces where the line wrapped (it doesn't end its paragraph) don't belong to the line.
         if plain.get(line.end..).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('\n')) {
             while let Some((_, rest)) =
@@ -1562,7 +1588,14 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             // A glyph that stands for no character (a list marker before the paragraph's first
             // character) starts no cluster.
             cluster = (g.len > 0).then_some(g.byte);
-            let (advance, x) = match set {
+            let turned = g.len > 0
+                && run.style.rotation != 0.0
+                && !lay.vertical
+                && source(line.glyph_start + k, g)
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_control() && c != '\u{2028}' && !vectorcraft_text::is_format_control(c));
+            let (mut advance, mut x) = match set {
                 Some(&(advance, offset)) => {
                     // A glyph the layout draws before its pen (Mojikumi) starts that much earlier.
                     let x = g.xf.translation().x - offset;
@@ -1587,10 +1620,23 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let piece = shown_text(&src, &run.style);
             // The character a repeat mark is drawn as takes the mark's width on the canvas, which a
             // reader does not know: the text after it is placed anew.
-            let brk = piece == "\t" || (split_words && !piece.is_empty() && piece.chars().all(char::is_whitespace)) || repeat.is_some();
+            let brk = turned || piece == "\t" || (split_words && !piece.is_empty() && piece.chars().all(char::is_whitespace)) || repeat.is_some();
             // A glyph Glyph Scaling widens or narrows is a segment of its own, stretched to its width.
-            let scale = if reader.is_some() && (g.scale - 1.0).abs() > 1e-9 && g.scale.is_finite() { g.scale } else { 1.0 };
-            let fresh = std::mem::take(&mut after_inline) || scale != 1.0 || segs.last().is_some_and(|last| last.scale != 1.0);
+            let scale = if (turned || reader.is_some()) && (g.scale - 1.0).abs() > 1e-9 && g.scale.is_finite() { g.scale } else { 1.0 };
+            let turn_dy = if turned {
+                let at = g.xf * g.pivot;
+                x = at.x;
+                if (uneven_scale(&run.style) || scale != 1.0)
+                    && let Some(&(width, _)) = unkerned.get_or_insert_with(|| reader_advances(t, lay, false)).get(&g.byte)
+                {
+                    advance = width;
+                }
+                Some(at.y - g.origin.y)
+            } else {
+                None
+            };
+            let y = g.origin.y;
+            let fresh = std::mem::take(&mut after_inline) || turned || scale != 1.0 || segs.last().is_some_and(|last| last.scale != 1.0);
             // The layout draws the character elsewhere than a reader continuing the line would.
             let moved = reader.is_some()
                 && segs.last().is_some_and(|last| (x - pen).abs() > PLACE_TOLERANCE || (g.origin.y - last.y).abs() > PLACE_TOLERANCE);
@@ -1614,14 +1660,14 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                 }
                 last => {
                     if let Some(last) = last {
-                        last.brk |= moved || last.marker != marker;
+                        last.brk |= turned || moved || last.marker != marker;
                         end_segment(last, tail, t, lay, &mut unkerned);
                     }
                     let lines = drawn_by.get(k).copied();
-                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker, lines });
+                    segs.push(Segment { run: g.run, x, y, text: piece, advance, brk, turn_dy, scale, repeat_widen: widen, marker, lines });
                 }
             }
-            tail = set.map(|_| (g.byte, advance));
+            tail = set.filter(|_| !turned).map(|_| (g.byte, advance));
         }
         if let Some(last) = segs.last_mut() {
             end_segment(last, tail, t, lay, &mut unkerned);
@@ -1679,6 +1725,7 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         // A reader spaces words and letters as the font does.
         p.justification = vectorcraft_doc::JustificationOptions::default();
     }
+    let turned = !lay.vertical && set.runs.iter().any(|r| r.style.rotation != 0.0);
     for r in &mut set.runs {
         if !kerning {
             r.style.kerning.get_or_insert(0.0);
@@ -1691,12 +1738,16 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         r.style.tsume = 0.0;
     }
     let relaid;
-    let glyphs = if set == *t {
+    let glyphs = if !turned && set == *t {
         &lay.glyphs
     } else {
         #[cfg(test)]
         READER_LAYOUTS.with(|n| n.set(n.get() + 1));
-        relaid = vectorcraft_text::layout(FontDb::global(), &set);
+        let options = vectorcraft_text::LayoutOptions {
+            features: vectorcraft_text::OtFeatures { pen_rotation: true, ..Default::default() },
+            ..Default::default()
+        };
+        relaid = vectorcraft_text::layout_with(FontDb::global(), &set, &options);
         &relaid.glyphs
     };
     let mut out: HashMap<usize, (f64, f64)> = HashMap::new();
@@ -1943,7 +1994,7 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
             let text = run.iter().map(|c| c.2.as_str()).collect();
             let run = run.first()?.1;
             let lines = line.drawn_by.get(&run).copied().flatten();
-            Some(Segment { run, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false, lines })
+            Some(Segment { run, x, y: line.y, text, advance: 0.0, brk: false, turn_dy: None, scale: 1.0, repeat_widen: 0.0, marker: false, lines })
         })
         .collect();
     BidiLine { segs, at: (x, line.y), anchor }

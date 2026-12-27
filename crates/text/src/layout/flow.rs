@@ -1734,6 +1734,9 @@ fn emit_line_glyph(
         if let Some(out) = cx.out.glyphs.last_mut() {
             out.scale = scale;
             out.width_start += own_shift;
+            if glyph.turn.is_some() {
+                out.width_start += transform.translation().x - origin.x;
+            }
         }
         return;
     };
@@ -1877,6 +1880,13 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     // character it repeats when it is a repeat mark.
     let first = index.max(paragraph.marker);
     let repeat = line_start_repeat(cx, paragraph, first, position.end);
+    let can_scale = |j: usize| j < body && !is_tab_fixed(&justification.fixed, index, j);
+    let flex_at = |j: usize| {
+        let custom = justification.custom_gaps.get(j - index).copied().flatten();
+        let flex = flow_line_flex(j, &paragraph.flex, &line.held, &line.hung, custom.is_some());
+        (custom, flex)
+    };
+    let mut turned_scale = None;
     for (order_index, &offset) in order.iter().enumerate() {
         let glyph_index = index + offset;
         let Some(glyph) = sg.get(glyph_index) else { continue };
@@ -1889,9 +1899,8 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let mut leader = "";
         if glyph.ch == '\t' && order_index >= leading {
             (advance, leader) = tab_glyph(paragraph, line, justification, (glyph_index, order_index), x, (tab_origin, tab_shift), advance);
-        } else if glyph_index < body && !is_tab_fixed(&justification.fixed, index, glyph_index) {
-            let custom = justification.custom_gaps.get(glyph_index - index).copied().flatten();
-            let flex = flow_line_flex(glyph_index, &paragraph.flex, &line.held, &line.hung, custom.is_some());
+        } else if can_scale(glyph_index) {
+            let (custom, flex) = flex_at(glyph_index);
             if let Some(spacing) = custom {
                 advance += spacing + justification.fit.glyph(&flex);
                 scale = justification.fit.glyph_scale(&flex);
@@ -1902,6 +1911,28 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
                 scale = justification.fit.glyph_scale(&flex);
                 advance += justified_flow_gap(paragraph, line, justification, glyph, glyph_index, cx.vertical);
             }
+        }
+        // A mark takes its base's fitted scale even when it carries spacing.
+        let mut base_center = None;
+        if glyph.turn.is_some_and(|turn| turn.width == 0.0) && !is_word_space(glyph) {
+            let cluster = (glyph.byte, glyph.len);
+            scale = match turned_scale {
+                Some((key, factor, center)) if key == cluster => {
+                    base_center = center;
+                    factor
+                }
+                _ => {
+                    let factor = order[order_index + 1..]
+                        .iter()
+                        .map(|&offset| index + offset)
+                        .take_while(|&j| sg.get(j).is_some_and(|g| (g.byte, g.len) == cluster))
+                        .find(|&j| sg.get(j).and_then(|g| g.turn).is_some_and(|t| t.width != 0.0))
+                        .filter(|&j| can_scale(j))
+                        .map_or(1.0, |j| justification.fit.glyph_scale(&flex_at(j).1));
+                    turned_scale = Some((cluster, factor, None));
+                    factor
+                }
+            };
         }
         // The kashida before a cluster in the text is drawn at the cluster's right, between
         // it and the letter before it, and the cluster's last glyph advances over it: the
@@ -1915,13 +1946,33 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
             .map(|item| item.1);
         advance += kashida.unwrap_or(0.0);
         let y = line.position.baseline - align_shift(glyph, cx.style_at(glyph.byte).char_align, line_em, cx.vertical);
-        // A glyph scaled to fill the line keeps its Insert Aki before it at its width.
-        let aki = if scale != 1.0 && glyph.aki_shift.is_finite() { glyph.aki_shift * (1.0 - scale) } else { 0.0 };
-        let transform = if scale != 1.0 {
-            Affine::translate((x + aki + start_gap, y)) * Affine::scale_non_uniform(scale, 1.0)
+        let widened;
+        let glyph = if let Some(mut turn) = glyph.turn.filter(|_| scale == 1.0 && is_word_space(glyph)) {
+            let extra = advance - glyph.adv - start_gap - edge_after;
+            turn.cell += extra * 0.5;
+            turn.width += extra;
+            let mut adjusted = glyph.clone();
+            adjusted.turn = Some(turn);
+            widened = adjusted;
+            &widened
         } else {
-            Affine::translate((x + start_gap, y))
+            glyph
         };
+        // Keep Insert Aki at its own width when stretching a glyph.
+        let aki = if scale != 1.0 && glyph.aki_shift.is_finite() { glyph.aki_shift * (1.0 - scale) } else { 0.0 };
+        let mut draw_x = x + start_gap + aki;
+        if let Some(turn) = glyph.turn.filter(|_| !is_word_space(glyph)) {
+            let offset = scale * (turn.cell + glyph.kern_shift - glyph.lead);
+            if turn.width != 0.0 {
+                turned_scale = Some(((glyph.byte, glyph.len), scale, Some(draw_x + offset)));
+            } else if scale != 1.0
+                && let Some(center) = base_center
+            {
+                // The mark starts at its own pen but turns around the base's center.
+                draw_x = center - offset;
+            }
+        }
+        let transform = Affine::translate((draw_x, y)) * Affine::scale_non_uniform(scale, 1.0);
         if glyph_index < paragraph.marker {
             let at = cx.out.glyphs.len();
             marker_glyphs = Some(marker_glyphs.map_or(at..at + 1, |range: Range<usize>| range.start.min(at)..range.end.max(at + 1)));
