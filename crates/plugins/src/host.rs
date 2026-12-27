@@ -393,8 +393,19 @@ impl Deadline {
         Self { at: web_time::Instant::now() + std::time::Duration::from_millis(wall_time_ms) }
     }
 
+    /// The deadline of one tool event or one event handler, `wall_time_ms` from now. In a test build a
+    /// budget above 0 lasts at least `steady::EVENT_WALL_TIME_MS`.
+    pub(crate) fn of_event(wall_time_ms: u64) -> Self {
+        #[cfg(any(test, feature = "test-steady"))]
+        let wall_time_ms = crate::steady::event_wall_time_ms(wall_time_ms);
+        Self::new(wall_time_ms)
+    }
+
     pub(crate) fn passed(&self) -> bool {
-        web_time::Instant::now() >= self.at
+        let now = web_time::Instant::now();
+        #[cfg(any(test, feature = "test-steady"))]
+        let now = now + crate::steady::time_passed();
+        now >= self.at
     }
 
     pub(crate) fn check(&self) -> Result<()> {
