@@ -89,6 +89,36 @@ fn canvas_accessibility_exposes_an_angled_ruler_guide() {
     assert!(node.is_read_only());
 }
 
+/// A screen reader finds the metric guides of each glyph artboard by metric and artboard while they show.
+#[test]
+fn canvas_accessibility_exposes_the_font_metric_guides() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("artboard.rename", json!({"index": 0, "name": "A"})).unwrap();
+    app.run("document.addGlyphArtboard", json!({"character": "x"})).unwrap();
+    let guides = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+        let nodes =
+            crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+        ["Baseline, A", "Ascender, A", "Descender, A", "Baseline, U+0078"].map(|name| {
+            nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::GraphicsObject && node.label() == Some(name) && node.is_read_only() && node.bounds().is_some()
+            })
+        })
+    };
+    assert_eq!(guides(&mut app), [false; 4], "off at first");
+    app.run("view.fitAll", json!({})).unwrap();
+    app.run("view.fontMetricGuides", json!({})).unwrap();
+    assert_eq!(guides(&mut app), [true; 4]);
+    app.ui.screen_mode = 3;
+    assert_eq!(guides(&mut app), [false; 4], "Presentation Mode");
+    app.ui.screen_mode = 0;
+    assert_eq!(guides(&mut app), [true; 4]);
+}
+
 #[test]
 fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
     let ctx = crate::testing::ui_context();

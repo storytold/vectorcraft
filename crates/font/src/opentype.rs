@@ -97,7 +97,8 @@ impl FontMetrics {
         self.ascent.is_some() || self.descent.is_some() || self.line_gap != 0
     }
 
-    fn deserialize_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    /// Reads font metrics from an object.
+    pub fn deserialize_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::{Deserialize as _, de::Error as _};
         let value = serde_json::Value::deserialize(deserializer)?;
         if !value.is_object() {
@@ -111,8 +112,8 @@ impl FontMetrics {
     }
 
     /// The ascent and descent, from `baseline` where they are not set.
-    pub(crate) fn vertical(self, baseline: i16) -> (i16, i16) {
-        (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline - 1000))
+    pub fn vertical(self, baseline: i16) -> (i16, i16) {
+        (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline.saturating_sub(1000)))
     }
 
     /// Checks that the metrics are in range for a font with this `baseline`.
