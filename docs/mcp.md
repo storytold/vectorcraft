@@ -24363,7 +24363,8 @@ names as spot swatches; outline widths, caps, joins, dashes, an outline behind t
 rectangles, ellipses, clipping paths and other objects the reader doesn't read yet and fills other than uniform ones
 are left out, and lenses, canvases and containers are not applied. The objects a clipping path clips come in without it. The
 `warnings` of `document.open` name each of these kinds the file had, and say when damaged parts or parts past the
-import limits were left out. Files in big-endian byte order and files with 16-bit coordinates are refused with a
+import limits were left out. A file that opens with arrowheads has a warning too, because CMX export writes them as
+plain shapes. Files in big-endian byte order and files with 16-bit coordinates are refused with a
 message. After a file opens with warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
 ## CMX export

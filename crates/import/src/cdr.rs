@@ -69,6 +69,8 @@ const CMX_UNSUPPORTED_FILLS: &str = "CMX fills other than uniform colors were le
 const CMX_UNKNOWN_COLORS: &str = "colors in CMX color models VectorCraft doesn't read were opened as black";
 const CMX_SPOT_LOOKS: &str = "CMX library colors that the file stores only by number were opened as black spot colors";
 const CMX_ARROWHEADS: &str = "CMX outline arrowheads were left out";
+/// Shown while CMX export writes arrowheads as filled outlines, so that a save over the file asks.
+const CMX_ARROWHEADS_FLATTEN: &str = "saving this file as CMX again turns its arrowheads into plain shapes";
 const CMX_LENSES: &str = "CMX lenses were not applied";
 const CMX_PAGES_CUT: &str = "CMX pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
 const CMX_BITMAPS_CUT: &str = "CMX bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
@@ -140,7 +142,7 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
+    let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT, None);
     if d.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -156,13 +158,20 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT);
+    let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
     Ok((doc, warnings))
 }
 
 /// The document of `d`, one warning for each kind of content left out or changed, and whether a
-/// container was left clipping nothing because the mapping left out its contents.
-fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bitmaps_cut: &str) -> (Document, Vec<String>, bool) {
+/// container was left clipping nothing because the mapping left out its contents. `with_arrowheads`
+/// is the warning of a drawing that opens with arrowheads.
+fn build(
+    d: &cd::Drawing,
+    note: fn(Warning) -> &'static str,
+    pages_cut: &str,
+    bitmaps_cut: &str,
+    with_arrowheads: Option<&str>,
+) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
@@ -197,6 +206,9 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     }
     if b.thin_heads {
         warnings.push(THIN_HEADS.to_string());
+    }
+    if let Some(warning) = with_arrowheads.filter(|_| b.arrows.any()) {
+        warnings.push(warning.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)

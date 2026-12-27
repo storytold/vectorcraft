@@ -35,6 +35,11 @@ impl Made {
     pub(super) fn new() -> Self {
         Made { heads: HashMap::new(), anchors_left: MAX_HEAD_ANCHORS }
     }
+
+    /// Whether any stroke got an arrowhead.
+    pub(super) fn any(&self) -> bool {
+        self.heads.values().any(Option::is_some)
+    }
 }
 
 impl Builder {
