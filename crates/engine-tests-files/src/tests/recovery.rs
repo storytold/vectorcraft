@@ -84,6 +84,9 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 
 #[test]
 fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    if !super::in_own_process("tests::recovery::a_recovered_document_uses_fonts_beside_its_original_file") {
+        return;
+    }
     let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
     let folder = dir.join("Fonts");
     std::fs::create_dir(&folder).unwrap();

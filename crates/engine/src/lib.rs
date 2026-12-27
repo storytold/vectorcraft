@@ -765,10 +765,13 @@ pub(crate) fn adding_fonts() -> std::sync::MutexGuard<'static, ()> {
 /// Whether the tests that run every command with `{}` run command `id`. `plugin.clearCache` is
 /// left out: without an id it empties the cache of every plug-in installed in the process, which
 /// includes the caches that the plug-in storage tests check while they run.
-/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own.
+/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own. So is
+/// `text.rescanFonts`: a document of any session in the process gets a new revision when its type is
+/// next measured after it, and the tests that run beside it compare revisions. Tests of its own run
+/// it with `{}`, each in a process of its own.
 #[cfg(test)]
 pub(crate) fn runs_with_empty_params(id: &str) -> bool {
-    id != "plugin.clearCache"
+    !["plugin.clearCache", "text.rescanFonts"].contains(&id)
 }
 
 #[cfg(test)]

@@ -3787,6 +3787,10 @@ mod document_font_tests {
     fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
         use vectorcraft_doc::cancel::{CancelToken, scope};
 
+        if !crate::tests::in_own_process("cmd::fileio::load::document_font_tests::a_canceled_font_search_is_retried_without_reading_the_links_again")
+        {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-canceled-search");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Canceled Sans";
@@ -3817,6 +3821,11 @@ mod document_font_tests {
     fn a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read() {
         use vectorcraft_text::MISSING_FONTS_NOTE;
 
+        if !crate::tests::in_own_process(
+            "cmd::fileio::load::document_font_tests::a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read",
+        ) {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-composite-note");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let (beside, composite) = ("Beside Noted Sans", "Beside Noted Composite");
@@ -3905,6 +3914,9 @@ mod document_font_tests {
     fn redrawing_dimensions_keeps_the_loaded_fonts_on_retry() {
         use vectorcraft_doc::cancel::{CancelToken, scope};
 
+        if !crate::tests::in_own_process("cmd::fileio::load::document_font_tests::redrawing_dimensions_keeps_the_loaded_fonts_on_retry") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-dimension-redraw");
         let folder = dir.join("Fonts");
         std::fs::create_dir(&folder).unwrap();
@@ -3961,6 +3973,9 @@ mod document_font_tests {
 
     #[test]
     fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {
+        if !crate::tests::in_own_process("cmd::fileio::load::document_font_tests::reading_a_pdf_remeasures_cached_type_when_document_fonts_load") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-pdf-measurement");
         let folder = dir.join("Fonts");
         std::fs::create_dir(&folder).unwrap();

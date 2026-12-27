@@ -4251,6 +4251,9 @@ mod tests {
     /// layers follow the symbols' type as laid out again.
     #[test]
     fn rescanning_fonts_refreshes_the_bounds_of_type_in_art() {
+        if !crate::tests::in_own_process("cmd::fonts::tests::rescanning_fonts_refreshes_the_bounds_of_type_in_art") {
+            return;
+        }
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
         let owner = s.execute("shape.rectangle", &json!({"x": 0, "y": 20, "width": 50, "height": 20})).unwrap()["id"].as_u64().unwrap();
