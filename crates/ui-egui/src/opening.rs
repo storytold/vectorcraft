@@ -526,7 +526,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 i += 1;
                 continue;
             }
-            Err(TryRecvError::Disconnected) => (Vec::new(), Err("the drawing stopped being converted (please report this bug)".to_string())),
+            Err(TryRecvError::Disconnected) => (Arc::default(), Err("the drawing stopped being converted (please report this bug)".to_string())),
         };
         let c = app.opening.converting.remove(i);
         // The status bar no longer says it is converting.
