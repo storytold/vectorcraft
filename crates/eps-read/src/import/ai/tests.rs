@@ -17113,6 +17113,33 @@ fn scribble_on_a_fill_requires_a_look_of_matching_strokes() {
     }
 }
 
+/// On a path with a stroke alone, Convert to Shape works on the path where the look has the box of the
+/// path's own bounds, and on what the stroke draws where the box is larger. A size that takes off more
+/// than the path's width gives a box without width, and what the look has at 0% opacity doesn't count.
+#[test]
+fn convert_to_shape_on_a_stroke_is_told_by_the_box_its_look_shows() {
+    let red_line = "0 1 1 0 1 0 0 XA\n2 w\n";
+    let stroked = |x0, y0, x1, y1| format!("{red_line}{}S\n", rect_path(x0, y0, x1, y1));
+    let own = stroked(20.0, 20.0, 60.0, 50.0);
+    let unseen = format!("0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", stroked(0.0, 0.0, 90.0, 90.0));
+    let narrow = SHAPE_FILTER.1.replace("10 /Real (RelWidth)", "-25 /Real (RelWidth)");
+    for (keys, look, on_art) in [
+        (SHAPE_FILTER.1, stroked(10.0, 10.0, 70.0, 60.0), None),
+        (SHAPE_FILTER.1, stroked(9.0, 9.0, 71.0, 61.0), Some(true)),
+        (SHAPE_FILTER.1, stroked(10.0, 10.0, 70.0, 60.0) + &unseen, None),
+        (narrow.as_str(), stroked(40.0, 10.0, 40.0, 60.0), None),
+        (narrow.as_str(), stroked(40.0, 9.0, 40.0, 61.0), Some(true)),
+    ] {
+        let styles = with_red_stroke(&distort_styles(SHAPE_FILTER.0, keys, None));
+        let r = read_ok(&format!("{styles}{}", layer(&bent_object(&look, &own))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        assert!(matches!(object.kind, NodeKind::Path { .. }), "the object, not its look: {object:#?}");
+        let [e] = object.appearance.effects.as_slice() else { panic!("{object:#?}") };
+        assert_eq!((e.id.as_str(), e.params["onArt"].as_bool()), ("convertToShape.rectangle", on_art), "{look}");
+    }
+}
+
 /// The paint of a blue fill in a style.
 const BLUE_FILL: Option<&str> = Some("0 0 0 0 0 0 1 Xa\n");
 

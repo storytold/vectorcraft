@@ -61,6 +61,72 @@ fn copies_of_an_outlined_stroke_keep_each_fill_with_its_stroke() {
     n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30.0, "copies": 1}), visible: true });
     let colors: Vec<Option<Color>> = drawn(&n).iter().flat_map(|(_, paint)| paint.iter().map(|p| p.1)).collect();
     assert_eq!(colors, [Some(BLUE), Some(RED), Some(BLUE), Some(RED)]);
+    // A fill that keeps a geometry effect of its own is copied with its stroke too.
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2.0}), visible: true };
+    n.appearance.items[0].effects_mut().push(offset);
+    let colors: Vec<Option<Color>> = drawn(&n).iter().flat_map(|(_, paint)| paint.iter().map(|p| p.1)).collect();
+    assert_eq!(colors, [Some(BLUE), Some(RED), Some(BLUE), Some(RED)]);
+}
+
+/// Each copy of an outlined stroke and its fill carries the fill's shadow, turned and scaled with that
+/// copy, with and without a geometry effect of the fill's own. Scale Strokes & Effects doesn't scale
+/// the shadow a second time. The shadow around the fill's own copies follows as well.
+#[test]
+fn copies_of_an_outlined_stroke_turn_the_fills_shadow() {
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    let shadow = |x: f64, y: f64| effect("stylize.dropShadow", json!({"x": x, "y": y, "blur": 4.0}));
+    let offset = effect("path.offsetPath", json!({"offset": 2.0}));
+    let beside = effect("distort.transform", json!({"moveH": 5.0, "copies": 1}));
+    let one = vec![(0.0, -20.0), (10.0, 0.0)];
+    // The shadow around both of the fill's copies, then the one on each, in the copy and the original.
+    let shared = vec![(10.0, 0.0), (0.0, -20.0), (0.0, -20.0), (0.0, 5.0), (10.0, 0.0), (10.0, 0.0)];
+    for (own, strokes, want) in [
+        (vec![shadow(10.0, 0.0)], false, one.clone()),
+        (vec![offset.clone(), shadow(10.0, 0.0)], false, one.clone()),
+        (vec![offset, shadow(10.0, 0.0)], true, one),
+        (vec![shadow(10.0, 0.0), beside, shadow(0.0, 5.0)], true, shared),
+    ] {
+        let mut n = square("path.outlineStroke", json!({"onArt": true}));
+        let turn = json!({"rotate": 90.0, "scaleH": 200.0, "scaleV": 200.0, "copies": 1, "strokes": strokes});
+        n.appearance.effects.push(effect("distort.transform", turn));
+        *n.appearance.items[0].effects_mut() = own;
+        let mut shadows = vec![];
+        reshape(None, &n, None).unwrap().walk(&mut |m| {
+            for list in std::iter::once(&m.appearance.effects).chain(m.appearance.items.iter().map(AppearanceItem::effects)) {
+                shadows.extend(crate::raster_effects_of(list, m.id.0).into_iter().filter_map(|r| match r {
+                    crate::RasterFx::DropShadow { dx, dy, .. } => Some((dx, dy)),
+                    _ => None,
+                }));
+            }
+        });
+        let same = |(a, b): (&(f64, f64), &(f64, f64))| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        assert!(shadows.len() == want.len() && shadows.iter().zip(&want).all(same), "strokes {strokes}: {shadows:?}");
+    }
+}
+
+/// The copies of an outlined stroke and its fill count what the fill's own Roughen makes in each, and
+/// stop before they pass the budget.
+#[test]
+fn copies_of_an_outlined_stroke_count_the_fills_own_effect() {
+    let outline = Effect { id: "path.outlineStroke".into(), params: json!({"onArt": true}), visible: true };
+    let copies = Effect { id: "distort.transform".into(), params: json!({"moveH": 30.0, "copies": 5}), visible: true };
+    let roughen = Effect { id: "distort.roughen".into(), params: json!({"size": 2, "relative": false, "detail": 20}), visible: true };
+    // How many times the pieces are drawn within `anchors`, the original included.
+    let made = |roughened: bool, anchors: usize| {
+        let mut n = square("path.outlineStroke", json!({}));
+        n.appearance.effects.clear();
+        if roughened {
+            n.appearance.items[0].effects_mut().push(roughen.clone());
+        }
+        let mut art = Node::group(NodeId(9), vec![std::sync::Arc::new(n)]);
+        let budget = crate::geometry::Budget { anchors, ..crate::geometry::Budget::EFFECTS };
+        crate::reshape::reshape_leaves_within(&mut art, &[&outline, &copies], budget, None);
+        art.children().unwrap().len()
+    };
+    let most = crate::geometry::MAX_EFFECT_ANCHORS;
+    assert_eq!((made(false, most), made(true, most)), (6, 6));
+    assert_eq!(made(false, 300), 6, "the pieces alone fit");
+    assert!(made(true, 300) < 6, "the roughened fills don't");
 }
 
 /// The object opacity of a path stays on the group its pieces become, and a path at 0% opacity gives

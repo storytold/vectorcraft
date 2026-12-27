@@ -7704,6 +7704,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             effect,
             apart: false,
             rows: false,
+            pieces: false,
             doc,
             wholes: &wholes,
             held: false,
@@ -7712,7 +7713,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             offset_later,
         };
         let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);
-        copy_whole = copy_whole || (works_on_art(e) && copies_whole(art));
+        copy_whole = copy_whole || (works_on_art(e) && pieces_copy_whole(art));
         if !ran.complete() && strict {
             crate::note_incomplete_effect();
         }
@@ -8182,8 +8183,9 @@ fn reshape_linked_leaves(
     // Read before the effects run: a path's own copies don't make it art of several objects. The
     // same holds for the art of each mask, listed by the object it masks. When objects share an id
     // and their masks differ in it, each object is marked with its own. The pieces an effect that
-    // [`works_on_art`] makes of a path are copied together too.
-    let mut copy_whole = copies_whole(art);
+    // [`works_on_art`] makes of a path are copied together too (`pieces`).
+    let copy_whole = copies_whole(art);
+    let mut pieces = false;
     let mut wholes = HashMap::new();
     let mut differ = false;
     each_linked_mask(art, false, 0, &mut |id, m| {
@@ -8219,12 +8221,12 @@ fn reshape_linked_leaves(
         let moving = index.filter(|_| e.id == "distort.transform" && !crate::raster::holds_back(e));
         let strict = complete.is_some();
         let (room, offset_later) = (copy_room(art), offset_later(fx, i));
-        let step = Step { e, params: &params, bounds, seed, effect, apart, rows, doc, wholes: &wholes, held, strict, room, offset_later };
+        let step = Step { e, params: &params, bounds, seed, effect, apart, rows, pieces, doc, wholes: &wholes, held, strict, room, offset_later };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
         let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
-        let ran = step.run(art, max, &mut used, copy_whole, Some(&mut warped), false, 0);
-        copy_whole = copy_whole || (works_on_art(e) && copies_whole(art));
+        let ran = step.run(art, max, &mut used, copy_whole || pieces, Some(&mut warped), false, 0);
+        pieces = pieces || (!copy_whole && works_on_art(e) && pieces_copy_whole(art));
         if !ran.complete()
             && let Some(complete) = complete.as_deref_mut()
         {
@@ -8330,6 +8332,8 @@ struct Step<'a> {
     effect: Option<usize>,
     apart: bool,
     rows: bool,
+    /// Whether the art is copied whole as the pieces that an effect made of a path ([`pieces_copy_whole`]).
+    pieces: bool,
     doc: Option<&'a Document>,
     wholes: &'a HashMap<NodeId, bool>,
     held: bool,
@@ -8374,14 +8378,14 @@ impl Ran {
 impl Step<'_> {
     /// Run the effect over `art`, whose paths and those of the linked opacity masks in it keep to
     /// `max` together with what they cost so far (`used`). `copy_whole` is [`copies_whole`] of the
-    /// art, or of a mask's art, before the first effect. `warped` lists the images Warp effects
-    /// bend in the art ([`WarpedImages`]); a mask's art has none. With `own`, `art` is the art of a
-    /// mask, and its own linked mask takes the effect too. `depth` counts the masks `art` is in. A
-    /// live-effect plug-in that paints its pieces leaves images as they are, with their linked masks,
-    /// frames and the shapes their fills and strokes paint ([`is_drawn_image`]), and the art of a
-    /// symbol instance with a linked mask in it ([`stays_unpainted`]). It also leaves a
-    /// mask's art, and art that holds other objects with linked masks, as they are and reports the
-    /// masks as stayed: a mask can't take the pieces as the art it masks does. So does a Warp effect
+    /// art, or of a mask's art, before the first effect, or [`pieces_copy_whole`] after one.
+    /// `warped` lists the images Warp effects bend in the art ([`WarpedImages`]); a mask's art has
+    /// none. With `own`, `art` is the art of a mask, and its own linked mask takes the effect too.
+    /// `depth` counts the masks `art` is in. A live-effect plug-in that paints its pieces leaves
+    /// images as they are, with their linked masks, frames and the shapes their fills and strokes
+    /// paint ([`is_drawn_image`]), and the art of a symbol instance with a linked mask in it
+    /// ([`stays_unpainted`]). It also leaves a mask's art, and art that holds other objects with
+    /// linked masks, as they are and reports the masks as stayed: a mask can't take the pieces as the art it masks does. So does a Warp effect
     /// that bends an image with a linked mask. An inline graphic of type that holds such an image can
     /// keep its shape on its own. An ancestor's linked mask or clipping path that would take the
     /// Warp, or an ancestor's own fill or stroke, keeps the whole art as it is. Both cases record a
@@ -8522,6 +8526,23 @@ impl Step<'_> {
         groups
     }
 
+    /// [`copy_art`] of `art` with the map `m`, `copies` and `options` of a Transform effect. Where `art`
+    /// is the pieces of one path whose copies carry the raster effects of its fills and strokes
+    /// (`pieces` and `rows`), those of each copy follow its map, as [`follow_copies`] has them, and Scale
+    /// Strokes & Effects doesn't scale them a second time. Returns what the art then costs.
+    fn copy_together(&self, art: &mut Node, m: Affine, copies: usize, options: crate::distort::TransformOptions, max: Budget) -> Budget {
+        let follows = self.pieces && self.rows;
+        let mut scaling = copy_scaling(options);
+        if follows {
+            scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
+        }
+        let (made, wrapped) = copy_art(art, m, copies, scaling, max, &self.room);
+        if follows && wrapped {
+            follow_whole_copies(art, m);
+        }
+        made
+    }
+
     /// [`Step::run`] of an effect other than a painted plug-in, with `warp` the style of a Warp
     /// effect that bends the art.
     #[allow(clippy::too_many_arguments)]
@@ -8594,7 +8615,7 @@ impl Step<'_> {
             && copy_whole
         {
             if !own {
-                *used = copy_art(art, m, copies, copy_scaling(options), max, &self.room).0;
+                *used = self.copy_together(art, m, copies, options, max);
                 let short = self.strict && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
                 return Ran { kept: false, took: true, masks: false, short, whole: None };
             }
@@ -9349,6 +9370,18 @@ fn transform_leaf(
 /// paint the shape of everything under it, copies included. A member that [`makes_art`] is copied
 /// in its place as well: each copy would make that art again, past what [`copy_art`] counts.
 fn copies_whole(art: &Node) -> bool {
+    copied_together(art, false)
+}
+
+/// [`copies_whole`] of `art` right after an effect that [`works_on_art`]. A fill or stroke that Outline
+/// Stroke or Scribble leaves on the path keeps its own geometry effects, and it is still copied together
+/// with the other pieces: [`copy_art`] counts what these effects make in each copy.
+fn pieces_copy_whole(art: &Node) -> bool {
+    copied_together(art, true)
+}
+
+/// [`copies_whole`] of `art`, or with `pieces` [`pieces_copy_whole`].
+fn copied_together(art: &Node, pieces: bool) -> bool {
     fn parts(n: &Node, count: &mut usize, painted: &mut bool, text: &mut bool) {
         match &n.kind {
             NodeKind::Text(_) => *text = true,
@@ -9372,13 +9405,15 @@ fn copies_whole(art: &Node) -> bool {
     }
     let (mut count, mut painted, mut text) = (0, false, false);
     parts(art, &mut count, &mut painted, &mut text);
-    count > 1 && painted && !text && !art.children().into_iter().flatten().any(|c| makes_art(c))
+    count > 1 && painted && !text && !art.children().into_iter().flatten().any(|c| makes_art(c, pieces))
 }
 
 /// Does `n` or anything visible under it, the art of its opacity masks included, carry a visible
 /// effect that makes art when it is drawn (its own or that of a fill or stroke that paints), or is
 /// any of them a compound shape? Raster effects, color adjustments and unknown effects make none.
-fn makes_art(n: &Node) -> bool {
+/// With `pieces`, the geometry effects of the fills and strokes that paint don't count, except in the
+/// art of a mask, whose effects [`live_effects_cost`] leaves out.
+fn makes_art(n: &Node, pieces: bool) -> bool {
     let makes = |e: &Effect| {
         e.visible
             && (is_geometry(&e.id)
@@ -9387,12 +9422,16 @@ fn makes_art(n: &Node) -> bool {
                 || e.id == crate::CROP_MARKS
                 || e.id == crate::addons::halftone::HALFTONE)
     };
+    let row_makes = |i: &AppearanceItem| {
+        let counted = pieces && crate::paints(i);
+        crate::draws(i) && i.effects().iter().any(|e| makes(e) && !(counted && is_geometry(&e.id)))
+    };
     n.visible
         && (n.is_compound_shape()
             || n.appearance.effects.iter().any(makes)
-            || n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(makes))
-            || n.extras().mask.as_deref().is_some_and(|m| makes_art(&m.art))
-            || n.children().into_iter().flatten().any(|c| makes_art(c)))
+            || n.appearance.items.iter().any(row_makes)
+            || n.extras().mask.as_deref().is_some_and(|m| makes_art(&m.art, false))
+            || n.children().into_iter().flatten().any(|c| makes_art(c, pieces)))
 }
 
 /// What the paths under `n` cost together, those of its opacity masks included.
@@ -11151,6 +11190,19 @@ fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize
     }
 }
 
+/// [`follow_copies`] for the copies that [`copy_art`] made with map `m` of `art`, the pieces of one path:
+/// the raster effects in each copy follow that copy's map ([`follow_art`]), those of the pieces' fills and
+/// strokes, those that a fill's or stroke's own copies share, and those in linked masks.
+fn follow_whole_copies(art: &mut Node, m: Affine) {
+    let step = m.with_translation(craft_geom::Vec2::ZERO);
+    let Some(children) = art.children_mut() else { return };
+    let mut a = Affine::IDENTITY;
+    for c in children.iter_mut().rev().skip(1) {
+        a *= step;
+        follow_art(Arc::make_mut(c), a, None, Some(Affine::IDENTITY), 0);
+    }
+}
+
 /// Move the raster effects from index `after` on of the fills and strokes of the paths under `p`,
 /// a group of copies of one fill or stroke with the same effects, onto `p` itself, so they paint
 /// once around all of the copies. The other effects stay where they are.
@@ -12417,8 +12469,22 @@ mod review11_marks {
             for _ in 0..effects {
                 let (bounds, room) = (Rect::new(0.0, 0.0, 10.0, 10.0), Cell::new(room_for(max) - room_for(art.count_with_masks())));
                 let (e, params, wholes, effect, no) = (&e, &params, &wholes, None, false);
-                let step =
-                    Step { e, params, bounds, seed: 10, effect, apart: no, rows: no, doc, wholes, held: no, strict: no, room, offset_later: no };
+                let step = Step {
+                    e,
+                    params,
+                    bounds,
+                    seed: 10,
+                    effect,
+                    apart: no,
+                    rows: no,
+                    pieces: no,
+                    doc,
+                    wholes,
+                    held: no,
+                    strict: no,
+                    room,
+                    offset_later: no,
+                };
                 step.run(&mut art, Budget::EFFECTS, &mut Budget { anchors: 0, lines: 0 }, false, None, false, 0);
                 counts.push(art.count_with_masks());
             }
