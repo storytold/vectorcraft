@@ -42,6 +42,9 @@ pub(super) fn keep_shown(
     if region.segments.len() > PATHFINDER_MAX_SEGMENTS {
         return nodes.spend();
     }
+    if !nodes.charge_count(region.pass() as u64) {
+        return;
+    }
     // The own fills and strokes of `n` can have changed the order of the leaves, but not their places. A
     // path that they added has the place 0.
     paint.retain_from(start, out, |place, l| {
@@ -52,18 +55,16 @@ pub(super) fn keep_shown(
             if waits {
                 unfilled.insert(place);
             }
-            shows |= filled && shows_shape(l);
+            shows |= filled && !has_no_points(l);
             return filled || waits;
         }
         if has_no_points(l) {
-            shows |= shows_shape(l);
             return true;
         }
         cut_to_clip(doc, l, &region, nodes, paint);
+        shows |= !has_no_points(l) && !unfilled.contains(&place);
         // The effects of its fills and strokes can leave nothing of it, which takes part without area.
-        let shown = shows_shape(l);
-        shows |= shown && !unfilled.contains(&place);
-        shown
+        shows_shape(l)
     });
     paint.unfilled.set(unfilled);
     // The clipping path is in front of the art it clips, so Crop crops to it. A clip group around this one
@@ -336,8 +337,9 @@ fn line_inside(sp: &SubPath, region: &ClipRegion, nodes: &SymbolNodes, work: &mu
 }
 
 /// The `parts` that [`line_inside`] gives of a closed contour without area, each closed again: one whose
-/// ends meet as it is, and any other by its way back. An open part would cut the shapes that Divide
-/// takes, which the whole contour does not. A part that only goes back along another is left out.
+/// ends meet and that encloses no area as it is, and any other by its way back. An open part would cut the
+/// shapes that Divide takes, which the whole contour does not. A part that only goes back along another is
+/// left out.
 fn closed_lines(parts: Vec<SubPath>) -> Vec<SubPath> {
     let meet = |a: Point, b: Point| a.distance(b) <= CLIP_PRECISION;
     let goes_back = |part: &SubPath, other: &SubPath| {
@@ -348,12 +350,8 @@ fn closed_lines(parts: Vec<SubPath>) -> Vec<SubPath> {
     let last = parts.len().saturating_sub(1);
     let twice: Vec<bool> =
         parts.iter().enumerate().map(|(i, part)| last - i < i && parts.get(last - i).is_some_and(|other| goes_back(part, other))).collect();
-    let close = |mut part: SubPath| {
-        let (Some(&first), Some(&end)) = (part.anchors.first(), part.anchors.last()) else { return part };
-        if part.anchors.len() <= 2 || !meet(first.p, end.p) {
-            part = there_and_back(part);
-        }
-        // The two ends become one anchor.
+    // The two ends become one anchor.
+    let joined = |mut part: SubPath| {
         if let Some(end) = part.anchors.pop()
             && let Some(first) = part.anchors.first_mut()
         {
@@ -361,6 +359,16 @@ fn closed_lines(parts: Vec<SubPath>) -> Vec<SubPath> {
         }
         part.closed = true;
         part
+    };
+    let close = |part: SubPath| {
+        let (Some(first), Some(end)) = (part.anchors.first(), part.anchors.last()) else { return part };
+        if part.anchors.len() > 2 && meet(first.p, end.p) {
+            let whole = joined(part.clone());
+            if whole.area().abs() <= CLIP_PRECISION * CLIP_PRECISION {
+                return whole;
+            }
+        }
+        joined(there_and_back(part))
     };
     parts.into_iter().zip(twice).filter(|(_, twice)| !twice).map(|(part, _)| close(part)).collect()
 }

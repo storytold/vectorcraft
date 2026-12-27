@@ -221,6 +221,15 @@ fn crop_leaves_out_the_clipping_path_of_a_hidden_clip_group() {
     assert!((got - 40.0).abs() < 0.01, "{got}");
 }
 
+/// Crop leaves nothing when the only member of the front clip group is emptied by its own effect.
+#[test]
+fn crop_leaves_nothing_when_effects_empty_the_only_clipped_member() {
+    let inset = effect("path.offsetPath", serde_json::json!({"offset": -10}));
+    let empty = Arc::new(with_effect((*sq(5, 0.0, Color::BLACK)).clone(), inset));
+    let clipped = Arc::new(clip_group(11, bare_sq(4, 0.0), vec![empty]));
+    assert_eq!(combined(vec![sq(1, 0.0, RED), clipped], "pathfinder.crop"), (0.0, None));
+}
+
 /// The fills in a clipping path that is a group are not drawn, so they give no piece.
 #[test]
 fn the_fills_in_a_clipping_group_give_no_piece() {
@@ -331,7 +340,7 @@ fn contour(points: &[(f64, f64)]) -> SubPath {
     SubPath::polyline(&points.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true)
 }
 
-/// An open contour that fills nothing, as it goes twice around a square under the evenodd rule or goes
+/// A contour that fills nothing, as it goes twice around a square under the evenodd rule or goes
 /// back along itself, still fills nothing in the parts of it that a nested clip group shows. A square
 /// beside it in the same path keeps its area.
 #[test]
@@ -340,12 +349,15 @@ fn a_contour_that_fills_nothing_fills_nothing_in_a_nested_clip_group() {
     let twice = open(&[(-5.0, 2.0), (4.0, 2.0), (4.0, 8.0), (-5.0, 8.0)].repeat(2));
     let from_inside = open(&[(4.0, 2.0), (4.0, 8.0), (-5.0, 8.0), (-5.0, 2.0)].repeat(2));
     let back = open(&[(2.0, 2.0), (8.0, 2.0), (8.0, 15.0), (8.0, 2.0)]);
+    let [a, b, c, d, e] = [(-5.0, 2.0), (2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)];
+    let opposite = contour(&[a, b, c, d, e, b, a, b, e, d, c, b]);
     let beside = contour(&[(6.0, 2.0), (9.0, 2.0), (9.0, 8.0), (6.0, 8.0)]);
     for (subpaths, fill_rule, want) in [
         (vec![twice.clone()], FillRule::EvenOdd, 0.0),
         (vec![twice, beside], FillRule::EvenOdd, 18.0),
         (vec![from_inside], FillRule::EvenOdd, 0.0),
         (vec![back], FillRule::NonZero, 0.0),
+        (vec![opposite], FillRule::NonZero, 0.0),
     ] {
         let mut member = Node::path(NodeId(5), PathData::new(subpaths), black());
         if let NodeKind::Path { rule, .. } = &mut member.kind {
