@@ -3583,6 +3583,45 @@ fn select_direction_handles_selects_all_anchors() {
     assert_eq!(s.doc().unwrap().selection.anchors.get(&a).unwrap().len(), 4);
 }
 
+/// `select.anchorsMany` keeps the handles that Direction Handles shows while the same anchors stay selected.
+#[test]
+fn direction_handles_stay_when_a_selected_anchor_is_added_again() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 20.0, 0.0, 10.0, 10.0));
+    let mut pick = |mode: &str, id: vectorcraft_doc::NodeId| {
+        sel(&mut s, &[a]);
+        s.execute("select.object.directionHandles", &json!({})).unwrap();
+        s.execute("select.anchorsMany", &json!({"mode": mode, "items": [{"id": id.0, "anchors": [[0, 0]]}]})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        (selection.direction_handles, selection.anchors.get(&a).map(|picked| picked.len()))
+    };
+    assert_eq!(pick("add", a), (true, Some(4)));
+    assert_eq!(pick("subtract", a), (false, Some(3)));
+    // Another path's anchor joins, and this one is selected as it was.
+    assert!(!pick("add", b).0);
+    let show = |mode: &str| json!({"mode": mode, "directionHandles": true, "items": [{"id": b.0, "anchors": [[0, 1]]}]});
+    assert!(s.execute("select.anchorsMany", &show("add")).is_err());
+    s.execute("select.anchorsMany", &show("set")).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!((selection.direction_handles, &selection.objects, selection.anchors[&b].len()), (true, &vec![b], 1));
+    s.execute("select.anchorsMany", &show("replace")).unwrap();
+    assert!(s.doc().unwrap().selection.direction_handles);
+    let with_segment = json!({"mode": "replace", "directionHandles": true, "items": [{"id": b.0, "anchors": [], "segments": [[0, 1]]}]});
+    assert!(s.execute("select.anchorsMany", &with_segment).unwrap_err().to_string().contains("not both"));
+    // A listed path that is not selected stays so, and the other one shows its handles.
+    let beside = json!({"mode": "replace", "directionHandles": true, "items": [{"id": a.0, "anchors": [[0, 0]]}, {"id": b.0, "anchors": [[0, 2]]}]});
+    s.execute("select.anchorsMany", &beside).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!((selection.direction_handles, &selection.objects), (true, &vec![b]));
+    // A group beside the path keeps the option from changing the selection.
+    let (c, d) = (rect(&mut s, 40.0, 0.0, 10.0, 10.0), rect(&mut s, 60.0, 0.0, 10.0, 10.0));
+    let group = id_of(&s.execute("object.group", &json!({"ids": [c.0, d.0]})).unwrap());
+    let items = json!([{"id": b.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]}, {"id": group.0, "anchors": []}]);
+    s.execute("select.anchorsMany", &json!({"items": items, "directionHandles": true})).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!((selection.direction_handles, &selection.objects, selection.anchors.len()), (false, &vec![b, group], 0));
+}
+
 #[test]
 fn direction_handles_drag_with_the_default_preference_until_the_selection_is_replaced() {
     use vectorcraft_tools::{PointerEvent, PointerKind};

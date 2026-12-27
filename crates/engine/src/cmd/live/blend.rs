@@ -499,7 +499,26 @@ pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> 
             if index >= sp.anchors.len() {
                 return Err(bad(C, "no such spine point"));
             }
-            vectorcraft_tools::draw2::curvature_smooth(sp, index);
+            if !copied {
+                vectorcraft_tools::draw2::curvature_smooth(sp, index);
+                return Ok(());
+            }
+            // The point still curves between its neighbors on both sides, the last one across the seam.
+            let mut ring = sp.clone();
+            ring.anchors.pop();
+            ring.closed = true;
+            if vectorcraft_tools::draw2::curvature_smooth(&mut ring, index)
+                && let (Some(edited), Some(start)) = (ring.anchors.get(index).copied(), sp.anchors.get_mut(index))
+            {
+                *start = edited;
+                shape_copy(sp, edited, false);
+            } else {
+                // A fold has no direction, as with only one other point. Each end curves into its own segment
+                // when the point beside it has a handle there.
+                vectorcraft_tools::draw2::curvature_smooth(sp, index);
+                let end = sp.anchors.len() - 1;
+                vectorcraft_tools::draw2::curvature_smooth(sp, end);
+            }
             return Ok(());
         }
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;

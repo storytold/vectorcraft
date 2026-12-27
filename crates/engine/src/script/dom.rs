@@ -910,7 +910,15 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
                 json!({"id": i.0, "anchors": anchors})
             })
             .collect();
-        command(h, "select.anchorsMany", &json!({"items": items, "mode": "set"}))?;
+        let mut picks = json!({"items": items, "mode": "set"});
+        // The handles that Direction Handles showed stay in view while the same anchors are selected.
+        let same_picks = kept == before.objects
+            && before.segments.is_empty()
+            && kept.iter().all(|i| before.anchors.get(i).is_some_and(|a| a.iter().all(|(p, k)| anchor_left(i, *p, *k))));
+        if before.direction_handles && same_picks {
+            picks["directionHandles"] = json!(true);
+        }
+        command(h, "select.anchorsMany", &picks)?;
     }
     for (i, segments) in before.segments.iter().filter(|(i, _)| keep(i)) {
         let segments: Vec<[usize; 2]> = segments.iter().filter(|(p, k)| segment_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect();
@@ -936,29 +944,6 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     };
     if let Some(key) = key {
         done_unless_refused(command(h, "select.key", &key))?;
-    }
-    // No command sets this mark without selecting all the anchors, so it is put back here.
-    if before.direction_handles {
-        let mut s = h.session.borrow_mut();
-        let uid = s.active().map(|st| st.uid);
-        if let Some(st) = uid.and_then(|uid| s.document_mut(uid)) {
-            let selection = &mut st.selection;
-            if selection.objects == before.objects {
-                // `select.anchorsMany` selects a path as a whole when it is given all the anchors.
-                for (id, picked) in &before.anchors {
-                    let whole = !selection.anchors.contains_key(id)
-                        && st
-                            .doc
-                            .node(*id)
-                            .and_then(|n| n.path_data())
-                            .is_some_and(|p| p.anchors().map(|(p, k, _)| (p, k)).eq(picked.iter().copied()));
-                    if whole {
-                        selection.anchors.insert(*id, picked.clone());
-                    }
-                }
-            }
-            selection.keep_direction_handles(before);
-        }
     }
     Ok(())
 }

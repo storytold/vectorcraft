@@ -47,6 +47,36 @@ fn direction_handles_stay_until_the_selection_changes() {
     assert!(!shown(&s));
 }
 
+/// A script that ends with the same objects and anchors selected keeps the handles that Direction Handles shows, the
+/// order of the objects and the anchors, and so does playback of its commands.
+#[test]
+fn direction_handles_come_back_after_a_script_and_in_playback() {
+    let setup = || {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("select.object.directionHandles", &json!({})).unwrap();
+        s
+    };
+    for code in [
+        "app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+        "app.activeDocument.pathItems[0].zOrder(ZOrderMethod.SENDTOBACK); app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+        "app.activeDocument.pathItems[0].pathPoints.add(); app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+    ] {
+        let (mut s, mut replay) = (setup(), setup());
+        let before = s.active().unwrap().selection.clone();
+        let start = s.journal.len();
+        log(&mut s, code);
+        for (id, params) in s.journal.since(start) {
+            replay.replay(id, params).unwrap();
+        }
+        for (case, s) in [("live", &s), ("playback", &replay)] {
+            let now = &s.active().unwrap().selection;
+            assert_eq!((&now.objects, &now.anchors), (&before.objects, &before.anchors), "{case}: {code}");
+            assert!(now.direction_handles, "{case}: {code}");
+        }
+    }
+}
+
 #[test]
 fn path_creation_replays_on_top_of_the_active_layer() {
     for mode in ["behind", "inside", "isolation"] {

@@ -3341,7 +3341,11 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             })
             .collect();
         if !anchors.is_empty() {
-            steps.push(("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" })));
+            let mut params = json!({ "items": anchors, "mode": "replace" });
+            if selection.direction_handles {
+                params["directionHandles"] = json!(true);
+            }
+            steps.push(("select.anchorsMany".into(), params));
         }
     }
     if selects_objects {
