@@ -1027,6 +1027,28 @@ pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> R
     read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
 }
 
+/// The bytes of the file at `path`, for the OK of import options that asked about another file and
+/// open this one with `document.open`'s params `p` instead. `None` when a tab is open from the file:
+/// it comes to the front, as File › Open brings it. A file still being opened is an error, except the
+/// one the import options asked about, under another spelling of its path.
+pub(crate) fn read_other(app: &mut VectorcraftApp, path: &str, p: &Value) -> Result<Option<Arc<Vec<u8>>>, String> {
+    // A plug-in still loading may be the importer that reads the file.
+    app.session.finish_plugin_loads();
+    vectorcraft_engine::file_access::check_read(path)?;
+    let canonical = std::fs::canonicalize(path).ok();
+    if document_index_for_path(app, path, canonical.as_deref(), p).is_some() {
+        return open_file_with(app, path, false, p).map(|_| None);
+    }
+    // A second read would open a second copy.
+    let asked = dialogs::import_opens::asks_about(app, |open| same_file(Path::new(open), Path::new(path), canonical.as_deref()));
+    if !asked && being_read(app, path, canonical.as_deref()) {
+        return Err("the file is already opening".into());
+    }
+    check_import_size(path, false)?;
+    crate::opening::note_read(app, path);
+    Ok(Some(fileio::share_file(read_for_open(app, path, fileio::freehand_input_limit())?)))
+}
+
 fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<vectorcraft_plugins::import::Mode>) -> Result<Vec<u8>, String> {
     if let Some(open) = &app.services.open_reader {
         return fileio::read_document_stream_for(path, open(path)?, limit, mode).map_err(|e| e.to_string());

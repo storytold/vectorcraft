@@ -37,7 +37,7 @@ pub use open::{
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
-pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
+pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then, read_other};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use open::{install_listed_archive, plugin_exts};

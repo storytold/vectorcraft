@@ -549,6 +549,220 @@ fn pages_opened_linked_count_as_modified_when_their_file_was_replaced() {
     crate::opening::tests::with_threads(|| open(true));
 }
 
+/// The dialog's `path` set to another file opens that file; set back, OK opens what the dialog read.
+#[test]
+fn ok_opens_the_file_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-set");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&other, pages_to_width(700.0)).unwrap();
+    let open = |background: bool, back: bool| {
+        std::fs::write(&read, pages_to_width(200.0)).unwrap();
+        let mut app = app_with_files();
+        io::open_file(&mut app, &read, background).unwrap();
+        set(&mut app, "path", json!(other));
+        if back {
+            std::fs::write(&read, pages_to_width(400.0)).unwrap();
+            set(&mut app, "path", json!(read));
+        }
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        let (width, title) = if back { (200.0, "read") } else { (700.0, "other") };
+        assert_eq!(artboard_widths(&app), [100.0, width], "background {background}");
+        let opened = app.session.active().unwrap().title();
+        assert!(opened.starts_with(title), "background {background}: {opened}");
+    };
+    for back in [false, true] {
+        open(false, back);
+        crate::opening::tests::with_threads(|| open(true, back));
+    }
+}
+
+#[test]
+fn ok_refuses_a_range_outside_the_replacement_pdf() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-range");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    std::fs::write(&other, pdf(&[PdfPage::new(100.0, 100.0, "")], None)).unwrap();
+    let open = |background: bool| {
+        let mut app = app_with_files();
+        let documents = app.session.documents().len();
+        io::open_file(&mut app, &read, background).unwrap();
+        let dialog = dialog_id(&app);
+        set(&mut app, "allPages", json!(false));
+        set(&mut app, "range", json!("2"));
+        set(&mut app, "path", json!(other));
+        let refusal = confirm(&mut app).unwrap_err();
+        assert!(refusal.contains("page 2 is out of range (1\u{2013}1)"), "{refusal}");
+        assert_eq!(dialog_id(&app), dialog);
+        assert_eq!(app.session.documents().len(), documents);
+        assert!(app.opening.pending.is_empty());
+    };
+    open(false);
+    crate::opening::tests::with_threads(|| open(true));
+}
+
+/// OK refuses a `path` it can't read, and one that still waits for its own import options: nothing opens
+/// and the dialog stays.
+#[test]
+fn ok_refuses_a_path_that_is_missing_or_already_opening() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-refused");
+    let [read, waiting, missing] = ["read.pdf", "waiting.pdf", "missing.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    std::fs::write(&waiting, pages_to_width(700.0)).unwrap();
+    let mut app = app_with_files();
+    io::open_path(&mut app, &read).unwrap();
+    io::open_path(&mut app, &waiting).unwrap();
+    for (path, opening) in [(&missing, false), (&waiting, true)] {
+        set(&mut app, "path", json!(path));
+        let refusal = confirm(&mut app).unwrap_err();
+        assert_eq!(refusal.contains("already opening"), opening, "{path}: {refusal}");
+        assert!(is_open(&app), "{path}");
+        assert_eq!(app.session.documents().len(), 1, "{path}");
+    }
+}
+
+#[test]
+fn ok_refuses_an_svg_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-svg");
+    let [read, other] = ["read.pdf", "other.svg"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    std::fs::write(&other, br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="20" height="20"/></svg>"#).unwrap();
+    let mut app = app_with_files();
+    io::open_path(&mut app, &read).unwrap();
+    let documents = app.session.documents().len();
+    let dialog = dialog_id(&app);
+    set(&mut app, "path", json!(other));
+    let refusal = confirm(&mut app).unwrap_err();
+    assert!(refusal.contains("the file is not a PDF or .ai file"), "{refusal}");
+    assert_eq!(dialog_id(&app), dialog);
+    assert_eq!(app.session.documents().len(), documents);
+}
+
+#[test]
+fn ok_opens_every_artboard_of_an_ai_saved_without_pdf_compatibility() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-ai");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let mut app = app_with_files();
+    app.run("artboard.new", json!({"width": 300, "height": 100, "name": "Second"})).unwrap();
+    let saved = app.run("document.save", json!({"format": "ai", "pdfCompatible": false})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    std::fs::write(&other, bytes).unwrap();
+
+    io::open_path(&mut app, &read).unwrap();
+    assert_eq!(field(&app, "linksOn"), json!(true));
+    set(&mut app, "path", json!(other));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(app.session.documents().len(), 2);
+    assert_eq!(artboard_widths(&app), [400.0, 300.0]);
+    assert_eq!(app.session.active().unwrap().doc.artboards[1].name, "Second");
+}
+
+/// A `path` set to the file of an open document brings its tab forward instead of opening it twice.
+#[test]
+fn ok_shows_the_open_document_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-tab");
+    let [read, saved] = ["read.pdf", "saved.vectorcraft"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    std::fs::write(&saved, vectorcraft_format::save(&vectorcraft_doc::Document::new(50.0, 50.0), false)).unwrap();
+    let mut app = app_with_files();
+    io::open_path(&mut app, &saved).unwrap();
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let documents = app.session.documents().len();
+    io::open_path(&mut app, &read).unwrap();
+    set(&mut app, "path", json!(saved));
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), documents);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(saved.as_str()));
+}
+
+#[test]
+fn ok_shows_the_converted_pdf_tab_for_its_new_path() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-converted");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    write_dated(&other, &pdf(&[PdfPage::new(100.0, 100.0, "")], None), 1_700_000_000);
+    let mut app = app_with_files();
+    io::open_path(&mut app, &other).unwrap();
+    let converted = app.session.active().unwrap();
+    assert_eq!(converted.converted_from().unwrap().path, other);
+    let uid = converted.uid;
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let documents = app.session.documents().len();
+    assert_ne!(app.session.active().unwrap().uid, uid);
+    io::open_path(&mut app, &read).unwrap();
+    set(&mut app, "path", json!(other));
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), documents);
+    assert_eq!(app.session.active().unwrap().uid, uid);
+}
+
+/// The password given with a new `path` is the new file's: the locked file the dialog read need not take
+/// it. A wrong one is refused and the dialog stays.
+#[test]
+fn ok_opens_a_locked_file_its_path_was_set_to_with_the_password_given() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-locked");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, two_pages(false, Some("second"))).unwrap();
+    let open = |background: bool| {
+        let mut app = app_with_files();
+        io::open_file(&mut app, &read, background).unwrap();
+        assert_eq!(field(&app, "__locked"), json!(true));
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("first"));
+        let refusal = confirm(&mut app).unwrap_err();
+        assert!(refusal.contains("password is wrong"), "background {background}: {refusal}");
+        assert!(is_open(&app), "background {background}");
+        set(&mut app, "password", json!("second"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app), "background {background}");
+        crate::opening::tests::open_ready(&mut app);
+        let opened = app.session.active().unwrap().title();
+        assert!(opened.starts_with("other"), "background {background}: {opened}");
+    };
+    open(false);
+    crate::opening::tests::with_threads(|| open(true));
+}
+
+#[test]
+fn placing_a_locked_pdf_with_a_changed_path_shows_pages_after_unlocking() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-locked");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("pw"))).unwrap();
+    let pages = [PdfPage::new(120.0, 100.0, "0 g 0 0 20 20 re f"), PdfPage::new(240.0, 100.0, "0 g 0 0 30 30 re f")];
+    std::fs::write(&other, pdf(&pages, Some("pw"))).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false, "showImportOptions": true})).unwrap();
+    assert_eq!(field(&app, "__locked"), json!(true));
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert!(is_open(&app));
+    assert_eq!(field(&app, "__locked"), json!(false));
+    assert_eq!(field(&app, "pageCount"), json!(2));
+    assert!(app.session.active().unwrap().selection.objects.is_empty());
+}
+
+/// A `path` that spells the file the dialog read another way is read when OK opens it, as any other path is.
+#[test]
+fn ok_reads_the_file_again_when_its_path_is_spelled_another_way() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-spelled");
+    let read = dir.join("read.pdf").to_string_lossy().into_owned();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let spelled = dir.join("sub").join("..").join("read.pdf").to_string_lossy().into_owned();
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let mut app = app_with_files();
+    io::open_path(&mut app, &read).unwrap();
+    std::fs::write(&read, pages_to_width(700.0)).unwrap();
+    set(&mut app, "path", json!(spelled));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 700.0]);
+}
+
 /// A saved `.ai` with several artboards carries its VectorCraft document: opening it restores that
 /// document (artboards, layers) instead of asking which pages to import.
 #[test]
@@ -735,6 +949,33 @@ fn set_pdf_text(app: &mut VectorcraftApp, value: &str) {
 fn opened(app: &mut VectorcraftApp) {
     assert!(!is_open(app), "the Import PDF dialog closed");
     app.ui.pending_fonts.clear();
+}
+
+#[test]
+fn ok_keeps_text_editable_in_a_replacement_pdf_with_an_editors_copy() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-text");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, text_pages(2)).unwrap();
+    let page = PdfPage {
+        resources: format!("/Font << /F1 {} 0 R >>", first_extra(2)),
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET")
+    };
+    let font = ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+    std::fs::write(&other, pdf_with(&[page.clone(), page], &font, None)).unwrap();
+    let open = |background: bool| {
+        let mut app = app_with_files();
+        set_pdf_text(&mut app, "outlines");
+        io::open_file(&mut app, &read, background).unwrap();
+        assert_eq!(field(&app, "textAs"), "outlines");
+        set(&mut app, "path", json!(other));
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        assert_eq!(type_objects(&app), 2);
+    };
+    open(false);
+    crate::opening::tests::with_threads(|| open(true));
 }
 
 /// The Text choice starts from the Import PDF Text As preference (Editable by default), Outlines opens the

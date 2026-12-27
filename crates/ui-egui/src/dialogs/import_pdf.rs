@@ -22,7 +22,8 @@
 //! Links) and
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
-//! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes.
+//! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes; with
+//! `path` set to another file, OK reads that one.
 //!
 //! OK is held: the dialog files its values, the pump opens or places the file and answers, and a
 //! refusal keeps the dialog open with the reason.
@@ -207,6 +208,11 @@ impl State {
         self.page.max(1).min(self.page_count.max(1))
     }
 
+    /// The path set in the dialog when it is not the one `file` was read from: OK reads the file there.
+    fn other_path(&self) -> Option<&str> {
+        self.path.as_deref().filter(|_| self.path != self.read_path)
+    }
+
     fn password(&self) -> Option<String> {
         Some(self.password.clone()).filter(|p| !p.is_empty())
     }
@@ -352,7 +358,7 @@ impl State {
                 self.text_as = picked;
             }
             "password" => self.password = text()?.to_string(),
-            // As production's fields took it; OK checks the file against the caller's roots.
+            // OK reads the file then named, after checking it against the caller's roots.
             "path" => self.path = Some(text()?.to_string()),
             _ => return Err(format!("no field {field}")),
         }
@@ -426,6 +432,12 @@ impl ImportPdfDialog {
         if self.s.locked {
             self.s.password.clone_from(&self.password_input);
             self.password_input.clear();
+            if self.s.place.is_none() && self.s.other_path().is_some() {
+                // The password is for the file named now, which the pump reads.
+                self.password_error = None;
+                self.held.file(self.s.clone());
+                return;
+            }
             match self.s.unlock() {
                 Err(e) => {
                     self.password_error = Some(e);
@@ -447,7 +459,8 @@ impl ImportPdfDialog {
         let env = Env::of(ui);
         let words = env.words::<PasswordWords>();
         let message = words.open_message.fill(&[("name", file_name.as_str())]);
-        let error = self.password_error.clone().map(Label::from);
+        let refusal = || self.held.refusal().map(|(reason, _)| reason.clone());
+        let error = self.password_error.clone().map(Label::from).or_else(refusal);
         let waiting = self.held.is_waiting();
         let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
         let out = FormDialog::new(words.open_title.clone(), Bind::bound(&mut self.password_input))
@@ -644,17 +657,23 @@ struct Question {
     locked: bool,
 }
 
+/// Whether the file `opened`, of format id `format`, opens as the document it carries, not as its pages.
+/// A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
+/// opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
+/// or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
+/// asks, as its pages are what it is.
+fn opens_as_document(format: &str, opened: &vectorcraft_pdf::Opened) -> bool {
+    opened.editing().is_some() || (format != "pdf" && opened.has_illustrator_data())
+}
+
 /// The question [`offer`] asks about `file`, to place the file (`placing`) or to open it; `None`
 /// when there is none.
 fn question(name: &str, file: FileBytes<'_>, placing: bool) -> Option<Question> {
     let format = fileio::detect(name, file.bytes()).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))?;
-    // A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
-    // opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
-    // or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
-    // asks, as its pages are what it is. Placing still asks, since a place takes one page.
-    // The file is read once for both checks.
+    // Placing still asks about a file that opens as a document, since a place takes one page. The file is
+    // read once for both checks.
     let opened = file.open_pdf(None);
-    if !placing && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
+    if !placing && opened.as_ref().is_ok_and(|o| opens_as_document(format, o)) {
         return None;
     }
     let (pages, locked) = match opened.as_ref().map(vectorcraft_pdf::Opened::page_count) {
@@ -891,12 +910,13 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             }
             p["textAsDefaultForAi"] = json!(true);
         }
-        crate::place::run_from_dialog(app, &p, s.path.as_deref().filter(|_| s.path == s.read_path), &s.file)
+        crate::place::run_from_dialog(app, &p, s.path.as_deref().filter(|_| s.other_path().is_none()), &s.file)
     } else {
+        let other_path = s.other_path();
         let mut p = json!({});
-        if !s.ai_preference || s.text_as_picked {
+        if s.text_as_picked || (other_path.is_none() && !s.ai_preference) {
             p["textAs"] = json!(s.text_as.id());
-        } else {
+        } else if other_path.is_none() {
             // Keep the displayed default on both the synchronous and background paths.
             // In particular, an unlocked editing copy may have reset the choice to Editable.
             p["textAsDefault"] = json!(s.text_as.id());
@@ -914,7 +934,26 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if !s.all_pages && !s.pages.is_empty() {
             p["pages"] = json!(format_pages(&s.pages));
         }
-        if s.links_on() {
+        let (mut name, mut file, mut links) = (s.name.as_str(), Arc::clone(&s.file.bytes), s.links_on());
+        if let Some(path) = other_path {
+            let Some(bytes) = io::read_other(app, path, &p)? else { return Ok(()) };
+            let Some(format) = fileio::detect(path, &bytes).filter(|f| matches!(f.id, "pdf" | "ai" | "ait")) else {
+                return Err("the file is not a PDF or .ai file".into());
+            };
+            links = match vectorcraft_pdf::open_shared_pdf(&bytes, s.password().as_deref()) {
+                Ok(opened) => {
+                    let as_document = opens_as_document(format.id, &opened);
+                    if !as_document && let Some(range) = p["pages"].as_str() {
+                        parse_pages(range, opened.page_count()).map_err(|e| e.to_string())?;
+                    }
+                    links && fileio::pages_can_link(path, &bytes) && !as_document
+                }
+                Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
+                Err(_) => false,
+            };
+            (name, file) = (path, bytes);
+        }
+        if links {
             p["linkPages"] = json!(true);
         }
         let text_as = s.text_as;
@@ -926,10 +965,13 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_then(app, path, Arc::clone(&s.file.bytes), p, s.open_in_background, then);
+            if other_path.is_some() {
+                p = with_preferred_text_as(app, p);
+            }
+            crate::opening::start_then(app, path, file, p, s.open_in_background, then);
             return Ok(());
         }
-        return io::open_document_then(app, &s.name, (&s.file.bytes).into(), s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
+        return io::open_document_then(app, name, (&file).into(), s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
     };
     if r.is_ok() && keeps {
         keep_text_as(app, s.text_as);
