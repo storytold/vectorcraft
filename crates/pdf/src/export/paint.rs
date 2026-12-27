@@ -2332,7 +2332,7 @@ impl Exporter<'_> {
             let mut points = ramp.freeform_on(bounds).into_owned();
             // The canvas draws a pattern's tiles as an image, which can be larger or smaller than they
             // are on the page, and draws an opacity mask's art in screen colors.
-            let scale = on_page.determinant().abs().sqrt() * self.drawn_share;
+            let scale = (self.drawn_space * on_page).determinant().abs().sqrt();
             let cells = points.page_grid(bounds, scale, cmyk_doc && self.image_left_out.is_none());
             for p in &mut points.points {
                 p.color = self.ink_color(&p.color);

@@ -77,7 +77,7 @@ impl<'a> Exporter<'a> {
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
             cell_space: craft_geom::Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: craft_geom::Affine::IDENTITY,
             art_parts: vec![],
             art_clips: vec![],
             brushes: Default::default(),

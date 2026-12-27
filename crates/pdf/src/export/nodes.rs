@@ -2447,8 +2447,8 @@ impl Exporter<'_> {
     #[inline(never)]
     pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect, shown: Option<&[Rect]>) {
         let runs = super::paint::tile_art(def, &self.symbols);
-        let (mounted_origin, placement, share) = (self.mounted_origin, self.tile_placement, self.drawn_share);
-        self.drawn_share *= def.drawn_share((self.on_page(s) * at).determinant().abs().sqrt() * share);
+        let (mounted_origin, placement, drawn) = (self.mounted_origin, self.tile_placement, self.drawn_space);
+        self.drawn_space = def.drawn_space(self.on_page(s) * at, drawn);
         self.pattern_depth += 1;
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
@@ -2519,7 +2519,7 @@ impl Exporter<'_> {
             }
         }
         self.pattern_depth -= 1;
-        (self.mounted_origin, self.tile_placement, self.drawn_share) = (mounted_origin, placement, share);
+        (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
     }
 
     /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
