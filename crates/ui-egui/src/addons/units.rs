@@ -18,7 +18,7 @@ use craft::menu::Node;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, BodyCx, FieldLayout, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -31,6 +31,7 @@ use vectorcraft_doc::{Unit, finite_in_every_unit};
 use crate::VectorcraftApp;
 use crate::caches::SelectionBoxKey;
 use crate::canvas::rulers::unit_kind;
+use crate::field_grid::halves;
 use crate::menus::cp;
 use crate::panels::empty_state;
 use crate::panels::transform;
@@ -210,11 +211,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut typed = conv.points;
     let (mut began, mut committed, mut canceled) = (false, false, false);
     let mut copy = None;
-    for unit in Unit::EAST_ASIAN {
-        let lengths = LengthUnits::new(UnitKind::Points, unit_kind(unit), 72.0);
-        Row::new().show(ui, |ui, _| {
-            Field::new(tl!(unit.label())).show(ui, |ui, _| {
-                let out = NumberField::length(tl!(unit.label()), Bind::bound(&mut typed), lengths).show(ui);
+    halves(ui, "unit-converter", |ui| {
+        for unit in Unit::EAST_ASIAN {
+            let lengths = LengthUnits::new(UnitKind::Points, unit_kind(unit), 72.0);
+            let copy_button = |ui: &mut Ui, _: &mut BodyCx<'_>| {
+                // The button's name carries the field's unit ("Copy Millimeters").
+                let name = format!("{} {}", tl!("Copy"), tl!(unit.label()));
+                if IconButton::new(IconId::new("copy")).label(name).enabled(conv.points.is_some()).show(ui).clicks > 0 {
+                    copy = conv.copied(unit);
+                }
+            };
+            Field::new(tl!(unit.label())).layout(FieldLayout::Above).trailing(copy_button).show(ui, |ui, _| {
+                let field = NumberField::length(tl!(unit.label()), Bind::bound(&mut typed), lengths).sizing(Sizing::FillWidth);
+                let out = field.show(ui);
                 let events = &out.edit.events;
                 began |= events.began();
                 match events.ended() {
@@ -224,13 +233,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     None => {}
                 }
             });
-            // The button's name carries the row's unit ("Copy Millimeters").
-            let name = format!("{} {}", tl!("Copy"), tl!(unit.label()));
-            if IconButton::new(IconId::new("copy")).label(name).enabled(conv.points.is_some()).show(ui).clicks > 0 {
-                copy = conv.copied(unit);
-            }
-        });
-    }
+        }
+    });
     if began {
         // The commit is of another field, whose edit ended as this one began. An edit that ended while
         // the panel was hidden reports no end.

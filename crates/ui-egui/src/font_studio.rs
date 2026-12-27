@@ -1,5 +1,6 @@
 use crate::{
     VectorcraftApp,
+    field_grid::{LINE, button_row, field_pair, wide_field, wide_select, wide_text},
     file_asks::{self, Owner},
 };
 use craft::behavior::{ColumnKey, ColumnWidth, keyed};
@@ -14,7 +15,6 @@ use craft::ui::contract::{
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
-use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -1498,67 +1498,14 @@ fn section_from<R>(ui: &mut egui::Ui, title: &str, open: bool, mut body: impl Fn
     Section::new(title.to_owned()).initially_open(open).id_salt(("section", title)).show(ui, |ui, _| body(ui));
 }
 
-/// Two fields beside each other, which share the width.
-const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill(1.), ColumnWidth::fill(1.)];
-
-/// The width under which the fields of a [`field_pair`] stand one under the other.
-const NARROW_PAIR: f32 = 350.;
-
-/// The two fields that `fields` shows, beside each other, or one under the other where the dialog is too narrow for both.
-fn field_pair(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut fields: impl FnMut(&mut egui::Ui)) {
-    let columns = if ui.available_width() < NARROW_PAIR { 1 } else { 2 };
-    Grid::new(&FIELD_PAIR[..columns]).fill_width().cells(CellAlign::Top).id_salt(key).show(ui, |ui, _| fields(ui));
-}
-
-/// A text field of `lines` lines under its caption, as wide as its place. The text is applied as it is typed, so Escape
-/// keeps it. → its id, and whether the text changed.
-fn wide_text(ui: &mut egui::Ui, caption: &str, lines: usize, value: &mut String) -> (egui::Id, bool) {
-    wide_field(ui, caption, value, |field| {
-        let field = field.limit(None).escape_keeps();
-        if lines > 1 { field.lines(lines).tab_inserts(false) } else { field }
-    })
-}
-
 /// A text field like [`wide_text`] whose text a button applies: Escape puts back the text from before the edit.
 fn pending_text(ui: &mut egui::Ui, caption: &str, value: &mut String) {
     wide_field(ui, caption, value, |field| field);
 }
 
-/// A text field under its caption, as wide as its place, with the options that `set` gives it. → its id, and whether the
-/// text changed.
-fn wide_field(ui: &mut egui::Ui, caption: &str, value: &mut String, set: impl Fn(TextField<'_>) -> TextField<'_>) -> (egui::Id, bool) {
-    let before = value.clone();
-    let mut id = egui::Id::NULL;
-    Stack::new().fill_width().id_salt(("wide-text", caption)).show(ui, |ui, _| {
-        Text::new(caption.to_owned()).show(ui);
-        id = set(TextField::new(caption.to_owned(), Bind::bound(&mut *value)).sizing(Sizing::FillWidth)).show(ui).response.id;
-    });
-    (id, *value != before)
-}
-
 /// One place of a [`field_pair`]: what `add` shows, one control under another.
 fn field_cell(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut add: impl FnMut(&mut egui::Ui)) {
     Stack::new().fill_width().id_salt(("field-cell", key)).show(ui, |ui, _| add(ui));
-}
-
-/// A select under its caption, which also names it, as wide as its place. → the entry that was picked.
-fn wide_select<T: craft::behavior::Value>(ui: &mut egui::Ui, caption: &str, current: &T, entries: &[Entry<T>]) -> Option<T> {
-    let mut picked = None;
-    Stack::new().fill_width().id_salt(("wide-select", caption)).show(ui, |ui, _| {
-        Text::new(caption.to_owned()).show(ui);
-        let select = Select::new(caption.to_owned(), Bind::given(current.clone()), entries).sizing(Sizing::FillWidth);
-        picked = select.show(ui).events.committed().cloned();
-    });
-    picked
-}
-
-/// A list row with `text` and buttons in a trailing column. The buttons keep their natural width and wrap when needed.
-/// The button IDs belong to `key`.
-fn button_row(ui: &mut egui::Ui, key: impl egui::AsIdSalt, text: &str, mut buttons: impl FnMut(&mut egui::Ui)) {
-    Grid::new(&import_fonts::LINE).fill_width().id_salt(key).show(ui, |ui, _| {
-        Text::new(text.to_owned()).show(ui);
-        Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| buttons(ui));
-    });
 }
 
 /// A check box with its caption. → whether the value changed.

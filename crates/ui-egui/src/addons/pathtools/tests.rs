@@ -50,7 +50,7 @@ fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
         })
         .unwrap();
     let mut panel = Panel::new(app, super::show);
-    let room = egui::vec2(220.0, 215.0);
+    let room = egui::vec2(220.0, 180.0);
     panel.room(room).frame();
     panel.frame();
     let action = "Remove Points, Keep Shape";

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _};
+use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft::ui::display::Text;
 use craft::ui::text::TextField;
 use serde_json::json;
@@ -179,6 +179,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         .lines(lines)
         .max_lines(lines)
         .mono()
+        .sizing(Sizing::FillWidth)
         .limit(vectorcraft_svg::source::MAX_BYTES)
         .enabled(!editor.source.is_empty())
         .show(ui);

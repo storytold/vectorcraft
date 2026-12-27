@@ -99,7 +99,7 @@ fn name_list(ui: &mut egui::Ui, studio: &mut Studio, text: egui::Id, lang: crate
     control_list(ui, "localized-names", 170., |ui, view| {
         for (index, name) in names.iter().enumerate() {
             // The buttons stand in one column at the end of the rows.
-            let row = Grid::new(&import_fonts::LINE).fill_width().id_salt((name.language.as_str(), name.field.name_id()));
+            let row = Grid::new(&LINE).fill_width().id_salt((name.language.as_str(), name.field.name_id()));
             row.show(ui, |ui, _| {
                 let label = name_label(name, lang);
                 Text::new(format!("{label}: {}", name.text)).show(ui);

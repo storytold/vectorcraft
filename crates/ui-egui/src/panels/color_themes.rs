@@ -10,15 +10,17 @@
 // framework crates' layout (racheck-fw); none of them is imported anywhere else in the app yet.
 use std::borrow::Cow;
 
-use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection, SelectionChange, keyed};
+use craft::behavior::{ColumnWidth, DisplayOrder, IconId, ItemSource, Selection, SelectionChange, keyed};
 use craft::color_ui::ui::{ChannelRow, ColorPanelMode, HarmonyWheel};
 use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{SwatchSpacing, SwatchTable};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
+};
 use craft::ui::form::FieldGroup;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
@@ -48,6 +50,8 @@ const SLIDER_MODES: [ColorPanelMode; 4] =
     [ColorPanelMode::CmykSliders, ColorPanelMode::RgbSliders, ColorPanelMode::LabSliders, ColorPanelMode::HsbSliders];
 /// Colours a slider's track shows between its ends.
 const TRACK_STOPS: usize = 7;
+/// The hex field and the two buttons at the end of its line.
+const HEX_LINE: [ColumnWidth; 3] = [ColumnWidth::fill(1.), ColumnWidth::Content, ColumnWidth::Content];
 
 /// The tabs, by their index in `ThemesUi::tab`.
 const CREATE: usize = 0;
@@ -279,7 +283,7 @@ impl ItemSource<usize> for Names<'_> {}
 /// The index of a committed choice over `labels`.
 fn select(ui: &mut Ui, label: &'static str, current: usize, labels: &[&'static str]) -> Option<usize> {
     let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, Label::from(*l))).collect();
-    Select::new(label, Bind::given(current), &entries).show(ui).events.committed().copied()
+    Select::new(label, Bind::given(current), &entries).sizing(Sizing::FillWidth).show(ui).events.committed().copied()
 }
 
 /// The color mode menu (CMYK, RGB, Lab and HSB) and its rows, each a rail and a number field, for the
@@ -552,10 +556,10 @@ fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
         d.sel = i;
     }
     sliders(ui, d, &mut mode, &mut held);
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&HEX_LINE).fill_width().id_salt("theme-hex").show(ui, |ui, _| {
         let hex = d.colors.get(d.sel).map(hex_rgba).unwrap_or(Rgba::rgb(0, 0, 0));
         let mut edited = hex;
-        HexField::hex(tl!("Color"), Bind::bound(&mut edited)).show(ui);
+        HexField::hex(tl!("Color"), Bind::bound(&mut edited)).sizing(Sizing::FillWidth).show(ui);
         // PLAN: assumed `Rgba::to_hex() -> String` ("#rrggbb"), as `Srgba::to_hex`.
         if edited != hex
             && let Some(c) = Color::from_hex(&edited.to_hex())
@@ -575,7 +579,7 @@ fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
             d.set_selected(c);
         }
     });
-    TextField::new(tl!("Name:"), Bind::bound(&mut d.name)).show(ui);
+    TextField::new(tl!("Name:"), Bind::bound(&mut d.name)).sizing(Sizing::FillWidth).show(ui);
     let st = &mut app.ui.color_themes_panel;
     st.mode = mode;
     st.held = held;
