@@ -888,7 +888,7 @@ fn a_graded_container_with_its_outline_behind_the_fill_shows_whole() {
     assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
     assert_eq!([outline, clip, inside].map(|n| n.extras().mask.is_some()), [false; 3]);
     let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
-    assert!(w.starts_with("CDR lenses, graded transparency"), "{w}");
+    assert_eq!(w, super::cdr::LENSES);
 }
 
 /// The mask of a graded transparency covers all that a hairline outline can paint, miter spikes
@@ -929,7 +929,7 @@ fn graded_transparencies_left_out_leave_the_gradients_their_stops() {
     let items = &art[1024].appearance.items;
     assert!(matches!(items.as_slice(), [AppearanceItem::Fill(f)] if matches!(f.paint, Paint::Gradient(_))), "{items:?}");
     let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
-    assert!(w.starts_with("CDR lenses, graded transparency"), "{w}");
+    assert_eq!(w, super::cdr::LENSES);
 }
 
 /// A bitmap that the drawing crops keeps its pixels and is clipped to the crop, without a warning.

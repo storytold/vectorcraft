@@ -140,6 +140,10 @@ fn line_spacing_fits_a_font_beside_the_drawing() {
     use vectorcraft_doc::CharStyle;
     use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
 
+    if !crate::tests::in_own_process("cmd::fileio::tests_cdr::line_spacing_fits_a_font_beside_the_drawing") {
+        return;
+    }
+
     // The face is much taller than any text face: its ascent and descent in ems.
     const FAMILY: &str = "Cdr Leading Beside Sans";
     const HEIGHT: f64 = 3.0;
