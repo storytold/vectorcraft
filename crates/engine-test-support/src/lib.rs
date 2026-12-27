@@ -64,6 +64,13 @@ pub fn key_guide(s: &Session) -> Option<usize> {
     st.selection.key_guide.and_then(|k| vectorcraft_engine::cmd::guide_indexes(&st.doc, &[k]).first().copied())
 }
 
+/// Stop the clock of this thread's searches for the fonts next to a document, so a busy machine
+/// doesn't cut them short.
+pub fn stop_font_search_clock() {
+    use vectorcraft_engine::cmd::documentfonts::{SearchClock, set_search_clock};
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
+}
+
 /// A call to `cmd` with `p` that must fail with "`key` must be true or false".
 pub fn not_a_switch(cmd: &str, p: serde_json::Value, key: &str) -> (String, serde_json::Value, String) {
     (cmd.to_string(), p, format!("`{key}` must be true or false"))
