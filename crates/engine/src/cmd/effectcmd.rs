@@ -572,10 +572,10 @@ pub fn pathfinder_effect_options(s: &Session) -> effects::PathfinderEffectOption
     }
 }
 
-const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compound path (`item: null`)";
+const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compound path (`item: null`, excluding guides and clipping paths)";
 
 fn accepts_on_art(node: &Node, item: Option<usize>) -> bool {
-    item.is_none() && matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+    item.is_none() && matches!(node.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
 }
 
 /// The effect an apply request names, including the older `id` parameter.

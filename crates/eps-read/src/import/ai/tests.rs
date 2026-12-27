@@ -17014,6 +17014,13 @@ fn an_object_with_path_effects_comes_in_as_itself_with_them_live() {
     assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
 }
 
+const SCRIBBLE_FILTER: (&str, &str) = (
+    "Adobe Scribble Fill",
+    "0 /Real (SpacingVariation) ,\n0 /Real (ScribbleVariation) ,\n0 /Real (EdgeOverlapVariation) ,\n30 /Real (Angle) ,\n\
+     1.5 /Real (StrokeWidth) ,\n0 /Real (EdgeOverlap) ,\n0 /Real (Scribbliness) ,\n5 /Real (Spacing) ,\n",
+);
+const SHAPE_FILTER: (&str, &str) = ("Adobe Shape Effects", "0 /Int (Shape) ,\n0 /Real (Absolute) ,\n10 /Real (RelWidth) ,\n10 /Real (RelHeight) ,\n");
+
 /// Outline Stroke, Scribble and Convert to Shape over a fill under a stroke work on what these draw
 /// (`onArt`) where the drawn look has the paints that gives, and on the path where the look is one
 /// shape with both paints. The style's fill and stroke come in either way.
@@ -17037,18 +17044,15 @@ fn an_effect_on_a_fill_and_stroke_works_on_what_its_drawn_look_shows() {
     let red_line = "0 1 1 0 1 0 0 XA\n";
     let own = rect_path(20.0, 20.0, 60.0, 50.0);
     let (outer, inner) = (rect_path(18.0, 18.0, 62.0, 52.0), rect_path(22.0, 22.0, 58.0, 48.0));
-    let scribble = "0 /Real (SpacingVariation) ,\n0 /Real (ScribbleVariation) ,\n0 /Real (EdgeOverlapVariation) ,\n30 /Real (Angle) ,\n\
-        1.5 /Real (StrokeWidth) ,\n0 /Real (EdgeOverlap) ,\n0 /Real (Scribbliness) ,\n5 /Real (Spacing) ,\n";
-    let shape = "0 /Int (Shape) ,\n0 /Real (Absolute) ,\n10 /Real (RelWidth) ,\n10 /Real (RelHeight) ,\n";
     let lines = "20 20 m\n60 50 L\n";
     let outlined = format!("{blue}{own}f\n{RED}1 XR\n*u\n{outer}f\n{inner}f\n*U\n0 XR\n");
     let hatched = format!("1.5 w\n0 0 0 0 0 0 1 XA\n{lines}S\n{red_line}{lines}S\n");
     for (name, keys, id, on_art, whole) in [
         ("Adobe Outline Stroke", "", "path.outlineStroke", outlined, &outer),
-        ("Adobe Scribble Fill", scribble, "stylize.scribble", hatched, &own),
+        (SCRIBBLE_FILTER.0, SCRIBBLE_FILTER.1, "stylize.scribble", hatched, &own),
         (
-            "Adobe Shape Effects",
-            shape,
+            SHAPE_FILTER.0,
+            SHAPE_FILTER.1,
             "convertToShape.rectangle",
             format!("{red_line}4 w\n{}S\n", rect_path(8.0, 8.0, 72.0, 62.0)),
             &rect_path(10.0, 10.0, 70.0, 60.0),
@@ -17084,6 +17088,28 @@ fn an_effect_on_a_fill_and_stroke_works_on_what_its_drawn_look_shows() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn scribble_on_a_fill_requires_a_look_of_matching_strokes() {
+    let own = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
+    let strokes = "0 0 0 0 0 0 1 XA\n1.5 w\n20 20 m\n60 50 L\nS\n";
+    let blue = BLUE_FILL.unwrap();
+    let filled = format!("{blue}{}f\n", rect_path(10.0, 10.0, 70.0, 60.0));
+    for ((name, keys), id, look, on_art) in [
+        (SCRIBBLE_FILTER, "stylize.scribble", format!("{strokes}25 20 m\n60 45 L\nS\n"), Some(true)),
+        (SCRIBBLE_FILTER, "stylize.scribble", format!("{strokes}2 w\n25 20 m\n60 45 L\nS\n"), None),
+        (SCRIBBLE_FILTER, "stylize.scribble", filled.clone(), None),
+        (SHAPE_FILTER, "convertToShape.rectangle", filled, None),
+    ] {
+        let object = format!("0 Ae\nu\n{look}U\n%_{blue}%_{own}f\n1 (Bent) XW\n");
+        let r = read_ok(&format!("{}{}", distort_styles(name, keys, BLUE_FILL), layer(&object)));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        assert!(object.appearance.stroke().is_none());
+        let [e] = object.appearance.effects.as_slice() else { panic!("{object:#?}") };
+        assert_eq!((e.id.as_str(), e.params["onArt"].as_bool()), (id, on_art), "{look}");
     }
 }
 

@@ -875,6 +875,33 @@ fn on_art_effects_require_a_whole_path() {
     }
 }
 
+#[test]
+fn on_art_effects_refuse_guides_and_clipping_paths() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    for (is_guide, is_clip) in [(true, false), (false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set path flags", |d, _| {
+            let NodeKind::Path { guide, clipping, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { unreachable!() };
+            *guide = is_guide;
+            *clipping = is_clip;
+            Ok(())
+        })
+        .unwrap();
+        let apply = |params| json!({"id": id, "item": null, "effect": "stylize.scribble", "params": params});
+        let on = json!({"onArt": true});
+        let why = "`onArt` requires an effect on a whole path or compound path";
+        let e = s.execute("effect.apply", &apply(on.clone())).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+
+        s.execute("effect.apply", &apply(json!({}))).unwrap();
+        let e = s.execute("effect.setParams", &json!({"id": id, "item": null, "index": 0, "params": on})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
 /// The Transform effect (`distort.transform`) is held to its params description: `effect.apply`
 /// and `effect.setParams` refuse each of its on/off options given as text, such as `reflectX:
 /// "false"`, and each of its numbers given as text, such as `copies: "0"`, and leave the effect

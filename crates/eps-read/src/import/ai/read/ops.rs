@@ -3816,13 +3816,15 @@ fn styled(
 /// object's fills and strokes draw (`onArt`) and not on its path: its one shown Outline Stroke,
 /// Scribble or Convert to Shape, where drawn look `look` has the paints that gives. Another visible
 /// geometry effect, a row with its own effects, a stroke that is not a plain line, or a look without
-/// paths leaves the mode off. So does a Scribble or Convert to Shape on fills alone.
+/// paths leaves the mode off.
 ///
 /// - Outline Stroke: the look has no strokes. That of fills alone also has the path's own bounds.
-/// - Scribble: the look has no strokes, or it has only strokes as wide as the scribble's lines.
-/// - Convert to Shape: the look has only strokes, or only fills, as the topmost of the object's fills
-///   and strokes is one or the other, and its box is not the one that the path's own bounds give where
-///   the object draws nothing else.
+/// - Scribble: the look has filled hatching over a stroked object, or only strokes as wide as the
+///   scribble's lines. A matching width distinguishes the stroked look when the object has a fill
+///   or none of its original strokes match that width.
+/// - Convert to Shape: the object has a stroke. The look has only strokes or only fills, matching
+///   the object's topmost paint, and a stroke-only object's look has a different box from the one
+///   the path's own bounds give.
 fn effect_on_art(object: &Node, appearance: &Appearance, look: &Node, paints: &StylePaints) -> Option<usize> {
     if !matches!(object.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) {
         return None;
@@ -3858,14 +3860,14 @@ fn effect_on_art(object: &Node, appearance: &Appearance, look: &Node, paints: &S
             let (look, own) = (shown.bounds?, object.geometric_bounds()?);
             shown.widths.is_empty() && near(look.x0, own.x0) && near(look.y0, own.y0) && near(look.x1, own.x1) && near(look.y1, own.y1)
         }
-        _ if !has_stroke => false,
         "stylize.scribble" => {
             let line = params["strokeWidth"].as_f64()?;
             let as_wide = |w: f64| (w - line).abs() <= 0.01 * line;
             // A stroke as wide as the lines tells nothing apart on an object without a fill.
             let told = has_fill || !drawn.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if as_wide(s.width)));
-            shown.widths.is_empty() || (told && !shown.fills && shown.widths.iter().all(|w| as_wide(w / k)))
+            if shown.widths.is_empty() { has_stroke } else { told && !shown.fills && shown.widths.iter().all(|w| as_wide(w / k)) }
         }
+        _ if !has_stroke => false,
         _ => {
             let one_kind = if drawn.last()?.is_fill() { shown.widths.is_empty() } else { !shown.fills };
             one_kind && (has_fill || !is_box_of(shown.bounds?, object.geometric_bounds()?, &params, k))

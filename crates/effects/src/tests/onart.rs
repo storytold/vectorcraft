@@ -192,6 +192,20 @@ fn convert_to_shape_on_art_draws_one_shape_with_the_topmost_paint() {
 }
 
 #[test]
+fn convert_to_shape_on_art_excludes_a_contour_that_fills_no_area() {
+    let params = json!({"onArt": true, "relative": true, "extraW": 0.0, "extraH": 0.0});
+    let mut n = square("convertToShape.rectangle", params);
+    n.appearance.items.truncate(1);
+    let expected = drawn(&n);
+    let NodeKind::Path { path, .. } = &mut n.kind else { unreachable!() };
+    path.subpaths.push(SubPath::polyline(&[Point::new(200.0, 0.0), Point::new(300.0, 0.0)], false));
+    let art = drawn(&n);
+    let ([(actual, paint)], [(expected, expected_paint)]) = (art.as_slice(), expected.as_slice()) else { panic!("{art:?}") };
+    assert!(near(*actual, *expected), "{actual:?} vs {expected:?}");
+    assert_eq!(paint, expected_paint);
+}
+
+#[test]
 fn convert_to_shape_on_art_ignores_a_fill_without_area() {
     let params = json!({"onArt": true, "relative": true, "extraW": 0.0, "extraH": 0.0});
     let mut n = square("convertToShape.rectangle", params);
