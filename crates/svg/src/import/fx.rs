@@ -174,12 +174,14 @@ struct Shape {
     dy: f64,
     moved: bool,
     inverted: bool,
+    /// Alpha was divided by the single solid fill's opacity, preserving geometric coverage.
+    normalized: bool,
 }
 
 impl Shape {
-    /// The silhouette as it is.
+    /// Unblurred, unmoved and uninverted, independent of its coverage normalization.
     fn plain(self) -> bool {
-        self == Shape::default()
+        self == Shape { normalized: self.normalized, ..Shape::default() }
     }
 }
 
@@ -289,9 +291,11 @@ impl V {
         };
         Some(match (self, mask) {
             (V::Flood(color, opacity), V::Alpha(shape)) => V::Paint { shape, color, opacity, clipped: false },
-            (V::Paint { shape, color, opacity, .. }, V::Alpha(s)) if s.plain() => V::Paint { shape, color, opacity, clipped: true },
-            (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted => V::Feathered(s.sd),
-            (f @ V::Feathered(_), V::Alpha(s)) if s.plain() => f,
+            (V::Paint { shape, color, opacity, .. }, V::Alpha(s)) if s.plain() && s.normalized == shape.normalized => {
+                V::Paint { shape, color, opacity, clipped: true }
+            }
+            (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted && !s.normalized => V::Feathered(s.sd),
+            (f @ V::Feathered(_), V::Alpha(s)) if s.plain() && !s.normalized => f,
             _ => return None,
         })
     }
@@ -371,18 +375,30 @@ fn even_space(ts: Affine) -> bool {
 /// ([`kept`]), else as the live effects nearest them (a blur that differs by direction drawn as
 /// an even one). With whether they are live effects. `None` when none of these takes them.
 pub(super) fn imported(
-    filters: &[Arc<Filter>],
+    group: &usvg::Group,
     ts: Affine,
     blends: &HashMap<String, String>,
     sources: &HashMap<String, Source>,
 ) -> Option<(Vec<Effect>, bool)> {
-    if let Some(fx) = effects(filters, ts, blends, Blurs::Exact) {
+    let filters = group.filters();
+    let alpha = single_fill_alpha(group);
+    if let Some(fx) = effects(filters, ts, blends, Blurs::Exact, alpha) {
         return Some((fx, true));
     }
     if let Some(fx) = kept(filters, ts, sources) {
         return Some((fx, false));
     }
-    effects(filters, ts, blends, Blurs::Nearest).map(|fx| (fx, true))
+    effects(filters, ts, blends, Blurs::Nearest, alpha).map(|fx| (fx, true))
+}
+
+/// Only a lone solid-filled path has a known paint opacity, independent of its coverage.
+/// A gain matching that opacity's inverse can represent the exporter's Inner Glow silhouette;
+/// arbitrary gains, images, strokes and groups are not equivalent.
+fn single_fill_alpha(group: &usvg::Group) -> Option<f32> {
+    let [usvg::Node::Path(path)] = group.children() else { return None };
+    let fill = path.fill()?;
+    let alpha = fill.opacity().get();
+    (path.stroke().is_none() && matches!(fill.paint(), usvg::Paint::Color(_)) && alpha > 0.0 && alpha < 1.0).then_some(alpha)
 }
 
 fn color(c: usvg::Color) -> Color {
@@ -390,7 +406,7 @@ fn color(c: usvg::Color) -> Color {
 }
 
 /// Transfer functions on the source or its silhouette, separately from filter graph traversal.
-fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option<V> {
+fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, source_alpha: Option<f32>) -> Option<V> {
     let identity = [r, g, b].iter().all(|f| matches!(f, TransferFunction::Identity));
     let invert = match a {
         TransferFunction::Table(t) => t.as_slice() == [1.0, 0.0],
@@ -406,6 +422,9 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
         [Some(r), Some(g), Some(b)] if r == g && g == b && (srgb || r == 0.0 || r == 1.0) => Some(r),
         _ => None,
     };
+    let normalized = matches!(a, TransferFunction::Linear { slope, intercept }
+        if *slope > 1.0 && *intercept == 0.0
+            && source_alpha.is_some_and(|alpha| (*slope * alpha - 1.0).abs() <= 1e-5));
     let solid = matches!(a,TransferFunction::Linear {slope,intercept} if *slope>=255.0 && *intercept==0.0);
     let subtract = |f: &TransferFunction| match f {
         TransferFunction::Linear { slope, intercept } if *slope == 1.0 && (-1.0..=0.0).contains(intercept) => Some(-*intercept),
@@ -423,7 +442,8 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
     }
     match (v, keep, opacity) {
         (V::Alpha(s), _, _) if identity && invert && s.sd == 0.0 => Some(V::Alpha(Shape { inverted: !s.inverted, ..s })),
-        (V::Alpha(s), _, _) if identity && solid && s.plain() => Some(V::Alpha(s)),
+        (V::Alpha(s), _, _) if identity && normalized && s.plain() && !s.normalized => Some(V::Alpha(Shape { normalized: true, ..s })),
+        (V::Alpha(s), _, _) if identity && solid && s.plain() && !s.normalized => Some(V::Alpha(s)),
         (v @ (V::Graphic | V::Blurred(..) | V::Shade { .. }), Some(keep), Some(opacity)) => v.scaled(keep, opacity),
         _ => None,
     }
@@ -432,10 +452,10 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
 /// Evaluate one filter's primitives, `k` the scale from its user space to the document, `even`
 /// when that scale is the same in every direction ([`even_space`]), blurs read as `blurs` says.
 /// `None` when one does something the effects cannot represent.
-fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs) -> Option<V> {
+fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, source_alpha: Option<f32>) -> Option<V> {
     let mut results: HashMap<&str, V> = HashMap::new();
     let mut last = V::Graphic;
-    for p in f.primitives() {
+    for (index, p) in f.primitives().iter().enumerate() {
         let input = |i: &Input| -> Option<V> {
             match i {
                 Input::SourceGraphic => Some(V::Graphic),
@@ -501,7 +521,13 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs) -> Option<V> {
                 _ => return None,
             },
             Kind::ComponentTransfer(c) => {
-                transferred(input(c.input())?, [c.func_r(), c.func_g(), c.func_b(), c.func_a()], p.color_interpolation() == ColorInterpolation::SRGB)?
+                let alpha = source_alpha.filter(|_| index == 0 && matches!(c.input(), Input::SourceAlpha));
+                transferred(
+                    input(c.input())?,
+                    [c.func_r(), c.func_g(), c.func_b(), c.func_a()],
+                    p.color_interpolation() == ColorInterpolation::SRGB,
+                    alpha,
+                )?
             }
             // Our Outer Glow's silhouette grown by a quarter raster pixel (`export`): a dilation of a
             // plain silhouette by up to that much at 72 ppi is that step.
@@ -511,13 +537,13 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs) -> Option<V> {
                     && f64::from(m.radius_x().get()) * k <= 0.25 + 1e-6 =>
             {
                 match input(m.input())? {
-                    V::Alpha(s) if s.plain() => V::Alpha(s),
+                    V::Alpha(s) if s.plain() && !s.normalized => V::Alpha(s),
                     _ => return None,
                 }
             }
             Kind::DropShadow(d) if matches!(input(d.input())?, V::Graphic) => {
                 let sd = sd(d.std_dev_x().get(), d.std_dev_y().get(), even, blurs)?;
-                let shape = Shape { sd, dx: d.dx() as f64, dy: d.dy() as f64, moved: true, inverted: false };
+                let shape = Shape { sd, dx: d.dx() as f64, dy: d.dy() as f64, moved: true, ..Shape::default() };
                 V::Stack(vec![V::Paint { shape, color: color(d.color()), opacity: d.opacity().get(), clipped: false }, V::Graphic])
             }
             _ => return None,
@@ -532,25 +558,25 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs) -> Option<V> {
 /// document by `ts`; `blends`: the modes our export recorded ([`blends`]); `blurs`: how a blur
 /// that differs by direction reads ([`Blurs`]). `None` when one of them isn't an effect the
 /// canvas draws.
-fn effects(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>, blurs: Blurs) -> Option<Vec<Effect>> {
+fn effects(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>, blurs: Blurs, source_alpha: Option<f32>) -> Option<Vec<Effect>> {
     let k = ts.determinant().abs().sqrt();
     let even = even_space(ts);
     let [a, b, c, d, _, _] = ts.as_coeffs();
     let along = |dx: f64, dy: f64| Vec2::new(a * dx + c * dy, b * dx + d * dy);
     let num = |v: f64| (v * 1000.0).round() / 1000.0;
     let mut out = vec![];
-    for f in filters {
+    for (index, f) in filters.iter().enumerate() {
         let blur = |sd: f64| num(2.0 * sd * k);
         let mode = blends.get(f.id()).map_or("normal", String::as_str);
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
-        let (id, params) = match eval(f, k, even, blurs)? {
+        let (id, params) = match eval(f, k, even, blurs, source_alpha.filter(|_| index == 0))? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": blur(sd) })),
             V::Feathered(sd) => ("stylize.feather", json!({ "radius": blur(sd) })),
             V::Stack(layers) => match layers.as_slice() {
-                [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted => {
+                [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
                     let (color, opacity) = paint(*color, *opacity);
                     if shape.moved {
                         let v = along(shape.dx, shape.dy);

@@ -1302,24 +1302,35 @@ impl Writer<'_> {
                     flood(color, *opacity)
                 ),
                 RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
-                    // A translucent solid fill still has a solid outline. Like Outer Glow,
-                    // blur and clip against its silhouette, not the paint's fractional alpha.
-                    // Don't solidify images, patterns or the pixels of a preceding raster effect.
+                    // Remove only the solid fill's paint opacity. Saturating SourceAlpha would
+                    // also saturate the fractional coverage of antialiased pixels at its edge.
+                    // Don't normalize images, patterns or the pixels of a preceding raster effect.
                     let mut paints = n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i));
-                    let solid = k == 0
-                        && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                        && matches!(paints.next(), Some(vectorcraft_doc::AppearanceItem::Fill(fill))
-                            if matches!(fill.paint, Paint::Solid { .. })
-                                && fill.opacity > 0.0 && fill.opacity < 1.0
-                                && (!std::ptr::eq(effects, n.appearance.effects.as_slice()) || !has_raster(&fill.effects)))
-                        && paints.next().is_none();
-                    let (silhouette, alpha) = if solid {
+                    let fill_opacity = match paints.next() {
+                        Some(vectorcraft_doc::AppearanceItem::Fill(fill))
+                            if k == 0
+                                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                                && matches!(fill.paint, Paint::Solid { .. })
+                                && fill.opacity > 0.0
+                                && fill.opacity < 1.0
+                                && (!std::ptr::eq(effects, n.appearance.effects.as_slice()) || !has_raster(&fill.effects))
+                                && paints.next().is_none() =>
+                        {
+                            // Match the fill-opacity written by fill_props, including its rounding.
+                            fmt_num(f64::from(fill.opacity), 3).parse::<f64>().ok().filter(|o| *o > 0.0 && *o < 1.0)
+                        }
+                        _ => None,
+                    };
+                    let (silhouette, alpha) = if let Some(opacity) = fill_opacity {
                         (
-                            "<feComponentTransfer in=\"SourceAlpha\" result=\"silhouette\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>",
+                            format!(
+                                "<feComponentTransfer in=\"SourceAlpha\" result=\"silhouette\"><feFuncA type=\"linear\" slope=\"{}\"/></feComponentTransfer>",
+                                fmt_num(1.0 / opacity, 6)
+                            ),
                             "silhouette",
                         )
                     } else {
-                        ("", "SourceAlpha")
+                        (String::new(), "SourceAlpha")
                     };
                     // Edge: the blurred inverse silhouette; Center: the blurred silhouette; both clipped to the shape.
                     let src = if *center {

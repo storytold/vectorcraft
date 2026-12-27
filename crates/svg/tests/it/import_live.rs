@@ -962,6 +962,57 @@ fn exported_inner_glows_follow_the_shape_of_translucent_fill() {
     }
 }
 
+#[test]
+fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
+    for source in ["center", "edge"] {
+        let mut exported = Vec::new();
+        let mut translucent = String::new();
+        for opacity in [1.0, 0.5, 0.33333] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(50.75, 20.0, 150.75, 100.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+            );
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+            n.appearance.effects.push(Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"blur": 12.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": source}),
+                visible: true,
+            });
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let out = export(&d, &ExportOptions::default());
+            let image = resvg_render(&out, 200, 120);
+            // White and blue both have a full blue channel, so blue lost here measures only
+            // yellow glow coverage, which should not depend on opacity of the blue fill.
+            exported.push(image.over_white(50, 60)[2]);
+            assert_eq!(image.over_white(49, 60), [255; 3]);
+            if opacity == 0.5 {
+                translucent = out;
+            }
+        }
+        assert!(
+            exported[0] < 255 && exported[1..].iter().all(|&v| exported[0].abs_diff(v) <= 12),
+            "{source}: blue at the fractionally covered pixel, opaque vs. translucent: {exported:?}"
+        );
+        let (back, w) = import_with_report(&translucent).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(effects(&back).iter().any(|e| e.id == "stylize.innerGlow"));
+        // Arbitrary gains and clips against the unnormalized input aren't our Inner Glow.
+        for other in [
+            translucent.replace("slope=\"2\"", "slope=\"3\""),
+            translucent.replace("in2=\"silhouette\" operator=\"in\" result=\"paint\"", "in2=\"SourceAlpha\" operator=\"in\" result=\"paint\""),
+        ] {
+            assert_ne!(other, translucent);
+            let (back, w) = import_with_report(&other).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            assert!(art(&back).iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "svg.filter")));
+            assert!(!art(&back).iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "stylize.innerGlow")));
+        }
+    }
+}
+
 /// A blue square of `opacity` and `blend` with `effects`, over a yellow square as large as it when
 /// `backdrop`.
 fn faded_square(opacity: f32, blend: BlendMode, effects: &[Effect], backdrop: bool) -> Document {
