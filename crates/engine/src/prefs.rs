@@ -14,7 +14,7 @@ pub enum DrawMode {
 
 /// Plug-ins & Scratch Disks › Plug-in Instruction Budget: the instructions an object filter's run
 /// may use ([`vectorcraft_plugins::Plugin::large_limits`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginBudget {
     /// The plug-in's own limits.
@@ -23,19 +23,6 @@ pub enum PluginBudget {
     /// At least [`vectorcraft_plugins::LARGE_FUEL`] instructions besides those for each byte of
     /// input; the time budget is unchanged.
     Large,
-}
-
-/// A saved Plug-in Instruction Budget: any value but `large`, of any type, reads as Normal, and the
-/// other preferences are read as they are.
-fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<PluginBudget, D::Error> {
-    let saved = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
-}
-
-/// An off-by-default option that only a saved `true` turns on; malformed values leave other preferences intact.
-fn saved_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-    let saved = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(saved.as_bool().unwrap_or(false))
 }
 
 /// A saved Default Language as its tag: older preferences hold the language's name, and one the list
@@ -475,7 +462,6 @@ pub struct Prefs {
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
-    #[serde(deserialize_with = "plugin_budget")]
     pub plugin_instruction_budget: PluginBudget,
     pub scratch_primary: String,
     pub scratch_secondary: String,
@@ -591,13 +577,11 @@ pub struct Prefs {
     /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
     /// is run without that parameter. It has no row in the Preferences window: File › Export
     /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
-    #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     /// File Handling › Warn When Type Runs Over an Artboard's Edge: an export that crops to its
     /// pages or artboards (PDF, EPS and SVG of chosen artboards, EMF, HP-GL, the raster formats)
     /// warns about the type whose glyphs run over the edge of one, as the part past the edge isn't
     /// drawn, naming the objects (#3784). Off by default; off, no type is measured.
-    #[serde(deserialize_with = "saved_true")]
     pub warn_type_over_artboard_edge: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
@@ -737,7 +721,6 @@ pub struct Prefs {
     /// by default): File Explorer and the file dialogs show the app icon for native documents and
     /// templates instead of a picture of the first artboard. The desktop app carries it to the
     /// Explorer thumbnail handler (`apps/vectorcraft/src/windows_explorer_icons.rs`).
-    #[serde(deserialize_with = "saved_true")]
     pub explorer_app_icon: bool,
     /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
@@ -964,6 +947,36 @@ fn is_zero(v: &u32) -> bool {
 }
 
 impl Prefs {
+    /// The preferences saved as `saved`, and the keys whose value is not one the preference can
+    /// hold (text for a switch, say). Those preferences get their defaults and the others are read
+    /// as they are. A record of who chose a folder ([`cmd::prefscmds::CONFINED_FOLDERS`]) that
+    /// can't be read becomes one about no folder, so the folder saved with it is not read until it
+    /// is set again. A version ([`Self::tool_settings_version`], [`Self::defaults_version`]) that
+    /// can't be read is the current one, so no saved value is updated as if it were older.
+    pub fn from_saved(saved: &serde_json::Map<String, Value>) -> (Self, Vec<String>) {
+        if let Ok(prefs) = serde_json::from_value(Value::Object(saved.clone())) {
+            return (prefs, vec![]);
+        }
+        let mut unread = vec![];
+        let mut read = saved.clone();
+        read.retain(|key, value| {
+            let alone = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+            if serde_json::from_value::<Self>(Value::Object(alone)).is_ok() {
+                return true;
+            }
+            unread.push(key.clone());
+            let instead = match key.as_str() {
+                "toolSettingsVersion" => serde_json::json!(TOOL_SETTINGS_VERSION),
+                "defaultsVersion" => serde_json::json!(DEFAULTS_VERSION),
+                record if cmd::prefscmds::CONFINED_FOLDERS.contains(&record) => serde_json::json!(ConfinedFolder::default()),
+                _ => return false,
+            };
+            *value = instead;
+            true
+        });
+        (serde_json::from_value(Value::Object(read)).unwrap_or_default(), unread)
+    }
+
     /// The rule of the Selection tool's box. A saved rule this version does not have means Touching.
     pub fn marquee_mode(&self) -> vectorcraft_tools::MarqueeMode {
         match self.marquee_selection.as_str() {

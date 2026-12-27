@@ -393,6 +393,30 @@ fn old_pref_files_keep_their_brightness() {
     assert_eq!(a.session.prefs.ui_brightness, "light");
 }
 
+/// A saved preference of the wrong type starts with its default and the status bar names it, and the preferences
+/// saved with it are kept. Saved preferences that are no table at all start with every default. Without a value that
+/// can't be read, the status bar says nothing.
+#[test]
+fn a_saved_preference_that_cannot_be_read_leaves_the_others_as_saved() {
+    let default = Prefs::default();
+    let read = |saved: Value| {
+        let mut a = app();
+        a.ui.status.clear();
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        ((a.session.prefs.keyboard_increment, a.session.prefs.lock_guides_by_default), a.ui.status.clone())
+    };
+    assert_ne!(default.keyboard_increment, 7.0);
+    let label = vectorcraft_engine::cmd::prefscmds::spec("lockGuidesByDefault").unwrap().label;
+    let (kept, status) = read(json!({"keyboardIncrement": 7, "lockGuidesByDefault": "yes"}));
+    assert_eq!(kept, (7.0, default.lock_guides_by_default));
+    assert!(status.contains(label), "{status}");
+    let (none, status) = read(json!([7]));
+    assert_eq!(none, (default.keyboard_increment, default.lock_guides_by_default));
+    assert_ne!(status, "");
+    assert_eq!(read(json!({"keyboardIncrement": 7, "lockGuidesByDefault": true})), ((7.0, true), String::new()));
+}
+
 /// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
 /// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
 #[test]

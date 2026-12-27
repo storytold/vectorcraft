@@ -1,8 +1,9 @@
 //! The preferences' runtime half: carrying the engine preferences in the UI state, restoring them
 //! after a load, and pushing the UI-side ones into the renderer and the toolbar each frame.
 
+use serde_json::Value;
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES;
+use vectorcraft_engine::cmd::prefscmds::{GPU_PREFERENCES, spec};
 
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
@@ -13,11 +14,33 @@ pub fn snapshot(app: &mut VectorcraftApp) {
     app.ui.engine_prefs = app.session.prefs.to_json();
 }
 
+/// The engine preferences saved in the UI state. A preference whose saved value can't be read gets its default, and
+/// the log and the status bar name it.
+fn read_saved(app: &mut VectorcraftApp) -> Prefs {
+    let (prefs, unread) = match &app.ui.engine_prefs {
+        Value::Object(saved) => Prefs::from_saved(saved),
+        Value::Null => return Prefs::default(),
+        _ => {
+            log::warn!("the saved engine preferences are not a table, so they are not read");
+            app.status("The saved preferences could not be read, so the defaults are used");
+            return Prefs::default();
+        }
+    };
+    if !unread.is_empty() {
+        log::warn!("saved preferences with a value that can't be read: {}", unread.join(", "));
+        let name = |key: &String| spec(key).map_or(key.clone(), |s| s.label.to_string());
+        let notes: Vec<String> =
+            unread.iter().map(|key| format!("The saved value of {} could not be read, so its default is used", name(key))).collect();
+        app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    prefs
+}
+
 /// Restore engine prefs from `UiState` after the host loaded saved UI state, and hand its shortcut set to the key
 /// stage.
 pub fn restore(app: &mut VectorcraftApp) {
     crate::shortcut_editor::use_active_set(app);
-    let mut p: Prefs = serde_json::from_value(app.ui.engine_prefs.clone()).unwrap_or_default();
+    let mut p = read_saved(app);
     if app.ui.engine_prefs.is_null() {
         // Older preference files: keep the saved brightness.
         p.ui_brightness = app.ui.brightness.id().into();
