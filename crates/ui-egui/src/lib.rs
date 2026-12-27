@@ -129,9 +129,11 @@ pub mod updates_ui;
 pub mod workspaces;
 
 #[cfg(test)]
+use testing::control_bar as tests_removeanchors;
+#[cfg(test)]
 use tests::{
-    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, removeanchors as tests_removeanchors,
-    svg as tests_svg, synthetic as tests_synthetic, sysclip as tests_sysclip,
+    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, svg as tests_svg,
+    synthetic as tests_synthetic, sysclip as tests_sysclip,
 };
 /// What the interface's tests drive it with. It is part of this crate only in its own tests and with the feature
 /// `testing`, which only dev-dependencies turn on.
