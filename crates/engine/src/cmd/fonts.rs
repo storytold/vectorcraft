@@ -2151,10 +2151,9 @@ fn holds(n: &Node, id: NodeId) -> bool {
 }
 
 /// Whether `n` draws the area its members make instead of its members: a compound shape, or a
-/// group or layer with a visible Pathfinder effect other than Trap.
+/// group or layer with a Pathfinder effect that replaces them.
 fn cuts_members(n: &Node) -> bool {
-    use vectorcraft_render::effects as fx;
-    n.is_compound_shape() || (fx::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && fx::takes_pathfinder_options(&e.id)))
+    vectorcraft_render::effects::cuts_members(n)
 }
 
 /// The area `n` draws instead of its members ([`cuts_members`]), moved by `shift`, as a clip of

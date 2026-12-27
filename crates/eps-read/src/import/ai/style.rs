@@ -62,13 +62,15 @@
 //! effects (a path's stack of several fills and strokes when its drawn look places each of its
 //! gradients); others keep their drawn look. Effect › Pathfinder effects (`(Adobe Pathfinder)` in the
 //! object's chain) are read on a group with no fills or strokes of its own, which keeps its members.
+//! One listed before the chain's stack applies to the members, and one after it to what the stack paints
+//! ([`after_paint`]).
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, WidthProfile};
-use vectorcraft_effects::{PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
+use vectorcraft_effects::{PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
 
 use super::brush::PathBrush;
 use super::lex::{Lexer, Tok};
@@ -643,13 +645,14 @@ pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
 pub(super) fn art_styles_at(data: &[u8], ppi: f64) -> HashMap<String, ArtStyle> {
     #[cfg(any(test, feature = "work-count"))]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default(), ppi)
+    art_styles_in(data, &mut Names::default(), ppi, false)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
 /// the colours, gradients and patterns they paint with read by `names`, and the blurs' radii at the
-/// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either).
-pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap<String, ArtStyle> {
+/// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either). `own`:
+/// VectorCraft wrote the data ([`after_paint`]).
+pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, own: bool) -> HashMap<String, ArtStyle> {
     let mut styles = HashMap::new();
     let mut name: Option<String> = None;
     let mut filters: Vec<Filter> = vec![];
@@ -680,7 +683,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
             let filled = one_paint.as_ref().is_some_and(|one| one.xd && one.paint.paints == (false, true));
             let color = color.filter(|_| filled && !stroke_painted);
             let gradient = gradient.filter(|i| filled && !stroke_painted && !i.stroke && i.has_matrix());
-            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, simple_gradient: gradient, ..style(filters) };
+            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, simple_gradient: gradient, ..style(filters, own) };
             if let Some(one) = one_paint.filter(|_| filters.is_empty()) {
                 if let Some((mode, opacity)) = one.paint.xy {
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
@@ -2410,7 +2413,23 @@ pub fn affine(p: &serde_json::Value) -> bool {
     })
 }
 
-fn style(filters: &[Filter]) -> ArtStyle {
+/// Effect `e` of filter `f`, listed after the stack of the object's chain. A Pathfinder effect there
+/// applies after the object's fills and strokes, which changes what some operations draw
+/// ([`vectorcraft_effects::after_paint_matters`]). Earlier versions of VectorCraft listed every
+/// Pathfinder effect there, without the `DisplayString` it now writes for one that applies after the
+/// paint, so in its `own` data one without that text applies to the members.
+fn after_paint(mut e: Effect, f: &Filter, own: bool) -> Effect {
+    if vectorcraft_effects::after_paint_matters(&e.id)
+        && (!own || f.kinds.contains_key("DisplayString"))
+        && let Value::Object(params) = &mut e.params
+    {
+        params.insert(PATHFINDER_AFTER_PAINT.into(), json!(true));
+    }
+    e
+}
+
+/// The style of the filters `filters`. `own`: VectorCraft wrote them ([`after_paint`]).
+fn style(filters: &[Filter], own: bool) -> ArtStyle {
     let mut st = ArtStyle {
         named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
         plain: true,
@@ -2422,10 +2441,14 @@ fn style(filters: &[Filter]) -> ArtStyle {
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;
     let top = if filters[root].compound { b.children(root) } else { vec![root] };
+    let mut past_stack = false;
     for id in top {
         let f = &filters[id];
         match f.name.as_str() {
-            STACK if f.compound => b.stack(id, &mut st),
+            STACK if f.compound => {
+                b.stack(id, &mut st);
+                past_stack = true;
+            }
             FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH | CHAIN => {
                 if let Some((item, look)) = b.item(id) {
                     st.items.push(item);
@@ -2442,7 +2465,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
             }
             // The object's Pathfinder effects are read only in its own chain.
             _ => match effect(f, ANYTHING) {
-                Some(e) if chained || !is_pathfinder(&e.id) => st.effects.push(e),
+                Some(e) if chained || !is_pathfinder(&e.id) => st.effects.push(if past_stack { after_paint(e, f, own) } else { e }),
                 _ => b.plain = false,
             },
         }

@@ -486,10 +486,17 @@ pub const PATHFINDER_OPERATIONS: [&str; 12] = [
 
 /// Does what `n` draws replace its members by the closed areas a Pathfinder operation makes of them:
 /// is it a compound shape, or an object that a Pathfinder effect acts on ([`Node::runs_pathfinder`])
-/// with a visible one of [`PATHFINDER_OPERATIONS`]?
+/// with a visible one of [`PATHFINDER_OPERATIONS`] that takes the members' shapes first? With
+/// `afterPaint`, Subtract and Minus Back leave the members alone, and Crop takes their painted look.
 pub(crate) fn joins_members(n: &Node) -> bool {
-    let joins = |e: &Effect| e.visible && PATHFINDER_OPERATIONS.contains(&e.id.as_str());
-    n.is_compound_shape() || (n.appearance.effects.iter().any(joins) && n.runs_pathfinder())
+    let after_paint = |e: &Effect| e.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true);
+    let takes_members = |e: &&Effect| {
+        e.visible
+            && PATHFINDER_OPERATIONS.contains(&e.id.as_str())
+            && !(matches!(e.id.as_str(), "pathfinder.subtract" | "pathfinder.minusBack") && after_paint(e))
+    };
+    n.is_compound_shape()
+        || (n.runs_pathfinder() && n.appearance.effects.iter().find(takes_members).is_some_and(|e| e.id != "pathfinder.crop" || !after_paint(e)))
 }
 
 /// How many open and closed subpaths the path or compound path `n` has.
@@ -944,6 +951,20 @@ mod tests {
         shape.extras_mut().compound_shape = true;
         let drawn = doc(vec![]).with_open_fills_hidden_in(&shape).into_owned();
         assert!(keeps_fill(&drawn.children().unwrap()[1]), "a compound shape");
+    }
+
+    #[test]
+    fn crop_after_the_paint_hides_the_open_members_fill() {
+        let kind = NodeKind::Group { children: closed_and_open(), clip: false };
+        let mut crop = effect("pathfinder.crop", true);
+        assert!(keeps_fill(&drawn_members(&kind, std::slice::from_ref(&crop))[1]));
+        crop.params = serde_json::json!({"afterPaint": true});
+        let drawn = drawn_members(&kind, std::slice::from_ref(&crop));
+        assert!(keeps_fill(&drawn[0]));
+        assert!(!keeps_fill(&drawn[1]));
+        let add = effect("pathfinder.add", true);
+        assert!(!keeps_fill(&drawn_members(&kind, &[crop.clone(), add.clone()])[1]));
+        assert!(keeps_fill(&drawn_members(&kind, &[add, crop])[1]));
     }
 
     #[test]
