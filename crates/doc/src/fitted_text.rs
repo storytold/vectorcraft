@@ -829,7 +829,11 @@ mod tests {
         let mut t = text_on(&path_node(1, circle(100.0)), record(20.0));
         assert!(!t.follow_fitted_path(&path_node(1, circle(100.0))), "nothing changed");
         assert!(t.follow_fitted_path(&path_node(1, circle(150.0))));
-        assert!((t.type_path().unwrap().length() - std::f64::consts::TAU * 170.0).abs() < 0.1);
+        // The curve 20 pt outside is a full turn of 20 pt longer than the circle, whose four Bézier
+        // segments are 0.13 pt longer than a true circle of 150 pt.
+        let around = ArcPath::new(&PathData::single(circle(150.0))).len() + std::f64::consts::TAU * 20.0;
+        let length = t.type_path().unwrap().length();
+        assert!((length - around).abs() < 0.1, "{length}, not {around}");
         assert!(matches!(t.kind, TextKind::OnPath { start, end: None, .. } if start == 0.25));
         // A path too small for the distance: on the path itself until there is room again.
         let mut inside = text_on(&path_node(1, circle(100.0)), record(-50.0));
