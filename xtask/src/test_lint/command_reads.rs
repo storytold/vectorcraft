@@ -393,35 +393,36 @@ impl Engine {
         if nearer.is_empty() { all } else { nearer }
     }
 
-    /// The file of a crate of [`SPLIT`] that declares what `path` at `at` in `code` names, directly
-    /// or through an import.
-    fn split_file(&self, path: &str, code: usize, at: usize) -> Option<String> {
-        let imported = |name: &str| {
-            let (path, (from, to)) = self.split[code].get(name)?;
-            (*from <= at && at <= *to).then_some(path.as_str())
-        };
-        let Some((modules, name)) = path.rsplit_once("::") else { return imported(path).and_then(declaring_file) };
-        if modules.starts_with(char::is_uppercase) {
-            return imported(modules).and_then(declaring_file);
-        }
-        let (root, rest) = path.split_once("::")?;
-        if let Some(file) = imported(root).and_then(|head| declaring_file(&format!("{head}::{rest}"))) {
-            return Some(file);
-        }
+    /// The function of a crate of [`SPLIT`] that `path` at `at` in `code` names by its full path or by an
+    /// import, whatever name the import gives it.
+    fn imported(&self, path: &str, code: usize, at: usize) -> Option<usize> {
+        let (root, rest) = path.split_once("::").map_or((path, None), |(root, rest)| (root, Some(rest)));
+        let import = self.split[code].get(root).filter(|(_, (from, to))| (*from..=*to).contains(&at));
+        let full = import.map_or_else(|| path.to_owned(), |(head, _)| rest.map_or_else(|| head.clone(), |rest| format!("{head}::{rest}")));
+        let file = declaring_file(&full)?;
+        self.named(&full, None).into_iter().find(|&i| self.codes[self.functions[i].code].path == file)
+    }
+
+    /// The file of a crate of [`SPLIT`] with the function that the module of `path` exports, when it is only one.
+    fn exported_from(&self, path: &str) -> Option<String> {
+        let (modules, name) = path.rsplit_once("::")?;
         let module = modules.rsplit("::").next();
         let of_module = self.codes.iter().zip(&self.split).filter(|(code, _)| code.used_at.is_none() && Some(module_name(&code.path)) == module);
         let exported = of_module.filter_map(|(_, names)| names.get(name)).filter(|(_, scope)| scope.0 == 0);
         let mut files: Vec<String> = exported.filter_map(|(path, _)| declaring_file(path)).collect();
         files.dedup();
-        declaring_file(path).or_else(|| files.first().filter(|_| files.len() == 1).cloned())
+        files.pop().filter(|_| files.is_empty())
     }
 
     /// The function that the path `path` at `at` in `code` names. `None` when it can name several, or
     /// something that is not a function of the engine.
     fn only(&self, path: &str, code: usize, at: usize) -> Option<usize> {
+        if let Some(function) = self.imported(path, code, at) {
+            return Some(function);
+        }
         let mut named = self.named(path, Some(code));
         if named.len() > 1
-            && let Some(file) = self.split_file(path, code, at)
+            && let Some(file) = self.exported_from(path)
         {
             named.retain(|&i| self.codes[self.functions[i].code].path == file);
         }
@@ -1123,6 +1124,7 @@ mod tests {
             let size = format!("use vectorcraft_engine_base::params::given;\n{size}");
             let read = found(&[
                 ("crates/engine/src/cmd/size.rs", other),
+                ("crates/engine/src/cmd/helper.rs", &format!("{other}{}", other.replace("set", "put"))),
                 ("crates/engine/src/cmd/a.rs", &src),
                 ("crates/addons/src/arrange/size.rs", &size),
                 ("crates/addons/src/arrange/color.rs", other),
@@ -1135,6 +1137,7 @@ mod tests {
             ("use vectorcraft_addons::arrange::{color::{self, Color}, size::{Size, set}};", "set"),
             ("use vectorcraft_addons::arrange::size;", "size::set"),
             ("use vectorcraft_addons::arrange::size::{self};", "size::set"),
+            ("use vectorcraft_addons::arrange::size as helper;", "helper::set"),
             ("", "vectorcraft_addons::arrange::size::set"),
             ("", "use vectorcraft_addons::arrange::size::set; set"),
             ("use vectorcraft_addons::arrange::size::set;\n#[cfg(test)]\nmod tests {\n    use vectorcraft_addons::arrange::color::set;\n}", "set"),
@@ -1148,6 +1151,7 @@ mod tests {
         ] {
             assert_eq!(read(import, call), [""; 0], "any `set` can be the one called: {import} {call}");
         }
+        assert_eq!(read("use vectorcraft_addons::arrange::size::set as put;", "put"), [""; 0], "the `put` of `helper.rs` is not the one called");
         let parent = "pub(crate) use vectorcraft_engine_base::params::given;\n";
         let src = format!(
             "pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) {{ crate::cmd::given(p, \"height\"); }}\n"
