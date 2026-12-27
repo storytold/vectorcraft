@@ -836,7 +836,7 @@ pub fn valid_icc(icc: &[u8], space: [u8; 4]) -> bool {
 }
 
 /// The most bytes of an ICC profile a TIFF's tag 34675 is read with (16 MiB).
-const MAX_TIFF_ICC: u64 = 16 << 20;
+const MAX_TIFF_ICC: u64 = MAX_ICC as u64;
 
 /// The ICC profile of TIFF tag 34675 (ICCProfile, of type UNDEFINED or BYTE) of the image `d`
 /// reads, as its bytes; `None` without one and for one over [`MAX_TIFF_ICC`] bytes.
@@ -1111,7 +1111,8 @@ struct CmykSource {
 /// Does any directory in TIFF `bytes` declare an ICC, XMP, Photoshop or descriptive text tag
 /// whose payload exceeds [`MAX_TIFF_ICC`] (individually or combined)? Checked before
 /// `craft_image_codecs` opens the file so its metadata reader cannot allocate oversized payloads
-/// for a small raster.
+/// for a small raster. A stored spot PSD budgets its composite description (including its
+/// hex-encoded clipping path) and its bounded plate descriptions separately from the ICC profile.
 fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
     let le = bytes.starts_with(b"II");
     let big = match bytes.get(..4) {
@@ -1148,7 +1149,8 @@ fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
     const MAX_IFD_SCAN: usize = 4096;
     let mut seen = Vec::new();
     let mut total = 0u64;
-    for _ in 0..MAX_IFD_SCAN {
+    let (mut extended_description, mut saw_description) = (false, false);
+    for directory in 0..MAX_IFD_SCAN {
         if ifd == 0 || seen.contains(&ifd) {
             return false;
         }
@@ -1166,6 +1168,7 @@ fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
             return false;
         };
         let entry_len = 4 + 2 * word_len;
+        let mut saw_plate_description = false;
         for i in 0..count {
             let Some(e) = i.checked_mul(entry_len).and_then(|d| first.checked_add(d)) else {
                 return false;
@@ -1173,6 +1176,44 @@ fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
             let (Some(tag), Some(ty), Some(tag_count)) = (u16_at(e), e.checked_add(2).and_then(u16_at), e.checked_add(4).and_then(word)) else {
                 return false;
             };
+            if directory == 0 && tag == 270 {
+                // Match the actual IFD entry being counted. A second description must not
+                // change what the decoder considers the first directory's description.
+                if extended_description {
+                    return true;
+                }
+                if ty == 2
+                    && tag_count > word_len as u64
+                    && tag_count <= crate::separated::MAX_DESCRIPTION as u64
+                    && let Some(offset) = e.checked_add(4 + word_len).and_then(word).and_then(|o| usize::try_from(o).ok())
+                    && let Ok(len) = usize::try_from(tag_count)
+                    && let Some(description) = offset.checked_add(len).and_then(|end| bytes.get(offset..end))
+                    && crate::separated::psd_description(description)
+                {
+                    if saw_description {
+                        return true;
+                    }
+                    extended_description = true;
+                    continue;
+                }
+                saw_description = true;
+            }
+            if extended_description
+                && (1..crate::separated::MAX_DIRECTORIES).contains(&directory)
+                && tag == 270
+                && ty == 2
+                && tag_count > word_len as u64
+                && tag_count <= crate::separated::MAX_PLATE_DESCRIPTION as u64
+                && let Some(offset) = e.checked_add(4 + word_len).and_then(word).and_then(|o| usize::try_from(o).ok())
+                && let Some(description) = offset.checked_add(tag_count as usize).and_then(|end| bytes.get(offset..end))
+                && crate::separated::plate_description(description)
+            {
+                if saw_plate_description {
+                    return true;
+                }
+                saw_plate_description = true;
+                continue;
+            }
             if matches!(tag, 270 | 271 | 272 | 305 | 306 | 315 | 700 | 33432 | 34377 | 34675 | 37724) {
                 let payload = tag_count.saturating_mul(width_of(ty));
                 total = total.saturating_add(payload);
@@ -3170,6 +3211,57 @@ mod tests {
         assert!(oversized_tiff_metadata(&many_file));
         assert!(tiff_source(&many_file).is_none());
         assert!(stored_cmyk_tiff(&many_file, None).is_none());
+    }
+
+    #[test]
+    fn the_larger_tiff_metadata_budget_applies_only_to_the_psd_description() {
+        use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+        use tiff::tags::Tag;
+
+        let over = MAX_TIFF_ICC as usize + 1;
+        let file = |prefix: &str, len: usize, icc: bool| {
+            let mut out = Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut out).unwrap();
+            let mut img = encoder.new_image::<CMYK8>(1, 1).unwrap();
+            let description = format!("{prefix}{}", "0".repeat(len - prefix.len()));
+            img.encoder().write_tag(Tag::ImageDescription, description.as_str()).unwrap();
+            if icc {
+                img.encoder().write_tag(Tag::IccProfile, vec![0u8; over].as_slice()).unwrap();
+            }
+            img.write_data(&[0; 4]).unwrap();
+            out.into_inner()
+        };
+        let psd_marker = "VectorCraft PSD spot channels\n";
+        assert!(!oversized_tiff_metadata(&file(psd_marker, over, false)));
+        assert!(oversized_tiff_metadata(&file("A normal TIFF\n", over, false)));
+        assert!(oversized_tiff_metadata(&file(psd_marker, crate::separated::MAX_DESCRIPTION, false)));
+        assert!(oversized_tiff_metadata(&file(psd_marker, over, true)));
+    }
+
+    #[test]
+    fn a_separated_psd_tiff_at_the_profile_limit_keeps_both_spot_plates() {
+        use crate::separated::{InkPlate, Separated};
+
+        let separated = Separated::new(
+            2,
+            1,
+            vec![
+                InkPlate { name: "Orange".into(), cmyk: [0.0, 0.5, 1.0, 0.0], data: vec![255, 127] },
+                InkPlate { name: "Blue".into(), cmyk: [1.0, 0.5, 0.0, 0.0], data: vec![31, 191] },
+            ],
+        )
+        .unwrap();
+        // A synthetic CMYK ICC header padded to the TIFF storage limit.
+        let len = u32::try_from(MAX_TIFF_ICC).unwrap();
+        let mut profile = vec![0u8; len as usize];
+        profile[..4].copy_from_slice(&len.to_be_bytes());
+        profile[12..16].copy_from_slice(b"prtr");
+        profile[16..20].copy_from_slice(b"CMYK");
+        profile[36..40].copy_from_slice(b"acsp");
+        let written = ImageBlob::psd_separated_tiff(&separated, None, None, Some(&profile)).unwrap();
+        let reopened = ImageBlob::new("image/tiff", stored_cmyk_tiff(&written.bytes, None).expect("Open and Place accept the TIFF"));
+        assert_eq!(*reopened.separated().unwrap(), separated);
+        assert!(reopened.cmyk_icc_profile().as_deref() == Some(profile.as_slice()), "the profile is retained");
     }
 
     fn inks() -> Inks {
