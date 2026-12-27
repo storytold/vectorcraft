@@ -3912,7 +3912,8 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
-/// losses of `target` when it is one of its files. Checks a write after the document may have closed.
+/// losses of `target` when it is one of its files or lies in a folder that is one of them. Checks a
+/// write after the document may have closed.
 pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
     source.losses(target)
 }
@@ -3927,9 +3928,9 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets:
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`
-/// or a list with that file. The UI asks before such a write and repeats it with `acknowledgeLoss`
-/// ([`check_not_lossy_overwrite`]).
+/// it left out when `target` is a file `st` was read from, or lies in a folder it was read from,
+/// unless `p` has `acknowledgeLoss: true` or a list with that file. The UI asks before such a write
+/// and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
@@ -4003,6 +4004,16 @@ impl<'a> ResolvedFile<'a> {
         }
     }
 
+    /// Does it lie in the folder `folder`, or can it be another name (a hard link) of a file there? A
+    /// UFO font is read from a folder.
+    pub(super) fn is_inside(&self, folder: &str) -> bool {
+        let Some((real, folder)) = self.real().zip(real_file(folder.as_ref())) else { return false };
+        if real == folder {
+            return false;
+        }
+        real.starts_with(&folder) || file_identity(real).is_some_and(|(id, names)| names > 1 && folder_has_file(&folder, id) != Some(false))
+    }
+
     /// Is `other` still a canonical name for this file?
     pub(super) fn is_canonical(&self, other: &str) -> bool {
         let other = std::path::Path::new(other);
@@ -4060,16 +4071,59 @@ impl KnownFiles {
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have
-    /// replaced them since at the same paths.
+    /// replaced them since at the same paths, or lies in a folder that is one of them, also by
+    /// another name as far as the folder can be listed.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         let Some(path) = real_file(path) else { return false };
-        if self.paths.contains(&path) {
+        if path.ancestors().any(|at| self.paths.contains(at)) {
             return true;
         }
         let Some((id, names)) = file_identity(&path) else { return false };
         // Only a file with several names can be one of them by another name.
-        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id)))
+        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id) || folder_has_file(p, id) == Some(true)))
     }
+}
+
+/// The most files and folders [`folder_has_file`] looks at.
+const MAX_FOLDER_ENTRIES: usize = 200_000;
+
+/// Whether a file in the folder `folder`, at any depth, has the [`file_id`] `id`. `None` when it was
+/// not found and a folder can't be listed or a file can't be compared (as outside the read roots), or
+/// there are more than [`MAX_FOLDER_ENTRIES`]. Links to folders are not followed. No for a file.
+fn folder_has_file(folder: &std::path::Path, id: (u64, u64)) -> Option<bool> {
+    if !folder.is_dir() {
+        return Some(false);
+    }
+    let mut folders = vec![folder.to_path_buf()];
+    let mut seen = 0_usize;
+    let mut whole = true;
+    let readable = |path: &std::path::Path| path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok());
+    while let Some(folder) = folders.pop() {
+        let Some(entries) = readable(&folder).then(|| std::fs::read_dir(&folder).ok()).flatten() else {
+            whole = false;
+            continue;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_FOLDER_ENTRIES {
+                return None;
+            }
+            let Some((path, kind)) = entry.ok().and_then(|entry| Some((entry.path(), entry.file_type().ok()?))) else {
+                whole = false;
+                continue;
+            };
+            if kind.is_file() {
+                match readable(&path).then(|| file_id(&path)).flatten() {
+                    Some(found) if found == id => return Some(true),
+                    Some(_) => {}
+                    None => whole = false,
+                }
+            } else if kind.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    whole.then_some(false)
 }
 
 /// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,

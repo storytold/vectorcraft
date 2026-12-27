@@ -9,9 +9,12 @@ use std::ops::Range;
 use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
 use craft_geom::hit::fill_contains;
 use craft_geom::kurbo::{CubicBez, Line, ParamCurveExtrema, ParamCurveNearest};
-use craft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::{BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Shape, Vec2};
+use vectorcraft_color::ContourGradient;
 
+use crate::contour_corners::{painted_box, region_box};
 use crate::segment_length::{segment_length, segment_param};
+use crate::stroke_geometry::contour_region;
 use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 /// Arc-length accuracy for placing a point along a profile (document points).
@@ -1530,32 +1533,58 @@ impl StrokeLayer {
     }
 }
 
+/// Maximum path elements to outline for exact stroke contour bounds.
+const MAX_STROKE_CONTOUR_ELEMENTS: usize = 256;
+
+/// Bounds a stroke contour using exact corners for small undashed, unbrushed strokes with a
+/// usable outline, and conservative bounds otherwise.
+fn contour_stroke_box(contour: ContourGradient, s: &StrokeLayer, painted: Rect, path: impl Fn() -> BezPath) -> Rect {
+    if !contour.is_sharp() || s.brush.is_some() || s.dash.is_some() {
+        return contour.bounds(painted);
+    }
+    let path = path();
+    if path.elements().len() > MAX_STROKE_CONTOUR_ELEMENTS {
+        return contour.bounds(painted);
+    }
+    let path = PathData::from_bezpath(&path);
+    // The fill rule only tells the sides of a stroke along one of them.
+    let rules: &[FillRule] = if s.align == StrokeAlign::Center { &[FillRule::NonZero] } else { &[FillRule::NonZero, FillRule::EvenOdd] };
+    let mut all = painted;
+    for rule in rules {
+        let Ok(region) = contour_region(&path, *rule, s, 0.0) else { return contour.bounds(painted) };
+        if region.is_empty() {
+            return contour.bounds(painted);
+        }
+        all = all.union(region_box(contour, painted, &region));
+    }
+    all
+}
+
 impl Appearance {
     /// The visual bounds of a path with geometric bounds `bounds` painted with this appearance:
     /// the bounds with outward contour fills and what each visible stroke paints around it
-    /// ([`StrokeLayer::bounds_on`]). `bp` is only built when a stroke needs its shape.
+    /// ([`StrokeLayer::bounds_on`]). `bp` is only built when a stroke or a contour fill needs its shape.
     pub fn stroked_bounds(&self, bounds: Rect, bp: impl FnOnce() -> BezPath) -> Rect {
-        let mut path = Some(bp);
-        let mut shape = None;
-        self.stroked_bounds_by(bounds, |s| {
-            let bp: &BezPath = shape.get_or_insert_with(|| path.take().map(|f| f()).unwrap_or_default());
-            s.bounds_on(bp, bounds)
-        })
+        let path = std::cell::LazyCell::new(bp);
+        self.stroked_bounds_by(bounds, || BezPath::clone(&path), |s| s.bounds_on(&path, bounds))
     }
 
     /// [`Self::stroked_bounds`] with the box of each visible stroke that needs the path's shape
     /// (miter spikes, bevels, projecting or butt caps, arrowheads or an alignment) given by `shaped`.
-    pub fn stroked_bounds_by(&self, bounds: Rect, mut shaped: impl FnMut(&StrokeLayer) -> Rect) -> Rect {
-        let outset = self.fill_outset();
-        self.painted_strokes().fold(bounds.inflate(outset, outset), |acc, s| {
+    /// `path` gives the path itself, which contour gradients with sharp corners need.
+    pub fn stroked_bounds_by(&self, bounds: Rect, path: impl Fn() -> BezPath, mut shaped: impl FnMut(&StrokeLayer) -> Rect) -> Rect {
+        let filled = self.contour_fills().fold(bounds, |acc, contour| acc.union(painted_box(contour, bounds, &path)));
+        self.painted_strokes().fold(filled, |acc, s| {
             let painted = if !s.needs_shape() {
                 let o = s.side_reach(false);
                 bounds.inflate(o, o)
             } else {
                 shaped(s)
             };
-            let outset = s.paint.contour_outset();
-            acc.union(painted.inflate(outset, outset))
+            acc.union(match s.paint.contour() {
+                Some(contour) => contour_stroke_box(contour, s, painted, &path),
+                None => painted,
+            })
         })
     }
 
@@ -2493,7 +2522,7 @@ impl crate::Node {
 #[cfg(test)]
 mod tests {
     use craft_geom::{PathData, shapes};
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::{Color, ContourCorners, ContourDirection, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 
     use super::*;
     use crate::{Arrowhead, Document, Node, StrokeAlign, hit};
@@ -2772,6 +2801,28 @@ mod tests {
         ap.items.push(crate::AppearanceItem::Stroke(wide));
         let vb = v.bounding_box();
         assert_eq!(ap.stroked_bounds(vb, || v.clone()), Rect::new(45.0, 5.0, 55.0, 65.0));
+    }
+
+    #[test]
+    fn dashed_sharp_stroke_contours_use_conservative_bounds() {
+        let path = square();
+        let bounds = path.bounding_box();
+        let contour = ContourGradient { distance: 5.0, direction: ContourDirection::Outward, corners: ContourCorners::Sharp };
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint { contour: Some(contour), ..GradientPaint::new(gradient) }));
+        let width = 4.0;
+        let mut appearance = Appearance::basic(Paint::None, paint, width);
+        let stroke = appearance.stroke_mut().unwrap();
+        stroke.align = StrokeAlign::Center;
+        stroke.join = LineJoin::Round;
+        stroke.cap = LineCap::Round;
+
+        let reach = width / 2.0 + contour.distance;
+        assert_eq!(appearance.stroked_bounds(bounds, || path.clone()), bounds.inflate(reach, reach));
+
+        appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false });
+        let painted = bounds.inflate(width / 2.0, width / 2.0);
+        assert_eq!(appearance.stroked_bounds(bounds, || path.clone()), contour.bounds(painted));
     }
 
     #[test]

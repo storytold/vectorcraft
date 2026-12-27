@@ -285,6 +285,23 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// The note for a contour gradient drawn with its first stop.
+pub const CONTOUR_FALLBACK: &str = "a contour gradient could not be rasterized and uses its first color stop";
+
+/// The contour gradients drawn with their first stop, and at a lower resolution, on this thread so far.
+pub(crate) fn contour_counts() -> (usize, usize) {
+    (vectorcraft_render::contour_fallbacks(), vectorcraft_render::contour_reductions())
+}
+
+/// The notes for the contour gradients drawn since [`contour_counts`] stood at `before`:
+/// [`CONTOUR_FALLBACK`], and the one for a gradient drawn at a lower resolution to fit the cell or
+/// work limit.
+pub(crate) fn contour_warnings(before: (usize, usize)) -> impl Iterator<Item = &'static str> {
+    let (fallbacks, reduced) = contour_counts();
+    let coarser = effects::contour::ContourRaster::REDUCED_WARNING;
+    (fallbacks != before.0).then_some(CONTOUR_FALLBACK).into_iter().chain((reduced != before.1).then_some(coarser))
+}
+
 /// What baking has left out on this thread so far, for [`left_out_warnings`].
 #[derive(Clone, Copy)]
 pub(crate) struct LeftOut {
@@ -347,13 +364,19 @@ pub(crate) fn note_left_out(before: LeftOut, warnings: &mut Vec<String>) {
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
+/// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
+/// their first stop or at a lower resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = contour_counts();
     let uncut_before = uncut_strokes();
     let drawn = draw();
-    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    let warnings = undecoded_warning(failed)
+        .into_iter()
+        .chain(rasterize_band_warning(band_fallbacks))
+        .chain(contour_warnings(contours))
+        .chain(uncut_strokes_warning(uncut_before));
     (drawn, warnings.collect())
 }
 
@@ -381,11 +404,18 @@ pub use super::fonts::checking_type_edges;
 /// runs over its edge, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
-/// no notes.
-pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
+/// no notes. The document's links are looked for from `base`. `trace_options` identifies
+/// which Image Trace views draw their source images in the render.
+pub fn with_png_export_warnings<R>(
+    doc: &Document,
+    base: super::links::LinkBase<'_>,
+    artboard: usize,
+    trace_options: Option<&RenderOptions>,
+    draw: impl FnOnce(&Document) -> R,
+) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (full, linked) = super::place::document::full_documents(doc);
+    let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
     let art = art.without_template_sublayers();
@@ -401,8 +431,9 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), super::fileio::HiddenArtwork::Omitted));
-    warnings.extend(linked);
+    let hidden = super::fileio::HiddenArtwork::Omitted;
+    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), hidden));
+    warnings.extend(super::fonts::drawn_preview_warnings_with_trace_views(&linked, shown, &[], Some(&regions), hidden, trace_options));
     (drawn, warnings)
 }
 
@@ -862,20 +893,20 @@ pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) 
     1 + u32::from(masked)
 }
 
-/// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
-pub(crate) fn images_made(n: &Node) -> u32 {
-    fn keys(n: &Node, found: &mut std::collections::BTreeSet<String>) {
+/// The keys of the images `n` shows, an opacity mask's included.
+pub(crate) fn image_keys(n: &Node) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         if let NodeKind::Image(im) = &n.kind {
             found.insert(im.key.clone());
         }
-        if let Some(m) = &n.extras().mask {
-            keys(&m.art, found);
-        }
-        n.children().into_iter().flatten().for_each(|c| keys(c, found));
-    }
-    let mut found = Default::default();
-    keys(n, &mut found);
-    u32::try_from(found.len()).unwrap_or(u32::MAX)
+    });
+    found
+}
+
+/// The images [`raster_image`] made in `n`: those it shows ([`image_keys`]), each once.
+pub(crate) fn images_made(n: &Node) -> u32 {
+    u32::try_from(image_keys(n).len()).unwrap_or(u32::MAX)
 }
 
 /// The pixels of each image [`raster_image`] makes of the raster effects of `n` in `d` with `below`
@@ -1868,15 +1899,23 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     Some(m)
 }
 
-/// Keep the glyph clip separate from the type paint that becomes an image.
+/// Freeze a type clipping region before rasterizing its paint can turn the clip into an image rectangle.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
-    let first = n.clipping_path()?;
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
     }
-    let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
-    let rows = first.visible && effects::has_type_row_raster(first) && imaged(first, which);
-    (frame || rows).then(|| effects::separate_type_clip(n)).flatten()
+    let first = n.clipping_path()?;
+    let rasterizes = match &first.kind {
+        NodeKind::Group { .. } if first.clips_as_type() => {
+            let paint = first.clip_paint();
+            [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| needs(part, which))
+        }
+        _ => {
+            let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
+            frame || first.visible && effects::has_type_row_raster(first) && imaged(first, which)
+        }
+    };
+    rasterizes.then(|| effects::separate_type_clip(n)).flatten()
 }
 
 /// Clip group or clipping layer `n` with the region it clips to and what its clipping path paints
@@ -2796,6 +2835,52 @@ mod tests {
         let region = clip_outline(written).unwrap();
         assert!(!region.0.elements().is_empty());
         assert_eq!(region, drawn);
+    }
+
+    #[test]
+    fn raster_type_group_preserves_glyphs_when_character_paint_becomes_an_image() {
+        use std::sync::Arc;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Effect, Node};
+
+        for stroke in [false, true] {
+            let mut doc = type_clip_fixture(false, false, false, true);
+            let pieces_id = doc.alloc_id();
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            let clip = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+            let mask = &mut clip.children_mut().unwrap()[0];
+            let text = Arc::make_mut(mask);
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            t.type_path_paint = None;
+            for run in &mut t.runs {
+                if stroke {
+                    run.style.fill = Paint::None;
+                } else {
+                    run.style.stroke = Paint::None;
+                }
+            }
+            text.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 3}), visible: true });
+            let mut pieces = Node::group(pieces_id, vec![mask.clone()]);
+            pieces.extras_mut().clip_pieces = true;
+            let glyphs = super::effects::clip_region_path(&pieces).unwrap();
+            assert!(!glyphs.path_data().unwrap().subpaths.is_empty());
+            *mask = Arc::new(pieces);
+
+            let mut out = doc.clone();
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let prepared = super::walk(&mut out, &doc.layers[0], &mut report).unwrap();
+            let mut has_image = false;
+            let mut keeps_glyph_clip = false;
+            prepared.walk(&mut |n| {
+                has_image |= matches!(n.kind, NodeKind::Image(_));
+                if n.clips() {
+                    let mask = &n.children().unwrap()[0];
+                    keeps_glyph_clip |= mask.is_clipping_path() && mask.path_data() == glyphs.path_data();
+                }
+            });
+            assert!(has_image, "character paint becomes an image; stroke={stroke}");
+            assert!(keeps_glyph_clip, "clipped art stays inside the glyph outlines; stroke={stroke}");
+        }
     }
 
     /// The groups that stand in for a symbol instance while its raster effects become images and
