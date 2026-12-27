@@ -73,6 +73,21 @@ fn paths(d: &Document) -> Vec<(PathData, bool, bool)> {
     out
 }
 
+/// [`paths`] with each compound path that paints: one path of all its subpaths. Its members paint
+/// nothing of their own.
+fn painted_paths(d: &Document) -> Vec<(PathData, bool, bool)> {
+    let mut out = paths(d);
+    d.walk(|n| {
+        if let NodeKind::Compound { children, .. } = &n.kind
+            && (paints(n, true) || paints(n, false))
+        {
+            let subpaths = children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect();
+            out.push((PathData::new(subpaths), paints(n, true), paints(n, false)));
+        }
+    });
+    out
+}
+
 fn bytes(s: &mut Session, p: &Value) -> Vec<u8> {
     let r = run(s, "document.export", p.clone());
     vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
@@ -503,7 +518,8 @@ fn a_rasterized_open_path_has_no_room_for_the_shadow_of_its_undrawn_fill() {
         })
         .unwrap();
         set(&mut s, on);
-        run(&mut s, "object.rasterize", json!({"ids": [id.0], "ppi": 72}));
+        // Without a background the image would hold nothing, and the command is refused.
+        run(&mut s, "object.rasterize", json!({"ids": [id.0], "ppi": 72, "background": "white"}));
         let mut found = vec![];
         doc(&s).walk(|n| {
             if let NodeKind::Image(image) = &n.kind {
@@ -977,9 +993,10 @@ fn expand_keeps_a_plug_in_that_fails_on_the_open_subpaths() {
 fn expand_tells_a_plug_in_which_fill_of_the_open_subpaths_it_is_on() {
     use vectorcraft_plugins::{registry, wat as tpl};
     let plugin = "test.engine.openfill.second";
-    // Turns the path half around when it is on the second fill, and leaves it otherwise.
-    let turned = PathData::from_bezpath(&vectorcraft_svg::parse_svg_path("M90 40 L60 40 L60 10 L90 10 Z M40 40 L10 40 L10 10").unwrap());
-    let output = json!({"objects": [{"path": turned}]}).to_string();
+    // Gives an open corner below the path when it is on the second fill, and leaves the path otherwise.
+    // It gives the same for the closed subpaths and for the open ones.
+    let below = PathData::from_bezpath(&vectorcraft_svg::parse_svg_path("M10 60 L40 60 L40 90").unwrap());
+    let output = json!({"objects": [{"path": below}]}).to_string();
     let module = tpl::when_given(&tpl::manifest(plugin, "effect", "{}"), tpl::Given::Params, r#""item":{"fill":1}"#, &output);
     registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
     let mut s = session();
@@ -995,12 +1012,13 @@ fn expand_tells_a_plug_in_which_fill_of_the_open_subpaths_it_is_on() {
     .unwrap();
     set(&mut s, true);
     on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
-    let probes = |s: &Session| [TURNED_SQUARE, TURNED_CORNER].map(|p| shows(&picture(s), p));
+    // A fill that the plug-in takes for the first one stays in the square or in the corner.
+    let probes = |s: &Session| [Point::new(35.0, 65.0), IN_SQUARE, IN_CORNER].map(|p| shows(&picture(s), p));
     let hidden = probes(&s);
     set(&mut s, false);
     let shown = probes(&s);
     registry::remove(plugin);
-    assert_eq!((hidden, shown), ([true, false], [true, true]));
+    assert_eq!((hidden, shown), ([true, false, false], [true, false, false]));
 }
 
 /// A blend expands into the steps it draws: the closed ones have the closed key's color, with none of
@@ -1095,7 +1113,8 @@ fn what_stays_open_shows_its_fills_again_when_the_setting_goes_off() {
                 own_effect(s, group, Effect { id: "distort.transform".into(), params: json!({"moveV": 50, "copies": 1}), visible: true });
                 group
             },
-            Point::new(35.0, 70.0),
+            // In the band that Offset Path makes of the right edge of the path.
+            Point::new(40.0, 75.0),
         ),
         (
             "a stroked path of open and closed subpaths",
@@ -1330,7 +1349,7 @@ fn expand_appearance_makes_no_fill_that_is_not_drawn() {
         assert!(!shows(&picture(&s), band), "{d}: as drawn");
         on(&mut s, "effect.expandAppearance", &[id], json!({}));
         assert!(!shows(&picture(&s), band), "{d}: expanded");
-        assert!(paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "{d}: the stroke is there");
+        assert!(painted_paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "{d}: the stroke is there");
     }
 }
 
@@ -1467,8 +1486,8 @@ fn expand_appearance_makes_no_image_of_a_hidden_fill() {
         run(&mut s, "select.set", json!({"ids": [id.0]}));
         let (before, steps) = (doc(&s).layers.clone(), undo_steps(&s));
         assert!(s.execute("effect.expandAppearance", &json!({})).is_err(), "{what}: nothing to expand");
-        // Object › Expand… breaks the instance's link and expands the blend.
-        let live = what.contains("symbol") || what.contains("blend");
+        // Object › Expand… breaks the link of an instance without effects of its own and expands the blend.
+        let live = what.contains("around a symbol") || what.contains("blend");
         assert_eq!(crate::cmd::expand::has_expandable(&s), live, "{what}: Object › Expand…");
         assert_eq!((undo_steps(&s), doc(&s).images.len()), (steps, 0), "{what}");
         assert!(doc(&s).layers == before, "{what}: the art is as it was");
@@ -1529,11 +1548,11 @@ fn expand_appearance_of_a_group_keeps_a_member_that_draws_nothing() {
         assert!(!shows(&picture(&s), INSIDE), "{what}: the path is still hidden");
         assert_eq!(images(&s), 0, "{what}");
         // What is left of the path is open and has its red fill.
-        let kept = paths(doc(&s)).into_iter().any(|(p, fill, stroke)| {
+        let kept = painted_paths(doc(&s)).into_iter().any(|(p, fill, stroke)| {
             let near = p.bounds().is_some_and(|b| b.y1 < 60.0 + 15.0 && b.x1 > 60.0);
             fill && !stroke && near && p.subpaths.iter().all(|sp| !sp.closed)
         });
-        assert!(kept, "{what}: {:?}", paths(doc(&s)));
+        assert!(kept, "{what}: {:?}", painted_paths(doc(&s)));
         let mut ids = vec![];
         doc(&s).walk(|n| ids.push(n.id));
         let count = ids.len();
@@ -1588,7 +1607,7 @@ fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path(
         set(&mut s, true);
         on(&mut s, "effect.expandAppearance", &[path], json!({}));
         assert!(!shows(&picture(&s), INSIDE), "{id}: hidden");
-        let found = paths(doc(&s));
+        let found = painted_paths(doc(&s));
         assert!(found.iter().any(|(_, fill, _)| *fill), "{id}: {found:?}");
         assert!(found.iter().all(|(p, ..)| p.subpaths.iter().all(|sp| !sp.closed)), "{id}: {found:?}");
     }
@@ -1599,7 +1618,7 @@ fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path(
     own_effect(&mut s, group, effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4})));
     set(&mut s, true);
     on(&mut s, "effect.expandAppearance", &[group], json!({}));
-    let found = paths(doc(&s));
+    let found = painted_paths(doc(&s));
     assert!(found.iter().any(|(p, fill, _)| *fill && p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
     let mut effects = 0;
     doc(&s).walk(|n| effects += n.appearance.effects.len());
@@ -1615,7 +1634,7 @@ fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path(
         own_effect(&mut s, instance, effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4})));
         set(&mut s, true);
         on(&mut s, "effect.expandAppearance", &[instance], json!({}));
-        let found = paths(doc(&s));
+        let found = painted_paths(doc(&s));
         let right = |p: &PathData| p.bounds().is_some_and(|b| b.x1 > 60.0);
         let kept = found.iter().any(|(p, fill, _)| *fill && right(p) && p.subpaths.iter().all(|sp| !sp.closed));
         assert!(kept, "beside {beside:?}: {found:?}");
@@ -1631,26 +1650,35 @@ fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path(
     assert!(!shows(&picture(&s), INSIDE), "close");
 }
 
+/// A compound path of [`BENT`] and a small open path far from it. Expand Appearance expands one that is
+/// a clipping path, and leaves a plain path that is one with its effects.
+fn bent_compound(s: &mut Session) -> NodeId {
+    let ids = [BENT, "M2 2 L6 2 L6 6"].map(|d| filled(s, d));
+    NodeId(on(s, "object.compoundPath.make", &ids, json!({}))["id"].as_u64().unwrap())
+}
+
 /// A clipping path given on its own: Offset Path closes it, and its hidden fill does not show behind
 /// the art it clips.
 #[test]
 fn expand_appearance_of_a_clipping_path_alone_makes_no_fill_that_is_not_drawn() {
     let mut s = session();
     let art = filled(&mut s, "M70 60 L78 60 L78 66 L70 66 Z");
-    let clip = filled(&mut s, BENT);
+    let clip = bent_compound(&mut s);
     on(&mut s, "object.clippingMask.make", &[art, clip], json!({}));
     run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [clip.0]}));
     stroked(&mut s, clip);
     own_effect(&mut s, clip, offset(3.0));
-    assert!(shows(&picture(&s), INSIDE), "the setting is off");
+    // In the band that Offset Path makes of the right edge of the path.
+    let band = Point::new(80.0, 45.0);
+    assert!(shows(&picture(&s), band), "the setting is off");
     set(&mut s, true);
-    assert!(!shows(&picture(&s), INSIDE), "as drawn");
+    assert!(!shows(&picture(&s), band), "as drawn");
     on(&mut s, "effect.expandAppearance", &[clip], json!({}));
-    assert!(!shows(&picture(&s), INSIDE), "expanded");
+    assert!(!shows(&picture(&s), band), "expanded");
     let mut effects = 0;
     doc(&s).walk(|n| effects += n.appearance.effects.len());
     assert_eq!(effects, 0, "Offset Path is baked");
-    assert!(paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "the stroke is there");
+    assert!(painted_paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "the stroke is there");
 }
 
 /// Expand Appearance marks objects and symbols with names for the time it runs. Those that a file
@@ -2174,7 +2202,7 @@ fn an_open_clipping_path_clips_to_what_an_effect_makes_of_its_hidden_fill() {
         let what = e.id.clone();
         let mut s = session();
         let rect = filled(&mut s, "M0 0 L100 0 L100 100 L0 100 Z");
-        let clip = filled(&mut s, BENT);
+        let clip = bent_compound(&mut s);
         on(&mut s, "object.clippingMask.make", &[rect, clip], json!({}));
         run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [clip.0]}));
         let probes = |s: &Session| [added, Point::new(30.0, 80.0)].map(|p| shows(&picture(s), p));
