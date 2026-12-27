@@ -473,6 +473,12 @@ pub(super) fn without_pdf_part(file: FileBytes<'_>, opts: &LoadOptions, e: Engin
     }
 }
 
+/// Checks that `document.open` with `opts` opens `bytes`, a PDF or `.ai` that failed to open as a PDF with
+/// `e`, from its editing data ([`without_pdf_part`]). The error is the one `document.open` gives.
+pub fn check_opens_without_pdf_part(bytes: &Arc<Vec<u8>>, opts: &LoadOptions, e: vectorcraft_pdf::PdfError) -> Result<()> {
+    without_pdf_part(FileBytes::Shared(bytes), opts, err(e)).map(|_| ())
+}
+
 /// The note on a file opened from its editing data because its PDF part can't be read (`e`).
 fn unread_pdf_part(e: &EngineError) -> String {
     format!("the PDF part couldn't be read ({e}): the file opened from its editing data")

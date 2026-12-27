@@ -630,6 +630,107 @@ fn ok_refuses_a_range_outside_the_replacement_pdf() {
     }
 }
 
+/// The replacement carries its VectorCraft document. A range, or Crop Box picked by hand, opens its pages,
+/// linked when asked for; every page on the box Crop To starts on opens the document.
+#[test]
+fn ok_links_the_pages_picked_of_a_replacement_pdf_saved_with_preserve_editing() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-link-range");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    // Its editing data starts Crop To on Trim Box, so Crop Box can be picked.
+    std::fs::write(&read, two_pages(true, None)).unwrap();
+    let saved = app().run("document.save", json!({"format": "pdf", "preserveEditing": true})).unwrap();
+    std::fs::write(&other, vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    let open = |background: bool, picks: &[(&str, serde_json::Value)], linked: bool| {
+        let mut app = app_with_files();
+        io::open_file(&mut app, &read, background).unwrap();
+        assert_eq!(field(&app, "cropTo"), "trim");
+        for (key, value) in picks {
+            set(&mut app, key, value.clone());
+        }
+        set(&mut app, "linkPages", json!(true));
+        set(&mut app, "path", json!(other));
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(app.session.documents().len(), 2, "background {background}: {picks:?}");
+        assert_eq!(placed_pages(&app).contains(&true), linked, "background {background}: {picks:?}");
+    };
+    let range = vec![("allPages", json!(false)), ("range", json!("1"))];
+    let crop_box = vec![("cropTo", json!("crop"))];
+    for (picks, linked) in [(&range, true), (&crop_box, true), (&vec![], false)] {
+        open(false, picks, linked);
+        crate::opening::tests::with_threads(|| open(true, picks, linked));
+    }
+}
+
+/// `document.open` refuses to link the pages of a `.ai` saved without PDF compatibility. OK leaves the links
+/// out for a range of one, and the file opens.
+#[test]
+fn ok_links_no_page_of_an_ai_saved_without_pdf_compatibility() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-ai-range");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let mut app = app_with_files();
+    let saved = app.run("document.save", json!({"format": "ai", "pdfCompatible": false})).unwrap();
+    std::fs::write(&other, vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    io::open_path(&mut app, &read).unwrap();
+    set(&mut app, "allPages", json!(false));
+    set(&mut app, "range", json!("1"));
+    set(&mut app, "linkPages", json!(true));
+    set(&mut app, "path", json!(other));
+    confirm(&mut app).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(!placed_pages(&app).contains(&true));
+}
+
+/// A replacement whose PDF part can't be read opens from its editing data. With pages picked, or without
+/// editing data that reads, OK refuses it and the dialog stays.
+#[test]
+fn ok_opens_a_replacement_with_a_damaged_pdf_part_only_from_its_editing_data() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-damaged");
+    let read = dir.join("read.pdf").to_string_lossy().into_owned();
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(10.0, 10.0, 30.0, 30.0));
+    let readable = ai::editing_data(200.0, 100.0, &ai::layer("Editing data", &art)).into_bytes();
+    let unreadable = b"%AI12_CompressedData not zlib".to_vec();
+    let refused_content = "/DecodeParms << /Predictor 12 /Columns 0 >>";
+    let open = |background: bool, other: &str, range: bool, opens: bool| {
+        let case = format!("{other}: background {background}, range {range}");
+        let mut app = app_with_files();
+        let documents = app.session.documents().len();
+        io::open_file(&mut app, &read, background).unwrap();
+        let dialog = dialog_id(&app);
+        if range {
+            set(&mut app, "allPages", json!(false));
+            set(&mut app, "range", json!("1"));
+        }
+        set(&mut app, "path", json!(other));
+        if opens {
+            confirm(&mut app).unwrap();
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!(app.session.documents().len(), documents + 1, "{case}");
+            let layers = &app.session.active().unwrap().doc.layers;
+            assert!(layers.iter().any(|l| l.name.as_deref() == Some("Editing data")), "{case}");
+        } else {
+            let refusal = confirm(&mut app).unwrap_err();
+            assert!(refusal.contains("decode parameters that can't be applied"), "{case}: {refusal}");
+            assert_eq!(dialog_id(&app), dialog, "{case}");
+            assert_eq!(app.session.documents().len(), documents, "{case}");
+            assert!(app.opening.pending.is_empty(), "{case}");
+        }
+    };
+    for (name, private, range, opens) in
+        [("whole.ai", &readable, false, true), ("range.ai", &readable, true, false), ("unreadable.ai", &unreadable, false, false)]
+    {
+        let other = dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(&other, ai::ai_with_content(private, "0 g 0 0 10 10 re f", refused_content)).unwrap();
+        open(false, &other, range, opens);
+        crate::opening::tests::with_threads(|| open(true, &other, range, opens));
+    }
+    let other = dir.join("whole.pdf").to_string_lossy().into_owned();
+    std::fs::write(&other, ai::pdf_with_content(&readable, "0 g 0 0 10 10 re f", refused_content)).unwrap();
+    open(false, &other, false, true);
+}
+
 /// OK refuses a `path` it can't read, and one that still waits for its own import options: nothing opens
 /// and the dialog stays.
 #[test]

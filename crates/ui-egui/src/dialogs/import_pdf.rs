@@ -661,9 +661,10 @@ struct Question {
 /// Whether the file `opened`, of format id `format`, opens as the document it carries when no pages are
 /// picked. A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
 /// opens as that document, every artboard and layer. So does a .ai or .ait with its editing data, which
-/// holds them all (#6135); a PDF with editing data opens as its pages.
-fn opens_as_document(format: &str, opened: &vectorcraft_pdf::Opened) -> bool {
-    opened.editing().is_some() || (format != "pdf" && opened.has_illustrator_data())
+/// holds them all (#6135); a PDF with editing data opens as its pages. With `crop_box` (Crop To set to
+/// Crop Box by hand), the VectorCraft document is not opened.
+fn opens_as_document(format: &str, opened: &vectorcraft_pdf::Opened, crop_box: bool) -> bool {
+    (!crop_box && opened.editing().is_some()) || (format != "pdf" && opened.has_illustrator_data())
 }
 
 /// The question [`offer`] asks about `file`, to place the file (`placing`) or to open it; `None`
@@ -673,7 +674,7 @@ fn question(name: &str, file: FileBytes<'_>, placing: bool) -> Option<Question> 
     // Placing still asks about a file that opens as a document, since a place takes one page. The file is
     // read once for both checks.
     let opened = file.open_pdf(None);
-    if !placing && opened.as_ref().is_ok_and(|o| opens_as_document(format, o)) {
+    if !placing && opened.as_ref().is_ok_and(|o| opens_as_document(format, o, false)) {
         return None;
     }
     let (pages, locked) = match opened.as_ref().map(vectorcraft_pdf::Opened::page_count) {
@@ -880,6 +881,39 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
     }
 }
 
+/// Checks that `document.open` with `p` opens `bytes`, the file of format id `format` that the dialog's
+/// `path` was set to. Whether its pages can open linked: not when it opens as the document it carries, when
+/// it has no pages to link, or when the PDF text preference makes its text outlines and the box for links was
+/// left as it was.
+fn other_can_link(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes: &Arc<Vec<u8>>, p: &Value) -> Result<bool, String> {
+    let opened = match vectorcraft_pdf::open_shared_pdf(bytes, s.password().as_deref()) {
+        Ok(opened) => opened,
+        Err(PdfError::PostScript) if format != "pdf" => return Ok(false),
+        Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
+        // The PDF part is damaged: the file opens only from editing data that reads.
+        Err(e) => {
+            let opts = fileio::LoadOptions::from_params("document.open", p).map_err(|e| e.to_string())?;
+            return fileio::check_opens_without_pdf_part(bytes, &opts, e).map(|()| false).map_err(|e| e.to_string());
+        }
+    };
+    // A range selects PDF pages even when the file carries editing data.
+    let range = p["pages"].as_str();
+    if let Some(range) = range {
+        parse_pages(range, opened.page_count()).map_err(|e| e.to_string())?;
+    }
+    let prefers_outlines = s.link_pages.is_none()
+        && !s.text_as_picked
+        && fileio::LoadOptions {
+            text_as_default: Some(preferred_text_as(app)),
+            text_as_default_for_ai: app.session.prefs.pdf_text_as_for_ai,
+            ..Default::default()
+        }
+        .text_as_for(format, fileio::carries_copy(&opened))
+            == TextAs::Outlines;
+    let as_document = range.is_none() && opens_as_document(format, &opened, p["cropTo"] == CropTo::Crop.id());
+    Ok(!prefers_outlines && !as_document && fileio::pages_can_link(path, bytes) && fileio::pages_hold_art(path, &opened))
+}
+
 /// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
 /// after the document opens, including any profile question and remaining background read.
 fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
@@ -940,26 +974,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             let Some(format) = fileio::detect(path, &bytes).filter(|f| matches!(f.id, "pdf" | "ai" | "ait")) else {
                 return Err("the file is not a PDF or .ai file".into());
             };
-            links = match vectorcraft_pdf::open_shared_pdf(&bytes, s.password().as_deref()) {
-                Ok(opened) => {
-                    // A range selects PDF pages even when the file carries editing data.
-                    if let Some(range) = p["pages"].as_str() {
-                        parse_pages(range, opened.page_count()).map_err(|e| e.to_string())?;
-                    }
-                    let prefers_outlines = s.link_pages.is_none()
-                        && !s.text_as_picked
-                        && fileio::LoadOptions {
-                            text_as_default: Some(preferred_text_as(app)),
-                            text_as_default_for_ai: app.session.prefs.pdf_text_as_for_ai,
-                            ..Default::default()
-                        }
-                        .text_as_for(format.id, fileio::carries_copy(&opened))
-                            == TextAs::Outlines;
-                    links && !prefers_outlines && fileio::pages_can_link(path, &bytes) && !opens_as_document(format.id, &opened)
-                }
-                Err(e) if format.id == "pdf" || matches!(e, PdfError::NeedsPassword | PdfError::WrongPassword) => return Err(e.to_string()),
-                Err(_) => false,
-            };
+            links = other_can_link(app, s, path, format.id, &bytes, &p)? && links;
             (name, file) = (path, bytes);
         }
         if links {
