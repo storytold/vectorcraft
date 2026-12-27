@@ -291,7 +291,10 @@ impl V {
         };
         Some(match (self, mask) {
             (V::Flood(color, opacity), V::Alpha(shape)) => V::Paint { shape, color, opacity, clipped: false },
-            (V::Paint { shape, color, opacity, .. }, V::Alpha(s)) if s.plain() && s.normalized == shape.normalized => {
+            // A repeated normalized clip multiplies fractional coverage again; the live effect only clips once.
+            (V::Paint { shape, color, opacity, clipped }, V::Alpha(s))
+                if s.plain() && s.normalized == shape.normalized && (!s.normalized || !clipped) =>
+            {
                 V::Paint { shape, color, opacity, clipped: true }
             }
             (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted && !s.normalized => V::Feathered(s.sd),

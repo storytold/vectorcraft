@@ -999,10 +999,18 @@ fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
         let (back, w) = import_with_report(&translucent).unwrap();
         assert!(w.is_empty(), "{w:?}");
         assert!(effects(&back).iter().any(|e| e.id == "stylize.innerGlow"));
-        // Arbitrary gains and clips against the unnormalized input aren't our Inner Glow.
+        // A second clip multiplies fractional coverage again, so it is not a native Inner Glow.
+        let repeated = translucent.replace(
+            r#"<feComposite in2="silhouette" operator="in" result="paint"/>"#,
+            r#"<feComposite in2="silhouette" operator="in" result="once"/><feComposite in="once" in2="silhouette" operator="in" result="paint"/>"#,
+        );
+        assert_ne!(repeated, translucent);
+        assert!(resvg_render(&repeated, 200, 120).over_white(50, 60)[2] > exported[1]);
+        // Arbitrary gains, mixed or repeated clips aren't our Inner Glow.
         for other in [
             translucent.replace("slope=\"2\"", "slope=\"3\""),
             translucent.replace("in2=\"silhouette\" operator=\"in\" result=\"paint\"", "in2=\"SourceAlpha\" operator=\"in\" result=\"paint\""),
+            repeated,
         ] {
             assert_ne!(other, translucent);
             let (back, w) = import_with_report(&other).unwrap();
