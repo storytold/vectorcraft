@@ -2477,9 +2477,9 @@ fn a_frame_drawn_again_at_a_new_placed_value_draws_where_the_bitmaps_since_the_l
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows
-/// pure CMYK black through the CMYK profile, a dark grey; Display All Blacks as Rich Black
-/// shows it as RGB black. A rich black shows the same either way.
+/// Appearance of Black › On Screen (#394): Display All Blacks as Rich Black (the default) shows
+/// pure CMYK black as RGB black; Display All Blacks Accurately shows it through the CMYK profile,
+/// a dark grey. A rich black shows the same either way.
 #[test]
 fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -2508,7 +2508,9 @@ fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
 
     fill(&mut app, [0, 0, 0, 100]);
-    let accurate = middle(&mut app).expect("the first frame renders the art");
+    assert_eq!(middle(&mut app).expect("the first frame renders the art"), [0, 0, 0, 255], "RGB black by default");
+    app.run("prefs.set", json!({"key": "blackOnScreen", "value": "accurate"})).unwrap();
+    let accurate = middle(&mut app).expect("the preference change re-renders");
     assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0])), "accurate: through the CMYK profile, {accurate:?}");
     // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(accurate[..3].iter().all(|v| *v > 10), "accurate: a dark grey, {accurate:?}");

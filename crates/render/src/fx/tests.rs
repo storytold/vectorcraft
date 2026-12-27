@@ -5914,7 +5914,14 @@ fn cmyk_black_coverage_starts_with_the_same_rasterize_band_allowance_as_the_ink_
     use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
     use vectorcraft_doc::MAX_SYMBOL_NODES;
 
-    let d = cmyk_rasterized_symbol_group();
+    let mut d = cmyk_rasterized_symbol_group();
+    // A frame draws the coverage pass only when a pixel shows black ink alone.
+    let black = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, black).unwrap();
     let opts = RenderOptions { rasterize_bands: true, rich_black: true, background: None, artboards: false, ..Default::default() };
     let budget = RASTERIZE_BUDGET.replace(20_000.0);
     let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);

@@ -544,7 +544,10 @@ impl Renderer {
                 drop((cmy, k));
                 P::from_bytes(pixels)
             } else {
-                let rich = if ink::needs_black_coverage(opts) {
+                // A display frame draws the coverage only when a pixel can use it. The other outputs
+                // give the coverage itself.
+                let covers = ink::needs_black_coverage(opts) && (!matches!(output, FrameOutput::Display) || ink::holds_pure_black(&cmy, &k));
+                let rich = if covers {
                     self.black_coverage(budgets, initial_band_work.clone(), banded, |r, ink| {
                         r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h)
                     })
@@ -1297,15 +1300,16 @@ impl Renderer {
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work.clone();
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
-            let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             if let Some(bg) = background {
                 over_background(&mut cmy, Ink::Cmy.fixed8(bg));
                 over_background(&mut k, Ink::K.fixed8(bg));
             }
+            let covers = ink::needs_black_coverage(opts) && ink::holds_pure_black(&cmy, &k);
+            let rich = if covers { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             let shown = RenderOptions { background, ..opts.clone() };
             ink::compose_as(&cmy, &k, &rich, &shown, 0).0
         } else {
-            let frame = Frame { ink: if !display && opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
+            let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {
                 self.draw_forced_arc(&mut ctx, &frame, n);
             } else {

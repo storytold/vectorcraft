@@ -676,11 +676,52 @@ fn smooth_bitmaps_is_off_by_default_and_a_saved_on_is_turned_off_once() {
         prefs["cornerRadius"] = json!(7.0);
         prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap();
         let mut next = load(prefs);
-        assert_eq!((next.prefs.smooth_bitmaps, next.prefs.defaults_version), (false, 1), "saved {saved}");
+        assert_eq!((next.prefs.smooth_bitmaps, next.prefs.defaults_version), (false, 2), "saved {saved}");
         assert_eq!(next.prefs.corner_radius, 7.0, "the other preferences are kept");
 
         next.execute("prefs.set", &json!({"key": "smoothBitmaps", "value": true})).unwrap();
         next.execute("prefs.set", &json!({"key": "cornerRadius", "value": 9.0})).unwrap();
         assert!(load(next.prefs.to_json()).prefs.smooth_bitmaps, "turned on after the update, saved {saved}");
     }
+}
+
+/// Both rows of Appearance of Black are rich black by default. Preferences saved before version 2
+/// of the defaults hold the old default, `accurate`, whether or not it was chosen, so they read as
+/// `rich` once. `accurate` chosen after that stays at the next launch, and the update from version 1
+/// leaves `smoothBitmaps`, which version 1 updated, as it was saved.
+#[test]
+fn appearance_of_black_is_rich_by_default_and_a_saved_accurate_becomes_rich_once() {
+    let load = |saved: Value| {
+        let mut next = session();
+        next.apply_prefs(serde_json::from_value(saved).unwrap());
+        next
+    };
+    let blacks = |s: &Session| (s.prefs.black_on_screen.clone(), s.prefs.black_output.clone());
+    let both = |v: &str| (v.to_string(), v.to_string());
+    assert_eq!(blacks(&session()), both("rich"), "a fresh session");
+
+    for version in [None, Some(1)] {
+        let mut prefs = Prefs::default().to_json();
+        prefs["blackOnScreen"] = json!("accurate");
+        prefs["blackOutput"] = json!("accurate");
+        prefs["smoothBitmaps"] = json!(true);
+        match version {
+            Some(v) => prefs["defaultsVersion"] = json!(v),
+            None => drop(prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap()),
+        }
+        let mut next = load(prefs);
+        assert_eq!((blacks(&next), next.prefs.defaults_version), (both("rich"), 2), "saved with version {version:?}");
+        assert_eq!(next.prefs.smooth_bitmaps, version == Some(1), "saved with version {version:?}");
+
+        for key in ["blackOnScreen", "blackOutput"] {
+            next.execute("prefs.set", &json!({"key": key, "value": "accurate"})).unwrap();
+        }
+        assert_eq!(blacks(&load(next.prefs.to_json())), both("accurate"), "chosen after the update from version {version:?}");
+    }
+
+    let mut newer = Prefs::default().to_json();
+    newer["blackOnScreen"] = json!("accurate");
+    newer["defaultsVersion"] = json!(3);
+    let next = load(newer);
+    assert_eq!((next.prefs.black_on_screen.as_str(), next.prefs.defaults_version), ("accurate", 3), "a newer version is kept");
 }

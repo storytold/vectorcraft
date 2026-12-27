@@ -570,6 +570,7 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
         img.get_pixel(10, 10).0
     };
     let rgb_black = [0, 0, 0, 255];
+    run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": "accurate"}));
     let accurate = black(&mut s, json!({"format": "png24"}));
     assert!(accurate[0] > 10, "a dark gray, not RGB black: {accurate:?}");
     run(&mut s, "prefs.set", json!({"key": "blackOnScreen", "value": "rich"}));
