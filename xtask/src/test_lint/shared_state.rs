@@ -213,12 +213,13 @@ fn fails(m: &[u8], call: Span, batch: bool) -> bool {
     !batch && expected_to_fail(m, call)
 }
 
-/// Whether the batch step with the preference key at `at` runs `prefs.set`.
-fn batch_sets_pref(file: &File, at: usize) -> bool {
+/// Whether the preference key at `at` is in a step that runs `prefs.set`, of the batch whose
+/// arguments start at `batch`.
+fn batch_sets_pref(file: &File, batch: usize, at: usize) -> bool {
     let m = &file.m;
     let Some(object) = enclosing_open(m, at).filter(|&open| m[open] == b'{') else { return false };
     let values = enclosing_open(m, object).filter(|&open| m[open] == b'{' && file.src_norm((open + 1, object)).ends_with("\"values\":"));
-    step_runs(file, values.unwrap_or(object), "\"prefs.set\"")
+    step_runs(file, batch, values.unwrap_or(object), "\"prefs.set\"")
 }
 
 /// The object whose `params` are the object at `at`, which can have a `json!` of its own.
@@ -232,10 +233,24 @@ fn with_params(file: &File, at: usize) -> Option<usize> {
     Some(step).filter(|&step| m[step] == b'{' && head.ends_with("\"params\":"))
 }
 
-/// Whether the object at `params` holds the parameters of a batch step that runs the command `id`,
-/// written with its quotes.
-fn step_runs(file: &File, params: usize, id: &str) -> bool {
-    with_params(file, params).and_then(|step| Some((step + 1, matching(&file.m, step)?))).is_some_and(|(from, to)| {
+/// Whether the object at `object` is a step of the batch whose arguments start at `batch`, not a
+/// value anywhere in the parameters of a step, which the step only stores. Batches cannot nest.
+fn is_step(file: &File, batch: usize, object: usize) -> bool {
+    let mut around = Some(object);
+    while let Some(at) = around.filter(|&at| at > batch) {
+        if with_params(file, at).is_some() {
+            return false;
+        }
+        around = enclosing_open(&file.m, at);
+    }
+    true
+}
+
+/// Whether the object at `params` holds the parameters of a step that runs the command `id`,
+/// written with its quotes, of the batch whose arguments start at `batch`.
+fn step_runs(file: &File, batch: usize, params: usize, id: &str) -> bool {
+    let step = with_params(file, params).filter(|&step| is_step(file, batch, step));
+    step.and_then(|step| Some((step + 1, matching(&file.m, step)?))).is_some_and(|(from, to)| {
         split_args(&file.m, from, to).into_iter().any(|field| file.src_norm(field).strip_prefix("\"command\":") == Some(id))
     })
 }
@@ -247,7 +262,7 @@ fn preferences(file: &File, t: &TestFn, key: &[u8], off: Option<&str>) -> Vec<us
     let sets = |&at: &usize| {
         let Some((open, close)) = call_around(m, t, at) else { return false };
         let batch = command_is(file, (open, close), "\"command.batch\"");
-        let command = if batch { batch_sets_pref(file, at) } else { command_is(file, (open, close), "\"prefs.set\"") };
+        let command = if batch { batch_sets_pref(file, open, at) } else { command_is(file, (open, close), "\"prefs.set\"") };
         // The `value` beside the `key` of an object, in any order, or what follows the key.
         let object = enclosing_open(m, at).filter(|&open| m[open] == b'{').and_then(|open| Some(file.src_norm((open + 1, matching(m, open)?))));
         let named = object.as_ref().and_then(|object| object.split_once("\"value\":")).map(|(_, value)| value.to_owned());
@@ -274,10 +289,8 @@ fn font_changes(file: &File, t: &TestFn) -> Vec<usize> {
             let direct = runs_command(m, open) && enclosing_open(m, at) == Some(open) && !expected_to_fail(m, (open, close));
             // An earlier batch step can run before a later one fails. A `command` in the parameters of
             // a step is a value that the step stores.
-            let step = || {
-                file.src_norm((open + 1, at)).ends_with("\"command\":")
-                    && enclosing_open(m, at).is_some_and(|object| with_params(file, object).is_none())
-            };
+            let step =
+                || file.src_norm((open + 1, at)).ends_with("\"command\":") && enclosing_open(m, at).is_some_and(|object| is_step(file, open, object));
             direct || (command_is(file, (open, close), "\"command.batch\"") && step())
         })
     });
@@ -287,7 +300,8 @@ fn font_changes(file: &File, t: &TestFn) -> Vec<usize> {
         let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
         // Another step of a batch can store the parameter without opening anything.
         let id = "\"document.open\"";
-        let step = || command_is(file, (open, close), "\"command.batch\"") && enclosing_open(m, at).is_some_and(|params| step_runs(file, params, id));
+        let step =
+            || command_is(file, (open, close), "\"command.batch\"") && enclosing_open(m, at).is_some_and(|params| step_runs(file, open, params, id));
         let command = command_is(file, (open, close), id) || step();
         let value = file.src_norm((at + LOAD_FONTS.len(), close));
         // `null` leaves the choice to the preference, whose change is found itself, and a string is
@@ -789,6 +803,14 @@ mod tests {
 ]})).unwrap();",
                 4,
             ),
+            // The first step only stores its commands. The second one runs.
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"commands\": [{\"command\": \"text.rescanFonts\"}]}},
+json!({\"command\": \"text.rescanFonts\"})
+]})).unwrap();",
+                5,
+            ),
             ("s.replay(\"text.rescanFonts\", &json!({})).unwrap();", 3),
             ("assert!(db.use_document_fonts(user, faces));", 3),
             ("lay_out(&mut doc, |_| {\ncrate::cmd::fonts::fonts_changed();\n});", 4),
@@ -826,6 +848,18 @@ mod tests {
 ]})).unwrap();",
             "s.execute(\"command.batch\", &json!({\"commands\": [
 {\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"params\": {\"command\": \"text.rescanFonts\"}}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"nested\": {\"command\": \"text.rescanFonts\"}}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"commands\": [{\"command\": \"text.rescanFonts\"}]}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": json!({\"commands\": [
+{\"command\": \"document.open\", \"params\": {\"path\": path, \"loadDocumentFonts\": true}},
+{\"command\": \"prefs.set\", \"params\": {\"key\": \"fontsFolder\", \"value\": dir}}
+]})}
 ]})).unwrap();",
             "assert!(db.installed_fonts_changed());",
             "s.prefs.load_document_fonts = false;\nassert!(!s.prefs.load_document_fonts);\nlet on = s.prefs.load_document_fonts == true;",
