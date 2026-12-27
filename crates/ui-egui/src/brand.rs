@@ -131,7 +131,8 @@ mod tests {
         let small = image_at(16);
         assert_eq!(small.size, [16, 16]);
         let (full, small) = (mean(&image()), mean(&small));
-        assert!(full.iter().zip(small).all(|(a, b)| (a - b).abs() < 1.5), "{full:?} became {small:?}");
+        let largest = full.iter().zip(small).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(largest < 1.5, "{full:?} became {small:?}");
     }
 
     /// At a size the title bar draws, each supplied mark is still a solid shape in its own color on a clear ground: not
