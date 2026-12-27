@@ -368,6 +368,237 @@ fn opening_an_svg_links_its_images_from_its_folder() {
     assert!((b.x0 - 200.0).abs() < 1e-6 && (b.width() - 100.0).abs() < 1e-6, "{b:?}");
 }
 
+/// An SVG of 96 × 48 holding `body`.
+fn svg_of(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48">{body}</svg>"#)
+}
+
+/// Writes `text` as the SVG or, by the name's extension, SVGZ file `path`.
+fn write_as(path: &str, text: &str) {
+    let bytes = if path.ends_with(".svgz") { vectorcraft_svg::compress(text) } else { text.as_bytes().to_vec() };
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn add_ellipse(s: &mut Session) {
+    s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+}
+
+/// Does `command` with `params` refuse to write because the file holds what the open left out? It
+/// must not fail for another reason.
+fn refuses(s: &mut Session, command: &str, params: &serde_json::Value) -> bool {
+    let Err(e) = s.execute(command, params) else { return false };
+    assert!(e.to_string().contains("acknowledgeLoss"), "{command}: {e}");
+    true
+}
+
+/// An SVG is not written over with what reading it left out gone for good until the write says
+/// `acknowledgeLoss`. Another file is written without it, and once the file is replaced it holds
+/// what the document has, so the next save asks nothing.
+#[test]
+fn an_svg_the_open_left_things_out_of_is_not_written_over_unasked() {
+    let dir = Folder::new("lossy");
+    let levels = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let deep = svg_of(&format!(r#"{}<rect width="9" height="9"/>{}"#, "<g>".repeat(levels), "</g>".repeat(levels)));
+    let deep = format!(r#"<image href="data:image/svg+xml;base64,{}" width="9" height="9"/>"#, vectorcraft_svg::base64_encode(deep.as_bytes()));
+    let cases = [
+        (deep.as_str(), "SVG images were left out"),
+        (r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#, "lab(1 2 3)"),
+        (r#"<image href="gone.png" width="9" height="9"/>"#, "gone.png"),
+        (r#"<metadata><vc:document xmlns:vc="urn:vectorcraft:editing">YnJva2Vu</vc:document></metadata>"#, "editing data can't be read"),
+    ];
+    for extension in ["svg", "svgz"] {
+        for (body, says) in cases {
+            let (path, other) = (dir.file(&format!("art.{extension}")), dir.file(&format!("other.{extension}")));
+            write_as(&path, &svg_of(body));
+            let original = std::fs::read(&path).unwrap();
+            let mut s = Session::new();
+            let r = s.execute("document.open", &json!({"path": path})).unwrap();
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(says)), "{r}");
+            add_ellipse(&mut s);
+            assert!(refuses(&mut s, "document.save", &json!({})), "{extension}: {says}");
+            for command in ["file.saveAs", "file.saveCopy", "document.export"] {
+                assert!(refuses(&mut s, command, &json!({"path": path})), "{extension}: {command}: {says}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original, "{extension}: {says}");
+            s.execute("file.saveCopy", &json!({"path": other})).unwrap();
+            assert!(refuses(&mut s, "document.save", &json!({})), "a copy leaves the file as it was: {extension}: {says}");
+            s.execute("document.save", &json!({"acknowledgeLoss": true})).unwrap();
+            assert_ne!(std::fs::read(&path).unwrap(), original, "{extension}: {says}");
+            add_ellipse(&mut s);
+            s.execute("document.save", &json!({})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn saving_only_artboard_files_keeps_the_source_protected() {
+    let dir = Folder::new("lossy-artboards");
+    let path = dir.file("art.svg");
+    let original = svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#);
+    write_as(&path, &original);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    s.execute("artboard.new", &json!({"x": 120, "y": 0, "width": 96, "height": 48})).unwrap();
+    let copy = s.execute("file.saveCopy", &json!({"path": path, "format": "ai", "aiVersion": "7", "acknowledgeLoss": true})).unwrap();
+    let files = copy["files"].as_array().unwrap();
+    assert_eq!(copy["path"].as_str(), Some(path.as_str()));
+    assert_eq!(files.len(), 2, "{copy}");
+    for file in files {
+        let file = file.as_str().unwrap();
+        assert_ne!(file, path.as_str());
+        assert!(std::path::Path::new(file).is_file(), "{file}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert!(refuses(&mut s, "document.save", &json!({})));
+}
+
+/// An SVG whose warnings name nothing the document lacks is saved without a question.
+#[test]
+fn an_svg_read_whole_is_written_over_unasked() {
+    let dir = Folder::new("whole");
+    // The second one's text comes in as several objects, with a warning about that.
+    let bodies = [
+        r##"<linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>
+            <rect width="40" height="20" fill="url(#g)"/><text y="40" font-family="No Such Family">a</text>"##,
+        r#"<text x="10 40 70" y="30" direction="rtl" font-size="20">אbג</text>"#,
+    ];
+    for extension in ["svg", "svgz"] {
+        for body in bodies {
+            let path = dir.file(&format!("art.{extension}"));
+            write_as(&path, &svg_of(body));
+            let original = std::fs::read(&path).unwrap();
+            let mut s = Session::new();
+            s.execute("document.open", &json!({"path": path})).unwrap();
+            assert_eq!(s.doc().unwrap().import_losses, Vec::<String>::new());
+            add_ellipse(&mut s);
+            s.execute("document.save", &json!({})).unwrap();
+            assert_ne!(std::fs::read(&path).unwrap(), original, "{extension}: {body}");
+        }
+    }
+}
+
+/// Revert reads the file as it is now, and a save over it asks about what that reading left out.
+#[test]
+fn reverting_to_an_svg_asks_about_what_the_file_holds_now() {
+    let dir = Folder::new("revert-lossy");
+    let (whole, lossy) = (svg_of(r#"<rect width="9" height="9"/>"#), svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#));
+    for (opened, now, asks) in [(&whole, &lossy, true), (&lossy, &lossy, true), (&lossy, &whole, false)] {
+        let path = dir.file("art.svg");
+        write_as(&path, opened);
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        add_ellipse(&mut s);
+        write_as(&path, now);
+        s.execute("file.revert", &json!({})).unwrap();
+        add_ellipse(&mut s);
+        assert_eq!(refuses(&mut s, "document.save", &json!({})), asks, "{opened} then {now}");
+    }
+    // After Save As to another file, a revert to that one leaves the first file guarded.
+    let (first, second) = (dir.file("first.svg"), dir.file("second.svg"));
+    write_as(&first, &lossy);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": first})).unwrap();
+    s.execute("file.saveAs", &json!({"path": second})).unwrap();
+    add_ellipse(&mut s);
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
+}
+
+/// Each file the document was read from is asked about until a save replaces that one, or a revert
+/// reads it whole.
+#[test]
+fn each_file_the_document_was_read_from_asks_until_it_is_replaced() {
+    let dir = Folder::new("two-lossy");
+    let (whole, lossy) = (svg_of(r#"<rect width="9" height="9"/>"#), svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#));
+    let (first, second) = (dir.file("first.svg"), dir.file("second.svg"));
+    write_as(&first, &lossy);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": first})).unwrap();
+    s.execute("file.saveAs", &json!({"path": second})).unwrap();
+    for (now, asks) in [(&lossy, true), (&whole, false), (&lossy, true)] {
+        add_ellipse(&mut s);
+        write_as(&second, now);
+        s.execute("file.revert", &json!({})).unwrap();
+        add_ellipse(&mut s);
+        assert_eq!(refuses(&mut s, "document.save", &json!({})), asks, "{now}");
+        assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})), "{now}");
+    }
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), lossy);
+    // Replacing the second file answers for that file alone.
+    s.execute("document.save", &json!({"acknowledgeLoss": true})).unwrap();
+    add_ellipse(&mut s);
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
+    s.execute("file.saveAs", &json!({"path": first, "acknowledgeLoss": true})).unwrap();
+    add_ellipse(&mut s);
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": second})).unwrap();
+}
+
+/// Writes the files of `job`, as a background save does before it finishes.
+fn write_job(job: &SaveJob) {
+    job.write(|path, bytes| {
+        std::fs::write(path, bytes).unwrap();
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A save that finishes after a revert doesn't take back what the revert left out of the document,
+/// also when the document was opened from another file that still asks.
+#[test]
+fn a_revert_while_a_save_runs_keeps_what_it_left_out() {
+    let dir = Folder::new("revert-while-saving");
+    let (path, opened) = (dir.file("art.svg"), dir.file("opened.svg"));
+    let lossy = svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#);
+    for (reverts, saved_as) in [(false, false), (true, false), (false, true), (true, true)] {
+        write_as(&path, &lossy);
+        write_as(&opened, &lossy);
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": if saved_as { &opened } else { &path }})).unwrap();
+        if saved_as {
+            s.execute("file.saveAs", &json!({"path": path})).unwrap();
+            add_ellipse(&mut s);
+            write_as(&path, &lossy);
+            s.execute("file.revert", &json!({})).unwrap();
+        }
+        add_ellipse(&mut s);
+        let plan = save_plan(&s, SaveMode::Save, &json!({"acknowledgeLoss": true})).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        write_job(&job);
+        if reverts {
+            write_as(&path, &lossy);
+            s.execute("file.revert", &json!({})).unwrap();
+        }
+        job.finish(s.doc_mut().unwrap());
+        add_ellipse(&mut s);
+        assert_eq!(refuses(&mut s, "document.save", &json!({})), reverts, "saved as another file: {saved_as}");
+    }
+}
+
+/// A file that takes the place of the one a save wrote, before the save finishes, isn't the one it
+/// wrote: what reading that file left out is still asked about.
+#[test]
+fn a_file_put_over_a_saved_one_keeps_what_reading_it_left_out() {
+    let dir = Folder::new("replaced-after-saving");
+    let (first, second) = (dir.file("first.svg"), dir.file("second.svg"));
+    let lossy = svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#);
+    write_as(&first, &lossy);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": first})).unwrap();
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": second})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    write_job(&job);
+    std::fs::remove_file(&second).unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    job.finish(s.doc_mut().unwrap());
+    add_ellipse(&mut s);
+    assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
+}
+
 #[test]
 fn placing_an_svg_reads_its_linked_images() {
     let dir = Folder::new("place");
