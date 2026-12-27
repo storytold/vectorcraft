@@ -588,6 +588,8 @@ fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
             d.color_mode = ColorMode::Cmyk;
             let id = d.layers[0].children().unwrap()[0].id;
             d.node_mut(id).unwrap().blend = BlendMode::Screen;
+            // The group of a page that blends with the paper has a mask of its own.
+            d.page_isolate = true;
             let pdf = pdf(&d);
             assert_eq!(is_masked(&pdf), long, "{case}, {n}");
             assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), long, "{case}, {n}");
