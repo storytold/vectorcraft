@@ -255,6 +255,33 @@ fn divide_produces_group_of_faces() {
     assert_eq!(ch.iter().filter(|c| c.appearance.fill_paint() == blue).count(), 2);
 }
 
+/// Open curves that go into a rectangle and come out again on the same side cut it in two (#14849).
+#[test]
+fn divide_cuts_along_an_open_curve_that_turns_around_inside() {
+    for (curve, cut_off) in [
+        ("M10 90C90 10 50 40 30 45", 200.3),
+        ("M12 88C92 10 50 41 30 46", 210.8),
+        ("M10 90C90 10 50 40 30 50", 169.6),
+        ("M0 80C80 0 40 30 20 40", 48.3),
+    ] {
+        let mut s = session();
+        let object = rect(&mut s, 40.0, 10.0, 20.0, 80.0);
+        let cutter = NodeId(s.execute("path.create", &json!({ "d": curve })).unwrap()["id"].as_u64().unwrap());
+        s.edit("no fill", |d, _| {
+            d.node_mut(cutter).unwrap().appearance.set_fill(Paint::None);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [object.0, cutter.0]})).unwrap();
+        let group = ids(&s.execute("object.pathfinder.divide", &json!({})).unwrap())[0];
+        let mut areas: Vec<f64> = node(&s, group).children().unwrap().iter().map(|piece| area_of(&s, piece.id)).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 2, "{curve}: {areas:?}");
+        assert!((areas[0] - cut_off).abs() < 0.5, "{curve}: {areas:?}");
+        assert!((areas[0] + areas[1] - 1600.0).abs() < 0.5, "{curve}: {areas:?}");
+    }
+}
+
 #[test]
 fn trim_and_merge() {
     let mut s = session();
@@ -2572,8 +2599,14 @@ fn divide_objects_below_cuts_along_an_open_path() {
     near(divided(&[two], "M0 25L50 25"), &[100.0, 300.0, 400.0], "one of two parts; the other stays whole");
     let crossed = "M20 20h60v60h-60zM30 30h40v40h-40z";
     near(divided(&[crossed], "M0 50L100 50"), &[1800.0, 1800.0], "a fill with lines inside it");
-    // A curve that goes in and comes out on the left side, which the planar map misses (#14849).
-    near(divided(&["M40 10h20v80h-20z"], "M10 90C90 10 50 40 30 45"), &[200.3, 1399.7], "a curve that turns around inside");
+    // A curve that goes in and comes out on the left side (#14849).
+    let turning = "M10 90C90 10 50 40 30 45";
+    near(divided(&["M40 10h20v80h-20z"], turning), &[200.3, 1399.7], "a curve that turns around inside");
+    near(
+        divided(&["M40 10h20v80h-20V52h-20V48h20z"], turning),
+        &[280.3, 1399.7],
+        "the same with an arm that the line between the ends of the curve crosses",
+    );
     near(divided(&[SQUARE], "M50 20L50 80L20 80L20 20L50 20"), &[1800.0, 1800.0], "an open path whose ends meet");
 }
 

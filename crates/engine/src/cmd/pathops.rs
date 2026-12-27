@@ -3464,8 +3464,8 @@ struct Lines {
 
 impl Lines {
     /// The two sides of `part` when the cutter, closed, divides it and no line that closes it enters
-    /// `part`: then the drawn lines alone make the cut. The planar map leaves out the piece that some
-    /// curves cut off (#14849), and it refuses very complex paths.
+    /// `part`: then the drawn lines alone make the cut. [`cut_along`] tries this when the planar map
+    /// gives no pieces that add up to `part`, or refuses the paths as too complex.
     fn closed_cut(&self, part: &PathData, outline: &BezPath) -> Option<[PathData; 2]> {
         if self.closings.iter().any(|line| enters(*line, outline)) {
             return None;
