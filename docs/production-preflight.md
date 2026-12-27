@@ -16,6 +16,10 @@ The panel checks:
 - **Image Resolution:** effective resolution along both pixel axes at the image's placed size.
   Print includes the job's page transform, so enlarging the print can lower effective resolution.
 
+The Fonts and Text Overflow checks include the type in placed files, also in those that a brush
+draws and in the brushes of a placed file. A placed file that cannot be read is checked as the
+preview saved in the document, which has no type.
+
 Click a finding to select and zoom to the affected artwork. Right-click a finding or press
 Shift+F10 on its focused row for **Select and Zoom** and any available repair action.
 A font finding can select several objects. A finding inside a symbol, pattern, brush or opacity

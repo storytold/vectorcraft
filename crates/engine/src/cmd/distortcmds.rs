@@ -185,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Nudge in Perspective",
             [],
             None,
-            "{dx, dy: arrow direction (-1, 0 or 1), big?: bool (×10), fine?: bool (÷10; with big, one increment), copy?: bool} move the selection in perspective by the keyboard increment (Snap to Grid doesn't apply), as the arrow keys do with the Perspective Selection tool → {ids}",
+            "{dx, dy: arrow direction (-1, 0 or 1), big?: bool (×10), fine?: bool (÷10; with big, one increment), copy?: bool, wholeCompounds?: bool (a selected member in perspective moves the whole compound path also when that path is not in perspective, and the first object in paint order, not in the selection, gives the plane the step is measured on; default false: the member moves alone; a saved step without it plays as true)} move the selection in perspective by the keyboard increment (Snap to Grid doesn't apply), as the arrow keys do with the Perspective Selection tool → {ids}; an error when none of the objects it moves is in perspective",
             has_selection,
             persp_nudge
         ),

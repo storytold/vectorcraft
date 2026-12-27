@@ -1104,9 +1104,10 @@ pub fn has_options_dialog(tool: &str) -> bool {
         .contains(&tool)
 }
 
-/// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
-/// Select by Path's Ignore Fill Areas (set through `tool.setOption`), and the preferences of the Width tool (Start
+/// The active tool's options in the Control bar: the Selection tool's Selection Options menu
+/// ([`selection_options`]), the Type tools' New Type Options menu ([`new_type_options`]), Mirror & Cut's axis and
+/// the side it keeps, Puppet Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join,
+/// and Select by Path's Ignore Fill Areas (set through `tool.setOption`), and the preferences of the Width tool (Start
 /// Arrow), the Pen (the Pen Options menu), the Curvature tool, the Scissors and the Rotate tool (Angle Ticks and
 /// Level Guides). The Artboard tool's options are drawn by [`crate::panels::artboards::control_bar`]. A bar too
 /// narrow for its controls leaves the rows with a `crate::chrome::rank` out.
@@ -1114,6 +1115,12 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
     if crate::addons::shapes::control_bar(app, ui) {
         return;
+    }
+    if app.session.tool_id() == "selection" {
+        return selection_options(app, ui);
+    }
+    if crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id()) {
+        return new_type_options(app, ui);
     }
     if app.session.tool_id() == "dimension" {
         crate::dialogs::dimension::controls(app, ui);
@@ -1189,6 +1196,81 @@ fn rotate_options(app: &mut VectorcraftApp, ui: &mut Ui) {
             crate::menus::invoke(app, option.id, json!({}));
         }
     }
+}
+
+/// The Selection tool's Control bar: the Selection Options menu, whose rows run the commands of
+/// [`crate::menus::selection_options`]. The box's rules carry a radio mark, and the switches a check mark.
+fn selection_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::menus::selection_options::{OPTIONS, SECTIONS, Section, states};
+    let on = states(&app.session.prefs);
+    options_menu(app, ui, tl!("Selection Options"), |ui| {
+        let mut ran = None;
+        for (section, heading) in SECTIONS {
+            match heading {
+                Some(heading) => {
+                    MenuItem::heading(tl!(heading)).show(ui);
+                }
+                None => {
+                    Divider::horizontal().show(ui);
+                }
+            }
+            for (option, on) in OPTIONS.iter().zip(on).filter(|(option, _)| option.section == section) {
+                let row = MenuItem::new(tl!(option.label));
+                let row = if section == Section::SelectionBox { row.radio_mark(on) } else { row.check(on) };
+                if option_row(ui, row, option.tip()) {
+                    ran = Some(option.id);
+                }
+            }
+        }
+        ran
+    });
+}
+
+/// The Type tools' Control bar: the New Type Options menu, whose check rows run the commands of
+/// [`crate::menus::new_type_options`].
+fn new_type_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::menus::new_type_options::OPTIONS;
+    let on = OPTIONS.each_ref().map(|option| option.is_on(&app.session.prefs));
+    options_menu(app, ui, tl!("New Type Options"), |ui| {
+        let mut ran = None;
+        for (option, on) in OPTIONS.iter().zip(on) {
+            if option_row(ui, MenuItem::new(tl!(option.label)).check(on), option.tip()) {
+                ran = Some(option.id);
+            }
+        }
+        ran
+    });
+}
+
+/// The active tool's options menu in the Control bar: a small button named `name` with the tool's icon, and the menu
+/// `rows` draws, which returns the command of the row that ran. A narrow bar leaves the menu out after Snapping, and
+/// before the controls of the selection.
+fn options_menu(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str, mut rows: impl FnMut(&mut Ui) -> Option<&'static str>) {
+    let icons = crate::icons::ToolIcons::of(&app.session.prefs);
+    let icon = tool_info(app.session.tool_id()).map_or("square-dashed", |tool| icons.tool_icon(tool.icon));
+    let mut ran = None;
+    Row::new().fit_rank(crate::chrome::rank::TOOL_MENU).show(ui, |ui, _| {
+        Divider::vertical().show(ui);
+        let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            if let Some(id) = rows(ui) {
+                ran = Some(id);
+            }
+        });
+    });
+    if let Some(id) = ran {
+        crate::menus::invoke(app, id, json!({}));
+    }
+}
+
+/// Shows a row of an options menu and returns whether it ran. `tip` is the English text of its tooltip, which shows
+/// translated.
+fn option_row(ui: &mut Ui, row: MenuItem<'_>, tip: Option<&'static str>) -> bool {
+    let row = match tip {
+        Some(tip) => row.tooltip(tl!(tip)),
+        None => row,
+    };
+    row.show(ui).ran
 }
 
 /// The Trim at Crossings Tool's Control bar: Join (the stretches a trimmed path keeps side by side

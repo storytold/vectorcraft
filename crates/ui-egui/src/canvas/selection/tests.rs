@@ -719,7 +719,7 @@ fn a_selected_linked_image_is_crossed_and_an_embedded_one_is_not() {
         let key = outlines(&app, st).into_iter().find_map(|o| o.key).unwrap();
         assert_eq!(key.elements(), frame_of(corners(&app, id)).as_slice(), "the key object's outline of {id:?}");
         assert_eq!(
-            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default()).unwrap().path.elements(),
+            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default(), false).unwrap().path.elements(),
             frame_of(corners(&app, id)).as_slice(),
             "the hover outline of {id:?}"
         );
@@ -752,6 +752,21 @@ fn the_overlay_limit_counts_crossing_lines_only_where_they_are_drawn() {
     assert!(!too_many_anchors(&embedded, all) && !too_many_marks(&embedded, all), "embedded images");
 }
 
+/// Every line of point type counts toward the most points an outline is drawn for, as each shows its baseline.
+#[test]
+fn the_baselines_of_point_type_count_toward_the_outline_limit() {
+    let lines = |count: usize| {
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "a", Default::default());
+        t.cached_baselines = vec![(Point::ZERO, Point::new(10.0, 0.0)); count];
+        vectorcraft_doc::Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+    };
+    let all = ViewHides::default();
+    assert!(!too_many_anchors([&lines(2)], all));
+    let long = lines(OVERLAY_MAX_ANCHORS / 2 + 1);
+    assert!(too_many_anchors([&long], all) && too_many_marks([&long], all));
+    assert!(!too_many_to_mark_anchors([&long], all), "a baseline has no anchor squares or handles");
+}
+
 /// A selected group outlines, marks and crosses only the members the canvas draws: a hidden member and a linked image
 /// in a hidden group inside it leave no outline, anchors or crossing lines, in the selection's marks and in the hover
 /// outline. Hiding them shows the same as deleting them.
@@ -777,7 +792,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app), false).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -810,7 +825,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         let st = app.session.active().unwrap();
         let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app), false).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -1044,7 +1059,7 @@ fn hovered(app: &VectorcraftApp, still: bool) -> bool {
 #[test]
 fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
     let cache = HoverOutlineCache::default();
-    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden };
+    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden, baselines: false };
     let builds = std::cell::Cell::new(0);
     let build = || {
         builds.set(builds.get() + 1);
@@ -1417,6 +1432,99 @@ fn type_tools_outline_the_path_the_click_uses_without_smart_guides() {
     assert!(shown(&mut app, above, NO_KEYS).is_none());
     app.select_tool("typeOnPath");
     assert!(shown(&mut app, above, NO_KEYS).is_some(), "the tool changed and the pointer did not move");
+}
+
+/// The type `id` of the active document.
+fn type_of(app: &VectorcraftApp, id: NodeId) -> &vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t,
+        _ => panic!("type"),
+    }
+}
+
+/// The straight segments of `path` from side to side (`across`) or from top to bottom that lie inside its box, not on
+/// its edge.
+fn lines_inside(path: &BezPath, across: bool) -> usize {
+    let b = path.bounding_box();
+    let inside = |v: f64, from: f64, to: f64| v > from + 0.5 && v < to - 0.5;
+    path.segments()
+        .filter(|s| match s {
+            craft_geom::kurbo::PathSeg::Line(l) if across => (l.p0.y - l.p1.y).abs() < 0.01 && inside(l.p0.y, b.y0, b.y1),
+            craft_geom::kurbo::PathSeg::Line(l) => (l.p0.x - l.p1.x).abs() < 0.01 && inside(l.p0.x, b.x0, b.x1),
+            _ => false,
+        })
+        .count()
+}
+
+/// A Type tool shows every baseline of the point type under the pointer, as the Selection tool does, also when the type
+/// is in a group. The options that turn off the selection tools' highlight do not turn it off.
+#[test]
+fn a_type_tool_shows_the_baselines_of_the_point_type_a_click_edits() {
+    let mut app = blank();
+    let id = id_of(&app.run("text.create", json!({"x": 100, "y": 100, "text": "First line\nSecond line", "size": 24})).unwrap());
+    let dot = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap());
+    let over = Point::new(110.0, 95.0);
+    app.ui.view.smart_guides = false;
+    app.session.prefs.object_highlighting = false;
+    for grouped in [false, true] {
+        if grouped {
+            app.run("select.set", json!({"ids": [id.0, dot.0]})).unwrap();
+            app.run("object.group", json!({})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("type");
+        let (shown, arrow) = hover_target(&mut app, "type", over, NO_KEYS, 1.0, false).expect("the type under the pointer");
+        assert!(arrow.is_none(), "the click makes no type along a path");
+        let heights: Vec<f64> = shown.path.segments().map(|s| s.bounding_box().center().y).collect();
+        assert_eq!(heights.len(), 2, "a line under each line of type");
+        assert!((heights[0] - 100.0).abs() < 0.5 && heights[1] > heights[0] + 12.0, "at the type's origin and a line below: {heights:?}");
+        let st = app.session.active().unwrap();
+        let selection = outline_of(&HoverOutlineCache::default(), st, id, ViewHides::default(), false).unwrap();
+        assert_eq!(shown.path, selection.path, "as with the Selection tool");
+        assert!(outline_box(&mut app, Point::new(110.0, 250.0), NO_KEYS).is_none(), "the click there makes new type");
+    }
+}
+
+/// Over area type, a Type tool shows the frame and a baseline for every line, turned with the type. The Selection tool's
+/// outline of the same type, kept from a hover before it, is the frame alone. Locked type shows nothing.
+#[test]
+fn a_type_tool_shows_every_baseline_of_area_type_in_its_frame() {
+    let mut app = blank();
+    let text = "Several words that fill more than one line of the frame";
+    let made = app.run("text.create", json!({"x": 100, "y": 100, "text": text, "size": 12, "area": {"width": 120, "height": 90}}));
+    let id = id_of(&made.unwrap());
+    let lines = type_of(&app, id).baselines().count();
+    assert!(lines > 1, "the text wraps");
+    for turned in [false, true] {
+        if turned {
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            app.run("object.rotate", json!({"angle": 90})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("type");
+        let st = app.session.active().unwrap();
+        let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box();
+        let frame = outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(&app), false).unwrap().path;
+        assert_eq!(lines_inside(&frame, !turned), 0, "the frame alone");
+        let (shown, _) = hover_target(&mut app, "type", over.center(), NO_KEYS, 1.0, true).expect("a click in the frame edits the type");
+        assert!(same_box(Some(shown.path.bounding_box()), over), "the frame around the lines");
+        assert_eq!(lines_inside(&shown.path, !turned), lines, "a line under each line of type");
+    }
+    let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box().center();
+    app.run("object.lock", json!({"ids": [id.0]})).unwrap();
+    assert!(outline_box(&mut app, over, NO_KEYS).is_none(), "locked type is not edited");
+}
+
+/// Over type on a path, a Type tool shows the path, which the letters stand on, and no arrow.
+#[test]
+fn a_type_tool_shows_the_path_of_type_on_a_path() {
+    let (mut app, upper, _) = two_lines();
+    app.run("text.createInPath", json!({"path": upper.0, "mode": "onPath", "text": "Along the line", "at": [100, 100]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("type");
+    let (shown, arrow) = hover_target(&mut app, "type", Point::new(104.0, 97.0), NO_KEYS, 1.0, true).expect("the type on the path");
+    assert!(same_box(Some(shown.path.bounding_box()), rect(100.0, 100.0, 300.0, 100.0)), "{:?}", shown.path.bounding_box());
+    assert!(arrow.is_none(), "the click edits the type there");
 }
 
 /// On the canvas, the outline shows with the pointer near a path, is found once while the pointer rests and again after
@@ -2517,7 +2625,7 @@ fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
     assert!(seen(&app).iter().any(|o| o.2.is_some_and(|r| is_box(r, drawn))), "the key object's outline");
     let key_anchor = dots(&app, app.session.active().unwrap()).key_anchor.unwrap().0;
     assert!(key_anchor.distance(Point::new(260.0, 280.0)) < 1e-6, "{key_anchor:?}");
-    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app)).unwrap();
+    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app), false).unwrap();
     assert!(is_box(hovered.path.bounding_box(), drawn), "{:?}", hovered.path.bounding_box());
 
     app.run("select.set", json!({"ids": [blend.0]})).unwrap();
