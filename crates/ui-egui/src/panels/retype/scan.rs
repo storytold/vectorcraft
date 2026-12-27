@@ -73,6 +73,8 @@ struct On {
     groups: Vec<Group>,
     /// Whether shapes of the whole selection were left out.
     truncated: bool,
+    /// The installed fonts the search of the whole selection did not fully compare.
+    skipped: u64,
     picked: Picked,
 }
 
@@ -395,11 +397,12 @@ fn groups(r: &Value) -> Vec<Group> {
 pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
     let mut groups = groups(r);
     let truncated = r["truncated"].as_bool().unwrap_or(false);
+    let skipped = r["installed"]["skipped"].as_u64().unwrap_or(0);
     let first = groups.first();
     let shapes = first.map_or_else(|| r["shapes"].as_u64().unwrap_or(0), |g| g.shapes);
     let fonts = first.map(|g| g.fonts.clone()).unwrap_or_default();
     clear_exit_filter(app);
-    super::list_fonts(app, fonts, shapes, truncated);
+    super::list_fonts(app, fonts, shapes, truncated, skipped);
     app.retype_scan.waiting = None;
     let marquee = p.get("area").filter(|a| !a.is_null()).and_then(|_| groups.pop()?.areas.pop());
     if let Some(area) = marquee {
@@ -407,7 +410,7 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
         if let Some(on) = &mut app.retype_scan.on {
             on.picked = Picked::Marquee(area);
         }
-        announce_pick(app);
+        announce_found(app);
         return;
     }
     look_similar(app, &p["script"], None, groups.first().map_or(&[], |g| &g.members));
@@ -424,8 +427,9 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
         picked: if groups.is_empty() { Picked::Nothing } else { Picked::Words { group: 0, area: 0 } },
         groups,
         truncated,
+        skipped,
     });
-    announce_pick(app);
+    announce_found(app);
 }
 
 /// Looks for fonts like the shapes a search in `script` listed ([`super::similar::look`]). The
@@ -442,6 +446,16 @@ fn look_similar(app: &mut VectorcraftApp, script: &Value, area: Option<Rect>, me
 fn announce_pick(app: &VectorcraftApp) {
     if let (Some(ctx), Some(on)) = (&app.ui_ctx, &app.retype_scan.on) {
         announce(ctx, on.picked_text(), Politeness::Polite);
+    }
+}
+
+/// Tells assistive technology what is picked and what the search of the fonts listed left out.
+fn announce_found(app: &VectorcraftApp) {
+    announce_pick(app);
+    if let Some(ctx) = &app.ui_ctx {
+        for line in super::left_out(&app.ui.retype) {
+            announce(ctx, line, Politeness::Polite);
+        }
     }
 }
 
@@ -474,17 +488,21 @@ fn pick_border(app: &mut VectorcraftApp, group: usize, area: usize) -> Result<()
     let listed = matches!(on.picked, Picked::Words { group: was, .. } if was == group);
     let picked = Picked::Words { group, area };
     let changed = std::mem::replace(&mut on.picked, picked) != picked;
-    let truncated = on.truncated;
+    let (truncated, skipped) = (on.truncated, on.skipped);
     let script = on.script.clone();
     let words = on.groups.get(group).filter(|_| !listed).map(|g| (g.fonts.clone(), g.shapes, g.members.clone()));
     app.retype_scan.waiting = None;
     // A search still running, for a marquee or of the whole selection, does not replace the list.
     crate::retype_runs::drop_panel_search(app);
+    let left_out = super::left_out(&app.ui.retype);
     if let Some((fonts, shapes, members)) = words {
-        super::list_fonts(app, fonts, shapes, truncated);
+        super::list_fonts(app, fonts, shapes, truncated, skipped);
         look_similar(app, &script, None, &members);
     }
-    if changed {
+    if super::left_out(&app.ui.retype) != left_out {
+        // The list of a marquee's search gives way to one whose search left out something else.
+        announce_found(app);
+    } else if changed {
         announce_pick(app);
     }
     Ok(())
