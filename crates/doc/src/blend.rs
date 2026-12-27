@@ -6885,6 +6885,28 @@ pub fn blend_spine(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(PathData, Op
     layout_spine(keys, spec)
 }
 
+/// The points that [`blend_spine`] puts on the segments of a spine from Replace Spine once a key is moved
+/// off it: for each, the index of its key in `keys` and the number of the point. The lengths of the
+/// segments place them, so resizing the blend can put them between other points. The copy of a closed
+/// spine's first point that opening it adds at the end is not among them.
+pub fn added_key_points(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<(usize, usize)> {
+    let Some(first) = stored_spine(spec).and_then(|path| path.subpaths.first()) else { return vec![] };
+    if pinned(spec, keys.len(), first.anchors.len()).is_some() {
+        return vec![];
+    }
+    let mut path = PathData::single(first.clone());
+    if Spine::new(&path).is_none_or(|sp| keys_spread_along(keys, &sp)) {
+        return vec![];
+    }
+    let mut added = HashSet::new();
+    let Some(anchors) = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |at, _, _| {
+        added.insert(at);
+    }) else {
+        return vec![];
+    };
+    anchors.into_iter().enumerate().filter(|(_, at)| added.contains(at)).collect()
+}
+
 /// The line the steps of a blend of `keys` are placed along: [`blend_spine`]'s path for a blend
 /// with a spine, and the straight lines between the key centers, in key order, for a blend made
 /// without one ([`BlendSpec::no_spine`]). For a blend without a spine the line places the steps

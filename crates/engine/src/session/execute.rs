@@ -1200,7 +1200,9 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with")) || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "meshPoints"))
+                        || !note.contains_key(k)
+                    {
                         note.insert(k.clone(), v.clone());
                     }
                 }

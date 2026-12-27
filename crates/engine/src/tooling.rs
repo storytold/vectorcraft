@@ -108,6 +108,30 @@ pub(crate) struct PressDrag {
     last: PointerEvent,
 }
 
+/// The documents a press found whose drag has not begun ([`Session::pressed_art_in`]).
+pub(crate) struct PressDocuments {
+    /// The [`crate::Interaction::id`] of the interaction open then.
+    interaction: Option<u64>,
+    /// The document on show, in which the press took its point or segment.
+    shown: std::sync::Arc<vectorcraft_doc::Document>,
+    /// The document its drag would preview from.
+    base: std::sync::Arc<vectorcraft_doc::Document>,
+}
+
+impl PressDocuments {
+    /// Whether the points or segments of `id` that the press named have other numbers `now`. While the same
+    /// interaction is open, the document on show and the one beneath it are each compared with what they were. Once
+    /// it has closed or another has opened, a drag previews from what `now` has beneath it.
+    fn renumbered(&self, id: NodeId, now: &Self) -> bool {
+        use crate::session::pressed_art_renumbered;
+        if self.interaction == now.interaction {
+            pressed_art_renumbered(id, &self.shown, &now.shown) || pressed_art_renumbered(id, &self.base, &now.base)
+        } else {
+            pressed_art_renumbered(id, &self.shown, &now.base)
+        }
+    }
+}
+
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 
@@ -1583,8 +1607,8 @@ impl Session {
             return Ok(());
         }
         // Nothing to roll back without a document; the tool still drops the press and gets the release.
-        // An interaction the tool neither began nor joined stays.
-        if self.tool_drag.is_some() && self.tool_drag == self.open_interaction() {
+        // An interaction the tool neither began nor joined stays, and so does one its drag has left.
+        if !self.ended_gesture && self.tool_drag.is_some() && self.tool_drag == self.open_interaction() {
             let _ = self.cancel_interaction();
         }
         let before = self.press_options.take();
@@ -1698,9 +1722,9 @@ impl Session {
         let cut_off = self.press_drag.and_then(|press| press.cut_off).is_some();
         match ev.kind {
             // A press that cut off a drag goes back with it, to what the first press found.
-            PointerKind::Down if cut_off => self.ended_gesture = false,
+            PointerKind::Down if cut_off => self.forget_ended_gesture(),
             PointerKind::Down => {
-                self.ended_gesture = false;
+                self.forget_ended_gesture();
                 self.press_options = Some((self.tool.id().to_string(), Self::persistent_options(self.tool.as_ref())));
                 self.press_options_stored = false;
                 self.press_type_selection =
@@ -1751,6 +1775,7 @@ impl Session {
             self.shown_picks =
                 picked.map(|selection| ShownPicks { state: self.active().map(|st| (st.uid, st.revision)), selection: selection.clone() });
         }
+        self.drop_renumbered_press(ev.kind, view);
         let mut acts = match shown {
             Some(shown) => self.press_tool_on(shown, ev, view),
             None => self.with_tool_cx(view, |t, cx| t.pointer(cx, ev)),
@@ -1777,6 +1802,7 @@ impl Session {
             }
             Ok(with_status(ui, settled))
         });
+        self.note_pressed_art(ev.kind);
         let kept = if released { self.keep_cut_off_drag() } else { Ok(vec![]) };
         let r = r.and_then(|mut ui| {
             ui.extend(kept?);
@@ -1791,7 +1817,7 @@ impl Session {
             PointerKind::Down if !cut_off => self.press_point = Some(self.freeform_point),
             PointerKind::Up => {
                 self.press_point = None;
-                self.ended_gesture = false;
+                self.forget_ended_gesture();
             }
             _ => {}
         }
@@ -2144,6 +2170,10 @@ impl Session {
     fn tool_key_now(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> Result<Vec<UiRequest>> {
         // A key acts on the text on show: a panel field's preview is kept first as its own undo step.
         if self.field_preview_open() {
+            // Escape during a gesture that a command already ended leaves the preview open.
+            if key == ToolKey::Escape && self.ended_gesture && self.pointer_held {
+                return Ok(vec![]);
+            }
             self.commit_interaction()?;
         }
         self.tell_tool_history_moved();
@@ -2499,6 +2529,12 @@ impl Session {
     /// bends with a picked one, as the `with` of `object.nudge` (see `Tool::nudged_along`).
     pub fn tool_nudged_along(&mut self, view: ViewInfo) -> Vec<Value> {
         self.with_tool_cx(view, |t, cx| t.nudged_along(cx))
+    }
+
+    /// The picked mesh points that an arrow key moves with the rest of the selection, as the `meshPoints` of
+    /// `object.nudge` (see `Tool::nudged_mesh_points`).
+    pub fn tool_nudged_mesh_points(&mut self, view: ViewInfo) -> Vec<Value> {
+        self.with_tool_cx(view, |t, cx| t.nudged_mesh_points(cx))
     }
 
     /// The current state of a toggle the active tool can change with `key`.
@@ -3005,7 +3041,9 @@ impl Session {
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):
     /// the Type tool and the Eyedropper clear a character range whose text is no longer selected,
-    /// and the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change.
+    /// the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change, and
+    /// Direct Selection lets go of the points it picked, pressed or drags on a blend's spine whose points got other
+    /// numbers.
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
@@ -3017,9 +3055,11 @@ impl Session {
             return;
         }
         let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
+        // A preview can still be canceled: these two hear of it when it commits.
+        let after_commit = circle || self.tool.holds_numbered_points();
         if self.in_tool_actions
-            || (circle && (self.previewing || self.in_interaction()))
-            || (!circle && !self.tool.wants_text() && self.tool.id() != "eyedropper")
+            || (after_commit && (self.previewing || self.in_interaction()))
+            || (!after_commit && !self.tool.wants_text() && self.tool.id() != "eyedropper")
         {
             return;
         }
@@ -3157,6 +3197,65 @@ impl Session {
         self.tool_drag.zip(self.open_interaction()).is_some_and(|(drag, open)| drag != open)
     }
 
+    /// End the drag that joined the open interaction, which a caller began, and leave that interaction and its
+    /// preview as they are. The rest of the gesture does nothing ([`Self::skips_for_ended_drag`]).
+    pub(crate) fn leave_joined_interaction(&mut self) {
+        self.ended_gesture = true;
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.tool_joined = false;
+        }
+    }
+
+    /// Forget that the gesture's drag has ended, when the next press begins or the release has been handled. A
+    /// drag that left the interaction it joined is no longer in it.
+    fn forget_ended_gesture(&mut self) {
+        if std::mem::take(&mut self.ended_gesture) {
+            self.tool_drag = None;
+        }
+    }
+
+    /// Note the document the press just taken by the tool found, when the press names points or segments by
+    /// number and its drag has not begun ([`vectorcraft_tools::Tool::pressed_art`]). The release forgets it.
+    fn note_pressed_art(&mut self, kind: PointerKind) {
+        match kind {
+            PointerKind::Down if !self.tool.pressed_art().is_empty() => self.pressed_art_in = self.press_documents(),
+            PointerKind::Down | PointerKind::Up => self.pressed_art_in = None,
+            _ => {}
+        }
+    }
+
+    /// The documents a press made now would find ([`PressDocuments`]).
+    fn press_documents(&self) -> Option<PressDocuments> {
+        self.active().map(|st| PressDocuments {
+            interaction: st.interaction.as_ref().map(|it| it.id),
+            shown: st.doc.clone(),
+            base: st.interaction.as_ref().map_or(&st.doc, |it| &it.doc).clone(),
+        })
+    }
+
+    /// Before the tool moves or releases a press whose drag has not begun, drop the press if an edit from outside
+    /// the tool gave the points or segments it names by number other numbers since the press.
+    fn drop_renumbered_press(&mut self, kind: PointerKind, view: ViewInfo) {
+        if !matches!(kind, PointerKind::Drag | PointerKind::Up) {
+            return;
+        }
+        let Some(pressed) = &self.pressed_art_in else { return };
+        let Some(now) = self.press_documents() else { return };
+        if std::sync::Arc::ptr_eq(&pressed.shown, &now.shown) && std::sync::Arc::ptr_eq(&pressed.base, &now.base) {
+            return;
+        }
+        let art = self.tool.pressed_art();
+        if art.is_empty() {
+            self.pressed_art_in = None;
+        } else if art.into_iter().any(|id| pressed.renumbered(id, &now)) {
+            self.pressed_art_in = None;
+            // The press began no interaction, so there is nothing to cancel.
+            self.with_tool_cx(view, |t, cx| t.drop_press(cx));
+        } else {
+            self.pressed_art_in = Some(now);
+        }
+    }
+
     /// Whether a command ended the interaction of the drag of the press under way, and none is open
     /// now: the rest of the drag has nothing to preview in.
     fn press_drag_ended(&self) -> bool {
@@ -3250,7 +3349,7 @@ impl Session {
             Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
             Action::Preview(..) => ended || self.press_drag_ended(),
             Action::Commit => ended,
-            Action::CommitMeshClick { .. } => self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
+            Action::CommitMeshClick { .. } => ended || self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
             Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
             _ => false,
         };
@@ -3490,6 +3589,7 @@ impl Session {
             it.preview = Some((cmd, p));
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
+            it.tool_preview = true;
             it.preview_copied = false;
             it.clear_preview_commands();
             it.repeater_last = None;
@@ -3622,6 +3722,7 @@ impl Session {
                 it.text_place_on_baseline.clone(),
                 it.repeater_last.clone(),
                 it.preview_run,
+                it.tool_preview,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3659,6 +3760,7 @@ impl Session {
                 it.text_place_on_baseline = interaction_fields.9;
                 it.repeater_last = interaction_fields.10;
                 it.preview_run = interaction_fields.11;
+                it.tool_preview = interaction_fields.12;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);
