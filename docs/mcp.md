@@ -24275,12 +24275,13 @@ the new art would take too much work, so text wrap options were removed from it"
 `imageTrace.makeAndExpand` list it in `warnings`, and `type.createOutlines`, `object.path.outlineStroke`,
 `object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
 `brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
-it apart from their other warnings in `warningDetails`. `effect.expandAppearance`, and `object.expand`
-where it expands the appearance, can still drop the options without the warning on a clip group that has an effect of
-its own, when its clipping path has a stroke and text wrap options and the expanded outline of that path passes this
-limit. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
-an `offset` or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image
-Trace object and leaves those of the image. These rules are VectorCraft's own.
+it apart from their other warnings in `warningDetails`. When an image replaces a clipping path, `object.expand` and
+`effect.expandAppearance` can drop the clipping path's options without this warning. `imageTrace.expand` has it for
+the options that this limit left on the hidden image, and not for ones set on that image after tracing, unless tracing
+again leaves those there too. An Image Trace object from a file that does not record this (no `wrapLeft`) goes by the size of its
+outline now: past the limit, the warning is there for any options on the hidden image, also ones set after tracing. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and
+`object.textWrap.options` with an `offset` or `invert` take them off that image. `object.textWrap.options` with neither
+reads the options of the Image Trace object and leaves those of the image. These rules are VectorCraft's own.
 
 An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
 their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
