@@ -1434,6 +1434,16 @@ fn has_extra_planes(bytes: &[u8]) -> bool {
     })
 }
 
+/// The bytes of the ICC profile and the other metadata that `bands` holds. An image decoded whole
+/// holds the same.
+fn metadata_bytes(bands: &craft_image_codecs::TiffBands<'_>) -> u64 {
+    let meta = &bands.meta;
+    let blocks = [&bands.icc, &meta.exif, &meta.photoshop_resources, &meta.photoshop_layers];
+    let blocks = blocks.into_iter().flatten().map(Vec::len).sum::<usize>();
+    let text = meta.xmp.as_ref().map_or(0, String::len) + meta.text.iter().map(|(key, text)| key.len() + text.len()).sum::<usize>();
+    (blocks + text) as u64
+}
+
 /// How the inks of page `page` of TIFF `bytes`, `size` (width, height) and 16 bits a sample once
 /// decoded, are read. Reads only the file's tags.
 fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
@@ -1444,7 +1454,8 @@ fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
         craft_image_codecs::TiffBands::open(bytes, Some(page), &limits).ok()
     };
     // The unlimited read finds the extra samples on 32-bit builds too.
-    let (scratch, extras) = open(u64::MAX).map_or((0, 0), |bands| (bands.decode_scratch_bytes(), bands.extra_samples() as u64));
+    let (scratch, extras, metadata) =
+        open(u64::MAX).map_or((0, 0, 0), |bands| (bands.decode_scratch_bytes(), bands.extra_samples() as u64, metadata_bytes(&bands)));
     // A group of rows and the decoder's scratch space take no more than the inks. The limit also
     // holds each strip or tile as the file stores it: compressing one can make it larger. A 32-bit
     // build holds the whole image to the limit too.
@@ -1453,15 +1464,23 @@ fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
     // refused.
     let stored = tiff_decoder(bytes).filter(|_| !has_extra_planes(bytes)).and_then(|mut d| tiff_chunk_bytes(&mut d, bytes.len() as u64));
     let bands = stored.filter(|(_, largest)| *largest <= most).and_then(|_| open(most));
-    if let Some(bands) = bands.filter(|bands| bands.group_bytes().is_ok_and(|group| scratch.saturating_add(group as u64) <= inks)) {
-        return DeepRead { bands: Some(bands), held: inks.saturating_mul(2) };
+    let grouped = bands.and_then(|bands| {
+        let beside = scratch.saturating_add(bands.group_bytes().ok()? as u64);
+        (beside <= inks).then_some((bands, beside))
+    });
+    if let Some((bands, beside)) = grouped {
+        // The metadata is held from opening the file until the last group is read.
+        let reading = inks.saturating_add(beside).saturating_add(metadata);
+        return DeepRead { bands: Some(bands), held: reading.max(inks.saturating_mul(2)) };
     }
     // Decoding holds scratch space and one copy of the extra samples.
     // Splitting the extra samples holds two copies after the scratch space is freed.
     // The whole-image decoder keeps extras if both copies fit beside the decoded CMYK samples.
     let extra = pixels.saturating_mul(2).saturating_mul(extras);
     let extra = if samples.saturating_add(extra.saturating_mul(2)) <= ink_limits(bytes).max_alloc { extra } else { 0 };
-    let beside = scratch.saturating_add(extra).max(extra.saturating_mul(2));
+    // The metadata is read once the samples are decoded, and is freed with the extra samples before
+    // the inks are made.
+    let beside = scratch.saturating_add(extra).max(extra.saturating_mul(2)).max(extra.saturating_add(metadata));
     DeepRead { bands: None, held: samples.saturating_add(inks.max(beside)) }
 }
 
@@ -2756,6 +2775,37 @@ mod tests {
         let blob = ImageBlob::new("image/tiff", file.into_inner());
         assert_eq!(blob.try_cmyk().unwrap().map(|inks| inks.data), eight_bit(&samples).ok());
         assert_eq!(blob.inks_memory(), Some(2 * 12));
+    }
+
+    /// The ICC profile and the other metadata of a 16-bit CMYK TIFF are held beside its samples when
+    /// it is decoded whole, and beside the inks and a group of rows when it is read in groups. They
+    /// count when they take more than the inks made afterwards or the pixels shown from them.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sixteen_bit_inks_count_the_metadata_held_while_they_are_read() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
+        // PackBits gives each row a strip.
+        let options = EncodeOptions { tiff_compression: TiffCompression::PackBits, ..Default::default() };
+        let file = |rows: u32, icc: usize, resources: usize| {
+            let samples = [9_421, 50_387, 31_744, 61_153].repeat(100 * rows as usize);
+            let mut image = Image::from_u16(100, rows, ChannelLayout::Cmyk, &samples).unwrap();
+            image.icc = Some(vec![7; icc]);
+            image.meta.photoshop_resources = Some(vec![9; resources]);
+            encode(&image, Format::Tiff, &options).unwrap()
+        };
+        let read = |file: &[u8]| {
+            let page = cmyk_page(file).unwrap();
+            let DeepRead { bands, held } = deep_read(file, page.index, page.deep_size().unwrap());
+            assert_eq!(ImageBlob::new("image/tiff", file.to_vec()).inks_memory(), Some(held));
+            (bands.map(|bands| bands.decode_scratch_bytes() + bands.group_bytes().unwrap() as u64), held)
+        };
+        // One strip: 8 bytes a pixel decoded, and the larger of the inks and the metadata.
+        assert_eq!(read(&file(1, 300, 100)), (None, 100 * 12));
+        assert_eq!(read(&file(1, 300, 101)), (None, 100 * 8 + 401));
+        assert_eq!(read(&file(1, 1 << 20, 0)), (None, 100 * 8 + (1 << 20)));
+        // Four strips: the inks, a group of rows and the metadata.
+        let (beside, held) = read(&file(4, 1 << 20, 500));
+        assert_eq!(held, 400 * 4 + beside.expect("read in groups") + (1 << 20) + 500);
     }
 
     /// Interleaved samples peak during decoding. Separate planes peak when the extra samples are split.
