@@ -4,8 +4,10 @@
 //! space in percent of an em, and their priority. The fields under the table edit the picked row, and
 //! Use Preset Spacing gives its pairs back to the preset the set is based on. New adds a set based on a
 //! preset or on a set of the dialog, and Duplicate Set copies the one picked. In the open list of
-//! Mojikumi Set, the menu of a set renames or deletes it. Nothing changes in the document until OK,
-//! which runs `type.mojikumiSets.set` with every set as one undo step; Cancel leaves them as they were.
+//! Mojikumi Set, the menu of a set renames or deletes it. Import… adds the sets of an `.mjk` file to the
+//! dialog, and Export… writes the set picked, as the dialog shows it, to one. Nothing changes in the
+//! document until OK, which runs `type.mojikumiSets.set` with every set as one undo step; Cancel leaves
+//! them as they were.
 //!
 //! Fields for automation: `sets` (the sets as `type.mojikumiSets.set` takes them, each with the name it
 //! had in the document as `from`), `selected` (the index of the one picked), `name` (renames the one
@@ -14,7 +16,10 @@
 //! Behavior reference: the help page
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/mojikumi-and-kinsoku-settings.html>.
 
+use std::sync::Arc;
+
 use craft::behavior::{ColumnKey, ColumnWidth, Selection, keyed};
+use craft::host::{PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, ColumnSpec, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
@@ -38,15 +43,20 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
-use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::mojikumi_sets::{EXTS, IMPORT, MAX_FILE_BYTES, add_file_sets, file_bytes};
+use vectorcraft_engine::{DocState, EngineError};
 
-use super::composite_fonts::name_refusal;
+use super::composite_fonts::{export_name, name_refusal};
 use crate::VectorcraftApp;
+use crate::file_asks::{Owner, ask_reading_at_most, open_params, save_with_failures};
 use crate::panels::paragraph::{custom_mojikumi_label, mojikumi_sets as presets};
 use crate::preset_keys::PresetKeys;
 
 /// The command OK runs, the menu item's, and the key of the dialog on the host.
 pub const COMMAND: &str = vectorcraft_engine::cmd::mojikumi_sets::SET;
+
+/// What the file dialogs of Import… and Export… remember their folder by.
+const PURPOSE: &str = "mojikumiSets";
 
 /// How many rows of the spacing table show at once.
 const TABLE_ROWS: u16 = 10;
@@ -233,6 +243,16 @@ struct Request {
     drafts: Vec<Draft>,
 }
 
+/// The file dialog a button asks for.
+enum FileAsk {
+    Import,
+    /// Save the bytes of a set under the suggested name.
+    Export {
+        name: String,
+        bytes: Vec<u8>,
+    },
+}
+
 /// The Mojikumi Settings dialog on the host.
 pub(crate) struct MojikumiDialog {
     /// The drawing and its saved-content generation when the dialog opened.
@@ -261,6 +281,12 @@ pub(crate) struct MojikumiDialog {
     held: HeldAnswer<Request>,
     /// Why the last action or the last OK was refused, until a value changes.
     problem: Option<String>,
+    /// What the last file read or written left out, until a value changes.
+    note: Option<String>,
+    /// The file dialog the pump opens next.
+    file: Option<FileAsk>,
+    /// Tells this dialog from one opened later: a file picked for this one goes to no other.
+    file_owner: Arc<()>,
 }
 
 /// Open Mojikumi Settings on the active document's custom sets, the first one picked.
@@ -302,6 +328,9 @@ impl MojikumiDialog {
             keys: PresetKeys::default(),
             held: HeldAnswer::new(),
             problem: None,
+            note: None,
+            file: None,
+            file_owner: Arc::new(()),
         };
         dialog.list_keys();
         dialog.load_rule();
@@ -396,9 +425,10 @@ impl MojikumiDialog {
         }
     }
 
-    /// A value changed: a refusal shown so far ends.
+    /// A value changed: a refusal and a note shown so far end.
     fn edited(&mut self) {
         self.problem = None;
+        self.note = None;
         self.held.clear_refusal();
     }
 
@@ -465,6 +495,42 @@ impl MojikumiDialog {
     fn duplicate(&mut self) -> Result<(), String> {
         let set = self.set().ok_or("no Mojikumi set is picked")?.clone();
         self.add(&self.new_name(), set)
+    }
+
+    /// Adds the sets of a file and picks the last one, or leaves the dialog as it is. A set the dialog already has is
+    /// not added again. A set whose name is in use, here or in the document until OK, gets a number after its name.
+    fn load(&mut self, sets: &[MojikumiSet], warnings: &[String]) -> Result<(), String> {
+        self.settle()?;
+        let mut own: Vec<MojikumiSet> = self.drafts.iter().map(|draft| draft.set.clone()).collect();
+        let places = add_file_sets(&mut own, sets, |name| self.opened.iter().any(|set| set.name.to_lowercase() == name));
+        if own.len() > KINSOKU_SETS_MAX {
+            return Err(tl!("The document has the most Mojikumi sets it can have.").into());
+        }
+        self.list_keys();
+        let before = self.drafts.len();
+        self.drafts.extend(own.into_iter().skip(before).map(|set| Draft { set, from: None }));
+        self.list_keys();
+        for row in rows_of(&self.drafts) {
+            if !self.rows.contains(&row) {
+                self.rows.push(row);
+            }
+        }
+        self.waiting_row = None;
+        self.selected = places.last().copied().unwrap_or(self.selected);
+        self.load_rule();
+        self.edited();
+        self.note = (!warnings.is_empty()).then(|| warnings.join("\n"));
+        Ok(())
+    }
+
+    /// Asks for the file to write the picked set to.
+    fn export(&mut self) -> Result<(), String> {
+        self.settle()?;
+        let set = self.set().ok_or("no Mojikumi set is picked")?;
+        let (bytes, warnings) = file_bytes(std::slice::from_ref(set)).map_err(|error| error.to_string())?;
+        self.file = Some(FileAsk::Export { name: export_name(&set.name, EXTS[0]), bytes });
+        self.note = (!warnings.is_empty()).then(|| warnings.join("\n"));
+        Ok(())
     }
 
     /// Renames set `i` to `to`, and its key stays.
@@ -578,6 +644,9 @@ impl MojikumiDialog {
                 craft::ui::runtime::frame::request_repaint(ui.ctx());
             }
         }
+        if let Some(note) = &self.note {
+            Notice::new(Tone::Neutral, note.clone()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        }
         if let Some(problem) = &self.problem {
             Notice::new(Tone::Bad, problem.clone()).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
@@ -601,6 +670,24 @@ impl MojikumiDialog {
             let done = self.duplicate();
             self.edited();
             self.problem = done.err();
+        }
+        self.file_buttons(ui);
+    }
+
+    /// Import… and Export….
+    fn file_buttons(&mut self, ui: &mut Ui) {
+        let (mut import, mut export) = (false, false);
+        Row::new().show(ui, |ui, _| {
+            import = Button::new(tl!("Import…")).show(ui).clicked();
+            export = Button::new(tl!("Export…")).enabled(!self.drafts.is_empty()).show(ui).clicked();
+        });
+        if import {
+            self.edited();
+            self.file = Some(FileAsk::Import);
+        }
+        if export {
+            self.edited();
+            self.problem = self.export().err();
         }
     }
 
@@ -813,9 +900,78 @@ impl StackDialog for MojikumiDialog {
     }
 }
 
-/// Runs the OK the dialog filed: the sets go to the document it opened on, also when another tab is active
-/// by now; a document closed since closes the dialog and changes nothing. Called by `dialogs::host::pump`.
+/// Runs `f` on the dialog, if it is open.
+fn with_dialog<R>(app: &VectorcraftApp, f: impl FnOnce(&mut MojikumiDialog) -> R) -> Option<R> {
+    app.dialogs()?.with(|host| host.get_mut::<MojikumiDialog>().map(f))
+}
+
+/// Opens the file dialog Import… or Export… asked for. A file picked after the dialog closed is not read.
+fn ask_file(app: &mut VectorcraftApp, ask: FileAsk, owner: Arc<()>) {
+    let current = move |app: &VectorcraftApp| with_dialog(app, |dialog| Arc::ptr_eq(&dialog.file_owner, &owner)).unwrap_or(false);
+    // The answer comes back through the continuation, so the immediate `{pending}` value says nothing more.
+    match ask {
+        FileAsk::Import => {
+            let pick = PickRequest::open(PURPOSE).filter(tl!("Mojikumi sets"), EXTS);
+            ask_reading_at_most(app, pick, MAX_FILE_BYTES, Owner::Free, move |app, picked| {
+                if !current(app) {
+                    return Ok(Value::Null);
+                }
+                let read = load_file(app, &picked);
+                if let Err(reason) = &read {
+                    with_dialog(app, |dialog| dialog.problem = Some(reason.clone()));
+                }
+                read.map(|()| Value::Null)
+            });
+        }
+        FileAsk::Export { name, bytes } => {
+            let pick = PickRequest::save(PURPOSE).filter(tl!("Mojikumi sets"), EXTS).file_name(name).suggested_extension(EXTS[0]);
+            save_with_failures(app, pick, bytes, Owner::Free, move |app, picked| {
+                let written = match picked {
+                    Picked::Saved { path, .. } => path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+                    Picked::Downloaded(name) => name,
+                    Picked::Failed(reason) => {
+                        if current(app) {
+                            with_dialog(app, |dialog| dialog.problem = Some(reason.clone()));
+                        }
+                        return Err(reason);
+                    }
+                    _ => return Ok(Value::Null),
+                };
+                app.status(format!("Exported {written}"));
+                Ok(Value::Null)
+            });
+        }
+    }
+}
+
+/// Gives the sets of the file picked to the dialog.
+fn load_file(app: &mut VectorcraftApp, picked: &Picked) -> Result<(), String> {
+    if let Picked::Failed(reason) = picked {
+        return Err(reason.clone());
+    }
+    // Check contents supplied directly before encoding them as base64.
+    if let Picked::Contents(files) = picked
+        && files.first().is_some_and(|(_, bytes)| bytes.len() > MAX_FILE_BYTES)
+    {
+        return Err(EngineError::BadParams { cmd: IMPORT.into(), msg: "the file is larger than 4 MB".into() }.to_string());
+    }
+    let Some(mut params) = open_params(picked) else { return Ok(()) };
+    params.remove("name");
+    params.insert("apply".into(), json!(false));
+    let mut read = app.run(IMPORT, Value::Object(params))?;
+    let sets: Vec<MojikumiSet> = serde_json::from_value(read["sets"].take()).map_err(|error| error.to_string())?;
+    let warnings: Vec<String> = serde_json::from_value(read["warnings"].take()).map_err(|error| error.to_string())?;
+    with_dialog(app, |dialog| dialog.load(&sets, &warnings)).unwrap_or(Ok(()))
+}
+
+/// Opens the file dialog a button asked for and runs the OK the dialog filed: the sets go to the document it
+/// opened on, also when another tab is active by now; a document closed since closes the dialog and changes
+/// nothing. Called by `dialogs::host::pump`.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
+    let ask = with_dialog(app, |dialog| dialog.file.take().map(|ask| (ask, Arc::clone(&dialog.file_owner)))).flatten();
+    if let Some((ask, owner)) = ask {
+        ask_file(app, ask, owner);
+    }
     let Some(host) = app.dialogs() else { return };
     let Some(request) = host.with(|h| h.get_mut::<MojikumiDialog>().and_then(|dialog| dialog.held.take())) else { return };
     let answer = apply(app, &request);

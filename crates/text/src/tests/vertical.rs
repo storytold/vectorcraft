@@ -1635,6 +1635,57 @@ fn mojikumi_predefined_sets_space_punctuation_by_their_rules() {
     }
 }
 
+/// `Mojikumi::full_spacing` names the space the composer leaves between two characters and at a line's
+/// ends: a custom set whose rules hold those spaces draws the line where the preset itself does.
+#[test]
+fn mojikumi_full_spacing_is_the_space_the_preset_draws() {
+    use crate::test_fonts::{FULL_WIDTH_FAMILY, full_width_font};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(full_width_font().expect("test font"));
+    let class = |c: char| match c {
+        '「' => MojikumiClass::OpeningBracket,
+        '」' => MojikumiClass::ClosingBracket,
+        '。' => MojikumiClass::FullStop,
+        '、' => MojikumiClass::Comma,
+        '・' => MojikumiClass::MiddleDot,
+        'A' => MojikumiClass::WesternLetter,
+        _ => MojikumiClass::Ideographic,
+    };
+    for text in ["「「一」「二・三」、A四。", "一、「二・"] {
+        let style = CharStyle { size: 20.0, font_family: FULL_WIDTH_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.xf = Affine::IDENTITY;
+        let mut ends = Vec::new();
+        for preset in [Mojikumi::None, Mojikumi::LineEndHalf, Mojikumi::YakumonoHankaku, Mojikumi::GyomatsuYakumonoHankaku] {
+            t.para.mojikumi = preset;
+            t.para.mojikumi_set = None;
+            let own = layout(&db, &t);
+            let classes: Vec<_> = [MojikumiClass::LineStart].into_iter().chain(text.chars().map(class)).chain([MojikumiClass::LineEnd]).collect();
+            let mut set = MojikumiSet::new("Spelled out".into(), preset);
+            for pair in classes.windows(2) {
+                set.set_spacing(pair[0], pair[1], preset.full_spacing(pair[0], pair[1]));
+            }
+            t.para.mojikumi_set = Some(Arc::new(set.clone()));
+            let spelled = layout(&db, &t);
+            let width = |l: &TextLayout| l.glyphs.iter().map(|glyph| glyph.advance).sum::<f64>();
+            assert_eq!(own.glyphs.len(), spelled.glyphs.len());
+            for i in 0..own.glyphs.len() {
+                let (own, spelled) = (ink(&own, i).x0, ink(&spelled, i).x0);
+                assert!((own - spelled).abs() < 0.01, "{preset:?} {text}, character {i}: {spelled} for {own}");
+            }
+            assert!((width(&own) - width(&spelled)).abs() < 0.01, "{preset:?} {text}: {} for {}", width(&spelled), width(&own));
+            // A rule with more space than the preset's does move the characters after it.
+            set.set_spacing(classes[1], classes[2], MojikumiSpacing::new(1000, 1000, 1000, 0).expect("an ordered range"));
+            t.para.mojikumi_set = Some(Arc::new(set));
+            assert!(ink(&layout(&db, &t), 2).x0 > ink(&own, 2).x0 + 1.0, "{preset:?} {text}");
+            ends.push(width(&own));
+        }
+        assert!(ends[2] < ends[1] && ends[1] < ends[0], "the presets space {text} differently: {ends:?}");
+    }
+}
+
 /// The predefined Mojikumi sets measure a line as they set it, with both composers, horizontal
 /// and vertical: in a measure of three and a half ems, a closing bracket that fits only half width
 /// ends the line with YakumonoHankaku and GyomatsuYakumonoHankaku, and goes to the next line with

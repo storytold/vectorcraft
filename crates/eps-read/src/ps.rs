@@ -131,6 +131,19 @@ pub fn places_at(stretch: f64) -> u32 {
     if more > 0.0 { PLACES + more.min(300.0) as u32 } else { PLACES }
 }
 
+/// Appends `text` as a string of an `.ai` text document: UTF-16 after a byte order mark, between
+/// parentheses, with a backslash before each byte that would end the string or escape another.
+pub fn push_utf16_string(out: &mut Vec<u8>, text: &str) {
+    out.push(b'(');
+    for byte in [0xfe, 0xff].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)) {
+        if matches!(byte, b'(' | b')' | b'\\') {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out.push(b')');
+}
+
 /// `v` with at most `places` decimals, past the nine that [`craft_ps::write::push_num_places`]
 /// writes too: as many of them as an `f64` holds.
 pub fn push_num_places(s: &mut String, v: f64, places: u32) {
@@ -297,7 +310,7 @@ pub use vectorcraft_render::encode::tiff::packbits;
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii85, ascii85_decode, fold_lines, num, push_comment, push_num_places};
+    use super::{ascii85, ascii85_decode, fold_lines, num, push_comment, push_num_places, push_utf16_string};
 
     #[test]
     fn long_program_lines_break_between_tokens() {
@@ -314,6 +327,14 @@ mod tests {
         assert_eq!(fold_lines(format!("1 {long} 2 3\n")), format!("1\n{long}\n2 3\n"));
         let comment = format!("%%Title: ({})\n", "d ".repeat(200));
         assert_eq!(fold_lines(comment.clone()), comment);
+    }
+
+    /// A byte of a UTF-16 unit that would end the string or escape another is escaped: U+2829 and U+5C28 hold three.
+    #[test]
+    fn utf16_strings_escape_the_bytes_that_end_them() {
+        let mut out = Vec::new();
+        push_utf16_string(&mut out, "\u{2829}\u{5C28}A");
+        assert_eq!(out, b"(\xfe\xff\\(\\)\\\\\\(\0A)");
     }
 
     #[test]

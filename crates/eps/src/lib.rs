@@ -42,6 +42,7 @@ mod brush_samples;
 mod colorants;
 mod gradient_midpoints;
 mod legacy_ai;
+pub mod mojikumi_file;
 mod ppd;
 mod print;
 mod scene;

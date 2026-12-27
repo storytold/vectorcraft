@@ -916,7 +916,7 @@ pub fn places_with_importer(name: &str) -> bool {
 
 /// Whether File › Open opens a file of extension `ext` (lower case) as something other than a
 /// document: a plug-in (installed), a shortcut set, a script (checked), flattener, PDF, print,
-/// perspective grid or export presets or composite fonts (imported), a Libraries panel library, or a
+/// perspective grid or export presets, composite fonts or Mojikumi sets (imported), a Libraries panel library, or a
 /// swatch or graphic style library.
 pub fn opens_as_other(ext: &str) -> bool {
     [
@@ -929,6 +929,7 @@ pub fn opens_as_other(ext: &str) -> bool {
         crate::cmd::perspgrid::PRESET_EXTS,
         screens::PRESET_FILE_EXTS,
         crate::cmd::compositefonts::EXTS,
+        crate::cmd::mojikumi_sets::EXTS,
         crate::cmd::library::LIBRARY_EXTS,
         crate::cmd::swatchlib::LIBRARY_EXTS,
         std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT),
@@ -1016,8 +1017,8 @@ pub fn open_filters() -> impl Iterator<Item = DialogFilter> {
 /// formats, text, RTF and Word (`.docx` and `.doc`) and one per importer plug-in (under its name,
 /// with the extensions [`open_extensions`] takes from it). The files that are not documents follow
 /// as a group of their own, by name: swatch and graphic style libraries (which open in their library
-/// panels), Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
-/// composite fonts (imported), shortcut sets, scripts (checked without running them), plug-ins
+/// panels), Libraries panel libraries, flattener, PDF, print, perspective grid and export presets,
+/// composite fonts and Mojikumi sets (imported), shortcut sets, scripts (checked without running them), plug-ins
 /// (installed) and `others`, the ones only the caller opens.
 pub fn open_filters_with(others: impl IntoIterator<Item = DialogFilter>) -> impl Iterator<Item = DialogFilter> {
     let (_, all, importers) = importer_open_part();
@@ -1035,7 +1036,7 @@ pub fn builtin_open_filters() -> impl Iterator<Item = DialogFilter> {
 
 /// The open-dialog filters of files that are not documents, unsorted: swatch and graphic style
 /// libraries, Libraries panel libraries, presets (perspective grid presets among them), composite
-/// fonts, shortcut sets, scripts and plug-ins.
+/// fonts, Mojikumi sets, shortcut sets, scripts and plug-ins.
 fn other_open_filters() -> impl Iterator<Item = DialogFilter> {
     std::iter::once(("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS))
         .chain(std::iter::once(("Graphic Style Libraries", std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT))))
@@ -1046,6 +1047,7 @@ fn other_open_filters() -> impl Iterator<Item = DialogFilter> {
         .chain(std::iter::once(("Perspective grid presets", crate::cmd::perspgrid::PRESET_EXTS)))
         .chain(std::iter::once(("Export presets", screens::PRESET_FILE_EXTS)))
         .chain(std::iter::once(("Composite fonts", crate::cmd::compositefonts::EXTS)))
+        .chain(std::iter::once(("Mojikumi sets", crate::cmd::mojikumi_sets::EXTS)))
         .chain(std::iter::once(("Shortcut sets", crate::cmd::shortcutset::EXTS)))
         .chain(std::iter::once(("Scripts", crate::cmd::scripts::EXTS)))
         .chain(std::iter::once(("Plug-ins", crate::cmd::plugin::EXTS)))

@@ -38,6 +38,7 @@ use vectorcraft_doc::{
 
 use super::ai::TypePaint;
 
+pub mod mojikumi;
 mod names;
 
 /// Unique sheet names. The first sheet is the built-in Normal.

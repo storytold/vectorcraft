@@ -249,6 +249,7 @@ fn importer_filters_leave_out_what_file_open_opens_as_something_else() {
         cmd::perspgrid::PRESET_EXTS,
         fileio::SCREEN_EXPORT_PRESET_EXTS,
         cmd::compositefonts::EXTS,
+        cmd::mojikumi_sets::EXTS,
         cmd::library::LIBRARY_EXTS,
         cmd::swatchlib::LIBRARY_EXTS,
     ];

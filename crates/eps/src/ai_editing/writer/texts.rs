@@ -127,20 +127,7 @@ impl V {
             V::Fine(r) => decimals(*r, 10, out),
             V::Small(r) => decimals(*r, 8, out),
             V::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-            V::Str(s) => {
-                out.push(b'(');
-                let mut bytes = vec![0xfe, 0xff];
-                for u in s.encode_utf16() {
-                    bytes.extend_from_slice(&u.to_be_bytes());
-                }
-                for b in bytes {
-                    if matches!(b, b'(' | b')' | b'\\') {
-                        out.push(b'\\');
-                    }
-                    out.push(b);
-                }
-                out.push(b')');
-            }
+            V::Str(s) => ps::push_utf16_string(out, s),
             V::Name(n) => {
                 out.push(b'/');
                 out.extend_from_slice(n.as_bytes());

@@ -6,6 +6,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 use crate::testing::panel_harness::Panel;
+use crate::tests::picks::{poll, scripted};
 
 /// An app with one document that has the custom set "Editorial", based on Line-end Punctuation Half Width.
 fn app() -> VectorcraftApp {
@@ -114,6 +115,143 @@ fn ok_gives_paragraphs_the_edited_set_in_one_undo_step() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(used(&app).name, "Editorial");
     assert_eq!(used(&app).spacing(ClosingBracket, LineEnd), None);
+}
+
+/// Export… writes the picked set as the dialog shows it, and Import… adds it to the dialog under a free name. The
+/// document has it once OK is clicked, in one undo step.
+#[test]
+fn a_set_goes_through_an_mjk_file_and_reaches_the_document_on_ok() {
+    let dir = vectorcraft_testkit::TempDir::new("mojikumi-dialog-files");
+    let file = dir.join("Editorial.mjk").to_string_lossy().into_owned();
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let mut panel = Panel::new(app, draw_dialog);
+    panel.room(vec2(900.0, 1000.0));
+    open(&mut panel.app()).unwrap();
+    let undo = steps(&panel.app());
+    dialog(&panel.app(), |dialog| type_rule(dialog, [10.0, 20.0, 30.0, 1.0]));
+    panel.frame();
+    panel.click_role("Export…", Role::BUTTON);
+    panel.frame();
+    picker.answer_saved(&file, None);
+    let ctx = panel.app().ui_ctx.clone().unwrap();
+    poll(&mut panel.app(), &ctx);
+    assert_eq!(panel.app().ui.status, "Exported Editorial.mjk");
+    // The file service holds what it saved; Import… reads the file from disk.
+    std::fs::write(&file, picker.file(&file).unwrap()).unwrap();
+
+    // The set has changed since, so the one of the file is a second set, picked now.
+    dialog(&panel.app(), |dialog| type_rule(dialog, [10.0, 20.0, 40.0, 1.0]));
+    panel.frame();
+    panel.click_role("Import…", Role::BUTTON);
+    panel.frame();
+    picker.answer(&[file.as_str()]);
+    poll(&mut panel.app(), &ctx);
+    dialog(&panel.app(), |dialog| {
+        assert_eq!(dialog.drafts.iter().map(|draft| draft.set.name.as_str()).collect::<Vec<_>>(), ["Editorial", "Editorial 2"]);
+        assert_eq!((dialog.selected, dialog.rule), (1, [10.0, 20.0, 30.0, 1.0].map(Some)));
+    });
+    assert_eq!((doc_sets(&panel.app()).len(), steps(&panel.app())), (1, undo));
+
+    // Its unchanged file adds nothing more, also when it has the name of the copy.
+    let copy = dialog(&panel.app(), |dialog| file_bytes(std::slice::from_ref(&dialog.drafts[1].set)).unwrap().0);
+    panel.click_role("Import…", Role::BUTTON);
+    panel.frame();
+    picker.answer_contents(&[("copy.mjk", &copy)]);
+    poll(&mut panel.app(), &ctx);
+    dialog(&panel.app(), |dialog| assert_eq!((dialog.drafts.len(), dialog.selected), (2, 1)));
+
+    ok(&mut panel.app());
+    let sets = doc_sets(&panel.app());
+    assert_eq!(sets.iter().map(|set| set.name.as_str()).collect::<Vec<_>>(), ["Editorial", "Editorial 2"]);
+    assert_eq!(sets[1].spacing(ClosingBracket, LineEnd), MojikumiSpacing::new(100, 200, 300, 1));
+    assert_eq!(steps(&panel.app()), undo + 1);
+}
+
+/// A file that can't be read, a canceled file dialog and a file picked for a dialog that closed change no set. The
+/// dialog says why it did not take the file.
+#[test]
+fn a_refused_or_late_mjk_file_leaves_the_sets_alone() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let import = |app: &mut VectorcraftApp| {
+        dialog(app, |dialog| dialog.file = Some(FileAsk::Import));
+        pump(app, &ctx);
+    };
+    open(&mut app).unwrap();
+    let before = dialog(&app, |dialog| dialog.drafts.clone());
+    for (bytes, why) in [(b"{}".to_vec(), "not an .mjk file"), (vec![b' '; MAX_FILE_BYTES + 1], "larger than 4 MB")] {
+        import(&mut app);
+        picker.answer_contents(&[("sets.mjk", &bytes)]);
+        poll(&mut app, &ctx);
+        dialog(&app, |dialog| {
+            assert!(dialog.problem.as_ref().is_some_and(|problem| problem.contains(why)), "{:?}", dialog.problem);
+            assert_eq!(dialog.drafts, before);
+        });
+    }
+    import(&mut app);
+    picker.fail("sets.mjk is too large");
+    poll(&mut app, &ctx);
+    dialog(&app, |dialog| {
+        assert_eq!(dialog.problem.as_deref(), Some("sets.mjk is too large"));
+        assert_eq!(dialog.drafts, before);
+    });
+    import(&mut app);
+    picker.cancel();
+    poll(&mut app, &ctx);
+    assert_eq!(dialog(&app, |dialog| dialog.drafts.clone()), before);
+
+    import(&mut app);
+    app.dialogs().unwrap().with(|host| host.cancel::<MojikumiDialog>(&ctx));
+    open(&mut app).unwrap();
+    let set = MojikumiSet::new("Late".into(), Mojikumi::YakumonoHankaku);
+    picker.answer_contents(&[("late.mjk", &file_bytes(&[set]).unwrap().0)]);
+    poll(&mut app, &ctx);
+    assert_eq!(dialog(&app, |dialog| dialog.drafts.clone()), before);
+}
+
+/// File › Open adds the sets of an `.mjk` file to the document once, and says when there is nothing new or the file is
+/// too large.
+#[test]
+fn opening_an_mjk_file_adds_its_sets_once() {
+    let dir = vectorcraft_testkit::TempDir::new("mojikumi-open");
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (good, large) = (path("good.mjk"), path("large.mjk"));
+    std::fs::write(&good, file_bytes(&[MojikumiSet::new("Book".into(), Mojikumi::None)]).unwrap().0).unwrap();
+    std::fs::write(&large, vec![b' '; MAX_FILE_BYTES + 1]).unwrap();
+    let mut app = app();
+    for status in ["Imported Mojikumi sets: Book", "No new Mojikumi sets"] {
+        crate::io::open_path(&mut app, &good).unwrap();
+        assert_eq!((app.ui.status.as_str(), doc_sets(&app).len()), (status, 2));
+    }
+    assert!(crate::io::open_path(&mut app, &large).unwrap_err().contains("larger than 4 MB"));
+    assert_eq!(doc_sets(&app).len(), 2);
+}
+
+/// A name of the document stays taken until OK, sets past the limit are refused as a whole, and spacing still being
+/// typed is not dropped.
+#[test]
+fn loaded_sets_keep_to_the_names_and_the_limit_of_the_dialog() {
+    let mut app = app();
+    open(&mut app).unwrap();
+    let named = |name: &str| MojikumiSet::new(name.into(), Mojikumi::YakumonoHankaku);
+    dialog(&app, |dialog| {
+        dialog.delete(0).unwrap();
+        // The second time both sets are there, one of them with the number it got.
+        for _ in 0..2 {
+            dialog.load(&[named("Editorial"), named("Other")], &["Other: a note".to_owned()]).unwrap();
+            assert_eq!(dialog.drafts.iter().map(|draft| draft.set.name.as_str()).collect::<Vec<_>>(), ["Editorial 2", "Other"]);
+            assert_eq!((dialog.selected, dialog.note.as_deref()), (1, Some("Other: a note")));
+        }
+        let before = dialog.drafts.clone();
+        let many: Vec<_> = (0..KINSOKU_SETS_MAX - 1).map(|i| named(&format!("Set {i}"))).collect();
+        assert!(dialog.load(&many, &[]).is_err());
+        dialog.rule = [None, Some(1.0), None, None];
+        dialog.rule_edited();
+        assert!(dialog.load(&[named("Third")], &[]).is_err());
+        assert_eq!(dialog.drafts, before);
+    });
 }
 
 /// OK without a change records no undo step.
