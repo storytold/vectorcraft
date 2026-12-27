@@ -48,14 +48,6 @@ fn anchor_point_and_pen_with_alt_show_only_the_anchor_being_converted() {
         let handles =
             tool.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect::<Vec<_>>();
         assert_eq!(handles, [anchor.h_in, anchor.h_out]);
-        if !alt {
-            // Space moves the anchor in the middle of the conversion, and its handles stay in view.
-            let space = Mods { space: true, ..mods };
-            let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, end.x + 5.0, end.y).with_mods(space));
-            assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.moveAnchor")));
-            let handles = tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::Handle { .. })).count();
-            assert_eq!(handles, 2);
-        }
     }
 }
 
