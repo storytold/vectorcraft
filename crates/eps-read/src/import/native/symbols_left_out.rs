@@ -5,12 +5,12 @@
 //! or one on a layer the page doesn't draw leaves the layers, with the blend or masked object that
 //! holds it, if one does.
 
-use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use craft_geom::shapes;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::symbol_overrides::root_shown;
-use vectorcraft_doc::{Appearance, Knockout, SymbolBoxes, SymbolRegistration};
+use vectorcraft_doc::symbol_overrides::{part, root_shown};
+use vectorcraft_doc::{Appearance, Knockout, SymbolBoxes, SymbolOverride, SymbolRegistration};
 
 use super::build::inside;
 use super::compare::{non_printing_in, on_page};
@@ -30,6 +30,10 @@ const KIND: &str = "symbols";
 
 /// What they call the objects that leave whole with such an instance ([`Finder::drop_undrawn`]).
 const HOLDERS: &str = "whole blends and masked objects with symbols that are left out";
+
+/// How many objects and overrides of symbols' art [`shown_symbols`] searches at most for the looks that
+/// instances' overrides give it.
+const MAX_LOOK_WORK: usize = 1_000_000;
 
 /// The page's text objects, each with the strokes around it.
 type Objects = [Vec<Arc<Node>>];
@@ -66,7 +70,7 @@ impl<'a> Waiting<'a> {
 }
 
 /// Is `n` visible and above 0% opacity, with ancestors that meet those conditions when `shown`?
-pub(super) fn shows(n: &Node, shown: bool) -> bool {
+fn shows(n: &Node, shown: bool) -> bool {
     shown && n.visible && n.opacity > 0.0
 }
 
@@ -106,50 +110,166 @@ fn other_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     doc.graph_designs.iter().map(|g| &g.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()))
 }
 
-/// Adds to `out` the names of the symbols of the instances in `n` that the page draws. In opacity
-/// masks, groups of `keys`, and art beside the layers, visibility and opacity are ignored. Records
-/// whether each instance overrides opacity.
-fn shown_in<'a>(n: &'a Node, keys: &HashSet<NodeId>, non_printing: bool, include_hidden: bool, out: &mut Vec<(&'a str, bool)>) {
-    let include_hidden = include_hidden || keys.contains(&n.id);
-    if !on_page(n, non_printing) || (!include_hidden && !shows(n, true)) {
+/// Whether an instance paints the fill and the stroke of an object of its symbol's art, or `None` for one
+/// it leaves as the art has it.
+pub(super) type PaintsSet = [Option<bool>; 2];
+
+/// What an instance's overrides turn on and off in its symbol's art. The art as it is by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Look {
+    /// Everything visible counts as above 0% opacity when a look that raises opacity exceeds the budget.
+    any_opacity: bool,
+    /// The objects that are above 0% opacity in the instance and not in the art, or the other way round.
+    opacity: BTreeMap<NodeId, bool>,
+    /// The text slots, by their ids, that the instance takes the fill or the stroke from.
+    paints: BTreeMap<NodeId, PaintsSet>,
+}
+
+impl Look {
+    /// The look of the symbol art `art`, using the last override for each property of an object.
+    fn of(art: &Node, overrides: &[SymbolOverride]) -> Self {
+        let mut look = Self::default();
+        let mut paints = HashMap::new();
+        let paints_members = |n: &Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        for o in overrides {
+            let Some(n) = part(art, &o.path) else { continue };
+            if let Some(opacity) = o.opacity.filter(|o| o.is_finite()) {
+                if (opacity > 0.0) == (n.opacity > 0.0) {
+                    look.opacity.remove(&n.id);
+                } else {
+                    look.opacity.insert(n.id, opacity > 0.0);
+                }
+            }
+            let set = [&o.fill, &o.stroke].map(|p| p.as_ref().map(|p| !p.is_none()));
+            if set != [None; 2] && (paints_members(n) || plain_slot(n)) {
+                let (_, _, [fill, stroke]) = paints.entry(n.id).or_insert((n, o.path.as_slice(), [None; 2]));
+                *fill = set[0].or(*fill);
+                *stroke = set[1].or(*stroke);
+            }
+        }
+        let has_paint = |n: &Node| {
+            let set = paints.get(&n.id).filter(|_| paints_members(n)).map_or([None; 2], |(_, _, set)| *set);
+            set.contains(&Some(true)) || keeps_paint(n, set)
+        };
+        for (&id, &(n, path, set)) in &paints {
+            if set.contains(&Some(false)) && plain_slot(n) && !in_painted_ancestor(art, path, has_paint) {
+                look.paints.insert(id, set);
+            }
+        }
+        look
+    }
+
+    /// Is `n`, an object of the symbol's art, visible and above 0% opacity in the instance?
+    pub(super) fn shows(&self, n: &Node) -> bool {
+        n.visible && (self.any_opacity || self.opacity.get(&n.id).copied().unwrap_or(n.opacity > 0.0))
+    }
+
+    /// Which paints the instance sets on the type of the text slot `slot`.
+    pub(super) fn paints(&self, slot: NodeId) -> PaintsSet {
+        self.paints.get(&slot).copied().unwrap_or_default()
+    }
+
+    /// Can the instance show an object of the art `art` that is at 0% opacity there?
+    pub(super) fn raises_opacity(&self, art: &Node) -> bool {
+        self.opacity.values().any(|above| *above) || (self.any_opacity && has_zero_opacity(art))
+    }
+}
+
+/// Is `n` a text slot that draws nothing but the characters of its type: no fill, stroke or painted
+/// frame of its own, and no type that a look draws?
+fn plain_slot(n: &Node) -> bool {
+    let name = n.name.as_deref();
+    ai::slot_of(name).is_some() && !ai::is_look_slot(name) && !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty()
+}
+
+/// Does `n` still have a fill or stroke with a paint in an instance that sets `set` on it? An instance changes
+/// the paint of the topmost fill and of the topmost stroke, and leaves those below.
+fn keeps_paint(n: &Node, [mut fill, mut stroke]: PaintsSet) -> bool {
+    n.appearance.items.iter().rev().any(|i| {
+        // The first of each kind from the top takes what is set, so nothing is left for those below.
+        let set = if i.is_fill() { fill.take() } else { stroke.take() };
+        set != Some(false) && !i.paint().is_none()
+    })
+}
+
+/// Does an ancestor of the object at `path` paint its type, as `has_paint` says for each?
+fn in_painted_ancestor(art: &Node, path: &[u32], has_paint: impl Fn(&Node) -> bool) -> bool {
+    let mut n = art;
+    for &i in path {
+        if has_paint(n) {
+            return true;
+        }
+        let Some(member) = n.children().and_then(|c| c.get(i as usize)) else { return false };
+        n = member;
+    }
+    false
+}
+
+/// Does `n` or any of its members have zero opacity?
+fn has_zero_opacity(n: &Node) -> bool {
+    n.opacity == 0.0 || n.children().into_iter().flatten().any(|c| has_zero_opacity(c))
+}
+
+/// Adds to `out` the names of the symbols of the instances in `n` that the page draws, each with the
+/// instance's overrides. `look` says what shows in `n`. Without one, as in opacity masks, groups of
+/// `keys`, and art beside the layers, visibility and opacity are ignored.
+fn shown_in<'a>(n: &'a Node, keys: &HashSet<NodeId>, non_printing: bool, look: Option<&Look>, out: &mut Vec<(&'a str, &'a [SymbolOverride])>) {
+    let look = look.filter(|_| !keys.contains(&n.id));
+    if !on_page(n, non_printing) || look.is_some_and(|look| !look.shows(n)) {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-        out.push((symbol, n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some())));
+        out.push((symbol, &n.extras().symbol_overrides));
     }
     let non_printing = non_printing_in(n, non_printing);
     if let Some(mask) = n.extras().mask.as_deref() {
-        shown_in(&mask.art, keys, non_printing, true, out);
+        shown_in(&mask.art, keys, non_printing, None, out);
     }
-    n.children().into_iter().flatten().for_each(|c| shown_in(c, keys, non_printing, include_hidden, out));
+    n.children().into_iter().flatten().for_each(|c| shown_in(c, keys, non_printing, look, out));
 }
 
-/// The names of the symbols the page draws in `doc` or `waiting`, directly or in other symbols,
-/// and whether any drawn instance overrides their opacity. An opacity override skips visibility
-/// and opacity checks in the symbol's art. Each symbol's art is searched at most twice, once with
-/// those checks and once without.
-pub(super) fn shown_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashMap<String, bool> {
-    let arts: HashMap<&str, Arc<Node>> = doc.symbols.iter().map(|s| (s.name.as_str(), root_shown(&s.art))).collect();
+/// The names of the symbols the page draws in `doc` or `waiting`, directly or in other symbols, each
+/// with the looks its drawn instances give it.
+pub(super) fn shown_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashMap<String, HashSet<Look>> {
+    looks_within(doc, waiting, MAX_LOOK_WORK)
+}
+
+/// [`shown_symbols`], searching a symbol's art once for each of its looks. The searches for looks other
+/// than the art's own spend `budget`, an object and an override each counting as one. Past the budget,
+/// a look that raises opacity shows everything visible. Other looks use the art's default appearance.
+fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> HashMap<String, HashSet<Look>> {
+    let weight = |art: &Node| {
+        let mut weight = 0_usize;
+        walk_with_masks(art, &mut |n| weight = weight.saturating_add(1 + n.extras().symbol_overrides.len()));
+        weight
+    };
+    let arts: HashMap<&str, (Arc<Node>, usize)> = doc.symbols.iter().map(|s| (s.name.as_str(), (root_shown(&s.art), weight(&s.art)))).collect();
     let mut open = vec![];
-    doc.layers.iter().for_each(|l| shown_in(l, &waiting.keys, waiting.non_printing, false, &mut open));
+    doc.layers.iter().for_each(|l| shown_in(l, &waiting.keys, waiting.non_printing, Some(&Look::default()), &mut open));
     let beside = other_art(doc).map(|n| &**n).chain(waiting.art.iter().copied());
-    beside.for_each(|n| shown_in(n, &waiting.keys, true, true, &mut open));
-    let mut shown = HashMap::new();
-    while let Some((name, overrides_opacity)) = open.pop() {
-        match shown.entry(name) {
-            Entry::Occupied(mut entry) if overrides_opacity && !*entry.get() => {
-                entry.insert(true);
-            }
-            Entry::Occupied(_) => continue,
-            Entry::Vacant(entry) => {
-                entry.insert(overrides_opacity);
+    beside.for_each(|n| shown_in(n, &waiting.keys, true, None, &mut open));
+    let mut shown: HashMap<&str, HashSet<Look>> = HashMap::new();
+    while let Some((name, overrides)) = open.pop() {
+        let Some((art, weight)) = arts.get(name) else { continue };
+        let looks = shown.entry(name).or_default();
+        let mut look = Look::of(art, overrides);
+        if looks.contains(&look) {
+            continue;
+        }
+        if look != Look::default() {
+            if let Some(left) = budget.checked_sub(*weight) {
+                budget = left;
+            } else {
+                look = Look { any_opacity: look.raises_opacity(art), ..Look::default() };
+                if looks.contains(&look) {
+                    continue;
+                }
             }
         }
-        if let Some(art) = arts.get(name) {
-            shown_in(art, &waiting.keys, true, overrides_opacity, &mut open);
-        }
+        shown_in(art, &waiting.keys, true, Some(&look), &mut open);
+        looks.insert(look);
     }
-    shown.into_iter().map(|(name, overrides_opacity)| (name.to_owned(), overrides_opacity)).collect()
+    shown.into_iter().map(|(name, looks)| (name.to_owned(), looks)).collect()
 }
 
 /// `names` with the names of the symbols of `doc` that hold an instance of one of them, directly or in
@@ -482,6 +602,8 @@ pub(super) struct LeftOut {
     targets: Vec<(NodeId, Rect)>,
     /// The targets with text slots of the layers in them, whose boxes don't hold that type yet.
     unfilled: HashSet<NodeId>,
+    /// Each descendant's replacement target and whether a group clips it within that target.
+    target_of: HashMap<NodeId, (NodeId, bool)>,
     live: Vec<Rect>,
     hidden: bool,
     with_holder: bool,
@@ -509,6 +631,12 @@ impl LeftOut {
         outlined: bool,
     ) -> Result<Self, &'static str> {
         let Some(instances) = Instances::of(doc, &names, unmeasured, waiting) else { return Err(why(outlined)) };
+        let mut target_of = HashMap::new();
+        // The targets are disjoint. Record their descendants before stand-ins replace any subtrees.
+        for &id in &instances.tops {
+            let target = doc.node(id).ok_or_else(|| why(outlined))?;
+            record_descendants(target, id, false, &mut target_of);
+        }
         doc.symbols.retain(|s| !names.contains(&s.name));
         for name in &names {
             doc.set_symbol_registration(name, SymbolRegistration::CENTER);
@@ -530,7 +658,7 @@ impl LeftOut {
             targets.push((id, bounds));
         }
         let Instances { live, hidden, with_holder, .. } = instances;
-        Ok(Self { names, frames, targets, unfilled, live, hidden, with_holder, outlined })
+        Ok(Self { names, frames, targets, unfilled, target_of, live, hidden, with_holder, outlined })
     }
 
     /// Does a hidden instance on a layer the page otherwise draws go with the symbols? The page's
@@ -539,16 +667,20 @@ impl LeftOut {
         self.hidden
     }
 
-    /// Adds the objects that the page's art takes the place of ([`Instances::tops`]) to `unread`, and what
-    /// the hidden layers miss to `hidden_unread`. Gives the note that names the symbols, if there are any.
-    /// `page` has the page's text objects that show and its lone glyphs. An error when there is no page to
-    /// take replacement art from, when visible text or a glyph straddles a target's box, or when a box
-    /// of drawn art with retained instances is inside a target's box or overlaps it with positive area
-    /// ([`meets`]). The targets with text slots in them are given to be compared once these are filled.
-    /// At most [`MAX_SLOTS`] replacement targets and [`MAX_PAIRS`] pairs are allowed.
+    /// Adds the objects that the page's art takes the place of ([`Instances::tops`]) to `unread`, each with
+    /// the reasons of the unread objects in it, which leave the list, each reason once. Adds what the
+    /// hidden layers miss to `hidden_unread`. Gives the note that names the symbols, if there are any.
+    /// `page` has the page's text objects that show and its lone glyphs, and `elsewhere` the other boxes
+    /// that placed objects can have there ([`ai::Structure::unread_elsewhere`]). An error when there is no
+    /// page to take replacement art from, when visible text or a glyph straddles a target's box, when a
+    /// box of drawn art with retained instances is inside a target's box or overlaps it with positive
+    /// area ([`meets`]), or when a descendant can be outside its target's box on the page. The targets
+    /// with text slots in them are given to be compared once these are filled. At most
+    /// [`MAX_SLOTS`] replacement targets and [`MAX_PAIRS`] pairs are allowed.
     pub(super) fn settle(
         self,
         page: Option<[&Objects; 2]>,
+        elsewhere: &[(NodeId, Rect)],
         unread: &mut Vec<(NodeId, Vec<String>)>,
         hidden_unread: &mut BTreeSet<String>,
     ) -> Result<(Option<String>, Unfilled), &'static str> {
@@ -571,32 +703,55 @@ impl LeftOut {
                 return Err(why(self.outlined));
             }
         }
+        // The other boxes of what no group clips in its target, with that target.
+        let others = elsewhere.iter().filter_map(|(id, other)| match self.target_of.get(id) {
+            Some((target, false)) => Some((*target, *other)),
+            _ => None,
+        });
+        let (later, others): (Vec<_>, Vec<_>) = others.partition(|(target, _)| self.unfilled.contains(target));
+        if !others.is_empty() {
+            let boxes: HashMap<NodeId, Rect> = self.targets.iter().copied().collect();
+            if others.iter().any(|(target, other)| boxes.get(target).is_some_and(|b| !inside(*other, *b))) {
+                return Err(why(self.outlined));
+            }
+        }
         if self.had_hidden() {
             hidden_unread.insert(KIND.into());
         }
         if self.with_holder {
             hidden_unread.insert(HOLDERS.into());
         }
+        let mut added: HashMap<NodeId, BTreeSet<String>> = HashMap::new();
+        unread.retain_mut(|(id, kinds)| {
+            let Some((target, _)) = self.target_of.get(id) else { return true };
+            added.entry(*target).or_default().extend(std::mem::take(kinds));
+            false
+        });
         let known: HashMap<NodeId, usize> = unread.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
         for (id, _) in self.targets {
-            match known.get(&id).and_then(|i| unread.get_mut(*i)) {
-                Some((_, kinds)) if kinds.iter().any(|k| k == KIND) => {}
-                Some((_, kinds)) => kinds.push(KIND.into()),
-                None => unread.push((id, vec![KIND.into()])),
+            let mut more = added.remove(&id).unwrap_or_default();
+            more.insert(KIND.into());
+            if let Some((_, kinds)) = known.get(&id).and_then(|i| unread.get_mut(*i)) {
+                kinds.iter().for_each(|k| _ = more.remove(k));
+                kinds.extend(more);
+            } else {
+                unread.push((id, more.into_iter().collect()));
             }
         }
-        let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, outlined: self.outlined };
+        let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, elsewhere: later, outlined: self.outlined };
         Ok((Some(format!("{SYMBOLS_LEFT_OUT} ({})", few(self.names))), unfilled))
     }
 }
 
 /// The replacement targets whose boxes are known once the layers' text slots in them are filled.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Unfilled {
     targets: HashSet<NodeId>,
     /// The boxes of the page's visible text objects and lone glyphs.
     page: Vec<Rect>,
     live: Vec<Rect>,
+    /// The other boxes that objects in the targets can have on the page, each with its target.
+    elsewhere: Vec<(NodeId, Rect)>,
     outlined: bool,
 }
 
@@ -604,8 +759,11 @@ impl Unfilled {
     /// Compares the boxes of the targets in `doc`, whose slots are filled, as [`LeftOut::settle`] does the
     /// others. It has counted their pairs.
     pub(super) fn check(&self, doc: &Document) -> Result<(), &'static str> {
-        let boxes: Vec<Rect> = self.targets.iter().filter_map(|id| doc.node(*id)?.visual_bounds()).collect();
-        if meets(&boxes, &self.page, &self.live) { Err(why(self.outlined)) } else { Ok(()) }
+        let by_target: HashMap<NodeId, Rect> =
+            self.targets.iter().filter_map(|id| Some((*id, doc.node(*id)?.visual_bounds()?))).collect();
+        let boxes: Vec<Rect> = by_target.values().copied().collect();
+        let outside = |(target, other): &(NodeId, Rect)| by_target.get(target).is_some_and(|b| !inside(*other, *b));
+        if meets(&boxes, &self.page, &self.live) || self.elsewhere.iter().any(outside) { Err(why(self.outlined)) } else { Ok(()) }
     }
 }
 
@@ -613,6 +771,16 @@ impl Unfilled {
 fn meets(boxes: &[Rect], page: &[Rect], live: &[Rect]) -> bool {
     let sticks_out = |r: &Rect| boxes.iter().any(|b| b.intersect(*r).area() > 0.0 && !inside(*r, *b));
     page.iter().any(sticks_out) || live.iter().any(|r| boxes.iter().any(|b| inside(*r, *b) || b.intersect(*r).area() > 0.0))
+}
+
+/// Adds what `n`, in `target`, holds to `target_of`, `clipped` when a group in the target clips it.
+fn record_descendants(n: &Node, target: NodeId, clipped: bool, target_of: &mut HashMap<NodeId, (NodeId, bool)>) {
+    // A clip group's visual box contains its first member's clipping region.
+    let clipped = clipped || matches!(&n.kind, NodeKind::Group { clip: true, children } if !children.is_empty());
+    for child in n.children().into_iter().flatten() {
+        target_of.insert(child.id, (target, clipped));
+        record_descendants(child, target, clipped, target_of);
+    }
 }
 
 /// Why a file isn't read from its layers when symbols can't be left out alone, with type `outlined` or not.
@@ -734,10 +902,34 @@ mod tests {
             let shown = vec![Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(text), Appearance::default()))];
             let page: [&Objects; 2] = [&[shown], &[]];
             let mut unread = vec![];
-            let (_, unfilled) = left.settle(Some(page), &mut unread, &mut BTreeSet::new()).unwrap();
+            let (_, unfilled) = left.settle(Some(page), &[], &mut unread, &mut BTreeSet::new()).unwrap();
             assert_eq!(unread.len(), 1, "{what}");
             *doc.node_mut(slot_id).unwrap() = Node::path(slot_id, shapes::rectangle(filled), Appearance::default());
             assert_eq!(unfilled.check(&doc).err(), error, "{what}");
+        }
+    }
+
+    /// The other box an object can have on the page is compared with its group's once the group's text slot
+    /// is filled too.
+    #[test]
+    fn the_other_box_of_an_object_beside_a_text_slot_is_compared_once_the_slot_is_filled() {
+        let filled = Rect::new(0.0, 0.0, 60.0, 20.0);
+        let cases = [(Rect::new(40.0, 5.0, 50.0, 15.0), None), (Rect::new(70.0, 5.0, 80.0, 15.0), Some(SYMBOL_TYPE_UNREAD))];
+        for (other, error) in cases {
+            let mut doc = with_bad_symbol();
+            let (dropped, placed) = (instance(&mut doc, "Bad"), square(&mut doc));
+            let placed_id = placed.id;
+            let slot_id = doc.alloc_id();
+            let mut slot = Node::group(slot_id, vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(dropped), Arc::new(placed), Arc::new(slot)]);
+            group.opacity = 0.5;
+            add(&mut doc, group);
+            let left = taken(&mut doc).unwrap();
+            let none: &Objects = &[];
+            let (_, unfilled) = left.settle(Some([none, none]), &[(placed_id, other)], &mut vec![], &mut BTreeSet::new()).unwrap();
+            *doc.node_mut(slot_id).unwrap() = Node::path(slot_id, shapes::rectangle(filled), Appearance::default());
+            assert_eq!(unfilled.check(&doc).err(), error, "{other:?}");
         }
     }
 
@@ -816,7 +1008,7 @@ mod tests {
         assert_eq!((left.targets.len(), left.had_hidden()), (0, true));
         assert_eq!((doc.symbols.len(), doc.layers[0].children().map(Vec::len)), (0, Some(0)));
         let (mut unread, mut hidden) = (vec![], BTreeSet::new());
-        left.settle(None, &mut unread, &mut hidden).unwrap();
+        left.settle(None, &[], &mut unread, &mut hidden).unwrap();
         assert_eq!((unread, hidden), (vec![], BTreeSet::from([KIND.to_string()])));
     }
 
@@ -876,7 +1068,7 @@ mod tests {
                 // The page's hidden type isn't that of a layer the page doesn't draw.
                 assert_eq!((left.targets.len(), left.had_hidden(), doc.symbols.len()), (0, case != "layer", 0), "{what}, {case}");
                 let mut hidden = BTreeSet::new();
-                left.settle(None, &mut vec![], &mut hidden).unwrap();
+                left.settle(None, &[], &mut vec![], &mut hidden).unwrap();
                 let mut told = BTreeSet::from([HOLDERS.to_string()]);
                 if case != "layer" {
                     told.insert(KIND.into());
@@ -919,11 +1111,216 @@ mod tests {
             let mut outer = instance(&mut doc, "Outer");
             outer.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], opacity, ..SymbolOverride::default() }];
             add(&mut doc, outer);
-            let mut expected = HashMap::from([("Outer".to_string(), opacity.is_some())]);
-            if opacity.is_some() {
-                expected.insert("Bad".into(), false);
+            let shown = shown_symbols(&doc, &waiting());
+            let names: BTreeSet<&str> = shown.keys().map(String::as_str).collect();
+            let expected = if opacity.is_some() { BTreeSet::from(["Bad", "Outer"]) } else { BTreeSet::from(["Outer"]) };
+            assert_eq!(names, expected, "{opacity:?}");
+            assert_eq!(shown["Outer"].iter().any(|look| look.raises_opacity(&doc.symbols[1].art)), opacity.is_some(), "{opacity:?}");
+        }
+    }
+
+    /// An instance that sets its symbol's art to no opacity shows none of the symbols in it, and of two
+    /// overrides of one object the last counts.
+    #[test]
+    fn an_override_to_no_opacity_hides_the_instances_in_the_symbols_art() {
+        for (opacities, shows) in [(vec![0.0], false), (vec![1.0, 0.0], false), (vec![0.0, 1.0], true)] {
+            let mut doc = with_an_instance(false);
+            let held = instance(&mut doc, "Bad");
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(held)]));
+            doc.symbols.push(Symbol { name: "Outer".into(), art, dynamic: true });
+            let mut outer = instance(&mut doc, "Outer");
+            outer.extras_mut().symbol_overrides =
+                opacities.iter().map(|o| SymbolOverride { path: vec![0], opacity: Some(*o), ..SymbolOverride::default() }).collect();
+            add(&mut doc, outer);
+            assert_eq!(shown_symbols(&doc, &waiting()).contains_key("Bad"), shows, "{opacities:?}");
+        }
+    }
+
+    /// Type whose fill an instance removes stays painted when a group or layer paints its members.
+    #[test]
+    fn type_without_paint_draws_in_a_group_with_a_paint() {
+        use vectorcraft_color::{Color, Paint};
+        let black = || Paint::solid(Color::BLACK);
+        let unfilled = SymbolOverride { path: vec![0], fill: Some(Paint::None), ..SymbolOverride::default() };
+        let filled = SymbolOverride { fill: Some(black()), ..SymbolOverride::default() };
+        let sibling_filled = SymbolOverride { path: vec![1], ..filled.clone() };
+        let group_unfilled = SymbolOverride { fill: Some(Paint::None), ..SymbolOverride::default() };
+        for (what, layer, own_fill, overrides, set) in [
+            ("a plain group", false, false, vec![unfilled.clone()], [Some(false), None]),
+            ("a painted group", false, true, vec![unfilled.clone()], [None, None]),
+            ("a group an override paints", false, false, vec![unfilled.clone(), filled.clone()], [None, None]),
+            ("a layer an override paints", true, false, vec![unfilled.clone(), filled.clone()], [None, None]),
+            ("a painted sibling group", false, false, vec![unfilled.clone(), sibling_filled], [Some(false), None]),
+            ("a painted group whose override removes its paint", false, true, vec![unfilled.clone(), group_unfilled.clone()], [Some(false), None]),
+            ("a group whose override removes paint", false, false, vec![unfilled, filled, group_unfilled], [Some(false), None]),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut slot = Node::group(doc.alloc_id(), vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            let id = slot.id;
+            let sibling = Node::group(doc.alloc_id(), vec![]);
+            let children = vec![Arc::new(slot), Arc::new(sibling)];
+            let mut art = if layer {
+                let mut layer = Node::layer(doc.alloc_id(), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+                *layer.children_mut().unwrap() = children;
+                layer
+            } else {
+                Node::group(doc.alloc_id(), children)
+            };
+            if own_fill {
+                art.appearance = Appearance::basic(black(), Paint::None, 1.0).into();
             }
-            assert_eq!(shown_symbols(&doc, &waiting()), expected, "{opacity:?}");
+            assert_eq!(Look::of(&art, &overrides).paints(id), set, "{what}");
+        }
+    }
+
+    /// An instance that removes a group's paint changes its topmost fill and its topmost stroke alone.
+    #[test]
+    fn a_group_keeps_the_paints_that_an_instance_does_not_change() {
+        use vectorcraft_color::{Color, Paint};
+        let black = || Paint::solid(Color::BLACK);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        n.appearance = Appearance::basic(black(), black(), 1.0).into();
+        for (set, kept) in [([None, None], true), ([Some(false), None], true), ([None, Some(false)], true), ([Some(false); 2], false)] {
+            assert_eq!(keeps_paint(&n, set), kept, "{set:?}");
+        }
+        let fill = n.appearance.items[0].clone();
+        n.appearance.items.insert(0, fill);
+        assert!(keeps_paint(&n, [Some(false); 2]), "the fill below the topmost one");
+    }
+
+    /// Each look is searched once. Past the budget, looks that raise opacity share a look that shows
+    /// everything visible, and looks that lower opacity share the default look.
+    #[test]
+    fn looks_past_the_budget_count_as_showing_everything() {
+        for (before, after, raises) in [(0.0, 1.0, true), (1.0, 0.0, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let kids = (0..4)
+                .map(|_| {
+                    let mut child = square(&mut doc);
+                    child.opacity = before;
+                    Arc::new(child)
+                })
+                .collect();
+            let art = Arc::new(Node::group(doc.alloc_id(), kids));
+            doc.symbols.push(Symbol { name: "Four".into(), art, dynamic: true });
+            for at in [0, 1, 2, 3, 0, 1, 2, 3] {
+                let mut placed = instance(&mut doc, "Four");
+                placed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![at], opacity: Some(after), ..SymbolOverride::default() }];
+                add(&mut doc, placed);
+            }
+            // The symbol's art is five objects.
+            for (budget, looks, fallback) in [(20, 4, 0), (19, 4, 1), (4, 1, 1)] {
+                let shown = looks_within(&doc, &waiting(), budget);
+                let four = &shown["Four"];
+                let everything = four.iter().filter(|l| l.any_opacity).count();
+                let defaults = four.iter().filter(|l| **l == Look::default()).count();
+                let expected = if raises { (looks, fallback, 0) } else { (looks, 0, fallback) };
+                assert_eq!((four.len(), everything, defaults), expected, "{budget}, {before} to {after}");
+            }
+        }
+    }
+
+    /// The page's art stands for a group once, which has the reasons of the unread objects in it, each
+    /// once, with its own and that of the symbol left out. An unread object outside keeps its place.
+    #[test]
+    fn a_group_with_a_symbol_left_out_takes_the_reasons_of_the_unread_objects_in_it() {
+        type Case = (&'static str, fn(&mut Node), bool);
+        let clip = |group: &mut Node| {
+            let NodeKind::Group { clip, .. } = &mut group.kind else { panic!("a group") };
+            *clip = true;
+        };
+        let cases: [Case; _] = [
+            ("clipping", clip, false),
+            ("faded", |group| group.opacity = 0.5, false),
+            ("blended", |group| group.blend = BlendMode::Multiply, false),
+            ("unread itself", |_| {}, true),
+        ];
+        let reasons = |kinds: &[&str]| kinds.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        for (what, change, listed) in cases {
+            let mut doc = with_bad_symbol();
+            let (dropped, one, two, deep, outside) =
+                (instance(&mut doc, "Bad"), square(&mut doc), square(&mut doc), square(&mut doc), square(&mut doc));
+            let ids = [&one, &two, &deep, &outside].map(|n| n.id);
+            let nested = Node::group(doc.alloc_id(), vec![Arc::new(deep)]);
+            let mut group = Node::group(doc.alloc_id(), [one, dropped, two, nested].map(Arc::new).to_vec());
+            change(&mut group);
+            let group_id = group.id;
+            add(&mut doc, outside);
+            add(&mut doc, group);
+
+            let mut unread = vec![
+                (ids[0], reasons(&["pattern fills"])),
+                (ids[3], reasons(&["meshes"])),
+                (ids[1], reasons(&["pattern fills", "meshes"])),
+                (ids[2], reasons(&["charts"])),
+            ];
+            if listed {
+                unread.push((group_id, reasons(&["meshes"])));
+            }
+            let waiting = Waiting { unread: unread.iter().map(|(id, _)| *id).collect(), ..waiting() };
+            let left = LeftOut::take(&mut doc, bad(), &BTreeSet::new(), vec![], &waiting, false).unwrap();
+            let none: &Objects = &[];
+            // The other boxes of an object in the group are in the group's, and that of one outside is anywhere.
+            let elsewhere = [(ids[0], Rect::new(5.0, 5.0, 10.0, 10.0)), (ids[3], Rect::new(50.0, 50.0, 60.0, 60.0))];
+            left.settle(Some([none, none]), &elsewhere, &mut unread, &mut BTreeSet::new()).unwrap();
+            let merged = if listed { ["meshes", "charts", "pattern fills", KIND] } else { ["charts", "meshes", "pattern fills", KIND] };
+            assert_eq!(unread, [(ids[3], reasons(&["meshes"])), (group_id, reasons(&merged))], "{what}");
+        }
+    }
+
+    /// Where the page can draw an unread object of a group outside of the group's box, the page's art in the
+    /// box can miss it, so the layers aren't read, and the unread objects stay as they were.
+    #[test]
+    fn an_unread_object_the_page_can_draw_outside_its_group_turns_the_layers_down() {
+        let (group, object) = (NodeId(1), NodeId(2));
+        let left = LeftOut {
+            names: bad(),
+            targets: vec![(group, Rect::new(0.0, 0.0, 20.0, 20.0))],
+            target_of: HashMap::from([(object, (group, false))]),
+            ..LeftOut::default()
+        };
+        let none: &Objects = &[];
+        let listed = vec![(object, vec!["placed files".to_string()])];
+        let mut unread = listed.clone();
+        let elsewhere = [(object, Rect::new(10.0, 10.0, 30.0, 30.0))];
+        let settled = left.settle(Some([none, none]), &elsewhere, &mut unread, &mut BTreeSet::new());
+        assert_eq!(settled, Err(SYMBOL_TYPE_UNREAD));
+        assert_eq!(unread, listed);
+    }
+
+    #[test]
+    fn a_descendants_other_box_counts_unless_a_group_in_its_target_clips_it() {
+        for (target_clips, nested_clips) in [(false, false), (true, false), (false, true)] {
+            let mut doc = with_bad_symbol();
+            let placed = square(&mut doc);
+            let placed_id = placed.id;
+            let elsewhere = [(placed_id, Rect::new(50.0, 50.0, 60.0, 60.0))];
+            let group = |doc: &mut Document, clip, members: Vec<Arc<Node>>| {
+                let mut path = square(doc);
+                path.set_clipping_path(clip);
+                let children = std::iter::once(Arc::new(path)).chain(members).collect();
+                Node::new(doc.alloc_id(), NodeKind::Group { children, clip })
+            };
+            let nested = group(&mut doc, nested_clips, vec![Arc::new(placed)]);
+            let dropped = instance(&mut doc, "Bad");
+            let target = group(&mut doc, target_clips, vec![Arc::new(nested), Arc::new(dropped)]);
+            let target_id = target.id;
+            let listed = vec![(target_id, vec!["meshes".to_string()]), (placed_id, vec!["placed files".to_string()])];
+            let waiting = Waiting { unread: listed.iter().map(|(id, _)| *id).collect(), ..waiting() };
+            add(&mut doc, target);
+
+            let left = LeftOut::take(&mut doc, bad(), &BTreeSet::new(), vec![], &waiting, false).unwrap();
+            let none: &Objects = &[];
+            let mut unread = listed.clone();
+            let settled = left.settle(Some([none, none]), &elsewhere, &mut unread, &mut BTreeSet::new());
+            if target_clips || nested_clips {
+                assert!(settled.unwrap().0.is_some());
+                assert_eq!(unread, [(target_id, vec!["meshes".to_string(), "placed files".to_string(), KIND.to_string()])]);
+            } else {
+                assert_eq!(settled, Err(SYMBOL_TYPE_UNREAD));
+                assert_eq!(unread, listed);
+            }
         }
     }
 
@@ -937,7 +1334,7 @@ mod tests {
             let left = LeftOut { names: bad(), targets, live, ..LeftOut::default() };
             let none: &Objects = &[];
             let mut unread = vec![(NodeId(0), vec![KIND.to_string()])];
-            let error = left.settle(Some([none, none]), &mut unread, &mut BTreeSet::new()).err();
+            let error = left.settle(Some([none, none]), &[], &mut unread, &mut BTreeSet::new()).err();
             (error, unread.len())
         };
         assert_eq!(settled(MAX_SLOTS, 1), (None, MAX_SLOTS));

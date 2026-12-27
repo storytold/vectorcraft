@@ -801,7 +801,7 @@ pub(super) fn build_weighing(
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
     let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
-    let (symbols_note, unfilled) = left_out.settle(page_objects, &mut unread, &mut hidden_unread)?;
+    let (symbols_note, unfilled) = left_out.settle(page_objects, &unread_elsewhere, &mut unread, &mut hidden_unread)?;
     warnings.extend(symbols_note);
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // A tile is drawn in the units of the file's art, whatever scale the layers come in at.
