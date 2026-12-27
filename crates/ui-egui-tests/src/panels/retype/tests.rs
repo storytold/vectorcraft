@@ -116,7 +116,7 @@ fn preview_sets_the_size_and_text_and_reset_keeps_them() {
         r,
         json!({
             "searched": false, "fonts": [], "shapes": 0, "more": false, "truncated": false, "script": "all", "size": "large", "text": "Hamburg",
-            "similar": similar
+            "installedSkipped": 0, "similar": similar
         })
     );
 }
