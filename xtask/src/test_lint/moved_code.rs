@@ -331,7 +331,10 @@ fn starts_group(m: &[u8], last: usize) -> bool {
         b'>' => last > 0 && matches!(m[last - 1], b'-' | b'='),
         b')' | b']' | b'}' | b'!' | b'?' => false,
         c if is_ident(c) || c >= 0x80 => {
-            [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word_before(m, last))
+            let word = word_before(m, last);
+            // A label or a lifetime: `break 'done (a,)`, `&'a (A,)`.
+            m[..last + 1 - word.len()].ends_with(b"'")
+                || [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word)
         }
         _ => true,
     }
@@ -1028,6 +1031,9 @@ mod tests {
         let tuple = test("(\n        thread::sleep(D),\n    )");
         assert_eq!(since(&[(A, &tuple)], &[(B, &test("(thread::sleep(D),)"))]), [], "a tuple of one element");
         assert_eq!(since(&[(A, &tuple)], &[(B, &tuple.replace("(D),", "(D)"))]), [sleep(B, 4)], "no tuple without its comma");
+        let given = |tuple: &str| test(&format!("'done: loop {{\n        break 'done {tuple};\n    }}"));
+        let broken = given("(\n            thread::sleep(D),\n        )");
+        assert_eq!(since(&[(A, &broken)], &[(B, &given("(thread::sleep(D),)"))]), [], "a tuple after a label");
     }
 
     #[test]
@@ -1042,7 +1048,19 @@ mod tests {
         assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
         assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
         let whole = |src: &str| joined(&keys(src), 1..=src.lines().count()).0;
-        let starts = [("f", false), ("f::<A>", false), ("vec!", false), ("&mut ", true), ("return ", true), ("fn f() -> ", true), ("f(b, ", true)];
+        let starts = [
+            ("f", false),
+            ("f::<A>", false),
+            ("vec!", false),
+            ("break 'done f", false),
+            ("&mut ", true),
+            ("return ", true),
+            ("break ", true),
+            ("break 'done ", true),
+            ("&'a ", true),
+            ("fn f() -> ", true),
+            ("f(b, ", true),
+        ];
         for element in ["f::<Vec<A>, B>(a)", "|a, b| c", "move |a, b| -> R<(), ()> { c }"] {
             assert_ne!(whole(&format!("(\n    {element},\n)")), whole(&format!("({element})")), "{element}");
         }

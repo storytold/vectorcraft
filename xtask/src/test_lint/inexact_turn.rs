@@ -137,6 +137,51 @@ mod tests {
     }
 
     #[test]
+    fn a_local_keeps_its_degrees_when_no_code_before_the_rotation_changes_it() {
+        let turned = |between: &str| lines(&format!("let mut t = 90f64.to_radians(); {between}\nAffine::rotate(t)"));
+        for between in [
+            "let f = || { t *= 0.5; }; drop(f);",
+            "let f = || t *= 0.5; std::mem::drop(f);",
+            "let mut f = || { t *= 0.5; };",
+            "let _ = || { t *= 0.5; };",
+            "drop(|| { t *= 0.5; });",
+            "let mut f = || t = 0.5; let g = || f(); drop(g);",
+            "let mut f = || t *= 0.5; let mut g = || { f(); f(); }; let h = || { g(); g(); }; drop(h);",
+            "let f = || t *= 0.5; grid.f(); drop(f);",
+            "let mut f = move || { t *= 0.5; }; f();",
+            "grid.each(move |n| t *= n);",
+            "let f = || { t *= 0.5; }; { let f = || grid.show(); f(); }",
+            "{ let mut t = 1.0; t += 1.0; }",
+            "if grid.wide { let mut t = 2.0; t = grid.width; }",
+            "grid.each(|mut t| { t *= 0.5; });",
+        ] {
+            assert_eq!(turned(between), [3], "{between}");
+        }
+        for between in [
+            "let mut f = || { t *= 0.5; }; f();",
+            "let mut f = || t *= 0.5; grid.run(&mut f);",
+            "let f = || t *= 0.5; crate::mem::drop(f);",
+            "let mut f = || t *= 0.5; 'outlet: loop { break 'outlet f(); }",
+            "let mut f = || t *= 0.5; let mut g = || f(); g();",
+            "grid.each(|n| t *= n);",
+            "grid.each(|n| { t *= n; });",
+            "match grid.kind { Kind::Half => t *= 0.5, _ => {} }",
+            "{ t += 1.0; }",
+            "{ let mut t = 1.0; t += 1.0; } t *= 0.5;",
+        ] {
+            assert_eq!(turned(between), NONE, "{between}");
+        }
+        assert_eq!(lines("let mut t = 90f64.to_radians();\nlet f = || {\nt *= 0.5;\nAffine::rotate(t)\n};\nf()"), NONE, "both in the closure");
+        let turns = "let mut t = 90f64.to_radians();\nfor last in [false, true] {\nlet mut f = || t *= 0.5;\nif last {\nreturn Affine::rotate(t);\n}\nf();\n}\nAffine::IDENTITY";
+        assert_eq!(lines(turns), NONE, "the turn before halves it");
+        let own_drop = "fn drop(mut f: impl FnMut()) {\nf();\n}\nfn place() -> Affine {\nlet mut t = 90f64.to_radians();\nlet f = || t *= 0.5;\ndrop(f);\nAffine::rotate(t)\n}\n";
+        assert_eq!(hits_in("crates/x/src/place.rs", own_drop), [], "a function of the file runs it");
+        let imported = own_drop.replace("fn drop(mut f: impl FnMut()) {\nf();\n}", "use crate::each::run as drop;");
+        assert_ne!(imported, own_drop);
+        assert_eq!(hits_in("crates/x/src/place.rs", &imported), [], "a function of another file runs it");
+    }
+
+    #[test]
     fn exact_turns_and_other_angles_are_not_reported() {
         for body in [
             "craft_geom::rotate_deg(angle)",

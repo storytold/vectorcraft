@@ -344,7 +344,8 @@ fn binds(m: &[u8], at: usize) -> bool {
     // The name after `let` or `let mut`; `&mut put` is a value.
     let head = m[..at].trim_ascii_end();
     let start = skip_ws(m, statement_start(m, 0, at));
-    head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let")
+    let word = head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().strip_suffix(b"let");
+    word.is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c) || c == b'\''))
         || m[start..].starts_with(b"let ") && at < let_pattern_end(m, start + "let".len())
 }
 
@@ -579,6 +580,75 @@ pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opti
 /// What binds `name` at `pos`: where it is, and its [`source`] when the name leads to one. `None` when
 /// nothing in the function binds it.
 pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
+    let (from, first) = binder(m, all, name, pos)?;
+    let again = || {
+        words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
+            let equals = skip_ws(m, at + name.len());
+            let head = m[..at].trim_ascii_end();
+            // `last *= 2` too.
+            let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
+            // At the start of a statement, or as the whole body of a `match` arm or a closure.
+            let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}' | b'|'));
+            gets && starts && equals < pos && binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos)
+        })
+    };
+    Some((from, first.filter(|_| !again())))
+}
+
+/// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.
+fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
+    let named = || holder(all, at).filter(|&own| all[own].scope.is_some()).map(|own| (all[own].span, Some(own)));
+    unnamed(m, all, at).map(|span| (span, None)).or_else(named)
+}
+
+/// Whether the assignment at `at` can change the value that its local has at `pos`: not one in a `move` closure, which
+/// changes a copy, or in a closure that does not run before `pos`.
+fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
+    let has_copy = |(span, own): (Span, Option<usize>)| {
+        let start = own.and_then(|_| plain_let(m, span.0)).map_or(span.0, |(_, value)| value.0);
+        m[start..].starts_with(b"move") && !m.get(start + "move".len()).copied().is_some_and(is_ident)
+    };
+    let around = std::iter::successors(closure_around(m, all, at), |(span, _)| closure_around(m, all, span.0));
+    !around.take_while(|(span, _)| !(span.0 <= pos && pos <= span.1)).any(has_copy) && can_run(m, all, at, pos, &mut BTreeSet::new())
+}
+
+/// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
+/// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
+fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
+    let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
+    // The search ends at the first closure that runs.
+    if !idle.insert(span.0) {
+        return false;
+    }
+    let Some(own) = own else { return !is_dropped(m, all, span) && can_run(m, all, span.0, pos, idle) };
+    let name = all[own].name.as_str();
+    let is_use = |at: usize| {
+        let head = m[..at].trim_ascii_end();
+        let member = head.ends_with(b".") && !head.ends_with(b"..") || head.ends_with(b"::");
+        !member && !binds(m, at) && binder(m, all, name, at).is_some_and(|(from, _)| from == span.0)
+    };
+    name != "_"
+        && words(m, name.as_bytes(), span.1, all[own].scope.map_or(pos, |scope| scope.1))
+            .into_iter()
+            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && can_run(m, all, at, pos, idle))
+}
+
+/// Whether the expression `m[from..to]` is what a call of the standard library's `drop` takes. A `drop` without a path is
+/// another function in a file that has one of that name or uses the name for something else than a call, as an import does.
+fn is_dropped(m: &[u8], all: &[Callable], (from, to): Span) -> bool {
+    let called = m[..from].trim_ascii_end().strip_suffix(b"(").and_then(|head| head.trim_ascii_end().strip_suffix(b"drop"));
+    let is_std = |path: &[u8]| {
+        let bare = !path.last().is_some_and(|&c| is_ident(c) || matches!(c, b'.' | b':'));
+        let only_calls = || words(m, b"drop", 0, m.len()).into_iter().all(|at| m.get(skip_ws(m, at + "drop".len())) == Some(&b'('));
+        let library = [&b"std::mem::"[..], b"core::mem::"].into_iter().find_map(|module| path.strip_suffix(module));
+        library.is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c) || c == b':'))
+            || bare && only_calls() && !all.iter().any(|c| c.name == "drop" && !is_method(c))
+    };
+    called.is_some_and(is_std) && m.get(skip_ws(m, to)) == Some(&b')')
+}
+
+/// [`binding`] with the first value of the name, also when it gets another one before `pos`.
+fn binder(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
     // Only the outermost function around `pos` is read: a file can have thousands of others.
     let own = all.iter().filter(|c| c.span.0 <= pos && pos <= c.span.1).min_by_key(|c| c.span.0)?.span.0;
     let bound = let_binding(&m[own..], name.as_bytes(), pos - own).map(|at| own + at);
@@ -597,18 +667,7 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
         return Some((at, None));
     }
     let from = from?;
-    let again = || {
-        words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
-            let equals = skip_ws(m, at + name.len());
-            let head = m[..at].trim_ascii_end();
-            // `last *= 2` too.
-            let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
-            gets && head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}')) && equals < pos
-        })
-    };
-    let source = if again() {
-        None
-    } else if bound == Some(from) {
+    let source = if bound == Some(from) {
         plain_let(m, from).filter(|(own, _)| own == name).map(|(_, value)| Source::Let(value))
     } else {
         param.map(|(_, source)| source)
