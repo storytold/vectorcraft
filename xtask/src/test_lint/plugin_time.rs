@@ -12,9 +12,13 @@
 //! - a string that holds `vc_event`;
 //! - a call of `tool`, `tool_keeping_input` or `reacting` of `vectorcraft_plugins::wat`.
 //!
-//! A change to any of these places or to the test around it counts as a change to the hit. A parent module
-//! edit counts if the file had no hit at the base. When a change to the manifest takes the feature away,
-//! every hit in the crate counts ([`shortened`]).
+//! A change to any of these places or to the test around it counts as a change to the hit. Any other change
+//! to the file, such as one to its imports, and a parent module edit count if the file had no hit at the
+//! base. When a change to the manifest takes the feature away, every hit in the crate counts
+//! ([`shortened`]).
+//!
+//! The rule knows the crate as `vectorcraft_plugins` and by the names that a `use` gives it, not by a name
+//! that a manifest gives it (`plugins = { package = "vectorcraft-plugins" }`). No manifest here does.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -269,28 +273,40 @@ impl Imports {
                 leaves.push((source.to_owned(), name.to_owned(), at, scope));
             }
         }
-        // The other imports can use an alias of the crate, also above the line that makes it.
-        let what = |source: &str| if source.trim_start_matches("::") == PLUGINS_LIB { Named::Crate } else { Named::Other };
         // `use super::tpl` repeats the name of the block around it, which `named` finds there.
         let repeats = |source: &str, name: &str| source.rsplit_once("::").is_some_and(|(module, item)| item == name && is_ancestor(module));
         let other = leaves.iter().filter(|(source, name, ..)| !repeats(source, name));
-        let found = other.map(|(source, name, _, scope)| (name.clone(), what(source), *scope)).collect();
+        let found = other.map(|(_, name, _, scope)| (name.clone(), Named::Other, *scope)).collect();
         let mut imports = Imports { found, own };
-        for (source, name, at, scope) in leaves {
-            let (module, item) = source.rsplit_once("::").unwrap_or(("", &source));
-            if imports.is_wat(&source, at) {
-                imports.found.push((name, Named::Module, scope));
-            } else if imports.is_wat(module, at) {
-                if item == "*" {
-                    imports.found.extend(BUILDERS.iter().map(|&builder| (builder.to_owned(), Named::Builder, scope)));
-                } else if BUILDERS.contains(&item) {
-                    imports.found.push((name, Named::Builder, scope));
+        // An import can use the name that another one makes, also above that line. So this reads them
+        // until none gives a new name.
+        loop {
+            let known = imports.found.len();
+            for (source, name, at, scope) in &leaves {
+                let (module, item) = source.rsplit_once("::").unwrap_or(("", source));
+                let named: Vec<(&str, Named)> = if imports.is_crate(source, *at) {
+                    vec![(name.as_str(), Named::Crate)]
+                } else if imports.is_wat(source, *at) {
+                    vec![(name.as_str(), Named::Module)]
+                } else if imports.is_wat(module, *at) {
+                    let taken = BUILDERS.iter().filter(|&&builder| item == "*" || item == builder);
+                    taken.map(|&builder| (if item == "*" { builder } else { name.as_str() }, Named::Builder)).collect()
+                } else if item == "*" && is_ancestor(module) {
+                    vec![("wat", Named::Glob)]
+                } else {
+                    vec![]
+                };
+                for (name, what) in named {
+                    let import = (name.to_owned(), what, *scope);
+                    if !imports.found.contains(&import) {
+                        imports.found.push(import);
+                    }
                 }
-            } else if item == "*" && is_ancestor(module) {
-                imports.found.push(("wat".to_owned(), Named::Glob, scope));
+            }
+            if imports.found.len() == known {
+                return imports;
             }
         }
-        imports
     }
 
     /// What `name` is at `at`: the import in the innermost block. A glob gives way to an import by name,
@@ -303,11 +319,17 @@ impl Imports {
             .map(|(what, _)| what)
     }
 
+    /// Whether the path at `at` names `vectorcraft_plugins`.
+    fn is_crate(&self, path: &str, at: usize) -> bool {
+        path.trim_start_matches("::") == PLUGINS_LIB || self.named(path, at) == Some(Named::Crate)
+    }
+
     /// Whether the path at `at` names `vectorcraft_plugins::wat`, which is `crate::wat` or `super::wat` in its
     /// own crate.
     fn is_wat(&self, path: &str, at: usize) -> bool {
-        let of_crate = |name: &str| name == PLUGINS_LIB || self.named(name, at) == Some(Named::Crate);
-        path.trim_start_matches("::").strip_suffix("::wat").is_some_and(of_crate) || (self.own && path.rsplit("::").next() == Some("wat"))
+        path.strip_suffix("::wat").is_some_and(|name| self.is_crate(name, at))
+            || matches!(self.named(path, at), Some(Named::Module | Named::Glob))
+            || (self.own && path.rsplit("::").next() == Some("wat"))
     }
 
     /// Whether the call of `name` at `at` is one of a builder.
@@ -315,10 +337,7 @@ impl Imports {
         let path = norm(&m[path_start(m, at)..at]);
         match path.trim_end_matches("::") {
             "" => self.named(name, at) == Some(Named::Builder),
-            module => {
-                let imported = || matches!(self.named(module, at), Some(Named::Module | Named::Glob));
-                BUILDERS.contains(&name) && (imported() || self.is_wat(module, at))
-            }
+            module => BUILDERS.contains(&name) && self.is_wat(module, at),
         }
     }
 }
@@ -367,6 +386,10 @@ mod tests {
             ("use vectorcraft_plugins as plugins;\n", "load(&plugins::wat::tool(&manifest, &[]));"),
             ("use plugins::wat::tool;\nuse vectorcraft_plugins::{self as plugins, Limits};\n", "load(&tool(&manifest, &[]));"),
             ("", "use vectorcraft_plugins::wat as tpl;\nload(&tpl::tool(&manifest, &[]));"),
+            // An import through the name of another one, in either order.
+            ("use vectorcraft_plugins::wat as tpl;\nuse tpl::tool as make;\n", "load(&make(&manifest, &[]));"),
+            ("use tpl::tool as make;\nuse vectorcraft_plugins::wat as tpl;\n", "load(&make(&manifest, &[]));"),
+            ("use tpl::tool;\nuse plugins::wat as tpl;\nuse vectorcraft_plugins as plugins;\n", "load(&tool(&manifest, &[]));"),
         ] {
             assert_eq!(hits(&format!("{uses}#[test]\nfn t() {{\n{body}\n}}\n")).len(), 1, "{uses}{body}");
         }
@@ -585,5 +608,32 @@ mod tests {
             write(path, &format!("{test}\nfn more() {{}}\n"));
         }
         assert_new_hit();
+    }
+
+    #[test]
+    fn an_import_edit_that_makes_the_first_hit_of_a_file_counts() {
+        let repo = tempfile::Builder::new().prefix("test-lint-plugin-import-").tempdir().unwrap();
+        let root = repo.path();
+        for folder in [".cargo", "crates/x/src"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        let already = "crates/x/src/already.rs";
+        let test = "#[test]\nfn t() {\n    assert_eq!(load(wat::tool(&manifest, &[])), 1);\n}\n";
+        write(".cargo/config.toml", SEED);
+        write("crates/x/Cargo.toml", SHORT);
+        write("crates/x/src/lib.rs", "#[cfg(test)]\nmod cases;\n#[cfg(test)]\nmod already;\n");
+        write("crates/x/src/cases.rs", &format!("use crate::fake::wat;\n{test}"));
+        write(already, &format!("use vectorcraft_plugins::wat;\n{test}"));
+        git(root, &["init", "--quiet"]).unwrap();
+        git(root, &["add", "."]).unwrap();
+        let tree = git(root, &["write-tree"]).unwrap();
+        let base = git(root, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", &tree, "-m", "base"]).unwrap();
+        write(already, &format!("use vectorcraft_plugins::{{Limits, wat}};\n{test}"));
+        assert_eq!(run(root, &["--base", &base]), Ok(()), "the file had the hit before its import changed");
+
+        write("crates/x/src/cases.rs", &format!("use vectorcraft_plugins::wat;\n{test}"));
+        let failed = run(root, &["--base", &base]).unwrap_err();
+        assert!(failed.contains("crates/x/src/cases.rs:4: [plugin-time]") && !failed.contains(already), "{failed}");
     }
 }

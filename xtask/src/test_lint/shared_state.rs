@@ -10,8 +10,9 @@
 //!
 //! In a unit test of an engine crate it also reads the changes of the fonts and the Language packs:
 //! the calls of [`RAISERS`] and [`USE_FONTS`], the commands of [`FONT_COMMANDS`], the `fontsFolder`
-//! and `loadDocumentFonts` preferences, and an open with `loadDocumentFonts`. `loadDocumentFonts` set
-//! to `false` loads no font and passes. After another of these changes, the documents of every
+//! and `loadDocumentFonts` preferences, and an open with `loadDocumentFonts` or with
+//! `LoadOptions { load_document_fonts: true, … }`. `loadDocumentFonts` set to `false` loads no font
+//! and passes. After another of these changes, the documents of every
 //! session in the process are laid out again and get a new revision. The tests that compare revisions
 //! take no lock. Only a process of its own keeps the change from them.
 //!
@@ -269,9 +270,15 @@ fn preferences(file: &File, t: &TestFn, key: &[u8], off: Option<&str>) -> Vec<us
         let value = named.unwrap_or_else(|| file.src_norm((at + key.len(), close)).trim_start_matches([',', ':']).to_owned());
         (command || m[..open].trim_ascii_end().ends_with(b"set_pref"))
             && !fails(m, (open, close), batch)
-            && off.is_none_or(|off| !value.strip_prefix("json!(").unwrap_or(&value).starts_with(off))
+            && off.is_none_or(|off| !starts_with_literal(value.strip_prefix("json!(").unwrap_or(&value), off))
     };
     strings(file, t, key).into_iter().filter(sets).collect()
+}
+
+/// Whether the value, with the code after it, is the literal `off`: `false}` is `false`, and
+/// `false_by_default` and `false || on` are not. A quote is the start of any string.
+fn starts_with_literal(value: &str, off: &str) -> bool {
+    value.strip_prefix(off).is_some_and(|rest| off.ends_with('"') || rest.is_empty() || rest.starts_with([',', ')', '}']))
 }
 
 /// The places in `t`, a unit test of an engine crate, that change the fonts or the Language packs
@@ -307,11 +314,20 @@ fn font_changes(file: &File, t: &TestFn) -> Vec<usize> {
         // `null` leaves the choice to the preference, whose change is found itself, and a string is
         // refused. An open that fails later can have loaded the fonts.
         (command || contains(name, b"open"))
-            && value.strip_prefix(':').is_some_and(|value| !["false", "null", "\""].iter().any(|off| value.starts_with(off)))
+            && value.strip_prefix(':').is_some_and(|value| !["false", "null", "\""].iter().any(|off| starts_with_literal(value, off)))
     });
     let set = words(m, LOAD_FIELD, t.open, t.close).into_iter().filter(|&at| {
         let value = norm(&m[at + LOAD_FIELD.len()..statement_end(m, at)]);
-        m[..at].trim_ascii_end().ends_with(b".") && value.strip_prefix('=').is_some_and(|value| !value.starts_with('=') && value != "false")
+        let assigned = m[..at].trim_ascii_end().ends_with(b".").then(|| value.strip_prefix('=')).flatten();
+        // The options of an open: `LoadOptions { load_document_fonts: true, ..Default::default() }`.
+        // With `..` and nothing after it, the braces are a pattern, which only reads.
+        let options = || {
+            enclosing_open(m, at).is_some_and(|open| {
+                let pattern = matching(m, open).is_some_and(|close| m[..close].trim_ascii_end().ends_with(b".."));
+                m[..open].trim_ascii_end().ends_with(b"LoadOptions") && !pattern
+            })
+        };
+        assigned.or_else(|| value.strip_prefix(':').filter(|_| options())).is_some_and(|on| !on.starts_with('=') && !starts_with_literal(on, "false"))
     });
     let folder = preferences(file, t, FONTS_FOLDER, None);
     let load = preferences(file, t, LOAD_FONTS, Some("false"));
@@ -786,6 +802,11 @@ mod tests {
             ("run(&mut s, \"prefs.set\", json!({\"key\": \"loadDocumentFonts\", \"value\": true}));", 3),
             ("run(&mut s, \"prefs.set\", json!({\"value\": true, \"key\": \"loadDocumentFonts\"}));", 3),
             ("set_pref(&mut s, \"loadDocumentFonts\", json!(true));", 3),
+            ("set_pref(&mut s, \"loadDocumentFonts\", json!(false_by_default));", 3),
+            ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": false_by_default})).unwrap();", 3),
+            ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": null_or_on})).unwrap();", 3),
+            ("let opts = LoadOptions { load_document_fonts: true, ..Default::default() };\nload_with(\"a.svg\", &bytes, &opts).unwrap();", 3),
+            ("load_with(\"a.svg\", &bytes, &LoadOptions { native: true, load_document_fonts: on }).unwrap();", 3),
             ("let read = |on| read_for_open(\"a.svg\", &json!({\"loadDocumentFonts\": on})).unwrap();\nread(true);", 3),
             ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": true})).unwrap();", 3),
             // An open that is canceled can have loaded the fonts.
@@ -836,6 +857,10 @@ json!({\"command\": \"text.rescanFonts\"})
             "s.execute(\"prefs.set\", &json!({\"key\": \"loadDocumentFonts\", \"value\": false})).unwrap();",
             "s.execute(\"prefs.set\", &json!({\"value\": false, \"key\": \"loadDocumentFonts\"})).unwrap();",
             "set_pref(&mut s, \"loadDocumentFonts\", json!(false));",
+            "let opts = LoadOptions { load_document_fonts: false, ..Default::default() };",
+            "load_with(\"a.svg\", &bytes, &LoadOptions { native: true, load_document_fonts: false }).unwrap();",
+            "assert!(matches!(opts, LoadOptions { load_document_fonts: true, .. }));",
+            "let kept = Kept { load_document_fonts: true };",
             "s.execute(\"prefs.get\", &json!({\"key\": \"fontsFolder\"})).unwrap();",
             "assert_eq!(steps(&s), [json!({\"command\": \"text.rescanFonts\"})]);",
             "s.execute(\"command.describe\", &json!({\"id\": \"text.rescanFonts\"})).unwrap();",
