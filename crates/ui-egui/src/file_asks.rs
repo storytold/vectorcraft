@@ -260,7 +260,8 @@ fn start(
 }
 
 /// Ask whether to replace the file `path`, which the save dialog did not ask about (it answered
-/// `answered`); `then` runs when the user proceeds. Returns `{pending: "replaceFile"}`.
+/// `answered`, which the question names when it is another path); `then` runs when the user proceeds.
+/// Returns `{pending: "replaceFile"}`.
 pub(crate) fn ask_replace(
     app: &mut VectorcraftApp,
     path: &str,
@@ -270,7 +271,8 @@ pub(crate) fn ask_replace(
     let Some(dialogs) = app.dialogs() else { return Value::Null };
     let name = |p: &str| std::path::Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().into_owned());
     app.file_asks.next_question += 1;
-    let prompt = StandardPrompt::replace_file(name(path), Some(name(answered))).instance(("vectorcraft.replaceFile", app.file_asks.next_question));
+    let answered = (answered != path).then(|| name(answered));
+    let prompt = StandardPrompt::replace_file(name(path), answered).instance(("vectorcraft.replaceFile", app.file_asks.next_question));
     let dialog = dialogs.with(|host| host.open(prompt));
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
     app.file_asks.replacing.push(Replacing { dialog, scope, automated, then: Box::new(then) });

@@ -1296,7 +1296,7 @@ pub fn hide_saves(app: &mut VectorcraftApp) -> Value {
 /// reason and stays until it is closed, as an editor does (#1685). The status bar's line, which
 /// the caller's error becomes, is replaced by the next message, and a document that wasn't saved
 /// must not look saved: it stays modified, and what was at `path` is as it was. Not for a request
-/// an agent sent and waits on: the error is its reply.
+/// an agent sent and waits on: the error is its reply. Nor for a file that [`write_asking`] asks about.
 pub(crate) fn report_write_error(app: &mut VectorcraftApp, export: bool, path: &str, e: &str) {
     report_write_error_over(app, None, export, path, e);
 }
@@ -1304,7 +1304,7 @@ pub(crate) fn report_write_error(app: &mut VectorcraftApp, export: bool, path: &
 /// [`report_write_error`] over the open dialog `over` when there is one, at once: the dialog the write was asked from
 /// shows again when the message closes.
 fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, export: bool, path: &str, e: &str) {
-    if app.reply_tells() {
+    if app.reply_tells() || fileio::asks_about_taken() {
         return;
     }
     // The code is for a client that reads the error; the message gives the reason alone.
@@ -1337,6 +1337,57 @@ pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Res
     // Written: the next save there replaces the file ([`fileio::expect_new`]).
     fileio::settle_new(path);
     Ok(())
+}
+
+/// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that
+/// another program has put a file at a name that was free ([`fileio::expect_new`]), that file is kept, and
+/// a question asks before replacing it: `write` runs again on its OK (the reply is `{pending: "replaceFile"}`).
+pub(crate) fn write_asking<T>(
+    app: &mut VectorcraftApp,
+    path: String,
+    write: impl FnMut(&mut VectorcraftApp, &str) -> Result<T, String> + 'static,
+    then: impl FnOnce(&mut VectorcraftApp, String, T) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    write_asking_for_source(app, path, None, write, then)
+}
+
+/// Like [`write_asking`], with a loss check against the original drawing's source before asking and again on OK.
+pub(crate) fn write_asking_for_source<T>(
+    app: &mut VectorcraftApp,
+    path: String,
+    source: Option<(String, Vec<String>)>,
+    mut write: impl FnMut(&mut VectorcraftApp, &str) -> Result<T, String> + 'static,
+    then: impl FnOnce(&mut VectorcraftApp, String, T) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    // Without a window there is nobody to ask, and the error says that another program made the file.
+    let (written, taken) = if app.dialogs().is_some() { fileio::asking_if_taken(|| write(app, &path)) } else { (write(app, &path), false) };
+    if taken && written.is_err() {
+        check_source_overwrite(source.as_ref(), &path)?;
+        let late = path.clone();
+        return Ok(file_asks::ask_replace(app, &late, &late, move |app| {
+            fileio::settle_new(&path);
+            check_source_overwrite(source.as_ref(), &path)?;
+            let written = write(app, &path)?;
+            then(app, path, written)
+        }));
+    }
+    then(app, path, written?)
+}
+
+/// Refuses to overwrite the source file when reading it left content out.
+pub(super) fn check_source_overwrite(source: Option<&(String, Vec<String>)>, path: &str) -> Result<(), String> {
+    if let Some(losses) = source.and_then(|source| fileio::source_overwrite_losses(source, path)) {
+        return Err(lossy_overwrite_error(path, losses));
+    }
+    Ok(())
+}
+
+/// Explains what overwriting the source file would permanently lose.
+pub(crate) fn lossy_overwrite_error(path: &str, losses: &[String]) -> String {
+    let what = fileio::losses_summary(losses);
+    format!(
+        "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
+    )
 }
 
 /// The web saves by downloading: no save panel, no folders.
@@ -1423,8 +1474,10 @@ pub(crate) fn write_named_in(
         ext,
         |_| false,
         move |app, path| {
-            write_to(&mut app.services, &path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, &path, e))?;
-            then(app, path)
+            let write = move |app: &mut VectorcraftApp, path: &str| {
+                write_to(&mut app.services, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
+            };
+            write_asking(app, path, write, move |app, path, ()| then(app, path))
         },
     )
 }
@@ -3023,9 +3076,9 @@ fn write_plan(
             }
             Some(json!({ "replaces": replaced }))
         };
-        // A file that was free is checked again right before it is written: when another program has
-        // created it by then, the save stops there and asks. So is a file that the save wrote when it
-        // ran before, which may have changed since the OK.
+        // A file that was free is checked again right before it is written, and its writer only creates
+        // it: when another program has created it by then, the save stops there and asks. A file that
+        // the save wrote when it ran before, which may have changed since the OK, is checked again too.
         let mut done_files = Vec::new();
         let mut late = None;
         let changed = |p: &str| {
@@ -3037,7 +3090,12 @@ fn write_plan(
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
             }
-            write()?;
+            let (written, taken) = fileio::asking_if_taken(write);
+            if taken && written.is_err() {
+                late = Some(p.to_string());
+                return Err(EngineError::Cancelled);
+            }
+            written?;
             done_files.push((p.to_string(), version_of(p)));
             Ok(())
         };
@@ -3050,10 +3108,12 @@ fn write_plan(
         };
         let r = match (save_stream, save_write, stream) {
             (Some(stream), _, _) => job.write_streamed(&mut |p, fill| {
-                let mut hash = None;
-                let r = stream(p, &mut digesting_fill(fill, &mut hash));
-                note(p, hash.map(|h| h.finalize().into()));
-                observed(p, r)
+                put(p, &mut || {
+                    let mut hash = None;
+                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
+                    note(p, hash.map(|h| h.finalize().into()));
+                    observed(p, r)
+                })
             }),
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
@@ -3062,10 +3122,12 @@ fn write_plan(
                 })
             }),
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| {
-                let mut hash = None;
-                let r = stream(p, &mut digesting_fill(fill, &mut hash));
-                note(p, hash.map(|h| h.finalize().into()));
-                r.map_err(writer_error)
+                put(p, &mut || {
+                    let mut hash = None;
+                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
+                    note(p, hash.map(|h| h.finalize().into()));
+                    r.map_err(writer_error)
+                })
             }),
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {

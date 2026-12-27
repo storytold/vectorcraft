@@ -467,6 +467,65 @@ fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A file beside the picked one that comes so late that only its writer finds it is asked about too, with
+/// either writer a save can have. Cancel keeps that file, and OK replaces it.
+#[test]
+fn a_save_asks_about_a_file_beside_it_that_only_its_writer_finds() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for typed in [false, true] {
+        let d = dir(&format!("eps-artboards-writer-{typed}"));
+        let path = d.join("Art.eps").to_string_lossy().to_string();
+        let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+        // The names of the artboard files, from another document's save.
+        let mut other = app();
+        other.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+        let _ = other.run("file.saveAs", json!({"path": path, "options": options}));
+        crate::background::wait_all(&mut other);
+        let there = artboard_files(&d);
+        assert_eq!(there.len(), 2, "{there:?}");
+        let mut app = app();
+        checks_files_there(&mut app);
+        let late = there[1].clone();
+        let arrives = move |p: &str| {
+            if p == late && !std::path::Path::new(p).exists() {
+                std::fs::write(p, b"other").unwrap();
+            }
+        };
+        if typed {
+            app.services.save_write = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+                arrives(p);
+                fileio::write_save_file(p, b)
+            }));
+        } else {
+            app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+                arrives(p);
+                fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+            }));
+        }
+        app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+        rect(&mut app);
+        for proceed in [false, true] {
+            for f in there.iter().chain([&path]) {
+                let _ = std::fs::remove_file(f);
+            }
+            let r = app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+            crate::background::wait_all(&mut app);
+            assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "typed: {typed}, {r}");
+            assert_eq!(std::fs::read(&there[1]).unwrap(), b"other", "it is not replaced while it asks");
+            answer_replace(&mut app, proceed);
+            crate::background::wait_all(&mut app);
+            assert!(!app.any_dialog_open(), "the answer asks nothing more");
+            assert_eq!(std::fs::read(&there[1]).unwrap() == b"other", !proceed, "typed: {typed}");
+            assert_eq!(app.session.active().unwrap().is_dirty(), !proceed, "typed: {typed}");
+        }
+        for f in there.iter().chain([&path]) {
+            assert!(std::fs::read(f).unwrap().starts_with(b"%!PS"), "{f}");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
 /// A finished file that changes after the OK, while the save writes the files before it again, is asked
 /// about once and kept until then.
 #[test]
