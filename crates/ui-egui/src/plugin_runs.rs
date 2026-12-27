@@ -51,8 +51,12 @@ type Done = (FilterRun, Result<Vec<u8>, String>);
 /// that doesn't answer.
 pub const GRACE_MS: f64 = 5_000.0;
 
-/// The most worker runs and install checks at once; one more waits for one of them to end.
+/// The most worker runs and install checks at once; one more is refused until one of them ends.
 pub const MAX_WORKERS: usize = 4;
+
+/// Why a run or an install check is refused while [`MAX_WORKERS`] of them run. Install checks alone can be all of
+/// them, and `plugin.cancelRuns` does not end those.
+pub const WORKERS_BUSY: &str = "too many plug-ins are running or being checked: wait for one to finish";
 
 /// The most messages besides progress a worker's [`Inbox`] holds between two frames. A worker sends
 /// one or two (ready, then a command call or its end); more ends what it is doing.
@@ -264,6 +268,11 @@ impl PluginRuns {
     fn in_workers(&self) -> usize {
         self.checks.iter().filter(|c| c.failed.is_none()).count() + self.running.iter().filter(|r| matches!(r.backend, Backend::Worker(..))).count()
     }
+
+    /// Do as many workers run as may, so that no other can start ([`WORKERS_BUSY`])?
+    fn workers_taken(&self) -> bool {
+        self.in_workers() >= MAX_WORKERS
+    }
 }
 
 /// Do heavy filters run off the UI thread here? Not on wasm (no threads).
@@ -364,8 +373,11 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
     if app.session.script_running() {
         return Err(EngineError::Busy.to_string());
     }
-    if app.plugin_runs.in_workers() >= MAX_WORKERS || app.session.plugin_calls_open() {
+    if app.session.plugin_calls_open() {
         return Err(EngineError::PluginBusy.to_string());
+    }
+    if app.plugin_runs.workers_taken() {
+        return Err(WORKERS_BUSY.into());
     }
     vectorcraft_plugins::safe_mode::check().map_err(|e| e.to_string())?;
     // Bad parameters fail first; then the edit in progress is its own undo step, so the run applies
@@ -426,8 +438,8 @@ pub fn check_install(app: &mut VectorcraftApp, module: &Value, automated: bool) 
     if app.session.plugin_checked(&hash) {
         return None;
     }
-    if app.plugin_runs.in_workers() >= MAX_WORKERS {
-        return Some(Err(EngineError::PluginBusy.to_string()));
+    if app.plugin_runs.workers_taken() {
+        return Some(Err(WORKERS_BUSY.into()));
     }
     let worker = match InWorker::start(app, ToWorker::Check { module: bytes }.encode(), limits.wall_time_ms) {
         Ok(w) => w,
@@ -493,11 +505,12 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// Clears the refusal that the status line shows of a command that came while a run held the documents, or while no
-/// worker was free for its run, when neither is the case any more.
+/// Clears the refusal that the status line shows of a command that came while a run held the documents
+/// ([`EngineError::PluginBusy`]), or while no worker was free ([`WORKERS_BUSY`]), once that is no longer the case.
 fn clear_refusal(app: &mut VectorcraftApp) {
-    let busy = holds_documents(app) || app.plugin_runs.in_workers() >= MAX_WORKERS;
-    if !busy && app.ui.status == EngineError::PluginBusy.to_string() {
+    let run_ended = !holds_documents(app) && app.ui.status == EngineError::PluginBusy.to_string();
+    let worker_free = !app.plugin_runs.workers_taken() && app.ui.status == WORKERS_BUSY;
+    if run_ended || worker_free {
         app.ui.status.clear();
     }
 }

@@ -711,9 +711,10 @@ one worker for each check and each run (`vectorcraft_plugins::worker` describes 
   answer before the filter goes on. The calls and the output are one undo step. While it runs, every other command
   and edit is refused with "a plug-in is running: cancel it or wait for it to finish", and the progress window shows
   at once, with Cancel only. Cancel undoes the calls it made.
-- At most 4 workers run at once; a fifth check or run is refused with the same message. A worker that sends more than
-  8 messages between two frames (progress reports aside), a message the page can't read, or a message of another
-  version is terminated, and the run fails.
+- At most 4 workers run at once; a fifth check or run is refused with "too many plug-ins are running or being checked:
+  wait for one to finish". While a filter that calls commands runs, the message under **Command calls** shows instead.
+  A worker that sends more than 8 messages between two frames (progress reports aside), a
+  message the page can't read, or a message of another version is terminated, and the run fails.
 - Other plug-in runs still run on the page: live effects, exporters, importers, [tools](#tools), and `plugin.run`,
   `plugin.inspect`, `plugin.install` and plug-in commands that automation runs as commands, which return their result when they end.
 

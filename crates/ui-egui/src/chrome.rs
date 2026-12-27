@@ -42,7 +42,7 @@ pub(crate) use hints::{hint_version, tool_hint};
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
-pub(crate) use status_bar::{status_message, status_version};
+pub(crate) use status_bar::{note_status_before_work, status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
 pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, show_document, window_tab};

@@ -690,10 +690,7 @@ impl VectorcraftApp {
             // A Paste the user gives decodes a bitmap off the UI thread ([`placing::adopt_for_paste`]),
             // and runs with these params once it is decoded.
             match placing::adopt_for_paste(self, id, &params) {
-                Err(e) => {
-                    self.ui.status = e.clone();
-                    return Err(e);
-                }
+                Err(e) => return self.refuse(id, e),
                 Ok(Some(started)) => return Ok(started),
                 Ok(None) => {}
             }
@@ -884,6 +881,8 @@ impl VectorcraftApp {
             self.set_profile_defaults_status(error);
         } else {
             self.ui.status = error.to_string();
+            // New also when it repeats the message from before the work in progress.
+            self.ui.status_before_work = None;
             self.ui.profile_defaults_warning = None;
             if id == "script.run" {
                 crate::script_runs::keep_failure_name(self);
