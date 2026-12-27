@@ -2438,10 +2438,10 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     assert_eq!(boards.len(), 3, "{boards:?}");
     assert_eq!((boards[0].width(), boards[0].height()), (20.0, 20.0), "the art's bounds");
     assert_eq!((boards[1].width(), boards[1].height()), (80.0, 40.0), "the blank page's crop box");
-    // The pages are read from the one copy every page's blob keeps: a page that read the file
-    // again would count here.
+    // Every page's blob keeps the buffer the file was opened from. A page that read the file again
+    // would add to the count, and a second copy of the file would have none.
     let blob = d.images.values().next().map(|b| b.bytes.clone()).unwrap();
-    assert_eq!(vectorcraft_pdf::reads_of_since(&blob, mark), 0, "the pages are read from the file read once");
+    assert_eq!(vectorcraft_pdf::reads_of_since(&blob, mark), 1, "the pages are read from the file read once");
 }
 
 #[test]

@@ -328,8 +328,9 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     // Another program may replace the file from its read on, also before the job starts.
     let stamp = app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path));
     let reading = read_on_job(app, scope.clone(), move || {
+        let bytes = fileio::share_file(bytes);
         // A profile question Edit › Color Settings asks waits for the UI thread.
-        fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
+        fileio::read_shared_for_open(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
             .map(|file| file.read_when(stamp))
     });
     track(app, path, reading, scope, false, hidden, then)
@@ -344,7 +345,10 @@ pub(crate) fn start_template(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8
     // The preferences apply there as they are set now.
     let prefs = fileio::TemplatePrefs::of(&app.session.prefs);
     let scope = ScopeHandle::capture();
-    let reading = read_on_job(app, scope.clone(), move || fileio::read_for_template(&name, &bytes, Some(&name), &prefs));
+    let reading = read_on_job(app, scope.clone(), move || {
+        let bytes = fileio::share_file(bytes);
+        fileio::read_shared_for_template(&name, &bytes, Some(&name), &prefs)
+    });
     track(app, path, reading, scope, true, false, None)
 }
 

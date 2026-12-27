@@ -381,8 +381,9 @@ impl<'a> Reader<'a> {
         // Opening a PDF doesn't check for a cancel: this does before the PDF is opened, and after it,
         // also when it doesn't open.
         cancel::check().map_err(|e| e.to_string())?;
+        let pdf = Arc::new(pdf);
         let read = cancel::quiet(|| {
-            let opened = vectorcraft_pdf::open_pdf(&pdf, None)?;
+            let opened = vectorcraft_pdf::open_shared_pdf(&pdf, None)?;
             // What a PDF in a symbol counts as is for one page: many pages can share one content.
             if in_symbol && opened.page_count() != 1 {
                 return Ok(None);

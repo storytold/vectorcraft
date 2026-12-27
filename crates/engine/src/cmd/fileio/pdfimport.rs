@@ -12,6 +12,7 @@ use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 use super::super::colormgmt::Grays;
 use super::super::place::document;
 use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
+use super::load::FileBytes;
 use super::{err, source};
 use crate::EngineError;
 
@@ -377,8 +378,9 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// password (a linked page is read again without one), with `textAs: outlines` (a linked page shows
 /// the file's own type) and for a file over [`document::MAX_FILE`] → the document and the notes of
 /// reading its pages.
-pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     const C: &str = "document.open";
+    let bytes = input.bytes();
     let file = super::file_name(name);
     if !document::is_pdf(name, bytes) {
         return Err(bad(C, format!("linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file")));
@@ -393,9 +395,11 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     if bytes.len() > document::MAX_FILE {
         return Err(bad(C, format!("linkPages: `{file}` is over {} MB", document::MAX_FILE >> 20)));
     }
-    // The file is read once: every page is read from it.
+    // The file is read once: every page is read from it, and every page's object keeps the same one
+    // copy of it.
     vectorcraft_doc::cancel::check()?;
-    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    let shared = input.kept().ok_or_else(|| err(format!("can't open `{file}`: there isn't enough memory for the file")))?;
+    let opened = vectorcraft_pdf::open_shared_pdf(&shared, None);
     vectorcraft_doc::cancel::check()?;
     let opened = opened.map_err(import_error)?;
     if super::load::editing_only_attachment(&opened).is_some() {
@@ -416,8 +420,6 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     doc.layers.clear();
     let link = crate::cmd::links::link_info(path, bytes);
     let gap = ImportOptions::default().artboard_gap;
-    // Every page's object keeps the same one copy of the file.
-    let shared = Arc::new(bytes.to_vec());
     // The file is hashed once for all its pages.
     let hash = link.hash.clone().unwrap_or_else(|| vectorcraft_doc::links::hash_bytes(bytes));
     let (mut warnings, mut cmyk_pages) = (Vec::<String>::new(), 0);
@@ -498,7 +500,7 @@ const INFO: &str = "document.pdfInfo";
 
 /// `document.pdfInfo`.
 pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
-    let bytes = source(p, INFO)?.bytes;
+    let bytes = Arc::new(source(p, INFO)?.bytes);
     let o = LoadOptions::from_params(INFO, p)?;
     check_numbers(p, &["thumbnailSize"], INFO)?;
     // Programs whose header is only `%!` are PostScript too, as `clipboard.importEps` reads them.
@@ -506,7 +508,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
         return postscript_info(&bytes, p);
     }
     // The file is read once, for its pages and the thumbnail.
-    let opened = match vectorcraft_pdf::open_pdf(&bytes, o.password.as_deref()) {
+    let opened = match vectorcraft_pdf::open_shared_pdf(&bytes, o.password.as_deref()) {
         Ok(opened) => opened,
         Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => {
             return Ok(json!({"pages": 0, "needsPassword": true, "wrongPassword": e == PdfError::WrongPassword, "pageInfo": []}));
