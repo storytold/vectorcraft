@@ -436,8 +436,9 @@ pub(super) enum LayerMark {
     /// All the art of a layer, whose opacity mask the group has ([`crate::ai_editing::LAYER_MASK_KEY`]).
     Art,
     /// A sublayer in such a group ([`crate::ai_editing::SUBLAYER_KEY`]): its color, whether it is a
-    /// template, prints and shows in Preview, and the percentage its images are dimmed to.
-    Sublayer((LayerColor, bool, bool, bool, Option<u8>)),
+    /// template, prints and shows in Preview, the percentage its images are dimmed to, and whether
+    /// Dim All Art is enabled for a template layer.
+    Sublayer((LayerColor, bool, bool, bool, Option<u8>, bool)),
 }
 
 /// The marks of the objects that hold something unread, in reading order, each object marked once,

@@ -4397,14 +4397,14 @@ fn take_masked_art(children: &mut Vec<Arc<Node>>, clip: &mut bool) -> Option<Box
 }
 
 /// Make group `n` a sublayer with the settings of [`LayerMark::Sublayer`].
-fn make_sublayer(n: &mut Node, (color, template, printable, preview, dim): (LayerColor, bool, bool, bool, Option<u8>)) {
+fn make_sublayer(n: &mut Node, (color, template, printable, preview, dim, dim_all_art): (LayerColor, bool, bool, bool, Option<u8>, bool)) {
     let NodeKind::Group { children, clip } = &mut n.kind else { return };
     let (children, clip) = (std::mem::take(children), *clip);
     let color = match color {
         LayerColor::Preset(i) if usize::from(i) >= vectorcraft_doc::LAYER_COLORS.len() => LayerColor::Preset(0),
         color => color,
     };
-    n.kind = NodeKind::Layer { color, template, printable, children, clip, preview, dim_images: dim.map(|d| d.min(100)), dim_all_art: false };
+    n.kind = NodeKind::Layer { color, template, printable, children, clip, preview, dim_images: dim.map(|d| d.min(100)), dim_all_art };
     n.name.get_or_insert_with(|| "Layer".into());
 }
 

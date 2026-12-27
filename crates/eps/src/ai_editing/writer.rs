@@ -1804,12 +1804,17 @@ impl<'a> Writer<'a> {
     /// variables. Its other settings are in [`super::SUBLAYER_KEY`], by which the reader makes it a
     /// sublayer again.
     fn sublayer_group(&mut self, n: &Node) {
-        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images, .. } = &n.kind else { return };
+        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images, dim_all_art } = &n.kind else { return };
         self.effects(n);
         self.warn(MASKED_SUBLAYERS);
         // Ruler guides are kept in the document's native copy only.
         let children: Vec<Arc<Node>> = children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
-        let settings = serde_json::to_string(&(color, template, printable, preview, dim_images)).unwrap_or_default();
+        let settings = if *dim_all_art {
+            serde_json::to_string(&(color, template, printable, preview, dim_images, dim_all_art))
+        } else {
+            serde_json::to_string(&(color, template, printable, preview, dim_images))
+        }
+        .unwrap_or_default();
         let entry = format!("%_{} /String ({}) ,\n", ps::bytes(settings.as_bytes()), super::SUBLAYER_KEY);
         let bound = self.bound_variables(n, false, false, false);
         self.depth += 1;
