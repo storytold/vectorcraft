@@ -382,6 +382,10 @@ pub struct Prefs {
     /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
     /// is read in points (on by default; the reference app dims it unless a unit is Picas).
     pub numbers_without_units_are_points: bool,
+    /// Smaller Steps for X, Y, W and H in Large Units (VectorCraft's own, off by default): X, Y, W and H in the
+    /// Transform panel, the Properties panel, the Control bar and Crop Image step by 0.1 in Inches, Centimeters,
+    /// Feet, Feet & Inches, Yards and Meters. Off, they step by one whole unit.
+    pub transform_unit_steps: bool,
     pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
@@ -1182,6 +1186,7 @@ impl Default for Prefs {
             units_type: s("points"),
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
+            transform_unit_steps: false,
             dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),

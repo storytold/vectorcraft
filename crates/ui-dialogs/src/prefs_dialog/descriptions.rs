@@ -319,6 +319,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("dimensionOptionsPerDocument", "Save measurement units, precision, and scale with the active document."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
+    (
+        "transformUnitSteps",
+        "The arrow keys, the wheel and a drag on the label change X, Y, W and H by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters. When off, they change them by 1, as in the other units.",
+    ),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
     (

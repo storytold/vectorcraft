@@ -26,6 +26,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
@@ -478,7 +479,14 @@ fn fields<'a>(
         .groups(groups)
         .enabled(has)
         .edit_target(target);
+    let fields = with_length_steps(app, fields);
     if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
+}
+
+/// `fields` with X, Y, W and H stepping by their unit's own step (0.1 cm, 0.1 in, 1 mm) while Smaller Steps for X, Y, W
+/// and H in Large Units is on, else by one whole unit.
+pub(crate) fn with_length_steps<'a>(app: &VectorcraftApp, fields: TransformFields<'a>) -> TransformFields<'a> {
+    if app.session.prefs.transform_unit_steps { fields.length_steps(UnitKind::step) } else { fields }
 }
 
 /// The active document's identity across content replacements: its id and its revert, history restore and rollback

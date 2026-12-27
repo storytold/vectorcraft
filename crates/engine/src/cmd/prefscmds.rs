@@ -392,6 +392,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
+    p!("transformUnitSteps", "Units", "", "Smaller Steps for X, Y, W and H in Large Units", bool),
     p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with Each Document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid

@@ -19685,6 +19685,11 @@ With `numbersWithoutUnitsArePoints` on (the default), a bare `12` in a pica fiel
 `12` means 12 picas. Entries such as `2p6`, `1p`, and `12 mm` keep their explicit units. Fields in other units
 use their displayed unit for bare numbers. The Preferences dialog enables the option when a unit choice or
 workspace override uses picas.
+With `transformUnitSteps` on (Units › Smaller Steps for X, Y, W and H in Large Units, off by default), an arrow key, a
+wheel notch or a drag on the label changes X, Y, W and H by 0.1 in a document in Inches, Centimeters, Feet,
+Feet & Inches, Yards or Meters, and by 1 in the other units. With it off, the step is 1 in every unit. It applies to the Transform panel, the
+Properties panel, the Control bar, the Artboard tool's fields and Crop Image's box. X and Y of selected ruler guides
+and the Artboard Options dialog always use the smaller step.
 Command params are in points either way. `identifyObjectsBy` (`objectName` by default, or `xmlId`) sets how Layers,
 Variables and Layer Options show and edit object names: Object Name keeps free text; XML ID shows AI-style XML ids
 (`My Rect #2` as `My_Rect__x23_2`) and `layer.setProps` / rename require a valid XML ID (letter, underscore or colon

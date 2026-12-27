@@ -1920,6 +1920,38 @@ fn length_fields_show_the_document_units_decimals() {
     assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
 }
 
+/// With Smaller Steps for X, Y, W and H in Large Units on, the Up arrow moves the fields by 0.1 cm and by 1 mm in the
+/// panel, the Control bar and the Artboard tool's fields. With it off, the default, both units step by 1.
+#[test]
+fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let stepped = |p: &mut Panel, name: &str| {
+        p.type_into(name, "5");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::ArrowUp, Modifiers::NONE);
+        p.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap()
+    };
+    assert!(!new_app().session.prefs.transform_unit_steps, "off by default");
+    let fields: [(&str, &str, fn(&mut VectorcraftApp, &mut Ui)); _] =
+        [("the panel", "selection", show), ("the Control bar", "selection", bar), ("the Artboard tool's fields", "artboard", show)];
+    for (place, tool, draw) in fields {
+        for (on, units, step) in [(false, "Centimeters", 1.0), (true, "Centimeters", 0.1), (true, "Millimeters", 1.0)] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": units})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            app.run("tool.select", json!({"tool": tool})).unwrap();
+            set_pref(&mut app, "transformUnitSteps", on);
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 900.0));
+            for name in ["X position", "Width"] {
+                let value = stepped(&mut p, name);
+                assert!((value - 5.0 - step).abs() < 1e-6, "{place}, {name} in {units}, preference {on}: {value}");
+            }
+        }
+    }
+}
+
 /// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the
 /// panel and the Control bar, with View › Snap to Pixel off and on: Snap to Pixel moves only what the pointer draws or
 /// drags.
