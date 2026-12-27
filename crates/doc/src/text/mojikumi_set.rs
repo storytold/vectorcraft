@@ -197,6 +197,21 @@ impl MojikumiSet {
         self.rules.entry(before).or_default().insert(after, spacing);
     }
 
+    /// Takes the rule of a pair out, which then has the spacing of the base preset.
+    pub fn remove_spacing(&mut self, before: MojikumiClass, after: MojikumiClass) {
+        if let Some(next) = self.rules.get_mut(&before) {
+            next.remove(&after);
+            if next.is_empty() {
+                self.rules.remove(&before);
+            }
+        }
+    }
+
+    /// The pairs with a rule of their own.
+    pub fn pairs(&self) -> impl Iterator<Item = (MojikumiClass, MojikumiClass)> + '_ {
+        self.rules.iter().flat_map(|(before, next)| next.keys().map(|after| (*before, *after)))
+    }
+
     /// Whether a rule names a line's end as its first class or a line's start as its second: no text
     /// has such a pair.
     pub fn has_misplaced_line_edge(&self) -> bool {
@@ -234,6 +249,23 @@ mod tests {
         assert_eq!(loaded.spacing(Hiragana, ClosingBracket).unwrap().ems(), [0.0, 0.25, 0.5]);
         assert_eq!(loaded.spacing(ClosingBracket, LineEnd).unwrap().priority(), 1);
         assert_eq!(loaded.spacing(ClosingBracket, Hiragana), None);
+    }
+
+    /// A set whose last rule was taken out equals one that never had a rule, so saving it changes nothing.
+    #[test]
+    fn a_removed_rule_leaves_no_trace_in_the_set() {
+        use MojikumiClass::{Comma, FullStop, LineEnd};
+
+        let plain = MojikumiSet::new("Editorial".into(), Mojikumi::BetaGumi);
+        let mut set = plain.clone();
+        let spacing = MojikumiSpacing::new(0, 250, 500, 3).unwrap();
+        set.set_spacing(Comma, LineEnd, spacing);
+        set.set_spacing(FullStop, LineEnd, spacing);
+        set.remove_spacing(Comma, LineEnd);
+        set.remove_spacing(LineEnd, Comma);
+        assert_eq!(set.pairs().collect::<Vec<_>>(), [(FullStop, LineEnd)]);
+        set.remove_spacing(FullStop, LineEnd);
+        assert_eq!(set, plain);
     }
 
     /// Every preset keeps its saved name, and the values the three presets with a range give each

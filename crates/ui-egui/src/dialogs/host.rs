@@ -191,6 +191,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::justification::pump,
         super::warichu::pump,
         super::kinsoku_sets::pump,
+        super::mojikumi_sets::pump,
         super::composite_fonts::pump,
         super::compare_fonts::pump,
         crate::font_studio::add_art::pump,
