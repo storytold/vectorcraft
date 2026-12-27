@@ -1862,6 +1862,9 @@ impl Session {
             self.documents().iter().find(|d| d.uid == document).ok_or_else(|| EngineError::Other("that document is no longer open".into()))?;
         all_in(source, ids)?;
         let mut clip = Clipboard::copy(source, &copied_roots(source, ids, |_| true), false);
+        if clip.nodes.is_empty() {
+            return Err(EngineError::Other("there is no object to drag".into()));
+        }
         keep_pasteboard_place(&mut clip, &source.doc);
         Ok(clip)
     }

@@ -2770,7 +2770,16 @@ fn a_drag_clip_holds_what_a_copy_of_the_objects_does() {
         assert_eq!(s.documents()[0].doc, source.doc);
         assert!(s.drag_clip(source.uid, &[NodeId(u64::MAX)]).is_err(), "no such object");
         assert!(s.drag_clip(u64::MAX, &[back]).is_err(), "no such document");
+        let layer = s.documents()[0].doc.layers[0].id;
+        for ids in [vec![], vec![layer]] {
+            assert!(s.drag_clip(source.uid, &ids).is_err(), "no object in {ids:?}");
+        }
     }
+    // The bounds of this group cross the artboard between its members.
+    let (mut s, group) = pasteboard_group();
+    copy(&mut s, &[group]);
+    let clip = s.drag_clip(s.doc().unwrap().uid, &[group]).unwrap();
+    assert_eq!((clip.source_artboard, s.clipboard.source_artboard), (None, None));
 }
 
 /// A compound path's member that is dragged alone goes as an ordinary path, and all its members as the compound, as

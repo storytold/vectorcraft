@@ -3,6 +3,7 @@
 //! which offers the formats a Copy of the art writes. The move is given up: the document, its undo history and the
 //! clipboard stay as they were.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::{Buttons, CancelReason};
@@ -34,11 +35,24 @@ pub(crate) struct DragOutState {
 }
 
 /// A drag the system runs.
+#[derive(Default)]
 struct Running {
     /// How it ended, once it has.
     end: Arc<Mutex<Option<DragEnd>>>,
+    /// The worker is still making formats, which can go on after a drop.
+    making: Arc<AtomicBool>,
     /// What the formats made so far note.
     notes: Arc<Mutex<CopyNotes>>,
+    /// The status bar's message in the last pass before the drag ended, with
+    /// [`crate::state::UiState::status_sets`] then: the notes replace no later message.
+    status: Option<(String, u64)>,
+}
+
+impl Running {
+    /// How the drag ended; `None` while it goes on.
+    fn ended(&self) -> Option<DragEnd> {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl DragOutState {
@@ -57,8 +71,9 @@ pub(super) fn follow(app: &mut VectorcraftApp, ctx: &Context) {
     if WindowHost::of(ctx).injected_pass() {
         app.canvas.drag_out.by_hand = false;
     }
+    let free = app.canvas.drag_out.running.as_ref().is_none_or(|running| running.ended().is_some());
     let art = drag::active::<CarriedArt>(ctx)
-        .filter(|_| app.services.drag_out.is_some() && app.canvas.drag_out.by_hand && app.canvas.drag_out.running.is_none())
+        .filter(|_| free && app.services.drag_out.is_some() && app.canvas.drag_out.by_hand)
         .filter(|_| pointer::held_in_any_window(ctx).contains(Buttons::PRIMARY) && outside(app, ctx));
     let Some(art) = art else {
         app.canvas.drag_out.outside_since = None;
@@ -99,16 +114,21 @@ fn start(app: &mut VectorcraftApp, ctx: &Context, art: &CarriedArt) {
     }
     let started = snapshot(app, art).map(|(drag, running, work)| {
         let window = app.canvas.drag_out.window;
-        let (end, wake) = (Arc::clone(&running.end), ctx.clone());
+        // The end of the drag and of the worker come outside a frame.
+        let wake = |ctx: Context| {
+            move || {
+                ctx.request_repaint_of(ViewportId::ROOT);
+                ctx.request_repaint_of(window);
+            }
+        };
+        let (end, woken) = (Arc::clone(&running.end), wake(ctx.clone()));
         let drag = drag.on_end(move |how| {
             *end.lock().unwrap_or_else(PoisonError::into_inner) = Some(how);
-            // The end comes outside a frame.
-            wake.request_repaint_of(ViewportId::ROOT);
-            wake.request_repaint_of(window);
+            woken();
         });
         let source = app.services.drag_out.as_mut().ok_or(DragError::NotSupported)?;
         source(ctx, window, drag)?;
-        make_on_worker(work, &running.end);
+        make_on_worker(work, &running, wake(ctx.clone()));
         Ok(running)
     });
     // The system takes the release, so the canvas's press ends here.
@@ -131,7 +151,7 @@ fn snapshot(app: &VectorcraftApp, art: &CarriedArt) -> Option<(DragOut, Running,
     let notes = CopyNotes::of(&clip);
     let parts = copy_parts(&clip, session.prefs.copy_as_svg, session.prefs.copy_as_pdf, session.clipboard_metafile, &notes);
     let (parts, work) = made_ahead(parts);
-    Some((DragOut::new(ClipCopy::new(parts)), Running { end: Arc::default(), notes }, work))
+    Some((DragOut::new(ClipCopy::new(parts)), Running { notes, ..Running::default() }, work))
 }
 
 /// Makes one format of a drag before it is asked for.
@@ -175,33 +195,128 @@ fn made_ahead(parts: Vec<CopyPart>) -> (Vec<CopyPart>, Vec<MakeAhead>) {
     (parts.collect(), work)
 }
 
-/// Runs `work` on a worker until the drag ends as canceled. Without the worker (it can't start), the formats are made
-/// on request.
-fn make_on_worker(work: Vec<MakeAhead>, end: &Arc<Mutex<Option<DragEnd>>>) {
-    let end = Arc::clone(end);
-    let _ = std::thread::Builder::new().name("vectorcraft-drag-out".into()).stack_size(8 << 20).spawn(move || {
+/// Runs `work` on a worker until `running` ends as canceled, then calls `done`. Without the worker (it can't start),
+/// the formats are made on request.
+fn make_on_worker(work: Vec<MakeAhead>, running: &Running, done: impl FnOnce() + Send + 'static) {
+    running.making.store(true, Ordering::Release);
+    let (end, making) = (Arc::clone(&running.end), Arc::clone(&running.making));
+    let worker = std::thread::Builder::new().name("vectorcraft-drag-out".into()).stack_size(8 << 20);
+    let started = worker.spawn(move || {
         let canceled = || *end.lock().unwrap_or_else(PoisonError::into_inner) == Some(DragEnd::Canceled);
         work.into_iter().take_while(|_| !canceled()).for_each(|make| make());
+        making.store(false, Ordering::Release);
+        done();
     });
+    if started.is_err() {
+        running.making.store(false, Ordering::Release);
+    }
 }
 
-/// Takes the end of the system's drag; after a drop, the status bar shows the notes of its formats.
+/// Takes the end of the system's drag; after a drop, the status bar shows the notes of its formats once they are made,
+/// unless it was set since. The notes of a drop are left out when the next drag starts before they are complete.
 fn finish(app: &mut VectorcraftApp) {
-    let running = &mut app.canvas.drag_out.running;
-    let ended = running.as_ref().and_then(|running| *running.end.lock().unwrap_or_else(PoisonError::into_inner));
-    let Some(how) = ended else { return };
-    let notes = running.take().map(|running| CopyNotes::take(&running.notes)).unwrap_or_default();
-    if let (DragEnd::Dropped, Some(first)) = (how, notes.first()) {
+    let Some(running) = &mut app.canvas.drag_out.running else { return };
+    let shown = (app.ui.status.clone(), app.ui.status_sets);
+    let Some(how) = running.ended() else {
+        running.status = Some(shown);
+        return;
+    };
+    let kept = running.status.get_or_insert_with(|| shown.clone()) != &shown;
+    if how != DragEnd::Canceled && running.making.load(Ordering::Acquire) {
+        return;
+    }
+    let notes = CopyNotes::take(&running.notes);
+    app.canvas.drag_out.running = None;
+    if let (DragEnd::Dropped, false, Some(first)) = (how, kept, notes.first()) {
         let status = copied_with_notes(false, notes.len(), first);
         crate::io::show_with_notes(app, status, notes);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Clippy's test exemption doesn't cover a `cfg(all(test, …))` module's helpers.
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::channel;
+
+    use craft::platform::drag_out::{DragSource as _, MemoryDragSource};
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+    use vectorcraft_engine::cmd::clipboard::{PDF, SVG};
 
     use super::*;
+
+    /// The window a stand-in drag starts from.
+    struct NoWindow;
+
+    impl raw_window_handle::HasWindowHandle for NoWindow {
+        fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::NotSupported)
+        }
+    }
+
+    /// The app with one square, and the square as a move carries it.
+    fn carried_square() -> (VectorcraftApp, CarriedArt) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        let st = app.session.active().unwrap();
+        let art = CarriedArt {
+            document: st.uid,
+            ids: st.selection.objects.clone(),
+            grab: craft_geom::Point::new(20.0, 20.0),
+            revision: st.revision,
+            before: st.doc.clone(),
+        };
+        (app, art)
+    }
+
+    /// A drag offers the SVG and the PDF only while the preferences have a Copy offer them.
+    #[test]
+    fn a_drag_offers_the_formats_the_preferences_choose() {
+        let (mut app, art) = carried_square();
+        for (svg, pdf) in [(true, true), (false, true), (true, false)] {
+            (app.session.prefs.copy_as_svg, app.session.prefs.copy_as_pdf) = (svg, pdf);
+            let (drag, ..) = snapshot(&app, &art).unwrap();
+            let mut system = MemoryDragSource::default();
+            system.start(&NoWindow, drag).unwrap();
+            let formats = system.formats();
+            assert_eq!(formats.iter().any(|mime| mime == SVG), svg, "{formats:?}");
+            assert_eq!(formats.iter().any(|mime| mime == PDF), pdf, "{formats:?}");
+        }
+    }
+
+    /// Art whose document was edited or closed since the move began is not dragged out.
+    #[test]
+    fn art_of_a_changed_document_is_not_dragged() {
+        let (mut app, art) = carried_square();
+        assert!(snapshot(&app, &art).is_some());
+        app.run("shape.rectangle", json!({"x": 100, "y": 10, "width": 50, "height": 50})).unwrap();
+        assert!(snapshot(&app, &art).is_none(), "the document was edited");
+        let (_, elsewhere) = carried_square();
+        let closed = CarriedArt { document: u64::MAX, ..elsewhere };
+        assert!(snapshot(&app, &closed).is_none(), "the document is not open");
+    }
+
+    /// The worker makes the formats of a drag that goes on and none of a canceled one, and tells when it is done.
+    #[test]
+    fn the_worker_stops_for_a_canceled_drag() {
+        for (end, count) in [(None, 1), (Some(DragEnd::Dropped), 1), (Some(DragEnd::Canceled), 0)] {
+            let running = Running { end: Arc::new(Mutex::new(end)), ..Running::default() };
+            let made = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&made);
+            let work: Vec<MakeAhead> = vec![Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })];
+            let (done, wait) = channel();
+            make_on_worker(work, &running, move || done.send(()).unwrap());
+            wait.recv().unwrap();
+            assert_eq!(made.load(Ordering::SeqCst), count, "{end:?}");
+            assert!(!running.making.load(Ordering::SeqCst), "{end:?}");
+        }
+    }
 
     /// A format is made once, whether it is asked for before or after its turn, and one whose making panics gives
     /// nothing and leaves the others.
@@ -227,14 +342,27 @@ mod tests {
         }
     }
 
-    /// The notes of a drag's formats show after a drop, and not after a canceled drag.
+    /// The notes of a drag's formats show after a drop, once the last format is made, and not after a canceled drag or
+    /// over a message set since the drop.
     #[test]
     fn the_notes_of_a_dropped_drag_show_in_the_status_bar() {
-        for (how, shown) in [(DragEnd::Dropped, true), (DragEnd::Canceled, false)] {
-            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            let notes = Arc::new(Mutex::new(CopyNotes::with(vec!["an image is missing".into()])));
-            app.canvas.drag_out.running = Some(Running { end: Arc::new(Mutex::new(Some(how))), notes });
+        for (how, later, shown) in [(DragEnd::Dropped, false, true), (DragEnd::Dropped, true, false), (DragEnd::Canceled, false, false)] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            let (notes, making) = (Arc::new(Mutex::new(CopyNotes::default())), Arc::new(AtomicBool::new(true)));
+            let running = Running { making: Arc::clone(&making), notes: Arc::clone(&notes), ..Running::default() };
+            let end = Arc::clone(&running.end);
+            app.canvas.drag_out.running = Some(running);
+            finish(&mut app);
+            *end.lock().unwrap() = Some(how);
+            // Another part of the app can set the status before the canvas sees the end.
+            if later {
+                app.status("Saved");
+            }
             let before = app.ui.status.clone();
+            finish(&mut app);
+            assert_eq!(app.ui.status, before, "{how:?}: the worker is still making formats");
+            *notes.lock().unwrap() = CopyNotes::with(vec!["an image is missing".into()]);
+            making.store(false, Ordering::SeqCst);
             finish(&mut app);
             let expected = if shown { copied_with_notes(false, 1, "an image is missing") } else { before };
             assert_eq!(app.ui.status, expected, "{how:?}");

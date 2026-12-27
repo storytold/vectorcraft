@@ -55,7 +55,8 @@ pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Opens a file in a fixed app; `Ok(false)` when that app isn't installed.
 pub type OpenInFn = Box<dyn FnMut(&str) -> Result<bool, String>>;
 
-/// Hands a drag to the system, which takes it to another app from the window of the viewport the press was in.
+/// Hands a drag to the system, which takes it to another app from the window of the viewport the press was in. After
+/// `Ok`, the drag's end callback runs once, for a drop and for a cancel; until then no other drag leaves the app.
 pub type DragOutFn = Box<dyn FnMut(&egui::Context, egui::ViewportId, DragOut) -> Result<(), DragError>>;
 
 /// Platform services injected by the host app (desktop or web). File dialogs, URLs and the screen
