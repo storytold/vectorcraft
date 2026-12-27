@@ -2138,7 +2138,7 @@ impl Renderer {
         }
         let images = self.warp_images(pieces);
         let edge_over = images.as_ref().and_then(|i| self.warp_edges(f, i));
-        let outline = |image: usize| images.as_ref().and_then(|i| i.outlines.get(image));
+        let outline = |image: usize| images.as_ref().and_then(|i| Some((i.outlines.get(image)?, i.shape(image)?)));
         // Each piece's image and the sides it stops at, in the order of the pieces.
         let mut places = images.iter().flat_map(|i| &i.image_of).zip(edge_over.iter().flat_map(|e| e.iter()));
         // The pieces of one mesh-warped image that follow each other, as they are drawn.
@@ -2195,8 +2195,9 @@ impl Renderer {
     /// knockout group, as one element. In a layer of their own they knock each other out and fill
     /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
     /// the image show, then clips the layer. It keeps them out of the other images of the group and
-    /// gives the image's outer edge its coverage once however many pieces meet there.
-    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<&BezPath>, mut pieces: Vec<Arc<Node>>) {
+    /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
+    /// the area that they knock out, which reaches past an image that covers less than its pieces.
+    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
         pieces.retain(|c| !self.skipped(f, c));
         if pieces.is_empty() || f.patch_rejected() {
             return;
@@ -2209,7 +2210,8 @@ impl Renderer {
         let layer = |ctx: &mut RenderContext, compose: Compose| {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));
-            ctx.push_layer(outline, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+            let area = outline.map(|(shown, shape)| if compose == Compose::DestOut { shape } else { shown });
+            ctx.push_layer(area, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
         };
         layer(ctx, Compose::DestOut);
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));

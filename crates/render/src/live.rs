@@ -67,6 +67,9 @@ pub(crate) struct WarpImages {
     pub(crate) image_of: Vec<Option<usize>>,
     /// The area that the pieces of each image show together ([`crate::effects::warp_pieces_outline`]).
     pub(crate) outlines: Vec<BezPath>,
+    /// The area that the pieces of each image knock out together, their whole triangles, where that is
+    /// more than they show: the frame of the image cuts one of them.
+    shapes: Vec<Option<BezPath>>,
 }
 
 impl WarpImages {
@@ -78,13 +81,26 @@ impl WarpImages {
                 image.push(c);
             }
         }
-        let outlines =
-            images.into_iter().map(|image| crate::effects::warp_pieces_outline(image.into_iter().map(|c| (&**c, fills_triangle(c))))).collect();
-        Self { pieces, image_of, outlines }
+        let (outlines, shapes) = images
+            .into_iter()
+            .map(|image| {
+                let shown: Vec<(&Node, bool)> = image.into_iter().map(|c| (&**c, fills_triangle(c))).collect();
+                let cut = shown.iter().any(|(_, whole)| !whole);
+                let shape = cut.then(|| crate::effects::warp_pieces_outline(shown.iter().map(|(c, _)| (*c, true))));
+                (crate::effects::warp_pieces_outline(shown), shape)
+            })
+            .unzip();
+        Self { pieces, image_of, outlines, shapes }
+    }
+
+    /// The area that the pieces of image `image` knock out together.
+    pub(crate) fn shape(&self, image: usize) -> Option<&BezPath> {
+        self.shapes.get(image)?.as_ref().or_else(|| self.outlines.get(image))
     }
 
     fn bytes(&self) -> usize {
-        self.outlines.iter().map(lru::path_bytes).sum::<usize>() + self.pieces.iter().map(|c| lru::node_bytes(c)).sum::<usize>()
+        self.outlines.iter().chain(self.shapes.iter().flatten()).map(lru::path_bytes).sum::<usize>()
+            + self.pieces.iter().map(|c| lru::node_bytes(c)).sum::<usize>()
     }
 }
 
@@ -146,7 +162,7 @@ pub struct JoinedPieces {
 /// to a line stays with the pieces around it, unless other art was added to it, which the outline
 /// would cut. A hidden piece is no part of the outline.
 pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
-    let WarpImages { pieces: shown, image_of, outlines } = WarpImages::new(pieces.iter().filter(|c| c.visible).cloned().collect());
+    let WarpImages { pieces: shown, image_of, outlines, .. } = WarpImages::new(pieces.iter().filter(|c| c.visible).cloned().collect());
     let within = crate::effects::warp_pieces_edge_over(&shown, &image_of, reach);
     let mut whole = vec![true; outlines.len()];
     let mut before = None;
