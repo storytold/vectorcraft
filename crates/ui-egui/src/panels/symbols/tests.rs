@@ -6,6 +6,10 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::dialogs::{symbol_delete, symbol_options};
 use crate::tests::panel_harness::Panel;
+use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+use vectorcraft_doc::Node;
+use vectorcraft_ui_dialogs::panels::symbols::testing::{render_art, render_thumb, thumb_px};
+use vectorcraft_ui_dialogs::panels::symbols::{SymbolPictures, SymbolThumb};
 
 include!("../../tests/support/panels/symbols/tests.rs");
 

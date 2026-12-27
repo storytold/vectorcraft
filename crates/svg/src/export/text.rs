@@ -222,6 +222,10 @@ impl Writer<'_> {
         if retained_boundaries {
             self.warn("type with retained PDF glyph boundaries is exported as outlines");
         }
+        let unwritable_hyphen = lay.glyphs.iter().enumerate().any(|(i, g)| lay.marker_text(i).is_none() && lacks_printable_hyphen(g));
+        if unwritable_hyphen {
+            self.warn("type with a hyphen without a printable character is exported as outlines");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
@@ -229,7 +233,8 @@ impl Writer<'_> {
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
             || contour_text
             || unwritable
-            || retained_boundaries;
+            || retained_boundaries
+            || unwritable_hyphen;
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -451,7 +456,7 @@ impl Writer<'_> {
         } else {
             String::new()
         };
-        let saved = (self.xf, self.decimals);
+        let saved = (self.xf, self.outer_xf, self.decimals);
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf).filter(|_| t.runs.iter().any(|r| r.style.has_stroke()));
         let matrix = scale.map(|_| super::paint::exact_matrix(xf));
@@ -465,7 +470,7 @@ impl Writer<'_> {
                 if let Some((image, to_text)) = g.placed_image() {
                     let image_xf = xf * to_text;
                     let m = if scale.is_some() { super::paint::exact_matrix(image_xf) } else { self.matrix(image_xf) };
-                    let href = self.blob_href(&image.blob);
+                    let href = self.made_href(&image.blob);
                     let ImageTag { name, size, aspect, href } = self.image_tag(href, &image.width.to_string(), &image.height.to_string());
                     self.line(&format!("<{name}{size} transform=\"{m}\"{aspect} xlink:href=\"{href}\"/>"));
                 }
@@ -487,12 +492,12 @@ impl Writer<'_> {
             }
             self.glyphs_path(bp, appearance, lay.bounds, scale);
             if matrix.is_some() {
-                (self.xf, self.decimals) = (xf, saved.1);
+                (self.xf, self.outer_xf, self.decimals) = (xf, saved.1, saved.2);
                 self.depth -= 1;
                 self.line("</g>");
             }
         }
-        (self.xf, self.decimals) = saved;
+        (self.xf, self.outer_xf, self.decimals) = saved;
         self.depth -= 1;
         self.line("</g>");
     }
@@ -679,6 +684,8 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         // The base paint belongs to a written segment, not an inline placeholder or empty run.
         let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
+        let outer_xf = self.outer_xf;
+        self.outer_xf = outer_xf * self.xf * t.xf;
         let mut base_props = self.char_props(&first.style, space, None);
         // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
         // when the base style comes from a decorated run after an empty run or inline graphic.
@@ -703,6 +710,7 @@ impl Writer<'_> {
                 None => self.text_line(&mut s, drawn, &line.segs, start, &base, true),
             }
         }
+        self.outer_xf = outer_xf;
         s.push_str("</text>");
         self.line(&s);
         self.aligned_char_strokes(t, lay);
@@ -792,7 +800,7 @@ impl Writer<'_> {
             }
         }
         // The glyphs stay in text space; the text's transform joins the document's meanwhile.
-        let saved = (self.xf, self.decimals);
+        let saved = (self.xf, self.outer_xf, self.decimals);
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf);
         if scale.is_some() {
@@ -811,13 +819,14 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
-        (self.xf, self.decimals) = saved;
+        (self.xf, self.outer_xf, self.decimals) = saved;
     }
 
     /// Length-changing transforms go on the group so all paints are defined in text space.
     fn glyph_space(&mut self, xf: Affine, scale: Option<StrokeScale>) {
         self.xf = if scale.is_some() { Affine::IDENTITY } else { xf };
         if let Some(scale) = scale {
+            self.outer_xf *= xf;
             self.decimals = self.decimals.saturating_add(scale.extra_decimals);
         }
     }
@@ -975,7 +984,9 @@ impl Writer<'_> {
                 chars.insert(c);
                 continue;
             }
-            let src = lay.marker_text(i).unwrap_or_else(|| if g.len == 0 { "-" } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
+            let src = lay
+                .marker_text(i)
+                .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
             for c in src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').map(|c| st.digits.map(c)) {
                 if st.all_caps {
                     chars.extend(c.to_uppercase());
@@ -1165,8 +1176,21 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
     !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
 }
 
-/// The characters `text` is drawn as in style `st`: the style's Digits, capitals for All Caps, and no
-/// soft hyphens.
+/// The printable character mapped to the hyphen glyph in its face, or none when it needs outlines.
+fn drawn_hyphen(g: &vectorcraft_text::PositionedGlyph) -> Option<&'static str> {
+    let face = FontDb::global().face_by_id(g.font_id)?;
+    [("-", '-'), ("\u{2010}", '\u{2010}')].into_iter().find(|(_, c)| g.gid != 0 && face.glyph_for(*c) == g.gid).map(|(text, _)| text)
+}
+
+/// Whether `g`, a glyph of no list marker, is a hyphen the layout added whose face maps neither printable
+/// hyphen to it. Justified Arabic type also adds glyphs: the tatweels (U+0640) of a kashida. A face that
+/// gives its soft hyphen the tatweel's glyph doesn't tell the two apart, so that glyph counts as a hyphen.
+fn lacks_printable_hyphen(g: &vectorcraft_text::PositionedGlyph) -> bool {
+    let maps = |c| FontDb::global().face_by_id(g.font_id).is_some_and(|face| face.glyph_for(c) == g.gid);
+    g.len == 0 && g.gid != 0 && drawn_hyphen(g).is_none() && (maps('\u{ad}') || !maps('\u{640}'))
+}
+
+/// The characters `text` is drawn as: mapped digits, capitals for All Caps, and no soft hyphens.
 fn shown_text(text: &str, st: &CharStyle) -> String {
     let shown: String = text.chars().filter(|c| *c != '\u{ad}').map(|c| st.digits.map(c)).collect();
     if st.all_caps { shown.to_uppercase() } else { shown }
@@ -1465,7 +1489,7 @@ fn repeat_widen(g: &vectorcraft_text::PositionedGlyph, cluster: &str) -> f64 {
 
 /// The laid-out lines of `t` as segments: a new segment at every style change, after tabs and,
 /// on justified lines, after each word space (unless `fewer`). The text comes from the clusters
-/// the layout placed: soft hyphens draw nothing, a line broken by hyphenation ends in `-`, all
+/// the layout placed: soft hyphens draw nothing, a line broken by hyphenation ends in its drawn hyphen, all
 /// caps are upper case. Unless `fewer`, a line that is justified or composed with Mojikumi also
 /// starts a new segment at each character the layout draws elsewhere than a reader continuing
 /// the segment would ([`reader_advances`]): a Justify All line's letter gaps, the gaps between
@@ -1500,7 +1524,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         let mut cluster = None;
         // A list marker's glyphs write its characters and then a tab (glyph `i` of the layout).
         let source = |i: usize, g: &vectorcraft_text::PositionedGlyph| {
-            lay.marker_text(i).unwrap_or_else(|| if g.len == 0 { "-" } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
+            lay.marker_text(i)
+                .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
         };
         let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
         // Spaces where the line wrapped (it doesn't end its paragraph) don't belong to the line.

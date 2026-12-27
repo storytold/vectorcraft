@@ -14,6 +14,7 @@ use kurbo::Shape;
 use skrifa::MetadataProvider;
 use skrifa::charmap::Charmap;
 use skrifa::instance::Size;
+use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
 use vectorcraft_doc::{CharStyle, Digits, InlineArt, TextRun};
 
@@ -118,6 +119,12 @@ pub(crate) struct SGlyph {
     pub cursive: bool,
     /// Hyphenation language of this glyph's source run (text in no language only uses user exceptions).
     pub hyphen_language: crate::hyphen::Language,
+    /// The face and glyph of a hyphen added after this glyph when its own face maps neither `-`
+    /// nor U+2010. `None` when its face maps either character, no face provides a drawable hyphen,
+    /// or a line cannot break after this glyph with an added hyphen.
+    pub hyphen: Option<(Arc<FontFace>, u32)>,
+    /// A hyphen added after this glyph is drawn with a stroke color. Set with [`Self::hyphen`].
+    pub hyphen_stroked: bool,
 }
 
 /// Does `script` join its letters (a cursive script, whose neighbouring glyphs touch)?
@@ -270,13 +277,57 @@ impl SGlyph {
 
 pub(crate) const SOFT_HYPHEN: char = '\u{00AD}';
 
-/// A visible hyphen in the face and size of `g`, placed at the end of `g`'s cluster (zero source
-/// length) for a line broken inside a word.
+/// The nonzero glyph ID that `face` maps to `-` or U+2010, in that order.
+fn hyphen_gid(face: &FontFace) -> Option<u32> {
+    ['-', '\u{2010}'].into_iter().map(|c| face.glyph_for(c)).find(|&id| id != 0)
+}
+
+/// Does glyph `gid` of `face` draw anything, as the layout draws it: its COLR or SVG art, else its
+/// color bitmap, else its outline? `stroked` type gives art in the text's colors a stroke. Glyph 0
+/// doesn't count.
+pub(crate) fn glyph_draws(db: &FontDb, face: &FontFace, gid: u32, stroked: bool) -> bool {
+    gid != 0
+        && match db.glyph_colour(face, gid, Color::BLACK.into(), stroked.then_some(Color::BLACK)) {
+            Some(content) => content.draws(),
+            None => db.glyph_image(face, gid).is_some() || !db.outline(face, gid).elements().is_empty(),
+        }
+}
+
+/// If `face` maps neither `-` nor U+2010, find a drawable hyphen. Try its own soft hyphen first,
+/// then the glyph for `-` or U+2010 in a style-matched fallback face, a loaded one before an
+/// installed one. `stroked`: as in [`glyph_draws`].
+pub(crate) fn find_hyphen(db: &FontDb, face: &Arc<FontFace>, stroked: bool) -> Option<(Arc<FontFace>, u32)> {
+    if hyphen_gid(face).is_some() {
+        return None;
+    }
+    let draws = |face: &FontFace, gid| glyph_draws(db, face, gid, stroked);
+    let gid = face.glyph_for(SOFT_HYPHEN);
+    if draws(face, gid) {
+        return Some((Arc::clone(face), gid));
+    }
+    db.drawable_fallback(&['-', '\u{2010}'], face.id(), face.weight, face.italic, &draws)
+}
+
+/// The face and glyph of a hyphen added after `g`: its own face's mapped hyphen or its cached
+/// drawable hyphen.
+pub(crate) fn hyphen_source(g: &SGlyph) -> Option<(&Arc<FontFace>, u32)> {
+    hyphen_gid(&g.face).map(|gid| (&g.face, gid)).or_else(|| g.hyphen.as_ref().map(|(face, gid)| (face, *gid)))
+}
+
+/// A visible hyphen in the size of `g` and the face of [`hyphen_source`], placed at the end of `g`'s
+/// cluster (zero source length) for a line broken inside a word. Without a face that has a hyphen
+/// it is glyph 0 with no advance, which the layout doesn't draw.
 pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
-    let gid = ['-', '\u{2010}', SOFT_HYPHEN].into_iter().map(|c| g.face.glyph_for(c)).find(|&id| id != 0).unwrap_or(0);
     let mut h = g.clone();
-    h.gid = gid;
-    h.adv = g.face.advance(gid) * g.sx;
+    (h.gid, h.adv) = (0, 0.0);
+    if let Some((face, gid)) = hyphen_source(g) {
+        // The glyph's scale holds its face's units per em.
+        let units = g.face.upem / face.upem;
+        (h.sx, h.sy) = (g.sx * units, g.sy * units);
+        h.gid = gid;
+        h.adv = face.advance(gid) * h.sx;
+        h.face = face.clone();
+    }
     h.tracking = 0.0;
     h.spacing = 0.0;
     h.dx = 0.0;
@@ -1742,6 +1793,8 @@ fn inline_glyph(
         upright: false,
         cursive: false,
         hyphen_language: crate::hyphen::Language::None,
+        hyphen: None,
+        hyphen_stroked: false,
     }
 }
 
@@ -1783,7 +1836,7 @@ struct Shaped {
 /// another value, and each of `base` that `own` leaves out, back at the value the shaper has
 /// without it (on for the default features, off for the rest).
 fn ranged_features(base: &[Feature], own: &[Feature], range: Range<usize>, out: &mut Vec<Feature>) {
-    const ON_BY_DEFAULT: [&[u8; 4]; 7] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk"];
+    const ON_BY_DEFAULT: [&[u8; 4]; 9] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk", b"ccmp", b"locl"];
     for f in own.iter().filter(|f| !base.iter().any(|b| b.tag == f.tag && b.value == f.value)) {
         out.push(feature_over(f.tag, f.value, &range));
     }
@@ -1812,6 +1865,35 @@ pub fn is_mark(c: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
         || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+}
+
+/// Give each soft hyphen of `text`, which starts at source byte `start`, a glyph of its own in `glyphs`
+/// (glyph ID, cluster, advances and offsets, in drawing order). The shaper draws a soft hyphen as the
+/// space's glyph, but in a face without a space it takes the glyph out, and the character after it can
+/// take its cluster: lines could not end there. A soft hyphen inside a ligature stays part of it.
+fn keep_soft_hyphens(glyphs: &mut Vec<(u32, u32, i32, i32, i32, i32)>, face: &FontFace, text: &str, start: usize, rtl: bool) {
+    if !text.contains(SOFT_HYPHEN) || face.glyph_for(' ') != 0 {
+        return;
+    }
+    // From the last on, so that the character after each one has its glyph.
+    for (i, hyphen) in text.rmatch_indices(SOFT_HYPHEN) {
+        let after = i + hyphen.len();
+        let (Ok(at), Ok(next)) = (u32::try_from(start + i), u32::try_from(start + after)) else { continue };
+        let first_of = |cluster: u32| glyphs.partition_point(|g| if rtl { g.1 > cluster } else { g.1 < cluster });
+        let (place, next_place) = (first_of(at), first_of(next));
+        let taken = glyphs.get(place).is_some_and(|g| g.1 == at);
+        let next_starts = after >= text.len() || glyphs.get(next_place).is_some_and(|g| g.1 == next);
+        if taken == next_starts {
+            continue;
+        }
+        let mut moved = 0;
+        for g in glyphs.iter_mut().skip(place).take_while(|g| g.1 == at) {
+            g.1 = next;
+            moved += 1;
+        }
+        // Right to left, the character after it is drawn before it.
+        glyphs.insert(if rtl { place + moved } else { place }, (0, at, 0, 0, 0, 0));
+    }
 }
 
 /// The hyphenation language of the run at `run`, set in `st`. `last` keeps the run asked for last and
@@ -1975,7 +2057,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                     character_clusters: char_level.get(),
                     uppercase: upper,
                 };
-                craft::font_catalog::shape_run(
+                let mut glyphs = craft::font_catalog::shape_run(
                     &shaper,
                     &input,
                     |c| st.digits.map(c),
@@ -1985,7 +2067,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 .unwrap_or_default()
                 .into_iter()
                 .map(|g| (g.glyph_id, g.cluster, g.x_advance, g.y_advance, g.x_offset, g.y_offset))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+                keep_soft_hyphens(&mut glyphs, face, text_seg, range.start, direction == Direction::RightToLeft);
+                glyphs
             };
             let along = if level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
             *raw = shape(&along_features, along).into_iter().map(|(g, c, xa, _, xo, yo)| (g, c, xa, xo, yo)).collect();
@@ -2296,6 +2380,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             upright: false,
             cursive,
             hyphen_language,
+            hyphen: None,
+            hyphen_stroked: false,
         });
         // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
         // complete, along the line. In vertical type a glyph that stands upright is measured down

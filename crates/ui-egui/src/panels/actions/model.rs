@@ -2,6 +2,8 @@
 //! options, the built-in set, and the limits an action set file keeps.
 
 use std::collections::{HashMap, HashSet};
+use vectorcraft_ui_dialogs::panels::actions::model::{AUTOMATIC_ALIGN_TO, KEY, member_indices};
+pub use vectorcraft_ui_dialogs::panels::actions::model::{automatic_align_to, flat, function_key, function_key_from, members, set_name};
 
 use craft::automation::actions::{Action, ActionList, ActionStep, ActionsFile};
 use serde::{Deserialize, Deserializer};
@@ -15,35 +17,9 @@ use super::keys::FunctionKey;
 use super::recording::{put_recorded, recording_start, recording_target};
 use crate::VectorcraftApp;
 
-/// The option holding an action's function key.
-const KEY: &str = "key";
-
-/// The option holding an action's Automatic Align To choice.
-const AUTOMATIC_ALIGN_TO: &str = "automaticAlignTo";
-
-/// The name of the set at position `set` of [`ActionList::sets`].
-pub fn set_name(list: &ActionList, set: usize) -> Option<&str> {
-    list.sets().get(set).copied()
-}
-
-/// Iterate the list indexes of the actions of `set`, in list order.
-fn member_indices<'a>(list: &'a ActionList, set: &'a str) -> impl Iterator<Item = usize> + 'a {
-    list.actions().iter().enumerate().filter(move |(_, a)| a.set.as_deref() == Some(set)).map(|(i, _)| i)
-}
-
-/// The list indexes of the actions of `set`, in list order.
-pub fn members(list: &ActionList, set: &str) -> Vec<usize> {
-    member_indices(list, set).collect()
-}
-
 /// The actions of `set`, in list order.
 pub fn stored_actions(list: &ActionList, set: &str) -> Vec<Action> {
     member_indices(list, set).filter_map(|i| list.action(i)).cloned().collect()
-}
-
-/// The list index of the `action`-th action of the `set`-th set.
-pub fn flat(list: &ActionList, set: usize, action: usize) -> Option<usize> {
-    member_indices(list, set_name(list, set)?).nth(action)
 }
 
 /// The (set, action) position of the action at list index `index`: the inverse of [`flat`]. None
@@ -91,16 +67,6 @@ pub fn give_free_action_names(list: &ActionList, actions: &mut [Action]) {
     }
 }
 
-/// The function key a saved value holds; a value that is not a function key is none.
-pub fn function_key_from(value: &Value) -> Option<FunctionKey> {
-    serde_json::from_value::<FunctionKey>(value.clone()).ok().filter(|k| k.chord().is_some())
-}
-
-/// The function key that plays the action.
-pub fn function_key(action: &Action) -> Option<FunctionKey> {
-    action.options.get(KEY).and_then(function_key_from)
-}
-
 /// Gives the action a function key, or takes it away.
 pub fn set_function_key(action: &mut Action, key: Option<FunctionKey>) {
     match key.and_then(|k| serde_json::to_value(k).ok()) {
@@ -111,11 +77,6 @@ pub fn set_function_key(action: &mut Action, key: Option<FunctionKey>) {
             action.options.remove(KEY);
         }
     }
-}
-
-/// Whether Align takes its reference from the live selection when the action plays.
-pub fn automatic_align_to(action: &Action) -> bool {
-    action.options.get(AUTOMATIC_ALIGN_TO).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Turns Automatic Align To on or off; off leaves no option, as an action saved without it.

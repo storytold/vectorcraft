@@ -144,6 +144,11 @@ pub(super) struct OptionsAsked {
     pub(super) ok: HeldOk<ParamResult>,
 }
 
+/// An options dialog of `vectorcraft-ui-dialogs`, with what its OK runs taking the app itself.
+fn of_app((dialog, mut ok): (HostedParamDialog, vectorcraft_ui_dialogs::host::HeldOk<ParamResult>)) -> (HostedParamDialog, HeldOk<ParamResult>) {
+    (dialog, Box::new(move |app, result| ok(app, result)))
+}
+
 /// Copies the leaves that differ from `before` into `target`. A boolean Eyedropper branch supplies the value for
 /// each of its flags until a leaf is replaced.
 fn overlay_group_changes(target: &mut Value, before: Option<&Value>, after: &Value) {
@@ -321,6 +326,19 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
 
 /// Whether the window shows the row `key` on this platform and with `app`'s host services.
 pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
+    on_this_platform(key)
+        && match key {
+            // Only where the session keeps script grants: not without a settings folder, and not on the web.
+            script_access::KEY => app.session.script_data_dir().is_some(),
+            "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
+            // Only where a hosting page can hand files over (the web).
+            "hostSaveInPlace" => app.services.page_inbox.is_some(),
+            _ => true,
+        }
+}
+
+/// Whether the preference `key` has an effect in the app on this platform.
+pub(super) fn on_this_platform(key: &str) -> bool {
     match key {
         key if UNREAD.contains(&key) => false,
         // macOS always has the system's title bar, the web has none.
@@ -340,11 +358,6 @@ pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
         // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
         // the label's semibold face.
         "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
-        // Only where the session keeps script grants: not without a settings folder, and not on the web.
-        script_access::KEY => app.session.script_data_dir().is_some(),
-        "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
-        // Only where a hosting page can hand files over (the web).
-        "hostSaveInPlace" => app.services.page_inbox.is_some(),
         _ => true,
     }
 }
@@ -762,15 +775,11 @@ impl Live<'_> {
             "easeArcEnds" => ("easeArcEnds", Some(shapes::options_dialog(self.app, &ctx, "arc"))),
             "keepEllipseAnchorsLive" => ("keepEllipseAnchorsLive", Some(shapes::options_dialog(self.app, &ctx, "ellipse"))),
             "paintbrushClickDrawsDot" => ("paintbrushClickDrawsDot", Some(freehand::dialog(self.app, &ctx, "paintbrush"))),
-            "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
-            "openPathfinderOptions" => {
-                let (dialog, mut ok) = pathfinder_options::dialog(self.app, &ctx);
-                let ok: HeldOk<ParamResult> = Box::new(move |app, result| ok(app, result));
-                ("pathfinder", Some((dialog, ok)))
-            }
-            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
-            "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
-            "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
+            "openEyedropperOptions" => ("eyedropper", Some(of_app(eyedropper::dialog(self.app, &ctx)))),
+            "openPathfinderOptions" => ("pathfinder", Some(of_app(pathfinder_options::dialog(self.app, &ctx)))),
+            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx).map(of_app)),
+            "openPixelSnapOptions" => ("pixelSnap", Some(of_app(pixel_snap_options::dialog(self.app, &ctx)))),
+            "openGlyphSnapOptions" => ("glyphSnap", Some(of_app(glyph_snap_options::dialog(self.app, &ctx)))),
             _ => return,
         };
         if let Some((dialog, ok)) = opened {

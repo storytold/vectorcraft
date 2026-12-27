@@ -8,8 +8,8 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use vectorcraft_font::{
-    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, metadata as font_metadata,
-    opentype as font_opentype, spacing as font_spacing,
+    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, kerning as font_kerning,
+    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing,
 };
 
 pub mod cmd;
@@ -21,10 +21,11 @@ pub mod font_collection;
 pub mod font_export;
 mod font_gradients;
 mod font_import;
-pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+pub use font_import::{FontGlyph, FontNames, FontOutlineBrowse, FontOutlineCoverage, FontOutlineScan};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
 pub mod font_letters;
+pub mod font_metric_guides;
 pub mod font_sample;
 pub mod font_specimen;
 pub mod inspect;
@@ -245,6 +246,9 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// This session, as the one that sets a preference the whole process shares: a failed batch takes back
+    /// only what its own session set ([`cmd::prefscmds::SavedPrefs`]).
+    setter: vectorcraft_doc::process_setting::Setter,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
@@ -515,8 +519,8 @@ pub struct Session {
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
-    /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
-    /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
+    /// The matches a [`cmd::RetypeSearch`] made and the installed fonts it found, until the next
+    /// `type.retype`, `type.retypeFonts` or `type.retypeScan` takes them ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
     /// Whether a click or drag of the place cursor asks the frontend to place its file
     /// ([`UiRequest::Place`]) instead of running `file.place`: the desktop app sets it to read the

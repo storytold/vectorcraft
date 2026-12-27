@@ -864,12 +864,12 @@ impl<'a> Walk<'a> {
             }
         };
         let brush = match &n.kind {
-            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(&self.symbols, n),
             // The room the renderer leaves for the brush art in a symbol.
             NodeKind::SymbolInstance { symbol, xf } => {
-                self.symbols.instance_brush_room(n, symbol, *xf, Default::default).max(vectorcraft_brush::reach(n))
+                vectorcraft_brush::instance_reach(&self.symbols, n, symbol, *xf, Default::default()).max(vectorcraft_brush::reach(&self.symbols, n))
             }
-            _ => vectorcraft_brush::reach_within(n),
+            _ => vectorcraft_brush::reach_within(&self.symbols, n),
         };
         let b = b.inflate(brush, brush);
         let past = if own { self.effects_reach(n, b, true) } else { 0.0 };

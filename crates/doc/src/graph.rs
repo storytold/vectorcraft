@@ -1,5 +1,7 @@
 //! Graphs (Illustrator's graph tools): a group whose art is generated from a [`GraphSpec`].
 
+pub mod scale;
+
 use std::collections::HashSet;
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -116,6 +118,18 @@ impl GraphDesign {
         Some(n.trim().to_string()).filter(|n| !n.is_empty())
     }
 
+    /// The start of the numbered variants of the design name `name` (`Coin` of `Coin 2`): `name`, cut so that a
+    /// variant is no longer than [`Self::MAX_NAME`].
+    pub fn numbered_stem(name: &str) -> &str {
+        // A space and the number. Two documents hold at most twice as many designs as one can.
+        const NUMBER: usize = 5;
+        if name.chars().count() + NUMBER <= Self::MAX_NAME {
+            return name;
+        }
+        let end = name.char_indices().nth(Self::MAX_NAME - NUMBER).map_or(name.len(), |(at, _)| at);
+        name[..end].trim_end()
+    }
+
     /// `art` as plain design art: a graph inside it becomes the plain group it draws as, so a marker never holds a
     /// graph of its own (that its commands would then edit).
     pub fn plain_art(art: &crate::Node) -> crate::Node {
@@ -125,6 +139,7 @@ impl GraphDesign {
             e.graph = None;
             e.series_index = None;
             e.graph_design_art = false;
+            e.filled_line = None;
         }
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
@@ -154,8 +169,13 @@ impl crate::Document {
     /// Whether a graph regenerates this object's appearance from a design.
     /// A path directly in a series group is a mark whose own paint can be edited.
     pub fn is_graph_design_art(&self, id: crate::NodeId) -> bool {
+        self.is_graph_design_art_with(id, |n| self.is_graph_series_group(n))
+    }
+
+    /// Whether `id` belongs to a generated design, with `is_series_group` available to reuse group checks in a batch.
+    pub fn is_graph_design_art_with(&self, id: crate::NodeId, mut is_series_group: impl FnMut(&crate::Node) -> bool) -> bool {
         let Some(chain) = self.ancestry(id) else { return false };
-        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(|n| self.is_graph_series_group(n))) else { return false };
+        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(&mut is_series_group)) else { return false };
         match chain.len() - at {
             1 => false,
             2 => self.node(id).is_some_and(|n| !matches!(n.kind, crate::NodeKind::Path { .. })),
@@ -233,6 +253,13 @@ pub struct LabelStyles {
     /// The object rows the rings of a radar graph keep, as [`Self::axis_rows`]. `None`: the default 0.25 pt gray stroke.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ring_rows: Option<LabelRows>,
+    /// The fold angle, in degrees from -180 to 180, of the axis lines and tick marks. `None`: each folds at its role's
+    /// angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_fold_angle: Option<f64>,
+    /// The fold angle of the rings of a radar graph, as [`Self::axis_fold_angle`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_fold_angle: Option<f64>,
 }
 
 impl LabelStyles {
@@ -552,6 +579,22 @@ pub struct SeriesPaint {
     /// the graph's type back to one with lines leaves the line empty.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_line: bool,
+    /// The fill of the series' Filled Lines bands while [`Self::stroke`] is the stroke of its markers and legend swatch
+    /// alone and [`Self::fill`] is absent. Absent: the bands take [`Self::fill`], else [`Self::stroke`]. Graph labels and
+    /// lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_fill: Option<vectorcraft_color::Paint>,
+    /// A gradient in [`Self::band_fill`] is placed relative to the unit box, as [`Self::fill_unit_box`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub band_unit_box: bool,
+    /// Whether the outline of the series' Filled Lines bands overprints. Absent: the outline takes
+    /// [`Self::stroke_overprint`], like the markers and legend swatch. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_overprint: Option<bool>,
+    /// The fold angle, in degrees from -180 to 180, of each path directly in the series group, taken from the angle set on
+    /// one of them. Absent: each folds at its role's angle. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_angle: Option<f64>,
 }
 
 /// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity, blend mode
@@ -791,6 +834,27 @@ impl GraphSpec {
     /// The number of series drawn from the rows, bounded by the supported graph size.
     pub fn series_count(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
+    }
+
+    /// The names of the designs that the series name for their markers and their columns.
+    pub fn design_names(&self) -> impl Iterator<Item = &str> {
+        let columns = self.series_columns.iter().flatten().map(|c| c.design.as_str());
+        self.series_markers.iter().flatten().map(String::as_str).chain(columns)
+    }
+
+    /// Visit the name of each design that a series names for its markers or its columns, to change it. `None` gives
+    /// the series its default marks.
+    pub fn map_designs(&mut self, mut f: impl FnMut(&mut Option<String>)) {
+        self.series_markers.iter_mut().filter(|marker| marker.is_some()).for_each(&mut f);
+        for series in &mut self.series_columns {
+            let Some(column) = series else { continue };
+            let mut design = Some(std::mem::take(&mut column.design));
+            f(&mut design);
+            match design {
+                Some(design) => column.design = design,
+                None => *series = None,
+            }
+        }
     }
 
     /// How wide Draw Filled Lines draws a line, in points: [`Self::line_width`], else [`DEFAULT_FILLED_LINE_WIDTH`]. A

@@ -1,0 +1,5 @@
+# Expand and Outline Stroke keep the image of what they change
+
+Object > Path > Outline Stroke, and Object > Expand of a stroke, a gradient fill or a pattern fill, now keep the size, the place and the room of the image that a Rasterize effect makes of that stroke or fill, or of the whole object, when Transform effects listed after the Rasterize move, scale, turn or copy it. An outlined stroke that is one path keeps those Transform effects live. The canvas does not place the image of a group, so other art, such as an expanded fill, is transformed itself, once for each copy, and its Rasterize effect gets a resolution of its own when the art is scaled. The image of such a group stays upright under a turn, and takes the mean scale of a Transform effect with two different scales. A fill whose copies would pass the limit on objects, or whose image would need more room than 1000 pt or a resolution outside 1 to 2400 ppi, stays as it is, and Outline Stroke gives an error for such a stroke.
+
+The white background that an object's Rasterize effect gives also stays opaque around a single expanded fill with opacity.
