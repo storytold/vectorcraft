@@ -223,7 +223,7 @@ fn a_shared_file_is_held_once_while_it_opens() {
     use vectorcraft_color::cms;
     let mut png = std::io::Cursor::new(vec![]);
     image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let png = Arc::new(png.into_inner());
+    let png = share_file(png.into_inner());
     let holds = |read: &ReadFile, file: &Arc<Vec<u8>>| read.document().images.values().any(|blob| Arc::ptr_eq(&blob.bytes, file));
     let shared = read_shared_for_open("art.png", &png, None, &json!({}), false, false, false).unwrap();
     assert!(holds(&shared, &png), "the image has the file's own buffer");
@@ -234,14 +234,46 @@ fn a_shared_file_is_held_once_while_it_opens() {
     assert_eq!(borrowed.document().images.keys().collect::<Vec<_>>(), shared.document().images.keys().collect::<Vec<_>>());
 
     // Its inks become RGB, so the image has other bytes, and the read keeps the file to decode it again.
-    let inks = Arc::new(inks_tiff(true, None));
-    let read = cms::with_active(cmyk_settings(cms::GENERIC_CMYK, true), || {
-        read_shared_for_open("inks.tif", &inks, None, &json!({}), false, false, false).unwrap()
-    });
+    let inks = share_file(inks_tiff(true, None));
+    let read_inks = |file: &Arc<Vec<u8>>| {
+        cms::with_active(cmyk_settings(cms::GENERIC_CMYK, true), || {
+            read_shared_for_open("inks.tif", file, None, &json!({}), false, false, false).unwrap()
+        })
+    };
+    let read = read_inks(&inks);
     assert!(!holds(&read, &inks), "CONTROL: the image was written again");
     assert_eq!(Arc::strong_count(&inks), 2, "the read keeps the file itself");
     drop(read);
     assert_eq!(Arc::strong_count(&inks), 1);
+
+    // A buffer with much spare room is let go: the read keeps a copy of the file.
+    let mut roomy = Vec::with_capacity(inks.len() * 2);
+    roomy.extend_from_slice(&inks);
+    let roomy = Arc::new(roomy);
+    let read = read_inks(&roomy);
+    assert_eq!(Arc::strong_count(&roomy), 1, "the read keeps no roomy buffer");
+    drop(read);
+}
+
+/// An image opened from a shared buffer with much spare room, as a document or as a template, keeps
+/// the file's bytes in a buffer cut to size.
+#[test]
+fn an_opened_image_does_not_keep_the_spare_room_of_a_shared_buffer() {
+    use std::sync::Arc;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(6, 2, image::Rgb([10, 120, 220])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let mut roomy = Vec::with_capacity(png.len() * 2);
+    roomy.extend_from_slice(&png);
+    let roomy = Arc::new(roomy);
+    let opened = read_shared_for_open("roomy.png", &roomy, None, &json!({}), false, false, false).unwrap();
+    let template = read_shared_for_template("roomy.png", &roomy, None, &TemplatePrefs::default()).unwrap();
+    for (read, how) in [(&opened, "opened"), (&template, "template")] {
+        let image = &read.document().images.values().next().unwrap().bytes;
+        assert_eq!(**image, png, "{how}");
+        assert_eq!(image.capacity(), image.len(), "{how}");
+    }
+    assert_eq!(Arc::strong_count(&roomy), 1);
 }
 
 /// An image placed from a file read already, embedded or linked, has the buffer the place was given,

@@ -1419,6 +1419,11 @@ fn has_excess_capacity(bytes: &Vec<u8>) -> bool {
     bytes.capacity() - bytes.len() > bytes.len() / 8
 }
 
+/// The error of a file `name` that there isn't the memory to hold a copy of.
+pub(super) fn no_memory_for(name: &str) -> EngineError {
+    err(format!("can't open `{}`: there isn't enough memory for the file", file_name(name)))
+}
+
 /// The file `bytes`, to share with what reads it ([`read_shared_for_open`]). Spare room of more than
 /// an eighth of the file at the end of its buffer is given back first: a document that keeps the
 /// buffer would keep that too.
@@ -1499,11 +1504,28 @@ impl<'a> FileBytes<'a> {
         }
     }
 
-    /// The file, for what holds all of it. `None` when there isn't the memory for a copy of it.
+    /// The file to read so that what holds it doesn't hold much spare room: a shared buffer with more
+    /// than [`Self::to_shared`] allows is copied into `compact`, once for the whole read. Any other
+    /// file is given back as it is. An error when there isn't the memory for the copy.
+    fn compacted<'b>(self, name: &str, compact: &'b mut Option<Arc<Vec<u8>>>) -> Result<FileBytes<'b>>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Shared(bytes) if has_excess_capacity(bytes) => {
+                let copy = self.kept().ok_or_else(|| no_memory_for(name))?;
+                Ok(FileBytes::Shared(compact.insert(copy)))
+            }
+            file => Ok(file),
+        }
+    }
+
+    /// The file, for what holds all of it, as [`Self::to_shared`] gives it. `None` when there isn't the
+    /// memory for a copy of it.
     pub(super) fn kept(self) -> Option<Arc<Vec<u8>>> {
         match self {
-            Self::Borrowed(bytes) => kept_bytes(bytes).map(Arc::new),
-            Self::Shared(bytes) => Some(Arc::clone(bytes)),
+            Self::Shared(bytes) if !has_excess_capacity(bytes) => Some(Arc::clone(bytes)),
+            file => kept_bytes(file.bytes()).map(Arc::new),
         }
     }
 }
@@ -2528,7 +2550,9 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 
 /// [`read_for_open`], or with `ask` [`read_for_open_asking`], of a file the caller shares: a PDF's
 /// reader, an image that keeps its file's bytes and a read that may decode the file again hold
-/// `bytes` itself instead of a copy of the whole file each.
+/// `bytes` itself instead of a copy of the whole file each. When `bytes` has spare room of more than
+/// an eighth of the file, they hold one copy cut to size; [`share_file`] gives a buffer that is
+/// never copied.
 pub fn read_shared_for_open(
     name: &str,
     bytes: &Arc<Vec<u8>>,
@@ -2651,6 +2675,10 @@ pub fn read_file_for_open(
     // The color mode `p` asks for converts the colors after the policies did, through the profiles
     // the document keeps.
     let color_mode = opts.color_mode;
+    // Cut to size for the built-in readers. Linked pages check the file's size before they keep it
+    // ([`FileBytes::kept`] cuts it to size), and a plug-in doesn't hold it.
+    let mut compact = None;
+    let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
         waiting().run(|| linked_pages(name, input, path.as_deref(), &opts))?
@@ -2660,6 +2688,7 @@ pub fn read_file_for_open(
             Some(plugin) => waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?,
             None => {
                 let kept = LoadOptions { color_mode: None, ..opts.clone() };
+                input = input.compacted(name, &mut compact)?;
                 text_or_load(name, input, p, &kept, &vectorcraft_color::cms::working())?
             }
         }
@@ -2755,6 +2784,8 @@ fn read_file_for_template(name: &str, input: FileBytes<'_>, path: Option<&str>, 
     let TemplatePrefs { standard_svg_sizing, update_links, low_res_proxy_eps, load_document_fonts } = *prefs;
     let svg_sizing = if standard_svg_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy };
     let opts = LoadOptions { svg_sizing, load_document_fonts, ..Default::default() };
+    let mut compact = None;
+    let input = input.compacted(name, &mut compact)?;
     let loaded = load_to_open(name, input, &opts)?;
     if loaded.preview_only {
         return Err(err(

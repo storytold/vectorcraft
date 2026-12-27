@@ -131,6 +131,36 @@ fn a_placed_file_keeps_the_buffer_it_was_given_only_when_linked() {
     assert_eq!(kept.capacity(), kept.len());
 }
 
+/// The linked pages of a PDF opened with `linkPages` all have the shared buffer it was read from, or
+/// one copy cut to size of a buffer with much spare room.
+#[test]
+fn linked_pages_keep_one_buffer_without_much_spare_room() {
+    use std::sync::Arc;
+    let open = |file: &Arc<Vec<u8>>| {
+        let params = json!({"linkPages": true});
+        let read = read_shared_for_open("linked-buffer.pdf", file, Some("linked-buffer.pdf".into()), &params, false, false, false).unwrap();
+        read.document().images.values().map(|blob| Arc::clone(&blob.bytes)).collect::<Vec<_>>()
+    };
+    // Each file has contents of its own: a page read before keeps the buffer of that read.
+    let two_pages =
+        |width: f64| pdf(&[PdfPage::new(width, 41.0, "1 0 0 rg 5 5 20 20 re f"), PdfPage::new(width, 43.0, "0 0 1 rg 5 5 20 20 re f")], None);
+    let file = share_file(two_pages(81.0));
+    let kept = open(&file);
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|bytes| Arc::ptr_eq(bytes, &file)), "the pages have the file's own buffer");
+
+    let file = two_pages(83.0);
+    let mut roomy = Vec::with_capacity(file.len() * 2);
+    roomy.extend_from_slice(&file);
+    let roomy = Arc::new(roomy);
+    let kept = open(&roomy);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(*kept[0], file);
+    assert_eq!(kept[0].capacity(), kept[0].len());
+    assert!(kept.iter().all(|bytes| Arc::ptr_eq(bytes, &kept[0])), "one copy for every page");
+    assert_eq!(Arc::strong_count(&roomy), 1);
+}
+
 /// A canceled read of the editing data of a `.ai` saved without PDF compatibility is a cancel, not
 /// editing data that can't be read.
 #[test]

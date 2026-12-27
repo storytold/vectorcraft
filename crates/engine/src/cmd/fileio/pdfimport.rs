@@ -407,7 +407,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
     // The file is read once: every page is read from it, and every page's object keeps the same one
     // copy of it.
     vectorcraft_doc::cancel::check()?;
-    let shared = input.kept().ok_or_else(|| err(format!("can't open `{file}`: there isn't enough memory for the file")))?;
+    let shared = input.kept().ok_or_else(|| super::load::no_memory_for(name))?;
     let opened = vectorcraft_pdf::open_shared_pdf(&shared, None);
     vectorcraft_doc::cancel::check()?;
     let opened = opened.map_err(import_error)?;
