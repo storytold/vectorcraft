@@ -17,7 +17,7 @@ use vectorcraft_doc::{
 };
 
 use super::add;
-use crate::export::{GRADIENTS_KNOCK_OUT, PDFA_KNOCKS_OUT};
+use crate::export::{GRADIENTS_KNOCK_OUT, PDFA_KNOCKS_OUT, TILES_KNOCK_OUT};
 use crate::{ExportReport, Overprint, PdfOptions, Standard, export_with_report, import};
 
 const CYAN: Color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
@@ -430,7 +430,9 @@ fn a_spot_gradient_overprints_across_a_stroke_and_warns_along_one_or_in_a_transl
         let r = export_with_report(&d, &options()).unwrap();
         let pdf = text(&r);
         assert!(pdf.contains("/Stroke#20Ink"), "{case}: {pdf}");
-        assert_eq!(pdf.contains("/ColorSpace/DeviceCMYK"), mode == StrokeGradientMode::Along, "{case}: {pdf}");
+        // The process inks beside a spot ink name their own color space in the attributes of a DeviceN one.
+        let shadings = pdf.replace("/Process<</ColorSpace/DeviceCMYK", "");
+        assert_eq!(shadings.contains("/ColorSpace/DeviceCMYK"), mode == StrokeGradientMode::Along, "{case}: {pdf}");
         assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), warnings, "{case}: {:?}", r.warnings);
     }
 }
@@ -910,7 +912,7 @@ fn gradients_over_other_brush_art_or_inline_tiles_knock_out() {
         if let Some(fill) = top.appearance.fill_mut() {
             fill.overprint = overprint;
         }
-        let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(CYAN))), Arc::new(top)];
+        let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(CYAN))), Arc::new(top.clone())];
 
         let mut brushed = magenta(ColorMode::Cmyk);
         let group = Node::new(NodeId(0), NodeKind::Group { children: art.clone(), clip: false });
@@ -933,7 +935,10 @@ fn gradients_over_other_brush_art_or_inline_tiles_knock_out() {
             assert!(pdf.contains("/ShadingType"), "{case}, {place}: {pdf}");
             assert_eq!(pdf.contains("/ColorSpace/DeviceCMYK"), covers, "{case}, {place}: {pdf}");
             assert_eq!(pdf.contains("[/DeviceN[/Magenta]/DeviceCMYK"), !covers, "{case}, {place}: {pdf}");
-            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), usize::from(covers), "{case}, {place}: {:?}", r.warnings);
+            // The fill of tiles that hold a mesh knocks out whole.
+            let whole = place == "tiles" && matches!(top.kind, NodeKind::Mesh(_));
+            let warnings = [GRADIENTS_KNOCK_OUT, TILES_KNOCK_OUT].map(|w| count(&r, w));
+            assert_eq!(warnings, [usize::from(covers && !whole), usize::from(whole)], "{case}, {place}: {:?}", r.warnings);
         }
     }
 }
