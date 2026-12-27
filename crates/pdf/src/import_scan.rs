@@ -38,7 +38,8 @@ const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
 /// The most content operators walked per page (a guard against forms drawn within each other
 /// many times over): the art past it can't be told apart by group. A drawing of a million paths
 /// takes a few million; the walk reads about 15 million a second, twice as fast as the
-/// interpreter draws them.
+/// interpreter draws them. A page with more content than this many bytes raises it for that
+/// content ([`page_ops_limit`]).
 const MAX_OPS: usize = 64_000_000;
 /// The most bytes of form XObject content walked per page, a form drawn again counted again:
 /// [`MAX_OPS`] guards content that is mostly operators, this content that isn't (a form of long
@@ -454,9 +455,10 @@ pub(crate) struct Scan<'p> {
     pub undrawn: HashSet<usize>,
     /// The groups of [`Self::tags`] on hidden layers, whether their art is drawn or not.
     pub hidden: HashSet<usize>,
-    /// Content was incomplete or a scan limit was reached. No document may be returned from
-    /// this scan, since its routing no longer describes every object the interpreter draws.
-    pub cut: bool,
+    /// Content was incomplete or a scan limit was reached (the first reason found). No document
+    /// may be returned from this scan, since its routing no longer describes every object the
+    /// interpreter draws.
+    pub cut: Option<Cut>,
     /// Each fill and each stroke of a path the interpreter draws (a fill-and-stroke operator is
     /// a fill, then a stroke; `sh` is a fill): whether it overprints.
     pub paints: Vec<bool>,
@@ -1045,6 +1047,83 @@ pub(crate) fn tag_key(tag: &[u8]) -> u64 {
     tag.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Why the walk of a page stopped before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cut {
+    /// The content ends inside an instruction, can't be decoded, or passes a limit of the reader
+    /// that it doesn't report apart from damage.
+    Incomplete,
+    /// More operators on the page, its forms included, than this limit ([`page_ops_limit`]).
+    Operators(usize),
+    /// More operators in the forms alone than this limit ([`MAX_OPS`]), a form drawn again
+    /// counted again.
+    FormOperators(usize),
+    /// [`MAX_TAGS`] marked-content sequences.
+    Tags,
+    /// One instruction or comment fills a window of this many bytes ([`MAX_WINDOW`]).
+    Instruction(usize),
+    /// No memory for the next window of content.
+    Memory,
+    /// Forms drawn within each other past [`MAX_DEPTH`].
+    FormDepth,
+    /// More form content than [`MAX_FORM_CONTENT`], a form drawn again counted again.
+    FormContent,
+    /// One form with filters decodes to this many bytes or more, the reader's limit for a stream.
+    FormSize(usize),
+}
+
+impl Cut {
+    /// The error of an import that this stopped.
+    fn error(self) -> PdfError {
+        match self {
+            Self::Incomplete => incomplete_content(),
+            Self::Operators(max) => {
+                PdfError::Parse(format!("a page draws with more than {max} operators, the most that can be read; no document was imported"))
+            }
+            Self::FormOperators(max) => {
+                PdfError::Parse(format!("the forms a page draws have more than {max} operators, the most that can be read; no document was imported"))
+            }
+            Self::Tags => {
+                PdfError::Parse(format!("a page has {MAX_TAGS} or more marked-content sequences, more than can be read; no document was imported"))
+            }
+            Self::Instruction(max) => PdfError::Parse(format!(
+                "one instruction or comment of a page takes {max} bytes or more, more than can be read; no document was imported"
+            )),
+            Self::Memory => PdfError::Parse("there is not enough memory to read a page; no document was imported".into()),
+            Self::FormDepth => {
+                PdfError::Parse(format!("a page draws forms more than {MAX_DEPTH} levels deep, more than can be read; no document was imported"))
+            }
+            Self::FormContent => PdfError::Parse(format!(
+                "the forms a page draws have more than {MAX_FORM_CONTENT} bytes of content, the most that can be read; no document was imported"
+            )),
+            Self::FormSize(max) => {
+                PdfError::Parse(format!("a form of a page decodes to {max} bytes or more, more than can be read; no document was imported"))
+            }
+        }
+    }
+}
+
+/// The most operators walked on the page of the dictionary `page`: [`MAX_OPS`], or as many as the
+/// bytes the file has for its content where that is more (before its filters; a stream listed
+/// again counts once). Content written out has fewer operators than bytes, so a page isn't refused
+/// for being large. What the page's forms add stays within [`MAX_OPS`] on any page, so forms drawn
+/// within each other many times over still stop there. A 32-bit build keeps [`MAX_OPS`] for the
+/// page too: the document of a larger page would not fit its memory.
+fn page_ops_limit(page: &Dict<'_>) -> usize {
+    let max = max_ops();
+    if !cfg!(target_pointer_width = "64") {
+        return max;
+    }
+    let mut streams: Vec<Stream<'_>> = Vec::new();
+    if let Some(stream) = page.get::<Stream<'_>>(b"Contents") {
+        streams.push(stream);
+    } else if let Some(array) = page.get::<Array<'_>>(b"Contents") {
+        let mut listed = HashSet::new();
+        streams.extend(array.iter::<Stream<'_>>().filter(|stream| listed.insert(stream.obj_id())));
+    }
+    streams.iter().fold(0, |len: usize, s| len.saturating_add(s.raw_data().len())).max(max)
+}
+
 /// [`MAX_OPS`], lowered by tests that need a page past it.
 #[cfg(not(test))]
 fn max_ops() -> usize {
@@ -1172,7 +1251,15 @@ pub(crate) struct Walker<'w, 'p> {
     /// The page's transform into the builder's page space and the page there, for the reopen
     /// check ([`Self::frame_clips`]).
     page_frame: Option<(Affine, Rect)>,
+    /// The operators walked so far, those of forms included.
     ops: usize,
+    /// [`MAX_OPS`] until the walk passes it, then [`page_ops_limit`].
+    max_page_ops: usize,
+    /// The page's dictionary, taken when its content is measured for [`Self::max_page_ops`].
+    unmeasured: Option<Dict<'p>>,
+    /// The operators of forms among them ([`MAX_OPS`], which also bounds [`Self::hidden_ops`] and
+    /// [`Self::nested_ops`]).
+    form_ops: usize,
     max_ops: usize,
     max_form_bytes: usize,
     /// The bytes of form content walked so far ([`MAX_FORM_CONTENT`]).
@@ -2360,8 +2447,16 @@ impl<'p> Walker<'_, 'p> {
         let floor = std::mem::replace(&mut self.stream_floor, own);
         self.walk_ops(&mut iter, res, depth, &mut shape, &mut text_clip);
         self.stream_floor = floor;
-        self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
+        if !blank_tail(data.get(iter.committed()..).unwrap_or_default()) {
+            self.cut(Cut::Incomplete);
+        }
         self.end_stream(saves);
+    }
+
+    /// Note why the walk stopped before the content's end. The first reason stays: what is left
+    /// unread after it looks unfinished too.
+    fn cut(&mut self, why: Cut) {
+        self.out.cut.get_or_insert(why);
     }
 
     /// Scan the same stream windows as the interpreter without materializing the page.
@@ -2385,33 +2480,37 @@ impl<'p> Walker<'_, 'p> {
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
-                self.out.cut = true;
+                self.cut(Cut::Incomplete);
                 break;
             }
             window.drain(..committed);
-            if self.out.cut {
+            if self.out.cut.is_some() {
                 break;
             }
             if !needs_more || exhausted {
                 // No success on an undecidable tail or on a parser stop before the source ends.
                 // The typed iterator does not expose every malformed-operator failure.
-                self.out.cut |= !exhausted || !blank_tail(&window);
+                if !exhausted || !blank_tail(&window) {
+                    self.cut(Cut::Incomplete);
+                }
                 break;
             }
             if window.len() >= limit {
-                self.out.cut = true;
+                self.cut(Cut::Instruction(limit));
                 break;
             }
             let want = window.len().max(CONTENT_WINDOW).min(limit.saturating_sub(window.len()));
             if window.try_reserve(want).is_err() {
-                self.out.cut = true;
+                self.cut(Cut::Memory);
                 break;
             }
             if content.read_into(&mut window, want) == 0 {
                 exhausted = true;
             }
         }
-        self.out.cut |= content.truncated();
+        if content.truncated() {
+            self.cut(Cut::Incomplete);
+        }
         self.end_stream(saves);
         self.close_frames(self.state().frames);
     }
@@ -2489,22 +2588,22 @@ impl<'p> Walker<'_, 'p> {
             return;
         }
         if depth >= MAX_DEPTH {
-            self.out.cut = true;
+            self.cut(Cut::FormDepth);
             return;
         }
         let Ok(data) = s.decoded() else {
-            self.out.cut = true;
+            self.cut(Cut::Incomplete);
             return;
         };
         self.form_content = self.form_content.saturating_add(data.len());
         if self.form_content > MAX_FORM_CONTENT {
-            self.out.cut = true;
+            self.cut(Cut::FormContent);
             return;
         }
         // Ordinary filtered form decoders may return a prefix at their limit.
         // Reaching that bound cannot certify a complete form, even at an operator boundary.
         if !s.filters().is_empty() && data.len() >= self.max_form_bytes {
-            self.out.cut = true;
+            self.cut(Cut::FormSize(self.max_form_bytes));
             return;
         }
         // A form with no resources uses the resources of the enclosing scope.
@@ -2528,8 +2627,22 @@ impl<'p> Walker<'_, 'p> {
     fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, shape: &mut PathShape, text_clip: &mut TextClip) {
         while let Some(op) = iter.next() {
             self.ops += 1;
-            if self.ops > self.max_ops || self.out.tags.len() >= MAX_TAGS {
-                self.out.cut = true;
+            if self.ops > self.max_page_ops
+                && let Some(page) = self.unmeasured.take()
+            {
+                self.max_page_ops = page_ops_limit(&page);
+            }
+            if self.ops > self.max_page_ops {
+                self.cut(Cut::Operators(self.max_page_ops));
+                return;
+            }
+            self.form_ops += usize::from(depth > 0);
+            if self.form_ops > self.max_ops {
+                self.cut(Cut::FormOperators(self.max_ops));
+                return;
+            }
+            if self.out.tags.len() >= MAX_TAGS {
+                self.cut(Cut::Tags);
                 return;
             }
             if self.check_reopen {
@@ -2674,7 +2787,7 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::XObject(x) => {
                     let Some(s) = res.get_x_object(x.0) else { continue };
                     self.walk_xobject(&s, res, depth);
-                    if self.out.cut {
+                    if self.out.cut.is_some() {
                         return;
                     }
                 }
@@ -3014,7 +3127,7 @@ pub(crate) fn scan_page<'p>(
             (key, (font.select, font.resources, glyphs))
         })
         .collect();
-    if scan.cut { Err(incomplete_content()) } else { Ok(scan) }
+    scan.cut.map_or(Ok(scan), |why| Err(why.error()))
 }
 
 #[cfg(any(test, feature = "read-count"))]
@@ -3056,6 +3169,9 @@ pub(crate) fn walk_page<'w, 'p>(
         frames: Vec::new(),
         page_frame: check_reopen.map(|crop| crate::pages::frame(page, crop)),
         ops: 0,
+        max_page_ops: max_ops(),
+        unmeasured: Some(page.raw().clone()),
+        form_ops: 0,
         max_ops: max_ops(),
         max_form_bytes,
         form_content: 0,
@@ -3100,7 +3216,7 @@ pub(crate) fn walk_page<'w, 'p>(
 pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, crop: crate::CropTo, max_form_bytes: usize) -> Result<bool, PdfError> {
     let mut fonts = HashMap::new();
     let walk = walk_page(page, ocgs, false, Some(crop), &mut fonts, max_form_bytes);
-    if walk.out.cut { Err(incomplete_content()) } else { Ok(walk.reopen_unsafe) }
+    walk.out.cut.map_or(Ok(walk.reopen_unsafe), |why| Err(why.error()))
 }
 
 /// `bytes` with an update appended that drops the catalog's `/OCProperties`, so every group
