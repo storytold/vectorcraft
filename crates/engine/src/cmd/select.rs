@@ -1381,7 +1381,8 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
         let editable = d.editable();
         // `replace` leaves a listed path out that is not selected or that gets no anchors.
         let listed_only = !sel.objects.is_empty() && (mode == "replace" || sel.objects.len() == listed.len()) && sel.guides.is_empty();
-        if listed_only && sel.objects.iter().all(|id| listed.contains(id) && path(id).is_some() && editable(*id)) {
+        let can_show = |id: &NodeId| path(id).is_some() && editable(*id);
+        if listed_only && listed.iter().all(can_show) && sel.objects.iter().all(|id| listed.contains(id)) {
             // A path listed with all its anchors is selected whole; Direction Handles lists them.
             for id in &sel.objects {
                 sel.anchors.entry(*id).or_insert_with(|| path(id).into_iter().flat_map(|p| p.anchors().map(|(s, i, _)| (s, i))).collect());
