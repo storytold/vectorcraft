@@ -16,8 +16,8 @@ use super::slots::{
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, take_symbol_type,
-    without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolSpace, SymbolType, shows_instance_type, symbol_objects, symbol_type_made,
+    take_symbol_type, without_instance_type,
 };
 use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting};
 use super::{
@@ -330,10 +330,9 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too, or their instances need no page art.
-    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, false);
-    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, (&structure.slot_frames, template), &waiting) else {
-        return false;
-    };
+    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, None);
+    let space = SymbolSpace { frames: &structure.slot_frames, template, scale: structure.symbol_scale };
+    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, space, &waiting) else { return false };
     broken.extend(stories_broken_by_keys(&infos, &frames));
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
     let in_tiles = MaskPlaces { to_doc: Affine::FLIP_Y, ..places };
@@ -624,6 +623,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_scale,
         symbol_guides,
         template_layers_flagged: _,
         xml_ids,
@@ -806,8 +806,9 @@ pub(super) fn build_weighing(
     let none_drawn = none_shown || (symbols_own_size && only_empty_shown(&infos, &mut read));
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing));
-    let source = SymbolSource { placed: (&slot_frames, center), names: &slot_names, outlined, waiting };
+    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().map(|f| f.non_printing));
+    let space = SymbolSpace { frames: &slot_frames, template: center, scale: symbol_scale };
+    let source = SymbolSource { space, names: &slot_names, outlined, waiting };
     let page_type = [(&mut shown, none_drawn), (&mut hidden, no_slots)];
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
@@ -920,8 +921,8 @@ pub(super) fn build_weighing(
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
-    // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
-    // other live envelopes, one opens live only where the layers with it draw as the page.
+    // Waiting envelopes keep their drawn art unless the layers have a page for comparison or
+    // a previous comparison identified envelopes that can open live without a page.
     let warped_type = warped_type.compared(frame.is_some(), page.includes_non_printing(), &mut notes);
     let kept = [&threaded_frames, &bound_text, &bound_visible];
     let slots = (&filled, &mask_type.filled, &text_looks);
@@ -1074,13 +1075,15 @@ pub(super) fn build_weighing(
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
         let kept = kept.chain(in_masks.iter().copied());
-        // The type of symbols and of patterns' tiles is made without the art's scale, which the styles are
-        // defined at.
+        // The symbols' type is made at their own scale and that of patterns' tiles without one, and the
+        // styles are defined at the art's. On a large canvas VectorCraft wrote, whose symbols are at
+        // their own size, the styles are in the units of the canvas whatever type in a symbol they set.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+        let styles_of_symbols = !(symbols_own_size && canvas_scale != 1.0);
+        let in_symbols = symbol_made.iter().filter(|_| styles_of_symbols).filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)?, &**t))
+            Some((read.own_scale(*story, *frame)? * symbol_scale, &**t))
         });
         let in_tiles = tile_type.in_tiles(&doc, &read);
         let unscaled = in_symbols.chain(in_tiles.iter().copied()).map(|(own, t)| (own / scale, t));

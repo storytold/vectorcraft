@@ -197,10 +197,10 @@
 //!   a compound path or type outside threads has such a style where it draws as its drawn look, by the
 //!   comparison the reader makes, for as many objects in all as the reader checks.
 //!   On a large canvas the objects on the layers and in their opacity masks have art styles, their
-//!   strokes and effects at the canvas's scale, but the objects in the definitions of symbols and
-//!   patterns, symbol instances, gradient meshes, blends, envelopes, objects with several fills, a
-//!   gradient among them, and those with a Warp, dashes aligned to corners, or type with gradients,
-//!   patterns or brushes, have none.
+//!   strokes and effects at the canvas's scale, and those of the definitions of symbols and patterns
+//!   have theirs at the definition's own size, but symbol instances, gradient meshes, blends,
+//!   envelopes, objects with several fills, a gradient among them, and those with a Warp, dashes
+//!   aligned to corners, or type with gradients, patterns or brushes, have none.
 //!   The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
@@ -264,11 +264,11 @@
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (threaded in opacity masks or pattern tiles or there with
 //! attributes the text document doesn't hold, in the opacity masks of symbols' art, in a large canvas's
-//! pattern tiles and symbols, in patterns that an envelope distorts and in art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! pattern tiles, in patterns that an envelope distorts and in art cut to a clipping object, mirrored, turned or unevenly scaled area type
 //! and type on a path, inline graphics, ruby, gradient paint in a symbol's definition, a pattern's tile or an envelope's
 //! contents, pattern paint in a pattern's tile, paint of a pattern that can't be written as a pattern or of a gradient that can't be
 //! written as a gradient, an appearance of its own that no art style holds or
-//! that is on type in perspective, a blend, an opacity mask or a pattern's tile, a thread with
+//! that is on type in perspective, a blend, an opacity mask, a pattern's tile or an instance's art on a large canvas, a thread with
 //! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
@@ -316,8 +316,8 @@
 //! tiles and the placement of pattern swatches that flatten their pattern or whose numbers are too
 //! large or too small, opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
-//! graphic styles on objects not written with them, brushes the reader wouldn't read back, and, on
-//! a large canvas, the art styles in symbols and patterns, are left out; art past
+//! graphic styles on objects not written with them, and brushes the reader wouldn't read back are left
+//! out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
@@ -562,15 +562,15 @@ impl Refused {
 const MAX_LINK_RETRIES: usize = 8;
 
 /// Weigh the paths with a Warp that `w` may write live, once it holds the objects with art styles, and
-/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]), or on a large canvas those
-/// or `definition_styles`, objects in definitions that would have one on a canvas at its own size.
-fn weigh_warps(w: &mut Writer, unstyled_warps: bool, definition_styles: bool) {
+/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]). The writer warns of the
+/// others where it writes them.
+fn weigh_warps(w: &mut Writer, unstyled_warps: bool) {
     if w.canvas_scale == 1.0 {
         w.weigh_warped_paths();
         if unstyled_warps {
             w.warnings.push(writer::WARPED_PATHS.to_string());
         }
-    } else if definition_styles || unstyled_warps {
+    } else if unstyled_warps {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
 }
@@ -613,20 +613,18 @@ fn export_held_inner(
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking. On a large
-    // canvas those of the layers and of their opacity masks do, at the canvas's scale; those in the
-    // definitions of symbols and patterns don't.
-    let applied_groups = writer::applied_groups(doc, scale == 1.0);
+    // canvas those of the layers and of their opacity masks do at the canvas's scale, and those of the
+    // definitions of symbols and patterns at their own size.
+    let (mut applied_groups, mut defined_groups) = (writer::applied_groups(doc), writer::defined_groups(doc));
+    if scale == 1.0 {
+        applied_groups.extend(std::mem::take(&mut defined_groups));
+    }
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
     let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
     let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
-    let mut unbaked_type = writer::unbaked_type(doc);
-    let definition_styles = !symbol_styled.is_empty() || !pattern_styled.is_empty();
-    if scale != 1.0 {
-        symbol_styled.clear();
-        pattern_styled.clear();
-        unbaked_type.clear();
-    }
+    // The instances on the layers of a large canvas are written as their symbols' art as baking left it.
+    let mut unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -760,7 +758,7 @@ fn export_held_inner(
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
-    w.applied_groups = applied_groups;
+    (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
     w.styled = styled.clone();
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
@@ -769,7 +767,7 @@ fn export_held_inner(
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
     w.panel_styles(own_styles, &refused.names, &refused.past);
-    weigh_warps(&mut w, unstyled_warps, definition_styles);
+    weigh_warps(&mut w, unstyled_warps);
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
         // unchanged. A wrap object's art style is made here as it is made when the object is written:

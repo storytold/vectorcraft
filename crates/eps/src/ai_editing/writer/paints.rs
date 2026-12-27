@@ -1200,6 +1200,7 @@ impl Writer<'_> {
             if super::styles::copy_loses_warp(self.pattern_styled.get(name)) {
                 self.warped_patterns.insert(name.to_string());
             }
+            self.lost_folded_styles(name);
         }
         let whole = self.symbols_left_out == before.symbols_left_out;
         let tile = written_tile(cell);

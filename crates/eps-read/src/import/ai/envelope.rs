@@ -1462,6 +1462,11 @@ pub struct WarpedType {
 }
 
 impl WarpedType {
+    /// Keeps envelope contents for type settlement if a page comparison is available or [`Self::open_alone`] enabled standalone settlement.
+    fn keeps_envelopes(&self, compared: bool) -> bool {
+        compared || self.alone.is_some()
+    }
+
     /// Are envelopes of type waiting for their type?
     pub(crate) fn has_envelopes(&self) -> bool {
         !self.envelopes.is_empty()
@@ -1469,21 +1474,20 @@ impl WarpedType {
 
     /// The art these keep beside the document's: the drawn looks of warped type, the slots of type with
     /// dashes aligned to corners, the drawn looks of objects in opacity masks, and the parts of the
-    /// envelopes of type.
-    pub(crate) fn art(&self) -> impl Iterator<Item = &Node> {
+    /// envelopes of type that [`Self::compared`] keeps for this value of `compared`.
+    pub(crate) fn art(&self, compared: bool) -> impl Iterator<Item = &Node> {
+        let envelopes = if self.keeps_envelopes(compared) { self.envelopes.as_slice() } else { &[] };
         let looks = self.looks.iter().map(|l| &l.look).chain(self.dashed.iter().map(|d| &*d.styled)).chain(self.masked.values());
-        looks.chain(self.envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
+        looks.chain(envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
     }
 
-    /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type
-    /// their drawn art and their hidden type, with the note ([`TYPE_DRAWN`]) added to `notes`: a
-    /// live envelope opens only where the page chooses it. Unless [`Self::open_alone`] names some:
-    /// then they all wait, as with a page, and only those named may stay live. The page draws the layers
-    /// that show and don't print where `non_printing`; what is on a layer that it doesn't draw takes none
-    /// of its share.
+    /// Keeps waiting envelopes for layers `compared` with a page or configured by [`Self::open_alone`].
+    /// Otherwise, any waiting envelopes keep their drawn art and hidden type, and [`TYPE_DRAWN`]
+    /// is added to `notes` once. The page draws the layers that show and don't print where
+    /// `non_printing`; what is on a layer that it doesn't draw takes none of its share.
     pub(crate) fn compared(mut self, compared: bool, non_printing: bool, notes: &mut Vec<String>) -> Self {
         self.non_printing = non_printing;
-        if !compared && self.alone.is_none() && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
+        if !self.keeps_envelopes(compared) && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
             notes.push(TYPE_DRAWN.into());
         }
         self
@@ -2924,6 +2928,20 @@ mod tests {
         let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 300.0 };
         let node = square_node(1, Some(1.0));
         assert_eq!(alone(&node, NodeId(2), &shared).raster_effects_ppi, 300.0);
+    }
+
+    #[test]
+    fn the_art_kept_aside_includes_the_contents_of_waiting_envelopes() {
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Base".into(), xf: Affine::IDENTITY });
+        for (before, inner) in [(Some(instance.clone()), vec![]), (None, vec![instance])] {
+            let envelope = TypedEnvelope { obj: Obj::default(), before, inner, drawn: NodeId(2), scale: 10.0 };
+            let mut warped = WarpedType { envelopes: vec![envelope], ..Default::default() };
+            let aside = |warped: &WarpedType, compared: bool| warped.art(compared).map(|n| n.id).collect::<Vec<_>>();
+            assert_eq!(aside(&warped, false), []);
+            assert_eq!(aside(&warped, true), [NodeId(1)]);
+            warped.open_alone(&[0], 1);
+            assert_eq!(aside(&warped, false), [NodeId(1)]);
+        }
     }
 
     /// An envelope of `content` with Distort Appearance, on a flat one-patch mesh.

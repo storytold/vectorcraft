@@ -887,13 +887,12 @@ impl<'a> Reader<'a> {
         // patterns of placed PDFs are placed in the symbol's space as their art is.
         // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
         // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
-        // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
-        // are left out too. The import also leaves out symbols whose type clips its group or is
-        // in an opacity mask, where it doesn't fill the slots, and symbols with type that a look draws
-        // for no text object of its own (a group's look, say), whose story isn't known.
+        // The import also leaves out symbols whose type clips its group or is in an opacity mask,
+        // where it doesn't fill the slots, and symbols with type that a look draws for no text
+        // object of its own (a group's look, say), whose story isn't known.
         let whole = !head.left_out
             && !kids.iter().any(|n| holds_look_slot(n, 0))
-            && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
+            && !(self.defs_only && kids.iter().any(|n| holds_text_slot(n, 0)))
             && sub.type_clips.is_empty()
             && !kids.iter().any(|n| masks_with_text_slot(n, 0))
             && !sub.images_incomplete
@@ -976,18 +975,16 @@ impl<'a> Reader<'a> {
         if self.symbols_own_size { 1.0 } else { self.canvas_scale }
     }
 
-    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled, or a
-    /// blend that becomes steps a symbol's art can't have at the scale the file declares
-    /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
-    /// boxes are kept, as of the other symbols left out.
-    pub(super) fn leave_out_scaled(&mut self) {
-        let typed = self.scales_symbol_type();
-        if !typed && self.barred_steps.is_empty() {
+    /// Takes out the symbols read whose art holds a blend that becomes steps a symbol's art can't have at
+    /// the scale the file declares ([`Self::define_symbol`]), when the file gives that scale after their
+    /// definitions. Their art's boxes are kept, as of the other symbols left out.
+    pub(super) fn leave_out_barred(&mut self) {
+        if self.barred_steps.is_empty() {
             return;
         }
         let boxes = self.doc.symbol_boxes();
         let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter())
-            .filter(|s| (typed && holds_text_slot(&s.art, 0)) || self.becomes_barred(&s.art))
+            .filter(|s| self.becomes_barred(&s.art))
             .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
             .collect();
         drop(boxes);
@@ -1016,9 +1013,11 @@ impl<'a> Reader<'a> {
         self.doc.symbols.iter().any(|s| self.becomes_barred(&s.art))
     }
 
-    /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
-    pub(super) fn scales_symbol_type(&self) -> bool {
-        self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
+    /// Does a symbol read hold type while the symbols' art is to be drawn at a scale
+    /// ([`Self::symbol_scale`]) that `to_doc`, art space → the document, doesn't have?
+    pub(super) fn scales_symbol_type_alone(&self, to_doc: Affine) -> bool {
+        let [layers, ..] = to_doc.as_coeffs();
+        self.symbol_scale().is_some_and(|s| s != layers) && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
     /// Keeps a symbol's text slot names and frames, the frames' paint, its type that lost its look, the

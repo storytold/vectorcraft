@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use craft_geom::shapes;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::symbol_overrides::{part, root_shown};
-use vectorcraft_doc::{Appearance, Knockout, SymbolBoxes, SymbolOverride, SymbolRegistration};
+use vectorcraft_doc::{Appearance, GraphicStyle, Knockout, SymbolBoxes, SymbolOverride, SymbolRegistration, TextObject, art_symbol_references};
+use vectorcraft_effects::{appearance_graphic_symbols, graphic_symbols};
 
 use super::build::inside;
 use super::compare::{non_printing_in, on_page};
@@ -52,19 +53,20 @@ pub(super) struct Waiting<'a> {
 
 impl<'a> Waiting<'a> {
     /// The drawn art of live envelopes, what `warped_type` and `blends` keep until their type is made, and
-    /// the objects `unread` ([`ai::Structure::unread`]), with the page's `non_printing` setting.
+    /// the objects `unread` ([`ai::Structure::unread`]). `page` is the `non_printing` setting of the page
+    /// the layers are compared with, if there is one.
     pub(super) fn new(
         envelopes_drawn: &'a [(NodeId, Node)],
         warped_type: &'a ai::WarpedType,
         blends: &ai::TypedBlends,
         unread: &[(NodeId, Vec<String>)],
-        non_printing: bool,
+        page: Option<bool>,
     ) -> Self {
         Self {
-            art: envelopes_drawn.iter().map(|(_, n)| n).chain(warped_type.art()).collect(),
+            art: envelopes_drawn.iter().map(|(_, n)| n).chain(warped_type.art(page.is_some())).collect(),
             keys: blends.own_groups(),
             unread: unread.iter().map(|(id, _)| *id).collect(),
-            non_printing,
+            non_printing: page == Some(true),
         }
     }
 }
@@ -98,11 +100,28 @@ fn instances<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
     });
 }
 
-/// Does `n` hold an instance of one of the symbols `left`?
+/// The symbols that `n` uses, in instances, inline graphics and effects, its opacity masks included.
+fn references(n: &Node) -> HashSet<String> {
+    let mut names: HashSet<String> = art_symbol_references(n, true).into_iter().map(str::to_owned).collect();
+    walk_with_masks(n, &mut |n| names.extend(graphic_symbols(n)));
+    names
+}
+
+/// Does `n` use one of the symbols `left` ([`references`])?
 fn holds(n: &Node, left: &BTreeSet<String>) -> bool {
-    let mut any = false;
-    instances(n, &mut |name| any |= left.contains(name));
-    any
+    references(n).iter().any(|name| left.contains(name))
+}
+
+/// Do the inline graphics or the effects of `n` itself use one of the symbols `left`?
+fn draws_with(n: &Node, left: &BTreeSet<String>) -> bool {
+    let inline = |t: &TextObject| t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| left.contains(&i.symbol));
+    matches!(&n.kind, NodeKind::Text(t) if inline(t)) || graphic_symbols(n).iter().any(|name| left.contains(name))
+}
+
+/// Does a brush or a graphic style of `doc` use one of the symbols `left`?
+fn presets_use(doc: &Document, left: &BTreeSet<String>) -> bool {
+    let in_effects = |s: &GraphicStyle| appearance_graphic_symbols(&s.appearance).iter().any(|name| left.contains(name));
+    doc.graphic_styles.iter().any(in_effects) || vectorcraft_brush::library(doc).iter().flat_map(|b| b.art()).any(|n| holds(n, left))
 }
 
 /// The art of `doc` outside its layers and symbols: graph designs and pattern tiles.
@@ -272,15 +291,15 @@ fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> Has
     shown.into_iter().map(|(name, looks)| (name.to_owned(), looks)).collect()
 }
 
-/// `names` with the names of the symbols of `doc` that hold an instance of one of them, directly or in
+/// `names` with the names of the symbols of `doc` that use one of them ([`references`]), directly or in
 /// other symbols. Each symbol's art is searched once.
 pub(super) fn with_users(doc: &Document, mut names: BTreeSet<String>) -> BTreeSet<String> {
     if names.is_empty() {
         return names;
     }
-    let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut users: HashMap<String, Vec<&str>> = HashMap::new();
     for s in &doc.symbols {
-        instances(&s.art, &mut |held| users.entry(held).or_default().push(s.name.as_str()));
+        references(&s.art).into_iter().for_each(|used| users.entry(used).or_default().push(s.name.as_str()));
     }
     let mut open: Vec<String> = names.iter().cloned().collect();
     while let Some(name) = open.pop() {
@@ -315,14 +334,16 @@ struct Instances {
 
 impl Instances {
     /// The instances of the symbols `left` on `doc`'s layers, where only layers and groups hold them. `None`
-    /// when `waiting` or anything else holds one, such as a blend or an opacity mask, unless the page
+    /// when `waiting` or anything else holds one, such as a blend or an opacity mask, or uses the symbol
+    /// in an inline graphic or an effect, unless the page
     /// doesn't draw it and it can leave whole ([`Finder::drop_undrawn`]), when a clipping group or layer
-    /// would lose its clipping path, when a drawn instance is
+    /// would lose its clipping path, when type can wrap around an instance, when a knockout or the look
+    /// of a group uses the shape of one at 0% opacity, when a drawn instance is
     /// of a symbol in `unmeasured` or in perspective, or when its box is empty. Also `None` when a layer
     /// that draws as one has a new replacement target inside it and no enclosing candidate group. The
     /// page's art can already carry the layer's look, which would then apply twice.
     fn of(doc: &Document, left: &BTreeSet<String>, unmeasured: &BTreeSet<String>, waiting: &Waiting<'_>) -> Option<Self> {
-        if other_art(doc).map(|n| &**n).chain(waiting.art.iter().copied()).any(|n| holds(n, left)) {
+        if other_art(doc).map(|n| &**n).chain(waiting.art.iter().copied()).any(|n| holds(n, left)) || presets_use(doc, left) {
             return None;
         }
         let Waiting { keys, unread, .. } = waiting;
@@ -336,8 +357,7 @@ impl Instances {
             targets: HashSet::new(),
             drawn: vec![],
             retained: vec![],
-            in_hidden: false,
-            in_wrap: false,
+            around: Around { knockout: doc.page_knockout, ..Around::default() },
         };
         for l in &doc.layers {
             finder.find(l, true, true, waiting.non_printing, None)?;
@@ -382,10 +402,38 @@ struct Finder<'a> {
     drawn: Vec<Drawn<'a>>,
     /// The indices of retained objects outside known targets.
     retained: Vec<usize>,
-    /// Whether a layer or group around the object being looked at is hidden, whatever their opacity.
-    in_hidden: bool,
-    /// Whether a group around it has text wrap options.
-    in_wrap: bool,
+    /// What is around the object being looked at.
+    around: Around,
+}
+
+/// What the layers and groups around an object do to it.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// Whether one is hidden, whatever their opacity.
+    hidden: bool,
+    /// Whether a group has text wrap options.
+    wrap: bool,
+    /// Whether the art in the nearest one knocks out.
+    knockout: bool,
+    /// Whether one at 0% opacity knocks out by its shape, or has a look of its own that its art's shape goes into.
+    shape_used: bool,
+}
+
+impl Around {
+    /// What is around the members of `n`, a layer or group.
+    fn within(self, n: &Node) -> Self {
+        Self {
+            hidden: self.hidden || !n.visible,
+            wrap: self.wrap || (!n.is_layer() && n.extras().wrap.is_some()),
+            knockout: n.knocks_out(self.knockout),
+            shape_used: self.uses_shape(n) || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty(),
+        }
+    }
+
+    /// Does a knockout or a look around `n` use its shape, though it is at 0% opacity?
+    fn uses_shape(self, n: &Node) -> bool {
+        self.shape_used || (n.opacity <= 0.0 && self.knockout && !n.knockout_shape)
+    }
 }
 
 /// Where the box of a drawn object with symbol instances goes.
@@ -402,7 +450,7 @@ impl<'a> Finder<'a> {
     fn find(&mut self, n: &'a Node, shown: bool, drawn_layer: bool, non_printing: bool, top: Option<NodeId>) -> Option<bool> {
         let shown = shows(n, shown);
         let drawn_layer = drawn_layer && on_page(n, non_printing);
-        if n.extras().mask.as_deref().is_some_and(|m| holds(&m.art, self.left)) {
+        if draws_with(n, self.left) || n.extras().mask.as_deref().is_some_and(|m| holds(&m.art, self.left)) {
             return self.drop_undrawn(n, drawn_layer);
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -413,10 +461,8 @@ impl<'a> Finder<'a> {
             let mut holds_instance = false;
             let mut dropped = false;
             for c in n.children().into_iter().flatten() {
-                instances(c, &mut |symbol| {
-                    holds_instance = true;
-                    dropped |= self.left.contains(symbol);
-                });
+                instances(c, &mut |_| holds_instance = true);
+                dropped |= holds(c, self.left);
             }
             if dropped {
                 return self.drop_undrawn(n, drawn_layer);
@@ -433,13 +479,12 @@ impl<'a> Finder<'a> {
         let targets_before = self.targets.len();
         let mut any = false;
         let non_printing = non_printing_in(n, non_printing);
-        let around = (self.in_hidden, self.in_wrap);
-        self.in_hidden |= !n.visible;
-        self.in_wrap |= !n.is_layer() && n.extras().wrap.is_some();
+        let around = self.around;
+        self.around = around.within(n);
         for c in n.children().into_iter().flatten() {
             any |= self.find(c, shown, drawn_layer, non_printing, top)?;
         }
-        (self.in_hidden, self.in_wrap) = around;
+        self.around = around;
         // Without its clipping path, the group would be clipped by its next object.
         let clip = n.children().and_then(|c| c.first()).filter(|_| n.clips());
         if clip.is_some_and(|c| self.instances.found.contains_key(&c.id)) {
@@ -465,16 +510,16 @@ impl<'a> Finder<'a> {
     }
 
     /// Records that `n`, which holds an instance of the symbols left out in a blend, an opacity mask or
-    /// other art that needs it, leaves the layers whole. `None` when `n` is on a layer the page
-    /// draws and isn't hidden (at 0% opacity it can still knock out other art), when it is a layer, when it
-    /// holds a text slot or anything else the import has yet to put in place, or when type can wrap
-    /// around it.
+    /// other art that needs it, or uses one in an inline graphic or an effect, leaves the layers whole.
+    /// `None` when `n` is on a layer the page draws and isn't hidden (at 0% opacity it can still knock out
+    /// other art), when it is a layer, when it holds a text slot or anything else the import has yet to put
+    /// in place, or when type can wrap around it.
     fn drop_undrawn(&mut self, n: &Node, drawn_layer: bool) -> Option<bool> {
         let mut waits = false;
         walk_with_masks(n, &mut |n| {
             waits |= self.keys.contains(&n.id) || self.unread.contains(&n.id) || ai::slot_of(n.name.as_deref()).is_some();
         });
-        let hidden = self.in_hidden || !n.visible;
+        let hidden = self.around.hidden || !n.visible;
         if (drawn_layer && !hidden) || n.is_layer() || waits || self.wraps_type(n) {
             return None;
         }
@@ -490,18 +535,23 @@ impl<'a> Finder<'a> {
         fn wraps(n: &Node) -> bool {
             n.visible && (n.extras().wrap.is_some() || n.children().is_some_and(|c| c.iter().any(|c| wraps(c))))
         }
-        !self.in_hidden && ((n.visible && self.in_wrap) || wraps(n))
+        !self.around.hidden && ((n.visible && self.around.wrap) || wraps(n))
     }
 
-    /// Records a dropped instance or a retained instance the page draws.
+    /// Records a dropped instance or a retained instance the page draws. `None` for a dropped one that type
+    /// can wrap around, whether it draws or not, and for one at 0% opacity whose shape is used
+    /// ([`Around::uses_shape`]) on a layer the page draws.
     fn find_instance(&mut self, n: &'a Node, symbol: &str, shown: bool, drawn_layer: bool, top: Option<NodeId>) -> Option<bool> {
         let drawn = shown && drawn_layer;
         if !self.left.contains(symbol) {
             return Some(drawn && self.record_retained(n, top));
         }
         self.instances.hidden |= drawn_layer && !shown;
+        if self.wraps_type(n) {
+            return None;
+        }
         if !drawn {
-            if self.wraps_type(n) {
+            if drawn_layer && n.visible && !self.around.hidden && self.around.uses_shape(n) {
                 return None;
             }
             self.instances.found.insert(n.id, None);
@@ -1320,6 +1370,222 @@ mod tests {
                 assert_eq!(settled, Err(SYMBOL_TYPE_UNREAD));
                 assert_eq!(unread, listed);
             }
+        }
+    }
+
+    /// The classic extrude effect with the symbol Bad on one of its faces.
+    fn mapped() -> Vec<vectorcraft_doc::Effect> {
+        let params = serde_json::json!({"mapArt": [{"surface": 1, "symbol": "Bad"}]});
+        vec![vectorcraft_doc::Effect { id: "threeD.classicExtrude".into(), params, visible: true }]
+    }
+
+    /// A pattern tile, art that waits, a graphic style, an effect of a shown object and an inline graphic can
+    /// each use a symbol left out, and turn the layers down. An object that the page doesn't draw goes whole
+    /// with the symbol its effect uses.
+    #[test]
+    fn a_use_outside_the_layers_instances_turns_the_layers_down() {
+        let with_effect = |doc: &mut Document, visible: bool| {
+            let mut solid = square(doc);
+            solid.appearance.effects = mapped();
+            solid.visible = visible;
+            add(doc, solid);
+        };
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut Document), bool);
+        let cases: [Case<'_>; 6] = [
+            ("no other use", &|_| {}, true),
+            (
+                "a pattern tile",
+                &|doc| {
+                    let tile = Arc::new(instance(doc, "Bad"));
+                    doc.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![tile]));
+                },
+                false,
+            ),
+            (
+                "a graphic style",
+                &|doc| {
+                    let look = Appearance { effects: mapped(), ..Appearance::default() };
+                    doc.graphic_styles.push(GraphicStyle::new("Solid", look));
+                },
+                false,
+            ),
+            ("an effect", &|doc| with_effect(doc, true), false),
+            ("a hidden object's effect", &|doc| with_effect(doc, false), true),
+            (
+                "an inline graphic",
+                &|doc| {
+                    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "x", Default::default());
+                    t.runs[0].inline = Some(vectorcraft_doc::InlineArt::new("Bad"));
+                    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+                    add(doc, text);
+                },
+                false,
+            ),
+        ];
+        for (what, change, stays) in cases {
+            let mut doc = with_an_instance(true);
+            change(&mut doc);
+            let left = taken(&mut doc);
+            assert_eq!(left.as_ref().err().copied(), (!stays).then_some(SYMBOL_TYPE_UNREAD), "{what}");
+            assert_eq!(left.map_or(0, |l| l.targets.len()), usize::from(stays), "{what}");
+            // The square stands in for the instance, and an object that goes leaves nothing.
+            assert!(!stays || doc.layers[0].children().map(Vec::len) == Some(1), "{what}");
+        }
+        let mut doc = with_an_instance(true);
+        let art = instance(&mut doc, "Bad");
+        let waiting = Waiting { art: vec![&art], ..waiting() };
+        let left = LeftOut::take(&mut doc, bad(), &BTreeSet::new(), vec![], &waiting, false);
+        assert_eq!(left.err(), Some(SYMBOL_TYPE_UNREAD), "art that waits");
+    }
+
+    /// A symbol whose effect draws a symbol left out goes with it.
+    #[test]
+    fn a_symbol_that_uses_one_in_an_effect_is_left_out_with_it() {
+        let mut doc = with_bad_symbol();
+        let mut solid = square(&mut doc);
+        solid.appearance.effects = mapped();
+        doc.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+        let outer = Arc::new(instance(&mut doc, "Solid"));
+        doc.symbols.push(Symbol { name: "Outer".into(), art: outer, dynamic: false });
+        let plain = Arc::new(square(&mut doc));
+        doc.symbols.push(Symbol { name: "Plain".into(), art: plain, dynamic: false });
+        let expected = ["Bad", "Outer", "Solid"].map(str::to_string);
+        assert_eq!(with_users(&doc, bad()), BTreeSet::from(expected));
+    }
+
+    /// An instance at 0% opacity, or in a group at 0% opacity, leaves the layers without the page's art, and
+    /// what is beside it stays.
+    #[test]
+    fn transparent_instances_leave_the_layers_without_page_replacements() {
+        for grouped in [false, true] {
+            let mut doc = with_bad_symbol();
+            let (mut placed, plain) = (instance(&mut doc, "Bad"), square(&mut doc));
+            let plain_id = plain.id;
+            placed.opacity = if grouped { 1.0 } else { 0.0 };
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(plain)]);
+            group.opacity = if grouped { 0.0 } else { 1.0 };
+            add(&mut doc, group);
+            let left = taken(&mut doc).unwrap();
+            assert_eq!((left.targets.len(), left.had_hidden()), (0, true), "grouped: {grouped}");
+            let group = &doc.layers[0].children().unwrap()[0];
+            let ids: Vec<NodeId> = group.children().unwrap().iter().map(|n| n.id).collect();
+            assert_eq!(ids, [plain_id], "grouped: {grouped}");
+        }
+    }
+
+    /// Type wraps around an instance by its own options or those of a group around it, whatever their
+    /// opacity, so it can't leave the layers. One that is hidden, itself or by what is around it, can.
+    #[test]
+    fn text_wrap_requires_the_whole_page_for_visible_instances() {
+        // The opacity of the layer, the group's opacity and wrap, and the instance's.
+        let cases = [
+            ("opaque instance wrap", 1.0, (1.0, false), (1.0, true)),
+            ("transparent instance wrap", 1.0, (1.0, false), (0.0, true)),
+            ("opaque group wrap", 1.0, (1.0, true), (0.0, false)),
+            ("transparent group wrap", 1.0, (0.0, true), (1.0, false)),
+            ("instance wrap in a transparent group", 1.0, (0.0, false), (1.0, true)),
+            ("instance wrap in a transparent layer", 0.0, (1.0, false), (1.0, true)),
+            ("group wrap in a transparent layer", 0.0, (1.0, true), (1.0, false)),
+        ];
+        for (what, layer_opacity, (group_opacity, group_wrap), (opacity, wrap)) in cases {
+            for (layer_shown, group_shown, shown) in [(true, true, true), (true, true, false), (true, false, true), (false, true, true)] {
+                let mut doc = with_bad_symbol();
+                let mut placed = instance(&mut doc, "Bad");
+                (placed.opacity, placed.visible) = (opacity, shown);
+                placed.extras_mut().wrap = wrap.then(Default::default);
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed)]);
+                (group.opacity, group.visible) = (group_opacity, group_shown);
+                group.extras_mut().wrap = group_wrap.then(Default::default);
+                add(&mut doc, group);
+                let layer = Arc::make_mut(&mut doc.layers[0]);
+                (layer.opacity, layer.visible) = (layer_opacity, layer_shown);
+                let what = format!("{what}: {layer_shown}, {group_shown}, {shown}");
+                let left = taken(&mut doc);
+                if layer_shown && group_shown && shown {
+                    assert_eq!(left.err(), Some(SYMBOL_TYPE_UNREAD), "{what}");
+                    continue;
+                }
+                let left = left.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((left.targets.len(), left.had_hidden()), (0, true), "{what}");
+                let group = &doc.layers[0].children().unwrap()[0];
+                assert_eq!(group.children().map(Vec::len), Some(0), "{what}");
+            }
+        }
+    }
+
+    /// A visible instance at 0% opacity still gives its shape to a knockout group that knocks out by shape,
+    /// and to an effect of the group around it. One that a knockout takes by its opacity gives nothing.
+    #[test]
+    fn transparent_instances_used_by_knockout_or_effects_require_the_whole_page_when_visible() {
+        let cases = [
+            ("shape-based knockout", Knockout::On, false, false, true),
+            ("opacity-based knockout", Knockout::On, true, false, false),
+            ("live effect", Knockout::Off, false, true, true),
+            ("neither", Knockout::Off, false, false, false),
+        ];
+        for (what, knockout, knockout_shape, effect, uses_shape) in cases {
+            for visible in [true, false] {
+                let mut doc = with_bad_symbol();
+                let (plain, mut placed) = (square(&mut doc), instance(&mut doc, "Bad"));
+                let plain_id = plain.id;
+                (placed.opacity, placed.visible, placed.knockout_shape) = (0.0, visible, knockout_shape);
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(plain), Arc::new(placed)]);
+                group.knockout = knockout;
+                if effect {
+                    group.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "distort.transform".into(),
+                        params: Default::default(),
+                        visible: true,
+                    });
+                }
+                add(&mut doc, group);
+                let left = taken(&mut doc);
+                if visible && uses_shape {
+                    assert_eq!(left.err(), Some(SYMBOL_TYPE_UNREAD), "{what}");
+                    continue;
+                }
+                let left = left.unwrap_or_else(|e| panic!("{what}, visible: {visible}: {e}"));
+                assert_eq!((left.targets.len(), left.had_hidden()), (0, true), "{what}, visible: {visible}");
+                let group = &doc.layers[0].children().unwrap()[0];
+                let ids: Vec<NodeId> = group.children().unwrap().iter().map(|n| n.id).collect();
+                assert_eq!(ids, [plain_id], "{what}, visible: {visible}");
+            }
+        }
+    }
+
+    /// Without a box, nothing tells where the page's art of an instance is, in a group with other art too.
+    #[test]
+    fn a_visible_instance_without_a_box_requires_the_whole_page_even_in_a_group() {
+        let mut doc = with_bad_symbol();
+        doc.symbols[0].art = Arc::new(Node::group(doc.alloc_id(), vec![]));
+        let (plain, placed) = (square(&mut doc), instance(&mut doc, "Bad"));
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(plain), Arc::new(placed)]);
+        add(&mut doc, group);
+        assert_eq!(taken(&mut doc).err(), Some(SYMBOL_TYPE_UNREAD));
+    }
+
+    /// A variant of a symbol left out stays as an ordinary symbol with its instances, unless its art shows
+    /// that symbol.
+    #[test]
+    fn a_variant_outlives_a_base_symbol_that_is_left_out() {
+        for shows_base in [false, true] {
+            let mut doc = with_bad_symbol();
+            let art = if shows_base { instance(&mut doc, "Bad") } else { square(&mut doc) };
+            doc.symbols[0].dynamic = true;
+            doc.symbols.push(Symbol { name: "Variant".into(), art: Arc::new(art), dynamic: true });
+            doc.set_symbol_variant("Variant", Some(&vectorcraft_doc::SymbolVariant { of: "Bad".into(), swaps: vec![] }));
+            let base = doc.symbols[0].clone();
+            let placed = instance(&mut doc, "Variant");
+            add(&mut doc, placed);
+            let names = with_users(&doc, bad());
+            assert_eq!(names.contains("Variant"), shows_base);
+            let left = LeftOut::take(&mut doc, names, &BTreeSet::new(), vec![], &waiting(), false).unwrap();
+            assert_eq!(left.targets.len(), usize::from(shows_base), "shows the base: {shows_base}");
+            let kept: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(kept, if shows_base { vec![] } else { vec!["Variant"] });
+            // It stays an ordinary symbol when a symbol takes the name again.
+            doc.symbols.push(base);
+            assert_eq!(doc.symbol_variant("Variant"), None, "shows the base: {shows_base}");
         }
     }
 

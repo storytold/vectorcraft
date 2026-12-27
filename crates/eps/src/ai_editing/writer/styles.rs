@@ -40,14 +40,16 @@ use crate::import::MAX_PATH_WARPS;
 use crate::ps;
 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (gradient and pattern strokes and gradients with a position of their own among them), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
-pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, type in symbols, objects in the opacity masks of symbols and patterns, and objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
+pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
+pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, objects in the opacity masks of symbols and patterns whose appearance the editing data can't hold are written without an art style: their geometry effects are applied to the artwork, their other effects are left out, and their fills and strokes are written as separate objects in the editing data for other apps";
+pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp and objects of type with a Warp or 2,048 comparisons with artboards";
 pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
 pub(in crate::ai_editing) const TYPE_DISTORTS: &str = "type with a Free Distort that bends the whole outline opens from the editing data with one that moves each anchor and handle by itself, so it can draw another outline";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes, such images, paths with a Warp and objects of type with a Warp share, and images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
-pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, knockout shapes and other objects that aren't written with their graphic style";
+pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, knockout shapes, objects in the symbols and patterns of a large canvas whose graphic style has stroke weights or effect sizes, and other objects that aren't written with their graphic style";
 
 /// The objects of a symbol instance written with an art style: its drawn look's group, the instance
 /// in it and the instance itself.
@@ -158,6 +160,13 @@ fn shown(n: &Arc<Node>) -> Arc<Node> {
 
 pub(super) fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
+}
+
+/// Does object `n`, other than type, have live effects, a paint stack ([`paint_stack`]) or a Warp on a
+/// fill or stroke, which only an art style keeps? A brushed stroke written as its brush's art has a
+/// warning of its own ([`super::STROKES`]).
+fn loses_look(n: &Node) -> bool {
+    !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n) || warped_row(n))
 }
 
 /// The objects of `nodes` that may be written with an art style ([`styled_objects`]): those of
@@ -590,12 +599,22 @@ fn cuts_members(n: &Node) -> bool {
     n.clips() && n.clipping_path().is_some_and(|clip| clip_path(clip).is_none())
 }
 
-/// The groups of `doc`'s layers, and with `definitions` of its symbols' and patterns' art, with a
-/// visible Pathfinder effect, by id, whatever their members are: baking leaves the pieces its
-/// operation makes, which [`Writer::applied_style`] may give a style of the group's other effects.
-/// Compound shapes, whose area their own fills and strokes paint, and the members of containers that
-/// baking changes ([`bakes_members`]) are not among them.
-pub(in crate::ai_editing) fn applied_groups(doc: &Document, definitions: bool) -> HashSet<NodeId> {
+/// The groups of `doc`'s layers with a visible Pathfinder effect, by id, whatever their members are:
+/// baking leaves the pieces its operation makes, which [`Writer::applied_style`] may give a style of
+/// the group's other effects. Compound shapes, whose area their own fills and strokes paint, and the
+/// members of containers that baking changes ([`bakes_members`]) are not among them.
+pub(in crate::ai_editing) fn applied_groups(doc: &Document) -> HashSet<NodeId> {
+    pathfinder_groups(doc.layers.iter())
+}
+
+/// The groups of `doc`'s symbols' and patterns' art that are as [`applied_groups`] finds them on the
+/// layers.
+pub(in crate::ai_editing) fn defined_groups(doc: &Document) -> HashSet<NodeId> {
+    pathfinder_groups(doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter())))
+}
+
+/// The groups of `nodes` that [`applied_groups`] tells of.
+fn pathfinder_groups<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> HashSet<NodeId> {
     fn walk(n: &Node, out: &mut HashSet<NodeId>) {
         if matches!(n.kind, NodeKind::Group { .. }) && !n.is_compound_shape() && vectorcraft_effects::has_pathfinder(n) {
             out.insert(n.id);
@@ -610,10 +629,7 @@ pub(in crate::ai_editing) fn applied_groups(doc: &Document, definitions: bool) -
         }
     }
     let mut out = HashSet::new();
-    doc.layers.iter().for_each(|n| walk(n, &mut out));
-    if definitions {
-        doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter())).for_each(|n| walk(n, &mut out));
-    }
+    nodes.for_each(|n| walk(n, &mut out));
     out
 }
 
@@ -2610,10 +2626,39 @@ impl Writer<'_> {
     /// own, and a brushed stroke written as its brush's art has the one it has on any canvas
     /// ([`super::STROKES`]).
     fn lost_large_style(&mut self, id: NodeId) {
-        let lost = |n: &Arc<Node>| !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n) || warped_row(n));
-        if self.mask_canvas_scale != 1.0 && self.styled.get(&id).is_some_and(lost) {
-            self.warn(LARGE_CANVAS_STYLES);
+        // Symbols are live on every other canvas.
+        let (large, warning) = match self.in_definition() {
+            true => (!self.symbols_live, DEFINITION_STYLES),
+            false => (self.mask_canvas_scale != 1.0, LARGE_CANVAS_STYLES),
+        };
+        if large && self.styled.get(&id).is_some_and(|n| loses_look(n)) {
+            self.warn(warning);
         }
+    }
+
+    /// Warns that the objects of the opacity masks in pattern `name`, whose definition holds copies of
+    /// its art without ids ([`Self::folded_art`]), are written without their art styles.
+    pub(super) fn lost_folded_styles(&mut self, name: &str) {
+        if self.pattern_styled.get(name).is_some_and(|styled| styled.values().any(|n| loses_look(n))) {
+            self.warn(FOLDED_STYLES);
+        }
+    }
+
+    /// Is a symbol's or a pattern's definition being written?
+    fn in_definition(&self) -> bool {
+        self.in_symbol || !self.defining.is_empty()
+    }
+
+    /// May the pieces of group `id` be written here with the style of the effects beside its Pathfinder
+    /// effects: is it one of the [`applied_groups`], or of the [`defined_groups`] in a definition?
+    pub(super) fn takes_applied_style(&self, id: NodeId) -> bool {
+        self.applied_groups.contains(&id) || (self.in_definition() && self.defined_groups.contains(&id))
+    }
+
+    /// Group `id` is written as its pieces alone from here on.
+    fn leave_applied_style(&mut self, id: NodeId) {
+        self.applied_groups.remove(&id);
+        self.defined_groups.remove(&id);
     }
 
     /// Write group `n`, with its Pathfinder effects applied, with the style `name` of `applied`
@@ -2628,7 +2673,7 @@ impl Writer<'_> {
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
         let Some(copies_left) = self.copies_after(applied) else {
-            self.applied_groups.remove(&n.id);
+            self.leave_applied_style(n.id);
             return false;
         };
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
@@ -2644,19 +2689,19 @@ impl Writer<'_> {
         self.assets_back(assets);
         self.texts_back(texts, typed);
         (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
-        self.applied_groups.remove(&n.id);
+        self.leave_applied_style(n.id);
         false
     }
 
     /// Group `n` as baking left it, with its Pathfinder effects applied, and the style of the effects it
-    /// still has, for one of the [`applied_groups`] whose own style isn't written
+    /// still has, for a group that takes one ([`Self::takes_applied_style`]) whose own style isn't written
     /// ([`Self::object_style`]). `None` when it has no effects left, or the reader wouldn't read the
     /// group of the pieces as it is with that style (a member kept beside them, hidden or under a
     /// Trap, may be of any kind), or the group or an object in it is bound to a variable: a group
     /// written so loses its bindings, and one without a style keeps them. The link to a
     /// graphic style that holds the Pathfinder effects is left out.
     pub(super) fn applied_style(&mut self, n: &Node) -> Option<(Node, String)> {
-        if !self.applied_groups.contains(&n.id) || n.appearance.effects.is_empty() {
+        if !self.takes_applied_style(n.id) || n.appearance.effects.is_empty() {
             return None;
         }
         let bindings = &self.doc.variables.bindings;
@@ -3796,10 +3841,9 @@ impl Writer<'_> {
     }
 
     /// Is the art being written that of a symbol's definition itself: not an opacity mask's in it, nor
-    /// art drawn for a live object or an instance in it, nor on a large canvas, whose symbols the reader
-    /// doesn't open with type in them?
+    /// art drawn for a live object or an instance in it?
     fn in_symbols_own_art(&self) -> bool {
-        self.in_symbol && self.symbols_live && self.hidden == 0 && self.nest == 1
+        self.in_symbol && self.hidden == 0 && self.nest == 1
     }
 
     /// Is the art being written on the layers that of the document or of a symbol whose instance is
@@ -4636,7 +4680,7 @@ impl Writer<'_> {
         // the group's drawn look. The hidden members of a group whose Pathfinder effects are applied
         // are in `orig` alone ([`pieces`]).
         let children = match &n.kind {
-            NodeKind::Group { children: baked, .. } if self.member_styles && !self.applied_groups.contains(&orig.id) => baked,
+            NodeKind::Group { children: baked, .. } if self.member_styles && !self.takes_applied_style(orig.id) => baked,
             _ => children,
         };
         if orig.extras().objects_on_path.is_some() {
