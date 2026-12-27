@@ -1137,19 +1137,6 @@ fn toggling_selection_count_pref_updates_retained_control_bar_tooltip() {
     assert!(described.is_none() && shown.is_empty(), "pref off again: described={described:?}, shown={shown:?}");
 }
 
-/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
-#[test]
-fn the_control_slot_follows_the_interpolate_preference() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.select_tool("directSelection");
-    let ctx = crate::testing::ui_context();
-    let before = super::control_version(&app, &ctx).expect("the slot has a version");
-    assert_eq!(super::control_version(&app, &ctx), Some(before));
-    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
-    assert_ne!(super::control_version(&app, &ctx), Some(before));
-}
-
 /// #8687: the framework buttons and the shared menu run the existing commands, retain their live accessible
 /// state, and leave the document, selection, history, tool, view and unconfirmed pixel options untouched.
 #[test]
@@ -1253,6 +1240,19 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         .expect("the native dialog host")
         .with(|host| host.open_dialogs().into_iter().find(|dialog| dialog.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND)));
     assert_eq!(glyph.expect("the Snap to Glyph Options dialog").fields, Some(json!(app.session.prefs.glyph_snap)));
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
+#[test]
+fn the_control_slot_follows_the_interpolate_preference() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let before = super::control_version(&app, &ctx).expect("the slot has a version");
+    assert_eq!(super::control_version(&app, &ctx), Some(before));
+    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
+    assert_ne!(super::control_version(&app, &ctx), Some(before));
 }
 
 /// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and

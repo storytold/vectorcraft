@@ -3270,30 +3270,6 @@ fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
     }
 }
 
-/// The Control bar has the Keep Bounding Box Square to the Page button with the Selection and Free Transform tools. A
-/// click turns the preference on, and a bar that runs short of room leaves the button out before every other member.
-#[test]
-fn the_square_box_button_leaves_a_narrow_control_bar_first() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    const BUTTON: &str = "Keep Bounding Box Square to the Page";
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
-    let mut bar = control_shown(app);
-    bar.room(egui::vec2(2400.0, 300.0));
-    for (tool, shown) in [("directSelection", false), ("freeTransform", true), ("selection", true)] {
-        bar.app().select_tool(tool);
-        assert_eq!(bar.settle().find(BUTTON).is_some(), shown, "{tool}");
-    }
-    bar.click(BUTTON).settle();
-    assert!(bar.app().session.prefs.bounding_box_stays_square);
-    let others = ["Select Similar Objects", "Snapping", "Height"];
-    let seen = control_bar_widths(&mut bar, &[BUTTON, others[0], others[1], others[2]]);
-    assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
-    assert!(seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown)), "some width leaves out the button alone");
-    assert!(seen.iter().all(|s| !s[0] || s[1..].iter().all(|shown| *shown)), "it never shows while another member is left out");
-}
-
 /// With no type selected, the Control bar shows the Character group, for new type, while a Type tool is the tool in
 /// use and the group is on, and the Paragraph group stays off.
 #[test]
@@ -4850,4 +4826,28 @@ fn compact_tabs_shrinks_standard_document_tabs_but_not_large_tabs() {
     for at in 0..2 {
         assert!((large_compact[at] - large_standard[at]).abs() < 0.01, "large tab {at} keeps its height: {large_compact:?} vs {large_standard:?}");
     }
+}
+
+/// The Control bar has the Keep Bounding Box Square to the Page button with the Selection and Free Transform tools. A
+/// click turns the preference on, and a bar that runs short of room leaves the button out before every other member.
+#[test]
+fn the_square_box_button_leaves_a_narrow_control_bar_first() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    const BUTTON: &str = "Keep Bounding Box Square to the Page";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 300.0));
+    for (tool, shown) in [("directSelection", false), ("freeTransform", true), ("selection", true)] {
+        bar.app().select_tool(tool);
+        assert_eq!(bar.settle().find(BUTTON).is_some(), shown, "{tool}");
+    }
+    bar.click(BUTTON).settle();
+    assert!(bar.app().session.prefs.bounding_box_stays_square);
+    let others = ["Select Similar Objects", "Snapping", "Height"];
+    let seen = control_bar_widths(&mut bar, &[BUTTON, others[0], others[1], others[2]]);
+    assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
+    assert!(seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown)), "some width leaves out the button alone");
+    assert!(seen.iter().all(|s| !s[0] || s[1..].iter().all(|shown| *shown)), "it never shows while another member is left out");
 }

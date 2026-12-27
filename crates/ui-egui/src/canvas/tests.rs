@@ -476,9 +476,6 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
 }
 
-/// A press between a Live Paint Bucket triple-click's clicks that the view tools take (a
-/// middle-button pan, a pan with Space held) counts as a press that paints nothing: the
-/// triple-click matches the fill the face had before the first click.
 /// Type turned before it went into perspective is outlined along its own box, turned with it.
 #[test]
 fn turned_type_in_perspective_is_outlined_along_its_own_box() {
@@ -499,6 +496,9 @@ fn turned_type_in_perspective_is_outlined_along_its_own_box() {
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
 }
 
+/// A press between a Live Paint Bucket triple-click's clicks that the view tools take (a
+/// middle-button pan, a pan with Space held) counts as a press that paints nothing: the
+/// triple-click matches the fill the face had before the first click.
 #[test]
 fn bucket_triple_click_with_a_view_tool_press_between_matches_the_fill_before() {
     use egui::{Event, Modifiers, PointerButton};

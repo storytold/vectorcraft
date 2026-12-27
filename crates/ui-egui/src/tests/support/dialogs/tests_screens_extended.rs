@@ -35,3 +35,10 @@ fn example(panel: &Panel) -> Option<String> {
 fn announced(panel: &Panel, text: &str) -> bool {
     panel.statuses().iter().any(|status| status.contains(text))
 }
+
+/// The controls only the extended options show.
+const EXTENDED: [&str; 7] = ["Export Preset:", "Save Preset…", "Delete Preset", "Folders:", "Insert", "Start at:", "Preset:"];
+
+fn fields(panel: &Panel) -> Value {
+    tests_export::fields(&panel.app())
+}

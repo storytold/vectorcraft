@@ -104,11 +104,11 @@ fn answered_save(command: &str) -> (VectorcraftApp, Gate, u64) {
     (app, held, saving)
 }
 
+fn uids(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.documents().iter().map(|d| d.uid).collect()
+}
+
 /// The documents File › Reopen Closed Document lists.
 fn listed(app: &VectorcraftApp) -> Vec<u64> {
     app.session.closed_documents().iter().map(|c| c.uid()).collect()
-}
-
-fn uids(app: &VectorcraftApp) -> Vec<u64> {
-    app.session.documents().iter().map(|d| d.uid).collect()
 }

@@ -836,13 +836,6 @@ mod tests {
 
     include!("../tests/support/dialogs/shapes/tests.rs");
 
-    fn says(fx: &Fixture, text: &str) -> bool {
-        let tree = fx.tree();
-        tree.keys()
-            .into_iter()
-            .any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key).is_some_and(|name| name.contains(text)))
-    }
-
     #[test]
     fn tool_options_can_be_confirmed_after_switching_documents() {
         let (mut app, mut fx) = shown();
@@ -1504,5 +1497,12 @@ mod tests {
         assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
         press_ok(&mut app, &mut fx, "arc");
         assert!(app.session.prefs.ease_arc_ends);
+    }
+
+    fn says(fx: &Fixture, text: &str) -> bool {
+        let tree = fx.tree();
+        tree.keys()
+            .into_iter()
+            .any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key).is_some_and(|name| name.contains(text)))
     }
 }

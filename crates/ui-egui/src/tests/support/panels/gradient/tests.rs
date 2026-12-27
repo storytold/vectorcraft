@@ -17,14 +17,14 @@ struct Rig {
 }
 
 impl Rig {
-    /// The panel alone.
-    fn new(app: VectorcraftApp) -> Self {
-        Self::with(app, show)
-    }
-
     /// Whether the control named `label` is disabled.
     fn disabled(&self, label: &str) -> bool {
         self.fixture.tree().is_disabled_key(self.target(label).node)
+    }
+
+    /// The panel alone.
+    fn new(app: VectorcraftApp) -> Self {
+        Self::with(app, show)
     }
 
     /// `draw` (the panel, or the panel with others) over `app`.

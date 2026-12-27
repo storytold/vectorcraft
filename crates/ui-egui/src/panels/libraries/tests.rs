@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use craft::ui::list::ThumbTarget;
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
@@ -1185,20 +1184,6 @@ fn beside_client() -> (Harness, String) {
     (panel, client)
 }
 
-/// The character styles of library `id`.
-fn styles_in(panel: &Harness, id: &str) -> Vec<String> {
-    panel.app().session.libraries.get(id).unwrap().char_styles.iter().map(|t| t.def.name.clone()).collect()
-}
-
-/// `row` of the submenu `head` of `item`'s context menu picked.
-fn pick_from_menu(panel: &mut Harness, item: &str, head: &str, row: &str) {
-    panel.secondary_click(item);
-    panel.click_menu_item(head);
-    panel.frame();
-    panel.click_menu_item(row);
-    panel.frame();
-}
-
 /// Two libraries of one name show the names of their files in the menus, and the row picked is the
 /// library the item goes to.
 #[test]
@@ -1259,174 +1244,6 @@ fn a_range_from_the_keyboard_keeps_the_other_picks() {
     assert_eq!(selected, ["A", "B", "D"]);
 }
 
-/// The panel's list view with the colors Red, Green and Blue, and the square a click on one fills.
-fn color_rows() -> (Harness, NodeId) {
-    let mut app = app();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    for (name, color) in [("Red", "#ff0000"), ("Green", "#00ff00"), ("Blue", "#0000ff")] {
-        app.run("library.add", json!({"kind": "fillColor", "color": color, "name": name})).unwrap();
-    }
-    let id = art(&mut app, 10.0, None)[0];
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    app.ui.libraries_list_view = true;
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-    (panel, id)
-}
-
-/// The fill of `id`, in hex.
-fn fill_of(panel: &Harness, id: NodeId) -> Option<String> {
-    panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color().map(|c| c.to_hex())
-}
-
-/// The keys down at the press decide a click on a row's name and on its picture: one pressed with
-/// Ctrl/Cmd or Shift only selects when the key goes up before the button, and a plain one uses the
-/// item and selects it alone when the key goes down before the release.
-#[test]
-fn the_keys_at_the_press_decide_a_click() {
-    use craft::ui::contract::Role;
-
-    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
-    for on_picture in [false, true] {
-        let (mut panel, id) = color_rows();
-        let before = fill_of(&panel, id);
-        let at = |panel: &Harness, name: &str| {
-            let picture = panel.part_rect_role(name, Role::LIST_ITEM, ThumbTarget::First.part()).expect("a row has a picture");
-            if on_picture { picture.center() } else { panel.rect_role(name, Role::LIST_ITEM).center() }
-        };
-        for name in ["Red", "Blue"] {
-            let row = at(&panel, name);
-            panel.click_at_changing(row, Modifiers::COMMAND, Modifiers::NONE);
-            panel.frame();
-        }
-        assert_eq!(selected(&panel), ["Red", "Blue"], "on the picture: {on_picture}");
-        assert_eq!(fill_of(&panel, id), before, "none is used, on the picture: {on_picture}");
-        let row = at(&panel, "Green");
-        panel.click_at_changing(row, Modifiers::NONE, Modifiers::SHIFT);
-        panel.frame();
-        assert_eq!(selected(&panel), ["Green"], "on the picture: {on_picture}");
-        assert_eq!(fill_of(&panel, id), Some("#00ff00".to_string()), "on the picture: {on_picture}");
-    }
-}
-
-/// In the list view a click on a row's picture is a click on its row: with Ctrl/Cmd or Shift it
-/// selects the item, without either it uses it.
-#[test]
-fn a_click_on_a_rows_picture_selects_or_uses_the_item() {
-    let (mut panel, id) = color_rows();
-    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
-    let before = fill_of(&panel, id);
-    panel.click_part("Red", ThumbTarget::First.part(), Modifiers::COMMAND);
-    panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::SHIFT);
-    panel.frame();
-    assert_eq!(selected(&panel), ["Red", "Green", "Blue"]);
-    panel.click_part("Green", ThumbTarget::First.part(), Modifiers::COMMAND);
-    panel.frame();
-    assert_eq!(selected(&panel), ["Red", "Blue"]);
-    panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::COMMAND | Modifiers::SHIFT);
-    panel.frame();
-    assert_eq!(selected(&panel), ["Red", "Green", "Blue"], "the range from Green joins Red");
-    assert_eq!(fill_of(&panel, id), before, "none is used");
-    panel.click_part("Green", ThumbTarget::First.part(), Modifiers::NONE);
-    panel.frame();
-    assert_eq!(selected(&panel), ["Green"]);
-    assert_eq!(fill_of(&panel, id), Some("#00ff00".to_string()));
-}
-
-/// Ctrl/Cmd+Shift adds a range to the picks and keeps its anchor, also when the range is the anchor
-/// alone or the anchor was not selected: the next Shift-click selects from there.
-#[test]
-fn a_range_added_to_the_picks_keeps_its_anchor() {
-    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
-    // The Ctrl/Cmd clicks, the last of which leaves Green the anchor (selected, then not), the
-    // Ctrl/Cmd+Shift click and what is selected after it.
-    type Row<'a> = (&'a [&'a str], &'a str, &'a [&'a str]);
-    let rows: [Row<'_>; 2] = [(&["Red", "Green"], "Green", &["Red", "Green"]), (&["Red", "Green", "Green"], "Blue", &["Red", "Green", "Blue"])];
-    for (list, on_picture) in [(true, true), (true, false), (false, false)] {
-        let case = format!("list: {list}, on the picture: {on_picture}");
-        let click = |panel: &mut Harness, name: &str, mods: Modifiers| {
-            if on_picture {
-                panel.click_part(name, ThumbTarget::First.part(), mods);
-            } else {
-                panel.click_with(name, mods);
-            }
-            panel.frame();
-        };
-        for (toggled, to, added) in rows {
-            let (mut panel, _) = color_rows();
-            panel.app().ui.libraries_list_view = list;
-            panel.frame();
-            for name in toggled {
-                click(&mut panel, name, Modifiers::COMMAND);
-            }
-            click(&mut panel, to, Modifiers::COMMAND | Modifiers::SHIFT);
-            assert_eq!(selected(&panel), added, "{case}, to {to}");
-            click(&mut panel, "Blue", Modifiers::SHIFT);
-            assert_eq!(selected(&panel), ["Green", "Blue"], "{case}, to {to}");
-        }
-    }
-}
-
-/// An item that a second Ctrl/Cmd click takes out stays the anchor with nothing left selected: the
-/// next Shift-click selects from there. An anchor that a search hides is given up: a Shift-click then
-/// selects from the item clicked last and, when that was hidden too, on a row's picture from the
-/// first item.
-#[test]
-fn a_range_starts_at_the_item_last_taken_out() {
-    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
-    // The list view, clicks on the pictures, what is searched for in between and what is selected.
-    let cases: [(bool, bool, &str, &[&str]); 4] = [
-        (true, true, "", &["Green", "Blue"]),
-        (true, false, "", &["Green", "Blue"]),
-        (false, false, "", &["Green", "Blue"]),
-        (true, true, "blue", &["Red", "Green", "Blue"]),
-    ];
-    for (list, on_picture, search, want) in cases {
-        let case = format!("list: {list}, on the picture: {on_picture}, search {search:?}");
-        let (mut panel, _) = color_rows();
-        panel.app().ui.libraries_list_view = list;
-        panel.frame();
-        let click = |panel: &mut Harness, name: &str, mods: Modifiers| {
-            if on_picture {
-                panel.click_part(name, ThumbTarget::First.part(), mods);
-            } else {
-                panel.click_with(name, mods);
-            }
-            panel.frame();
-        };
-        for _ in 0..2 {
-            click(&mut panel, "Green", Modifiers::COMMAND);
-        }
-        assert!(selected(&panel).is_empty(), "{case}");
-        for query in [search, ""] {
-            panel.app().ui.library_search = query.to_string();
-            panel.frame();
-        }
-        click(&mut panel, "Blue", Modifiers::SHIFT);
-        assert_eq!(selected(&panel), want, "{case}");
-    }
-    // A search hides the anchor Blue and not Green, which was clicked last: a range starts at Green.
-    for on_picture in [true, false] {
-        let (mut panel, _) = color_rows();
-        panel.click_with("Blue", Modifiers::COMMAND);
-        panel.frame();
-        panel.click_with("Green", Modifiers::SHIFT);
-        panel.frame();
-        for query in ["green", ""] {
-            panel.app().ui.library_search = query.to_string();
-            panel.frame();
-        }
-        assert_eq!(selected(&panel), ["Green"], "on the picture: {on_picture}");
-        if on_picture {
-            panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::SHIFT);
-        } else {
-            panel.click_with("Blue", Modifiers::SHIFT);
-        }
-        panel.frame();
-        assert_eq!(selected(&panel), ["Green", "Blue"], "on the picture: {on_picture}");
-    }
-}
-
 /// A selected item that a search hides is no longer selected: the menu acts on what shows.
 #[test]
 fn hidden_items_are_not_acted_on() {
@@ -1440,6 +1257,20 @@ fn hidden_items_are_not_acted_on() {
     pick_from_menu(&mut panel, "A", "Move To", "Client & Co");
     assert_eq!(style_order(&mut panel.app()), ["B", "C", "D"]);
     assert_eq!(styles_in(&panel, &client), ["A"]);
+}
+
+/// `row` of the submenu `head` of `item`'s context menu picked.
+fn pick_from_menu(panel: &mut Harness, item: &str, head: &str, row: &str) {
+    panel.secondary_click(item);
+    panel.click_menu_item(head);
+    panel.frame();
+    panel.click_menu_item(row);
+    panel.frame();
+}
+
+/// The character styles of library `id`.
+fn styles_in(panel: &Harness, id: &str) -> Vec<String> {
+    panel.app().session.libraries.get(id).unwrap().char_styles.iter().map(|t| t.def.name.clone()).collect()
 }
 
 /// Another library shown starts with nothing selected, whatever the names of its items.

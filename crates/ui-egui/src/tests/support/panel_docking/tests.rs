@@ -15,6 +15,11 @@ struct Harness {
 }
 
 impl Harness {
+    /// The first node named `label` in the last frame.
+    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
+        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
+    }
+
     /// Create a blank document and settle the initial docking layout over three frames.
     fn new() -> Self {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -184,11 +189,6 @@ impl Harness {
     fn focused_node(&self) -> Option<&egui::accesskit::Node> {
         let focus = self.focus?;
         self.nodes.iter().find(|(id, _)| *id == focus).map(|(_, node)| node)
-    }
-
-    /// The first node named `label` in the last frame.
-    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
-        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
     }
 }
 

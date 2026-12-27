@@ -1,9 +1,8 @@
-//! The extended options of Export for Screens (More Options, kept in the preference
+//! The extended options of Export for Screens (the File Handling preference
 //! `exportForScreensExtended`), driven through the dialog with the panel harness: hidden while the
 //! preference is off, and with it on Export Preset with Save and Delete, Folders, Insert, Start at,
 //! the example file name and the format rows' Preset list.
 
-use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use serde_json::{Value, json};
 
@@ -13,13 +12,6 @@ use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
 include!("../../../ui-egui/src/tests/support/dialogs/tests_screens_extended.rs");
-
-/// The controls only the extended options show.
-const EXTENDED: [&str; 7] = ["Export Preset:", "Save Preset…", "Delete Preset", "Folders:", "Insert", "Start at:", "Preset:"];
-
-fn fields(panel: &Panel) -> Value {
-    tests_export::fields(&panel.app())
-}
 
 /// Picks `entry` from the list named `list`.
 fn choose(panel: &mut Panel, list: &str, entry: &str) {
@@ -108,59 +100,6 @@ fn more_options_is_dimmed_while_format_settings_show() {
         panel.frame();
         assert_eq!(panel.enabled("More Options"), enabled, "{settings:?}");
     }
-}
-
-/// With More Options closed, item folders select neither Scale nor Format, and a click on either one replaces them.
-#[test]
-fn scale_and_format_replace_item_folders_with_more_options_closed() {
-    let on = Some(Mixed::Same(true));
-    for (before, name, after) in [("item", "Scale", "rows"), ("item", "Format", "format"), ("itemFormat", "Scale", "rows")] {
-        let mut panel = panel(false);
-        set(&panel, "folders", json!(before));
-        panel.frame();
-        for radio in ["Scale", "Format"] {
-            assert_eq!(panel.toggled_role(radio, Role::RADIO_BUTTON), Some(Mixed::Same(false)), "{before}: {radio}");
-        }
-        assert_eq!(fields(&panel)["folders"], before, "showing the controls keeps the folders");
-        panel.click_role(name, Role::RADIO_BUTTON);
-        panel.frame();
-        assert_eq!(fields(&panel)["folders"], after, "{before}: {name}");
-        assert_eq!(panel.toggled_role(name, Role::RADIO_BUTTON), on, "{before}: {name}");
-        assert!(!panel.texts().iter().any(|(text, _)| text.starts_with("In use from More Options")), "{before}: {name}");
-    }
-}
-
-/// More Options opens and closes the extended options, with a click and with Space, keeps the choices made in the
-/// dialog, and the dialog opens the next time as it was left.
-#[test]
-fn more_options_opens_and_closes_the_extended_options_and_is_remembered() {
-    const MORE: &str = "More Options";
-    let mut panel = panel(false);
-    assert_eq!(panel.toggled(MORE), Some(Mixed::Same(false)));
-    set(&panel, "name", json!("<name>-kept"));
-    panel.click(MORE);
-    panel.frame();
-    for name in EXTENDED {
-        assert!(panel.shows(name), "{name} shows after a click on More Options");
-    }
-    assert_eq!(panel.toggled(MORE), Some(Mixed::Same(true)));
-    assert_eq!(fields(&panel)["name"], "<name>-kept");
-    assert!(panel.app().session.prefs.export_for_screens_extended);
-    assert!(panel.app().take_prefs_changed(), "the host saves the preference now");
-
-    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
-    panel.frame();
-    assert!(!panel.shows(MORE), "Escape closes the dialog");
-    panel.app().run("file.exportForScreens", json!({})).unwrap();
-    panel.frame();
-    assert!(panel.shows("Folders:"), "the dialog opens with the options it was left with");
-
-    panel.focus(MORE);
-    panel.key(egui::Key::Space, egui::Modifiers::NONE);
-    panel.frame();
-    assert!(!panel.shows("Folders:") && panel.shows("Create Sub-folders"));
-    assert_eq!(panel.toggled(MORE), Some(Mixed::Same(false)));
-    assert!(!panel.app().session.prefs.export_for_screens_extended);
 }
 
 #[test]

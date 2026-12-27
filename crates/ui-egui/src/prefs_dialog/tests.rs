@@ -7,13 +7,6 @@ use vectorcraft_engine::cmd::prefscmds::PREF_SPECS;
 
 include!("../tests/support/prefs_dialog/tests.rs");
 
-/// Preferences open with a changed Keyboard Increment, searching for the name of preference `key`.
-fn searching_for(key: &str, increment: Value) -> crate::tests::panel_harness::Panel {
-    let mut panel = opened_for(key, increment);
-    search_for_the_name(&mut panel, key);
-    panel
-}
-
 /// One headless pass of the open window.
 fn frame(a: &mut VectorcraftApp, ctx: &egui::Context) {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(a, ui));
@@ -3495,4 +3488,11 @@ fn a_result_whose_dialog_needs_a_document_is_dimmed_without_one() {
     };
     assert!(row(true));
     assert!(!row(false));
+}
+
+/// Preferences open with a changed Keyboard Increment, searching for the name of preference `key`.
+fn searching_for(key: &str, increment: Value) -> crate::tests::panel_harness::Panel {
+    let mut panel = opened_for(key, increment);
+    search_for_the_name(&mut panel, key);
+    panel
 }
