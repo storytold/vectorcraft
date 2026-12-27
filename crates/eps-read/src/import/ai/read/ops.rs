@@ -1778,7 +1778,9 @@ pub(super) struct FilePatterns<'a> {
 
 impl FilePatterns<'_> {
     /// The paint `(name) x y scaleX scaleY angle reflect axis shear shearAxis [matrix]` sets, with the pattern's name in the
-    /// file, read by `names`. `None` when the pattern wasn't read or doesn't place ([`style_pattern`]).
+    /// file, read by `names`. A pattern whose matrix is flat (its determinant is 0) is still the paint,
+    /// which draws nothing. `None` when the pattern wasn't read, or its matrix is nearly flat or out of
+    /// range ([`crate::import::ate::pattern_places`]).
     pub(super) fn paint(&self, vals: &[V], names: &mut obj::Names) -> Option<(String, Paint)> {
         let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, obj::ReadAs::PATTERN))?;
         let finite = |n: &[f64; 6]| paint::affine(n).is_some();
@@ -1788,8 +1790,9 @@ impl FilePatterns<'_> {
         };
         let controls = vals.iter().skip_while(|v| !matches!(v, V::Str(_))).skip(1).take_while(|v| !matches!(v, V::Arr(_)));
         let controls: Vec<f64> = controls.filter_map(V::num).collect();
-        let paint = style_pattern(&name, vals.iter().rev().find_map(matrix), &controls, self.tiles, self.v7, self.shown, self.space)?;
-        Some((name, paint))
+        let paint = carried_pattern(&name, vals.iter().rev().find_map(matrix), &controls, self.tiles, self.v7, self.shown, self.space)?;
+        let paints = |xf: &Affine| crate::import::ate::pattern_places(xf) || crate::ai_ops::flat(*xf);
+        matches!(&paint, Paint::Pattern { xf, .. } if paints(xf)).then_some((name, paint))
     }
 }
 

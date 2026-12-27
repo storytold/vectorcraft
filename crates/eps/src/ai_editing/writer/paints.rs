@@ -1236,10 +1236,22 @@ impl Writer<'_> {
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
-    /// space → the document), as [`Self::pattern_line`] writes it. A pattern that can't be painted
-    /// with paints mid gray, with a warning.
+    /// space → the document), as [`Self::pattern_line`] writes it. One that `xf` flattens draws nothing
+    /// and is written with a flat matrix ([`ai_ops::flat_pattern_paint`]). A pattern that can't be
+    /// painted with paints mid gray, with a warning.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
-        match self.pattern_line(name, xf, stroke) {
+        let line = if ai_ops::flat(xf) {
+            self.define_pattern(name).map(|()| {
+                if xf.as_coeffs()[..4] != [0.0; 4] {
+                    self.warn(super::PATTERN_FLATTENED);
+                }
+                let at = (self.to_art * xf).translation();
+                ai_ops::flat_pattern_paint(self.patterns.written_name(name).unwrap_or(name), at, stroke)
+            })
+        } else {
+            self.pattern_line(name, xf, stroke)
+        };
+        match line {
             Ok(line) => {
                 // Indirect pattern paint (for example in brush art) also prevents a live symbol
                 // instance: the canvas keeps its pattern phase fixed when placing that instance.
@@ -1271,8 +1283,8 @@ impl Writer<'_> {
     pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
         let h = self.patterns.tile(name).or_else(|| self.pattern_cell(name))?.height();
         let m = self.to_art * xf * tile_flip(h);
-        // Keep a definition's reference readable after serialization; a singular or rounded-flat
-        // paint must not make the reader discard the entire symbol that contains it.
+        // Keep a definition's reference readable after serialization; a rounded-flat paint must not
+        // make the reader discard the entire symbol that contains it.
         written_places(m).then_some(m)
     }
 

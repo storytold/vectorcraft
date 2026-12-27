@@ -173,7 +173,9 @@
 //!   nor in a symbol's art when it is an instance; the last three when they are written live,
 //!   and a group holding any of the last four when all of them are) with live effects or linked to a
 //!   graphic style is written as its drawn look (`u`, its vector art as its geometry effects leave it,
-//!   without shadows, glows or feathers, `U`, its transparency, `0 0 Xd`, `6 () XW`), then the
+//!   `U`, its transparency, `0 0 Xd`, `6 () XW`; with [`AiEditingOptions::effect_pixels`], what the
+//!   shadows, glows, feathers and blurs of a path, group or type draw, as images and opacity
+//!   masks), then the
 //!   object itself on `%_` lines (its points painted with nothing, or with its bottom gradient fill; a
 //!   group with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
@@ -482,6 +484,9 @@ pub struct AiEditingOptions {
     /// Carry the ICC profile assigned to the document for its color mode. Colors aren't converted,
     /// and a document without an assigned profile gets none.
     pub embed_profiles: bool,
+    /// Draw the shadows, glows, feathers and blurs of paths, groups and type into their drawn looks,
+    /// which other apps show until the object is edited. Without it the looks lack them.
+    pub effect_pixels: bool,
 }
 
 /// The editing data and what it couldn't hold.
@@ -727,6 +732,7 @@ fn export_held_inner(
     let origin = ruler_origin(doc, to_art);
     let mut w = Writer::new(doc, to_art, origin);
     w.version = o.version;
+    w.effect_pixels = o.effect_pixels;
     w.template_settings = eps_page.is_some();
     w.eps_page = eps_page.map(|page| page.abs());
     // On a large canvas the layers' symbol instances are written as their art.

@@ -430,11 +430,14 @@ fn pdf_two_squares() -> Document {
 }
 
 fn pdf_three_squares() -> Document {
-    let mut page = pdf_two_squares();
+    pdf_with_right_square(pdf_two_squares())
+}
+
+fn pdf_with_right_square(mut page: Document) -> Document {
     let other = pdf_part(70.0, 86.0);
     let layer = page.layers[0].id;
     let square = page.reid(&other.layers[0].children().unwrap()[0]);
-    page.insert(Some(layer), 2, square).unwrap();
+    page.insert(Some(layer), usize::MAX, square).unwrap();
     page
 }
 
@@ -2400,6 +2403,29 @@ fn a_graphic_style_with_a_pattern_stroke_comes_in_with_it_or_with_a_note() {
         assert!(d.graphic_style(unread).is_none(), "{unread}: {warnings:?}");
         let noted = |w: &String| w.starts_with(crate::import::GRAPHIC_STYLE_LOOK_UNREAD) && w.contains(&format!("`{unread}`"));
         assert!(warnings.iter().any(noted), "{unread}: {warnings:?}");
+    }
+}
+
+/// A fill whose pattern has a flat matrix comes in live with that pattern, and draws nothing. One whose
+/// matrix is nearly flat comes in as the page's art.
+#[test]
+fn a_flat_pattern_fill_keeps_its_pattern() {
+    use vectorcraft_color::Paint;
+    let tile = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    for (scale, live) in [("0", true), ("0.0000001", false)] {
+        let body = format!("(Dots) 0 0 {scale} {scale} 0 0 0 0 0 [{scale} 0 0 {scale} 5 9] p\n{}\n{}", square_path(50, 10), square(70, 10));
+        let art = native(&(tile.to_string() + &layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
+        let page = if live { pdf_with_right_square(pdf_part(10.0, 86.0)) } else { pdf_three_squares() };
+        let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{scale}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n.contains("pattern fills (1)")), !live, "{scale}: {notes:?}");
+        let mut flat = vec![];
+        for n in doc.layers[1].children().unwrap() {
+            if let Some(Paint::Pattern { pattern, xf }) = n.appearance.fill().map(|f| &f.paint) {
+                flat.push((pattern.clone(), xf.determinant()));
+            }
+        }
+        assert_eq!(flat, if live { vec![("Dots".to_string(), 0.0)] } else { vec![] }, "{scale}");
     }
 }
 

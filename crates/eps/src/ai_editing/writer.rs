@@ -27,6 +27,7 @@ mod assets;
 mod blends;
 mod brushes;
 mod copies;
+mod effect_looks;
 mod envelopes;
 mod expanded;
 mod folds;
@@ -113,6 +114,7 @@ pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 
 pub(super) const TYPE: &str = "threaded type in opacity masks and pattern tiles and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in the pattern tiles and symbols of a large canvas, in patterns that an envelope distorts and in art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), gradients of type past what the reader reads (67,108,864 bytes in all, each run's counted), gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), type with inline graphics or ruby, and type with fills, strokes or effects of the object's own that is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that is in the art of an instance in perspective, with geometry effects other than Transforms that move it without copies, or with effects on a fill or stroke of its own, that is in the definition of a symbol where another object has the type's id, that has geometry effects and is a clipping path in a symbol's art, that has effects, gradients or patterns in an envelope, that has gradients, patterns, brushes, dashes aligned to corners or Warps in a symbol, a graph or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose art doesn't bend along a path, is too thin or too hidden to compare or is more than the reader draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners that are on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five or more than six lengths, beside a brushed stroke, shadow, glow, feather or Warp, in version 14 data, past 256 objects with such dashes, paths among them, or after 512 of them were compared with their outlines, Warps an earlier version of VectorCraft made, Warps beside effects that the drawn look is written without (shadows, glows, feathers and blurs) or beside a Calligraphic brush that varies at random, Warps on type that draws unlike its drawn look or whose comparison with it the reader has no room for (256 envelopes, images with a Warp or a Transform, paths with a Warp and objects of type with a Warp a file, and 2,048 comparisons with artboards), gradients on strokes in version 14 and 15 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke or a stroke beside a Warp, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
+pub(super) const PATTERN_FLATTENED: &str = "pattern fills and strokes flattened to a line are written with only their translation";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
 pub(super) const CLIP_PAINT: &str = "the fills and strokes of clipping paths that a plain fill and line can't draw are written as paths of their own inside the clipping (fills under the clipped art, strokes over it) in the editing data for other apps";
 pub(super) const LIVE: &str =
@@ -125,6 +127,8 @@ pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity mask
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
+pub(super) const EFFECT_LOOKS: &str = "some shadows, glows, feathers and blurs show in other apps only once their object is edited: those of images, symbol instances, meshes, blends and envelopes, of the members of a group with effects or a style, of brushed strokes, strokes of varying width and dashes aligned to corners, of objects with patterns, several gradients, effects on a fill or stroke, other live effects beside them or two shadows, glows or blurs, and those past the first 33,554,432 pixels of them. Looks that need opacity masks nested too deep keep only their vector art. Feather looks that keep a gradient may show sharp color edges";
+pub(super) const CMYK_EFFECT_LOOKS: &str = "some effect looks in this CMYK document use RGB pixels and lose their original inks";
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
@@ -783,6 +787,12 @@ pub(super) struct Writer<'a> {
     /// An object's drawn look is being written: no object in it is written with a style, and its
     /// effects are the style's.
     in_look: bool,
+    /// Drawn looks hold what shadows, glows, feathers and blurs draw ([`effect_looks`]).
+    pub(super) effect_pixels: bool,
+    /// How many more pixels of them the looks may hold.
+    look_pixels_left: usize,
+    /// The document they are drawn in, made for the first of them.
+    effect_stage: Option<Box<effect_looks::EffectStage>>,
     /// How many parts of art drawn for an object (a live object's art, a symbol instance's art, a
     /// brushed stroke's pieces) the art being written is in. Text wrap options are written only
     /// outside them, since only the document's own objects wrap type.
@@ -1085,6 +1095,9 @@ impl<'a> Writer<'a> {
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
             in_look: false,
+            effect_pixels: false,
+            look_pixels_left: effect_looks::MAX_LOOK_PIXELS,
+            effect_stage: None,
             drawn: 0,
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),

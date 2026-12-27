@@ -710,6 +710,7 @@ pub(super) fn editor_data(
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
         version,
         embed_profiles,
+        effect_pixels: true,
     };
     let spaces = crate::cmd::colormgmt::doc_cms(doc);
     cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))

@@ -13,6 +13,7 @@ use vectorcraft_doc::{
 use super::*;
 
 mod copies;
+mod effect_pixels;
 mod expanded;
 mod on_path;
 mod placed_brushes;
@@ -19644,9 +19645,46 @@ fn symbol_pattern_matrices_stay_readable_or_use_the_bounded_fallback() {
         });
         if scale == 0.00001 {
             assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine must survive serialization");
+        } else if scale == 0.0 {
+            assert_eq!(paints, [Affine::scale(0.0)], "a flat affine draws nothing and must survive serialization");
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
         } else {
             assert!(paints.is_empty() && out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
         }
+    }
+}
+
+/// A fill and a stroke whose pattern a flat matrix places draw nothing. They keep the pattern, and
+/// aren't written gray.
+#[test]
+fn a_flat_pattern_fill_and_stroke_keep_their_pattern_and_stay_clear() {
+    for (scale, warns) in [(0.0, false), (1.0, true)] {
+        let mut doc = ruled_pattern_symbol(true, vectorcraft_doc::TileType::Grid, 100.0);
+        let flat = Affine::new([scale, 0.0, 0.0, 0.0, 30.0, 40.0]);
+        let clear = || Paint::Pattern { pattern: "Rules".into(), xf: flat };
+        let board = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 50.0));
+        let n = Node::path(doc.alloc_id(), board, Appearance::basic(clear(), clear(), 3.0));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERN_FLATTENED), warns, "{:?}", out.warnings);
+        let p = program(&doc);
+        for op in ["p", "P"] {
+            let line = |l: &str| l.starts_with("(Rules) 0 0 0 0 0 0 0 0 0 [0 0 0 0 ") && l.ends_with(&format!("] {op}"));
+            assert!(p.lines().any(line), "{op}");
+        }
+        let mut kept = vec![];
+        for n in read_back(&doc).layers.iter().flat_map(|l| l.children().unwrap().iter()) {
+            for item in &n.appearance.items {
+                if let Paint::Pattern { pattern, xf } = item.paint()
+                    && xf.determinant() == 0.0
+                {
+                    kept.push((pattern.to_string(), xf.translation()));
+                }
+            }
+        }
+        assert_eq!(kept, [("Rules".to_string(), flat.translation()), ("Rules".to_string(), flat.translation())]);
     }
 }
 
@@ -22424,7 +22462,7 @@ fn effects_in_a_styled_objects_mask_are_warned_about() {
         Rect::new(10.0, 10.0, 40.0, 25.0),
         solid(Color::gray(0.0)),
         Paint::None,
-        vec![fx("blur.gaussian", serde_json::json!({}))],
+        vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
     );
     n.extras_mut().mask = Some(OpacityMask { art: Arc::new(blurred), clip: true, invert: false, disabled: false, linked: true }.into());
     doc.insert(Some(layer), usize::MAX, n).unwrap();
@@ -29550,7 +29588,7 @@ fn appearances_written_as_their_drawn_look() {
                 g
             }),
         ),
-        ("an effect the style doesn't hold", Box::new(|doc| plain_rect(doc, "B", vec![fx("blur.gaussian", serde_json::json!({}))]))),
+        ("an effect the style doesn't hold", Box::new(|doc| plain_rect(doc, "B", vec![fx("blur.gaussian", serde_json::json!({"linear": true}))]))),
         (
             "a group whose member's stroke is written as its outline",
             Box::new(|doc| {
@@ -30603,7 +30641,7 @@ fn effects_in_a_pattern_a_styled_look_uses_are_warned_about() {
         Rect::new(2.0, 2.0, 8.0, 8.0),
         solid(Color::BLACK),
         Paint::None,
-        vec![fx("blur.gaussian", serde_json::json!({}))],
+        vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
     );
     let mut grid = vectorcraft_doc::PatternDef::new("Grid", vec![Arc::new(dot)]);
     grid.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
@@ -30631,7 +30669,7 @@ fn a_style_that_isnt_written_defines_no_gradient() {
             AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(graded) }),
             AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 2.0)),
         ],
-        effects: vec![fx("blur.gaussian", serde_json::json!({}))],
+        effects: vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
         contents_index: None,
     };
     let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);

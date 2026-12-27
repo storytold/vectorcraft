@@ -933,7 +933,7 @@ fn flat_unpainted_image(n: &Node) -> bool {
 }
 
 /// Is `e` one of the effects of a [`raster_effects_image`]?
-fn raster_effect(e: &Effect) -> bool {
+pub(super) fn raster_effect(e: &Effect) -> bool {
     crate::import::IMAGE_RASTER_EFFECTS.contains(&e.id.as_str())
 }
 
@@ -1043,7 +1043,7 @@ fn warp_map_changes(e: &Effect) -> bool {
 
 /// Does `n` have a stroke with a brush that paints, one that its art style holds ([`Writer::style_text`]
 /// leaves out what paints nothing)?
-fn brushed(n: &Node) -> bool {
+pub(super) fn brushed(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none()))
 }
 
@@ -1116,7 +1116,7 @@ fn dashed_path(n: &Node) -> bool {
 }
 
 /// Is `i` a stroke with dashes aligned to corners and path ends?
-fn corner_dashed(i: &AppearanceItem) -> bool {
+pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
     matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()))
 }
 
@@ -4240,7 +4240,11 @@ impl Writer<'_> {
         // with the object's effects, and keeps the object itself: neither is cut to those groups.
         let shown_by = std::mem::take(&mut self.shown);
         self.line("u");
-        self.look_art(&drawn_look(n, orig), live.as_deref());
+        let look = drawn_look(n, orig);
+        match self.effect_look(&look, orig, live.is_some()) {
+            Some(members) => members.iter().for_each(|m| self.node(m)),
+            None => self.look_art(&look, live.as_deref()),
+        }
         self.line("U");
         self.write_xy(xy);
         self.line("0 0 Xd\n6 () XW");
@@ -4942,8 +4946,8 @@ fn filled_even_odd(n: &Node) -> bool {
 /// Can the appearance of `n` be written as a style of its own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
-/// [`live_effects_image`]), Warps on a path or compound path ([`warped_path`]), and Zig Zag, Pucker &
-/// Bloat, or Gaussian Blur with a brushed stroke.
+/// [`live_effects_image`]), Warps on a path or compound path ([`warped_path`]), Gaussian Blur on a path
+/// or compound path, and Zig Zag or Pucker & Bloat with a brushed stroke.
 /// Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
 /// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
 /// option. [`object_reads`] checks that the style preserves the effect's settings, and
@@ -4955,7 +4959,7 @@ fn own_style_holds(n: &Node) -> bool {
     let panel_only = |e: &Effect| match e.id.as_str() {
         "distort.zigZag" if brushed => false,
         "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
-        "blur.gaussian" if brushed && path => e.params["linear"].as_bool() == Some(true),
+        "blur.gaussian" if path => e.params["linear"].as_bool() == Some(true),
         id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
     };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)

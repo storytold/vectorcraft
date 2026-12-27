@@ -402,6 +402,18 @@ pub fn pattern_paint(name: &str, m: Affine, stroke: bool) -> String {
     format!("{} 0 0 1 1 0 0 0 0 0 {} {}\n", ps::bytes(name.as_bytes()), matrix(m), if stroke { 'P' } else { 'p' })
 }
 
+/// [`pattern_paint`] for a pattern placed by a [`flat`] matrix, which draws nothing: its scales and
+/// matrix are 0, and `at` is where the matrix moves the pattern.
+pub fn flat_pattern_paint(name: &str, at: craft_geom::Vec2, stroke: bool) -> String {
+    let m = Affine::new([0.0, 0.0, 0.0, 0.0, at.x, at.y]);
+    format!("{} 0 0 0 0 0 0 0 0 0 {} {}\n", ps::bytes(name.as_bytes()), matrix(m), if stroke { 'P' } else { 'p' })
+}
+
+/// Is `m` finite with a determinant of exactly 0? A pattern it places draws nothing.
+pub fn flat(m: Affine) -> bool {
+    m.is_finite() && m.determinant() == 0.0
+}
+
 /// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
 /// space with y down from the tile's upper left corner, and back: it is its own inverse.
 pub fn tile_flip(height: f64) -> Affine {
