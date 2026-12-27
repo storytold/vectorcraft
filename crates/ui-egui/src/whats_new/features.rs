@@ -286,6 +286,13 @@ const FILES: &[Feature] = &[
 
 const WORKSPACE: &[Feature] = &[
     Feature {
+        id: "0.28.actionStudio",
+        name: tl_later!("Action Studio"),
+        line: tl_later!("Press Record, and what you do becomes a list of steps. Play them again, group them, or save them as an action."),
+        pictures: pictures!("action-studio"),
+        shows: Shows::Panel(panels::action_studio::ID),
+    },
+    Feature {
         id: "0.28.bookmarks",
         name: tl_later!("History Bookmarks"),
         line: tl_later!("Keep a state of your drawing with a name, a note and a picture, and go back to it from the History panel."),

@@ -479,11 +479,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
-        PreferencesWindow::new(Bind::bound(&mut state))
-            .size(egui::vec2(800.0, 600.0))
-            .page_steps()
-            .remember(SaveKey::new("vectorcraft.preferences"))
-            .show(ui, &mut live)
+        // Without an id scope of its own, the window would start afresh when the dialog drawn before it closes.
+        ui.push_id("preferences", |ui| {
+            PreferencesWindow::new(Bind::bound(&mut state))
+                .size(egui::vec2(800.0, 600.0))
+                .page_steps()
+                .remember(SaveKey::new("vectorcraft.preferences"))
+                .show(ui, &mut live)
+        })
+        .inner
     };
     w.state = state;
     if let Some(page) = w.go_to.take() {

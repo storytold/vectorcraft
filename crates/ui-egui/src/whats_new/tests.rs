@@ -82,6 +82,28 @@ fn show_me_closes_the_list_and_opens_the_feature() {
     assert!(panel_docking::visible(&app, panels::path_length::ID));
 }
 
+/// The list closes in the pass that opens Preferences, and Preferences still scrolls to the setting.
+#[test]
+fn show_me_scrolls_preferences_to_the_setting() {
+    crate::i18n::set_current(Lang::EN);
+    let mut app = app();
+    app.run(COMMAND, json!({})).expect("the command opens the list");
+    let mut panel = Panel::showing(app, |app, ui| {
+        show(app, ui);
+        prefs_dialog::show(app, ui);
+    });
+    panel.exact_window(vec2(900.0, 1400.0));
+    for _ in 0..4 {
+        panel.frame();
+    }
+    panel.click(&format!("Show Me: {GUIDES}"));
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.app().prefs.is_some());
+    assert!(panel.in_view(GUIDES), "the row is in view");
+}
+
 /// The buttons of the feature show in the panel only while its setting is on, so Show Me opens Preferences until then.
 #[test]
 fn show_me_opens_the_panel_once_the_setting_that_shows_its_buttons_is_on() {
