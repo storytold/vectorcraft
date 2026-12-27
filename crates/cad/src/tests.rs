@@ -1501,6 +1501,40 @@ fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
     }
 }
 
+/// Images just off both sides of the region, whose brushed strokes leave them room to reach it though
+/// no brush art is painted on an image, are left out as art farther off is: the shadow of their group
+/// is reported, unless they are at 0% opacity in a version without transparency.
+#[test]
+fn the_shadow_of_images_near_the_region_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(200.0, 100.0);
+        let placed = image_and_fill_doc(Paint::None);
+        let sides = [-27.0, 207.0].map(|x| {
+            let mut im = placed.layers[0].children().unwrap()[1].as_ref().clone();
+            if let NodeKind::Image(im) = &mut im.kind {
+                im.xf = Affine::translate((x, 40.0)) * Affine::scale(5.0);
+            }
+            im.id = d.alloc_id();
+            im.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            im.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            im.opacity = opacity;
+            Arc::new(im)
+        });
+        d.images = placed.images;
+        let mut group = Node::group(d.alloc_id(), sides.to_vec());
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        for (version, holds_clear) in [(DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+            let what = format!("{version:?}, opacity {opacity}");
+            let out = export(&d, &DxfOptions { version, crop: true, preserve: Preserve::Appearance, ..opts(&d) }).unwrap();
+            assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+            let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+            assert_eq!(warned, holds_clear || opacity > 0.0, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// The shadow of a group of brushed paths is reported when they are close enough to the artboard for
 /// their brush art to be tried, and none of it reaches it: the art of a round nib, and the fill of a
 /// path too short for its brush's first copy. A clear fill on such a path draws nothing.
@@ -2217,6 +2251,7 @@ fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
 
 /// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
 /// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
+/// symbol's art. So is a path 40 pt left of the region whose nib is 100 pt wide, alone and as a
 /// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
 /// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
 /// brush art. As the clipping path of a clip group it is written the same way, without the art it
@@ -2230,6 +2265,8 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
         ("compound path", -7.0, true, true),
         ("symbol", -7.0, true, true),
         ("clip group", -7.0, true, true),
+        ("wide path", -40.0, true, true),
+        ("wide symbol", -40.0, true, true),
         ("unbrushed path", -7.0, false, false),
         ("short path", -15.0, true, false),
         ("short group", -15.0, true, false),
@@ -2245,7 +2282,7 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
         let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
             panic!("the 3 pt. Round brush")
         };
-        c.size = 20.0;
+        c.size = if what.starts_with("wide") { 100.0 } else { 20.0 };
         vectorcraft_brush::store(&mut d, &lib);
         let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
         let mut n = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue, red, 1.0);
@@ -2267,7 +2304,7 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
                 (c.blend, c.appearance) = (blend, appearance);
                 c
             }
-            "symbol" | "short symbol" => {
+            "symbol" | "wide symbol" | "short symbol" => {
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
                 Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
             }

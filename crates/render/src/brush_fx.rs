@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -324,16 +324,14 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
     }))
 }
 
-/// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: the [`brush_room::room`] of the widest stroke of `n` when it
-/// has a visible brushed stroke with a paint and of the objects in that art that have one
-/// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), at the corners those strokes turn at, and 0 when neither
-/// has one. An instance that scales the
-/// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too. 0 while [`without_brush_art`] measures.
+/// How far brush art can paint past `n`'s brushed strokes ([`vectorcraft_brush::reach`]), or past
+/// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
+/// and in the pieces live-effect plug-ins paint for that art
+/// ([`crate::fx::instance_painted_brush`]), at the corners those strokes turn at, and 0 when none has
+/// one. The exports leave the room for `n`'s own strokes and for its symbol's art too. 0 while
+/// [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    pad_inside(symbols, n, brush_room::Reshaping::Keeps)
+    pad_inside(symbols, n, Reshaping::Keeps)
 }
 
 /// [`pad`] without the room for the points brush art runs to at corners: how far the art's edges can
@@ -343,30 +341,24 @@ pub(crate) fn edge_pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     if BRUSH_ART_LEFT_OUT.get() {
         return 0.0;
     }
-    let art = widest_in_art(symbols, n).map(|w| brush_room::room(w, 1.0));
-    vectorcraft_brush::edge_reach(n).max(art.unwrap_or(0.0))
-}
-
-/// The widest brushed stroke in the art of symbol instance `n`. `None` for any other object and when
-/// that art has none.
-fn widest_in_art(symbols: &SymbolBoxes, n: &Node) -> Option<f64> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-    symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max)
+    let own = vectorcraft_brush::edge_reach(symbols, n);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| room.reach(width, 1.0));
+    own.max(vectorcraft_brush::instance_edge_reach(symbols, n, symbol, *xf)).max(pieces)
 }
 
 /// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
-pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: brush_room::Reshaping) -> f64 {
+pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> f64 {
     if BRUSH_ART_LEFT_OUT.get() || POINTS_LEFT_OUT.get() {
         return edge_pad(symbols, n);
     }
-    let own = vectorcraft_brush::reach_inside(n, around);
-    let art = widest_in_art(symbols, n).map(|w| {
-        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return brush_room::room(w, 1.0) };
-        let tip = symbols.instance_brush_tip(n, symbol).max(crate::fx::painted_brush_tip(symbols, symbol));
-        brush_room::room(w, around.tip(symbols.placed_brush_tip(n, symbol, tip, *xf)))
+    let own = vectorcraft_brush::reach_inside(symbols, n, around);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| {
+        let tip = symbols.placed_brush_tip(n, symbol, crate::fx::painted_brush_tip(symbols, symbol), *xf);
+        room.inside(around).reach(width, around.tip(tip))
     });
-    art.map_or(own, |room| own.max(room))
+    own.max(vectorcraft_brush::instance_reach(symbols, n, symbol, *xf, around)).max(pieces)
 }
 
 /// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
@@ -434,6 +426,21 @@ pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return None;
     }
     vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
+}
+
+/// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
+/// brushed stroke, show a symbol whose art draws one, or have a live-effect plug-in that paints
+/// pieces, which can have one?
+pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut measures = crate::node_checks::holds_brush(n);
+    if !measures {
+        n.walk(&mut |c| {
+            measures = measures
+                || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                    if symbols.instance_brush_width(c, symbol).is_some() || crate::fx::instance_painted_brush(symbols, c).is_some())
+        });
+    }
+    measures
 }
 
 pub use vectorcraft_brush::instance_art;

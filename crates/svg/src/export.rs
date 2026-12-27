@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -639,7 +639,7 @@ struct Writer<'a> {
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
-    art_reach: HashMap<String, f64>,
+    art_reach: HashMap<String, PaintReach>,
     /// The brushes of the document and of its placed files, each looked up when a stroke names it.
     brushes: vectorcraft_brush::BrushLookup,
     /// Features written approximately (once each).

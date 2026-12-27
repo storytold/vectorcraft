@@ -5,9 +5,11 @@
 mod blending;
 mod empty_instances;
 
+use std::any::Any;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{ControlFlow, Deref};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_geom::{Affine, Point, Rect};
@@ -93,6 +95,13 @@ type PlacementMeasure = (Placing, [u64; 4], bool);
 /// Placement, measuring frame (linear parts only), and the bits of the art stroke scale of the
 /// instance that places the art.
 type StrokeScaledPlacing = (Placing, [u64; 4], u64);
+
+/// How far brush art can paint past the visual box of an instance of the named symbol, from the
+/// brushed strokes it draws: 0 when it draws none.
+pub type BrushReach = fn(&SymbolBoxes, &Node, &str, Affine, Reshaping) -> f64;
+
+/// What [`SymbolBoxes::kept`] has made, by kind and name.
+type KeptByName = HashMap<(&'static str, String), Rc<dyn Any>>;
 
 /// Each symbol name of a document → the index of the first symbol of that name.
 pub(crate) type SymbolNames = HashMap<String, usize>;
@@ -326,7 +335,7 @@ pub struct SymbolBoxes<'a> {
     exact_geometry: bool,
     /// Set in boxes made by [`Self::with_brush_art`], and cleared while symbol art is measured
     /// ([`Self::scaled_brush_pad`]).
-    brush_art: Cell<bool>,
+    brush_art: Cell<Option<BrushReach>>,
     /// Cleared in boxes made by [`Self::without_art_strokes`], and set while symbol art is
     /// measured ([`Self::art_strokes`]).
     art_strokes: Cell<bool>,
@@ -428,6 +437,8 @@ pub struct SymbolBoxes<'a> {
     in_unkept: Cell<bool>,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
+    /// What [`Self::kept`] has made, by kind and name.
+    kept: Rc<RefCell<KeptByName>>,
     /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
     /// Preview is ignored.
     outline_placements: RefCell<HashMap<(Placing, bool), Option<Rect>>>,
@@ -781,7 +792,7 @@ impl Document {
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
-            brush_art: Cell::new(false),
+            brush_art: Cell::new(None),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
             drawn_envelopes: false,
@@ -821,6 +832,7 @@ impl Document {
             unkept: Cell::new(0),
             in_unkept: Cell::new(false),
             widths: RefCell::default(),
+            kept: Rc::default(),
             outline_placements: RefCell::default(),
             empty: RefCell::default(),
             consulted: RefCell::default(),
@@ -1005,7 +1017,7 @@ impl<'a> SymbolBoxes<'a> {
     pub fn unmeasured(&self) -> SymbolBoxes<'a> {
         let doc: &'a Document = self.doc;
         let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
-        doc.symbol_boxes().with_names(names)
+        SymbolBoxes { kept: Rc::clone(&self.kept), ..doc.symbol_boxes().with_names(names) }
     }
 
     /// [`Self::unmeasured`], without making the symbol index when these boxes have not made it.
@@ -1294,16 +1306,17 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Makes these boxes grow the visual box of each symbol instance whose art holds brushed
-    /// strokes by as far as their brush art can paint past it ([`Self::scaled_brush_pad`]). The visual
-    /// boxes of the groups, layers and live objects that hold such an instance grow with it.
-    pub fn with_brush_art(self) -> Self {
-        self.brush_art.set(true);
+    /// strokes by as far as their brush art can paint past it, which `reach` measures
+    /// (`vectorcraft_brush::instance_reach`). The visual boxes of the groups, layers and live
+    /// objects that hold such an instance grow with it.
+    pub fn with_brush_art(self, reach: BrushReach) -> Self {
+        self.brush_art.set(Some(reach));
         self
     }
 
     /// Whether these boxes were made by [`Self::with_brush_art`].
     pub(crate) fn leaves_brush_room(&self) -> bool {
-        self.brush_art.get()
+        self.brush_art.get().is_some()
     }
 
     /// Makes these boxes measure the visual box of each symbol instance without the strokes in
@@ -1647,7 +1660,7 @@ impl<'a> SymbolBoxes<'a> {
                     };
                     let placed = self.pruned(&placed).unwrap_or(placed);
                     // Brush reach is added by the outer instance.
-                    let brush = self.brush_art.replace(false);
+                    let brush = self.brush_art.take();
                     let visual = placed.bounds_in_frame(self, axes, true);
                     self.brush_art.set(brush);
                     visual
@@ -2620,29 +2633,42 @@ impl<'a> SymbolBoxes<'a> {
         self.widths.borrow().get(&(kind, name.to_string())).copied()
     }
 
+    /// What `make` gives for `name`, made once for these boxes and the boxes made from them by
+    /// [`Self::unmeasured`] for each `kind`, which names what `make` makes. `make` may call this
+    /// again for other names, and must read nothing but the document.
+    pub fn kept<T: 'static>(&self, kind: &'static str, name: &str, make: impl FnOnce() -> T) -> Rc<T> {
+        let key = (kind, name.to_string());
+        let found = self.kept.borrow().get(&key).cloned();
+        if let Some(value) = found.and_then(|value| value.downcast().ok()) {
+            return value;
+        }
+        let value = Rc::new(make());
+        self.kept.borrow_mut().insert(key, value.clone());
+        value
+    }
+
+    /// The art of the symbol named `name` that holds the brushed strokes instance `inst` draws, and
+    /// whether that is all of the symbol's art, its hidden objects included: it is for an instance
+    /// whose paint overrides show groups with a brushed stroke. `None` when the instance draws no
+    /// brushed stroke ([`Self::instance_brush_width`]).
+    pub fn brushed_art(&self, inst: &Node, name: &str) -> Option<(Arc<Node>, bool)> {
+        self.instance_brush_width(inst, name)?;
+        let art = self.symbol_art(name)?;
+        let whole = self.shown_art(inst, name).is_some_and(|shown| shown.brush.is_some());
+        Some((if whole { Arc::clone(art) } else { self.drawn_art(name, art) }, whole))
+    }
+
     /// How far the visual box of instance `inst` of the symbol named `name` grows in boxes made by
-    /// [`Self::with_brush_art`]: the [`crate::brush_room::room`] of the widest brushed stroke it
-    /// draws ([`Self::instance_brush_width`]) at the corners those strokes turn at
-    /// ([`Self::instance_brush_tip`]) once placed with `xf` and reshaped by what `around` says the
-    /// objects around the instance do to them.
+    /// [`Self::with_brush_art`] once placed with `xf`, as the [`BrushReach`] given there measures it,
+    /// with what `around` says the objects around the instance do to the corners of its art.
     /// This matches the renderer's cull bounds padding for a brushed path (`brush_fx::cull_bounds`
     /// in vectorcraft-render). Returns 0 in other boxes, while symbol art is measured, and when
     /// the art has no brushed stroke.
     pub(crate) fn scaled_brush_pad(&self, inst: &Node, name: &str, xf: Affine, around: impl FnOnce() -> Reshaping) -> f64 {
-        if !self.brush_art.get() {
-            return 0.0;
+        match self.brush_art.get() {
+            Some(reach) if self.instance_brush_width(inst, name).is_some() => reach(self, inst, name, xf, around()),
+            _ => 0.0,
         }
-        self.instance_brush_room(inst, name, xf, around)
-    }
-
-    /// The [`crate::brush_room::room`] that the brush art in instance `inst` of the symbol named `name`
-    /// needs once placed with `xf`, with what `around` says the objects around it do to its corners. 0
-    /// when it draws no brushed stroke.
-    pub fn instance_brush_room(&self, inst: &Node, name: &str, xf: Affine, around: impl FnOnce() -> Reshaping) -> f64 {
-        self.instance_brush_width(inst, name).map_or(0.0, |w| {
-            let placed = self.placed_brush_tip(inst, name, self.instance_brush_tip(inst, name), xf);
-            brush_room::room(w, around().tip(placed))
-        })
     }
 
     /// Can the art of the symbol named `name` be placed and walked ([`Self::depth`])? It may still
@@ -2897,7 +2923,7 @@ impl<'a> SymbolBoxes<'a> {
             }
         };
         // Keep exact measurement enabled for nested placements. Brush reach is added by the outer instance.
-        let brush = self.brush_art.replace(false);
+        let brush = self.brush_art.take();
         let bounds = if visual {
             let visual = art.bounds_in_frame(self, axes, true);
             if self.geometric_work_limit_hit() { None } else { craft_geom::union_opt(visual, art.bounds_in_frame(self, axes, false)) }
@@ -3231,7 +3257,7 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     fn in_art<R>(&self, f: impl FnOnce() -> R) -> R {
-        let pad = self.brush_art.replace(false);
+        let pad = self.brush_art.take();
         let strokes = self.art_strokes.replace(true);
         let consulted = self.consulted.take();
         let r = self.quickly(f);
@@ -3577,6 +3603,17 @@ pub(crate) fn without_undrawn_members<const N: usize>(copies: [&Node; N], painte
         *n.children_mut()? = list;
     }
     Some(out)
+}
+
+/// The least room left for brush art, for tests of what [`SymbolBoxes::with_brush_art`] grows: the
+/// [`brush_room::room`] of the widest brushed stroke the instance draws, at the corners those strokes
+/// turn at once placed with `xf` and reshaped by what the objects `around` it do.
+#[cfg(test)]
+pub(crate) fn least_brush_reach(symbols: &SymbolBoxes, inst: &Node, name: &str, xf: Affine, around: Reshaping) -> f64 {
+    symbols.instance_brush_width(inst, name).map_or(0.0, |w| {
+        let placed = symbols.placed_brush_tip(inst, name, symbols.instance_brush_tip(inst, name), xf);
+        brush_room::room(w, around.tip(placed))
+    })
 }
 
 /// [`ArtBox::brush`] of `art`: the widest stroke ([`crate::StrokeLayer::brush_weight`]) of the
@@ -5105,7 +5142,7 @@ mod tests {
         let holder = instance(&mut d, "Holder", Affine::translate((-5.0, 0.0)));
         let group = Node::group(d.alloc_id(), vec![Arc::new(nib.clone())]);
         let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(crate::RepeatSpec::mirror(vec![Arc::new(nib.clone())], 90.0, 10.0)));
-        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         // 16 × 1 + 8 for the 1 pt stroke.
         for n in [&nib, &holder, &group, &repeat] {
             let b = n.visual_bounds_with(&plain).unwrap();
@@ -5127,7 +5164,7 @@ mod tests {
         let line = Node::path(d.alloc_id(), shapes::line((0.0, 40.0).into(), (0.0, 60.0).into()), tapered);
         symbol(&mut d, "Tapered", vec![line]);
         let tapered = instance(&mut d, "Tapered", Affine::IDENTITY);
-        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         let b = tapered.visual_bounds_with(&plain).unwrap();
         assert_eq!(tapered.visual_bounds_with(&brushed), Some(b.inflate(56.0, 56.0)));
     }
@@ -5161,7 +5198,7 @@ mod tests {
         art.walk(&mut |n| turned = turned.max(brush_room::tip(n)));
         let (plain, needed) = (brush_room::room(1.0, 1.0), brush_room::room(1.0, turned));
         assert!(needed > plain, "the guides turn the path into a corner: {turned}");
-        let (boxes, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (boxes, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         let pad = |n: &Node| n.visual_bounds_with(&boxes).unwrap().x0 - n.visual_bounds_with(&brushed).unwrap().x0;
         for (name, n) in [("sliced", &sliced), ("held", &holder)] {
             assert!(pad(n) >= needed - 1e-6, "{name}: {} for {needed}", pad(n));
@@ -5183,7 +5220,7 @@ mod tests {
             let turned = instance(&mut d, name, Affine::rotate(0.4) * Affine::scale(0.5));
             (name, turned, instance(&mut d, name, Affine::scale_non_uniform(1.0, 0.1)))
         });
-        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         let pad = |n: &Node| n.visual_bounds_with(&plain).unwrap().x0 - n.visual_bounds_with(&brushed).unwrap().x0;
         for (name, turned, squeezed) in &placed {
             assert!((pad(turned) - 24.0 * 2f64.sqrt()).abs() < 1e-6, "{name}: {}", pad(turned));
@@ -6365,7 +6402,7 @@ mod tests {
             vec![crate::SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         symbol(&mut d, "Holder", vec![painted.clone()]);
         let holder = instance(&mut d, "Holder", Affine::IDENTITY);
-        let boxes = d.symbol_boxes().with_brush_art();
+        let boxes = d.symbol_boxes().with_brush_art(least_brush_reach);
         assert_eq!(boxes.brush_width("Brushed mask"), None);
         assert_eq!(boxes.instance_brush_width(&painted, "Brushed mask"), Some(4.0));
         let v = plain.visual_bounds_with(&boxes).unwrap();
@@ -6408,7 +6445,7 @@ mod tests {
         let squeezed = paint(instance(&mut d, "Line and clip", Affine::scale_non_uniform(1.0, 0.25)));
         symbol(&mut d, "Holder", vec![shown.clone()]);
         let holder = instance(&mut d, "Holder", Affine::IDENTITY);
-        let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         // The line's left end is the left of every box, so the boxes differ there by the room.
         let pad = |n: &Node| n.visual_bounds_with(&boxes).unwrap().x0 - n.visual_bounds_with(&with_art).unwrap().x0;
         let straight = brush_room::room(1.0, 1.0);
@@ -6453,7 +6490,7 @@ mod tests {
             ("Zig Zag in the symbol", instance(&mut d, "Zig Zag group", Affine::IDENTITY), true),
             ("an envelope in the symbol", instance(&mut d, "Envelope", Affine::IDENTITY), true),
         ];
-        let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
         for (name, n, corners) in cases {
             let pad = n.visual_bounds_with(&boxes).unwrap().x0 - n.visual_bounds_with(&with_art).unwrap().x0;
             let want = brush_room::room(1.0, if corners { brush_room::most() } else { 1.0 });
@@ -6476,7 +6513,7 @@ mod tests {
         let beside = keys.clone().map(|k| Arc::new(Node::group(d.alloc_id(), vec![k, wide.clone()])));
         for (name, keys, own) in [("alone", keys, brush_room::room(1.0, 1.0)), ("next to a wide stroke", beside, 0.0)] {
             let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
-            let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+            let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art(least_brush_reach));
             let pad = blend.visual_bounds_with(&boxes).unwrap().x0 - blend.visual_bounds_with(&with_art).unwrap().x0;
             let want = own + brush_room::room(1.0, brush_room::most()) - brush_room::room(1.0, 1.0);
             assert!((pad - want).abs() < 1e-6, "{name}: {pad}, expected {want}");

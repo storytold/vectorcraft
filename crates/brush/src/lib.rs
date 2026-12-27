@@ -14,9 +14,11 @@
 mod calli;
 mod colorize;
 mod defaults;
+mod reach;
 pub mod stored_art;
 pub mod track;
 mod warp;
+pub use reach::{Room, edge_reach, instance_edge_reach, instance_reach, reach, reach_inside, reach_within, room};
 pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
 
 use std::collections::HashMap;
@@ -26,10 +28,7 @@ use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
-    brush_room::{self, Reshaping},
-};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -2318,58 +2317,6 @@ pub fn has_brush(n: &Node) -> bool {
 /// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
     stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
-}
-
-/// How far brush art can paint past the visual box of `n`: the [`brush_room::room`] of its widest
-/// stroke at the corners its brushed strokes turn at ([`brush_room::tip`]), when `n` has a visible brushed stroke with a paint; 0 when it has
-/// none, as a brushed stroke without a paint draws no brush art. Drawable type-path strokes count too.
-/// This is the room the renderer and
-/// the exports leave for brush art when they cull.
-pub fn reach(n: &Node) -> f64 {
-    reach_inside(n, Reshaping::Keeps)
-}
-
-/// [`reach`] of `n` in objects that do `around` to the corners of the art in them.
-pub fn reach_inside(n: &Node, around: Reshaping) -> f64 {
-    widest_painted(n).map_or(0.0, |w| brush_room::room(w, around.tip(brush_room::tip(n))))
-}
-
-/// [`reach`] of `n` without the room for the points brush art runs to at corners.
-pub fn edge_reach(n: &Node) -> f64 {
-    widest_painted(n).map_or(0.0, |w| brush_room::room(w, 1.0))
-}
-
-/// The widest stroke of `n`, when it has a visible brushed stroke with a paint.
-fn widest_painted(n: &Node) -> Option<f64> {
-    let paints = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
-    let frame = n.type_path_shape();
-    let items = || n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter()));
-    let weight = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None };
-    items().any(paints).then(|| items().filter_map(weight).fold(1.0, f64::max))
-}
-
-/// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and
-/// live objects. Of a group or layer with a clipping path only the clipping path counts, as the
-/// clip keeps its members' brush art inside it. A compound path counts its own strokes only, as
-/// it is painted with its own appearance and not its paths'. Corners that effects of the groups,
-/// layers and live objects around a stroke can give it count ([`Reshaping`]). Symbol art is not looked
-/// into ([`vectorcraft_doc::SymbolBoxes::with_brush_art`] measures it).
-pub fn reach_within(n: &Node) -> f64 {
-    reach_within_inside(n, Reshaping::Keeps)
-}
-
-fn reach_within_inside(n: &Node, around: Reshaping) -> f64 {
-    let members = match &n.kind {
-        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
-        NodeKind::Compound { .. } => &[],
-        _ => n.children().map_or(&[][..], |c| &c[..]),
-    };
-    let own = reach_inside(n, around);
-    if members.is_empty() {
-        return own;
-    }
-    let around = around.max(Reshaping::of(n));
-    members.iter().map(|c| reach_within_inside(c, around)).fold(own, f64::max)
 }
 
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any

@@ -887,11 +887,11 @@ impl Exporter<'_> {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
             return Measured { bounds: grown(n.visual_bounds_with(&self.symbols), reach), members: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
+        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n)), members }
     }
 
     /// The box `n` paints in, as the walk measures it.
@@ -915,9 +915,10 @@ impl Exporter<'_> {
                     ex.doc.mounted_placement(p).is_some_and(|read| {
                         // Art that the document shows in place of the file's names the document's symbols.
                         if let Some(made) = ex.doc.baked_placed_art(&p.key).or_else(|| read.replaced_art()) {
-                            return vectorcraft_brush::reach_within(made) > 0.0 || references(ex, made, &ex.symbols, None);
+                            return vectorcraft_brush::reach_within(&ex.symbols, made) > 0.0 || references(ex, made, &ex.symbols, None);
                         }
-                        vectorcraft_brush::reach_within(&read.art) > 0.0 || references(ex, &read.art, &read.doc.symbol_boxes().quick(), Some(p))
+                        let symbols = read.doc.symbol_boxes().quick();
+                        vectorcraft_brush::reach_within(&symbols, &read.art) > 0.0 || references(ex, &read.art, &symbols, Some(p))
                     })
                 }
                 NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
@@ -928,7 +929,7 @@ impl Exporter<'_> {
             }
         }
 
-        vectorcraft_brush::reach_within(n) > 0.0 || references(self, n, &self.symbols, None)
+        vectorcraft_brush::reach_within(&self.symbols, n) > 0.0 || references(self, n, &self.symbols, None)
     }
 
     pub(super) fn node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool) {

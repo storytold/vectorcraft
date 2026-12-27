@@ -168,19 +168,17 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
-/// Does `n` hold type with an inline graphic, which draws the art of a symbol?
-pub(crate) fn holds_inline_graphic(n: &Node) -> bool {
-    let mut holds = false;
-    n.walk(&mut |c| holds |= matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())));
-    holds
-}
-
-/// Does `n` hold a brushed stroke, on an object or on the type path of type?
-pub(crate) fn holds_brushed_stroke(n: &Node) -> bool {
+/// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
+/// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
+/// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.
+pub(crate) fn holds_brush(n: &Node) -> bool {
     let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
     let mut holds = false;
     n.walk(&mut |c| {
-        holds |= brushed(&c.appearance) || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed));
+        holds = holds
+            || brushed(&c.appearance)
+            || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed))
+            || effects::has_painted_effects(c);
     });
     holds
 }
@@ -198,6 +196,12 @@ pub(crate) fn measures_symbol_art(n: &Node) -> bool {
         }
     });
     measures
+}
+
+/// Does `n` hold an object that is measured by art the document keeps elsewhere: symbol art
+/// ([`measures_symbol_art`]), or a brushed stroke ([`holds_brush`]), whose brush art can show symbols?
+pub(crate) fn holds_named_art(n: &Node) -> bool {
+    measures_symbol_art(n) || holds_brush(n)
 }
 
 /// Is `a` left out of a frame `doc` draws with `opts`, before any culling: hidden, a template or

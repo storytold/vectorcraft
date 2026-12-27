@@ -1377,7 +1377,7 @@ fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
 /// Is `art`, a pattern's, something and within `tile`, measured as [`tile_holds_art`] says?
 pub(super) fn art_within(art: &[Arc<Node>], tile: Rect, doc: &Document) -> bool {
     let symbols = doc.symbol_boxes();
-    let symbol_brushes = doc.symbol_boxes().with_brush_art();
+    let symbol_brushes = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let check = TileCheck {
         doc,
         symbols: &symbols,
@@ -1419,7 +1419,7 @@ impl TileCheck<'_, '_> {
                     Some(k) if *clip => &children[k..=k],
                     _ => &children[..],
                 };
-                fits(vectorcraft_brush::reach(n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
+                fits(vectorcraft_brush::reach(self.symbols, n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return fits(0.0) };
@@ -1461,7 +1461,8 @@ impl TileCheck<'_, '_> {
                 })
             }
             _ => {
-                if !fits(vectorcraft_brush::reach_within(n)) || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
+                if !fits(vectorcraft_brush::reach_within(self.symbols, n))
+                    || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
                 {
                     return false;
                 }
@@ -1594,6 +1595,27 @@ mod tests {
         defs.truncate(len, used);
         assert_eq!(uses(&defs), [false, true, false]);
         assert_eq!(defs.name_at(3, true), None);
+    }
+
+    /// A group with a brushed stroke of its own stays within the tile only when the room its brush
+    /// takes does: the 100 pt it has to each side hold a 3 pt nib, and not a 300 pt one.
+    #[test]
+    fn a_tile_holds_a_group_only_when_the_room_for_its_brush_fits() {
+        for (size, holds) in [(3.0, true), (300.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+            let brush = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+            vectorcraft_brush::store(&mut d, &[brush]);
+            let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 110.0, 110.0));
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let member = Node::path(d.alloc_id(), square, look);
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(member)]);
+            group.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            group.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+            let mut def = PatternDef::new("Tile", vec![std::sync::Arc::new(group)]);
+            def.tile = Rect::new(0.0, 0.0, 210.0, 210.0);
+            assert_eq!(tile_holds_art(&def, &d), holds, "a {size} pt nib");
+        }
     }
 
     /// A pattern's definition is found by its name.
@@ -1755,7 +1777,7 @@ mod tests {
         // GUARDS: every stroke of the tile walked the art of each symbol again.
         let (mut doc, def) = marked_tile(Node::group(NodeId(0), vec![Arc::new(dot()), Arc::new(again())]), 2);
         doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
-        let (symbols, symbol_brushes) = (doc.symbol_boxes(), doc.symbol_boxes().with_brush_art());
+        let (symbols, symbol_brushes) = (doc.symbol_boxes(), doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach));
         let check = TileCheck {
             doc: &doc,
             symbols: &symbols,

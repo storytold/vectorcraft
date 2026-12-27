@@ -481,7 +481,7 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a EpsOptions) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             o,
             region: o.region,
             placed: Affine::IDENTITY,
@@ -897,7 +897,7 @@ impl<'a> Scene<'a> {
         // paint past its box onto the region. Brush art along glyphs starts where they end, so the
         // two add up.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
-        let reach = || vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+        let reach = || vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
         match n.visual_bounds_with(&self.symbols) {
             Some(b) if !force && off(b, 0.0) && off(b, reach()) => return,
             None if !n.is_container() => return,

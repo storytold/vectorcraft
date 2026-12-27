@@ -665,11 +665,11 @@ impl Measure<'_, '_> {
                     NodeKind::PlacedDocument(_) => true,
                     NodeKind::SymbolInstance { symbol, .. } => {
                         self.symbols.instance_brush_width(c, symbol).is_some()
-                            || super::painted_brush_width(self.symbols, symbol).is_some()
+                            || super::instance_painted_brush(self.symbols, c).is_some()
                             || shown_symbol_art_holds(self.symbols, c, "other art", &shows_other_art)
                     }
                     NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
-                    _ => vectorcraft_brush::reach(c) > 0.0 || effects::has_painted_effects(c),
+                    _ => vectorcraft_brush::reach(self.symbols, c) > 0.0 || effects::has_painted_effects(c),
                 };
         });
         found

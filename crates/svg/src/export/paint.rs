@@ -1254,7 +1254,7 @@ impl Writer<'_> {
                 if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
                     || !vectorcraft_color::cms::active().rgb_is_srgb()
                     || !uniform
-                    || !matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. } | vectorcraft_doc::NodeKind::Compound { .. })
+                    || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
                 {
                     self.warn("Some Darkness shadows require rendered images to preserve source colors, profiles and gradients");
                 }

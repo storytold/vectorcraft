@@ -2704,7 +2704,7 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
     }
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
-    let brushed = vectorcraft_brush::reach_within(n) > 0.0;
+    let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
     let reshaped = if brushed { vectorcraft_render::painted_bounds_with(&symbols, n) } else { vectorcraft_render::effect_bounds(&symbols, n) };
     craft_geom::union_opt(Some(b), reshaped)
 }
