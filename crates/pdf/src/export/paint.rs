@@ -2019,8 +2019,8 @@ impl Exporter<'_> {
 
     /// The image of the contour gradient `shown` along `path` at `scale` pixels per point: of what `page`
     /// shows when it is large, or whole without a `page`. A PDF 1.3 file clips the image to its covered
-    /// cells. An image of many parts gets coarser cells until that outline fits, as long as they show each
-    /// part and no translucent stop that the finest image missed.
+    /// cells. With `coarser`, an image of many parts gets coarser cells until that outline fits, as long
+    /// as they show each part and no translucent stop that the finest image missed.
     fn contour_raster(
         &self,
         shown: &vectorcraft_color::GradientPaint,
@@ -2028,12 +2028,12 @@ impl Exporter<'_> {
         even_odd: bool,
         scale: f64,
         fill: bool,
-        page: Option<Rect>,
+        (page, coarser): (Option<Rect>, bool),
     ) -> Result<Option<ContourRaster>, vectorcraft_effects::contour::ContourRasterError> {
         let sampled = |max_side| ContourRaster::within_on_page(shown, path, even_odd, scale, fill, (max_side, page), &Color::to_rgb);
         let fits = |image: &ContourRaster| image.has_stop_transparency || image.coverage_path(PDF13_COVERAGE, PDF13_CLIP_ELEMENTS).is_some();
         let Some(finest) = sampled(ContourRaster::MAX_SIDE)? else { return Ok(None) };
-        if self.pdf13 && !fits(&finest) {
+        if self.pdf13 && coarser && !fits(&finest) {
             let mut side = finest.coarser_side();
             while let Some(max_side) = side
                 && let Ok(Some(image)) = sampled(max_side)
@@ -2049,8 +2049,9 @@ impl Exporter<'_> {
         Ok(Some(finest))
     }
 
-    /// Draw a contour in its path's space, as a page image or a coarser whole image. If both fail, use
-    /// the first stop. In an opacity mask, a failed image makes the mask art incomplete.
+    /// Draw a contour in its path's space, as a page image, a coarser whole image or, in a PDF 1.3 file, a
+    /// coarser page image. If all fail, use the first stop. In an opacity mask, a failed image makes the
+    /// mask art incomplete.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn contour_image(
@@ -2078,7 +2079,7 @@ impl Exporter<'_> {
         let even_odd = rule == krilla::paint::FillRule::EvenOdd;
         let mut rasters = Vec::new();
         for scale in (here < on_page).then_some(on_page).into_iter().chain([here]) {
-            let Ok(raster) = self.contour_raster(&shown, geometry, even_odd, scale, fill, Some(page)) else { continue };
+            let Ok(raster) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), false)) else { continue };
             let Some(raster) = raster else { return };
             rasters.push((scale, raster));
         }
@@ -2091,18 +2092,27 @@ impl Exporter<'_> {
         });
         let mut failed = Vec::new();
         for (scale, raster) in rasters {
-            failed.push((scale, raster.bounds));
+            failed.push((scale, raster.bounds, (raster.width, raster.height)));
             if self.write_contour_image(s, paint, g, style, raster, page).is_some() {
                 return;
             }
         }
         // The whole contour, coarser, where an image of the part that shows can't be written.
         let whole_bounds = shown.contour().map(|contour| contour.bounds(geometry.bounding_box()));
-        for (scale, bounds) in failed {
-            if whole_bounds.is_some_and(|whole| whole != bounds)
-                && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, None)
-                && whole.bounds != bounds
+        for (scale, bounds, _) in &failed {
+            if whole_bounds.is_some_and(|whole| whole != *bounds)
+                && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, *scale, fill, (None, true))
+                && whole.bounds != *bounds
                 && self.write_contour_image(s, paint, g, style, whole, page).is_some()
+            {
+                return;
+            }
+        }
+        // Coarser images of the part that shows, whose covered cells a PDF 1.3 clip has room for.
+        for (scale, _, size) in failed.into_iter().filter(|_| self.pdf13) {
+            if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
+                && (image.width, image.height) != size
+                && self.write_contour_image(s, paint, g, style, image, page).is_some()
             {
                 return;
             }

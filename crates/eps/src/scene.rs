@@ -1363,7 +1363,7 @@ impl<'a> Scene<'a> {
             self.take_back_contour([body, warnings, placed, codes, left_out]);
             if !tried_whole && on_page.bounds.is_some_and(|bounds| whole != Some(bounds)) {
                 tried_whole = true;
-                let mut image = ContourImage { region: None, max_side: limit, finest: on_page.finest.take(), bounds: None };
+                let mut image = ContourImage { region: None, max_side: limit, finest: on_page.finest.take(), bounds: on_page.bounds };
                 if self.contour_image(g, bp, rule, overprint, &mut image).is_ok() {
                     return;
                 }
@@ -2953,6 +2953,10 @@ impl<'a> Scene<'a> {
         let Some(mut raster) = picture(side)? else {
             return Ok(());
         };
+        if region.is_none() && *bounds == Some(raster.bounds) {
+            // The page showed all of the contour, so this is the image that did not fit.
+            return Err(None);
+        }
         *bounds = Some(raster.bounds);
         if let Some(finest) = finest.as_ref() {
             if !raster.keeps_parts_of(finest, 1) {

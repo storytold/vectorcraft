@@ -824,6 +824,8 @@ impl ContourRaster {
                 }
             }
         }
+        // Paint past this image's box is not compared.
+        let painted: Vec<bool> = painted.into_iter().enumerate().map(|(i, paint)| paint && painted_here(i).is_some()).collect();
         let cell = if here == there { (width * height).div_ceil(columns * rows) } else { per_column * per_row };
         let Some((paint, lost)) = lost_cells(painted, width, cell, |i| painted_here(i) != Some(false)) else { return false };
         let Some((_, filled)) = lost_cells(gaps, width, cell, |i| painted_here(i) != Some(true)) else { return false };
@@ -1528,6 +1530,25 @@ mod tests {
         assert!(last.keeps_parts_of(&image(ContourRaster::MAX_SIDE), 128), "{sides:?}");
         let small = ContourRaster::within(&g, &path, false, 4.0, true, 40.0, &Color::to_rgb).unwrap().unwrap();
         assert_eq!(small.coarser_side(), None, "an image of 40 cells has no coarser one");
+    }
+
+    /// An image of a part of the shape is compared over its own box: clear where the finer one has
+    /// paint, it has lost all of that part.
+    #[test]
+    fn a_clear_image_of_a_part_loses_the_paint_in_its_own_box() {
+        let image = |bounds: Rect, width: u16, height: u16, alpha: u8| ContourRaster {
+            bounds,
+            width,
+            height,
+            rgba: [0, 0, 0, alpha].repeat(usize::from(width) * usize::from(height)),
+            has_stop_transparency: false,
+            has_visible_samples: alpha > 0,
+            is_reduced: false,
+        };
+        let whole = image(Rect::new(0.0, 0.0, 8.0, 2.0), 8, 2, 255);
+        let part = Rect::new(6.0, 0.0, 8.0, 2.0);
+        assert!(!image(part, 1, 1, 0).keeps_parts_of(&whole, 1), "a clear part");
+        assert!(image(part, 1, 1, 255).keeps_parts_of(&whole, 1), "a painted part");
     }
 
     /// A coarser image that misses a part of the shape between its cells, or most of a thin shape, is

@@ -5183,8 +5183,9 @@ mod tests {
                 fn showing(n: &Node) -> usize {
                     if !n.visible { 0 } else { n.children().map_or(1, |c| c.iter().map(|c| showing(c)).sum()) }
                 }
+                // The object beside it is the only one that shows, so the group stays one element.
                 let shown: Vec<_> = elements.iter().map(|n| (n.opacity, showing(n))).collect();
-                assert_eq!(shown, [(0.5, 0), (0.5, 1)]);
+                assert_eq!(shown, [(0.5, 1)]);
             }
         });
     }

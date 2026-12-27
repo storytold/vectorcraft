@@ -1079,7 +1079,8 @@ pub fn settle_blend_art(art: &mut Node, kept: Option<&Node>) {
         // A key is the object the document has. A step has id 0.
         let same = |k: &&Node| count_parts(k) == parts && (parts.1 == 0 || (art.id == k.id && art.id != NodeId(0)));
         match kept.filter(same) {
-            Some(k) if art.id == NodeId(0) => {
+            // One that had its random effects settled has an id of its own, and that of `kept` has none.
+            Some(k) if art.id == NodeId(0) || k.id == NodeId(0) => {
                 // The strokes and effects are those the step draws with.
                 let strokes: Vec<AppearanceItem> = art.appearance.items.iter().filter(|i| !i.is_fill()).cloned().collect();
                 let mut ap = (*k.appearance).clone();
@@ -1356,6 +1357,22 @@ mod tests {
         let ap = &d.node(NodeId(id)).unwrap().appearance;
         let marks = ap.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(f.open) } else { None }).collect();
         (ap.items.iter().filter(|i| paints_fill(i)).count(), marks)
+    }
+
+    /// A step of a blend takes its fill from the stored blend and keeps the effects it is drawn with,
+    /// also when it has an id of its own already.
+    #[test]
+    fn a_step_with_an_id_keeps_the_effects_it_is_drawn_with() {
+        let effect = |random: bool| Effect { id: "distort.transform".into(), params: serde_json::json!({"random": random}), visible: true };
+        for id in [0, 30] {
+            let mut stored = path(0, &[false], stroked());
+            stored.appearance.effects = vec![effect(true)];
+            let mut step = path(id, &[false], Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            step.appearance.effects = vec![effect(false)];
+            settle_blend_art(&mut step, Some(&stored));
+            assert_eq!(step.appearance.effects, [effect(false)], "id {id}");
+            assert!(step.appearance.items.iter().any(paints_fill), "id {id}");
+        }
     }
 
     #[test]

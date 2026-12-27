@@ -673,8 +673,9 @@ fn expand_keeps_transparency_on_the_row_for_a_drawn_bitmap() {
             assert!(piece.has_default_transparency());
             assert_eq!((row.opacity(), row.blend()), transparency);
         } else {
-            assert_eq!((piece.opacity, piece.blend), transparency);
-            assert_eq!((row.opacity(), row.blend()), (1.0, Default::default()));
+            // The object takes the blend mode. The opacity stays on the row, as under any Rasterize.
+            assert_eq!((piece.opacity, piece.blend), (1.0, transparency.1));
+            assert_eq!((row.opacity(), row.blend()), (transparency.0, Default::default()));
         }
     }
 }

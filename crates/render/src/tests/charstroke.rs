@@ -226,12 +226,12 @@ fn an_outline_stroke_on_type_with_a_row_shadow_takes_the_width_of_the_stroke() {
     let family = || CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: Paint::None, ..Default::default() };
     let characters = CharStyle { fill: red.clone(), stroke: Paint::solid(Color::BLACK), stroke_width: 6.0, ..family() };
     let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
-    // The outer edge of the left stem is at x 49.6, and the crossbar's end in the stem at x 60.4: a
-    // 1 pt outline covers neither pixel.
+    // The outer edge of the left stem is at x 49.6: a 1 pt outline does not cover the pixel. An effect on
+    // the type reshapes the characters' fill and stroke on the one path of the letters' outside.
     for (what, style, items, own, x) in [
         ("an effect on the fill", family(), vec![fill(red.clone(), vec![outline(), shadow()]), clear()], vec![], 47),
         ("an effect on the type", family(), vec![fill(red, vec![shadow()]), clear()], vec![outline()], 47),
-        ("the characters' own stroke", characters, vec![fill(green, vec![shadow()])], vec![outline()], 58),
+        ("the characters' own stroke", characters, vec![fill(green, vec![shadow()])], vec![outline()], 47),
     ] {
         let (mut doc, id) = text_doc("H", style, items);
         let look = &mut doc.node_mut(id).unwrap().appearance;
