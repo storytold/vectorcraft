@@ -141,6 +141,8 @@ impl RasterFx {
     /// any size.
     pub fn neighbor_reach(&self, line: f64) -> Option<f64> {
         let reach = match self {
+            // An Inner Glow at zero opacity is not drawn.
+            RasterFx::InnerGlow { opacity, .. } if *opacity <= 0.0 => return None,
             RasterFx::DropShadow { blur, .. }
             | RasterFx::OuterGlow { blur, .. }
             | RasterFx::InnerGlow { blur, .. }
@@ -190,7 +192,10 @@ impl RasterFx {
     /// not carry, as Feather and Inner Glow do.
     pub fn reads_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
         let around = |reach: f64| reach + self.narrow_step_extra(grid) + self.pixels_around() * grid.px;
-        self.carries_on(bounds, grid).max(self.neighbor_reach(grid.line).map_or(0.0, around)) + self.silhouette_growth(grid.line)
+        // A growth by part of a pixel blends in the whole pixel past it (`pixel::dilate_plane`).
+        let growth = self.silhouette_growth(grid.line);
+        let grown = if growth > 0.0 && grid.px > 0.0 { (growth / grid.px).ceil() * grid.px } else { growth };
+        self.carries_on(bounds, grid).max(self.neighbor_reach(grid.line).map_or(0.0, around)) + grown
     }
     /// How far (document units) this effect grows the silhouette of the art before it blurs it, with
     /// lines of the raster grid `line` apart: a quarter of a grid pixel for Outer Glow.

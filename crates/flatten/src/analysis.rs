@@ -3332,16 +3332,20 @@ mod tests {
             let carries = effects_carry(&effects::raster_effects(&n.appearance.effects), page, grid);
             assert_eq!(carries, [if id == "sharpen.unsharpMask" { reach } else { 0.0 }], "{id} with radius {radius} on {px} pt pixels");
         }
-        // Inner Glow blurs the outline around the art. Outer Glow also grows it by a quarter of a grid pixel.
-        for (id, blur, px, reach) in [
-            ("stylize.innerGlow", 4.0, 1.0, 6.0),
-            ("stylize.innerGlow", 0.5, 3.0, 3.0),
-            ("stylize.outerGlow", 4.0, 1.0, 6.25),
-            ("stylize.outerGlow", 0.5, 3.0, 3.25),
+        // Inner Glow blurs the outline around the art, unless it is at zero opacity. Outer Glow also grows it by
+        // a quarter of a grid pixel, which reads the whole pixels that this reaches into.
+        for (id, opacity, blur, px, reach) in [
+            ("stylize.innerGlow", 75, 4.0, 1.0, 6.0),
+            ("stylize.innerGlow", 75, 0.5, 3.0, 3.0),
+            ("stylize.innerGlow", 0, 4.0, 1.0, 0.0),
+            ("stylize.outerGlow", 75, 4.0, 1.0, 7.0),
+            ("stylize.outerGlow", 75, 4.0, 0.125, 6.25),
+            ("stylize.outerGlow", 75, 0.5, 3.0, 6.0),
         ] {
-            n.appearance.effects = vec![Effect { id: id.into(), params: serde_json::json!({"blur": blur}), visible: true }];
+            let params = serde_json::json!({"blur": blur, "opacity": opacity});
+            n.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
             let source = effects_source(&n, page, (page, page), effects::PixelGrid { px, line: 1.0 });
-            assert_eq!(source, page.inflate(reach, reach), "{id} with blur {blur} on {px} pt pixels");
+            assert_eq!(source, page.inflate(reach, reach), "{id} at {opacity}% with blur {blur} on {px} pt pixels");
         }
     }
 
