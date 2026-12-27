@@ -9,8 +9,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-
 use craft_geom::{FillRule, PathData};
 use craft_pathops::addons::stencil::{BRIDGE_WIDTH_RANGE, BridgeDirection, BridgeSpec, MAX_BRIDGES_PER_ISLAND, stencil_bridges};
 use serde_json::{Value, json};
@@ -19,7 +17,7 @@ use vectorcraft_doc::{Document, Node, NodeId};
 use super::super::super::edit::selected_roots;
 use super::super::super::object::choice;
 use super::super::super::pathops::{effect_leaves_nothing, length_given, node_path, shape_node, shown_pf_leaves, style_of, with_trim_param};
-use super::super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or};
+use super::super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or, textwrap};
 use crate::{EngineError, Result, Session};
 
 /// Stencil Bridges' command (the id in [`specs`]).
@@ -37,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Stencil Bridges…",
         ["Object", "Plug-ins", "Cutting Tools"],
         None,
-        "{width?: pt 0.01..1000 (2), count?: whole number 1..16 of bridges each island gets (1; fewer where it has no room and more where other islands are joined to the sheet through it), direction?: \"vertical\" | \"horizontal\" | \"shortest\" (the shortest crossing among 12 directions 15° apart) (\"vertical\"), keepOriginal?: true (the selected objects that make up the art go to a new hidden layer named \"Stencil Original\"; false: they are replaced), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} cut bridges out of the selected art so that a stencil cut from it holds together: every island (an area the art encloses, such as the inside of an O or a hole in a shape) is joined to the area around the art by strips `width` wide across the art, the shortest crossings first, then spread around the island. The art is measured by the area its outlines enclose, whatever their paint (open paths closed as a fill closes them; type by its glyph outlines; groups by their members, or by the shapes their Pathfinder effect leaves; hidden objects left out) and becomes one compound path with the gaps cut, painted as the topmost selected shape, in the place of the topmost selected object that has outlines. Selected objects with no outlines in the art stay where they are. Art with no islands, or none a bridge of the width fits, is left as it is, with a warning and no undo step; islands the cut result still encloses are counted in `unbridged`, with a warning. Art that reaches more than 10000000 pt from the origin, has more than 200000 anchors, whose combined area has more than 4000 outlines, whose outlines need more than 200000 straight segments, or that takes more work to measure than a fixed budget allows is refused. One undo step; the new path is selected → {id, islands, bridges, unbridged, original (the hidden layer's id, or null), warning?}",
+        "{width?: pt 0.01..1000 (2), count?: whole number 1..16 of bridges each island gets (1; fewer where it has no room and more where other islands are joined to the sheet through it), direction?: \"vertical\" | \"horizontal\" | \"shortest\" (the shortest crossing among 12 directions 15° apart) (\"vertical\"), keepOriginal?: true (the selected objects that make up the art go to a new hidden layer named \"Stencil Original\"; false: they are replaced), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} cut bridges out of the selected art so that a stencil cut from it holds together: every island (an area the art encloses, such as the inside of an O or a hole in a shape) is joined to the area around the art by strips `width` wide across the art, the shortest crossings first, then spread around the island. The art is measured by the area its outlines enclose, whatever their paint (open paths closed as a fill closes them; type by its glyph outlines; groups by their members, or by the shapes that the Pathfinder and geometry effects of a selected group or compound shape, or of one inside it, leave, an error when they leave no outlines in the whole selection; hidden objects left out) and becomes one compound path with the gaps cut, painted as the topmost selected shape, in the place of the topmost selected object that has outlines. Selected objects with no outlines in the art stay where they are. Art with no islands, or none a bridge of the width fits, is left as it is, with a warning and no undo step; islands the cut result still encloses are counted in `unbridged`, with a warning. Art that reaches more than 10000000 pt from the origin, has more than 200000 anchors, whose combined area has more than 4000 outlines, whose outlines need more than 200000 straight segments, or that takes more work to measure than a fixed budget allows is refused. One undo step; the new path is selected → {id, islands, bridges, unbridged, original (the hidden layer's id, or null), warning?}",
         has_selection,
         bridges
     )]
@@ -94,7 +92,7 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(top) = top else {
             let label = "Stencil Bridges";
             if removed {
-                return Err(EngineError::Other(format!("{label}: the Pathfinder effects of the selected art leave nothing")));
+                return Err(EngineError::Other(format!("{label}: the effects of the selected art leave nothing")));
             }
             return Err(EngineError::Other(format!("{label}: select paths, compound paths, groups or text")));
         };
@@ -130,12 +128,11 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, original) = s.edit("Stencil Bridges", |d, sel| {
         let mut made = shape_node(d, path, None);
         style.apply(&mut made);
-        let mut taken = vec![];
-        let id = d.wrap(&roots, |nodes| {
-            taken = nodes;
-            made
-        })?;
-        let original = if keep { Some(hide_originals(d, taken)?) } else { None };
+        textwrap::share_wrap(d, &mut made, &roots);
+        // The originals go to another layer, with the text wrap options of a live object they leave.
+        let originals = keep.then(|| roots.iter().filter_map(|id| Some(textwrap::taken_to(d, *id, None)?.into_owned())).collect());
+        let id = d.wrap(&roots, |_| made)?;
+        let original = originals.map(|nodes| hide_originals(d, nodes)).transpose()?;
         sel.set([id]);
         Ok((id, original))
     })?;
@@ -147,7 +144,7 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Put `nodes` in a new hidden layer above the others, in their order, and return its id.
-fn hide_originals(d: &mut Document, nodes: Vec<Arc<Node>>) -> Result<NodeId> {
+fn hide_originals(d: &mut Document, nodes: Vec<Node>) -> Result<NodeId> {
     let mut taken = std::collections::HashSet::new();
     d.walk(|n| {
         if n.is_layer() {
@@ -160,7 +157,7 @@ fn hide_originals(d: &mut Document, nodes: Vec<Arc<Node>>) -> Result<NodeId> {
         .unwrap_or_else(|| ORIGINAL_LAYER.to_string());
     let layer = d.add_layer(Some(&name));
     for (i, n) in nodes.into_iter().enumerate() {
-        d.insert(Some(layer), i, Arc::unwrap_or_clone(n))?;
+        d.insert(Some(layer), i, n)?;
     }
     d.node_mut(layer).ok_or(EngineError::NoNode(layer))?.visible = false;
     Ok(layer)

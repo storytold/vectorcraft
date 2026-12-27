@@ -240,6 +240,30 @@ fn a_device_n_gradient_of_a_spot_ink_over_a_process_plate_keeps_both_inks() {
     }
 }
 
+/// GUARDS: a shading's background that never shows, as the gradient covers the shape: its inks aren't
+/// used in the document, so they add no swatch and no warning.
+#[test]
+fn a_shading_background_that_does_not_show_uses_no_inks() {
+    let space = format!("[/DeviceN [/Gold /Cyan] /DeviceCMYK {} 0 R]", first_extra(1));
+    let func = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 17 >>\nstream\n{ exch 0 exch 0 }\nendstream";
+    // The swatches, and whether a color that mixes inks was noted.
+    let opens = |entries: &str| {
+        let shading = format!(
+            "<< /ShadingType 2 /ColorSpace {space} /Coords [10 0 40 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0.1] /C1 [0 0.8] /N 1 >> {entries} >>"
+        );
+        let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {shading} >> >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, "/Pattern cs /P0 scn 0 0 50 50 re f") };
+        let r = import_with_report(&pdf_with(&[page], &[func], None), &ImportOptions::default()).unwrap();
+        let names: Vec<String> = r.document.swatches.iter().map(|s| s.name.clone()).collect();
+        (names, r.warnings.iter().any(|w| w.contains("several inks")))
+    };
+    let plain = opens("/Extend [true true]");
+    assert!(!plain.1);
+    assert_eq!(opens("/Extend [true true] /Background [1 0.5]"), plain);
+    // Past the ends of this one it shows, and mixes its two inks.
+    assert!(opens("/Background [1 0.5]").1);
+}
+
 #[test]
 fn a_spot_ink_only_between_a_shadings_stops_keeps_its_swatch() {
     // Varnish and Cyan → CMYK (cyan, 0, 0, 0): Varnish draws nothing, so the shading's RGB is one
@@ -1169,6 +1193,30 @@ fn the_files_own_rgb_numbers_are_told_from_srgb_ones() {
     assert_eq!(mixed.map(|s| numbers.of(&s.color, None).is_some()), [true, false]);
 }
 
+/// The background that a shading in an ICC profile shows past its ends has its own numbers for a
+/// document of that profile, as the shading's colors do.
+#[test]
+fn a_shadings_background_keeps_its_own_numbers_in_a_profile() {
+    use crate::IccDigest;
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    let p3 = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let shading = format!(
+        "<< /ShadingType 2 /ColorSpace [/ICCBased {} 0 R] /Coords [10 0 40 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.2 0.3 0.4] \
+         /C1 [0.7 0.6 0.5] /N 1 >> /Background [0.1 0.9 0.2] >>",
+        first_extra(1)
+    );
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {shading} >> >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, "/Pattern cs /P0 scn 0 0 50 50 re f") };
+    let bytes = pdf_with(&[page], &[&vectorcraft_testkit::pdf::rgb_profile_object(&p3)], None);
+    let read = import_with_report(&bytes, &ImportOptions { placed: true, ..Default::default() }).unwrap();
+    let mut solids = vec![];
+    let color = |i: &AppearanceItem| if let Paint::Solid { color, .. } = i.paint() { Some(*color) } else { None };
+    read.document.layers.iter().for_each(|l| l.walk(&mut |n| solids.extend(n.appearance.items.iter().filter_map(color))));
+    let numbers = read.srgb_but.unwrap();
+    let own: Vec<Option<Color>> = solids.iter().map(|c| numbers.of(c, Some(IccDigest::of(&p3)))).collect();
+    assert_eq!(own, [Some(Color::rgb(0.1, 0.9, 0.2))], "{solids:?}");
+}
+
 /// Colors of the file that come in as the same sRGB numbers keep their own, in either order: one in
 /// DeviceRGB beside one in an ICC profile or of a Lab space, and two that a profile puts outside
 /// sRGB. The document has them equal, and the one they are told apart in differs by less than any
@@ -1319,7 +1367,7 @@ fn a_stop_that_changes_nothing_goes_when_colors_move_back() {
 #[test]
 fn a_stop_that_opacity_adds_to_a_profiled_gradient_has_its_numbers_in_the_profile() {
     use crate::IccDigest;
-    use crate::import_shading::fold_opacity;
+    use crate::import_shading::{fold_stop_opacity, note_added_stops};
     let digest = IccDigest::of(b"a profile");
     let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
     let mut c = Colors::new(&pdf, vec![]);
@@ -1335,7 +1383,9 @@ fn a_stop_that_opacity_adds_to_a_profiled_gradient_has_its_numbers_in_the_profil
     let ends = [(0.0, [0.75, 0.25, 0.5], [1.0, 0.0, 0.5]), (1.0, [0.25, 0.5, 0.0], [0.0, 0.0, 0.0])];
     let ends = ends.map(|(offset, comps, rgb)| GradientStop::new(offset, c.interpreted(Space::Profiled, &comps, rgb)));
     let mask = OpacityMask::new(painted([0.0, 0.5, 1.0].map(|t| GradientStop::new(t, Color::gray(t))).to_vec()), true);
-    let folded = fold_opacity(&painted(ends.to_vec()), &mask, &mut c).unwrap();
+    let gradient = painted(ends.to_vec());
+    let mut folded = fold_stop_opacity(&gradient, &mask).unwrap();
+    note_added_stops(&gradient, &mut folded, &mut c);
     let Some(Paint::Gradient(g)) = folded.appearance.items.first().map(AppearanceItem::paint) else { panic!("{folded:?}") };
     let stops: Vec<Color> = g.gradient.stops.iter().map(|s| s.color).collect();
     let numbers = c.srgb_but(|| Some(digest)).unwrap();
@@ -1537,7 +1587,7 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
         ),
         ("stencil in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_stencil, group.clone()], "", false),
         ("path in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_path, group.clone()], "", true),
-        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", true),
+        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", false),
         ("stencil in a luminosity mask", mask_art, luminosity_mask, vec![luminosity_stencil, group], "", true),
         (
             "uncoloured cell in another colour first",

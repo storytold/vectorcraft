@@ -692,7 +692,10 @@ mod tests {
             for n in lib.iter().map(|s| &s.name).chain(lib.groups.iter().map(|g| &g.name)) {
                 assert!(names.insert(n.clone()), "{}: duplicate name {n}", b.id);
             }
-            assert!(components(&lib).iter().all(|v| (0.0..=1.0).contains(v)), "{} out of range", b.id);
+            let comps = components(&lib);
+            // Every color has at least one component.
+            assert!(comps.len() >= lib.len(), "{} has {} components", b.id, comps.len());
+            assert!(comps.iter().all(|v| (0.0..=1.0).contains(v)), "{} out of range", b.id);
             assert!(lib.iter().all(|s| !s.paint.is_none() && !s.global && !s.spot));
         }
     }
@@ -732,7 +735,7 @@ mod tests {
     fn gradient_libraries_have_sorted_stops() {
         for b in GRADIENT_LIBRARIES {
             let lib = builtin_library(b.id).unwrap();
-            assert!(lib.iter().all(|s| matches!(s.paint, Paint::Gradient(_))), "{} holds gradients only", b.id);
+            assert!(!lib.is_empty() && lib.iter().all(|s| matches!(s.paint, Paint::Gradient(_))), "{} holds gradients only", b.id);
         }
         for lib in all() {
             for s in lib.iter() {

@@ -1,6 +1,7 @@
 use super::*;
 
-/// Names starting with this mark a Live Paint group, together with its sources group ([`SOURCES_NAME`]).
+/// Names starting with this mark a Live Paint group that stores no Gap Options, together with its
+/// sources group ([`SOURCES_NAME`]).
 pub const LIVE_PAINT_PREFIX: &str = "Live Paint";
 
 /// Default name of a new Live Paint group.
@@ -13,11 +14,12 @@ pub const FACE_NAME: &str = "Face";
 
 pub const EDGE_NAME: &str = "Edge";
 
-/// Is `n` a Live Paint group: an unclipped group whose name starts with [`LIVE_PAINT_PREFIX`] and
-/// that holds a group named [`SOURCES_NAME`]? A plain group with such a name is not one.
+/// Is `n` a Live Paint group: an unclipped group that holds a group named [`SOURCES_NAME`] and
+/// whose name starts with [`LIVE_PAINT_PREFIX`], or that stores Gap Options, as a Live Paint group
+/// given another name does? A plain group with such a name is not one.
 pub fn is_live_paint(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { clip: false, .. })
-        && n.name.as_deref().is_some_and(|s| s.starts_with(LIVE_PAINT_PREFIX))
+        && (n.extras().live_paint_gaps.is_some() || n.name.as_deref().is_some_and(|s| s.starts_with(LIVE_PAINT_PREFIX)))
         && sources(n).is_some_and(|s| matches!(s.kind, NodeKind::Group { .. }))
 }
 

@@ -66,12 +66,20 @@
 //! `paletteUpdate` any description: the host gets the palettes' controls when the run ends
 //! ([`crate::Realm::refresh_script_ui`]). `add()` on a shown palette gives `paletteUpdate` that
 //! palette's description, so the host's list of its controls stays in step.
+//!
+//! The handlers and listeners that `show()`, `close()`, `notify()` and a palette's event run are
+//! calls of the script's own ([`handlers`]): when the script's own code reached them, a handler may
+//! wait for `alert`, another dialog of the host's or, on a palette, the `show()` of a dialog. The
+//! palette's next event waits until the handler has returned.
+//!
 //! `update()` on a shown palette, or on a `group` or a `panel` in one, takes each event that waits
 //! for a palette of the run's engine from the host's `paletteTake` (as `paletteEvent` gives it, or
 //! `null`) and gives it to its palette, while the host's `palettePending` says one waits, giving
 //! `paletteUpdate` each palette's description before each one. When a handler's exception ends
-//! this, `update()` calls `palettePending` once more before the exception leaves it. Then, called from the script's own code (not from a
-//! handler, a callback of a built-in function, a getter or a conversion), it asks the host's
+//! this, `update()` calls `palettePending` once more before the exception leaves it. Those handlers
+//! run to their end inside `update()`, so they cannot wait. Then, called from the script's own code
+//! (not from a handler that an `update()` runs, a callback of a built-in function, a getter or a
+//! conversion), it asks the host's
 //! `paletteDraw` whether the palette is drawn now, and when it is, gives `paletteUpdate` the
 //! palette's description. On the showing dialog, or a group or panel in it, `update()` does
 //! nothing more, and on a window that is not showing it throws an `Error`. A dialog takes the
@@ -94,20 +102,22 @@
 //! `remove` throw an `Error`.
 
 mod graphics;
+mod handlers;
 
 pub(crate) use graphics::PathPart;
 pub use graphics::{CHAR, DEFAULT_FONT_SIZE, ELLIPSE_POINTS, LINE, MAX_DRAW_OPS, MAX_DRAW_POINTS, MAX_FONT_SIZE, MAX_PATH_POINTS, measure};
 
+use self::handlers::Dispatch;
 use crate::HostItem;
-use crate::builtins::{arg, constructor, data, method, native, pausable_method};
+use crate::builtins::{arg, constructor, data, method, native, pausable, pausable_method};
 use crate::heap::{Class, ENUMERABLE, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, key, string_bytes};
 use crate::host::Data;
-use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause};
+use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Reply};
 use crate::scriptui_resource::{self, Fault, Res, Spec};
 use crate::value::{Value, index_key};
 
 /// The global property, not an identifier, that the run of a palette's handler calls as
-/// `this[PALETTE_EVENT_GLOBAL]()` to take its event ([`palette_event`]).
+/// `this[PALETTE_EVENT_GLOBAL]()` to take its event ([`handlers::palette_event`]).
 pub const PALETTE_EVENT_GLOBAL: &str = "%vcPaletteEvent";
 
 /// The most controls a dialog holds, its groups and panels included.
@@ -144,7 +154,6 @@ const SELECTION: &str = "__vcSelection";
 const LIST: &str = "__vcList";
 const PALETTE_ID: &str = "__vcPaletteId";
 const SHOWN: &str = "__vcShown";
-const IN_CLOSE: &str = "__vcInClose";
 /// How many times a palette was hidden: an event it took before a hide is not its event after a
 /// later `show()`.
 const HIDES: &str = "__vcHides";
@@ -204,12 +213,13 @@ pub(crate) struct Classes {
     radio_set: ObjId,
     showing: Option<ObjId>,
     palettes: Vec<ObjId>,
-    /// Whether an `update()` is taking the waiting events ([`take_waiting`]).
+    /// Whether an `update()` is taking the waiting events ([`take_waiting`]) or the handlers of a
+    /// palette's event run, so that an `update()` takes none.
     taking: bool,
     /// The event objects whose listeners are running, innermost last.
     dispatching: Vec<ObjId>,
-    /// The containers above the targets of the running events.
-    above: Vec<ObjId>,
+    /// The windows whose `onClose` runs, innermost last.
+    in_close: Vec<ObjId>,
     /// The id the next element gets: a number no other element of the run has.
     next_id: f64,
     /// The prototype of `graphics` objects, and the `graphics` getter.
@@ -243,7 +253,7 @@ impl Classes {
         all.extend(self.showing);
         all.extend(self.palettes.iter().copied());
         all.extend(self.dispatching.iter().copied());
-        all.extend(self.above.iter().copied());
+        all.extend(self.in_close.iter().copied());
         all
     }
 }
@@ -258,13 +268,14 @@ fn is_container(kind: &str) -> bool {
     is_window(kind) || kind == "group" || kind == "panel"
 }
 
-/// Forgets the dialog that was showing, and the events that were running, when a run ended where
-/// it was.
+/// Forgets the dialog that was showing, and the events and `onClose` handlers that were running,
+/// when a run ended where it was.
 pub(crate) fn end_run(i: &mut Interp) {
     if let Some(c) = i.script_ui.as_mut() {
         c.showing = None;
+        c.taking = false;
         c.dispatching.clear();
-        c.above.clear();
+        c.in_close.clear();
         c.recording.replace(None);
     }
 }
@@ -1084,15 +1095,6 @@ fn holds(i: &Interp, top: ObjId, c: ObjId) -> JsResult<bool> {
     Ok(false)
 }
 
-/// Calls the element's handler `name` when it has one. → its result, or `None` without one.
-fn handler(i: &mut Interp, o: ObjId, name: &str) -> JsResult<Option<Value>> {
-    let f = i.get_value(&Value::Object(o), &key(name))?;
-    if !i.is_callable(&f) {
-        return Ok(None);
-    }
-    i.call(&f, &Value::Object(o), &[]).map(Some)
-}
-
 /// The radio buttons that form a set with `c`: it and the radio buttons next to it in its
 /// container, up to the first control of another kind on each side.
 fn radio_set_of(i: &Interp, c: ObjId) -> JsResult<Vec<ObjId>> {
@@ -1233,57 +1235,6 @@ fn event_stop(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Val
     Ok(Value::Undefined)
 }
 
-/// Runs the listeners for `ty` on `at` (only those for `capture` unless it is `None`), with `event`,
-/// in the order they were added. A listener that an earlier one removed does not run, even when
-/// it was added again, and neither does one registered after `cutoff`, the last registration on
-/// `at` when the event started. None runs once the palette of `taker` no longer takes the event.
-/// → whether it had any; `None` when the palette stopped taking the event.
-fn run_listeners(
-    i: &mut Interp,
-    at: ObjId,
-    ty: &str,
-    capture: Option<bool>,
-    (event, phase, cutoff): (ObjId, f64, f64),
-    taker: Taker,
-) -> JsResult<Option<bool>> {
-    let wanted = |i: &Interp| -> JsResult<Vec<(Value, f64)>> {
-        Ok(listeners_of(i, at)?
-            .into_iter()
-            .filter(|(t, _, c, n)| is_type(t, ty) && capture.is_none_or(|want| *c == want) && *n <= cutoff)
-            .map(|(_, f, _, n)| (f, n))
-            .collect())
-    };
-    let first = wanted(i)?;
-    if first.is_empty() {
-        return Ok(Some(false));
-    }
-    let functions: Vec<Value> = first.iter().map(|(f, _)| f.clone()).collect();
-    i.rooted(&functions, |i| {
-        set_open(i, event, "currentTarget", Value::Object(at))?;
-        set_open(i, event, "eventPhase", Value::Number(phase))?;
-        for (f, n) in &first {
-            if !wanted(i)?.iter().any(|(_, m)| m == n) {
-                continue;
-            }
-            if !takes(i, taker)? {
-                return Ok(None);
-            }
-            i.call(f, &Value::Object(at), &[Value::Object(event)])?;
-        }
-        Ok(Some(true))
-    })
-}
-
-/// Runs the event `ty` on the element `target`: the listeners of the containers above it that
-/// capture, its `callback`, its own listeners, then the listeners of the containers that do not
-/// capture, until one stops it. → whether the event was handled: the element had a callback or a
-/// listener for it, or a capturing listener above it stopped it. Listeners of the containers that
-/// do not capture do not count. A container that a listener took the element out of before its
-/// turn does not hear the event.
-fn dispatch(i: &mut Interp, target: ObjId, ty: &str, callback: &str) -> JsResult<bool> {
-    Ok(dispatch_for(i, target, ty, callback, None)?.unwrap_or(false))
-}
-
 /// The palette, the event it takes and the event's control, whose handlers run only while the
 /// palette takes the event ([`still_takes`]) and holds the control; `None` for a dialog, which
 /// always takes it.
@@ -1294,7 +1245,7 @@ type Taker = Option<(ObjId, ObjId, ObjId)>;
 /// ([`plain_state`])? Always true for a dialog.
 fn takes(i: &mut Interp, taker: Taker) -> JsResult<bool> {
     match taker {
-        Some((win, ev, c)) => Ok(still_takes(i, win, ev, None)? && holds(i, win, c)? && live_up(i, win, c)?),
+        Some((win, ev, c)) => Ok(still_takes(i, win, ev)? && holds(i, win, c)? && live_up(i, win, c)?),
         None => Ok(true),
     }
 }
@@ -1316,34 +1267,6 @@ fn live_up(i: &Interp, top: ObjId, c: ObjId) -> JsResult<bool> {
     Ok(false)
 }
 
-/// [`dispatch`] for the event a palette takes (`taker`): no handler or listener runs once a getter,
-/// a handler or a listener of the event closed the palette or took the event's control out of it.
-/// → `None` when that happened.
-fn dispatch_for(i: &mut Interp, target: ObjId, ty: &str, callback: &str, taker: Taker) -> JsResult<Option<bool>> {
-    let above = containers_above(i, target)?;
-    let proto = classes(i)?.event_proto;
-    i.reserve_heap(OBJECT_BYTES.saturating_add(PROP_BYTES.saturating_mul(10)))?;
-    let event = i.heap.alloc_object(Object::new(Class::Ordinary, Some(proto)));
-    // The event and the containers stay kept from collection while the listeners run.
-    let kept = match i.script_ui.as_mut() {
-        Some(c) => {
-            c.dispatching.push(event);
-            let mark = c.above.len();
-            c.above.extend(above.iter().copied());
-            mark
-        }
-        None => 0,
-    };
-    let r = run_event(i, event, target, &above, ty, callback, taker);
-    if let Some(c) = i.script_ui.as_mut() {
-        if let Some(n) = c.dispatching.iter().rposition(|e| *e == event) {
-            c.dispatching.remove(n);
-        }
-        c.above.truncate(kept);
-    }
-    r
-}
-
 /// The containers that hold `target`, innermost first. A chain longer than a dialog's nesting
 /// allows comes from objects a script made to look like elements, and is a `TypeError`.
 fn containers_above(i: &mut Interp, target: ObjId) -> JsResult<Vec<ObjId>> {
@@ -1360,100 +1283,24 @@ fn containers_above(i: &mut Interp, target: ObjId) -> JsResult<Vec<ObjId>> {
     Ok(above)
 }
 
-/// The phases of [`dispatch_for`] for the event object `event`.
-fn run_event(i: &mut Interp, event: ObjId, target: ObjId, above: &[ObjId], ty: &str, callback: &str, taker: Taker) -> JsResult<Option<bool>> {
-    i.rooted(&[Value::Object(event)], |i| {
-        let bubbles = ty != "show";
-        set_open(i, event, "type", Value::str(ty))?;
-        set_open(i, event, "target", Value::Object(target))?;
-        set_open(i, event, "bubbles", Value::Bool(bubbles))?;
-        set_open(i, event, "cancelable", Value::Bool(false))?;
-        set_open(i, event, "detail", Value::Number(if ty == "click" { 1.0 } else { 0.0 }))?;
-        let stopped = |i: &Interp| -> JsResult<bool> { Ok(slot(i, event, STOPPED)?.truthy()) };
-        // A listener registered once the event started does not hear it, in any phase.
-        let cutoff = |i: &Interp, o: ObjId| number_slot(i, o, REGISTERED);
-        let target_cutoff = cutoff(i, target)?;
-        let cutoffs = above.iter().map(|p| cutoff(i, *p)).collect::<JsResult<Vec<f64>>>()?;
-        for (p, n) in above.iter().zip(&cutoffs).rev() {
-            if !containers_above(i, target)?.contains(p) {
-                continue;
-            }
-            if run_listeners(i, *p, ty, Some(true), (event, 1.0, *n), taker)?.is_none() {
-                return Ok(None);
-            }
-            if stopped(i)? {
-                return Ok(Some(true));
-            }
-        }
-        if !takes(i, taker)? {
-            return Ok(None);
-        }
-        let f = i.get_value(&Value::Object(target), &key(callback))?;
-        // A getter for the callback may have closed the palette.
-        if !takes(i, taker)? {
-            return Ok(None);
-        }
-        let had = i.is_callable(&f);
-        if had {
-            i.call(&f, &Value::Object(target), &[])?;
-        }
-        if !takes(i, taker)? {
-            return Ok(None);
-        }
-        let Some(heard) = run_listeners(i, target, ty, None, (event, 2.0, target_cutoff), taker)? else { return Ok(None) };
-        if bubbles && !stopped(i)? {
-            for (p, n) in above.iter().zip(&cutoffs) {
-                if !containers_above(i, target)?.contains(p) {
-                    continue;
-                }
-                if run_listeners(i, *p, ty, Some(false), (event, 3.0, *n), taker)?.is_none() {
-                    return Ok(None);
-                }
-                if stopped(i)? {
-                    break;
-                }
-            }
-        }
-        Ok(Some(had || heard))
-    })
-}
-
-/// A click on the control `c` of `kind`: a check box turns over and a radio button turns on, then
-/// the click runs. → whether the click was handled, as [`dispatch`] says.
-fn click_control(i: &mut Interp, c: ObjId, kind: &str) -> JsResult<bool> {
-    Ok(click_control_for(i, c, kind, None)?.unwrap_or(false))
-}
-
-/// [`click_control`] for the click a palette takes (`taker`), as [`dispatch_for`] runs it.
-fn click_control_for(i: &mut Interp, c: ObjId, kind: &str, taker: Taker) -> JsResult<Option<bool>> {
-    if kind == "checkbox" {
-        let on = i.get_value(&Value::Object(c), &key("value"))?.truthy();
-        // A `value` getter may have disabled or hidden the box, or closed its palette.
-        if taker.is_some() && !takes(i, taker)? {
-            return Ok(None);
-        }
-        i.put(c, key("value"), Value::Bool(!on), true)?;
-    } else if kind == "radiobutton" {
-        i.put(c, key("value"), Value::Bool(true), true)?;
-    }
-    dispatch_for(i, c, "click", "onClick", taker)
-}
-
 /// `notify([event])`: simulates the control's `onClick`, `onChange` or `onChanging`.
-fn notify(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+fn notify(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Reply> {
     let (o, kind) = element(i, &this, "notify")?;
     let event = match arg(args, 0) {
         Value::Undefined if matches!(kind.as_str(), "button" | "checkbox" | "radiobutton") => "onClick".to_string(),
         Value::Undefined => "onChange".to_string(),
         v => i.to_str(&v)?.to_rust_string(),
     };
-    match event.as_str() {
-        "onClick" => click_control(i, o, &kind)?,
-        "onChange" => dispatch(i, o, "change", "onChange")?,
-        "onChanging" => dispatch(i, o, "changing", "onChanging")?,
+    let started = match event.as_str() {
+        "onClick" => Dispatch::click(i, o, &kind, None)?,
+        "onChange" => Some(Dispatch::new(i, o, "change", "onChange", None)?),
+        "onChanging" => Some(Dispatch::new(i, o, "changing", "onChanging", None)?),
         _ => return Err(error(i, "notify: give onClick, onChange or onChanging")),
     };
-    Ok(Value::Undefined)
+    match started {
+        Some(d) => handlers::dispatch(i, d),
+        None => Ok(Reply::Done(Value::Undefined)),
+    }
 }
 
 /// The index in `values` that `what` names: an index, one of the values, or a text that an
@@ -1658,18 +1505,25 @@ fn this_window(i: &mut Interp, this: &Value, what: &str) -> JsResult<(ObjId, boo
 
 /// `close([result])`: closes the dialog that is showing once the running handler returns, or the
 /// palette at once.
-fn close(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+fn close(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Reply> {
     let (o, palette) = this_window(i, &this, "close")?;
     let result = match arg(args, 0) {
         Value::Undefined => 0.0,
         v => number_arg(i, &v, "close: the result")?,
     };
     if palette {
-        close_palette(i, o)?;
-    } else if classes(i)?.showing == Some(o) {
-        set_slot(i, o, CLOSING, Value::Number(result))?;
+        return handlers::close_palette(i, o);
     }
-    Ok(Value::Undefined)
+    ask_to_close(i, o, result)?;
+    Ok(Reply::Done(Value::Undefined))
+}
+
+/// Closes the dialog `win` with `result` once the running handler returns, when it is showing.
+fn ask_to_close(i: &mut Interp, win: ObjId, result: f64) -> JsResult<()> {
+    if classes(i)?.showing == Some(win) {
+        set_slot(i, win, CLOSING, Value::Number(result))?;
+    }
+    Ok(())
 }
 
 /// `hide()`: closes the dialog that is showing with the result 0, or hides the palette, which a
@@ -1678,9 +1532,8 @@ fn close(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value
 fn hide(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let (o, palette) = this_window(i, &this, "hide")?;
     if !palette {
-        return close(i, this, &[], false);
-    }
-    if let Value::Number(id) = slot(i, o, PALETTE_ID)? {
+        ask_to_close(i, o, 0.0)?;
+    } else if let Value::Number(id) = slot(i, o, PALETTE_ID)? {
         let f = host_fn(i, "paletteHide")?;
         i.call(&f, &Value::Undefined, &[Value::Number(id)])?;
         set_slot(i, o, SHOWN, Value::Bool(false))?;
@@ -1693,21 +1546,15 @@ fn hide(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
 
 /// `update()` on a window: [`update_window`].
 fn update(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    let own = own_code(i);
+    let own = i.own_code();
     let (o, palette) = this_window(i, &this, "update")?;
     update_window(i, o, palette, own)?;
     Ok(Value::Undefined)
 }
 
-/// Whether the native running now was called from the script's own code in a run that can pause,
-/// as the host's functions find whether a run can wait.
-fn own_code(i: &Interp) -> bool {
-    i.in_slice && i.reentry == 0
-}
-
 /// `update()` on a `group` or a `panel`: [`update_window`] for the window that holds it.
 fn control_update(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    let own = own_code(i);
+    let own = i.own_code();
     let (o, kind) = element(i, &this, "update")?;
     if !is_container(&kind) {
         return Err(i.type_error("update: this is not a ScriptUI window or container"));
@@ -1721,9 +1568,9 @@ fn control_update(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult
 /// `update()` on the window `win`. On a shown palette: hands each event that waits for a palette of
 /// the run's engine to its palette ([`take_waiting`]), and then, from the script's own code (`own`),
 /// gives the host the palette's controls when the host draws it now (`paletteDraw`). The showing
-/// dialog's controls go to the host when its handler returns, since a handler runs to its end in
-/// one slice. Whether a palette shows is the host's, not its `visible` property. A window that is
-/// not showing throws.
+/// dialog's controls go to the host when its handler returns. The handlers of an event taken here
+/// run to their end before the next one, and cannot wait for a dialog. Whether a palette shows is
+/// the host's, not its `visible` property. A window that is not showing throws.
 fn update_window(i: &mut Interp, win: ObjId, palette: bool, own: bool) -> JsResult<()> {
     let showing = if palette { slot(i, win, SHOWN)?.truthy() } else { classes(i)?.showing == Some(win) };
     if !showing {
@@ -1774,10 +1621,8 @@ fn take_each(i: &mut Interp) -> JsResult<()> {
         }
         update_palettes(i)?;
         let answer = i.call(&f, &Value::Undefined, &[])?;
-        if answer.as_object().is_none() {
-            return Ok(());
-        }
-        if let Err(e) = deliver(i, answer) {
+        let Some(ev) = answer.as_object() else { return Ok(()) };
+        if let Err(e) = i.finish_task(handlers::taken(ev)) {
             // The host learns that the event's handlers have ended, as it does before the next
             // event, when a handler's exception ends the loop.
             if let Abrupt::Throw(v) = &e {
@@ -1795,16 +1640,9 @@ fn set_palettes(i: &mut Interp, f: impl FnOnce(&mut Vec<ObjId>)) {
     }
 }
 
-/// Closes the palette `win` once its `onClose` allows it: the host no longer shows it, its
-/// `visible` is false and its handlers no longer run. A `close()` while its `onClose` runs does
-/// nothing more.
-fn close_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
-    if slot(i, win, IN_CLOSE)?.truthy() {
-        return Ok(());
-    }
-    if !may_close(i, win)? {
-        return Ok(());
-    }
+/// Closes the palette `win`, whose `onClose` allowed it: the host no longer shows it, its
+/// `visible` is false and its handlers no longer run.
+fn shut_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
     if let Value::Number(id) = slot(i, win, PALETTE_ID)? {
         set_slot(i, win, PALETTE_ID, Value::Undefined)?;
         set_slot(i, win, SHOWN, Value::Bool(false))?;
@@ -1895,133 +1733,6 @@ fn refresh_palettes(i: &mut Interp) -> JsResult<()> {
     update_palettes(i)
 }
 
-/// A palette's `show()`: the host shows its description at once, then `onShow` runs, and `show()`
-/// returns `undefined` without waiting.
-fn show_palette(i: &mut Interp, win: ObjId) -> JsResult<Pause> {
-    let (desc, ..) = describe(i, win)?;
-    let id = slot(i, win, PALETTE_ID)?;
-    let f = host_fn(i, "paletteShow")?;
-    Ok(Pause { host: f, args: vec![desc, id], keep: vec![Value::Object(win)], resume: palette_shown, failed: None })
-}
-
-fn palette_shown(i: &mut Interp, keep: &[Value], id: Value) -> JsResult<Value> {
-    let Some(win) = arg(keep, 0).as_object() else { return Err(Abrupt::Internal("show lost its palette".into())) };
-    let Value::Number(_) = id else { return Err(Abrupt::Internal("the host gave the palette no id".into())) };
-    set_slot(i, win, PALETTE_ID, id)?;
-    if !classes(i)?.palettes.contains(&win) {
-        set_palettes(i, |p| p.push(win));
-    }
-    set_slot(i, win, SHOWN, Value::Bool(true))?;
-    i.put(win, key("visible"), Value::Bool(true), true)?;
-    handler(i, win, "onShow")?;
-    update_palette(i, win)?;
-    Ok(Value::Undefined)
-}
-
-/// `Window.__vcPaletteEvent()`, which the run of a palette's handler calls: takes the event from the
-/// host's `paletteEvent` and gives it to the palette the way a dialog takes the person's event. The
-/// host gets every palette's controls once the run ends ([`crate::Realm::refresh_script_ui`]). An
-/// event for a palette that has closed does nothing.
-fn palette_event(i: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    let f = host_fn(i, "paletteEvent")?;
-    let answer = i.call(&f, &Value::Undefined, &[])?;
-    // An `update()` that a handler calls while this event runs takes no waiting event, so a later
-    // event does not run before this one has finished.
-    let was = i.script_ui.as_ref().is_some_and(|c| c.taking);
-    set_taking(i, true);
-    let r = deliver(i, answer);
-    set_taking(i, was);
-    r?;
-    Ok(Value::Undefined)
-}
-
-/// Gives the host's event `answer` (`{palette, event, id, value, element}`, or anything else for
-/// none) to its palette the way a dialog takes the person's event. An event for a palette that has
-/// closed does nothing.
-fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
-    let Some(ev) = answer.as_object() else { return Ok(Value::Undefined) };
-    let mark = i.temp_roots.len();
-    i.temp_roots.push(answer.clone());
-    let r = (|| {
-        let id = slot(i, ev, "palette")?;
-        let palettes = classes(i)?.palettes;
-        let mut win = None;
-        for p in palettes {
-            if matches!((slot(i, p, PALETTE_ID)?, &id), (Value::Number(a), Value::Number(b)) if a == *b) {
-                win = Some(p);
-            }
-        }
-        let Some(win) = win else { return Ok(Value::Undefined) };
-        // A hide from here on, even one a later show() follows, ends the palette's hold on the event.
-        let hides = number_slot(i, win, HIDES)?;
-        set_slot(i, ev, HIDES, Value::Number(hides))?;
-        let event = match slot(i, ev, "event")? {
-            Value::String(s) => s.to_rust_string(),
-            _ => String::new(),
-        };
-        if event == "close" {
-            close_palette(i, win)?;
-        } else {
-            let (desc, nodes, ..) = describe_for_event(i, win, id.clone())?;
-            // A getter read in the description may have closed the palette.
-            if !still_takes(i, win, ev, None)? {
-                return Ok(Value::Undefined);
-            }
-            i.temp_roots.push(desc.clone());
-            i.temp_roots.push(Value::Object(nodes));
-            let held = list_values(i, nodes)?;
-            // The host gives the control's id, which is found again in the palette as it is now: a
-            // getter read in the description may have added or removed a control before it.
-            let at = match slot(i, ev, "element")? {
-                Value::Number(element) => {
-                    let mut at = None;
-                    for (n, v) in held.iter().enumerate().skip(1) {
-                        if let Some(c) = v.as_object()
-                            && number_slot(i, c, ID)? == element
-                        {
-                            at = Some(n);
-                            break;
-                        }
-                    }
-                    at
-                }
-                _ => match slot(i, ev, "id")? {
-                    Value::Number(n) if n >= 1.0 && n.fract() == 0.0 => Some(n as usize),
-                    _ => None,
-                },
-            };
-            // A getter read in the description may also have removed the control after the
-            // description listed it: no handler runs for it.
-            let gone = match at.filter(|&n| n >= 1 && n < held.len()) {
-                Some(n) => match held[n].as_object() {
-                    Some(c) => !holds(i, win, c)?,
-                    None => false,
-                },
-                None => true,
-            };
-            let Some(at) = at.filter(|_| !gone) else {
-                return Err(error(i, "a palette event names a control the palette no longer holds"));
-            };
-            // A getter read in the description may have disabled or hidden the control, or a
-            // container above it: the event is dropped, as the host drops one for such a control.
-            if !live_in(i, &desc, at)? {
-                return Ok(Value::Undefined);
-            }
-            // A getter read later in the description may have disabled or hidden the control or a
-            // container above it after the description recorded it: read the states again without
-            // running a getter, and drop the event unless they are all live.
-            if !live_now(i, &desc, &held, at)? || !still_takes(i, win, ev, None)? || !holds_value(i, win, &held, at)? {
-                return Ok(Value::Undefined);
-            }
-            set_slot(i, ev, "id", Value::Number(at as f64))?;
-            take_event(i, win, nodes, ev, &event, None)?;
-        }
-        Ok(Value::Undefined)
-    })();
-    i.temp_roots.truncate(mark);
-    r
-}
-
 /// Whether the element at `at` in the description `desc` ([`describe`]) is enabled and visible, and
 /// every container above it too.
 fn live_in(i: &Interp, desc: &Value, at: usize) -> JsResult<bool> {
@@ -2084,14 +1795,10 @@ fn holds_value(i: &mut Interp, win: ObjId, held: &[Value], at: usize) -> JsResul
     }
 }
 
-/// Whether the window `win` still takes the event `ev`: a dialog (`keep` is `Some`) always does,
-/// and a palette only while the host shows it under the id the event names and it has not been
-/// hidden since it took the event. A getter or a handler run for the event may have closed or
-/// hidden the palette, and shown it again.
-fn still_takes(i: &mut Interp, win: ObjId, ev: ObjId, keep: Option<&[Value]>) -> JsResult<bool> {
-    if keep.is_some() {
-        return Ok(true);
-    }
+/// Whether the palette `win` still takes the event `ev`: only while the host shows it under the id
+/// the event names and it has not been hidden since it took the event. A getter or a handler run
+/// for the event may have closed or hidden the palette, and shown it again.
+fn still_takes(i: &Interp, win: ObjId, ev: ObjId) -> JsResult<bool> {
     if !slot(i, win, SHOWN)?.truthy() || number_slot(i, ev, HIDES)? != number_slot(i, win, HIDES)? {
         return Ok(false);
     }
@@ -2110,48 +1817,23 @@ fn set_showing(i: &mut Interp, showing: Option<ObjId>) {
     }
 }
 
-/// `show()` on a dialog: gives its description to the host's `open`, then runs it ([`opened`]). On a
-/// palette: [`show_palette`].
-fn show(i: &mut Interp, this: Value, _: &[Value]) -> JsResult<Pause> {
+/// `show()` on a dialog ([`handlers::show_dialog`]) or a palette ([`handlers::show_palette`]).
+fn show(i: &mut Interp, this: Value, _: &[Value]) -> JsResult<Reply> {
     let (win, palette) = this_window(i, &this, "show")?;
     if palette {
-        return show_palette(i, win);
+        return handlers::show_palette(i, win);
     }
     match classes(i)?.showing {
-        Some(o) if o == win => return Err(error(i, "show: this dialog is already showing")),
-        Some(_) => return Err(error(i, "show: a dialog cannot open while another dialog is showing")),
-        None => {}
+        Some(o) if o == win => Err(error(i, "show: this dialog is already showing")),
+        Some(_) => Err(error(i, "show: a dialog cannot open while another dialog is showing")),
+        None => handlers::show_dialog(i, win),
     }
-    set_showing(i, Some(win));
-    set_slot(i, win, CLOSING, Value::Undefined)?;
-    let described = describe(i, win);
-    let (desc, nodes, def, cancel, lists) = match described {
-        Ok(d) => d,
-        Err(e) => {
-            set_showing(i, None);
-            return Err(e);
-        }
-    };
-    let open = match host_fn(i, "open") {
-        Ok(open) => open,
-        Err(e) => {
-            set_showing(i, None);
-            return Err(e);
-        }
-    };
-    Ok(Pause {
-        host: open,
-        args: vec![desc],
-        keep: vec![Value::Object(win), Value::Object(nodes), Value::Number(def), Value::Number(cancel), Value::Object(lists)],
-        resume: opened,
-        failed: Some(failed),
-    })
 }
 
-/// A host call of `show()` failed, or a handler threw: the dialog is no longer showing. → a stop
-/// (an Abort) the host's `end` gave; an error `end` throws gives way to the failure.
-fn failed(i: &mut Interp, keep: &[Value]) -> JsResult<()> {
-    let Some(win) = arg(keep, 0).as_object() else { return Ok(()) };
+/// A host call of the `show()` of `win` failed, or a handler threw: the dialog is no longer
+/// showing. → a stop (an Abort) the host's `end` gave; an error `end` throws gives way to the
+/// failure.
+fn failed(i: &mut Interp, win: ObjId) -> JsResult<()> {
     if classes(i).ok().and_then(|c| c.showing) != Some(win) {
         return Ok(());
     }
@@ -2172,207 +1854,6 @@ fn finish(i: &mut Interp, win: ObjId, result: f64) -> JsResult<Value> {
     let end = host_fn(i, "end")?;
     i.call(&end, &Value::Undefined, &[Value::Number(result), Value::Bool(true)])?;
     Ok(Value::Number(result))
-}
-
-/// Runs `onClose`, during which a `close()` of the same palette does nothing. → false when it
-/// returned `false`. A `close()` of a dialog that `onClose` calls belongs to the close it decides
-/// on, so after `false` the dialog waits for the next event.
-fn may_close(i: &mut Interp, win: ObjId) -> JsResult<bool> {
-    set_slot(i, win, IN_CLOSE, Value::Bool(true))?;
-    let ran = handler(i, win, "onClose");
-    set_slot(i, win, IN_CLOSE, Value::Undefined)?;
-    let closes = !matches!(ran?, Some(Value::Bool(false)));
-    if !closes {
-        set_slot(i, win, CLOSING, Value::Undefined)?;
-    }
-    Ok(closes)
-}
-
-/// Closes the dialog when a handler asked to, or asks the host's `wait` what happens next.
-fn next(i: &mut Interp, win: ObjId) -> JsResult<Value> {
-    loop {
-        i.use_fuel()?;
-        if let Value::Number(result) = slot(i, win, CLOSING)? {
-            set_slot(i, win, CLOSING, Value::Undefined)?;
-            if may_close(i, win)? {
-                return finish(i, win, result);
-            }
-            continue;
-        }
-        let (desc, nodes, def, cancel, lists) = describe(i, win)?;
-        // A getter that `describe` ran may have closed the dialog.
-        if matches!(slot(i, win, CLOSING)?, Value::Number(_)) {
-            continue;
-        }
-        let wait = host_fn(i, "wait")?;
-        i.again = Some(Pause {
-            host: wait,
-            args: vec![desc],
-            keep: vec![Value::Object(win), Value::Object(nodes), Value::Number(def), Value::Number(cancel), Value::Object(lists)],
-            resume: answered,
-            failed: Some(failed),
-        });
-        return Ok(Value::Undefined);
-    }
-}
-
-/// Runs `r`; when it fails, the dialog is no longer showing.
-fn guarded(i: &mut Interp, keep: &[Value], r: impl FnOnce(&mut Interp) -> JsResult<Value>) -> JsResult<Value> {
-    let v = r(i);
-    if let Err(e) = &v {
-        // The thrown value stays kept from collection while `failed` runs.
-        let thrown = match e {
-            Abrupt::Throw(t) => vec![t.clone()],
-            _ => Vec::new(),
-        };
-        let thrown_error = !thrown.is_empty();
-        let mark = i.temp_roots.len();
-        i.temp_roots.extend(thrown);
-        let stop = failed(i, keep);
-        i.temp_roots.truncate(mark);
-        // A stop from `end` is not masked by a thrown error the script could catch.
-        if thrown_error {
-            stop?;
-        }
-    }
-    v
-}
-
-fn opened(i: &mut Interp, keep: &[Value], _: Value) -> JsResult<Value> {
-    guarded(i, keep, |i| {
-        let Some(win) = arg(keep, 0).as_object() else { return Err(Abrupt::Internal("show lost its dialog".into())) };
-        dispatch(i, win, "show", "onShow")?;
-        next(i, win)
-    })
-}
-
-/// What the host's `wait` gave: the event, which the dialog takes, and what happens next.
-fn answered(i: &mut Interp, keep: &[Value], answer: Value) -> JsResult<Value> {
-    guarded(i, keep, |i| {
-        let (Some(win), Some(nodes)) = (arg(keep, 0).as_object(), arg(keep, 1).as_object()) else {
-            return Err(Abrupt::Internal("show lost its dialog".into()));
-        };
-        let Some(ev) = answer.as_object() else { return Err(Abrupt::Internal("the host gave show no event".into())) };
-        let event = match slot(i, ev, "event")? {
-            Value::String(s) => s.to_rust_string(),
-            _ => String::new(),
-        };
-        if event == "close" {
-            if may_close(i, win)? {
-                return finish(i, win, 0.0);
-            }
-            return next(i, win);
-        }
-        take_event(i, win, nodes, ev, &event, Some(keep))?;
-        next(i, win)
-    })
-}
-
-/// A click or a change the host gave in `ev` for control `id` of `nodes` (a description's list of
-/// elements): the control takes it and its handlers and listeners run ([`dispatch_for`]). A
-/// dialog's button without `onClick` and without a `click` listener of its own asks to close it
-/// with 1 when it is the default element and 2 when it is the cancel element, which `keep`
-/// (`show()`'s kept values) names; a palette has no `keep`. No handler or listener of a palette
-/// runs once a getter, a setter or an earlier handler of the event closed the palette or took the
-/// control out of it.
-fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, keep: Option<&[Value]>) -> JsResult<()> {
-    let id = match slot(i, ev, "id")? {
-        Value::Number(n) if n >= 0.0 && n.fract() == 0.0 => n as usize,
-        _ => return Err(Abrupt::Internal("the host gave show an event without a control".into())),
-    };
-    let nodes = list_values(i, nodes)?;
-    let Some((c, kind)) = nodes.get(id).map(|v| kind_of(i, v)).transpose()?.flatten() else {
-        return Err(Abrupt::Internal("the host gave show an event for a control the dialog does not hold".into()));
-    };
-    let value = slot(i, ev, "value")?;
-    let taker = if keep.is_none() { Some((win, ev, c)) } else { None };
-    match event {
-        "click" => {
-            let Some(handled) = click_control_for(i, c, &kind, taker)? else {
-                return Ok(());
-            };
-            // A listener above the button that closed the dialog gives the result.
-            if !handled
-                && kind == "button"
-                && let Some(keep) = keep
-                && matches!(slot(i, win, CLOSING)?, Value::Undefined)
-            {
-                let is = |k: usize| matches!(arg(keep, k), Value::Number(n) if n == id as f64);
-                if is(2) {
-                    set_slot(i, win, CLOSING, Value::Number(1.0))?;
-                } else if is(3) {
-                    set_slot(i, win, CLOSING, Value::Number(2.0))?;
-                }
-            }
-        }
-        "change" => {
-            match kind.as_str() {
-                "edittext" => {
-                    i.put(c, key("text"), value, true)?;
-                    if dispatch_for(i, c, "changing", "onChanging", taker)?.is_none() {
-                        return Ok(());
-                    }
-                }
-                "slider" => {
-                    i.put(c, key("value"), value, true)?;
-                    if dispatch_for(i, c, "changing", "onChanging", taker)?.is_none() {
-                        return Ok(());
-                    }
-                }
-                _ => {
-                    let n = match value {
-                        Value::Number(n) => n,
-                        _ => -1.0,
-                    };
-                    match keep {
-                        // The index is into the items the person saw.
-                        Some(keep) => {
-                            let shown = match arg(keep, 4).as_object() {
-                                Some(lists) => list_values(i, lists)?.get(id).cloned().unwrap_or(Value::Undefined),
-                                None => Value::Undefined,
-                            };
-                            if !same(&slot(i, c, ITEMS)?, &shown) {
-                                return Err(error(i, "show: a list's items changed before the person's choice was taken"));
-                            }
-                        }
-                        // A palette's list may have changed while the event waited: the host gives
-                        // the items the person saw and the list's revision then.
-                        // The revision is read after the texts, whose getters may change the list.
-                        None => {
-                            let same = same_items(i, c, &slot(i, ev, "items")?)?;
-                            let revised = match slot(i, ev, "revision")? {
-                                Value::Number(r) => r != number_slot(i, c, REVISION)?,
-                                _ => false,
-                            };
-                            // An item's text getter may have closed the palette, and its `onClose`
-                            // may have changed the list: the event is then dropped, not refused.
-                            if !still_takes(i, win, ev, keep)? {
-                                return Ok(());
-                            }
-                            // A getter may have removed the list, which changes neither its
-                            // revision nor the palette.
-                            if !holds(i, win, c)? {
-                                return Err(error(i, "a palette event names a control the palette no longer holds"));
-                            }
-                            // An item's text getter may have disabled or hidden the list, or a
-                            // group above it: the event is then dropped, as for a click.
-                            if !live_up(i, win, c)? {
-                                return Ok(());
-                            }
-                            if revised || !same || (n >= 0.0 && n as usize >= items_of(i, c)?.len()) {
-                                return Err(error(i, "a palette's list changed before the person's choice was taken"));
-                            }
-                        }
-                    }
-                    set_slot(i, c, SELECTION, Value::Number(n))?;
-                }
-            }
-            // `onChanging` may have closed the palette.
-            dispatch_for(i, c, "change", "onChange", taker)?;
-        }
-        _ => return Err(Abrupt::Internal(format!("the host gave show the event {event}"))),
-    }
-    Ok(())
 }
 
 /// Does the list `c` hold items with the texts in `seen` (an array of strings), in that order? True
@@ -2858,7 +2339,7 @@ pub(crate) fn install(i: &mut Interp, items: Vec<(String, HostItem)>) -> JsResul
             palettes: Vec::new(),
             taking: false,
             dispatching: Vec::new(),
-            above: Vec::new(),
+            in_close: Vec::new(),
             next_id: 0.0,
             graphics_proto: drawing.proto,
             graphics_get: drawing.getter,
@@ -2868,7 +2349,7 @@ pub(crate) fn install(i: &mut Interp, items: Vec<(String, HostItem)>) -> JsResul
         });
         let window = native(i, "Window", window_ctor, 4, NativeKind::Plain, true)?;
         constructor(i, "Window", window, window_proto)?;
-        let event = native(i, "__vcPaletteEvent", palette_event, 0, NativeKind::Plain, false)?;
+        let event = pausable(i, "__vcPaletteEvent", handlers::palette_event, 0)?;
         i.define(window, key("__vcPaletteEvent"), Prop::Data { value: Value::Object(event), flags: 0 })?;
         // The run of a palette's handler calls the global one through `this`, under a name that is
         // not an identifier: a script can neither replace nor delete it nor declare the name, so
@@ -2890,14 +2371,14 @@ pub(crate) fn install(i: &mut Interp, items: Vec<(String, HostItem)>) -> JsResul
             method(i, proto, "addEventListener", add_event_listener, 3)?;
             method(i, proto, "removeEventListener", remove_event_listener, 3)?;
         }
-        method(i, window_proto, "close", close, 1)?;
+        pausable_method(i, window_proto, "close", close, 1)?;
         method(i, window_proto, "hide", hide, 0)?;
         method(i, window_proto, "center", nothing, 1)?;
         method(i, window_proto, "update", update, 0)?;
         pausable_method(i, window_proto, "show", show, 0)?;
         method(i, control_proto, "removeAll", remove_all, 0)?;
         method(i, control_proto, "find", find, 1)?;
-        method(i, control_proto, "notify", notify, 1)?;
+        pausable_method(i, control_proto, "notify", notify, 1)?;
         method(i, control_proto, "show", control_show, 0)?;
         method(i, control_proto, "hide", control_hide, 0)?;
         method(i, control_proto, "update", control_update, 0)?;

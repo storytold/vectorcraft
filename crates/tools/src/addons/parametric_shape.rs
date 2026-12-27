@@ -12,7 +12,7 @@
 //! ([`KEY`]) with a fingerprint of the outline they drew. Moved, turned or scaled by any tool it
 //! stays editable ([`ParametricShape::recover`]); once its anchors are edited it is a plain path.
 
-use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
+use craft_geom::{Affine, BezPath, PathData, Point};
 use craft_pathops::addons::pathtools::shapes::fingerprint;
 pub use craft_pathops::addons::pathtools::shapes::{MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The tool's id.
@@ -243,6 +244,8 @@ pub struct ParametricShapeTool {
     drag: Option<Drag>,
     /// Where the pointer last was during the drag, and the keys held.
     last: (Point, Mods),
+    /// Where it was before snapping: the label shows beside it.
+    raw: Point,
     /// Smart Guides for a new shape's center and the point dragged out from it.
     snap: DrawSnap,
 }
@@ -253,6 +256,7 @@ impl Default for ParametricShapeTool {
             next: ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0),
             drag: None,
             last: (Point::ZERO, Mods::default()),
+            raw: Point::ZERO,
             snap: DrawSnap::default(),
         }
     }
@@ -354,6 +358,7 @@ impl Tool for ParametricShapeTool {
         if ev.kind == PointerKind::Move && self.drag.is_none() {
             self.hover(cx, ev.pos);
         }
+        self.raw = ev.pos;
         match ev.kind {
             PointerKind::Move | PointerKind::TripleClick => vec![],
             PointerKind::Down => {
@@ -465,7 +470,7 @@ impl Tool for ParametricShapeTool {
             let (_, s, _) = self.shaped(drag, self.last.0, self.last.1);
             let text = format!("{}\nAngle: {:.1}°", cx.size_label(s.width, s.height), s.rotation);
             let mut out = self.snap.guides().to_vec();
-            out.push(Overlay::Measure { p: self.last.0 + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text });
+            out.push(Overlay::Measure { p: past_mark(cx, self.raw), text });
             return out;
         }
         // The hovering pointer's Smart Guides, then the selected shape's box and handles.
@@ -557,6 +562,7 @@ impl Tool for ParametricShapeTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::Vec2;
     use vectorcraft_doc::{Appearance, Document, Selection};
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {

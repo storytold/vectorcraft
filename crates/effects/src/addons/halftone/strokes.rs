@@ -10,12 +10,14 @@ use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, BrushReach, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+
+use super::outline::{bare_strokes, keep_bare};
 
 /// How many times a node is replaced by the art it draws on the way down to its strokes.
-const DEEPEST: usize = 16;
+pub(super) const DEEPEST: usize = 16;
 /// The shared limit on nodes made by evaluations.
-const MOST_EVALUATED: usize = 1_000_000;
+pub(super) const MOST_EVALUATED: usize = 1_000_000;
 /// The shared limit for clipping covers and cutting strokes.
 const MOST_CUTS: usize = 4096;
 /// The limit on clip path elements copied for kept strokes.
@@ -56,8 +58,10 @@ pub struct Rules<'a> {
     pub shadows: bool,
     /// Whether a stroke draws all of itself in its paint, which some brushes do not.
     pub whole: &'a dyn Fn(&StrokeLayer) -> bool,
-    /// How far brush art can paint past the nominal stroke, in points.
-    pub brush_reach: &'a dyn Fn(&StrokeLayer) -> f64,
+    /// How far the brush art of an object's own strokes can paint past them, in points.
+    pub brush_reach: &'a dyn Fn(&SymbolBoxes, &Node) -> f64,
+    /// How far the brush art in a symbol instance can paint past it, in points.
+    pub symbol_brush_reach: BrushReach,
 }
 
 /// `nodes`, art drawn in `doc` bottom to top, with its white strokes apart. A white stroke is a
@@ -84,6 +88,7 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
     let walked = |seen, clip_elements_left, evaluated_left, painted| {
         let mut walk = Walk {
             doc,
+            boxes: doc.symbol_boxes(),
             rules: &rules,
             only_drawn_leaf,
             seen,
@@ -177,6 +182,15 @@ fn keep_paint(effects: &[Effect]) -> bool {
     effects.iter().filter(|e| e.visible).all(|e| is_shadow(e) || (crate::is_geometry_only(&e.id) && e.id != "path.outlineStroke"))
 }
 
+/// Do the effects on the whole of `n` leave its paint as it is ([`keep_paint`])? The Pathfinder
+/// effects of a symbol instance do: they do nothing on it.
+fn keeps_own_paint(n: &Node) -> bool {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return keep_paint(&vectorcraft_doc::symbol_overrides::art_effects(n));
+    }
+    keep_paint(&n.appearance.effects)
+}
+
 /// Whether effects on the object or its rows read the stroke from its appearance.
 fn uses_object_stroke(n: &Node) -> bool {
     let outlines_stroke = |e: &Effect| e.visible && e.id == "path.outlineStroke";
@@ -185,7 +199,7 @@ fn uses_object_stroke(n: &Node) -> bool {
         || crate::has_plugin_effect(n)
 }
 
-fn not_drawn(n: &Node, live_member: bool) -> bool {
+pub(super) fn not_drawn(n: &Node, live_member: bool) -> bool {
     (!n.visible && !live_member) || n.is_ruler_guide() || n.hidden_by_view(true, true)
 }
 
@@ -206,7 +220,8 @@ pub fn paint_bounds(doc: &Document, nodes: &[Node]) -> Vec<Rect> {
         let unknown = n.is_compound_shape() || changed(&n.appearance.effects) || shown.iter().any(|item| changed(item.effects()) || brushed(item));
         match &n.kind {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !unknown && shown.is_empty() => {
-                for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
+                let clip = n.clipping_path_index().filter(|_| !paints_clip(n));
+                for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
                     add(symbols, c, out);
                 }
             }
@@ -260,7 +275,8 @@ fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, left: usize, symbols: &mut H
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let mut leaves = 0;
-            for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
+            let clip = n.clipping_path_index().filter(|_| !paints_clip(n));
+            for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
                 leaves += drawn_leaves(doc, c, left, symbols);
                 if leaves > 1 {
                     break;
@@ -327,7 +343,7 @@ fn is_plain(n: &Node) -> bool {
         && !n.knockout_shape
         && n.extras().mask.is_none()
         && n.extras().shaper.is_none()
-        && keep_paint(&n.appearance.effects)
+        && keeps_own_paint(n)
 }
 
 /// An area of the art and its bounds.
@@ -340,13 +356,13 @@ struct Cover {
 }
 
 /// One fill or stroke of a path as it draws: `item` without its effects along its own geometry.
-struct Piece {
+pub(super) struct Piece {
     /// Its place in the path's appearance.
     index: usize,
-    item: AppearanceItem,
+    pub(super) item: AppearanceItem,
     keeps_paint: bool,
-    path: PathData,
-    rule: FillRule,
+    pub(super) path: PathData,
+    pub(super) rule: FillRule,
 }
 
 /// A stroke for above the dots.
@@ -376,6 +392,8 @@ impl Clip {
 /// A walk over the art, bottom to top.
 struct Walk<'a> {
     doc: &'a Document,
+    /// The boxes that keep what the brushes measure for the whole walk.
+    boxes: SymbolBoxes<'a>,
     rules: &'a Rules<'a>,
     only_drawn_leaf: bool,
     /// The clipped parts of strokes that show through, indexed by position in `above`.
@@ -423,38 +441,69 @@ impl Walk<'_> {
     }
 
     /// With [`Rules::fills_clips`], note the bounds of the area the dots of `n` are clipped to when it
-    /// may have parts without paint.
+    /// may have parts without paint, and of the strokes of `n` in that area ([`super::art_outline`]).
     fn fill_outline(&mut self, n: &Node) {
-        if self.rules.fills_clips
-            && has_empty_area(n)
-            && let Some((outline, _)) = crate::clip_outline(n)
-            && let Some(bounds) = PathData::from_bezpath(&outline).bounds().and_then(|b| self.clipped_bounds(b))
-        {
+        if !self.rules.fills_clips {
+            return;
+        }
+        let n = &*self.doc.with_open_fills_hidden_in(n);
+        let outline = if has_empty_area(n) { crate::clip_outline(n) } else { None };
+        let outline = outline.and_then(|(outline, _)| PathData::from_bezpath(&outline).bounds());
+        if let Some(bounds) = craft_geom::union_opt(outline, self.outlined_strokes(n)).and_then(|b| self.clipped_bounds(b)) {
             add_bounds(&mut self.filled, bounds);
         }
     }
 
-    fn brush_reach(&self, item: &AppearanceItem) -> f64 {
-        match item {
-            AppearanceItem::Stroke(s) if s.brush.is_some() => (self.rules.brush_reach)(s),
-            _ => 0.0,
+    /// The bounds of the strokes of `n` that the outline of the dots takes in: the same ones as in
+    /// [`super::art_outline`]. Art that draws them only when it is evaluated counts with all it paints.
+    fn outlined_strokes(&self, n: &Node) -> Option<Rect> {
+        if not_drawn(n, false) || n.opacity <= 0.0 || n.clips() || crate::has_revolve(n) || crate::has_solid(n) || crate::has_plugin_effect(n) {
+            return None;
         }
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if !crate::has_transform_art(n) && !crate::has_transform_copies(n) => {
+                let strokes = bare_strokes(n).into_iter();
+                strokes.filter_map(|(piece, bare)| self.outlined_stroke(n.id, piece, &bare)).reduce(|a, b| a.union(b))
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if is_plain_container(n) => {
+                let members = children.iter().skip(usize::from(n.extras().shaper.is_some()));
+                members.filter_map(|c| self.outlined_strokes(c)).reduce(|a, b| a.union(b))
+            }
+            NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } => None,
+            _ if has_empty_area(n) => self.painted_extent(n),
+            _ => None,
+        }
+    }
+
+    /// The bounds of what the stroke `piece` paints along its `bare` subpaths, or along all of them
+    /// with a brush.
+    fn outlined_stroke(&self, id: NodeId, piece: Piece, bare: &[bool]) -> Option<Rect> {
+        let mut path = piece.path;
+        if !matches!(&piece.item, AppearanceItem::Stroke(s) if s.brush.is_some()) {
+            keep_bare(&mut path, bare);
+        }
+        let stroke = path_node(id, path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
+        let reach = self.brush_reach(&stroke);
+        stroke.visual_bounds().map(|b| b.inflate(reach, reach)).filter(|b| b.is_finite())
+    }
+
+    /// How far the brush art of `n`'s own strokes, its type path's included, can paint past them.
+    fn brush_reach(&self, n: &Node) -> f64 {
+        let brushed = |item: &AppearanceItem| shows(item) && matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let own = |n: &Node| n.appearance.items.iter().any(brushed);
+        if own(n) || n.type_path_shape().is_some_and(|frame| own(&frame)) { (self.rules.brush_reach)(&self.boxes, n) } else { 0.0 }
     }
 
     fn brush_reach_within(&self, n: &Node) -> f64 {
         let mut reach = 0.0_f64;
-        n.walk(&mut |node| {
-            let frame = node.type_path_shape();
-            let items = node.appearance.items.iter().chain(frame.iter().flat_map(|shape| &shape.appearance.items));
-            reach = items.filter(|item| shows(item)).map(|item| self.brush_reach(item)).fold(reach, f64::max);
-        });
+        n.walk(&mut |node| reach = reach.max(self.brush_reach(node)));
         reach
     }
 
     fn painted_extent(&self, n: &Node) -> Option<Rect> {
         use crate::preview::{self, Measure};
 
-        let symbols = self.doc.symbol_boxes().with_brush_art();
+        let symbols = self.boxes.unmeasured().with_brush_art(self.rules.symbol_brush_reach);
         let bounds = preview::bounds_in_with(&symbols, n, Affine::IDENTITY, Measure { preview: true, glyphs: false })?;
         let reach = self.brush_reach_within(n);
         Some(bounds.inflate(reach, reach))
@@ -568,22 +617,25 @@ impl Walk<'_> {
     /// [`Self::node`] for a group or layer [`is_plain_container`] takes.
     fn container(&mut self, n: &Node, deeper: usize) -> Option<Node> {
         self.cover_effects(n);
-        let mut members = n.children()?.iter();
         let mut kept: Vec<Arc<Node>> = vec![];
         let clips = n.clips();
+        let clip_at = n.clipping_path_index();
         if clips {
-            let clip = members.next()?;
-            let Some((outline, rule)) = crate::clip_outline(clip) else {
+            let Some((outline, rule)) = crate::clip_outline(n.clipping_path()?) else {
                 // Everything in it is hidden.
                 return Some(n.clone());
             };
             self.clips.push(Clip::new(&outline, rule));
-            kept.push(clip.clone());
         }
-        let frame = kept.len();
-        for c in members {
+        let frame = usize::from(clips);
+        for (i, c) in n.children()?.iter().enumerate() {
+            // The clipping path stays where it is among the members.
+            if Some(i) == clip_at {
+                kept.push(c.clone());
+                continue;
+            }
             if self.uncut {
-                break;
+                continue;
             }
             if self.may_hold(c) {
                 kept.extend(self.node(c, deeper).map(Arc::new));
@@ -654,8 +706,8 @@ impl Walk<'_> {
         if self.uncut {
             return None;
         }
-        let brush_reach = self.brush_reach(&piece.item);
         let mut stroke = path_node(id, piece.path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
+        let brush_reach = self.brush_reach(&stroke);
         let bounds = stroke.visual_bounds();
         let mut brush_bounds = bounds.map(|b| b.inflate(brush_reach, brush_reach)).filter(|b| b.is_finite());
         if let Some(b) = brush_bounds {
@@ -705,7 +757,7 @@ impl Walk<'_> {
             && n.knockout != Knockout::On
             && !n.knockout_shape
             && n.extras().mask.is_none()
-            && keep_paint(&n.appearance.effects);
+            && keeps_own_paint(n);
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } if !crate::has_transform_art(n) && !crate::has_transform_copies(n) => {
                 self.cover_path_effects(n);
@@ -723,11 +775,12 @@ impl Walk<'_> {
                 self.cover_effects(n);
                 let clips = n.clips();
                 if clips {
-                    let Some((outline, rule)) = children.first().and_then(|clip| crate::clip_outline(clip)) else { return };
+                    let Some((outline, rule)) = n.clipping_path().and_then(|clip| crate::clip_outline(clip)) else { return };
                     self.fill_outline(n);
                     self.clips.push(Clip::new(&outline, rule));
                 }
-                children.iter().skip(usize::from(clips)).for_each(|c| self.paint_over(c, deeper, solid));
+                let clip = n.clipping_path_index();
+                children.iter().enumerate().filter(|(i, _)| Some(*i) != clip).for_each(|(_, c)| self.paint_over(c, deeper, solid));
                 if clips {
                     self.clips.pop();
                 }
@@ -784,6 +837,7 @@ impl Walk<'_> {
             return;
         }
         let mut object = n.clone();
+        crate::pin_transforms(&mut object);
         for item in &mut object.appearance.items {
             item.effects_mut().retain(|e| crate::is_geometry_only(&e.id));
         }
@@ -796,6 +850,7 @@ impl Walk<'_> {
             return;
         }
         let mut row = n.clone();
+        crate::pin_transforms(&mut row);
         row.appearance.effects.retain(|e| crate::is_geometry_only(&e.id));
         row.appearance.items = vec![item.clone()];
         row.appearance.contents_index = None;
@@ -848,8 +903,10 @@ impl Walk<'_> {
                     return;
                 };
                 if s.brush.is_some() {
-                    let reach = self.brush_reach(&piece.item).max(outset);
-                    let bounds = craft_geom::union_opt(piece.path.bounds(), outline.bounds()).map(|b| b.inflate(reach, reach));
+                    let nominal = craft_geom::union_opt(piece.path.bounds(), outline.bounds());
+                    let brushed = path_node(NodeId(0), piece.path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
+                    let reach = self.brush_reach(&brushed).max(outset);
+                    let bounds = nominal.map(|b| b.inflate(reach, reach));
                     self.record_paint(bounds);
                     if let Some(bounds) = bounds {
                         self.cover_area(shapes::rectangle(bounds), FillRule::NonZero, false);
@@ -952,7 +1009,7 @@ fn has_solid_fills(n: &Node) -> bool {
 }
 
 /// Does group or layer `n` draw its members as they are, with nothing of its own but a shadow?
-fn is_plain_container(n: &Node) -> bool {
+pub(super) fn is_plain_container(n: &Node) -> bool {
     !n.is_compound_shape() && !crate::group::has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !paints_clip(n)
 }
 
@@ -978,11 +1035,11 @@ fn has_empty_area(n: &Node) -> bool {
 
 /// Does `n` clip to a path that has a fill or stroke?
 fn paints_clip(n: &Node) -> bool {
-    n.clips() && n.children().and_then(|ch| ch.first()).is_some_and(|clip| crate::clip_paints(clip))
+    n.clipping_path().is_some_and(|clip| crate::clip_paints(clip))
 }
 
 /// The fills and strokes of path or compound path `n` that paint, bottom to top.
-fn pieces(n: &Node) -> Vec<Piece> {
+pub(super) fn pieces(n: &Node) -> Vec<Piece> {
     let Some((path, rule, ctx, base)) = crate::bake::leaf_base(n) else { return vec![] };
     let items = n.appearance.items.iter().zip(&base.appearance.items).enumerate();
     items
@@ -1013,7 +1070,7 @@ fn clipped(n: Node, area: PathData, rule: FillRule) -> Node {
 }
 
 /// `n` as the art it draws in `doc`, when that takes evaluating ([`Walk::evaluated`]).
-fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
+pub(super) fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
     let of = Some(doc);
     match &n.kind {
         NodeKind::Group { .. } if n.is_compound_shape() => {
@@ -1115,7 +1172,8 @@ fn draws(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(shows),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if is_plain_container(n) => {
-            children.iter().skip(usize::from(n.clips())).any(|c| draws(c))
+            let clip = n.clipping_path_index();
+            children.iter().enumerate().any(|(i, c)| Some(i) != clip && draws(c))
         }
         _ => true,
     }

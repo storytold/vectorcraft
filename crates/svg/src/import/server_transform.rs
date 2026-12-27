@@ -18,10 +18,10 @@ use std::str::FromStr;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::budget::{XLINK_NS, svg_name};
+use super::Edits;
+use super::budget::{XLINK_NS, svg_name, value};
 use super::css::XNode;
 use super::prepass::tag_name_end;
-use super::{Edits, SVG_NS};
 
 /// The transform attribute of paint server `n`; `None` for other elements.
 fn attribute(n: XNode) -> Option<&'static str> {
@@ -30,13 +30,6 @@ fn attribute(n: XNode) -> Option<&'static str> {
         "pattern" => Some("patternTransform"),
         _ => None,
     }
-}
-
-/// The value of attribute `name` of `n`, in a namespace usvg reads attributes of: none, SVG, XLink or
-/// XML.
-fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
-    let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
-    n.attributes().find(|a| a.name() == name && read(a.namespace())).map(|a| a.value())
 }
 
 /// The elements of `xml` usvg reads, in document order: it skips the others with everything inside
@@ -60,7 +53,7 @@ fn own(n: XNode, name: &str) -> Option<svgtypes::Transform> {
 }
 
 /// The link of element `n`: its `href`, which wins over `xlink:href`.
-fn href<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
+pub(super) fn href<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let href = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
     href(None).or_else(|| href(Some(XLINK_NS)))
 }
@@ -76,7 +69,7 @@ const MARK: &str = "vectorcraft-";
 /// The quote around the value of attribute `a` in `svg`: one that can be written in the same tag, also
 /// where an entity holds the element and the other quote would end the entity. `None` when the value
 /// isn't found in the text.
-fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
+pub(super) fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
     let start = a.range_value().start;
     svg.get(start.checked_sub(1)?..start).filter(|q| matches!(*q, "'" | "\""))
 }
@@ -114,8 +107,8 @@ pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut 
         sheets(xml).any(|n| n.children().filter_map(|t| t.text()).map(|t| selected(t, name).len()).sum::<usize>() > written(n))
     };
     let spelled = [spelled("gradientTransform"), spelled("patternTransform")];
-    // The names written, and where: an entity used twice gives two elements in one place.
-    let (mut names, mut places) = (HashSet::new(), HashSet::new());
+    // The names written.
+    let mut names = HashSet::new();
     for (n, name) in servers() {
         if spelled[usize::from(name == "patternTransform")] {
             continue;
@@ -144,12 +137,17 @@ pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut 
         let value = format!("matrix({:e} {:e} {:e} {:e} {:e} {:e})", t.a, t.b, t.c, t.d, t.e, t.f);
         for n in chain {
             known.insert(n.id(), found);
-            let Some(q) = href(n).and_then(|a| quote(svg, a)).filter(|_| places.insert(n.range().start)) else { continue };
+            let Some(q) = href(n).and_then(|a| quote(svg, a)) else { continue };
             names.insert(name);
+            // Once: an entity used twice gives two elements in one place.
+            let start = n.range().start;
             match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
                 Some(a) if quote(svg, a).is_none() => {}
-                Some(a) => edits.set_value(a, &value),
-                None => edits.insert(tag_name_end(svg, n), format!(" {name}={q}{value}{q}")),
+                Some(a) => edits.once(start, name, a.range_value(), value.clone()),
+                None => {
+                    let at = tag_name_end(svg, n);
+                    edits.once(start, name, at..at, format!(" {name}={q}{value}{q}"));
+                }
             }
         }
     }
@@ -163,24 +161,23 @@ pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut 
 fn rename_in_sheets(svg: &str, xml: &roxmltree::Document, name: &str, edits: &mut Edits) {
     let marked = format!("{MARK}{name}");
     // Each place once: an entity used twice gives two elements in one place.
-    let mut places = HashSet::new();
+    let mut is_selected = false;
     for sheet in sheets(xml) {
         for at in selected(svg.get(sheet.range()).unwrap_or_default(), name) {
-            if places.insert(sheet.range().start + at) {
-                edits.insert(sheet.range().start + at, MARK.to_string());
-            }
+            let at = sheet.range().start + at;
+            edits.once(at, &marked, at..at, MARK.to_string());
+            is_selected = true;
         }
     }
-    if places.is_empty() {
+    if !is_selected {
         return;
     }
     for n in xml.descendants() {
         // By the local name, as selectors are matched. A second attribute of one name ends the XML.
         let Some(a) = n.attribute_node(name).filter(|_| !n.has_attribute(marked.as_str())) else { continue };
-        if let (Some(value), Some(q)) = (svg.get(a.range_value()), quote(svg, a))
-            && places.insert(n.range().start)
-        {
-            edits.insert(tag_name_end(svg, n), format!(" {marked}={q}{value}{q}"));
+        if let (Some(value), Some(q)) = (svg.get(a.range_value()), quote(svg, a)) {
+            let at = tag_name_end(svg, n);
+            edits.once(n.range().start, &marked, at..at, format!(" {marked}={q}{value}{q}"));
         }
     }
 }

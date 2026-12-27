@@ -22,15 +22,20 @@ use crate::value::{Str, Value};
 pub(crate) struct DateHost {
     /// The current time value.
     pub(crate) clock: Rc<dyn Fn() -> f64>,
-    /// The offset of local time from UTC, in milliseconds, at a UTC time value.
-    pub(crate) offset: Rc<dyn Fn(f64) -> f64>,
+    /// The offset of local time from UTC, in milliseconds, at a UTC time value. `None`: local time
+    /// is UTC.
+    pub(crate) offset: Option<Rc<dyn Fn(f64) -> f64>>,
 }
 
 impl Default for DateHost {
     fn default() -> Self {
-        Self { clock: Rc::new(system_clock), offset: Rc::new(|_| 0.0) }
+        Self { clock: Rc::new(system_clock), offset: None }
     }
 }
+
+/// The fuel one question for the host's offset takes. The host may ask the system for each, which
+/// takes the time of many instructions.
+pub(crate) const OFFSET_FUEL: u64 = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn system_clock() -> f64 {
@@ -73,7 +78,7 @@ const DAYS_TO_2000: i64 = 10_957;
 /// The year, the month (0 to 11) and the day of the month of a day (days since 1970-01-01).
 /// `chrono` computes them for the matching day of the 400-year cycle starting in 2000, and the
 /// whole cycles are added back to the year, so days past `chrono`'s range have dates too.
-fn civil(day: f64) -> Option<(f64, f64, f64)> {
+pub(crate) fn civil(day: f64) -> Option<(f64, f64, f64)> {
     if !day.is_finite() || day.abs() > 1e9 {
         return None;
     }
@@ -102,7 +107,7 @@ fn first_day_of_month(year: f64, month0: u32) -> Option<f64> {
 }
 
 /// Month `month` (1 to 12) of `year` has a day `date`.
-fn is_date(year: f64, month: f64, date: f64) -> bool {
+pub(crate) fn is_date(year: f64, month: f64, date: f64) -> bool {
     (1.0..=12.0).contains(&month)
         && (1.0..=31.0).contains(&date)
         && cycle_year(year).is_some_and(|(y, _)| NaiveDate::from_ymd_opt(y, month as u32, date as u32).is_some())
@@ -147,7 +152,8 @@ fn make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
     to_integer(h) * MS_PER_HOUR + to_integer(m) * MS_PER_MINUTE + to_integer(s) * MS_PER_SECOND + to_integer(ms)
 }
 
-fn make_day(year: f64, month: f64, date: f64) -> f64 {
+/// The day (days since 1970-01-01) of a date, whose `month` counts from 0 (section 15.9.1.12).
+pub(crate) fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !(year.is_finite() && month.is_finite() && date.is_finite()) {
         return f64::NAN;
     }
@@ -172,10 +178,13 @@ fn time_clip(t: f64) -> f64 {
 }
 
 impl Interp {
-    /// The host's offset of local time from UTC at `utc`; an offset that is not finite or is a
-    /// day or more counts as 0.
-    fn local_offset(&self, utc: f64) -> f64 {
-        let o = (self.date_host.offset)(utc);
+    /// Returns the host's offset of local time from UTC at `utc`. A nonfinite offset or one
+    /// with a magnitude of at least a day counts as 0. The next [`Self::use_fuel`] call, or the end
+    /// of the run, takes [`OFFSET_FUEL`] for each host query.
+    pub(crate) fn local_offset(&self, utc: f64) -> f64 {
+        let Some(offset) = &self.date_host.offset else { return 0.0 };
+        self.flattened_fuel.set(self.flattened_fuel.get().saturating_add(OFFSET_FUEL));
+        let o = offset(utc);
         if o.is_finite() && o.abs() < MS_PER_DAY { o } else { 0.0 }
     }
 
@@ -184,13 +193,26 @@ impl Interp {
         t + self.local_offset(t)
     }
 
-    /// UTC (section 15.9.1.9): the time value of a local time.
-    fn utc(&self, t: f64) -> f64 {
+    /// UTC(t): the time value of a local time. A local time that a change of the offset repeats or
+    /// skips is read with the offset before the change, as the current ECMA-262 says
+    /// (<https://tc39.es/ecma262/#sec-utc-t>).
+    pub(crate) fn utc(&self, t: f64) -> f64 {
         if !t.is_finite() {
             return f64::NAN;
         }
-        let guess = t - self.local_offset(t);
-        t - self.local_offset(guess)
+        // An offset is less than a day, so `before` uses the offset of the day before.
+        // The other probes find the offset after a change or one that lasts less than a day.
+        let before = t - self.local_offset(t - MS_PER_DAY);
+        if self.local_time(before) == t {
+            return before;
+        }
+        for near in [before, t, t + MS_PER_DAY] {
+            let at = t - self.local_offset(near);
+            if self.local_time(at) == t {
+                return at;
+            }
+        }
+        before
     }
 
     fn now(&self) -> f64 {
@@ -204,10 +226,12 @@ fn year_text(y: f64) -> String {
     if y < 0.0 { format!("-{:06}", -y as i64) } else { format!("{:04}", y as i64) }
 }
 
+/// The time zone of a date's text, which leaves out the seconds of the offset
+/// (<https://tc39.es/ecma262/#sec-timezoneestring>).
 fn offset_text(offset_ms: f64) -> String {
-    let minutes = (offset_ms / MS_PER_MINUTE).round() as i64;
-    let sign = if minutes < 0 { '-' } else { '+' };
-    format!("GMT{sign}{:02}{:02}", minutes.abs() / 60, minutes.abs() % 60)
+    let minutes = (offset_ms.abs() / MS_PER_MINUTE).floor() as i64;
+    let sign = if offset_ms < 0.0 { '-' } else { '+' };
+    format!("GMT{sign}{:02}{:02}", minutes / 60, minutes % 60)
 }
 
 fn date_text(t: f64) -> String {
@@ -255,8 +279,9 @@ fn iso_text(t: f64) -> String {
 // ---- parsing ----
 
 /// Reads the format of section 15.9.1.15: `YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]`, with
-/// six-digit signed years. A missing offset means UTC.
-fn parse_iso(s: &[u8]) -> Option<f64> {
+/// six-digit signed years. ES5.1 reads a missing offset as UTC. ES2015 and later read a date-only
+/// form as UTC and a date-time form without an offset as local time.
+fn parse_iso(s: &[u8], local: Option<&Interp>) -> Option<f64> {
     let mut i = 0;
     let num = |i: &mut usize, n: usize| -> Option<f64> {
         let part = s.get(*i..*i + n)?;
@@ -289,6 +314,7 @@ fn parse_iso(s: &[u8]) -> Option<f64> {
     }
     let (mut h, mut m, mut sec, mut ms) = (0.0, 0.0, 0.0, 0.0);
     let mut offset = 0.0;
+    let mut zoneless = false;
     if s.get(i) == Some(&b'T') {
         i += 1;
         h = num(&mut i, 2)?;
@@ -328,7 +354,7 @@ fn parse_iso(s: &[u8]) -> Option<f64> {
                 }
                 offset = (oh * 60.0 + om) * MS_PER_MINUTE * if c == b'-' { -1.0 } else { 1.0 };
             }
-            _ => {}
+            _ => zoneless = true,
         }
     }
     if i != s.len() {
@@ -338,7 +364,11 @@ fn parse_iso(s: &[u8]) -> Option<f64> {
     if !valid {
         return None;
     }
-    let t = make_date(make_day(year, month - 1.0, date), make_time(h, m, sec, ms)) - offset;
+    let t = make_date(make_day(year, month - 1.0, date), make_time(h, m, sec, ms));
+    let t = match local {
+        Some(interp) if zoneless => interp.utc(t),
+        _ => t - offset,
+    };
     Some(time_clip(t))
 }
 
@@ -433,7 +463,7 @@ fn parse_date(interp: &mut Interp, s: &Str) -> JsResult<f64> {
     held.add(interp, units.len().saturating_mul(3))?;
     let text = String::from_utf16_lossy(&units);
     let trimmed = text.trim();
-    Ok(parse_iso(trimmed.as_bytes()).or_else(|| parse_text(interp, trimmed)).unwrap_or(f64::NAN))
+    Ok(parse_iso(trimmed.as_bytes(), interp.options.es2015.then_some(&*interp)).or_else(|| parse_text(interp, trimmed)).unwrap_or(f64::NAN))
 }
 
 // ---- the constructor ----
@@ -525,18 +555,30 @@ fn date_from_parts(interp: &mut Interp, args: &[Value]) -> JsResult<f64> {
 }
 
 /// `Date(…)`, `new Date()`, `new Date(value)` and `new Date(y, m, …)` (sections 15.9.2 and
-/// 15.9.3).
+/// 15.9.3). A `Date` as the value is copied, as ES2015 and later say. ES5.1 reads the text it
+/// converts to; the text that `Date.prototype.toString` gives stands for the whole second of the
+/// date, whose offset can have seconds the text leaves out.
 fn date_ctor(interp: &mut Interp, _: Value, args: &[Value], construct: bool) -> JsResult<Value> {
     if !construct {
         let s = interp.date_to_string(interp.now());
         return text(interp, &s);
     }
-    let tv = match args.len() {
-        0 => interp.now(),
-        1 => {
-            let v = interp.to_primitive(&args[0], Hint::Default)?;
-            match &v {
-                Value::String(s) => parse_date(interp, s)?,
+    let tv = match args {
+        [] => interp.now(),
+        // `Date.prototype` is a Date object in ES5.1 alone.
+        [value]
+            if let Some(t) = time_value(interp, value)
+                && interp.options.es2015
+                && value.as_object() != Some(interp.intrinsics.date_proto) =>
+        {
+            t
+        }
+        [value] => {
+            let date = time_value(interp, value);
+            let v = interp.to_primitive(value, Hint::Default)?;
+            match (&v, date) {
+                (Value::String(s), Some(t)) if *s == Str::from(interp.date_to_string(t).as_str()) => (t / 1000.0).floor() * 1000.0,
+                (Value::String(s), _) => parse_date(interp, s)?,
                 _ => time_clip(interp.to_number(&v)?),
             }
         }
@@ -565,12 +607,20 @@ fn date_now(interp: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Val
 
 // ---- Date.prototype ----
 
+/// The time value of `v`, or `None` when it is not a Date object.
+fn time_value(interp: &Interp, v: &Value) -> Option<f64> {
+    match v.as_object().and_then(|o| interp.heap.object(o)).map(|o| &o.class) {
+        Some(Class::Date(t)) => Some(*t),
+        _ => None,
+    }
+}
+
 /// The time value of a Date object `this`.
 fn this_time(interp: &mut Interp, this: &Value) -> JsResult<f64> {
-    if let Some(Class::Date(t)) = this.as_object().and_then(|o| interp.heap.object(o)).map(|o| &o.class) {
-        return Ok(*t);
+    match time_value(interp, this) {
+        Some(t) => Ok(t),
+        None => Err(interp.type_error("Date.prototype method called on a value that is not a Date object")),
     }
-    Err(interp.type_error("Date.prototype method called on a value that is not a Date object"))
 }
 
 fn set_this_time(interp: &mut Interp, this: &Value, t: f64) -> JsResult<Value> {
@@ -825,7 +875,8 @@ mod tests {
         assert_eq!(make_day(-271_821.0, 3.0, 20.0), -1e8);
         assert_eq!((year_from_time(8.64e15), month_from_time(8.64e15), date_from_time(8.64e15)), (275_760.0, 8.0, 13.0));
         assert_eq!((year_from_time(-8.64e15), month_from_time(-8.64e15), date_from_time(-8.64e15)), (-271_821.0, 3.0, 20.0));
-        assert_eq!(make_day(1600.0, 1.0, 29.0) + 1.0, make_day(1600.0, 2.0, 1.0));
+        // 1600 is a leap year and 1900 is not: February 29 is a day of its own, or March 1.
+        assert_eq!((make_day(1600.0, 1.0, 29.0), make_day(1600.0, 2.0, 1.0)), (-135_081.0, -135_080.0));
         assert_eq!(make_day(1900.0, 1.0, 29.0), make_day(1900.0, 2.0, 1.0));
     }
 
@@ -833,13 +884,13 @@ mod tests {
     fn the_iso_format_reads_back_what_to_iso_string_writes() {
         for t in [0.0, 951_782_400_123.0, -62_198_755_200_000.0, 8.64e15, -8.64e15] {
             let text = iso_text(t);
-            assert_eq!(parse_iso(text.as_bytes()), Some(t), "{text}");
+            assert_eq!(parse_iso(text.as_bytes(), None), Some(t), "{text}");
         }
-        assert_eq!(parse_iso(b"1970"), Some(0.0));
-        assert_eq!(parse_iso(b"1970-01-01T00:00+01:00"), Some(-3_600_000.0));
-        assert_eq!(parse_iso(b"1970-01-01T24:00:00Z"), Some(86_400_000.0));
+        assert_eq!(parse_iso(b"1970", None), Some(0.0));
+        assert_eq!(parse_iso(b"1970-01-01T00:00+01:00", None), Some(-3_600_000.0));
+        assert_eq!(parse_iso(b"1970-01-01T24:00:00Z", None), Some(86_400_000.0));
         for bad in ["1970-13-01", "1970-02-30", "1970-01-01T24:00:01", "-000000-01-01", "1970-1-1", "1970-01-01T10", "1970-01-01 10:00"] {
-            assert_eq!(parse_iso(bad.as_bytes()), None, "{bad}");
+            assert_eq!(parse_iso(bad.as_bytes(), None), None, "{bad}");
         }
     }
 }

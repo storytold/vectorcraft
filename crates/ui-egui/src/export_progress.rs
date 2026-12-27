@@ -261,6 +261,22 @@ mod tests {
         assert!(app.background.jobs.is_empty());
     }
 
+    /// The window of an export in progress is headed by the whole file name in another language too, also a name
+    /// that holds " failed: ".
+    #[test]
+    fn the_translated_title_does_not_read_a_file_name_as_a_failure() {
+        use crate::i18n::LangExt as _;
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut app = app(go.clone());
+        let file = "Scan failed: not found";
+        background::run_with_progress(&mut app, true, format!("Exporting {file}"), None, Some(Progress::new()), |_| Ok(json!({})), |_, r| r).unwrap();
+        let german = crate::i18n::Lang::from_code("de").unwrap();
+        let title = crate::i18n::in_language(german, || background::shown(&app).map(|shown| shown.title)).unwrap_or_default();
+        go.store(true, std::sync::atomic::Ordering::SeqCst);
+        background::wait_all(&mut app);
+        assert!(title.contains(file) && !title.contains("Exporting"), "{title}");
+    }
+
     /// A Background Save shows in the window after the delay, with how many more saves wait;
     /// Continue in Background hides it and the saves go on. With Background Save off the save is
     /// written at once and no window shows.

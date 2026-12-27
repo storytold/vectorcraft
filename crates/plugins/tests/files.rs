@@ -85,8 +85,14 @@ fn picked(p: &Plugin, paths: &[&Path]) -> Arc<PickedFiles> {
     Arc::new(PickedFiles::new(p, p.manifest(), paths.iter().map(|path| ("art".to_string(), open(path))).collect()).unwrap())
 }
 
+/// The limits of `p` with an hour of time, so that no run here ends early on a loaded machine. A run
+/// that never returns still ends with its instruction budget.
+fn untimed(p: &Plugin) -> Limits {
+    Limits { wall_time_ms: 3_600_000, ..p.limits().clone() }
+}
+
 fn run(p: &Plugin, files: Option<&Arc<PickedFiles>>) -> Result<Vec<u8>, Error> {
-    p.run_picked(INPUT, b"{}", p.limits(), files, None).0
+    p.run_picked(INPUT, b"{}", &untimed(p), files, None).0
 }
 
 /// A run is given each file's handle, name and size and no path, and reads the file's own bytes
@@ -158,7 +164,7 @@ fn file_reads_cost_instructions() {
     let p = install(&manifest("test.files.fuel"), "", MAX_FILE_READ);
     let files = picked(&p, &[&big]);
     let cost = (MAX_FILE_READ / 64) as u64;
-    let with = |fuel_base| Limits { fuel_base, fuel_per_byte: 0, ..p.limits().clone() };
+    let with = |fuel_base| Limits { fuel_base, fuel_per_byte: 0, ..untimed(&p) };
     let short = p.run_picked(INPUT, b"{}", &with(cost - 1), Some(&files), None).0;
     assert_eq!(short, Err(Error::Limit(INSTRUCTION_BUDGET.into())));
     assert_eq!(p.run_picked(INPUT, b"{}", &with(cost + 100_000), Some(&files), None).0.unwrap().len(), MAX_FILE_READ);

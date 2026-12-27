@@ -58,6 +58,102 @@ impl MojikumiSpacing {
     pub fn priority(self) -> u8 {
         self.0.priority
     }
+
+    const fn preset(minimum: u16, desired: u16, maximum: u16, priority: u8) -> Self {
+        Self(SpacingValues { minimum, desired, maximum, priority })
+    }
+}
+
+/// The spacing a preset gives the pairs of characters inside a line.
+struct PresetSpacing {
+    /// Before an opening bracket and after a closing one.
+    bracket: MojikumiSpacing,
+    /// After a comma.
+    comma: MojikumiSpacing,
+    /// After a full stop: before an opening bracket, and before other text.
+    full_stop: [MojikumiSpacing; 2],
+    /// On each side of a middle dot.
+    middle_dot: MojikumiSpacing,
+    /// Between two middle dots, each with its own space.
+    middle_dots: MojikumiSpacing,
+    /// Between Japanese text and a Latin letter, and a digit.
+    latin: [MojikumiSpacing; 2],
+}
+
+/// The published table gives the space after a full stop priority 0, which is adjusted last: 5 here,
+/// after the priorities 1 to 4 of the other pairs.
+const ZENKAKU_OR_HANKAKU: PresetSpacing = PresetSpacing {
+    bracket: MojikumiSpacing::preset(0, 500, 500, 3),
+    comma: MojikumiSpacing::preset(0, 500, 500, 2),
+    full_stop: [MojikumiSpacing::preset(0, 500, 500, 3), MojikumiSpacing::preset(0, 500, 500, 5)],
+    middle_dot: MojikumiSpacing::preset(0, 250, 250, 1),
+    middle_dots: MojikumiSpacing::preset(0, 500, 500, 1),
+    latin: [MojikumiSpacing::preset(0, 0, 125, 4), MojikumiSpacing::preset(0, 0, 125, 4)],
+};
+
+const TSUME_GUMI: PresetSpacing = PresetSpacing {
+    bracket: MojikumiSpacing::preset(0, 0, 500, 3),
+    comma: MojikumiSpacing::preset(0, 0, 500, 2),
+    full_stop: [MojikumiSpacing::preset(0, 125, 500, 1), MojikumiSpacing::preset(0, 125, 500, 1)],
+    middle_dot: MojikumiSpacing::preset(0, 0, 250, 4),
+    middle_dots: MojikumiSpacing::preset(0, 0, 500, 4),
+    latin: [MojikumiSpacing::preset(0, 0, 125, 1), MojikumiSpacing::preset(0, 0, 125, 1)],
+};
+
+const BETA_GUMI: PresetSpacing = PresetSpacing {
+    bracket: MojikumiSpacing::preset(0, 500, 500, 2),
+    comma: MojikumiSpacing::preset(0, 500, 500, 3),
+    full_stop: [MojikumiSpacing::preset(125, 500, 500, 4), MojikumiSpacing::preset(125, 500, 500, 4)],
+    middle_dot: MojikumiSpacing::preset(0, 250, 250, 1),
+    middle_dots: MojikumiSpacing::preset(0, 500, 500, 1),
+    latin: [MojikumiSpacing::preset(125, 125, 250, 4), MojikumiSpacing::preset(0, 0, 125, 4)],
+};
+
+/// Two brackets that open together, or closing marks in a row, stand next to each other.
+const SOLID: MojikumiSpacing = MojikumiSpacing::preset(0, 0, 0, 5);
+
+impl Mojikumi {
+    /// The space between two characters inside a line, for the presets that give it a range:
+    /// GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi. `None` for a pair the preset leaves
+    /// alone, for a line's start and end, and for every other preset.
+    ///
+    /// The values and priorities are the ones published in the Japanese typography guide, pp. 38 to
+    /// 40 (<https://download.adobe.com/pub/adobe/jp/pdf/2604/Ai_Mojikumi_Guide.pdf#page=38>). The guide
+    /// has no entry for marks in a row: the solid setting of brackets and closing marks and the space
+    /// next to a middle dot there are VectorCraft's own.
+    pub fn pair_spacing(self, before: MojikumiClass, after: MojikumiClass) -> Option<MojikumiSpacing> {
+        use MojikumiClass::*;
+        let preset = match self {
+            Mojikumi::GyomatsuYakumonoZenkakuOrHankaku => &ZENKAKU_OR_HANKAKU,
+            Mojikumi::TsumeGumi => &TSUME_GUMI,
+            Mojikumi::BetaGumi => &BETA_GUMI,
+            Mojikumi::None
+            | Mojikumi::LineEndHalf
+            | Mojikumi::YakumonoHankaku
+            | Mojikumi::GyomatsuYakumonoHankaku
+            | Mojikumi::GyomatsuYakumonoZenkaku
+            | Mojikumi::YakumonoZenkaku => return None,
+        };
+        let latin = |class| match class {
+            WesternLetter => Some(preset.latin[0]),
+            WesternDigit => Some(preset.latin[1]),
+            _ => None,
+        };
+        match (before, after) {
+            (LineStart | LineEnd | WordSpace, _) | (_, LineStart | LineEnd | WordSpace) => None,
+            (MiddleDot, MiddleDot) => Some(preset.middle_dots),
+            (MiddleDot, _) | (_, MiddleDot) => Some(preset.middle_dot),
+            (OpeningBracket, OpeningBracket) | (ClosingBracket | Comma | FullStop, ClosingBracket | Comma | FullStop) => Some(SOLID),
+            (FullStop, OpeningBracket) => Some(preset.full_stop[0]),
+            (FullStop, _) => Some(preset.full_stop[1]),
+            (Comma, _) => Some(preset.comma),
+            (OpeningBracket, _) | (_, ClosingBracket | Comma | FullStop) => None,
+            (ClosingBracket, _) | (_, OpeningBracket) => Some(preset.bracket),
+            (Hiragana | Katakana | Ideographic, western) => latin(western),
+            (western, Hiragana | Katakana | Ideographic) => latin(western),
+            (WesternLetter | WesternDigit, WesternLetter | WesternDigit) => None,
+        }
+    }
 }
 
 impl From<MojikumiSpacing> for SpacingValues {
@@ -138,6 +234,52 @@ mod tests {
         assert_eq!(loaded.spacing(Hiragana, ClosingBracket).unwrap().ems(), [0.0, 0.25, 0.5]);
         assert_eq!(loaded.spacing(ClosingBracket, LineEnd).unwrap().priority(), 1);
         assert_eq!(loaded.spacing(ClosingBracket, Hiragana), None);
+    }
+
+    /// Every preset keeps its saved name, and the values the three presets with a range give each
+    /// pair are in order.
+    #[test]
+    fn mojikumi_presets_give_pairs_ordered_ranges() {
+        use MojikumiClass::*;
+        let classes = [
+            LineStart,
+            OpeningBracket,
+            ClosingBracket,
+            FullStop,
+            Comma,
+            MiddleDot,
+            Hiragana,
+            Katakana,
+            Ideographic,
+            WesternLetter,
+            WesternDigit,
+            WordSpace,
+            LineEnd,
+        ];
+        for (name, preset, latin) in [
+            ("gyomatsuYakumonoZenkakuOrHankaku", Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, [0.0, 0.0, 0.125]),
+            ("tsumeGumi", Mojikumi::TsumeGumi, [0.0, 0.0, 0.125]),
+            ("betaGumi", Mojikumi::BetaGumi, [0.125, 0.125, 0.25]),
+        ] {
+            assert_eq!(serde_json::to_value(preset).unwrap(), name);
+            assert_eq!(serde_json::from_value::<Mojikumi>(name.into()).unwrap(), preset);
+            assert_eq!(preset.pair_spacing(Hiragana, WesternLetter).unwrap().ems(), latin, "{name}");
+            assert_eq!(preset.pair_spacing(Comma, LineEnd), None, "{name}");
+            for before in classes {
+                for after in classes {
+                    if let Some(spacing) = preset.pair_spacing(before, after) {
+                        let [minimum, desired, maximum] = spacing.ems();
+                        assert!(minimum <= desired && desired <= maximum, "{name} {before:?} {after:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(Mojikumi::YakumonoHankaku.pair_spacing(Comma, Ideographic), None);
+        // The least space after a full stop gives way to the middle dot's space and to marks in a row.
+        let after_full_stop =
+            |preset: Mojikumi| [Ideographic, MiddleDot, ClosingBracket].map(|after| preset.pair_spacing(FullStop, after).unwrap().ems());
+        assert_eq!(after_full_stop(Mojikumi::BetaGumi), [[0.125, 0.5, 0.5], [0.0, 0.25, 0.25], [0.0; 3]]);
+        assert_eq!(after_full_stop(Mojikumi::TsumeGumi), [[0.0, 0.125, 0.5], [0.0, 0.0, 0.25], [0.0; 3]]);
     }
 
     #[test]

@@ -234,6 +234,11 @@ pub struct PluginEvents {
 }
 
 impl PluginEvents {
+    /// Whether plug-ins are reacting to events now.
+    pub(crate) fn is_dispatching(&self) -> bool {
+        self.dispatching
+    }
+
     /// The installed plug-ins that react to events (none in Safe Mode).
     fn subscribers(&mut self) -> Vec<Arc<Plugin>> {
         #[cfg(test)]
@@ -996,6 +1001,7 @@ mod tests {
         for uid in 0..(2 * MAX_PENDING) as u64 {
             s.plugin_events.queue(Event::DocumentOpened, 100 + uid, vec![], vec![r.clone()]);
         }
+        assert_eq!(s.plugin_events.pending.len(), MAX_PENDING);
         assert!(s.plugin_events.pending.iter().all(|p| p.event == Event::DocumentOpened), "the save was pushed out");
         s.plugin_events.queue(Event::DocumentSaved, 999, vec![], vec![r]);
         s.forget_plugin_opens_since(mark);

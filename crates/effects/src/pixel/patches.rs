@@ -19,7 +19,7 @@ pub(super) type Plane = Vec<u8>;
 
 /// The alpha (0..255) a pixel needs for its colour to be read: 8 bits hold that of a fainter one in
 /// fewer than 16 steps.
-const FAINT: u8 = 16;
+pub(super) const FAINT: u8 = 16;
 
 /// How many rectangles make up a large round window.
 const STEPS: usize = 12;

@@ -5,6 +5,7 @@
 //! a click selects the corner and loads its radius and kind into the tool, a drag resizes it (to 0
 //! it goes), a double-click removes it. A corner can't grow past what fits. Alt-marquee cuts
 //! corners on every anchor inside; a plain marquee selects them, and a click away deselects.
+//! With the option [`USE_LAST_RADIUS`] on, a finished drag leaves its radius in the tool.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -25,10 +26,15 @@ pub const ID: &str = "cornerTool";
 pub const RADIUS: f64 = 10.0;
 /// The largest radius asked for (pt).
 pub const MAX_RADIUS: f64 = 1e6;
+/// The option Use Last Corner Radius (off by default): the radius a drag leaves on its corner, and a
+/// corner radius or kind the interface sets on corners while the tool is active, become the tool's.
+pub const USE_LAST_RADIUS: &str = "useLastRadius";
 /// The undo step of a drag.
 const LABEL: &str = "Corner Radius";
 const SET: &str = "addon.pathtools.cornerSet";
 const REMOVE: &str = "addon.pathtools.cornerRemove";
+/// The notification after a drag's commit, for the corner in [`CornerTool::dragged`].
+const SIZED: &str = "cornerSized";
 /// How far (px) the pointer travels before a press is a drag.
 const DRAG_PX: f64 = 3.0;
 /// Most markers drawn at once.
@@ -119,11 +125,12 @@ fn corners_inside(cx: &ToolContext, r: Rect) -> BTreeMap<NodeId, Vec<usize>> {
     out
 }
 
-/// The largest radius `spot` draws with the corners around it as they are.
+/// The largest radius `spot` draws with the corners around it as they are, up to [`MAX_RADIUS`],
+/// the most `cornerSet` takes.
 fn max_radius(doc: &Document, spot: &Spot) -> f64 {
     let Some(lc) = doc.node(spot.id).and_then(LiveCorners::of) else { return 0.0 };
     let radii: Vec<f64> = (0..lc.base.anchor_count()).map(|k| lc.drawn_radius(k)).collect();
-    spot.corner.max_shared_radius(&lc.corners, &radii, |k| k == spot.corner.index)
+    spot.corner.max_shared_radius(&lc.corners, &radii, |k| k == spot.corner.index).min(MAX_RADIUS)
 }
 
 /// `select.anchors` params selecting `corners` of path `id`.
@@ -160,15 +167,31 @@ enum State {
 pub struct CornerTool {
     radius: f64,
     kind: CornerKind,
+    /// The option [`USE_LAST_RADIUS`].
+    use_last_radius: bool,
     state: State,
     hover: Option<Spot>,
+    /// The path and corner of a finished drag whose radius the tool takes once the edit has run.
+    dragged: Option<(NodeId, usize)>,
+    /// The tool's radius was set since the pointer last pressed or dragged: the radius of a drag that
+    /// ends then does not replace it.
+    radius_set: bool,
     /// The cut corners of the document as it was at a revision, for hovering and the markers.
     cache: Cell<Option<Marks>>,
 }
 
 impl Default for CornerTool {
     fn default() -> Self {
-        Self { radius: RADIUS, kind: CornerKind::Round, state: State::Idle, hover: None, cache: Cell::new(None) }
+        Self {
+            radius: RADIUS,
+            kind: CornerKind::Round,
+            use_last_radius: false,
+            state: State::Idle,
+            hover: None,
+            dragged: None,
+            radius_set: false,
+            cache: Cell::new(None),
+        }
     }
 }
 
@@ -272,6 +295,7 @@ impl Tool for CornerTool {
             }
             PointerKind::Down => {
                 self.hover = None;
+                self.radius_set = false;
                 let spot = if ev.mods.alt { None } else { self.spot_at(cx, p) };
                 self.state = match spot {
                     Some(spot) => {
@@ -287,6 +311,7 @@ impl Tool for CornerTool {
                 vec![]
             }
             PointerKind::Drag => {
+                self.radius_set = false;
                 if let State::Marquee { cur, .. } = &mut self.state {
                     *cur = p;
                     return vec![];
@@ -304,8 +329,13 @@ impl Tool for CornerTool {
                         if spot.drawn <= 0.0 && radius <= 0.0 {
                             return vec![Action::Cancel];
                         }
+                        let leaves = self.use_last_radius && !self.radius_set;
+                        self.dragged = leaves.then_some((spot.id, spot.corner.index));
                     }
                     out.push(Action::Commit);
+                    if self.dragged.is_some() {
+                        out.push(Action::Notify(SIZED.into()));
+                    }
                     out
                 }
                 State::Corner { spot, .. } => self.click_corner(cx, &spot, ev.mods),
@@ -333,6 +363,19 @@ impl Tool for CornerTool {
 
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
         self.busy() && key == ToolKey::Escape
+    }
+
+    /// After a drag's edit was kept or refused: the radius its corner now has is the tool's. A
+    /// corner dragged away, and one whose drag was refused while it was sharp, has none.
+    fn notify(&mut self, cx: &ToolContext, what: &str) {
+        if what != SIZED {
+            return;
+        }
+        let Some((id, index)) = self.dragged.take() else { return };
+        let radius = cx.doc.node(id).and_then(LiveCorners::of).map_or(0.0, |lc| lc.drawn_radius(index));
+        if radius > 0.0 && radius <= MAX_RADIUS {
+            self.radius = radius;
+        }
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
@@ -370,7 +413,7 @@ impl Tool for CornerTool {
     }
 
     fn options(&self) -> Value {
-        json!({ "radius": self.radius, "kind": self.kind })
+        json!({ "radius": self.radius, "kind": self.kind, USE_LAST_RADIUS: self.use_last_radius })
     }
 
     fn set_option(&mut self, key: &str, v: &Value) {
@@ -378,6 +421,7 @@ impl Tool for CornerTool {
             "radius" => {
                 if let Some(r) = v.as_f64().filter(|r| (0.0..=MAX_RADIUS).contains(r)) {
                     self.radius = r;
+                    self.radius_set = true;
                 }
             }
             "kind" => {
@@ -385,6 +429,7 @@ impl Tool for CornerTool {
                     self.kind = k;
                 }
             }
+            USE_LAST_RADIUS => self.use_last_radius = v.as_bool().unwrap_or(self.use_last_radius),
             _ => {}
         }
     }
@@ -395,6 +440,7 @@ impl Tool for CornerTool {
             "radius" => c::number(key, v, 0.0, MAX_RADIUS),
             "kind" if serde_json::from_value::<CornerKind>(v.clone()).is_ok() => Ok(()),
             "kind" => Err("`kind` must be one of `round`, `invertedRound`, `chamfer`".into()),
+            USE_LAST_RADIUS => c::boolean(key, v),
             _ => Err(c::unknown(key)),
         }
     }

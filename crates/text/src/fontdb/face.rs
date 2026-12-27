@@ -1,3 +1,5 @@
+use craft::font_catalog::LocalizedName;
+
 use super::build::base_values;
 use super::names::{all_names, localized, name, norm};
 use super::traits::{FaceKeys, FontTraits};
@@ -249,9 +251,9 @@ pub struct FontFace {
     pub(super) id: u32,
     /// Typographic family name (e.g. "Source Sans 3").
     pub family: String,
-    /// Non-English family name from the name table (`ヒラギノ角ゴシック`), when the font has one.
-    /// Used when Preferences › Type › Show Font Names in English is off.
-    pub native_family: Option<String>,
+    /// The family's names in every language of the name table (`ヒラギノ角ゴシック`), for font menus
+    /// when Preferences › Type › Show Font Names in English is off.
+    pub(super) family_names: Arc<[LocalizedName]>,
     /// Typographic style name (e.g. "Semibold", "Italic").
     pub style: String,
     /// The font's version string (name ID 5, e.g. "Version 7.200"; empty when it has none). Two
@@ -347,6 +349,16 @@ pub struct IcfMargins {
     pub bottom: f64,
     pub right: f64,
     pub left: f64,
+}
+
+/// The lines under and through type in a face as the canvas draws them ([`crate::decorations`]), in
+/// ems of the type's height (its size at its Vertical Scale).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationMetrics {
+    /// From the baseline down to the underline's top edge.
+    pub underline_offset: f64,
+    pub underline_thickness: f64,
+    pub strikethrough_thickness: f64,
 }
 
 /// The heights above the baseline, in ems, that Type on a Path's Align to Path runs along the
@@ -474,6 +486,15 @@ impl FontFace {
     /// Units per em.
     pub fn units_per_em(&self) -> f64 {
         self.upem
+    }
+    /// The underline and strikethrough of type in the face.
+    pub fn decoration_metrics(&self) -> DecorationMetrics {
+        let (offset, thickness) = self.underline;
+        DecorationMetrics {
+            underline_offset: -offset / self.upem,
+            underline_thickness: thickness / self.upem,
+            strikethrough_thickness: self.strikeout.1 / self.upem,
+        }
     }
     /// (ascent, descent) in font units, both positive.
     pub fn vertical_metrics(&self) -> (f64, f64) {

@@ -13,6 +13,7 @@ use std::ops::Range;
 use craft_svg::tree::usvg::roxmltree;
 
 use super::css::XNode;
+use super::scan::find_any;
 
 /// The CSS transform `value` in SVG syntax; `None` when it has nothing to rewrite or can't be.
 pub(super) use craft_svg::transform_compat::css_transform_to_svg as to_svg;
@@ -48,8 +49,11 @@ pub(super) fn rewrites(svg: &str, xml: &roxmltree::Document) -> Vec<(Range<usize
                 continue;
             };
             let start = from + colon + 1;
-            let len = css.get(start..).and_then(|s| s.find([';', '}', '!', '"', '\'', '<'])).unwrap_or(css.len() - start);
-            let Some(value) = css.get(start..start + len) else { continue };
+            // No transform holds a `:`, so the value is read up to one at most: what follows it may be
+            // the declaration (`/* transform: */ transform: …`), which has a search of its own.
+            let rest = css.get(start..).unwrap_or("");
+            let len = find_any(rest, &[';', '}', '!', '"', '\'', '<', ':']).unwrap_or(rest.len());
+            let Some(value) = rest.split_at_checked(len).filter(|(_, end)| !end.starts_with(':')).map(|(value, _)| value) else { continue };
             if let Some(svg_value) = to_svg(value) {
                 out.push((r.start + start..r.start + start + len, format!(" {svg_value}")));
             }
@@ -84,5 +88,23 @@ mod tests {
         let found = rewrites(svg, &xml);
         let r: Vec<(&str, &str)> = found.iter().map(|(r, v)| (&svg[r.clone()], v.as_str())).collect();
         assert_eq!(r, vec![(" rotate(45deg) ", " rotate(45)"), ("translate(3px,4px)", " translate(3 4)")]);
+    }
+
+    /// A `transform:` with another `:` after it, in a comment or a selector, is not a declaration, and
+    /// the one after it still is.
+    #[test]
+    fn a_value_is_read_up_to_the_next_colon() {
+        let file = |css: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{css}</style></svg>"#);
+        let found = |svg: &str| -> Vec<String> {
+            rewrites(svg, &roxmltree::Document::parse(svg).unwrap()).into_iter().map(|(r, v)| format!("{}={v}", &svg[r])).collect()
+        };
+        for css in ["/*transform:*/g{transform:rotate(45deg)}", ".transform:hover{transform:rotate(45deg)}"] {
+            assert_eq!(found(&file(css)), ["rotate(45deg)= rotate(45)"], "{css}");
+        }
+        let many = "transform:".repeat(500);
+        let svg = file(&many);
+        let read = crate::import::scan::bytes_read(|| assert!(found(&svg).is_empty()));
+        assert!(read >= many.len() / 2, "the search for each end is counted: {read}");
+        assert!(read <= 2 * many.len(), "{read} bytes read of {}", many.len());
     }
 }

@@ -1,0 +1,3 @@
+# Preference to choose the Artboard tool from the Artboards panel
+
+Preferences › General › Artboards › Artboards Panel Click Selects the Artboard Tool (`artboardsPanelSelectsTool`, #14251) is VectorCraft's own preference, off by default. With it on, a plain click on an unlocked artboard's row in the Artboards panel makes the artboard active and chooses the Artboard tool on it. With it off, the click makes the artboard active and keeps the tool in use. A plain click on a locked artboard's row, a click on a row's lock or options icon, a right-click, a drag of a row (each without Shift or Cmd/Ctrl), the arrow keys and a screen reader's click keep the tool either way.

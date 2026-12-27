@@ -148,7 +148,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
             };
             if let Some(code) = code {
                 let mut f = finding("links", code, owner, &doc);
-                f["sourceId"] = json!(source.0);
+                f["sourceId"] = json!(doc.variant_source(source).unwrap_or(source).0);
                 findings.push(f);
             } else if checks.pending.contains(&source) {
                 links_unchecked += 1;

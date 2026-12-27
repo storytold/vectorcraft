@@ -41,11 +41,12 @@ const MAX_ACTIVE: usize = 4096;
 const EPS: f64 = 1e-6;
 
 /// A place a line may end: glyph index `end` (exclusive), plus the width of the hyphen that is
-/// added when breaking there (0 = no hyphen).
+/// added when breaking there, and whether a hyphen is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Breakpoint {
     pub end: usize,
     pub hyphen: f64,
+    pub drawn: bool,
 }
 
 /// How a paragraph is composed.
@@ -147,7 +148,7 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
             (width - natural).max(0.0) / (width * RAG_ZONE).max(1.0)
         });
     }
-    Some(if natural < width {
+    Some(if natural < width - EPS {
         if last && !p.justify_last {
             0.0
         } else if stretch > EPS {
@@ -155,8 +156,15 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
         } else {
             f64::INFINITY
         }
-    } else if natural > width {
-        if shrink > EPS { (width - natural) / shrink } else { f64::NEG_INFINITY }
+    } else if natural > width + EPS {
+        let over = natural - width;
+        if shrink <= EPS {
+            f64::NEG_INFINITY
+        } else if over <= shrink + EPS {
+            (-over / shrink).max(-1.0)
+        } else {
+            -over / shrink
+        }
     } else {
         0.0
     })
@@ -166,6 +174,8 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CustomSpacing {
     pub pair: Option<(f64, f64)>,
+    /// How far the gap after the glyph also stretches when the line is spread over its CJK gaps.
+    pub spread: f64,
     pub start: (f64, f64),
     pub end: (f64, f64),
     /// What a line ending in a hyphen after the glyph takes off its advance.
@@ -209,6 +219,7 @@ fn candidate_capacity(
         return (stretch, shrink);
     }
     let edge = custom[range.end - 1];
+    stretch -= edge.spread;
     if let Some((grow, close)) = edge.pair {
         stretch -= grow;
         shrink -= close;
@@ -253,7 +264,7 @@ pub(crate) fn compose_with<M: Measure>(
         w[i + 1] = w[i] + gl.adv;
         let pair = custom.get(i).and_then(|gap| gap.pair);
         let (stretch, shrink) = pair.map_or((f.stretch(), 0.0), |(grow, close)| (grow + f.glyph.0, close));
-        st[i + 1] = st[i] + stretch;
+        st[i + 1] = st[i] + stretch + custom.get(i).map_or(0.0, |gap| gap.spread);
         sh[i + 1] = sh[i] + shrink;
         ordinary_shrink[i + 1] = ordinary_shrink[i] + if pair.is_none() { f.shrink() } else { f.glyph.1 };
         uncontrolled_spaces[i + 1] = uncontrolled_spaces[i] + usize::from(pair.is_none() && crate::justify::is_word_space(gl));
@@ -275,14 +286,14 @@ pub(crate) fn compose_with<M: Measure>(
     };
     let max_end_shrink = custom.iter().map(|gap| gap.end.1).fold(0.0, f64::max);
     let mut all: Vec<Breakpoint> = cands.iter().copied().filter(|c| c.end > 0 && c.end < n).collect();
-    all.push(Breakpoint { end: n, hyphen: 0.0 });
+    all.push(Breakpoint { end: n, hyphen: 0.0, drawn: false });
     let (adj_demerits, hyphen_penalty) =
         if p.ragged { (ADJ_DEMERITS_RAGGED, HYPHEN_PENALTY_RAGGED) } else { (ADJ_DEMERITS_JUSTIFIED, HYPHEN_PENALTY) };
     let mut nodes = vec![Node { pos: 0, state: measure.first(), fitness: 1, demerits: 0.0, hyphens: 0, prev: None }];
     let mut active: Vec<usize> = vec![0];
     for bp in &all {
         let last = bp.end == n;
-        let hyphen = bp.hyphen > 0.0;
+        let hyphen = bp.drawn;
         // `automatic` is true for a hyphenation point and false for a soft hyphen typed in the text.
         let automatic = hyphen && !bp.end.checked_sub(1).and_then(|k| g.get(k)).is_some_and(SGlyph::is_soft_hyphen);
         let mut best: Vec<(M::State, u8, usize, f64, usize)> = vec![]; // (state, fitness, hyphens, demerits, from)
@@ -389,4 +400,23 @@ pub(crate) fn compose_with<M: Measure>(
     }
     out.reverse();
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Params, adjustment_ratio};
+
+    /// A justified line whose advances add up to a rounding error more than its measure fits, as it
+    /// is or with every gap closed; one that is longer than that does not.
+    #[test]
+    fn a_justified_line_fits_within_rounding() {
+        let p = Params { justify_last: false, ragged: false, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0, balance: false };
+        let ratio = |natural, stretch, shrink| adjustment_ratio(natural, 100.0, stretch, shrink, false, &p);
+        assert_eq!(ratio(100.0 + 1e-9, 5.0, 0.0), Some(0.0));
+        assert_eq!(ratio(100.0 - 1e-9, 0.0, 0.0), Some(0.0));
+        assert_eq!(ratio(110.0 + 1e-9, 0.0, 10.0), Some(-1.0));
+        assert_eq!(ratio(105.0, 0.0, 10.0), Some(-0.5));
+        assert_eq!(ratio(120.0, 0.0, 10.0), Some(-2.0));
+        assert_eq!(ratio(101.0, 5.0, 0.0), Some(f64::NEG_INFINITY));
+    }
 }

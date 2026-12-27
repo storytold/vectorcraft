@@ -422,6 +422,12 @@ impl WarpNet {
         Point::new(coord(p.x, u * self.w), coord(p.y, v * self.h))
     }
 
+    /// The 4×4 control points of the patch, row by row from the top. They are not all finite when
+    /// the patch does not fit in finite numbers.
+    pub(super) fn control_points(&self) -> [[Point; 4]; 4] {
+        self.net.map(|row| row.map(|q| Point::new(q.x * self.scale, q.y * self.scale)))
+    }
+
     /// [`Self::at`] divided by the net's scale.
     fn at_scaled(&self, u: f64, v: f64) -> Point {
         let bern = |t: f64| {
@@ -463,7 +469,7 @@ fn cumulative_lengths(pts: &[Point]) -> Vec<f64> {
 }
 
 /// Most pieces [`map_nonlinear`] splits one segment into.
-const MAX_PIECES: usize = 64;
+pub const MAX_PIECES: usize = 64;
 
 /// How many pieces of about `piece` a segment of length `len` is split into: one to `most`.
 pub fn pieces(len: f64, piece: f64, most: usize) -> usize {
@@ -491,6 +497,25 @@ pub fn fit_piece(lens: &[f64], piece: f64, most: usize, room: usize) -> f64 {
 /// approximates the image curve to O(h²). Closedness and subpath structure are preserved.
 pub fn map_nonlinear(path: &PathData, max_piece: f64, f: impl Fn(Point) -> Point) -> PathData {
     map_nonlinear_within(path, max_piece, usize::MAX, f)
+}
+
+/// Most anchors an envelope cuts one path into. Art far outside the box an envelope maps from grows
+/// with each envelope around it, so that every one of them would cut each piece of the last into
+/// [`MAX_PIECES`] more.
+pub(super) const MAX_BENT_ANCHORS: usize = 200_000;
+
+/// [`map_nonlinear`] for an envelope, which gives a path at most [`MAX_BENT_ANCHORS`] anchors, or as
+/// many as it has when that is more.
+pub(super) fn map_bent(path: &PathData, max_piece: f64, f: impl Fn(Point) -> Point) -> PathData {
+    map_nonlinear_within(path, max_piece, MAX_BENT_ANCHORS, f)
+}
+
+/// How many anchors at most [`map_bent`] gives `path` with pieces of `max_piece`.
+pub(super) fn mapped_anchors(path: &PathData, max_piece: f64) -> usize {
+    let max_piece = max_piece.max(1e-3);
+    let added = |sp: &SubPath| (0..sp.segment_count()).map(|i| pieces(poly_len(&seg_cubic(sp, i)), max_piece, MAX_PIECES) - 1).sum::<usize>();
+    let count = path.anchor_count();
+    path.subpaths.iter().map(added).fold(count, usize::saturating_add).min(MAX_BENT_ANCHORS.max(count))
 }
 
 /// [`map_nonlinear`] whose result has at most `max` anchors, or `path`'s count when that is more:

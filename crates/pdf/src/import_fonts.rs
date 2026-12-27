@@ -84,7 +84,7 @@ impl FileFontGlyphs {
 
     /// The font of `family` and `style` (made with `info` the first time): its index.
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
-        if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
+        if let Some(i) = self.font_index(family, style) {
             // Two programs of one family and style share one font here: it takes the stricter
             // of their licence flags, so a restricted one's glyphs never read as permitted, and
             // keeps the name of each.
@@ -111,6 +111,11 @@ impl FileFontGlyphs {
         });
         self.index.insert((family.to_string(), style.to_string()), i);
         i
+    }
+
+    /// The index of a font already gathered for this family and style.
+    pub fn font_index(&self, family: &str, style: &str) -> Option<usize> {
+        self.index.get(&(family.to_string(), style.to_string())).copied()
     }
 
     /// Does font `font` still want a glyph for `ch` (none gathered yet, and room for it)?

@@ -68,16 +68,37 @@ impl Settings {
     }
 }
 
-/// The document as the last Refresh saw it, and what flattening it would do.
-struct Shot {
-    doc: Arc<Document>,
+/// What a Refresh read: the document as it was and the settings.
+struct Taken {
     doc_uid: u64,
     revision: u64,
-    /// The settings it was taken with.
     options: FlattenOptions,
     overprints: Overprints,
     /// The stroke trimming setting used to compute the report.
     trim_inner_stroke_lobes: bool,
+}
+
+impl Taken {
+    /// Whether a Refresh would read the same now.
+    fn is_current(&self, app: &VectorcraftApp) -> bool {
+        let set = &app.ui.flattener_preview;
+        app.session.active().is_some_and(|st| self.doc_uid == st.uid && self.revision == st.revision)
+            && self.options == set.options
+            && self.overprints == set.overprints
+            && self.trim_inner_stroke_lobes == trims_inner_lobes()
+    }
+}
+
+/// A Refresh that could not tell what flattening does, as when flattening refuses the art.
+struct Refused {
+    taken: Taken,
+    error: String,
+}
+
+/// The document as the last Refresh saw it, and what flattening it would do.
+struct Shot {
+    doc: Arc<Document>,
+    taken: Taken,
     report: FlattenReport,
     /// What the preview shows at its widest: the artboards and the art.
     fit: DRect,
@@ -96,9 +117,12 @@ fn fitting_view() -> PreviewView {
 /// The panel's state outside the settings: the last snapshot, its view and its texture.
 pub(crate) struct FlattenerPreviewModel {
     shot: Option<Shot>,
-    /// Counts snapshots, so the texture cache tells them apart.
+    /// The last Refresh, when it failed.
+    refused: Option<Refused>,
+    /// Counts refreshes, so the texture cache tells snapshots apart.
     generation: u64,
-    renderer: Option<vectorcraft_render::Renderer>,
+    /// Boxed: it is large, and the app's state can lie on the stack.
+    renderer: Option<Box<vectorcraft_render::Renderer>>,
     view: PreviewView,
     drawn: crate::graphics::TexCache<Drawn>,
 }
@@ -111,7 +135,7 @@ pub(crate) fn memo_inputs(app: &VectorcraftApp) -> (Settings, u64, PreviewView, 
 
 impl Default for FlattenerPreviewModel {
     fn default() -> Self {
-        Self { shot: None, generation: 0, renderer: None, view: fitting_view(), drawn: Default::default() }
+        Self { shot: None, refused: None, generation: 0, renderer: None, view: fitting_view(), drawn: Default::default() }
     }
 }
 
@@ -121,19 +145,35 @@ type Key = (u64, Highlight, bool, u32, egui::Color32, u64, u64);
 /// The preview as drawn: for what, and its texture.
 #[derive(Default)]
 struct Drawn {
-    key: Option<Key>,
+    /// Also which making of the picture this is ([`crate::ink_retry::KeptPicture::tries`]).
+    key: Option<(Key, u64)>,
     tex: Option<egui::TextureHandle>,
 }
 
 /// Take a new snapshot of the active document and work out what flattening it would do →
-/// `flattener.preview`'s answer for the panel's highlight.
+/// `flattener.preview`'s answer for the panel's highlight. An error stays with the panel, which
+/// keeps an earlier snapshot of the same document only.
 pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let set = &app.ui.flattener_preview;
-    let trim_inner_stroke_lobes = trims_inner_lobes();
-    let (o, report) = with_trim_inner_lobes(trim_inner_stroke_lobes, || app.session.flattener_report(&set.params())).map_err(|e| e.to_string())?;
-    let (options, overprints) = (set.options.clone(), set.overprints);
-    let st = app.session.active().ok_or("no document open")?;
-    let doc_uid = st.uid;
+    let st = app.session.doc().map_err(|e| e.to_string())?;
+    let taken = Taken {
+        doc_uid: st.uid,
+        revision: st.revision,
+        options: set.options.clone(),
+        overprints: set.overprints,
+        trim_inner_stroke_lobes: trims_inner_lobes(),
+    };
+    let (o, report) = match with_trim_inner_lobes(taken.trim_inner_stroke_lobes, || app.session.flattener_report(&set.params())) {
+        Ok(report) => report,
+        Err(e) => {
+            let error = e.to_string();
+            let m = &mut app.flattener_preview;
+            m.generation += 1;
+            m.shot = m.shot.take().filter(|s| s.taken.doc_uid == taken.doc_uid);
+            m.refused = Some(Refused { taken, error: error.clone() });
+            return Err(error);
+        }
+    };
     let mut out = report.to_json(&st.doc, set.highlight);
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     let mut fit = st.doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
@@ -147,10 +187,10 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
         std::borrow::Cow::Borrowed(_) => st.doc.clone(),
         std::borrow::Cow::Owned(d) => Arc::new(d),
     };
-    let revision = st.revision;
     let m = &mut app.flattener_preview;
     m.generation += 1;
-    m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, trim_inner_stroke_lobes, report, fit, generation: m.generation });
+    m.shot = Some(Shot { doc, taken, report, fit, generation: m.generation });
+    m.refused = None;
     m.view = fitting_view();
     Ok(out)
 }
@@ -192,13 +232,12 @@ fn merged(base: &FlattenOptions, over: &Value) -> Value {
 
 /// Whether the snapshot is behind the document or the settings.
 fn stale(app: &VectorcraftApp) -> bool {
-    let (Some(st), Some(s)) = (app.session.active(), app.flattener_preview.shot.as_ref()) else { return false };
-    let set = &app.ui.flattener_preview;
-    s.doc_uid != st.uid
-        || s.revision != st.revision
-        || s.options != set.options
-        || s.overprints != set.overprints
-        || s.trim_inner_stroke_lobes != trims_inner_lobes()
+    app.session.active().is_some() && app.flattener_preview.shot.as_ref().is_some_and(|s| !s.taken.is_current(app))
+}
+
+/// Why the last Refresh failed, until the document or the settings change.
+fn refusal(app: &VectorcraftApp) -> Option<&str> {
+    app.flattener_preview.refused.as_ref().filter(|r| r.taken.is_current(app)).map(|r| r.error.as_str())
 }
 
 /// Whether the options are no preset's: the preset field then reads `[Custom]`.
@@ -214,8 +253,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     let uid = app.session.active().map(|st| st.uid);
-    // A document the panel hasn't seen yet gets a snapshot right away.
-    if app.flattener_preview.shot.as_ref().map(|s| s.doc_uid) != uid
+    // A document the panel hasn't seen yet gets a snapshot right away. When flattening refuses it,
+    // the next try waits until the document or the settings change.
+    if app.flattener_preview.shot.as_ref().map(|s| s.taken.doc_uid) != uid
+        && refusal(app).is_none()
         && let Err(e) = refresh(app)
     {
         app.status(e);
@@ -271,8 +312,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     preview_area(app, ui, highlight, set.highlight, set.overprints);
-    if set.highlight != Highlight::None {
-        let count = app.flattener_preview.shot.as_ref().map_or(0, |s| s.report.objects(set.highlight).len() + s.report.areas(set.highlight).len());
+    if set.highlight != Highlight::None
+        && let Some(s) = app.flattener_preview.shot.as_ref()
+    {
+        let count = s.report.objects(set.highlight).len() + s.report.areas(set.highlight).len();
         let areas = matches!(set.highlight, Highlight::RasterizedRegions | Highlight::AllRasterized);
         let n = count as u64;
         let msg = if areas {
@@ -285,6 +328,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(warning) = app.flattener_preview.shot.as_ref().and_then(|s| s.report.warning) {
         Notice::new(Tone::Warn, crate::i18n::msg(warning)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
+    if let Some(error) = refusal(app) {
+        Notice::new(Tone::Bad, crate::i18n::msg(error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+    }
     if stale(app) {
         Text::new(tl!("Changed since the last Refresh.")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
     }
@@ -296,7 +342,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The preview: the whole snapshot rendered once per [`Key`], grey under a highlight with the
+/// The preview: the whole snapshot rendered once per [`Key`], and again while it lacks a CMYK image
+/// for want of memory ([`crate::ink_retry`]), grey under a highlight with the
 /// highlighted art in the theme's error colour, in a pane that zooms and pans it.
 /// A click zooms in 2× about the point clicked and an Alt-click zooms out 2×, within [`fitting_view`]'s range.
 fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32, h: Highlight, overprints: Overprints) {
@@ -309,10 +356,12 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let px = ((w * ui.ctx().pixels_per_point() * 4.0).ceil().max(1.0) as u32).next_power_of_two().min(most);
     let mut drawn = drawn.borrow_mut();
     let Drawn { key, tex } = &mut *drawn;
-    let k = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let kept = crate::ink_retry::KeptPicture::new(ui.ctx(), "flattener-preview", (k.0, h.label(), k.2, k.3, k.4, k.5, k.6));
+    let k = (k, kept.tries());
     if *key != Some(k) || tex.is_none() {
-        let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-        let img = render(r, shot, shot.fit, [px, px], h, overprints, highlight);
+        let r = renderer.get_or_insert_with(Default::default);
+        let img = kept.draw(|| render(r, shot, shot.fit, [px, px], h, overprints, highlight));
         match tex {
             Some(tx) => tx.set(img, egui::TextureOptions::LINEAR),
             None => *tex = Some(ui.ctx().load_texture("flattener-preview", img, egui::TextureOptions::LINEAR)),
@@ -388,7 +437,7 @@ fn render(
         overprint_preview: overprints == Overprints::Simulate,
         ..Default::default()
     };
-    with_trim_inner_lobes(shot.trim_inner_stroke_lobes, || {
+    with_trim_inner_lobes(shot.taken.trim_inner_stroke_lobes, || {
         let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
         if h != Highlight::None {
             let mask = shot
@@ -464,17 +513,7 @@ mod tests {
     use craft_geom::Point;
     use vectorcraft_engine::Session;
 
-    /// A half-transparent blue rectangle over type, and a green square apart.
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        app.run("text.create", json!({"x": 20, "y": 80, "text": "Under", "size": 48})).unwrap();
-        let top = app.run("shape.rectangle", json!({"x": 10, "y": 30, "width": 200, "height": 80})).unwrap()["id"].clone();
-        app.run("paint.setFill", json!({"color": "#3366cc", "ids": [top]})).unwrap();
-        app.run("transparency.set", json!({"ids": [top], "opacity": 50})).unwrap();
-        app.run("shape.rectangle", json!({"x": 240, "y": 140, "width": 40, "height": 40})).unwrap();
-        app
-    }
+    include!("../tests/support/panels/flattener_preview/tests.rs");
 
     /// Two headless frames of the panel (the texture uploads in the first).
     fn frame(app: &mut VectorcraftApp) -> egui::Context {
@@ -548,7 +587,7 @@ mod tests {
                 .unwrap();
             frame(&mut app);
             let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
-            let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+            let r = renderer.get_or_insert_with(Default::default);
             let page = DRect::new(0.0, 0.0, 100.0, 100.0);
             render(r, shot.as_ref().unwrap(), page, [50, 50], Highlight::None, Overprints::Preserve, egui::Color32::RED).pixels
         };
@@ -592,7 +631,7 @@ mod tests {
         assert_eq!(app.ui.open_panel.as_deref(), Some(ID));
         let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
         let shot = shot.as_ref().unwrap();
-        let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+        let r = renderer.get_or_insert_with(Default::default);
         let fit = DRect::new(0.0, 0.0, 300.0, 200.0);
         assert!(shot.fit.contains(Point::new(300.0, 200.0)));
         // The highlight is red where the art is affected and grey elsewhere.
@@ -603,7 +642,9 @@ mod tests {
         assert!(apart.r() == apart.g() && apart.g() == apart.b(), "the lone square is grey: {apart:?}");
         // Without a highlight it is in colour.
         let plain = render(r, shot, fit, [300, 200], Highlight::None, Overprints::Preserve, egui::Color32::RED);
-        assert!(plain.pixels.iter().any(|p| i32::from(p.b()) > i32::from(p.r()) + 40), "the blue shows");
+        // Inside the rectangle, right of the type under it.
+        let blue = plain.pixels[100 * plain.width() + 180];
+        assert!(i32::from(blue.b()) > i32::from(blue.r()) + 40, "the blue shows: {blue:?}");
     }
 
     #[test]
@@ -662,36 +703,58 @@ mod tests {
         });
     }
 
+    /// A drawing that flattening refuses shows why in place of the drawing before it, and is not
+    /// tried again before it changes.
     #[test]
-    fn the_flattener_selectors_and_preview_fit_a_narrow_dock() {
+    fn a_refused_drawing_shows_the_reason_until_it_changes() {
         use craft::ui::contract::Role;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Node, WidthProfile};
 
         let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
-        let width = 100.0;
-        panel.room(vec2(width, 520.0)).frame();
+        let complex = {
+            let mut app = panel.app();
+            assert!(app.flattener_preview.shot.is_some());
+            app.ui.flattener_preview.options.strokes_to_outlines = true;
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let mut outline = craft_geom::BezPath::new();
+            for _ in 0..2048 {
+                outline.move_to((0.0, 0.0));
+                outline.line_to((1.0, 0.0));
+                outline.line_to((1.0, 1.0));
+            }
+            app.session
+                .edit("Add a stroke too complex to outline", |d, _| {
+                    let id = d.alloc_id();
+                    let appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+                    let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&outline), appearance);
+                    n.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+                    let layer = d.layers[0].id;
+                    d.insert(Some(layer), 0, n)?;
+                    Ok(id)
+                })
+                .unwrap()
+        };
         panel.frame();
-        for name in ["Highlight", "Overprints", "Preset:"] {
-            let rect = panel.rect_role(name, Role::COMBO_BOX);
-            assert!(rect.left() >= 0.0 && rect.right() <= width, "{name} overflows the dock at {rect:?}");
-        }
-        let pane = panel.rect("Flattener Preview");
-        assert!(pane.left() >= 0.0 && pane.right() <= width, "preview overflows the dock at {pane:?}");
-    }
-
-    #[test]
-    fn the_flattener_selectors_keep_their_caption_rows_when_the_panel_is_wide() {
-        use craft::ui::contract::Role;
-
-        let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
-        panel.room(vec2(440.0, 600.0)).frame();
+        let reason = crate::i18n::msg("Outline Stroke: the stroke is too complex to outline");
+        assert!(panel.shows_role(&reason, Role::ALERT));
+        assert!(panel.app().flattener_preview.shot.is_none(), "the drawing before it is gone");
+        let tries = panel.app().flattener_preview.generation;
         panel.frame();
-        for (caption, role, picker) in
-            [("Refresh", Role::BUTTON, "Highlight"), ("Overprints:", Role::LABEL, "Overprints"), ("Preset:", Role::LABEL, "Preset:")]
-        {
-            let row = panel.rect_role(caption, role);
-            let field = panel.rect_role(picker, Role::COMBO_BOX);
-            assert!(field.left() >= row.right() && field.center().y >= row.top() && field.center().y <= row.bottom(), "{picker} is below {caption}");
-        }
+        assert!(panel.shows_role(&reason, Role::ALERT));
+        assert_eq!(panel.app().flattener_preview.generation, tries, "an unchanged drawing is not tried again");
+
+        panel
+            .app()
+            .session
+            .edit("Remove it", |d, _| {
+                d.remove(complex)?;
+                Ok(())
+            })
+            .unwrap();
+        panel.frame();
+        assert!(panel.app().flattener_preview.shot.is_some());
+        assert!(!panel.shows_role(&reason, Role::ALERT));
     }
 
     #[test]

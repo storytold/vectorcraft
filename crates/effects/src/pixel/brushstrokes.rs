@@ -85,9 +85,6 @@ pub(super) fn stroke_reach(len: f64) -> f64 {
     (0.5 + JITTER + 1.5 / (MAX_SAMPLES - 1) as f64) * len + MARGIN
 }
 
-/// How far (document units) the tones reach that the stroke filters choose their strokes by.
-pub(super) const TONE_REACH: f64 = 3.0 * TONE_SOFTNESS + MARGIN;
-
 /// The widest a [`Grid`] cell gets where it holds more than one pixel, on its diagonal (points).
 const CELL: f64 = 2.0;
 
@@ -289,11 +286,6 @@ pub(super) fn ramp(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Pixel `p` (premultiplied 0..255) as premultiplied 0..1.
-pub(super) fn unit(p: [u8; 4]) -> [f32; 4] {
-    p.map(|v| f32::from(v) / 255.0)
-}
-
 /// The cells two away from a cell: a stroke two cells wide stands out against them.
 const BEYOND: [(isize, isize); 4] = [(0, -2), (-2, 0), (2, 0), (0, 2)];
 
@@ -358,15 +350,23 @@ pub(super) fn angled_strokes(
     grid.paint(px);
 }
 
-/// Crosshatch: the object redrawn in strokes `len` long along both diagonals at once, brought out
-/// by `sharpness` (0..20), `passes` (1..3) times over: each pass makes the hatching stronger.
-pub(super) fn crosshatch(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, len: f64, sharpness: f64, passes: u32) {
+/// Crosshatch: the object redrawn in strokes `len` long along both diagonals, `right` and `left`,
+/// at once, brought out by `sharpness` (0..20), `passes` (1..3) times over: each pass makes the
+/// hatching stronger.
+pub(super) fn crosshatch(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (len, sharpness, passes): (f64, f64, u32),
+    [right, left]: [Vec2; 2],
+) {
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };
     for pass in 0..passes.clamp(1, 3) {
-        let mut both = grid.stroked(&grid.rgb, RIGHT, len, 0.5);
+        let mut both = grid.stroked(&grid.rgb, right, len, 0.5);
         // A share of the object itself keeps the lines thinner than the strokes are long.
-        for ((a, b), own) in both.iter_mut().zip(grid.stroked(&grid.rgb, LEFT, len, 0.5)).zip(&grid.rgb) {
+        for ((a, b), own) in both.iter_mut().zip(grid.stroked(&grid.rgb, left, len, 0.5)).zip(&grid.rgb) {
             *a = std::array::from_fn(|c| blend(a[c].midpoint(b[c]), own[c], 0.15));
         }
         // Two cells make a stroke's width; every other pass takes the ones on the other side, so

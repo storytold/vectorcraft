@@ -1,0 +1,76 @@
+use std::collections::BTreeSet;
+
+use craft::ui::dialog::StackDialog;
+use craft::ui::patterns::form_dialogs::HostedParamDialog;
+use serde_json::{Value, json};
+
+use super::tests_support::*;
+use super::*;
+use crate::dialogs::action_step::KEY;
+
+include!("../../tests/support/panels/actions/tests_dialogs.rs");
+
+#[test]
+fn a_set_keeps_its_dialogs_in_its_file_and_in_the_preferences() {
+    let (mut app, _) = app_with_three_moves();
+    step_dialog(&mut app, 1, true);
+    let file = set_file(&app, 0);
+    assert_eq!(serde_json::from_str::<Value>(&file).unwrap()["version"], json!(11), "older versions must refuse the file");
+    assert_eq!(files::read_set(&file, "Moves").unwrap().1[0].dialogs, BTreeSet::from([1]));
+    let kept = model::prefs::deserialize(saved_sets(&app)).unwrap();
+    assert_eq!(kept.action(0).unwrap().dialogs, BTreeSet::from([1]));
+    step_dialog(&mut app, 1, false);
+    assert_eq!(serde_json::from_str::<Value>(&set_file(&app, 0)).unwrap()["version"], json!(1), "a set with no dialog on stays version 1");
+}
+
+#[test]
+fn a_dialog_that_would_make_the_set_too_large_to_load_stays_off() {
+    let (mut app, _) = app_with_three_moves();
+    let sized = |note: usize| action("Big", &[("object.move", json!({"dx": 1, "dy": 0})), ("document.note", json!({"s": "x".repeat(note)}))]);
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Big", vec![sized(0)]);
+    let room = files::MAX_SET_FILE - set_file(&app, 0).len();
+    edit_set(&mut app, 0, |actions| *actions = vec![sized(room)]);
+    assert_eq!(set_file(&app, 0).len(), files::MAX_SET_FILE);
+    let params = json!({"set": 0, "action": 0, "step": 0, "dialog": true});
+    assert_eq!(app.run(STEP_DIALOGS, params).unwrap_err(), "the action set would be larger than 8 MiB");
+    assert_eq!(dialogs(&app, 0), [BTreeSet::new()]);
+}
+
+#[test]
+fn accelerated_playback_waits_for_the_dialog_and_plays_its_values() {
+    let (mut app, x) = app_with_three_moves();
+    step_dialog(&mut app, 1, true);
+    let before = undo_steps(&app);
+    let r = play_first(&mut app);
+    assert_eq!((&r["pending"], &r["atDialog"]), (&json!(2), &json!(true)), "{r}");
+    assert_eq!(x(&app), 1.0, "only the step before the dialog played");
+    assert_eq!(open_kind(&app).as_deref(), Some(KEY));
+    assert_eq!(shown(&app, "dx"), Some(2.0), "the dialog opens with the recorded value");
+    assert_eq!(frame(&mut app, 0.0), None, "the playback waits for the person");
+    assert_eq!(x(&app), 1.0);
+    assert!(app.run(CONTINUE_PLAYBACK, json!({})).is_err(), "no stop holds the playback");
+
+    set_dialog::<HostedParamDialog>(&mut app, "dx", json!(20));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert_eq!(x(&app), 25.0, "the step played with 20 in place of 2, and the step after it played");
+    assert!(app.ui.action_playing.is_none());
+    assert_eq!(open_kind(&app), None);
+    assert_eq!(undo_steps(&app) - before, 3, "the steps before the dialog, its own step and the steps after it");
+    assert_eq!(set_actions(&app, 0)[0].steps[1].params["dx"], json!(2), "the recorded step keeps its value");
+}
+
+#[test]
+fn a_step_that_fails_keeps_its_dialog_open_and_can_be_tried_again() {
+    let (mut app, x) = app_with_three_moves();
+    let selected = app.session.active().unwrap().selection.objects[0].0;
+    step_dialog(&mut app, 1, true);
+    play_first(&mut app);
+    app.run("select.set", json!({"ids": []})).unwrap();
+    assert_names_step(&confirm_dialog::<HostedParamDialog>(&mut app).unwrap_err(), 2, "object.move");
+    assert_eq!(open_kind(&app).as_deref(), Some(KEY));
+    assert!(app.ui.action_playing.is_some());
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert_eq!(x(&app), 7.0);
+}

@@ -87,6 +87,7 @@ fn a_conic_comes_back_as_a_conic() {
         for p in [Point::new(30.0, 100.0), Point::new(100.0, 170.0), Point::new(140.0, 60.0), Point::new(60.0, 40.0), Point::new(185.0, 130.0)] {
             let want = rgb_conic().sample(geom.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
             let have = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
+            // test-lint: allow all-unguarded want and have are [f32; 3]
             assert!(want.iter().zip(have).all(|(a, b)| (a - b).abs() < 0.03), "{geom:?} at {p:?}: {want:?} vs {have:?}");
         }
         assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
@@ -116,6 +117,7 @@ fn a_conic_centered_off_the_object_comes_back_as_a_conic() {
         for p in [Point::new(5.0, 112.0), Point::new(100.0, 195.0), Point::new(195.0, 5.0), Point::new(60.0, 40.0), Point::new(185.0, 130.0)] {
             let want = rgb_conic().sample(geom.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
             let have = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
+            // test-lint: allow all-unguarded want and have are [f32; 3]
             assert!(want.iter().zip(have).all(|(a, b)| (a - b).abs() < 0.03), "{geom:?} at {p:?}: {want:?} vs {have:?}");
         }
         assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
@@ -138,6 +140,7 @@ fn a_translucent_conic_comes_back_with_its_opacity() {
         let (wc, wo) = ramp.sample(geom.param_at(GradientKind::Conic, p) as f32);
         let (hc, ho) = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32);
         assert!((wo - ho).abs() < 0.03, "at {p:?}: opacity {wo} vs {ho}");
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(wc.to_rgb().iter().zip(hc.to_rgb()).all(|(a, b)| (a - b).abs() < 0.03), "at {p:?}");
     }
     assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
@@ -159,6 +162,32 @@ fn a_conic_of_97_stops_is_a_sweep_and_98_an_image() {
         assert_eq!(text.contains("/FunctionType 4"), sweep, "{n} stops");
         assert_eq!(text.contains("/ShadingType 1"), sweep, "{n} stops");
         assert_eq!(warnings.iter().any(|w| w.contains("conic gradients") && w.contains("images")), !sweep, "{n} stops: {warnings:?}");
+    }
+}
+
+/// The tints of two spot inks of one color take stops along a Smooth midpoint's curve: with 48 such
+/// midpoints a conic has more than a sweep shading holds, and is an image. Process swatches take
+/// none.
+#[test]
+fn a_conic_of_like_inks_with_smooth_midpoints_is_an_image() {
+    let geom = GradientGeom { start: Point::new(100.0, 100.0), end: Point::new(180.0, 100.0), aspect: 1.0, focal: None };
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let names = ["Gold", "Second Gold"];
+    let stops = (0..49u8).map(|i| GradientStop {
+        midpoint: 0.8,
+        swatch: Some(names[usize::from(i % 2)].into()),
+        ..GradientStop::new(f32::from(i) / 48.0, gold)
+    });
+    let straight = Gradient::new(GradientKind::Conic, stops.collect());
+    let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+    for (case, g, spot, sweep) in
+        [("straight", straight, true, true), ("smooth", smooth.clone(), true, false), ("smooth process swatches", smooth, false, true)]
+    {
+        let mut d = doc(g, geom);
+        d.swatches.extend(names.map(|name| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot }));
+        let (text, warnings) = uncompressed(&d, &PdfOptions::uncompressed());
+        assert_eq!(text.contains("/ShadingType 1"), sweep, "{case}");
+        assert_eq!(warnings.iter().any(|w| w.contains("conic gradients") && w.contains("images")), !sweep, "{case}: {warnings:?}");
     }
 }
 
@@ -184,6 +213,7 @@ fn a_conic_a_sweep_cannot_hold_is_an_image() {
         let (want, got) = (render_artboard(&d), render_artboard(&back));
         for (x, y) in [(150, 120), (100, 160), (40, 100), (100, 40), (160, 80), (30, 30), (170, 170)] {
             let (a, b) = (want.over_white(x, y), got.over_white(x, y));
+            // test-lint: allow all-unguarded a and b are [u8; 3]
             assert!(a.iter().zip(b).all(|(p, q)| p.abs_diff(q) <= 12), "{case} at ({x}, {y}): {a:?} vs {b:?}");
         }
     }

@@ -119,7 +119,7 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-fn reason(code: &str) -> &str {
+pub(crate) fn reason(code: &str) -> &str {
     match code {
         "missingFont" => tl!("Missing font; fallback will be used"),
         "substitutedFont" => tl!("Missing font style; closest style will be used"),
@@ -360,6 +360,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy() {
         app.ui.preflight_panel.menu = None;
         Notice::new(Tone::Neutral, tl!("Preflight updates when the edit finishes.").to_owned()).layout(NoticeLayout::Centred).show(ui);
+        return;
+    }
+    // Until the installed fonts are read, every font would be reported missing.
+    if app.session.awaits_fonts() {
+        app.ui.preflight_panel.menu = None;
+        Notice::new(Tone::Neutral, tl!("Loading fonts…").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
     let cache = cached(app, ui, force);

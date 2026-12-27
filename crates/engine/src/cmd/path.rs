@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
+use craft_pathops::addons::pathtools::COINCIDENCE;
+use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
@@ -27,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete or Straighten Segment",
             [],
             None,
-            "{id, subpath?: index (0), segment: index, operation: delete|straighten} delete a path's segment and keep the remaining curves, or straighten just that segment without moving either anchor or its other handle. One undo step",
+            "{id, subpath?: index (0), segment: index, operation: delete|straighten, with?: [{id, subpath?, segment, reversed?: bool}] (segments of paths edited the same way, each once; reversed makes no difference here)} delete a path's segment and keep the remaining curves, or straighten just that segment without moving either anchor or its other handle. One undo step",
             has_doc,
             edit_segment
         ),
@@ -54,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; a locked or hidden path is refused)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -90,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -162,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, each once; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -267,18 +269,24 @@ fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, bef
 /// holding one) the answer is `false` without trying. An anchor edit turns a live rectangle or
 /// polygon into a live path with the same outline, radii and kinds; that conversion alone counts
 /// as no change, while any change to the uncut outline or the corner settings still counts.
-fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<bool> {
+/// `selection` is what `apply` moves.
+fn snap_undoes(
+    s: &Session,
+    selection: &Selection,
+    ids: impl IntoIterator<Item = NodeId>,
+    apply: impl FnOnce(&mut Document, &mut Selection) -> Result<()>,
+) -> Result<bool> {
     let st = s.doc()?;
     let ids: Vec<NodeId> = ids.into_iter().collect();
     if !ids.iter().any(|&id| st.doc.node(compound_or_self(&st.doc, id)).is_some_and(|n| n.extras().pixel_aligned)) {
         return Ok(false);
     }
     let mut doc = (*st.doc).clone();
-    let mut sel = st.selection.clone();
+    let mut sel = selection.clone();
     apply(&mut doc, &mut sel)?;
     super::refresh_pixel_aligned(&st.doc, &mut doc);
     for &id in &ids {
-        let (Some(NodeKind::Path { path, live, .. }), Some(anchors)) = (st.doc.node(id).map(|n| &n.kind), st.selection.anchors.get(&id)) else {
+        let (Some(NodeKind::Path { path, live, .. }), Some(anchors)) = (st.doc.node(id).map(|n| &n.kind), selection.anchors.get(&id)) else {
             continue;
         };
         // Relative radii of corners the edit bent and the snap straightened again are converted
@@ -317,7 +325,7 @@ fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl F
         }
     }
     // A live shape put back above has its stored settings again.
-    for &id in st.selection.anchors.keys() {
+    for &id in selection.anchors.keys() {
         if let (Some(was), Some(n)) = (st.doc.node(id), doc.node_mut(id)) {
             CustomShape::restore_unchanged(was, n);
         }
@@ -402,29 +410,104 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn move_anchors(s: &mut Session, p: &Value) -> Result<Value> {
-    move_selected(s, p, false, "Move")
+    move_selected(s, p, None, false, "Move")
 }
 
-/// Transform Again of a move of direct-selected anchors by canvas offset (`drawn`).
-pub(crate) fn move_anchors_again(s: &mut Session, p: &Value) -> Result<Value> {
-    move_selected(s, p, false, "Transform Again")
+/// Transform Again of a move of direct-selected anchors by canvas offset (`drawn`), with the
+/// selected ruler guides moved by `guides` instead when given.
+pub(crate) fn move_anchors_again(s: &mut Session, p: &Value, guides: Option<Vec2>) -> Result<Value> {
+    move_selected(s, p, guides, false, "Transform Again")
 }
 
 /// The arrow keys with direct-selected anchors or segments: as `path.moveAnchors`, except that a
-/// selected curved segment bends ([`SubPath::nudge_segment`]).
-pub(crate) fn nudge_anchors(s: &mut Session, p: &Value) -> Result<Value> {
-    move_selected(s, p, true, "Move")
+/// selected curved segment bends ([`SubPath::nudge_segment`]) and the selected ruler guides move
+/// by `guides`.
+pub(crate) fn nudge_anchors(s: &mut Session, p: &Value, guides: Vec2) -> Result<Value> {
+    move_selected(s, p, Some(guides), true, "Move")
 }
 
-/// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, and the
-/// objects selected whole. With `bend`, each selected curved segment bends instead and its anchors
-/// stay, except an anchor that also ends a selected straight segment, which moves with it. The undo
-/// step is `label`, or Reshape when a segment bends.
-fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<Value> {
+/// The paths `with` lists, each with what `read` takes from its item (`with[i]` in a message). A
+/// path that is locked, hidden or outside the isolated object is refused. During a drag, which a
+/// command can lock or hide one in, it is left out instead, there and in the journal, and stays.
+pub(super) fn listed_with<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    read: impl Fn(&Value, &PathData, usize) -> Result<T>,
+) -> Result<Vec<(NodeId, T)>> {
+    let list = match p.get("with") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(v) => v.as_array().ok_or_else(|| bad(cmd, "`with` must be an array"))?,
+    };
+    let (mut out, mut kept) = (vec![], vec![]);
+    {
+        let st = s.doc()?;
+        let in_scope = st.editable_in_isolation();
+        for (i, w) in list.iter().enumerate() {
+            if !w.is_object() {
+                return Err(bad(cmd, format!("with[{i}] must be an object")));
+            }
+            let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
+            let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("with[{i}]: object {id} is not a path")))?;
+            let item = read(w, path, i)?;
+            if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
+                out.push((id, item));
+                kept.push(w.clone());
+            } else if !s.previewing {
+                return Err(bad(cmd, format!("with[{i}]: object {id} is locked, hidden or outside the isolated object")));
+            }
+        }
+    }
+    if kept.len() < list.len() {
+        s.note_journal("with", json!(kept));
+    }
+    Ok(out)
+}
+
+/// What a path listed in a `with` of [`moved_with`] takes part with.
+struct Joining {
+    /// These move.
+    anchors: BTreeSet<AnchorRef>,
+    /// These curves bend.
+    segments: BTreeSet<SegmentRef>,
+}
+
+/// The anchors `path.moveAnchors`'s `with` lists, each path with its own, and the curved segments that of
+/// `object.nudge` lists to bend. A path listed with segments needs no anchors.
+fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Joining)>> {
+    listed_with(s, p, cmd, |w, path, i| {
+        let segments: BTreeSet<SegmentRef> = match super::given(w, "segments") {
+            None => BTreeSet::new(),
+            list => super::select::checked_refs(list, cmd)
+                .map_err(|_| bad(cmd, format!("with[{i}]: `segments` must be an array of [subpath, segment] pairs")))?
+                .into_iter()
+                .collect(),
+        };
+        if !segments.iter().all(|r| is_curved(path, r)) {
+            return Err(bad(cmd, format!("with[{i}]: no such curved segment")));
+        }
+        let anchors: BTreeSet<AnchorRef> = match super::given(w, "anchors") {
+            None if super::given(w, "segments").is_some() => BTreeSet::new(),
+            anchors => super::select::checked_refs(anchors, cmd)?.into_iter().collect(),
+        };
+        if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
+            return Err(bad(cmd, format!("with[{i}]: no such anchor")));
+        }
+        Ok(Joining { anchors, segments })
+    })
+}
+
+/// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, the objects
+/// selected whole, and its ruler guides (by `guides` when given). The anchors `with` lists join the
+/// selection first. With `bend`, each selected curved segment bends instead and its anchors stay,
+/// except an anchor that also ends a selected straight segment, which moves with it, and the curves
+/// `with` lists bend too, without joining the selection. The undo step is `label`, or Reshape when a segment bends.
+fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, label: &str) -> Result<Value> {
     const C: &str = "path.moveAnchors";
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     check_switches(p, &["patterns", "interpolate"], C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
+    let with = moved_with(s, p, C)?;
     // An object selected in a symbol instance's art stays where the symbol puts it.
     super::edit::refuse_symbol_part(s)?;
     // A move by 0 changes nothing, and the document and its undo history stay as they are.
@@ -432,20 +515,66 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
         return ok();
     }
     let st = s.doc()?;
-    let mut sel = st.selection.clone();
+    let mut selection = st.selection.clone();
+    // With `bend`, a path with a picked curved segment keeps its picked segments, so that the curve
+    // bends with the others: the anchors listed for it move and don't join the selection.
+    let bent = |id: NodeId| {
+        let path = st.doc.node(id).and_then(Node::path_data);
+        path.zip(selection.segments.get(&id)).is_some_and(|(path, refs)| refs.iter().any(|r| is_curved(path, r)))
+    };
+    let mut listed: BTreeMap<NodeId, BTreeSet<AnchorRef>> = BTreeMap::new();
+    // The curves `with` lists bend and stay out of the selection.
+    let mut bent_beside: BTreeSet<(NodeId, SegmentRef)> = BTreeSet::new();
+    for (id, joining) in with {
+        // A path listed without anchors keeps its selection.
+        if !joining.anchors.is_empty() {
+            listed.entry(id).or_default().extend(joining.anchors);
+        }
+        bent_beside.extend(joining.segments.into_iter().map(|r| (id, r)));
+    }
+    let (beside, mut with): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(id, _)| bend && bent(*id));
+    // Adding an anchor to a path lets its picked segments go: their ends join as anchors.
+    for (id, set) in &mut with {
+        set.extend(selection.partial(*id).into_iter().flatten().copied());
+    }
+    super::select::select_anchor_items(&st.doc, &mut selection, with, "add", false);
+    let mut sel = selection.clone();
+    // The guides that move by an offset of their own; one moved along its own line stays as it is.
+    let by_guides = guides.unwrap_or(d);
+    let mut guides = std::mem::take(&mut sel.guides);
+    guides.retain(|&id| st.doc.ruler_guide(id).is_some_and(|g| g.moved(by_guides).pos != g.pos));
     // The move as each object is stored: the same for them all unless a blend turns some of them.
     let offset = |doc: &Document, id: NodeId| if drawn { stored_offset(doc, id, d) } else { d };
-    let (held, bends) = if bend { held_segments(&st.doc, &mut sel, |id| offset(&st.doc, id)) } else { (false, vec![]) };
+    let (held, mut bends) = if bend { held_segments(&st.doc, &mut sel, |id| offset(&st.doc, id)) } else { (false, vec![]) };
+    for (id, set) in beside {
+        // A curved segment with both its ends listed moves with them.
+        bends.retain(|&(on, si, seg, _)| {
+            let count = st.doc.node(on).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)).map_or(1, |sp| sp.anchors.len());
+            on != id || !(set.contains(&(si, seg)) && set.contains(&(si, (seg + 1) % count)))
+        });
+        sel.anchors.entry(id).or_default().extend(set);
+    }
+    let whole = sel.whole();
+    let picked: BTreeSet<(NodeId, SegmentRef)> = bends.iter().map(|&(id, si, seg, _)| (id, (si, seg))).collect();
+    for (id, (si, seg)) in bent_beside {
+        let Some(sp) = st.doc.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)) else { continue };
+        // A curve whose path or whose both ends move goes along with them, and a picked one bends already.
+        let ends = [(si, seg), (si, (seg + 1) % sp.anchors.len())];
+        let moves = sel.anchors.get(&id).is_some_and(|set| ends.iter().all(|r| set.contains(r)))
+            || st.doc.ancestry(id).is_some_and(|around| around.iter().any(|id| whole.contains(id)));
+        let by = offset(&st.doc, id);
+        if !moves && !picked.contains(&(id, (si, seg))) && sp.nudged_handles(seg, by).is_some() {
+            bends.push((id, si, seg, by));
+        }
+    }
+    // Curves that meet at a smooth point turn each other's handle there, so every path bends its own in order.
+    bends.sort_by_key(|&(id, si, seg, _)| (id, si, seg));
     // A path with a curved segment that bends or holds its anchors is edited anchor by anchor, so
     // the segment indices found above stay valid.
-    let plain: BTreeSet<NodeId> = bends
-        .iter()
-        .map(|b| b.0)
-        .chain(sel.anchors.iter().filter(|(id, set)| st.selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id))
-        .collect();
+    let plain: BTreeSet<NodeId> =
+        bends.iter().map(|b| b.0).chain(sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id)).collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
-    let whole = sel.whole();
-    if held && bends.is_empty() && whole.is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
+    if held && bends.is_empty() && whole.is_empty() && guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
         return ok();
     }
     // Objects selected whole move as objects, and their pattern tiles move with them when
@@ -455,6 +584,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     let moves = if drawn { by_offset(&s.doc()?.doc, &sel, d, offset) } else { vec![(d, sel.clone())] };
     let frames: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
+        live.clone_from(&selection);
         for (by, part) in &moves {
             let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
@@ -464,11 +594,21 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
                 sp.nudge_segment(seg, by);
             }
         }
+        // The check after an edit measures the selected paths; those `with` lists segments of need not be selected.
+        let mut bent: Vec<NodeId> = bends.iter().filter(|b| !picked.contains(&(b.0, (b.1, b.2)))).map(|b| b.0).collect();
+        bent.dedup();
+        if !crate::sanity::objects_in_range(doc, &bent) {
+            return Err(bad(C, "result would exceed the canvas (coordinates out of range)"));
+        }
+        for &guide in &guides {
+            doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
+        }
         Ok(())
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
-    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
+    let bent_paths = || bends.iter().map(|b| b.0);
+    if guides.is_empty() && snap_undoes(s, &selection, sel.anchors.keys().copied().chain(whole.iter().copied()).chain(bent_paths()), apply)? {
         return ok();
     }
     let transform_mesh = |doc: &Document, id| {
@@ -480,21 +620,29 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     let label = if bends.is_empty() { label } else { "Reshape" };
     let edit = |s: &mut Session| s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), apply);
     if drawn {
-        holding(s, sel.objects.iter().copied(), edit)?;
+        holding(s, sel.objects.iter().copied().chain(bent_paths()), edit)?;
     } else {
         edit(s)?;
     }
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
-    // move that held segments' anchors is not one move of the selection.
+    // move that held segments' anchors or bent a curve is not one move of the selection.
     let st = s.doc_mut()?;
-    if !held && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
+    if !held && bends.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);
         }
+        if by_guides != d {
+            options[crate::history::GUIDE_STEP] = json!([by_guides.x, by_guides.y]);
+        }
         crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
     }
     ok()
+}
+
+/// Whether segment `(si, seg)` of `path` is a curve.
+fn is_curved(path: &PathData, &(si, seg): &SegmentRef) -> bool {
+    path.subpaths.get(si).is_some_and(|sp| seg < sp.segment_count() && !sp.segment_is_line(seg))
 }
 
 /// Take the anchors of `sel`'s selected curved segments out of its `anchors`, except those that
@@ -504,14 +652,10 @@ fn held_segments(doc: &Document, sel: &mut Selection, offset: impl Fn(NodeId) ->
     let (mut held, mut bends) = (false, vec![]);
     for (&id, refs) in &sel.segments {
         let (Some(path), Some(set)) = (doc.node(id).and_then(Node::path_data), sel.anchors.get_mut(&id)) else { continue };
-        let ends = |(si, seg): SegmentRef| path.subpaths.get(si).map(|sp| [(si, seg), (si, (seg + 1) % sp.anchors.len())]);
-        let curved = |&(si, seg): &SegmentRef| path.subpaths.get(si).is_some_and(|sp| seg < sp.segment_count() && !sp.segment_is_line(seg));
-        let moved: BTreeSet<AnchorRef> = refs.iter().filter(|r| !curved(r)).filter_map(|&r| ends(r)).flatten().collect();
-        for &(si, seg) in refs.iter().filter(|r| curved(r)) {
+        let ends = vectorcraft_tools::shared::held_ends(path, refs);
+        set.retain(|r| !ends.contains(r));
+        for &(si, seg) in refs.iter().filter(|r| is_curved(path, r)) {
             held = true;
-            for end in ends((si, seg)).into_iter().flatten().filter(|e| !moved.contains(e)) {
-                set.remove(&end);
-            }
             let by = offset(id);
             if path.subpaths.get(si).is_some_and(|sp| sp.nudged_handles(seg, by).is_some()) {
                 bends.push((id, si, seg, by));
@@ -557,37 +701,72 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
     Ok(on)
 }
 
-/// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
-/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
-/// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
-/// the preference existed.
-pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
-    let default = s.prefs.reshape_keeps_handle_angles && !s.replaying();
-    let on = switch_or(p, "keepAngles", default, cmd)?;
-    s.note_journal("keepAngles", json!(on));
-    Ok(on)
+/// How a segment reshape (`path.reshapeSegment`, `object.blend.spine.reshapeSegment`) moves the
+/// segment's handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentBend {
+    /// Both move alike.
+    Even,
+    /// The one nearer the grabbed point moves more.
+    NearPointer,
+    /// Both keep their directions and only change length.
+    KeepAngles,
+    /// Both stand at right angles to the line between the anchors (Shift).
+    Perpendicular,
 }
 
-/// [`transform_selected`] on the active document's selection, as one undo step `label`. A
-/// transform other than a move also transforms the selected ruler guides
-/// ([`Document::transform_ruler_guides`], with `angled` for those turned to an angle). Returns the ids of the
-/// guide paths that adds and whether pixel alignment changed the edited art. With `drawn`, `xf` is a
-/// transform of what the canvas shows ([`stored_transform`]).
+impl SegmentBend {
+    /// The bend the params ask for: `perpendicular` wins over `keepAngles`, and that over
+    /// `nearPointer`. The last two default to their preferences in Selection & Anchor Display. They are
+    /// noted in the journal as [`interpolates_handles`] notes its param, and a saved step without
+    /// one bends as it did before its preference existed.
+    pub(crate) fn from_params(s: &mut Session, p: &Value, cmd: &str) -> Result<Self> {
+        let live = !s.replaying();
+        let perpendicular = switch_or(p, "perpendicular", false, cmd)?;
+        let keep_angles = switch_or(p, "keepAngles", live && s.prefs.reshape_keeps_handle_angles, cmd)?;
+        let near_pointer = switch_or(p, "nearPointer", live && s.prefs.reshape_bends_near_pointer, cmd)?;
+        s.note_journal("keepAngles", json!(keep_angles));
+        s.note_journal("nearPointer", json!(near_pointer));
+        Ok(if perpendicular {
+            Self::Perpendicular
+        } else if keep_angles {
+            Self::KeepAngles
+        } else if near_pointer {
+            Self::NearPointer
+        } else {
+            Self::Even
+        })
+    }
+
+    /// Bend segment `seg` of `sp` so its point at `t` moves by `dv`. False when it can't.
+    pub(crate) fn apply(self, sp: &mut SubPath, seg: usize, t: f64, dv: Vec2) -> bool {
+        match self {
+            Self::Perpendicular => sp.bend_segment_perpendicular(seg, t, dv),
+            Self::KeepAngles => sp.bend_segment_keeping_angles(seg, t, dv),
+            // A straight segment always bows evenly: handles pulled out of its anchors would curl its ends (#9225).
+            Self::NearPointer if !sp.segment_is_line(seg) => reshape_segment(sp, seg, t, dv, ReshapeMode::Free),
+            Self::NearPointer | Self::Even => sp.bend_segment(seg, t, dv),
+        }
+    }
+}
+
+/// [`transform_selected`] on the active document's selection, as one undo step `label`. The selected
+/// ruler guides change by `guides`, in the same step. Returns the ids of the guide paths that adds
+/// and whether pixel alignment changed the edited art. With `drawn`, `xf` is a transform of what
+/// the canvas shows ([`stored_transform`]).
 pub(crate) fn transform_anchors(
     s: &mut Session,
     label: &str,
     xf: craft_geom::Affine,
     sc: Scaling,
     interpolate: bool,
-    angled: vectorcraft_doc::AngledGuides,
+    guides: impl FnOnce(&mut Document, &mut Selection) -> Vec<NodeId>,
     drawn: bool,
 ) -> Result<(Vec<NodeId>, bool)> {
     let st = s.doc()?;
-    let sel = st.selection.clone();
+    let mut sel = st.selection.clone();
+    sel.guides.clear();
     let parts = if drawn { by_offset(&st.doc, &sel, xf, |doc, id| stored_transform(doc, id, xf)) } else { vec![(xf, sel.clone())] };
-    // As [`transform_selected`] tells a move apart, which moves the guides itself.
-    let c = xf.as_coeffs();
-    let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let whole = sel.whole();
     let frames: HashMap<_, _> = if drawn { drawn_transforms(&st.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let transform_mesh = |doc: &Document, id| {
@@ -598,7 +777,7 @@ pub(crate) fn transform_anchors(
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
     let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
-        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
+        let before_extent = (sc.repeater_extent != RepeaterExtent::Whole).then(|| Document::clone(doc));
         let mut snapped = false;
         for (by, part) in &parts {
             let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
@@ -607,10 +786,9 @@ pub(crate) fn transform_anchors(
         if let Some(before) = before_extent {
             let mut extent_targets = super::edit::outermost(&before, sel.objects.clone());
             extent_targets.retain(|id| !sel.anchors.contains_key(id));
-            extent_check.record(before, extent_targets);
+            extent_check.record(before, extent_targets, sc.repeater_extent);
         }
-        let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
-        Ok((guides, snapped))
+        Ok((guides(doc, live), snapped))
     };
     let held = if drawn { sel.objects.clone() } else { vec![] };
     let ((guides, snapped), refreshed) =
@@ -1269,12 +1447,84 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect::<Result<Vec<_>>>()?,
     );
+    if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return set_type_anchors(s, id, &data);
+    }
     s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         *path_mut(d, id)? = data;
         super::object::resnap(d, id);
         if let Some(path) = d.node(id).and_then(Node::path_data) {
             forget_lost_points(sel, id, &path.subpaths);
         }
+        Ok(())
+    })?;
+    ok()
+}
+
+/// Whether `a` and `b` have the same subpaths and anchors, with every point within 1e-9 pt: a type
+/// path is kept in the type's own space, so its document coordinates carry rounding.
+fn same_outline(a: &PathData, b: &PathData) -> bool {
+    a.subpaths.len() == b.subpaths.len()
+        && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
+            a.closed == b.closed
+                && a.anchors.len() == b.anchors.len()
+                && a.anchors
+                    .iter()
+                    .zip(&b.anchors)
+                    .all(|(a, b)| a.kind == b.kind && a.p.distance(b.p) < 1e-9 && a.h_in.distance(b.h_in) < 1e-9 && a.h_out.distance(b.h_out) < 1e-9)
+        })
+}
+
+/// `path.setAnchors` on type: replaces the type path of area type or type on a path outside
+/// perspective with `data`, in document space, and lays the type out again. The outline the type has
+/// already records no undo step. Type that is hidden or locked, or on a locked artboard, is refused.
+fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Value> {
+    const C: &str = "path.setAnchors";
+    let refused = |why: &str| bad(C, format!("the type path of object {id} {why}"));
+    let d = &s.doc()?.doc;
+    let limit = d.coord_limit();
+    let node = d.node(id).ok_or(EngineError::NoNode(id))?;
+    if !super::select::has_selectable_type_path(node) {
+        return Err(bad(C, format!("object {id} is not a path, area type or type on a path outside perspective")));
+    }
+    if !d.is_editable(id) {
+        return Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0)));
+    }
+    let NodeKind::Text(t) = &node.kind else { return Err(EngineError::NoNode(id)) };
+    if t.type_path_outline().is_some_and(|now| same_outline(&now, data)) {
+        return ok();
+    }
+    if data.subpaths.is_empty() || data.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
+        return Err(refused("needs at least two anchors in each subpath"));
+    }
+    if !data.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit)) {
+        return Err(refused("would reach past the canvas"));
+    }
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
+        let placed = if matches!(t.kind, TextKind::Area { .. }) {
+            super::typecmd::reshape_area_with(t, |t| {
+                let height = |t: &TextObject| match &t.kind {
+                    TextKind::Area { frame } => frame.bounds().map(|b| b.height()),
+                    _ => None,
+                };
+                let was = height(t);
+                if !t.set_type_path_outline(data) {
+                    return false;
+                }
+                // A frame that is not a rectangle keeps Auto Size waiting, so any new height ends it.
+                if t.area.fit == AreaFit::AutoHeight && was.zip(height(t)).is_some_and(|(a, b)| (a - b).abs() > 1e-6) {
+                    t.area.fit = AreaFit::None;
+                }
+                true
+            })
+        } else {
+            super::typecmd::replace_on_path(t, data)
+        };
+        if !placed {
+            return Err(refused("cannot take that geometry"));
+        }
+        forget_lost_points(sel, id, &data.subpaths);
         Ok(())
     })?;
     ok()
@@ -1402,6 +1652,32 @@ pub(super) fn paths_in(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<Nod
     out.into_iter().collect()
 }
 
+/// Reverse the subpaths of path `n` that `flip` marks. The path is no live shape any more, and its
+/// strokes' width profiles and pen recordings and its connector's ends turn with it.
+pub(super) fn reverse_subpaths(n: &mut Node, flip: &[bool]) {
+    // The records are read before the path turns.
+    vectorcraft_doc::blend::reverse_stroke_records(n, flip);
+    if flip.first() == Some(&true)
+        && let Some(extras) = n.extras_if_any()
+    {
+        if let Some(connector) = &mut extras.connector {
+            std::mem::swap(&mut connector.start, &mut connector.end);
+        }
+        if let Some(delta) = &mut extras.port_segment_delta {
+            *delta = -*delta;
+        }
+    }
+    CustomShape::anchors_edited(n);
+    if let NodeKind::Path { path, live, .. } = &mut n.kind {
+        *live = None;
+        for (sp, f) in path.subpaths.iter_mut().zip(flip) {
+            if *f {
+                sp.reverse();
+            }
+        }
+    }
+}
+
 fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.reverse";
     let want = p.get("reversed").map(|v| v.as_bool().ok_or_else(|| bad(C, "`reversed` must be true or false"))).transpose()?;
@@ -1437,25 +1713,8 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
         let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
-        // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
-            vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
-            if flip.first() == Some(&true)
-                && let Some(extras) = n.extras_if_any()
-            {
-                if let Some(connector) = &mut extras.connector {
-                    std::mem::swap(&mut connector.start, &mut connector.end);
-                }
-                if let Some(delta) = &mut extras.port_segment_delta {
-                    *delta = -*delta;
-                }
-            }
-        }
-        let path = path_mut(&mut d, *id)?;
-        for (sp, f) in path.subpaths.iter_mut().zip(&flip) {
-            if *f {
-                sp.reverse();
-            }
+            reverse_subpaths(n, &flip);
         }
         turned.push((*id, flip));
     }
@@ -2490,7 +2749,7 @@ pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// (their selected anchors stay in the path), and objects selected whole are deleted, in the same undo step.
 /// The gradient meshes and envelopes `picks` names lose those points and stay selected.
 pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool, picks: &[super::edit::PointPicks]) -> Result<Value> {
-    delete_path_parts(s, p, keep_joined, None, picks)
+    delete_path_parts(s, p, keep_joined, &BTreeSet::new(), picks)
 }
 
 fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2498,29 +2757,39 @@ fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
     let id = super::checked_id(s, p.get("id").unwrap_or(&Value::Null), C)?;
     let si = index_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
-    let doc = &s.doc()?.doc;
-    if !doc.is_editable(id) {
+    if !s.doc()?.doc.is_editable(id) {
         return Err(bad(C, "the path is locked or hidden"));
     }
-    let sp = doc
-        .node(id)
-        .filter(|node| matches!(node.kind, NodeKind::Path { .. }))
-        .and_then(|node| node.path_data())
-        .and_then(|path| path.subpaths.get(si))
-        .filter(|sp| seg < sp.segment_count())
-        .ok_or_else(|| bad(C, "no such segment"))?;
+    let mut targets = BTreeSet::from([(id, si, seg)]);
+    targets.extend(super::draw2::listed_segments(s, p, C)?.into_iter().map(|(id, si, seg, _)| (id, si, seg)));
+    let doc = &s.doc()?.doc;
+    let mut curved = vec![];
+    for &(id, si, seg) in &targets {
+        let sp = doc
+            .node(id)
+            .filter(|node| matches!(node.kind, NodeKind::Path { .. }))
+            .and_then(|node| node.path_data())
+            .and_then(|path| path.subpaths.get(si))
+            .filter(|sp| seg < sp.segment_count())
+            .ok_or_else(|| bad(C, "no such segment"))?;
+        if !sp.segment_is_line(seg) {
+            curved.push((id, si, seg, (seg + 1) % sp.anchors.len()));
+        }
+    }
     match str_param(p, "operation") {
-        Some("delete") => delete_path_parts(s, &json!({}), false, Some((id, si, seg)), &[]),
+        Some("delete") => delete_path_parts(s, &json!({}), false, &targets, &[]),
         Some("straighten") => {
-            if sp.segment_is_line(seg) {
+            if curved.is_empty() {
                 return ok();
             }
-            let next = (seg + 1) % sp.anchors.len();
-            holding(s, [id], |s| {
+            let ids: BTreeSet<NodeId> = curved.iter().map(|(id, ..)| *id).collect();
+            holding(s, ids, |s| {
                 s.edit("Straighten Segment", |doc, _| {
-                    let sp = &mut path_mut(doc, id)?.subpaths[si];
-                    sp.anchors[seg].h_out = sp.anchors[seg].p;
-                    sp.anchors[next].h_in = sp.anchors[next].p;
+                    for (id, si, seg, next) in curved {
+                        let sp = &mut path_mut(doc, id)?.subpaths[si];
+                        sp.anchors[seg].h_out = sp.anchors[seg].p;
+                        sp.anchors[next].h_in = sp.anchors[next].p;
+                    }
                     Ok(())
                 })
             })?;
@@ -2536,23 +2805,24 @@ fn delete_path_parts(
     s: &mut Session,
     p: &Value,
     keep_joined: bool,
-    target: Option<(NodeId, usize, usize)>,
+    targets: &BTreeSet<(NodeId, usize, usize)>,
     picks: &[super::edit::PointPicks],
 ) -> Result<Value> {
-    let ids: Vec<NodeId> = match target {
-        Some((id, ..)) => vec![id],
-        None => s.doc()?.selection.anchors.keys().copied().chain(picks.iter().map(|(id, _)| *id)).collect(),
+    let ids: Vec<NodeId> = if targets.is_empty() {
+        s.doc()?.selection.anchors.keys().copied().chain(picks.iter().map(|(id, _)| *id)).collect()
+    } else {
+        targets.iter().map(|(id, ..)| *id).collect()
     };
-    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target, picks))
+    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, targets, picks))
 }
 
-/// Deletes the segment `target` of a path, else the selected anchors, segments and whole objects,
+/// Deletes the segments `targets` of paths, else the selected anchors, segments and whole objects,
 /// with the points `picks` names of gradient meshes and envelopes.
 fn remove_path_parts(
     s: &mut Session,
     p: &Value,
     keep_joined: bool,
-    target: Option<(NodeId, usize, usize)>,
+    targets: &BTreeSet<(NodeId, usize, usize)>,
     picks: &[super::edit::PointPicks],
 ) -> Result<Value> {
     // `guides: true` (Cut, #3226): the selected ruler guides go in the same undo step.
@@ -2561,12 +2831,16 @@ fn remove_path_parts(
     let st = s.doc()?;
     // Every anchor selected stores the path as an object, with no `anchors` entry. A marquee that
     // also catches part of another path must still delete those whole objects.
-    let (sel, segments, whole) = if let Some((id, si, seg)) = target {
-        (BTreeMap::from([(id, BTreeSet::new())]), BTreeMap::from([(id, BTreeSet::from([(si, seg)]))]), Vec::new())
-    } else {
+    let (sel, segments, whole) = if targets.is_empty() {
         (st.selection.anchors.clone(), st.selection.segments.clone(), st.selection.whole())
+    } else {
+        let mut segments: BTreeMap<NodeId, BTreeSet<SegmentRef>> = BTreeMap::new();
+        for &(id, si, seg) in targets {
+            segments.entry(id).or_default().insert((si, seg));
+        }
+        (segments.keys().map(|id| (*id, BTreeSet::new())).collect(), segments, Vec::new())
     };
-    s.edit(if target.is_some() { "Delete Segment" } else { "Clear" }, |d, selection| {
+    s.edit(if targets.is_empty() { "Clear" } else { "Delete Segment" }, |d, selection| {
         if with_guides {
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
@@ -3137,88 +3411,154 @@ fn reshape(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
-    let id = object_param(p, "id", "path.insertAnchor")?.ok_or_else(|| bad("path.insertAnchor", "missing id"))?;
-    let si = usize_opt(p, "subpath", "path.insertAnchor")?.unwrap_or(0);
-    let seg = index_opt(p, "segment", "path.insertAnchor")?.ok_or_else(|| bad("path.insertAnchor", "missing segment"))?;
-    let t = number_or(p, "t", 0.5, "path.insertAnchor")?.clamp(0.0, 1.0);
-    let select_anchor = switch_or(p, "selectAnchor", false, "path.insertAnchor")?;
-    let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
-        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            let idx = super::draw2::with_anchor_path(d, id, |path| {
-                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                if seg >= sp.segment_count() {
-                    return Err(EngineError::Other("no such segment".into()));
-                }
-                Ok(sp.insert_anchor(seg, t))
-            })?;
-            // Type on a path is selected whole and keeps no direct-selected anchors, as `path.removeAnchor`
-            // leaves it: the arrow keys and `path.moveAnchors` move anchors of paths only.
-            if select_anchor || !sel.contains(id) {
-                sel.clear();
+/// Adds an anchor at `t` on segment `seg` of subpath `si` of object `id` (a path, or type on a path)
+/// and renumbers `sel` for it: the anchor's index, and whether the path's Live Corners became plain
+/// anchor points.
+fn insert_on_segment(d: &mut Document, sel: &mut Selection, id: NodeId, (si, seg): SegmentRef, t: f64) -> Result<(usize, bool)> {
+    if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        let idx = super::draw2::with_anchor_path(d, id, |path| {
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            if seg >= sp.segment_count() {
+                return Err(EngineError::Other("no such segment".into()));
             }
+            Ok(sp.insert_anchor(seg, t))
+        })?;
+        return Ok((idx, false));
+    }
+    let (path, live) = match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, live, .. }) => (path, live),
+        Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
+        None => return Err(EngineError::NoNode(id)),
+    };
+    if seg >= path.subpaths.get(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?.segment_count() {
+        return Err(EngineError::Other("no such segment".into()));
+    }
+    // A plain path has no corners to keep, so it skips the Live Corners work.
+    let (before, cut) = match live.as_deref().and_then(|l| vectorcraft_doc::LiveCorners::new(path, Some(l))) {
+        Some(lc) => (Some(lc.sources().to_vec()), lc.is_cut()),
+        None => (None, false),
+    };
+    let kept = match (&before, d.node_mut(id).map(|n| &mut n.kind)) {
+        (Some(_), Some(NodeKind::Path { path, live, .. })) => vectorcraft_doc::insert_corner_anchor(path, live, si, seg, t),
+        _ => None,
+    };
+    let after = if kept.is_some() { corner_sources(d, id) } else { None };
+    let idx = match (kept, before, after) {
+        // The corners stay live: the selection follows the corners its anchors come from, the
+        // outline's anchors after the new one numbered one higher.
+        (Some(idx), Some(before), Some(after)) => {
+            let new = after.get(si).and_then(|v| v.get(idx)).copied().unwrap_or(usize::MAX);
+            let before: Vec<Vec<usize>> = before.iter().map(|v| v.iter().map(|k| if *k >= new { k + 1 } else { *k }).collect()).collect();
+            let segments = sel.segments.get(&id).cloned().unwrap_or_default();
+            // The ends of selected segments follow the segments, not their whole corners.
+            let ends = segment_ends(&segments, &before);
+            let mut held = BTreeSet::new();
+            if let Some(set) = sel.anchors.get_mut(&id) {
+                held = set.intersection(&ends).copied().collect();
+                set.retain(|r| !ends.contains(r));
+            }
+            remap_corner_anchors(sel, id, &before, &after);
+            remap_corner_segments(sel, id, &segments, &held, &before, &after, (si, seg), new);
+            idx
+        }
+        _ => {
+            let path = path_mut(d, id)?;
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            let idx = sp.insert_anchor(seg, t);
+            renumber_after_insert(sel, id, si, idx);
+            idx
+        }
+    };
+    Ok((idx, cut && kept.is_none()))
+}
+
+/// When one of `segments` that runs between the ends of `split`, either way, is straight, puts the
+/// handles of the others that do, and that lie within the shared points' tolerance of their ends, on
+/// them, so that the anchors added to them are alike. A segment elsewhere keeps its shape.
+fn straighten_listed<'a>(d: &mut Document, split: (NodeId, usize, usize), segments: impl Iterator<Item = &'a (NodeId, usize, usize)>) {
+    let (id, si, seg) = split;
+    let sp = d.node(id).and_then(Node::path_data).and_then(|p| p.subpaths.get(si)).filter(|sp| seg < sp.segment_count());
+    let Some(edge) = sp.map(|sp| sp.segment(seg)) else { return };
+    let mut near = vec![];
+    let mut straight = false;
+    for &(id, si, seg) in segments {
+        let Some(sp) = d.node(id).and_then(Node::path_data).and_then(|p| p.subpaths.get(si)).filter(|sp| seg < sp.segment_count()) else { continue };
+        let c = sp.segment(seg);
+        let between = |a: Point, b: Point| c.p0.distance(a) <= COINCIDENCE && c.p3.distance(b) <= COINCIDENCE;
+        if !between(edge.p0, edge.p3) && !between(edge.p3, edge.p0) {
+            continue;
+        }
+        if sp.segment_is_line(seg) {
+            straight = true;
+        } else if c.p0.distance(c.p1) <= COINCIDENCE && c.p3.distance(c.p2) <= COINCIDENCE {
+            near.push((id, si, seg, (seg + 1) % sp.anchors.len()));
+        }
+    }
+    for (id, si, seg, next) in near.into_iter().filter(|_| straight) {
+        if let Some(NodeKind::Path { path, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+            let anchors = &mut path.subpaths[si].anchors;
+            anchors[seg].h_out = anchors[seg].p;
+            anchors[next].h_in = anchors[next].p;
+        }
+    }
+}
+
+/// `path.insertAnchor`: adds an anchor at `t` on a segment, and one at the same place on each segment
+/// `with` lists, as one undo step.
+fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.insertAnchor";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
+    let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
+    let t = number_or(p, "t", 0.5, C)?.clamp(0.0, 1.0);
+    let select_anchor = switch_or(p, "selectAnchor", false, C)?;
+    // Each segment once, with where on it the anchor goes.
+    let mut at = BTreeMap::from([((id, si, seg), t)]);
+    for (id, si, seg, reversed) in super::draw2::listed_segments(s, p, C)? {
+        at.entry((id, si, seg)).or_insert(if reversed { 1.0 - t } else { t });
+    }
+    let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
+        let mut expanded = false;
+        straighten_listed(d, (id, si, seg), at.keys());
+        let mut added: BTreeMap<(NodeId, usize, usize), usize> = BTreeMap::new();
+        // A path's last segment first, so that the ones still to split keep their numbers.
+        for (&(on, sub, split), &t) in at.iter().rev() {
+            let (new, plain) = insert_on_segment(d, sel, on, (sub, split), t)?;
+            added.insert((on, sub, split), new);
+            expanded |= plain;
+        }
+        // Each anchor goes up by the number of those added after it on its subpath, on earlier segments.
+        let (mut current, mut earlier) = (None, 0);
+        for (&(on, sub, _), new) in &mut added {
+            if current != Some((on, sub)) {
+                (current, earlier) = (Some((on, sub)), 0);
+            }
+            *new += earlier;
+            earlier += 1;
+        }
+        let is_text = |d: &Document, id: NodeId| matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)));
+        // A path that wasn't selected becomes the selection, its new anchor direct-selected, so
+        // the point added shows and can be edited at once (#4237). `selectAnchor` does the same
+        // for a path that is selected.
+        let alone = select_anchor || !sel.contains(id);
+        if alone {
+            sel.clear();
+            for (&(on, sub, _), &new) in added.iter().filter(|((on, ..), _)| !is_text(d, *on)) {
+                sel.add(on);
+                sel.anchors.entry(on).or_default().insert((sub, new));
+            }
+        }
+        // Type on a path is selected whole and keeps no direct-selected anchors, as `path.removeAnchor`
+        // leaves it: the arrow keys and `path.moveAnchors` move anchors of paths only.
+        if is_text(d, id) {
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
             if sel.key_anchor.is_some_and(|(k, _)| k == id) {
                 sel.key_anchor = None;
             }
             sel.add(id);
-            return Ok((idx, false));
         }
-        let (path, live) = match d.node(id).map(|n| &n.kind) {
-            Some(NodeKind::Path { path, live, .. }) => (path, live),
-            Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
-            None => return Err(EngineError::NoNode(id)),
-        };
-        if seg >= path.subpaths.get(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?.segment_count() {
-            return Err(EngineError::Other("no such segment".into()));
-        }
-        // A plain path has no corners to keep, so it skips the Live Corners work.
-        let (before, cut) = match live.as_deref().and_then(|l| vectorcraft_doc::LiveCorners::new(path, Some(l))) {
-            Some(lc) => (Some(lc.sources().to_vec()), lc.is_cut()),
-            None => (None, false),
-        };
-        let kept = match (&before, d.node_mut(id).map(|n| &mut n.kind)) {
-            (Some(_), Some(NodeKind::Path { path, live, .. })) => vectorcraft_doc::insert_corner_anchor(path, live, si, seg, t),
-            _ => None,
-        };
-        let after = if kept.is_some() { corner_sources(d, id) } else { None };
-        let idx = match (kept, before, after) {
-            // The corners stay live: the selection follows the corners its anchors come from, the
-            // outline's anchors after the new one numbered one higher.
-            (Some(idx), Some(before), Some(after)) => {
-                let new = after.get(si).and_then(|v| v.get(idx)).copied().unwrap_or(usize::MAX);
-                let before: Vec<Vec<usize>> = before.iter().map(|v| v.iter().map(|k| if *k >= new { k + 1 } else { *k }).collect()).collect();
-                let segments = sel.segments.get(&id).cloned().unwrap_or_default();
-                // The ends of selected segments follow the segments, not their whole corners.
-                let ends = segment_ends(&segments, &before);
-                let mut held = BTreeSet::new();
-                if let Some(set) = sel.anchors.get_mut(&id) {
-                    held = set.intersection(&ends).copied().collect();
-                    set.retain(|r| !ends.contains(r));
-                }
-                remap_corner_anchors(sel, id, &before, &after);
-                remap_corner_segments(sel, id, &segments, &held, &before, &after, (si, seg), new);
-                idx
-            }
-            _ => {
-                let path = path_mut(d, id)?;
-                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                let idx = sp.insert_anchor(seg, t);
-                renumber_after_insert(sel, id, si, idx);
-                idx
-            }
-        };
-        let expanded = cut && kept.is_none();
-        // A path that wasn't selected becomes the selection, its new anchor direct-selected, so
-        // the point added shows and can be edited at once (#4237). `selectAnchor` does the same
-        // for a path that is selected.
-        if select_anchor || !sel.contains(id) {
-            sel.clear();
-            sel.add(id);
-            sel.anchors.entry(id).or_default().insert((si, idx));
-        }
-        Ok((idx, expanded))
+        Ok((added.get(&(id, si, seg)).copied().unwrap_or_default(), expanded))
     })?;
     let mut out = json!({ "anchor": idx });
     if expanded {

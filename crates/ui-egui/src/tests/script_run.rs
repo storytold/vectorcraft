@@ -1,19 +1,15 @@
 //! File › Scripts › Other Script… (`ui.runScript`): the chooser, the warning and its preference,
 //! a run advanced frame by frame, Stop, and the questions a run and quitting ask.
 
-use std::sync::{Arc, Mutex};
-
 use craft::host::{PickKind, Picked};
 use craft::ui::dialog::{DialogResult, StackDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::SVG;
 use vectorcraft_engine::cmd::scripts::TOO_LARGE;
 use vectorcraft_engine::script::MAX_SOURCE_BYTES;
 use vectorcraft_engine::script::folder::Clock;
 
 use super::script_dialogs::{cancel, confirm, fields, frame, is_open, key, open_id, pump, set};
-use super::sysclip::{Board, fake, writes, written};
 use crate::dialogs::script_check;
 use crate::dialogs::script_run::{
     self, BY_PERSON, CLOSE_KIND, FilesAnswer, GROWTH_KIND, GrowthQuestion, KIND, PICKER_KIND, RunQuestion, ScriptFiles,
@@ -21,14 +17,7 @@ use crate::dialogs::script_run::{
 use crate::tests::picks::{Picker, scripted};
 use crate::{VectorcraftApp, menus, script_runs};
 
-/// An app with a document, whose folder listings take no time.
-fn app() -> VectorcraftApp {
-    let mut session = Session::new();
-    session.set_script_listing_clock(Clock::Fixed(std::time::Duration::ZERO));
-    let mut app = crate::testing::windowed(VectorcraftApp::new(session, crate::Services::default()));
-    app.run("file.new", json!({})).unwrap();
-    app
-}
+include!("../tests/support/tests/script_run.rs");
 
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vc-script-run-ui-{name}-{}", std::process::id()));
@@ -36,22 +25,6 @@ fn folder(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
-
-fn objects(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()
-}
-
-fn finish(app: &mut VectorcraftApp) {
-    for _ in 0..10_000 {
-        if !app.session.script_running() {
-            return;
-        }
-        script_runs::poll(app);
-    }
-    panic!("the script did not end");
-}
-
-const DRAW: &str = "vc.run('shape.rectangle', {x:0,y:0,width:10,height:10}); vc.run('shape.rectangle', {x:20,y:0,width:10,height:10});";
 
 /// The open file dialog's fields, as automation lists them.
 fn files_fields(app: &VectorcraftApp) -> Option<Value> {
@@ -200,51 +173,6 @@ fn only_js_and_jsx_files_are_taken() {
     }
     assert!(!app.any_dialog_open());
     assert!(!is_open::<RunQuestion>(&app));
-}
-
-#[test]
-fn stop_puts_the_document_back_and_says_so() {
-    let mut app = app();
-    app.session.prefs.show_external_script_warning = false;
-    let source = format!("{DRAW} while (true) {{}}");
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
-    script_runs::poll(&mut app);
-    assert!(app.session.script_running());
-    assert!(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 1, "height": 1})).unwrap_err().contains("a script is running"));
-    app.run("script.stop", json!({})).unwrap();
-    finish(&mut app);
-    assert_eq!(objects(&app), 0);
-    assert_eq!(app.ui.status, "The script was stopped and its changes were undone");
-}
-
-#[test]
-fn set_active_artboard_index_shows_the_artboard_in_the_view() {
-    let mut app = app();
-    app.session.prefs.show_external_script_warning = false;
-    app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
-    app.views[0].artboard = 0;
-    let source = "app.activeDocument.artboards.setActiveArtboardIndex(1);";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
-    finish(&mut app);
-    assert_eq!(app.views[0].artboard, 1);
-}
-
-#[test]
-fn the_artboard_tool_follows_the_artboard_a_script_makes_active() {
-    let mut app = app();
-    app.session.prefs.show_external_script_warning = false;
-    app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
-    app.run("artboard.new", json!({"x": 2000, "y": 0, "width": 100, "height": 100})).unwrap();
-    app.select_tool("artboard");
-    crate::panels::artboards::select(&mut app, 2);
-    // A run starts the tool afresh; it keeps the view's active artboard, then the one the script chose.
-    for (source, active) in [("vc.log(1);", 2), ("app.activeDocument.artboards.setActiveArtboardIndex(1);", 1)] {
-        menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
-        finish(&mut app);
-        assert_eq!(app.views[0].artboard, active, "{source}");
-        assert_eq!(app.session.tool_options()["active"], json!(active), "{source}");
-        assert_eq!(app.session.tool_options()["selected"], json!([active]), "{source}");
-    }
 }
 
 #[test]
@@ -519,6 +447,8 @@ fn a_stop_names_the_files_the_run_left_written() {
 /// frame.
 #[test]
 fn a_run_waiting_at_its_file_dialog_lets_the_app_idle() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     app.session.prefs.show_external_script_warning = false;
     menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "Folder.selectDialog('Folder');" })).unwrap().unwrap();
@@ -593,6 +523,7 @@ fn a_scripts_folder_dialog_starts_in_the_folder_it_was_asked_from() {
     finish(&mut app);
     assert_eq!(app.session.script_report().map(|r| r["log"].clone()), Some(json!([[true, true]])));
     let requests = picker.requests();
+    assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|r| r.kind == PickKind::Folder), "{requests:?}");
     let starts_in_dir = |s: &Option<std::path::PathBuf>| s.as_ref().and_then(|s| std::fs::canonicalize(s).ok()) == std::fs::canonicalize(&dir).ok();
     assert!(matches!(requests.as_slice(), [first, second] if starts_in_dir(&first.directory) && second.directory.is_none()), "{requests:?}");
@@ -701,76 +632,6 @@ fn a_scripts_file_dialog_keeps_at_most_2048_picked_files() {
     assert_eq!(files_fields(&app).unwrap()["leftOut"], true);
     cancel(&mut app, PICKER_KIND);
     finish(&mut app);
-}
-
-/// Whether the app wrote the fake system clipboard since `seen` writes, once the formats it is making
-/// are written. `seen` becomes the new count.
-fn offered(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>, seen: &mut usize) -> bool {
-    let _ = app.written_clipboard_text();
-    let now = writes(board);
-    std::mem::replace(seen, now) != now
-}
-
-#[test]
-fn a_scripts_copy_is_offered_to_other_apps_when_the_run_ends() {
-    let (fake, board) = fake();
-    let services = crate::Services { clipboard: Some(Box::new(fake)), ..Default::default() };
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
-    app.run("file.new", json!({})).unwrap();
-    app.session.prefs.show_external_script_warning = false;
-    let mut seen = writes(&board);
-    let draw = "vc.run('shape.rectangle', {x:0,y:0,width:10,height:10});";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": draw })).unwrap().unwrap();
-    finish(&mut app);
-    assert!(!offered(&mut app, &board, &mut seen), "a run without a Copy offers nothing");
-    let copy = "vc.run('select.all', {}); app.copy();";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": copy })).unwrap().unwrap();
-    finish(&mut app);
-    assert!(offered(&mut app, &board, &mut seen));
-    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
-    // A Copy of what the clipboard already holds is offered again.
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": copy })).unwrap().unwrap();
-    finish(&mut app);
-    assert!(offered(&mut app, &board, &mut seen));
-    // A Copy inside a batch of commands counts too, also of what the clipboard already holds.
-    let batch = "vc.run('select.all', {}); vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]});";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": batch })).unwrap().unwrap();
-    finish(&mut app);
-    assert!(offered(&mut app, &board, &mut seen));
-    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
-    // A clipboard an import replaced after the Copy is not offered.
-    let import =
-        "app.copy(); vc.run('clipboard.importSvg', {svg: '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'});";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": import })).unwrap().unwrap();
-    finish(&mut app);
-    assert_eq!(app.ui.status, "Ran script");
-    assert!(!offered(&mut app, &board, &mut seen));
-    // An import in a batch that fails and is rolled back leaves the copied clipboard to be offered.
-    let rolled_back = "app.copy(); try { vc.run('command.batch', {commands: [{command: 'clipboard.importSvg', params: {svg: '<svg \
-                       xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'}}, {command: 'no.such', params: {}}]}); } \
-                       catch (e) {}";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": rolled_back })).unwrap().unwrap();
-    finish(&mut app);
-    assert_eq!(app.ui.status, "Ran script");
-    assert!(offered(&mut app, &board, &mut seen));
-    // A run that copies and then fails leaves the clipboard and what other apps were offered alone.
-    let fails = "app.cut(); throw new Error('stop');";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": fails })).unwrap().unwrap();
-    finish(&mut app);
-    assert!(!offered(&mut app, &board, &mut seen));
-    assert_eq!(objects(&app), 1);
-    // A Copy with nothing selected copies nothing, and other apps keep what they were offered.
-    let empty = "vc.run('select.none', {}); app.copy();";
-    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": empty })).unwrap().unwrap();
-    finish(&mut app);
-    assert_eq!(app.ui.status, "Ran script");
-    assert!(!offered(&mut app, &board, &mut seen));
-    // A run that automation takes to its end at once offers its Copy too.
-    app.session.script_frames = false;
-    let reply = app.run("script.run", json!({ "source": copy, "name": "t.js" })).unwrap();
-    assert_eq!(reply["copied"], true);
-    assert!(offered(&mut app, &board, &mut seen));
-    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
 }
 
 /// The texts the open warning draws, after a few frames of the whole app.
@@ -944,28 +805,6 @@ fn the_warning_says_when_a_script_is_too_large_to_check() {
     cancel(&mut app, KIND);
     finish(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_script_sees_the_window_and_sets_its_zoom_centre_and_screen_mode() {
-    let mut app = app();
-    let before = {
-        let v = app.view_mut().unwrap();
-        v.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 400.0));
-        v.fitted = true;
-        v.zoom = 1.0;
-        *v
-    };
-    app.session.script_frames = true;
-    let source = "var v = app.activeDocument.views[0]; vc.log(v.bounds[2] - v.bounds[0]); v.zoom = 2;\
-                  v.centerPoint = [10, 20]; v.screenMode = ScreenMode.FULLSCREEN;";
-    app.run("script.run", json!({"source": source, "name": "v.js"})).unwrap();
-    finish(&mut app);
-    let report = app.session.script_report().cloned().unwrap();
-    assert_eq!(report["log"][0].as_f64(), Some(600.0), "the bounds use the physical camera scale");
-    let now = *app.view().unwrap();
-    assert!(now.zoom > before.zoom && now.center != before.center);
-    assert_eq!(app.ui.screen_mode, 2);
 }
 
 /// With two files picked, the file dialog lists them in a scrolled group named Picked files.

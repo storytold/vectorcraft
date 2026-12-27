@@ -462,6 +462,7 @@ fn a_skewed_glyph_keeps_its_own_box() {
     lay.glyphs[1].xf *= Affine::skew(0.5, 0.0);
     let b = char_box(&text, &lay, 1).unwrap();
     let own = glyph_quad(&lay.glyphs[1]).unwrap();
+    // test-lint: allow all-unguarded b.quad and own are [Point; 4]
     assert!(b.quad.iter().zip(own).all(|(a, b)| (*a - b).hypot() < 1e-9), "{:?} {own:?}", b.quad);
 }
 

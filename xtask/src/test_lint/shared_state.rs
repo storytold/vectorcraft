@@ -5,23 +5,33 @@
 //! `cargo test`, where the tests of one binary are threads of one process and run side by side, so
 //! these tests fail only there. The rule reads the calls of [`SETTERS`] in a test, those of a
 //! `Drop` it declares included, the hyphenation exceptions given to `set_pref` or `prefs.set`, and,
-//! in an integration test, `i18n::set_current` with another language than English. The unit tests of
-//! the app each have a language of their own.
+//! in an integration test, `i18n::set_current` with another language than English. The app's unit
+//! tests each have a language of their own.
+//!
+//! In a unit test of an engine crate it also reads the changes of the fonts and the Language packs:
+//! the calls of [`RAISERS`] and [`USE_FONTS`], the commands of [`FONT_COMMANDS`], the `fontsFolder`
+//! and `loadDocumentFonts` preferences, and an open with `loadDocumentFonts` or with
+//! `LoadOptions { load_document_fonts: true, … }`. `loadDocumentFonts` set to `false` loads no font
+//! and passes. After another of these changes, the documents of every
+//! session in the process are laid out again and get a new revision. The tests that compare revisions
+//! take no lock. Only a process of its own keeps the change from them.
 //!
 //! These are not reported:
 //!
-//! - A test that holds a lock or a guard at the change: a local with what a call with the word
-//!   `steady`, `serial`, `lock` or `turn` in its name gives, or a local that starts with `_` with
-//!   what another function gives (`let _adding = adding_fonts();`). Such a function of the file has
-//!   to give a `…Guard`, or lock and give a type of its own, and one of another file must not be
-//!   named after a folder or a file, or read one of the settings. The local has to hold the guard
-//!   itself: `let old = *LOCK.lock().unwrap();` keeps a copy and unlocks. For a change in a `Drop`,
+//! - A test that holds a lock or a guard at the change of another setting than the fonts and the
+//!   Language packs of an engine crate: a local with what a call with the word `steady`, `serial`,
+//!   `lock` or `turn` in its name gives, or a local that starts with `_` with what another function
+//!   gives (`let _adding = adding_fonts();`). A function in the file has to give a `…Guard` or
+//!   lock and give a type of its own. A function from another file must not be named after a folder
+//!   or file, or read one of the settings. The local has to hold the guard itself.
+//!   `let old = *LOCK.lock().unwrap();` keeps a copy and unlocks. For a change in a `Drop`,
 //!   the guard is declared before the value that is dropped, so that it goes away after it, and for
 //!   one in a closure that a local holds, it is there where the test uses the closure.
 //! - A test that runs in a process of its own (`in_own_process`), as `shared-color` reads it, an
 //!   ignored one, and the only test of a file in the `tests` folder itself.
 //! - A call that sets the value in use again, such as
-//!   `set_hyphenation_exceptions(&hyphenation_exceptions())`.
+//!   `set_hyphenation_exceptions(&hyphenation_exceptions())`. In an engine crate,
+//!   `packs::set_backend` counts a change also then.
 //! - A call that the test never runs: in a function or closure that it does not call, a `Drop` of a
 //!   type that it does not make, or `stringify!`.
 //! - A change made through a function outside the test. `shared-color` reports the color settings.
@@ -29,8 +39,8 @@
 use super::document_date::Span;
 use super::shared_process::{anywhere_in, borrowed, copied, expected_to_fail, ignored, isolated};
 use super::{
-    File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, find_all, in_stringify, is_ident, item_at, matching, norm, skip_ws, statement_end,
-    statement_start, words,
+    File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, find_all, in_stringify, is_allowed, is_ident, item_at, matching, norm, skip_ws,
+    split_args, statement_end, statement_start, words,
 };
 
 /// How many functions that a test declares a change is followed through.
@@ -52,12 +62,46 @@ const LANGUAGE: &str = "i18n::set_current";
 /// The preference that `set_hyphenation_exceptions` passes on.
 const EXCEPTIONS: &[u8] = b"\"hyphenationExceptions\"";
 
-pub(super) fn hits(file: &File) -> Vec<Hit> {
+/// The functions of the engine that count a change of the fonts or the Language packs. The documents
+/// of every session in the process are laid out again after it.
+const RAISERS: &[&str] = &["fonts_changed", "packs_changed", "packs::set_backend"];
+
+/// The method of the font database that adds fonts for a document. The engine counts a change when
+/// that document lets go of them.
+const USE_FONTS: &[u8] = b"use_document_fonts";
+
+/// The commands that count one, as `refreshes_fonts` in the engine lists them.
+const FONT_COMMANDS: &[&[u8]] = &[
+    b"\"text.rescanFonts\"",
+    b"\"text.addFontFiles\"",
+    b"\"text.useDocumentFonts\"",
+    b"\"document.installFont\"",
+    b"\"document.removeInstalledFont\"",
+    b"\"proof.installPack\"",
+    b"\"proof.removePack\"",
+];
+
+/// The Additional Fonts Folder preference. A change of it scans the fonts again.
+const FONTS_FOLDER: &[u8] = b"\"fontsFolder\"";
+
+/// The preference, and the parameter of an open, that loads the fonts beside a document.
+const LOAD_FONTS: &[u8] = b"\"loadDocumentFonts\"";
+
+/// The field of the preferences, and of the options of an open, that holds it.
+const LOAD_FIELD: &[u8] = b"load_document_fonts";
+
+pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
     let last = |path: &str| contains(&file.m, path.rsplit("::").next().unwrap_or(path).as_bytes());
-    if !SETTERS.iter().any(|(setter, _)| last(setter)) && !last(LANGUAGE) && !contains(file.src, EXCEPTIONS) {
+    let unit = file.path.contains("/src/");
+    let engine = unit
+        && file.path.starts_with("crates/engine")
+        && (RAISERS.iter().any(|path| last(path))
+            || [USE_FONTS, LOAD_FIELD].iter().any(|name| contains(&file.m, name))
+            || FONT_COMMANDS.iter().any(|command| contains(file.src, command))
+            || [FONTS_FOLDER, LOAD_FONTS].iter().any(|key| contains(file.src, key)));
+    if !engine && !SETTERS.iter().any(|(setter, _)| last(setter)) && !last(LANGUAGE) && !contains(file.src, EXCEPTIONS) {
         return vec![];
     }
-    let unit = file.path.contains("/src/");
     // A file in the `tests` folder itself is a program of its own, unless it has modules in other files.
     let inline = |at: usize| file.m[at..].iter().find(|c| matches!(c, b'{' | b';')) == Some(&b'{');
     let program = file.path.split_once("/tests/").is_some_and(|(_, name)| !name.contains('/'))
@@ -69,12 +113,21 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     for t in file.tests.iter().filter(|t| !ignored(file, t)) {
         let changes = SETTERS.iter().flat_map(|&(setter, reader)| changes(file, t, setter, reader));
         let languages = changes_of_language(file, t).into_iter().filter(|_| !unit);
-        let changes = changes.chain(languages).chain(preferences(file, t));
-        let alone = |&place: &Span| !isolated(file, t, place.0) && !guarded(file, t, t.open, place);
-        let changes = changes.filter(|&at| !isolated(file, t, at) && runs(file, t, at, false, FUEL).iter().any(alone));
-        let Some(at) = changes.min() else { continue };
-        let note = "changes a setting of the whole process that the tests beside it read".to_owned();
-        hits.push(anywhere_in(file, t, file.hit(at, Rule::SharedState, &t.name, note)));
+        let changes = changes.chain(languages).chain(preferences(file, t, EXCEPTIONS, Some("\"\"")));
+        let shared = |at: usize, locks: bool| {
+            let line = file.lines.of(at);
+            let alone = |&place: &Span| !isolated(file, t, place.0) && !(locks && guarded(file, t, t.open, place));
+            !is_allowed(allows, Rule::SharedState, line, line) && !isolated(file, t, at) && runs(file, t, at, false, locks, FUEL).iter().any(alone)
+        };
+        let fonts = if engine { font_changes(file, t) } else { vec![] };
+        let (at, note) = if let Some(at) = fonts.into_iter().filter(|&at| shared(at, false)).min() {
+            (at, "changes the fonts or Language packs of the whole process, which gives the documents of the tests beside it a new revision")
+        } else if let Some(at) = changes.filter(|&at| shared(at, true)).min() {
+            (at, "changes a setting of the whole process that the tests beside it read")
+        } else {
+            continue;
+        };
+        hits.push(anywhere_in(file, t, file.hit(at, Rule::SharedState, &t.name, note.to_owned())));
     }
     hits
 }
@@ -127,44 +180,174 @@ fn changes_of_language(file: &File, t: &TestFn) -> Vec<usize> {
     calls(file, t, LANGUAGE).into_iter().filter(|(_, value)| value.contains("Lang::") && !english(value)).map(|(at, _)| at).collect()
 }
 
-/// The places in `t` that give the hyphenation exceptions preference words: `set_pref` with its
-/// key, and `prefs.set`.
-fn preferences(file: &File, t: &TestFn) -> Vec<usize> {
+/// The places of the string `text`, written with its quotes, in the code of `t`.
+fn strings(file: &File, t: &TestFn, text: &[u8]) -> Vec<usize> {
+    let found = find_all(&file.src[t.open..t.close], text).map(|p| t.open + p);
+    found.filter(|&at| file.m[at] == b'"' && !in_stringify(&file.m, t.open, t.close, at)).collect()
+}
+
+/// The brackets of the innermost call in `t` with `at` in its arguments. A macro is not a call: the
+/// one around `json!({"key": …})` is.
+fn call_around(m: &[u8], t: &TestFn, at: usize) -> Option<Span> {
+    let mut open = enclosing_open(m, at).filter(|&open| open > t.open)?;
+    while m[open] != b'(' || m[..open].trim_ascii_end().ends_with(b"!") {
+        open = enclosing_open(m, open).filter(|&open| open > t.open)?;
+    }
+    Some((open, matching(m, open)?))
+}
+
+/// Whether the bracket at `open` holds the arguments of a call that runs a command.
+fn runs_command(m: &[u8], open: usize) -> bool {
+    let head = m[..open].trim_ascii_end();
+    [&b"execute"[..], b"run", b"replay"].iter().any(|run| head.ends_with(run))
+}
+
+/// Whether the call runs the command `id`, written with its quotes, as its first argument or after
+/// the session.
+fn command_is(file: &File, (open, close): Span, id: &str) -> bool {
+    runs_command(&file.m, open) && split_args(&file.m, open + 1, close).into_iter().take(2).any(|arg| file.src_norm(arg) == id)
+}
+
+/// Whether the test expects the command that `call` runs to fail, and so to change nothing. A
+/// `batch` can fail after one of its steps made the change.
+fn fails(m: &[u8], call: Span, batch: bool) -> bool {
+    !batch && expected_to_fail(m, call)
+}
+
+/// Whether the preference key at `at` is in a step that runs `prefs.set`, of the batch whose
+/// arguments start at `batch`.
+fn batch_sets_pref(file: &File, batch: usize, at: usize) -> bool {
     let m = &file.m;
-    let empty = [",\"\"", ",json!(\"\")", ",\"value\":\"\"", ":\"\"", ",\"value\":json!(\"\")"];
-    let sets = |key: &usize| {
-        let mut outer = enclosing_open(m, *key);
-        while let Some(open) = outer.filter(|&open| open > t.open) {
-            let head = m[..open].trim_ascii_end();
-            let Some(close) = matching(m, open).filter(|_| m[open] == b'(' && !head.ends_with(b"!")) else {
-                outer = enclosing_open(m, open);
-                continue;
-            };
-            let command =
-                [&b"execute"[..], b"run"].iter().any(|run| head.ends_with(run)) && file.src_norm((open + 1, close)).starts_with("\"prefs.set\"");
-            let value = file.src_norm((key + EXCEPTIONS.len(), close));
-            return (command || head.ends_with(b"set_pref"))
-                && !expected_to_fail(m, (open, close))
-                && !empty.iter().any(|text| value.starts_with(text));
+    let Some(object) = enclosing_open(m, at).filter(|&open| m[open] == b'{') else { return false };
+    let values = enclosing_open(m, object).filter(|&open| m[open] == b'{' && file.src_norm((open + 1, object)).ends_with("\"values\":"));
+    step_runs(file, batch, values.unwrap_or(object), "\"prefs.set\"")
+}
+
+/// The object whose `params` are the object at `at`, which can have a `json!` of its own.
+fn with_params(file: &File, at: usize) -> Option<usize> {
+    let m = &file.m;
+    let outer = enclosing_open(m, at)?;
+    let own = m[outer] == b'(' && m[..outer].trim_ascii_end().ends_with(b"json!");
+    let step = if own { enclosing_open(m, outer)? } else { outer };
+    let head = file.src_norm((step + 1, at));
+    let head = if own { head.strip_suffix("json!(")?.trim_end_matches("serde_json::") } else { &head };
+    Some(step).filter(|&step| m[step] == b'{' && head.ends_with("\"params\":"))
+}
+
+/// Whether the object at `object` is a step of the batch whose arguments start at `batch`, not a
+/// value anywhere in the parameters of a step, which the step only stores. Batches cannot nest.
+fn is_step(file: &File, batch: usize, object: usize) -> bool {
+    let mut around = Some(object);
+    while let Some(at) = around.filter(|&at| at > batch) {
+        if with_params(file, at).is_some() {
+            return false;
         }
-        false
+        around = enclosing_open(&file.m, at);
+    }
+    true
+}
+
+/// Whether the object at `params` holds the parameters of a step that runs the command `id`,
+/// written with its quotes, of the batch whose arguments start at `batch`.
+fn step_runs(file: &File, batch: usize, params: usize, id: &str) -> bool {
+    let step = with_params(file, params).filter(|&step| is_step(file, batch, step));
+    step.and_then(|step| Some((step + 1, matching(&file.m, step)?))).is_some_and(|(from, to)| {
+        split_args(&file.m, from, to).into_iter().any(|field| file.src_norm(field).strip_prefix("\"command\":") == Some(id))
+    })
+}
+
+/// The places in `t` that give the preference `key`, written with its quotes, another value than
+/// `off`, or any value without one: `set_pref` with the key, and `prefs.set`.
+fn preferences(file: &File, t: &TestFn, key: &[u8], off: Option<&str>) -> Vec<usize> {
+    let m = &file.m;
+    let sets = |&at: &usize| {
+        let Some((open, close)) = call_around(m, t, at) else { return false };
+        let batch = command_is(file, (open, close), "\"command.batch\"");
+        let command = if batch { batch_sets_pref(file, open, at) } else { command_is(file, (open, close), "\"prefs.set\"") };
+        // The `value` beside the `key` of an object, in any order, or what follows the key.
+        let object = enclosing_open(m, at).filter(|&open| m[open] == b'{').and_then(|open| Some(file.src_norm((open + 1, matching(m, open)?))));
+        let named = object.as_ref().and_then(|object| object.split_once("\"value\":")).map(|(_, value)| value.to_owned());
+        let value = named.unwrap_or_else(|| file.src_norm((at + key.len(), close)).trim_start_matches([',', ':']).to_owned());
+        (command || m[..open].trim_ascii_end().ends_with(b"set_pref"))
+            && !fails(m, (open, close), batch)
+            && off.is_none_or(|off| !starts_with_literal(value.strip_prefix("json!(").unwrap_or(&value), off))
     };
-    let keys = find_all(&file.src[t.open..t.close], EXCEPTIONS).map(|p| t.open + p).filter(|&key| m[key] == b'"');
-    keys.filter(|&key| !in_stringify(m, t.open, t.close, key)).filter(sets).collect()
+    strings(file, t, key).into_iter().filter(sets).collect()
+}
+
+/// Whether the value, with the code after it, is the literal `off`: `false}` is `false`, and
+/// `false_by_default` and `false || on` are not. A quote is the start of any string.
+fn starts_with_literal(value: &str, off: &str) -> bool {
+    value.strip_prefix(off).is_some_and(|rest| off.ends_with('"') || rest.is_empty() || rest.starts_with([',', ')', '}']))
+}
+
+/// The places in `t`, a unit test of an engine crate, that change the fonts or the Language packs
+/// which every document of the process is laid out in: a call of [`RAISERS`], a run of a command of
+/// [`FONT_COMMANDS`], also in a batch, the Additional Fonts Folder, and a document opened with the
+/// fonts beside it.
+fn font_changes(file: &File, t: &TestFn) -> Vec<usize> {
+    let m = &file.m;
+    let functions = RAISERS.iter().flat_map(|path| calls(file, t, path)).map(|(at, _)| at);
+    let uses = words(m, USE_FONTS, t.open, t.close).into_iter().filter(|&at| {
+        m[..at].trim_ascii_end().ends_with(b".") && m.get(skip_ws(m, at + USE_FONTS.len())) == Some(&b'(') && !in_stringify(m, t.open, t.close, at)
+    });
+    let commands = FONT_COMMANDS.iter().flat_map(|command| strings(file, t, command)).filter(|&at| {
+        call_around(m, t, at).is_some_and(|(open, close)| {
+            let direct = runs_command(m, open) && enclosing_open(m, at) == Some(open) && !expected_to_fail(m, (open, close));
+            // An earlier batch step can run before a later one fails. A `command` in the parameters of
+            // a step is a value that the step stores.
+            let step =
+                || file.src_norm((open + 1, at)).ends_with("\"command\":") && enclosing_open(m, at).is_some_and(|object| is_step(file, open, object));
+            direct || (command_is(file, (open, close), "\"command.batch\"") && step())
+        })
+    });
+    let opens = strings(file, t, LOAD_FONTS).into_iter().filter(|&at| {
+        let Some((open, close)) = call_around(m, t, at) else { return false };
+        let head = m[..open].trim_ascii_end();
+        let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
+        // Another step of a batch can store the parameter without opening anything.
+        let id = "\"document.open\"";
+        let step =
+            || command_is(file, (open, close), "\"command.batch\"") && enclosing_open(m, at).is_some_and(|params| step_runs(file, open, params, id));
+        let command = command_is(file, (open, close), id) || step();
+        let value = file.src_norm((at + LOAD_FONTS.len(), close));
+        // `null` leaves the choice to the preference, whose change is found itself, and a string is
+        // refused. An open that fails later can have loaded the fonts.
+        (command || contains(name, b"open"))
+            && value.strip_prefix(':').is_some_and(|value| !["false", "null", "\""].iter().any(|off| starts_with_literal(value, off)))
+    });
+    let set = words(m, LOAD_FIELD, t.open, t.close).into_iter().filter(|&at| {
+        let value = norm(&m[at + LOAD_FIELD.len()..statement_end(m, at)]);
+        let assigned = m[..at].trim_ascii_end().ends_with(b".").then(|| value.strip_prefix('=')).flatten();
+        // The options of an open: `LoadOptions { load_document_fonts: true, ..Default::default() }`.
+        // With `..` and nothing after it, the braces are a pattern, which only reads.
+        let options = || {
+            enclosing_open(m, at).is_some_and(|open| {
+                let pattern = matching(m, open).is_some_and(|close| m[..close].trim_ascii_end().ends_with(b".."));
+                let before = m[..open].trim_ascii_end().strip_suffix(b"LoadOptions");
+                before.is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c))) && !pattern
+            })
+        };
+        assigned.or_else(|| value.strip_prefix(':').filter(|_| options())).is_some_and(|on| !on.starts_with('=') && !starts_with_literal(on, "false"))
+    });
+    let folder = preferences(file, t, FONTS_FOLDER, None);
+    let load = preferences(file, t, LOAD_FONTS, Some("false"));
+    functions.chain(uses).chain(commands).chain(opens).chain(set).chain(folder).chain(load).collect()
 }
 
 /// Where `t` runs the code at `at`: from where on a guard has to be there, and until where. Code
 /// that `t` never runs has no place, such as the one in a function that it declares and does not
 /// call. A `Drop` that it declares runs where a value of its type goes away, which is where the
-/// value at `at` does when it is `kept`. Another trait's method can run until the end of `t`.
-fn runs(file: &File, t: &TestFn, at: usize, kept: bool, fuel: usize) -> Vec<Span> {
+/// value at `at` does when it is `kept`. Another trait's method can run until the end of `t`. With
+/// `locks`, a closure that takes a lock of its own has no place either.
+fn runs(file: &File, t: &TestFn, at: usize, kept: bool, locks: bool, fuel: usize) -> Vec<Span> {
     let (m, exec) = (&file.m, &file.exec);
     if exec[at] == m[at] {
         let (start, end) = (skip_ws(exec, statement_start(exec, t.open + 1, at)), statement_end(exec, at));
         // A closure (`let make = || Clear;`) makes the value, or the change, where the test calls it.
         if let Some((name, let_at, value)) = closure_around(exec, t.open + 1, at).filter(|&(_, let_at, _)| !kept || let_at == start) {
             // It can take a lock of its own.
-            if !kept && guarded(file, t, value, (at, at)) {
+            if locks && !kept && guarded(file, t, value, (at, at)) {
                 return vec![];
             }
             let Some(fuel) = fuel.checked_sub(1) else { return vec![] };
@@ -178,7 +361,7 @@ fn runs(file: &File, t: &TestFn, at: usize, kept: bool, fuel: usize) -> Vec<Span
             };
             let mut uses = uses.into_iter().filter(|&at| named(at)).peekable();
             if kept || uses.peek().is_some() {
-                return uses.flat_map(|at| runs(file, t, at, kept, fuel)).collect();
+                return uses.flat_map(|at| runs(file, t, at, kept, locks, fuel)).collect();
             }
         }
         // A guard can be a part of the value: its `drop` runs before that part goes away.
@@ -209,13 +392,13 @@ fn runs(file: &File, t: &TestFn, at: usize, kept: bool, fuel: usize) -> Vec<Span
         });
         // The caller keeps what a function gives it.
         let kept = kept && contains(&m[start..open], b"->");
-        return uses.flat_map(|at| runs(file, t, at, kept, fuel)).collect();
+        return uses.flat_map(|at| runs(file, t, at, kept, locks, fuel)).collect();
     };
     let mut made = words(m, of, t.open, t.close).into_iter().filter(|&at| !declares(m, t.open + 1, at));
     if name != b"drop" || words(head, b"Drop", 0, head.len()).is_empty() {
         return made.next().map(|_| (t.close, t.close)).into_iter().collect();
     }
-    made.flat_map(|at| runs(file, t, at, true, fuel)).collect()
+    made.flat_map(|at| runs(file, t, at, true, locks, fuel)).collect()
 }
 
 /// Whether the name at `at` is in the declaration of a type, or in the head of an `impl`.
@@ -576,6 +759,147 @@ mod tests {
         assert_eq!(found("crates/x/src/tests.rs", &ignored), []);
     }
 
+    /// The lines of the hits in a unit test of an engine crate with `body`.
+    fn engine(body: &str) -> Vec<usize> {
+        let src = format!("#[test]\nfn t() {{\n{body}\n}}\n");
+        found("crates/engine-tests-files/src/tests/fontlist.rs", &src).into_iter().map(|(line, _)| line).collect()
+    }
+
+    #[test]
+    fn a_change_of_the_fonts_in_an_engine_crate_needs_its_own_process() {
+        for (body, line) in [
+            ("let _steady = steady_fonts(db);\ns.execute(\"text.rescanFonts\", &json!({})).unwrap();", 4),
+            ("let _turn = packs_lock();\npacks::set_backend(Some(fake));", 4),
+            ("let _turn = packs_lock();\npacks::set_backend(packs::backend());", 4),
+            ("let loaded = run(&mut s, \"text.useDocumentFonts\", json!({}));", 3),
+            ("s.execute(\"command.batch\", &json!({\"commands\": [{\"command\": \"text.rescanFonts\"}]})).unwrap();", 3),
+            ("s.execute(\"prefs.set\", &json!({\"key\": \"fontsFolder\", \"value\": dir})).unwrap();", 3),
+            // The preferences the session starts with can name a folder.
+            ("s.execute(\"prefs.set\", &json!({\"key\": \"fontsFolder\", \"value\": \"\"})).unwrap();", 3),
+            // The batch can fail after the fonts are read again.
+            ("s.execute(\"command.batch\", &json!({\"commands\": [{\"command\": \"text.rescanFonts\"}, {\"command\": \"no\"}]})).unwrap_err();", 3),
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"prefs.set\", \"params\": {\"key\": \"fontsFolder\", \"value\": dir}},
+{\"command\": \"no\"}
+]})).unwrap_err();",
+                4,
+            ),
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"prefs.set\", \"params\": {\"values\": {\"fontsFolder\": dir}}}
+]})).unwrap();",
+                4,
+            ),
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"prefs.get\", \"params\": {\"key\": \"fontsFolder\"}},
+{\"params\": {\"key\": \"fontsFolder\", \"value\": dir}, \"command\": \"prefs.set\"}
+]})).unwrap();",
+                5,
+            ),
+            ("s.execute(\"proof.removePack\", &json!({\"locale\": \"sv\"})).unwrap();", 3),
+            ("let mut used = |on: bool| {\ns.prefs.load_document_fonts = on;\nreopen(&mut s, 0)\n};\nused(true);", 4),
+            ("run(&mut s, \"prefs.set\", json!({\"key\": \"loadDocumentFonts\", \"value\": true}));", 3),
+            ("run(&mut s, \"prefs.set\", json!({\"value\": true, \"key\": \"loadDocumentFonts\"}));", 3),
+            ("set_pref(&mut s, \"loadDocumentFonts\", json!(true));", 3),
+            ("set_pref(&mut s, \"loadDocumentFonts\", json!(false_by_default));", 3),
+            ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": false_by_default})).unwrap();", 3),
+            ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": null_or_on})).unwrap();", 3),
+            ("let opts = LoadOptions { load_document_fonts: true, ..Default::default() };\nload_with(\"a.svg\", &bytes, &opts).unwrap();", 3),
+            ("load_with(\"a.svg\", &bytes, &LoadOptions { native: true, load_document_fonts: on }).unwrap();", 3),
+            ("let read = |on| read_for_open(\"a.svg\", &json!({\"loadDocumentFonts\": on})).unwrap();\nread(true);", 3),
+            ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": true})).unwrap();", 3),
+            // An open that is canceled can have loaded the fonts.
+            ("s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": true})).unwrap_err();", 3),
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"document.open\", \"params\": {\"path\": path, \"loadDocumentFonts\": true}},
+{\"command\": \"no\"}
+]})).unwrap_err();",
+                4,
+            ),
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"document.open\", \"params\": json!({\"path\": path, \"loadDocumentFonts\": true})}
+]})).unwrap();",
+                4,
+            ),
+            // The first step only stores its commands. The second one runs.
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"commands\": [{\"command\": \"text.rescanFonts\"}]}},
+json!({\"command\": \"text.rescanFonts\"})
+]})).unwrap();",
+                5,
+            ),
+            ("s.replay(\"text.rescanFonts\", &json!({})).unwrap();", 3),
+            ("assert!(db.use_document_fonts(user, faces));", 3),
+            ("lay_out(&mut doc, |_| {\ncrate::cmd::fonts::fonts_changed();\n});", 4),
+            ("let _turn = packs_lock();\nlet set = || {\nlet _one = serial();\nfonts_changed();\n};\nset();", 6),
+            // The change is before the test starts its process.
+            ("fonts_changed();\nif !super::in_own_process(\"t\") {\nreturn;\n}", 3),
+            // The lock is enough for the first change only.
+            ("let _serial = serial();\nset_hyphenation_exceptions(\"a-b\");\nfonts_changed();", 5),
+        ] {
+            assert_eq!(engine(body), [line], "{body}");
+        }
+    }
+
+    #[test]
+    fn unchanged_fonts_and_a_process_of_its_own_pass() {
+        for body in [
+            "if !super::in_own_process(\"t\") {\nreturn;\n}\npacks::set_backend(Some(fake));\ns.execute(\"text.rescanFonts\", &json!({})).unwrap();",
+            "assert!(s.execute(\"text.useDocumentFonts\", &json!({})).is_err_and(|e| e.to_string().contains(\"no Fonts folder\")));",
+            "s.execute(\"text.useDocumentFonts\", &json!({})).unwrap_err();",
+            "s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": false})).unwrap();",
+            "s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": null})).unwrap();",
+            "s.execute(\"document.open\", &json!({\"path\": path, \"loadDocumentFonts\": \"yes\"})).unwrap_err();",
+            "s.execute(\"prefs.set\", &json!({\"key\": \"loadDocumentFonts\", \"value\": false})).unwrap();",
+            "s.execute(\"prefs.set\", &json!({\"value\": false, \"key\": \"loadDocumentFonts\"})).unwrap();",
+            "set_pref(&mut s, \"loadDocumentFonts\", json!(false));",
+            "let opts = LoadOptions { load_document_fonts: false, ..Default::default() };",
+            "load_with(\"a.svg\", &bytes, &LoadOptions { native: true, load_document_fonts: false }).unwrap();",
+            "assert!(matches!(opts, LoadOptions { load_document_fonts: true, .. }));",
+            "let kept = Kept { load_document_fonts: true };",
+            "let shown = PreviewLoadOptions { load_document_fonts: true };",
+            "s.execute(\"prefs.get\", &json!({\"key\": \"fontsFolder\"})).unwrap();",
+            "assert_eq!(steps(&s), [json!({\"command\": \"text.rescanFonts\"})]);",
+            "s.execute(\"command.describe\", &json!({\"id\": \"text.rescanFonts\"})).unwrap();",
+            "s.execute(\"actionStudio.setParams\", &json!({\"command\": \"text.rescanFonts\"})).unwrap();",
+            "s.execute(\"actionStudio.setParams\", &json!({\"loadDocumentFonts\": true})).unwrap();",
+            // A batch step that stores the parameters of an open, or a command, runs neither.
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"params\": {\"loadDocumentFonts\": true}}},
+{\"command\": \"document.open\", \"params\": {\"path\": path}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"params\": {\"command\": \"text.rescanFonts\"}}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"nested\": {\"command\": \"text.rescanFonts\"}}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"commands\": [{\"command\": \"text.rescanFonts\"}]}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": json!({\"commands\": [
+{\"command\": \"document.open\", \"params\": {\"path\": path, \"loadDocumentFonts\": true}},
+{\"command\": \"prefs.set\", \"params\": {\"key\": \"fontsFolder\", \"value\": dir}}
+]})}
+]})).unwrap();",
+            "assert!(db.installed_fonts_changed());",
+            "s.prefs.load_document_fonts = false;\nassert!(!s.prefs.load_document_fonts);\nlet on = s.prefs.load_document_fonts == true;",
+            "let _serial = serial();\nset_hyphenation_exceptions(\"a-b\");",
+        ] {
+            assert!(engine(body).is_empty(), "{body}");
+        }
+        let rescan = "#[test]\nfn t() {\ns.execute(\"text.rescanFonts\", &json!({})).unwrap();\n}\n";
+        assert_eq!(found("crates/engine/src/tests.rs", rescan), [(3, "t".to_owned())]);
+        assert_eq!(found("crates/ui-egui/src/tests.rs", rescan), [], "each test of the app has a process of its own");
+        assert_eq!(found("crates/engine/tests/it/fonts.rs", rescan), [], "an integration test");
+    }
+
     #[test]
     fn a_reason_allows_the_change_and_a_bare_hit_fails_the_run() {
         let src = format!("fn other() {{}}\n#[test]\nfn t() {{\n{CLEAR}set(1);\n}}\n");
@@ -587,5 +911,15 @@ mod tests {
         assert!(failed.contains("shared-state") && failed.contains("in_own_process"), "{failed}");
         let allowed = src.replace("vectorcraft_text::set", "// test-lint: allow shared-state no other test reads it\nvectorcraft_text::set");
         assert_eq!(found("crates/x/src/tests.rs", &allowed), []);
+    }
+
+    #[test]
+    fn an_allowed_change_leaves_the_next_change_reported() {
+        let changes = "set_hyphenation_exceptions(\"a-b\");\nset_hyphenation_exceptions(\"c-d\");";
+        let allow = "// test-lint: allow shared-state the first change is safe";
+        assert_eq!(unit(changes), [3]);
+        assert_eq!(unit(&format!("{allow}\n{changes}")), [5]);
+        assert_eq!(engine(&format!("{allow}\nfonts_changed();\npacks_changed();")), [5]);
+        assert_eq!(engine(&format!("{allow}\nfonts_changed();\n{changes}")), [5]);
     }
 }

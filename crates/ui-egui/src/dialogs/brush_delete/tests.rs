@@ -4,11 +4,9 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::VectorcraftApp;
 
-/// An app with a window context for the dialog host and no document.
-pub(in crate::dialogs) fn app() -> VectorcraftApp {
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-}
+include!("../../tests/support/dialogs/brush_delete/tests.rs");
 
 /// Writes a native file for the test to revert to.
 pub(in crate::dialogs) fn save_for_revert(app: &mut VectorcraftApp, tag: &str) -> std::path::PathBuf {
@@ -17,6 +15,11 @@ pub(in crate::dialogs) fn save_for_revert(app: &mut VectorcraftApp, tag: &str) -
     app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
     app.run("file.saveAs", json!({"path": file.to_string_lossy()})).unwrap();
     file
+}
+
+/// The module's `pump`, on the interface's own app.
+fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    super::pump(app, ctx);
 }
 
 /// Answers the open question `D` the way its button does (`Some(choice)`: the button of that choice,
@@ -93,6 +96,24 @@ fn remove_strokes_runs_the_delete_and_cancel_changes_nothing() {
         assert_eq!(stroke.brush.as_deref(), choice.is_none().then_some(name));
         assert_eq!(stroke.width, width, "the stroke keeps its width");
     }
+}
+
+/// Expand Strokes puts the brush's art in place of the stroke and deletes the brush in one undo step.
+#[test]
+fn expand_strokes_keeps_the_brush_art_and_deletes_the_brush() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let path = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    let name = "10 pt. Oval";
+    app.run("brush.apply", json!({"name": name})).unwrap();
+    let before = app.session.active().unwrap().history.undo.len();
+    ask(&mut app, json!({"name": name}), true);
+    answer::<BrushDeleteQuestion>(&mut app, Some("alternate"), pump);
+    assert_eq!(open_question(&app), None);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before + 1);
+    let art = app.session.active().unwrap().doc.node(path).expect("the art keeps the path's id").children().map_or(0, |c| c.len());
+    assert!(art > 0, "the path became a group of the brush's art");
+    assert!(app.run("brush.get", json!({"name": name})).is_err(), "the brush is gone");
 }
 
 #[test]

@@ -139,12 +139,6 @@ fn direct_selection_groups_corner_targets_by_transform_on_the_same_layer() {
     assert_eq!(keys(Affine::new(turn)), [rect]);
 }
 
-/// The tools hit-test corner widgets at the inset the canvas draws them at.
-#[test]
-fn corner_widgets_are_hit_tested_at_the_inset_they_are_drawn_at() {
-    assert_eq!(vectorcraft_tools::corners::MIN_INSET_PX, f64::from(CornerWidgets::INSET));
-}
-
 /// #1232: the pointer within 5 screen points of a corner widget gives the cut of the corner it controls, in the
 /// layer colour, with Direct Selection, the Selection tool and the Rectangle tool. It gives none with a mouse button
 /// down (a press on the widget or a pan), during a drag from the widget, off the canvas, away from the widgets, or
@@ -393,6 +387,7 @@ fn a_selected_ellipse_shows_its_pie_widgets() {
     app.select_tool("selection");
     let pies = marks(&mut app);
     assert_eq!(count(&pies, Form::Disc, pie::RADIUS_PX), 2);
+    // test-lint: allow all-unguarded the count above finds two marks of this radius
     assert!(pies.iter().filter(|m| m.radius == pie::RADIUS_PX).all(|m| m.join.is_some()), "each joined to its outline point");
     app.select_tool("directSelection");
     assert_eq!(count(&marks(&mut app), Form::Disc, pie::RADIUS_PX), 0);

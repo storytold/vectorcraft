@@ -311,7 +311,7 @@ fn source<'a>(
         let doc = fileio::export_source(st, &params).map_err(|e| e.to_string())?;
         return Ok((doc, params));
     }
-    let (doc, _) = fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?;
+    let (doc, _) = fileio::selection_doc(st, "document.exportSelection", "hpgl").map_err(|e| e.to_string())?;
     Ok((std::borrow::Cow::Owned(doc), params))
 }
 

@@ -363,6 +363,27 @@ fn crosshatch_hatches_along_both_diagonals() {
     assert!(a < b && b < c, "{a}, {b}, {c}");
 }
 
+/// A Transform effect after Crosshatch turns the hatching with the art: an eighth of a turn lays it
+/// along the rows and columns. One before Crosshatch leaves it on the diagonals.
+#[test]
+fn a_transform_after_crosshatch_turns_both_directions() {
+    let (w, h) = (96, 64);
+    let src = image(w, h, |x, y| gray(90 + speckle(x, y)));
+    let paint = Effect { id: "brushStrokes.crosshatch".into(), params: json!({}), visible: true };
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true };
+    let through = |effects: &[Effect]| {
+        let list = raster_effects(effects);
+        let Some(RasterFx::Pixel(fx)) = list.first() else { panic!("{list:?}") };
+        let mut out = src.as_flattened().to_vec();
+        fx.apply(&mut out, w, h, &space(w, h));
+        out.as_chunks::<4>().0.to_vec()
+    };
+    let turned = through(&[paint.clone(), turn.clone()]);
+    let [rows, columns, across] = [(1, 0), (0, 1), (2, 2)].map(|d| change(&turned, w, 16..80, d));
+    assert!(6 * rows.max(columns) < 5 * across, "{rows} and {columns} along the strokes, {across} across them");
+    assert_eq!(through(&[turn, paint.clone()]), through(&[paint]), "the Transform effect first");
+}
+
 /// Dark lines on the dark side of an edge, a light gap beside it and a second dark line beyond.
 #[test]
 fn ink_outlines_draw_a_double_line_along_an_edge() {

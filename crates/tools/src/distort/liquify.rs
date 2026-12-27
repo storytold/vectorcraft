@@ -20,8 +20,7 @@ use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
-use super::ellipse_path;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiquifyKind {
@@ -338,6 +337,7 @@ impl Dabber {
             return;
         }
         let mut s = self.spacing - self.carry;
+        #[allow(clippy::while_float, reason = "each pass adds a dab, up to `MAX_DABS` of them")]
         while s <= len {
             if self.dabs.len() >= MAX_DABS {
                 return;
@@ -843,6 +843,8 @@ pub struct LiquifyTool {
     hover: Option<Point>,
     /// Time held still since the last sample or repeat (seconds).
     held: f64,
+    /// The pen's pressure now, which the repeats of a held sample take.
+    pressure: f64,
     /// How many samples the last preview of the stroke had.
     previewed: usize,
 }
@@ -850,7 +852,24 @@ pub struct LiquifyTool {
 impl LiquifyTool {
     pub fn new(id: &str) -> Self {
         let kind = LiquifyKind::parse(id).unwrap_or(LiquifyKind::Warp);
-        Self { params: LiquifyParams::new(kind), show_brush: true, points: vec![], active: false, sizing: None, hover: None, held: 0.0, previewed: 0 }
+        Self {
+            params: LiquifyParams::new(kind),
+            show_brush: true,
+            points: vec![],
+            active: false,
+            sizing: None,
+            hover: None,
+            held: 0.0,
+            pressure: 1.0,
+            previewed: 0,
+        }
+    }
+
+    /// The outline of the brush: its width and height, turned by its angle.
+    fn ring(&self) -> TipRing {
+        let (rx, ry) = (self.params.width.max(0.02) / 2.0, self.params.height.max(0.02) / 2.0);
+        let radius = rx.max(ry);
+        TipRing { radius, map: Affine::rotate(self.params.angle.to_radians()) * Affine::scale_non_uniform(rx / radius, ry / radius) }
     }
 
     /// The command + params for the stroke so far (with each sample's pressure while Use Pressure
@@ -907,6 +926,10 @@ impl Tool for LiquifyTool {
     fn id(&self) -> &'static str {
         self.params.kind.id()
     }
+    /// With Use Pressure Pen.
+    fn reads_pen(&self) -> bool {
+        self.params.use_pressure
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         self.hover = Some(p);
@@ -917,7 +940,9 @@ impl Tool for LiquifyTool {
                 vec![]
             }
             PointerKind::Down => {
+                self.sizing = None;
                 self.points = vec![sample];
+                self.pressure = sample.1;
                 self.active = true;
                 self.held = 0.0;
                 self.previewed = self.points.len();
@@ -930,6 +955,7 @@ impl Tool for LiquifyTool {
                     self.hover = Some(s.start);
                     return vec![];
                 }
+                self.pressure = sample.1;
                 if !self.active
                     || self.points.last().is_some_and(|(l, _)| l.distance(p) < cx.tol(2.0))
                     || self.points.len() >= crate::MAX_STROKE_SAMPLES
@@ -955,14 +981,13 @@ impl Tool for LiquifyTool {
             _ => vec![],
         }
     }
+    /// The brush while Alt sizes it: its center stays where the button went down.
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
-        let Some(c) = self.hover.filter(|_| self.show_brush || self.sizing.is_some()) else { return vec![] };
-        vec![Overlay::Path {
-            path: ellipse_path(c, self.params.width / 2.0, self.params.height / 2.0, self.params.angle),
-            color: [0x80, 0x80, 0x80],
-            width: 1.0,
-            dashed: false,
-        }]
+        self.sizing.map_or_else(Vec::new, |s| self.ring().overlays(s.start))
+    }
+    /// Show Brush Size: the brush round the pointer.
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        (self.show_brush && self.hover.is_some() && self.sizing.is_none()).then(|| self.ring())
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
         Cursor::Crosshair
@@ -1044,7 +1069,7 @@ impl Tool for LiquifyTool {
         self.points.clear();
         out
     }
-    /// Held still: every [`HOLD_EVERY`] the last sample repeats (one more dab there).
+    /// Held still: every [`HOLD_EVERY`] the last sample repeats (one more dab there) at the pen's pressure now.
     fn tick(&mut self, cx: &ToolContext, dt: f64) -> Vec<Action> {
         if !self.wants_ticks() || !dt.is_finite() || dt <= 0.0 {
             return vec![];
@@ -1057,17 +1082,18 @@ impl Tool for LiquifyTool {
             n += 1;
         }
         self.held = self.held.clamp(0.0, HOLD_EVERY);
-        let Some(&last) = self.points.last().filter(|_| n > 0) else { return vec![] };
+        let Some(&(at, _)) = self.points.last().filter(|_| n > 0) else { return vec![] };
         let room = crate::MAX_STROKE_SAMPLES.saturating_sub(self.points.len());
         // A full stroke takes no sample: the preview it already has stands.
         if room == 0 {
             return vec![];
         }
-        self.points.extend(std::iter::repeat_n(last, (n as usize).min(room)));
+        self.points.extend(std::iter::repeat_n((at, self.pressure), (n as usize).min(room)));
         self.preview(cx)
     }
+    /// Not while an Alt-drag sizes the brush, also when it began during a stroke.
     fn wants_ticks(&self) -> bool {
-        self.active && self.params.kind.holds()
+        self.active && self.sizing.is_none() && self.params.kind.holds()
     }
 }
 
@@ -1278,6 +1304,48 @@ mod tests {
     }
 
     #[test]
+    fn a_liquify_tool_reads_the_pen_with_use_pressure_pen() {
+        let mut t = LiquifyTool::new("pucker");
+        assert!(!t.reads_pen());
+        t.set_option("usePressure", &json!(true));
+        assert!(t.reads_pen());
+    }
+
+    /// Show Brush Size gives the pointer the brush at its size and angle, and the canvas draws none beside it. While Alt
+    /// sizes the brush its center stays at the press, so the canvas draws it there and the pointer has none.
+    #[test]
+    fn the_pointer_has_the_liquify_brush_except_while_alt_sizes_it() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        use craft_geom::Shape;
+        let (d, _) = doc_with_rect();
+        let s = vectorcraft_doc::Selection::default();
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let ev = |kind, x, y| PointerEvent::new(kind, x, y);
+        let alt = Mods { alt: true, ..Default::default() };
+        let mut t = LiquifyTool::new("warp");
+        for (k, v) in [("width", 80.0), ("height", 20.0), ("angle", 90.0)] {
+            t.set_option(k, &json!(v));
+        }
+        assert_eq!(t.pointer_ring(&c), None, "nothing before the pointer comes");
+        t.pointer(&c, &ev(PointerKind::Move, 100.0, 50.0));
+        let ring = t.pointer_ring(&c).expect("the brush is at the pointer");
+        let b = ring.path(Point::ORIGIN).bounding_box();
+        assert!((b.width() - 20.0).abs() < 0.1 && (b.height() - 80.0).abs() < 0.1, "turned upright: {b:?}");
+        assert_eq!(t.overlays(&c), vec![]);
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 50.0).with_mods(alt));
+        t.pointer(&c, &ev(PointerKind::Drag, 110.0, 50.0).with_mods(alt));
+        assert_eq!(t.pointer_ring(&c), None, "Alt sizes the brush");
+        let o = t.overlays(&c);
+        let Some(Overlay::Path { path, .. }) = o.last() else { panic!("{o:?}") };
+        assert!(path.bounding_box().center().distance(Point::new(100.0, 50.0)) < 1e-6, "at the press: {o:?}");
+        t.pointer(&c, &ev(PointerKind::Up, 110.0, 50.0).with_mods(alt));
+        assert!(t.pointer_ring(&c).is_some() && t.overlays(&c).is_empty(), "back at the pointer");
+        t.set_option("showBrush", &json!(false));
+        assert_eq!(t.pointer_ring(&c), None, "Show Brush Size off");
+    }
+
+    #[test]
     fn escape_cancels_a_stroke_or_a_brush_size_drag() {
         use crate::testutil::{cx, doc_with_rect, paint};
         let (d, id) = doc_with_rect();
@@ -1311,6 +1379,32 @@ mod tests {
             t.pointer(&c, &ev(PointerKind::Drag, 200.0, 200.0, alt));
             assert!(t.pointer(&c, &ev(PointerKind::Up, 200.0, 200.0, alt)).is_empty(), "{tool}");
             assert_eq!((t.params.width, t.params.height), size, "{tool}");
+        }
+    }
+
+    /// An Alt-press during a stroke, as another source of input can send one, sizes the brush: the stroke takes no time
+    /// held until the sizing ends.
+    #[test]
+    fn a_stroke_takes_no_held_time_while_alt_sizes_the_brush() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        let (d, id) = doc_with_rect();
+        let s = vectorcraft_doc::Selection { objects: vec![id], ..Default::default() };
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let alt = Mods { alt: true, ..Default::default() };
+        for tool in ["twirl", "pucker", "bloat"] {
+            let mut t = LiquifyTool::new(tool);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 190.0, 150.0));
+            assert!(t.wants_ticks(), "{tool}: a stroke");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(alt));
+            assert!(!t.wants_ticks() && t.tick(&c, 1.0).is_empty(), "{tool}: Alt sizes the brush");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 150.0).with_mods(alt));
+            assert!(t.busy() && t.wants_ticks(), "{tool}: the stroke goes on");
+            // A press without Alt begins a stroke, also when the sizing had no release.
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(alt));
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 190.0, 150.0));
+            assert!(t.wants_ticks(), "{tool}: a stroke after a sizing with no release");
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 190.0, 150.0)), vec![Action::Commit], "{tool}: its release ends it");
         }
     }
 }

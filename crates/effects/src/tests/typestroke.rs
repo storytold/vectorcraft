@@ -4,7 +4,7 @@
 
 use craft_geom::{Affine, FillRule, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Dash, LineJoin, Node, NodeId, StrokeAlign};
+use vectorcraft_doc::{Appearance, CharStyle, Dash, LineCap, LineJoin, Node, NodeId, StrokeAlign};
 
 use crate::*;
 
@@ -88,6 +88,134 @@ fn shears_and_flattening_transforms_fill_the_stroke() {
             assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) && b.height().abs() < 1e-9, "{xf:?}: {b:?}");
         }
     }
+}
+
+/// A square 10 pt wide on the page before a 3 x 1 stretch, set `scale` times smaller in text space
+/// and enlarged by the type's transform, with a stroke of `width` pt and dashes and gaps of `dash`
+/// pt at the enlarged size.
+fn tiny_type_stroke(scale: f64, width: f64, dash: Option<f64>, align: StrokeAlign) -> Option<Node> {
+    let bounds = Rect::new(0.0, 0.0, 10.0 / scale, 10.0 / scale);
+    let mut piece = Node::path(NodeId(7), shapes::rectangle(bounds), Appearance::default());
+    let dash = dash.map(|d| Dash { pattern: vec![d / scale; 2], ..Default::default() });
+    let style = CharStyle { stroke_dash: dash, stroke_align: align, ..style(width / scale) };
+    paint_type_piece(&mut piece, &style, bounds, Affine::scale_non_uniform(3.0, 1.0) * Affine::scale(scale))
+}
+
+#[test]
+fn tiny_type_enlarged_unevenly_keeps_its_thin_stroke() {
+    // 0.004 pt across in text space, 4 pt across the level sides on the page.
+    let stroke = tiny_type_stroke(1000.0, 4.0, None, StrokeAlign::Center).expect("a filled stroke");
+    let b = stroke.geometric_bounds().unwrap();
+    assert!(near(b, Rect::new(-6.0, -2.0, 36.0, 12.0)), "{b:?}");
+    let ring = 180.0 + 4.0 * std::f64::consts::PI - 36.0;
+    assert!((area(&stroke) - 3.0 * ring).abs() < 0.5, "{}", area(&stroke));
+    // Alignment keeps the stroke on its side of the path at that size too.
+    let inside = tiny_type_stroke(1000.0, 4.0, None, StrokeAlign::Inside).expect("a filled stroke");
+    assert!(near(inside.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 30.0, 10.0)), "{:?}", inside.geometric_bounds());
+    assert!((area(&inside) - 3.0 * (100.0 - 4.0)).abs() < 0.5, "{}", area(&inside));
+}
+
+#[test]
+fn tiny_type_enlarged_unevenly_keeps_its_dashes() {
+    let dashed = |scale| tiny_type_stroke(scale, 1.0, Some(2.0), StrokeAlign::Center).expect("dashes");
+    // 0.002 pt dashes in text space are the dashes of the same type set at its size on the page.
+    let (tiny, ordinary) = (dashed(1000.0), dashed(1.0));
+    let count = |n: &Node| n.path_data().unwrap().subpaths.len();
+    assert!(count(&tiny) > 1, "the stroke is cut into dashes");
+    assert_eq!(count(&tiny), count(&ordinary));
+    assert!((area(&tiny) - area(&ordinary)).abs() < 0.5, "{} and {}", area(&tiny), area(&ordinary));
+    // Dashes too fine for text space are a solid ring, as on the canvas.
+    let solid = tiny_type_stroke(1000.0, 4.0, Some(0.0005), StrokeAlign::Center).expect("a solid stroke");
+    let ring = 180.0 + 4.0 * std::f64::consts::PI - 36.0;
+    assert!((area(&solid) - 3.0 * ring).abs() < 0.5, "{}", area(&solid));
+}
+
+#[test]
+fn a_shear_that_enlarges_tiny_type_keeps_its_stroke() {
+    let bounds = Rect::new(0.0, 0.0, 0.01, 0.01);
+    let mut piece = Node::path(NodeId(7), shapes::rectangle(bounds), Appearance::default());
+    let xf = Affine::skew(0.5, 0.0) * Affine::scale(1000.0);
+    let stroke = paint_type_piece(&mut piece, &style(0.004), bounds, xf).expect("a filled stroke");
+    // A shear keeps the area.
+    let ring = 180.0 + 4.0 * std::f64::consts::PI - 36.0;
+    assert!((area(&stroke) - ring).abs() < 0.5, "{}", area(&stroke));
+}
+
+#[test]
+fn a_huge_stretch_still_outlines_the_stroke() {
+    // The dashes of the circle are cut at arc lengths along its curves.
+    let circle = Node::path(NodeId(7), shapes::ellipse(BOX), Appearance::default());
+    let dash = Dash { pattern: vec![3.0, 1.0], ..Default::default() };
+    for (mut piece, style) in [(square(), style(4.0)), (circle, CharStyle { stroke_dash: Some(dash), ..style(4.0) })] {
+        let stroke = paint_type_piece(&mut piece, &style, BOX, Affine::scale_non_uniform(1e70, 1.0)).expect("a filled stroke");
+        let b = stroke.geometric_bounds().unwrap();
+        assert!(b.y0 >= -2.05 && b.y0 < -1.0 && b.y1 <= 12.05 && b.y1 > 11.0, "{b:?}");
+    }
+}
+
+/// With Trim Inner Stroke Lobes on Tight Curves, the canvas decides the lobes of character strokes
+/// in text space, where a lobe of tiny type is too short to trim.
+#[test]
+fn enlarged_tiny_type_keeps_the_lobes_the_canvas_keeps() {
+    use kurbo::Shape;
+    // A three-quarter arc of radius 30 under a 150 pt stroke, 3 times as wide on the page: the lobe
+    // past its center shows in the quarter between the caps.
+    let mut arc = craft_geom::BezPath::new();
+    arc.move_to((30.0, 0.0));
+    kurbo::Arc::new((0.0, 0.0), (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let paints_lobe = |scale: f64, trim: bool| {
+        let small = Affine::scale(scale.recip()) * &arc;
+        let mut piece = Node::path(NodeId(7), craft_geom::PathData::from_bezpath(&small), Appearance::default());
+        let st = CharStyle { stroke_cap: LineCap::Butt, ..style(150.0 / scale) };
+        let stretch = Affine::scale_non_uniform(3.0, 1.0);
+        let filled = stroke::with_trim_inner_lobes(trim, || paint_type_piece(&mut piece, &st, BOX, stretch * Affine::scale(scale)));
+        filled.expect("a filled stroke").path_data().unwrap().to_bezpath().winding(stretch * kurbo::Point::new(14.0, -14.0)) != 0
+    };
+    assert!(paints_lobe(1.0, false), "strokes keep their lobes with trimming off");
+    assert!(!paints_lobe(1.0, true), "type at its size loses the lobe");
+    assert!(paints_lobe(200_000.0, true), "tiny type keeps it");
+}
+
+/// Each turn of a run is decided on its own: one that is trimmed does not trim the others.
+#[test]
+fn enlarged_tiny_type_trims_only_the_turns_the_canvas_trims() {
+    use kurbo::Shape;
+    // Three-quarter arcs around the origin and (0.2, 0) under a 0.04 pt stroke. Along each quarter
+    // turn, a curve of its own, their inner sides run backward by 0.022 and 0.003 pt: past the
+    // cutoff of 0.01 pt, and not past it.
+    let mut run = craft_geom::BezPath::new();
+    for (x, r) in [(0.0, 0.006), (0.2, 0.018)] {
+        run.move_to((x + r, 0.0));
+        kurbo::Arc::new((x, 0.0), (r, r), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(1e-5, |a, b, c| run.curve_to(a, b, c));
+    }
+    let st = CharStyle { stroke_cap: LineCap::Butt, ..style(0.04) };
+    let xf = Affine::scale_non_uniform(3000.0, 1000.0);
+    let outlined = |trim: bool| {
+        let mut piece = Node::path(NodeId(7), craft_geom::PathData::from_bezpath(&run), Appearance::default());
+        let filled = stroke::with_trim_inner_lobes(trim, || paint_type_piece(&mut piece, &st, BOX, xf));
+        filled.expect("a filled stroke").path_data().unwrap().to_bezpath()
+    };
+    // The lobes past the arcs' centers show in the quarters between their caps.
+    let (tight, wide) = (xf * kurbo::Point::new(0.004, -0.004), xf * kurbo::Point::new(0.2006, -0.0006));
+    let (swept, trimmed) = (outlined(false), outlined(true));
+    assert!(swept.winding(tight) != 0 && swept.winding(wide) != 0, "with trimming off both lobes are painted");
+    assert_eq!(trimmed.winding(tight), 0, "the lobe of the tight arc is trimmed");
+    assert_ne!(trimmed.winding(wide), 0, "that of the wide arc stays");
+}
+
+/// A thin stroke of tiny type that is too complex to outline at the size it is shown at is an error
+/// where outlines must be complete. It does not vanish as a sliver of its own size.
+#[test]
+fn an_enlarged_stroke_past_the_outline_budget_is_reported() {
+    // Every edge of the repeated triangle meets the others, so the alignment clip is past the budget.
+    let corners = [(0.0, 0.0), (0.1, 0.0), (0.0, 0.1)].map(craft_geom::Point::from);
+    let triangle = craft_geom::SubPath::polyline(&corners.repeat(1024), true);
+    let mut piece = Node::path(NodeId(7), craft_geom::PathData::single(triangle), Appearance::default());
+    // One dash on the first edge.
+    let dash = Dash { pattern: vec![0.02, 1000.0], ..Default::default() };
+    let st = CharStyle { stroke_dash: Some(dash), stroke_align: StrokeAlign::Inside, stroke_cap: LineCap::Butt, ..style(0.004) };
+    let xf = Affine::scale_non_uniform(1000.0, 500.0);
+    assert!(try_live_outlines(|| paint_type_piece(&mut piece, &st, BOX, xf)).is_err());
 }
 
 #[test]
