@@ -1307,6 +1307,7 @@ impl<'a> Reader<'a> {
         sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
+        sub.live_paint.work = std::mem::take(&mut self.live_paint.work);
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
@@ -1349,6 +1350,7 @@ impl<'a> Reader<'a> {
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
+        self.live_paint.work = std::mem::take(&mut sub.live_paint.work);
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;

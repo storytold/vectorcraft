@@ -47,20 +47,22 @@ const MAX_WORK: usize = 40_000_000;
 pub(super) struct LivePaints {
     /// The one whose source paths were read last, waiting for its drawn art and its `XP`.
     pub(super) pending: Option<PendingLivePaint>,
-    work: Work,
+    /// Matching work spent across the file and its definitions.
+    pub(super) work: Work,
 }
 
+/// Source paths waiting for their drawn art and the group's `XP`.
 #[derive(Debug)]
 pub(super) struct PendingLivePaint {
     /// The group holding the source paths.
     source: NodeId,
-    /// `None` when Gap Detection is on with a size that isn't read.
+    /// `None` when the gap settings can't be read.
     gaps: Option<GapOptions>,
 }
 
 /// The segments and bounds looked at so far ([`MAX_WORK`]).
 #[derive(Debug, Default)]
-struct Work(usize);
+pub(super) struct Work(usize);
 
 impl Work {
     /// Count `n` more; `None` past the limit.
@@ -70,27 +72,34 @@ impl Work {
     }
 }
 
-/// The Gap Options of the source group's dictionary `o`, whose art is drawn `scale` times as large
-/// in the document. A size that isn't read counts only with Gap Detection on, and is then `None`.
+/// Read the source group's Gap Options at the document scale, defaulting omitted entries.
 fn gap_options(o: &Obj, scale: f64) -> Option<GapOptions> {
-    let detect = o.nums(DETECT).first().is_some_and(|v| *v != 0.0);
-    let size = o.get(LENGTH).and_then(|vals| gap_size(vals, scale));
-    if detect && size.is_none() {
-        return None;
+    let mut options = GapOptions::default();
+    if let Some(vals) = o.get(DETECT) {
+        options.detect = vals.iter().find_map(V::num).filter(|v| v.is_finite())? != 0.0;
     }
-    Some(GapOptions { detect, size: size.unwrap_or_default(), ..GapOptions::default() })
+    if let Some(vals) = o.get(LENGTH) {
+        options.size = gap_size(vals, scale, options.detect)?;
+    }
+    Some(options)
 }
 
-/// The gap size of the values `vals` of [`LENGTH`].
-fn gap_size(vals: &[V], scale: f64) -> Option<GapSize> {
+/// Decode the gap length, using the default for an out-of-range size with detection off.
+fn gap_size(vals: &[V], scale: f64, detect: bool) -> Option<GapSize> {
     let bits = vals.iter().find_map(|v| match v {
         V::Name(n) => n.parse::<u32>().ok(),
         V::Num(n) => (n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n)).then_some(*n as u32),
         _ => None,
     })?;
-    let points = (f64::from(f32::from_bits(bits)) / UNITS * scale * 1000.0).round() / 1000.0;
-    let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| size.points() == points);
-    preset.or_else(|| (points > 0.0 && points <= GapSize::MAX).then_some(GapSize::Custom(points)))
+    let points = f64::from(f32::from_bits(bits)) / UNITS * scale;
+    if !points.is_finite() || points < 0.0 {
+        return None;
+    }
+    if points == 0.0 || points > GapSize::MAX {
+        return (!detect).then_some(GapSize::default());
+    }
+    let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
+    Some(preset.unwrap_or(GapSize::Custom(points)))
 }
 
 /// A drawn path with a fill or a stroke that shows.
@@ -194,17 +203,26 @@ fn source_paths<'a>(n: &'a Node, out: &mut Vec<&'a Node>) -> Option<()> {
             }
             Some(())
         }
-        NodeKind::Group { children, clip: false } if n.visible => children.iter().try_for_each(|c| source_paths(c, out)),
+        NodeKind::Group { children, clip: false } => {
+            if n.visible {
+                children.iter().try_for_each(|c| source_paths(c, out))?;
+            }
+            Some(())
+        }
         _ => None,
     }
 }
 
-/// The area that `d` fills.
-fn drawn_area(d: &Drawn) -> f64 {
-    match d.path.subpaths.as_slice() {
-        [only] if only.closed => kurbo::Shape::area(&d.outline).abs(),
-        _ => po::area(&d.path, d.rule),
+/// Does `d` fill the covered area within the tolerance?
+fn drawn_area(d: &Drawn, covered: f64, tolerance: f64) -> bool {
+    let matches = |area: f64| (area - covered).abs() <= tolerance;
+    if let [only] = d.path.subpaths.as_slice()
+        && only.closed
+        && matches(kurbo::Shape::area(&d.outline).abs())
+    {
+        return true;
     }
+    po::try_area(&d.path, d.rule).is_ok_and(matches)
 }
 
 /// The area of a face: its outer contour, which comes first, without its holes.
@@ -281,11 +299,12 @@ impl Matching<'_> {
     fn stroke_along(&self, points: &[Point], work: &mut Work) -> Option<Option<usize>> {
         work.spend(self.strokes.len())?;
         for (i, d) in self.strokes.iter().enumerate().rev() {
+            work.spend(points.len())?;
             let bounds = d.bounds.inflate(self.near, self.near);
             if points.is_empty() || !points.iter().all(|p| bounds.contains(*p)) {
                 continue;
             }
-            work.spend(d.segments * points.len())?;
+            work.spend(d.segments.saturating_mul(points.len()))?;
             if points.iter().all(|p| d.path.nearest(*p).is_some_and(|n| n.4 <= self.near)) {
                 return Some(Some(i));
             }
@@ -314,7 +333,7 @@ impl Matching<'_> {
         for (d, under) in self.fills.iter().zip(&under) {
             let faces: Vec<&PathData> = under.iter().filter_map(|&f| found.get(f)).map(|(_, path)| path).collect();
             let covered: f64 = faces.iter().map(|f| face_area(f)).sum();
-            if (drawn_area(d) - covered).abs() > d.path.length() * self.near || !self.outlined_by(&d.path, &faces, work)? {
+            if !drawn_area(d, covered, d.path.length() * self.near) || !self.outlined_by(&d.path, &faces, work)? {
                 return None;
             }
         }
@@ -339,7 +358,7 @@ impl Matching<'_> {
         let mut along: Vec<Vec<usize>> = vec![vec![]; self.strokes.len()];
         let mut found: Vec<Found> = vec![];
         for s in shapes {
-            let points: Vec<Point> = s.path.subpaths.iter().flat_map(points_on).collect();
+            let points: Vec<Point> = s.path.subpaths.iter().flat_map(|sp| points_on(sp).chain(sp.anchors.iter().map(|a| a.p))).collect();
             let at = self.stroke_along(&points, work)?;
             if let Some(a) = at.and_then(|i| along.get_mut(i)) {
                 a.push(found.len());
@@ -553,7 +572,7 @@ impl Reader<'_> {
         let scale = self.space_scale();
         let doc = &mut self.doc;
         let parts = faces_and_edges(&source, drawn.as_ref(), &gaps, scale, &mut self.live_paint.work, &mut || doc.alloc_id())?;
-        let nodes = self.nodes.saturating_add(parts.len());
+        let nodes = self.nodes.saturating_add(parts.len() + usize::from(drawn.is_none()));
         if nodes > MAX_NODES {
             return None;
         }
@@ -671,13 +690,72 @@ mod tests {
 
     #[test]
     fn a_live_paint_group_without_paint_opens_live() {
-        let art = source(&squares(), &gaps(false, 3.0)) + &format!("({PLUGIN}) 1 0 0 XP\n");
+        let art = source(&squares(), &gaps(false, 0.0)) + &format!("({PLUGIN}) 1 0 0 XP\n");
         let (art, warnings) = read(&art);
         let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
         assert_eq!((group.name.as_deref(), group.visible, group.gap_options()), (Some(LIVE_PAINT_NAME), true, GapOptions::default()));
         let (faces, edges) = (parts(group, FACE_NAME), parts(group, EDGE_NAME));
         assert_eq!((faces.len(), edges.len()), (3, 4));
         assert!(faces.iter().chain(&edges).all(|n| !n.appearance.items.iter().any(row_draws)));
+    }
+
+    #[test]
+    fn gap_detection_closes_an_open_contour() {
+        let contour = [line(&[(20.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0), (20.0, 22.0)])];
+        for (detect, faces) in [(false, 0), (true, 1)] {
+            let (art, warnings) = read(&(source(&contour, &gaps(detect, 3.0)) + &format!("({PLUGIN}) 1 0 0 XP\n")));
+            let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+            assert!(group.extras().live_paint_gaps.is_some(), "{warnings:?}");
+            assert_eq!(parts(group, FACE_NAME).len(), faces);
+        }
+    }
+
+    #[test]
+    fn a_clipping_group_among_the_sources_keeps_the_drawn_art() {
+        let clip = ai::rect(10.0, 10.0, 90.0, 90.0);
+        let clipped = format!("0 Ae\nq\n{clip}W\nn\n{}S\nQ\n", squares()[0]).replace('\n', "\n%_");
+        let sources = source(&squares(), "").replacen("%_U\n", &format!("%_{clipped}U\n"), 1);
+        let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        stays_drawn(&(sources + &drawn(&face, "")));
+    }
+
+    #[test]
+    fn a_source_group_without_its_plugin_end_stays_hidden() {
+        let orphan = source(&squares(), "");
+        let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        let valid = source(&squares(), "") + &drawn(&face, "");
+        for (body, orphan_first) in [(orphan.clone() + &valid, true), (valid + &orphan, false)] {
+            let (art, warnings) = read(&body);
+            let [first, last] = art.as_slice() else { panic!("two objects: {art:#?} {warnings:?}") };
+            let (orphan, live) = if orphan_first { (first, last) } else { (last, first) };
+            assert!(!orphan.visible && orphan.extras().live_paint_gaps.is_none());
+            assert!(live.visible && live.extras().live_paint_gaps.is_some());
+            assert_eq!(warnings.iter().filter(|w| *w == DRAWN).count(), 1, "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_source_subgroup_does_not_make_faces() {
+        let hidden = format!("1 Xw\n0 Ae\nu\n{}s\nU\n0 Xw\n", ai::rect(100.0, 20.0, 140.0, 60.0)).replace('\n', "\n%_");
+        let sources = source(&squares(), "").replacen("%_U\n", &format!("%_{hidden}U\n"), 1);
+        let (art, warnings) = read(&(sources + &format!("({PLUGIN}) 1 0 0 XP\n")));
+        let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        let sources = parts(group, SOURCES_NAME);
+        let [sources] = sources.as_slice() else { panic!("one source group: {sources:#?} {warnings:?}") };
+        let hidden = sources.children().unwrap().last().unwrap();
+        assert!(matches!(hidden.kind, NodeKind::Group { clip: false, .. }) && !hidden.visible);
+        assert_eq!(parts(group, FACE_NAME).len(), 3);
+    }
+
+    #[test]
+    fn a_bow_tie_fill_paints_both_rebuilt_faces() {
+        let bow_tie = [line(&[(20.0, 20.0), (80.0, 80.0), (20.0, 80.0), (80.0, 20.0), (20.0, 20.0)])];
+        let face = format!("{RED} Xa\n{}f\n", bow_tie[0]);
+        let (art, warnings) = read(&(source(&bow_tie, "") + &drawn(&face, "")));
+        let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        let faces = parts(group, FACE_NAME);
+        assert_eq!(faces.len(), 2);
+        assert!(faces.iter().all(|f| f.appearance.items.iter().any(row_draws)));
     }
 
     #[test]
@@ -711,6 +789,17 @@ mod tests {
         let edges = parts(group, EDGE_NAME);
         let [edge] = edges.as_slice() else { panic!("one edge: {edges:#?}") };
         assert_eq!(edge.path_data().unwrap().subpaths.len(), 2);
+    }
+
+    #[test]
+    fn overlapping_stroke_intervals_that_miss_a_junction_keep_the_drawn_art() {
+        let whole = [line(&[(20.0, 20.0), (50.0, 20.0), (50.0, 50.0)])];
+        // The overlap makes up the length missing at the corner between the samples.
+        let first = line(&[(20.0, 20.0), (48.0, 20.0)]);
+        let second = line(&[(50.0, 22.0), (50.0, 50.0)]);
+        let overlap = line(&[(30.0, 20.0), (34.0, 20.0)]);
+        let stroke = format!("{RED} XA\n1 J 10 w\n*u\n{first}S\n{second}S\n{overlap}S\n*U\n");
+        stays_drawn(&(source(&whole, "") + &drawn("", &stroke)));
     }
 
     #[test]
@@ -800,12 +889,31 @@ mod tests {
     #[test]
     fn gap_detection_with_a_size_that_isnt_read_keeps_the_drawn_art() {
         let face = format!("{BLUE} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
-        for (entries, size) in [(gaps(true, 4.5), GapSize::Custom(4.5)), (gaps(true, 12.0), GapSize::Large)] {
+        for (entries, size) in [
+            (gaps(true, 4.5), GapSize::Custom(4.5)),
+            (gaps(true, 4.5 + 1.0 / 256.0), GapSize::Custom(450.390625 / UNITS)),
+            (gaps(true, 12.0), GapSize::Large),
+            (format!("%_1 /Bool ({DETECT}) ,\n"), GapSize::Small),
+        ] {
             let (art, _) = read(&(source(&squares(), &entries) + &drawn(&face, "")));
             assert_eq!(art[0].gap_options(), GapOptions { detect: true, size, ..GapOptions::default() });
         }
-        for entries in [gaps(true, 100.0), gaps(true, f32::NAN), format!("%_1 /Bool ({DETECT}) ,\n")] {
+        for entries in [
+            gaps(true, 100.0),
+            gaps(true, 72.00031),
+            gaps(true, f32::NAN),
+            gaps(false, f32::NAN),
+            gaps(false, -1.0),
+            format!("%_/bad /Int ({LENGTH}) ,\n"),
+        ] {
             stays_drawn(&(source(&squares(), &entries) + &drawn(&face, "")));
         }
+    }
+
+    #[test]
+    fn a_malformed_gap_flag_keeps_the_drawn_art() {
+        let flag = format!("%_(bad) /Bool ({DETECT}) ,\n");
+        let face = format!("{BLUE} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        stays_drawn(&(source(&squares(), &flag) + &drawn(&face, "")));
     }
 }
