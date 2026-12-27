@@ -10,6 +10,7 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, NodeId, NodeKind, TextObject, TextRun};
 pub use vectorcraft_engine_base::file_name;
+use vectorcraft_import::load::raster_image_shared;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
     png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, samples_png, size_note, stored,
@@ -1394,19 +1395,84 @@ fn importing_drawing<R>(
 
 /// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
-    load_through(name, bytes, opts, None)
+    load_through(name, FileBytes::Borrowed(bytes), opts, None)
+}
+
+/// [`load_with`] of a file the caller shares, read without a copy of the whole file
+/// ([`FileBytes::Shared`]).
+pub(super) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOptions) -> Result<Loaded> {
+    load_through(name, FileBytes::Shared(bytes), opts, None)
 }
 
 /// [`load_with`] for a file that opens as a document of its own: the inks it can't keep go through the
 /// working color settings, whatever profiles the document in front is assigned.
-fn load_to_open(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
-    load_through(name, bytes, opts, Some(&vectorcraft_color::cms::working()))
+fn load_to_open(name: &str, file: FileBytes<'_>, opts: &LoadOptions) -> Result<Loaded> {
+    load_through(name, file, opts, Some(&vectorcraft_color::cms::working()))
+}
+
+/// The file `bytes`, to share with what reads it ([`read_shared_for_open`]). Spare room of more than
+/// an eighth of the file at the end of its buffer is given back first: a document that keeps the
+/// buffer would keep that too.
+pub fn share_file(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
+    if bytes.capacity() - bytes.len() > bytes.len() / 8 {
+        bytes.shrink_to_fit();
+    }
+    Arc::new(bytes)
+}
+
+/// The bytes of a file being read. A PDF's reader, an image that keeps its file's bytes and a read
+/// that may decode the file again each hold the whole file.
+#[derive(Clone, Copy)]
+pub(super) enum FileBytes<'a> {
+    /// Each of them holds a copy.
+    Borrowed(&'a [u8]),
+    /// Each of them holds this buffer.
+    Shared(&'a Arc<Vec<u8>>),
+}
+
+impl<'a> FileBytes<'a> {
+    pub(super) fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
+    }
+
+    /// The file read as a PDF.
+    fn open_pdf(self, password: Option<&str>) -> std::result::Result<vectorcraft_pdf::Opened, vectorcraft_pdf::PdfError> {
+        match self {
+            Self::Borrowed(bytes) => vectorcraft_pdf::open_pdf(bytes, password),
+            Self::Shared(bytes) => vectorcraft_pdf::open_shared_pdf(bytes, password),
+        }
+    }
+
+    /// The file read as a raster image.
+    fn raster_image(self) -> Result<RasterImage> {
+        match self {
+            Self::Borrowed(bytes) => raster_image(bytes),
+            Self::Shared(bytes) => raster_image_shared(bytes),
+        }
+    }
+
+    /// The file, for what holds all of it. `None` when there isn't the memory for a copy of it.
+    pub(super) fn kept(self) -> Option<Arc<Vec<u8>>> {
+        match self {
+            Self::Borrowed(bytes) => kept_bytes(bytes).map(Arc::new),
+            Self::Shared(bytes) => Some(Arc::clone(bytes)),
+        }
+    }
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
-fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>) -> Result<Loaded> {
+fn load_through(
+    name: &str,
+    file: FileBytes<'_>,
+    opts: &LoadOptions,
+    through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
+) -> Result<Loaded> {
+    let bytes = file.bytes();
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -1494,7 +1560,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             vectorcraft_doc::cancel::check()?;
-            let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
+            let opened = file.open_pdf(opts.password.as_deref());
             vectorcraft_doc::cancel::check()?;
             editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
             let recovery_opts = opts;
@@ -1816,7 +1882,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             (doc, warnings, false)
         }
         _ if format.raster => {
-            let mut img = noting_inks(&mut inks, &raster_inks, || raster_image(bytes))?;
+            let mut img = noting_inks(&mut inks, &raster_inks, || file.raster_image())?;
             let note = img.note.take();
             icc_left_out = img.icc_left_out;
             (image_doc(&title, img)?, note.into_iter().collect(), false)
@@ -1966,15 +2032,16 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
-    let file = read_with_prefs(s, name, bytes, path, p)?;
+    let file = read_with_prefs(s, name, FileBytes::Borrowed(bytes), path, p)?;
     open_read(s, file)
 }
 
-/// The first half of [`open_bytes_with`]: [`read_for_open`] with the preferences of `s`.
-fn read_with_prefs(s: &Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<ReadFile> {
+/// The first half of [`open_bytes_with`], and of `document.open` with a shared file: `input` read as
+/// [`read_for_open`] reads it, with the preferences of `s`.
+fn read_with_prefs(s: &Session, name: &str, input: FileBytes<'_>, path: Option<String>, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)
+    read_file_for_open(name, input, path, &p, update_links, s.prefs.low_res_proxy_eps, false)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -2110,7 +2177,7 @@ struct InkFile {
     name: String,
     /// `None` when there wasn't the memory to keep them: the file then opens in the colors it was
     /// decoded in.
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<Vec<u8>>>,
     /// What was left to do once it was decoded.
     rest: Rest,
     /// The color settings the inks last went through.
@@ -2118,10 +2185,10 @@ struct InkFile {
 }
 
 impl InkFile {
-    /// The file `name` (`bytes`) that `loaded` was decoded from. `None` when no inks became RGB.
-    fn of(name: &str, bytes: &[u8], loaded: &Loaded, rest: Rest) -> Option<Self> {
+    /// The file `name` (`file`) that `loaded` was decoded from. `None` when no inks became RGB.
+    fn of(name: &str, file: FileBytes<'_>, loaded: &Loaded, rest: Rest) -> Option<Self> {
         let inks = loaded.inks.clone()?;
-        Some(Self { name: name.to_owned(), bytes: kept_bytes(bytes), rest, inks })
+        Some(Self { name: name.to_owned(), bytes: file.kept(), rest, inks })
     }
 }
 
@@ -2298,7 +2365,7 @@ struct Left {
 /// The captured input for a second read if the user chooses editable layers.
 struct EditingSnapshot {
     name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -2397,7 +2464,7 @@ impl ReadFile {
     /// Put `bytes` in place of those kept to decode the file again.
     pub(crate) fn keep_bytes(&mut self, bytes: Option<Vec<u8>>) {
         if let Some(source) = &mut self.source {
-            source.bytes = bytes;
+            source.bytes = bytes.map(Arc::new);
         }
     }
 }
@@ -2411,19 +2478,35 @@ impl ReadFile {
 /// reads (`importer` in `p`, or an extension only an importer lists) is read by it
 /// ([`super::importer`]).
 pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, update_links: bool, low_res_proxy_eps: bool) -> Result<ReadFile> {
-    read_for_open_asking(name, bytes, path, p, update_links, low_res_proxy_eps, false)
+    read_file_for_open(name, FileBytes::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, false)
+}
+
+/// [`read_for_open`], or with `ask` [`read_for_open_asking`], of a file the caller shares: a PDF's
+/// reader, an image that keeps its file's bytes and a read that may decode the file again hold
+/// `bytes` itself instead of a copy of the whole file each.
+pub fn read_shared_for_open(
+    name: &str,
+    bytes: &Arc<Vec<u8>>,
+    path: Option<String>,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    read_file_for_open(name, FileBytes::Shared(bytes), path, p, update_links, low_res_proxy_eps, ask)
 }
 
 /// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
 /// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
 /// [`load_through`] reads it with `opts`. The inks of a Word file's pictures go through the color
 /// settings `through` where they can't be kept, as those of other files do.
-fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
+fn text_or_load(name: &str, file: FileBytes<'_>, p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
     use crate::cmd::place::{opens_as_text, text_document};
+    let bytes = file.bytes();
     let mut inks = None;
     let read = || FontWait::current().waiting().run(|| text_document(name, bytes, p));
     let text = if opens_as_text(name, bytes) { noting_inks(&mut inks, through, read)? } else { None };
-    let Some((doc, format, warnings)) = text else { return load_through(name, bytes, opts, Some(through)) };
+    let Some((doc, format, warnings)) = text else { return load_through(name, file, opts, Some(through)) };
     Ok(Loaded {
         visual_mismatch: false,
         doc,
@@ -2494,6 +2577,20 @@ pub fn read_for_open_asking(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
+    read_file_for_open(name, FileBytes::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, ask)
+}
+
+/// [`read_for_open_asking`] of `input`.
+fn read_file_for_open(
+    name: &str,
+    input: FileBytes<'_>,
+    path: Option<String>,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let bytes = input.bytes();
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
     // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
@@ -2511,14 +2608,14 @@ pub fn read_for_open_asking(
     let color_mode = opts.color_mode;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
-        waiting().run(|| linked_pages(name, bytes, path.as_deref(), &opts))?
+        waiting().run(|| linked_pages(name, input, path.as_deref(), &opts))?
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
             Some(plugin) => waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?,
             None => {
                 let kept = LoadOptions { color_mode: None, ..opts.clone() };
-                text_or_load(name, bytes, p, &kept, &vectorcraft_color::cms::working())?
+                text_or_load(name, input, p, &kept, &vectorcraft_color::cms::working())?
             }
         }
     };
@@ -2527,12 +2624,12 @@ pub fn read_for_open_asking(
         && loaded.visual_mismatch
         && p.get("editingData").is_none_or(Value::is_null)
     {
-        Some(EditingSnapshot { name: name.to_owned(), bytes: bytes.to_vec() })
+        input.kept().map(|bytes| EditingSnapshot { name: name.to_owned(), bytes })
     } else {
         None
     };
     let rest = Rest { update_links, low_res_proxy_eps, color_mode };
-    let source = InkFile::of(name, bytes, &loaded, rest);
+    let source = InkFile::of(name, input, &loaded, rest);
     let source_file = path.clone().filter(|_| !replaced && !gives_import_options(p)).map(|path| crate::SourceFile {
         path,
         format: loaded.format.id.to_owned(),
@@ -2599,17 +2696,28 @@ impl TemplatePrefs {
 /// read its linked files, load the fonts next to it and lay out its type, as `prefs` say → what
 /// [`open_read`] opens as a new untitled document.
 pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
+    read_file_for_template(name, FileBytes::Borrowed(bytes), path, prefs)
+}
+
+/// [`read_for_template`] of a file the caller shares, read without a copy of the whole file as
+/// [`read_shared_for_open`] reads it.
+pub fn read_shared_for_template(name: &str, bytes: &Arc<Vec<u8>>, path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
+    read_file_for_template(name, FileBytes::Shared(bytes), path, prefs)
+}
+
+/// [`read_for_template`] of `input`.
+fn read_file_for_template(name: &str, input: FileBytes<'_>, path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
     let TemplatePrefs { standard_svg_sizing, update_links, low_res_proxy_eps, load_document_fonts } = *prefs;
     let svg_sizing = if standard_svg_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy };
     let opts = LoadOptions { svg_sizing, load_document_fonts, ..Default::default() };
-    let loaded = load_to_open(name, bytes, &opts)?;
+    let loaded = load_to_open(name, input, &opts)?;
     if loaded.preview_only {
         return Err(err(
             "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
         ));
     }
     let rest = Rest { update_links, low_res_proxy_eps, color_mode: None };
-    let source = InkFile::of(name, bytes, &loaded, rest);
+    let source = InkFile::of(name, input, &loaded, rest);
     let mut file = ReadFile {
         loaded,
         as_template: true,
@@ -2657,7 +2765,7 @@ impl ReadFile {
             && editable
         {
             let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
-            let alternative = load_with(&snapshot.name, &snapshot.bytes, &opts)?;
+            let alternative = load_shared_with(&snapshot.name, &snapshot.bytes, &opts)?;
             if !alternative.editing_data {
                 return Err(err("couldn't open the file from its editable layers"));
             }
@@ -2826,11 +2934,12 @@ impl ReadFile {
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
         let bytes = source.bytes.as_ref().filter(|_| assigned);
         // A template is never read as text, and the `text` options are for plain text, which has no inks.
-        let decode = |bytes: &Vec<u8>| {
+        let decode = |bytes: &Arc<Vec<u8>>| {
+            let file = FileBytes::Shared(bytes);
             if self.as_template {
-                load_through(&source.name, bytes, &opts, Some(&through))
+                load_through(&source.name, file, &opts, Some(&through))
             } else {
-                text_or_load(&source.name, bytes, &Value::Null, &opts, &through)
+                text_or_load(&source.name, file, &Value::Null, &opts, &through)
             }
         };
         let loaded = bytes.and_then(|bytes| decode(bytes).ok()).filter(|again| self.loaded.layers_unread || !again.layers_unread);
@@ -3166,10 +3275,10 @@ fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Ve
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
 /// linked to them ([`super::pdfimport::linked_pages`]), named after the file.
-fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions) -> Result<Loaded> {
-    let (mut doc, warnings) = super::pdfimport::linked_pages(name, bytes, path, opts)?;
+fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>, opts: &LoadOptions) -> Result<Loaded> {
+    let (mut doc, warnings) = super::pdfimport::linked_pages(name, input, path, opts)?;
     doc.title = file_name(name);
-    let format = detect(name, bytes).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
+    let format = detect(name, input.bytes()).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
     Ok(Loaded {
         visual_mismatch: false,
         doc,
@@ -3478,7 +3587,9 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
-    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)?;
+    let bytes = share_file(src.bytes);
+    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), FileBytes::Shared(&bytes), path.clone(), p)?;
+    drop(bytes);
     open_read(s, file.read_when(stamp))
 }
 
@@ -3493,7 +3604,10 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let path = src.path.map(super::absolute_path);
-    open_template(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.as_deref())
+    let bytes = share_file(src.bytes);
+    let file = read_shared_for_template(path.as_deref().unwrap_or(src.name), &bytes, path.as_deref(), &TemplatePrefs::of(&s.prefs))?;
+    drop(bytes);
+    open_read(s, file)
 }
 
 /// The layers of the PSD or PSB file `bytes` as layers (`layers` on in `opts`), or its merged image
@@ -3853,7 +3967,8 @@ mod document_font_tests {
         let dim = NodeId(made["id"].as_u64().unwrap());
         let mut doc = (*s.doc().unwrap().doc).clone();
         doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        let mut loaded = load_to_open("dimension.vectorcraft", &vectorcraft_format::save(&doc, false), &LoadOptions::default()).unwrap();
+        let saved = Arc::new(vectorcraft_format::save(&doc, false));
+        let mut loaded = load_to_open("dimension.vectorcraft", FileBytes::Shared(&saved), &LoadOptions::default()).unwrap();
 
         let inks = |cms: &Cms| cms.convert(&vectorcraft_color::Color::rgb8(255, 0, 0), cms::Model::Cmyk, cms.settings().intent);
         let noted = std::sync::Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());

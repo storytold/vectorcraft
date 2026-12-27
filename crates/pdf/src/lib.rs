@@ -103,7 +103,7 @@ pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers, keeps_spot_p
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
-    is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
+    is_postscript, open_pdf, open_shared_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use pages::{read_mark, reads_of, reads_of_since};
