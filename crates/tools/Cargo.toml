@@ -32,5 +32,7 @@ vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"
 # How many times a path is flattened, how often art is measured for the locked artboards, and how
 # much memory an image's inks may take.
 vectorcraft-doc = { workspace = true, features = ["spine-count", "locked-artboard-count", "image-room"] }
+# More time for the events of the plug-in tools the tests run (`vectorcraft_plugins::steady`).
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 # The plug-ins the tests install, in WebAssembly text.
 wat = { workspace = true }
