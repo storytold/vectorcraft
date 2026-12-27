@@ -1,5 +1,6 @@
 //! Canvas images for paints that follow the outline of their geometry.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Once, Weak};
@@ -13,6 +14,7 @@ use vello_cpu::{Image, ImageSource, Pixmap, RenderContext};
 
 use crate::ink::Ink;
 use crate::lru::FrameCache;
+use crate::thin::Outline;
 use crate::{FillRule, Frame, Renderer};
 
 #[derive(Clone)]
@@ -69,14 +71,15 @@ fn key(g: &GradientPaint, path: &BezPath, scale: f64, sampling: Sampling, cms: &
 impl Renderer {
     pub(crate) fn draw_contour(&mut self, ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, rule: FillRule, fill: bool) {
         let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
-        if draw(ctx, f, g, path, sampling) {
+        if draw(ctx, f, g, path, sampling, self.widens(f)) {
             self.stats.contour_fallbacks += 1;
         }
     }
 }
 
-/// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback.
-fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling) -> bool {
+/// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. `widens`:
+/// its thin shapes are drawn a pixel thick ([`Renderer::widens`]).
+fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, widens: bool) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
         return false;
@@ -96,13 +99,18 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
         sampling.ink = sampling.ink.base();
     }
     let g = adjusted.as_ref().unwrap_or(g);
+    let view = widens.then_some(view);
+    let first_stop = |ctx: &mut RenderContext| {
+        let (path, rule) = shown(view, path, if sampling.even_odd { FillRule::EvenOdd } else { FillRule::NonZero });
+        fallback(ctx, g, &path, sampling.ink, rule == FillRule::EvenOdd)
+    };
     if !contour.valid() || !ContourRaster::can_sample(path) || !crate::node_checks::device_bounds(screen) {
-        return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
+        return first_stop(ctx);
     }
     let ContourImage { bounds, pixels: image, hard_edge_path, .. } = match cached_image(g, path, scale, sampling) {
         Ok(Some(image)) => image,
         Ok(None) => return false,
-        Err(_) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd),
+        Err(_) => return first_stop(ctx),
     };
     let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Medium, alpha: 1.0 };
     let scale = Affine::scale_non_uniform(bounds.width() / f64::from(image.width()), bounds.height() / f64::from(image.height()));
@@ -110,12 +118,21 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     ctx.set_paint_transform(Affine::translate(bounds.origin().to_vec2()) * scale);
     ctx.set_fill_rule(Fill::NonZero);
     if let Some(path) = &hard_edge_path {
-        ctx.fill_path(path);
+        ctx.fill_path(&shown(view, path, FillRule::NonZero).0);
     } else {
         ctx.fill_path(&bounds.to_path(0.0));
     }
     ctx.reset_paint_transform();
     false
+}
+
+/// `path` with its thin shapes drawn a pixel thick under the transform `view`, if there is one, and the
+/// rule that fills it.
+fn shown(view: Option<Affine>, path: &BezPath, rule: FillRule) -> (Cow<'_, BezPath>, FillRule) {
+    match view {
+        Some(view) => crate::thin::shown(view, Cow::Borrowed(path), Outline::Fill(rule)),
+        None => (Cow::Borrowed(path), rule),
+    }
 }
 
 fn cached_image(g: &GradientPaint, path: &BezPath, scale: f64, sampling: Sampling) -> Result<Option<ContourImage>, ContourRasterError> {

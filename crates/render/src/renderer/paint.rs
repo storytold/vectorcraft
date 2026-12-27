@@ -4,7 +4,9 @@ use super::{
     rects_overlap,
 };
 use crate::frame::{EffectStrokeKey, MovedKey, MovedSliceKey, StrokeKey};
+use crate::thin::Outline;
 use crate::{guard, paint};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 /// The fill or stroke to paint, with positive opacity normalized for a coverage draw.
@@ -37,18 +39,36 @@ impl Renderer {
     }
 
     /// Fill effected geometry within the existing visible band when its valid device bounds
-    /// extend far beyond the view. The caller has already set paint and fill rule from the
-    /// original geometry.
-    pub(crate) fn fill_effect_path(ctx: &mut RenderContext, f: &Frame, bp: &BezPath) {
+    /// extend far beyond the view. The caller has already set paint from the original geometry.
+    pub(crate) fn fill_effect_path(&self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
         let control = bp.control_box();
-        if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
+        let path = if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
             #[cfg(test)]
             SHAPES_CUT.with(|count| count.set(count.get() + 1));
-            let clipped = guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f));
-            ctx.fill_path(&clipped);
+            Cow::Owned(guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f)))
         } else {
-            ctx.fill_path(bp);
-        }
+            Cow::Borrowed(bp)
+        };
+        self.fill_shown(ctx, f, path, Outline::Fill(rule));
+    }
+
+    /// Does frame `f` draw its thin shapes a pixel thick? The larger frame of a supersampled render does:
+    /// its edges are hard, and a thinner shape could fall between two of its pixels ([`crate::thin`]).
+    pub(crate) fn widens(&self, f: &Frame) -> bool {
+        self.hairline > 1.0 && f.opts.anti_alias == crate::AntiAlias::None
+    }
+
+    /// `path` as it is filled with the transform of `ctx` ([`Self::widens`]). Sets the rule that fills it.
+    pub(crate) fn shown<'p>(&self, ctx: &mut RenderContext, f: &Frame, path: Cow<'p, BezPath>, outline: Outline) -> Cow<'p, BezPath> {
+        let (path, rule) = if self.widens(f) { crate::thin::shown(*ctx.transform(), path, outline) } else { (path, outline.rule()) };
+        ctx.set_fill_rule(fill_rule(rule));
+        path
+    }
+
+    /// Fill `path` with the paint of `ctx`, as [`Self::shown`].
+    pub(crate) fn fill_shown(&self, ctx: &mut RenderContext, f: &Frame, path: Cow<'_, BezPath>, outline: Outline) {
+        let path = self.shown(ctx, f, path, outline);
+        ctx.fill_path(&path);
     }
 
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
@@ -168,8 +188,7 @@ impl Renderer {
                         {
                             r.draw_contour(ctx, f, g, bp, rule, true);
                         } else if r.set_shape_fill_paint(ctx, f, &fl.paint, paint_bounds(&fl.paint), p.bands.is_none()) {
-                            ctx.set_fill_rule(fill_rule(rule));
-                            ctx.fill_path(p.fill());
+                            r.fill_shown(ctx, f, Cow::Borrowed(p.fill()), Outline::Fill(rule));
                         }
                     });
                 }
@@ -379,8 +398,8 @@ impl Renderer {
         let width = effects::stroke::aligned_width(st, closed).max(min_display_width(st, f.px, xf));
         let inside = st.align == StrokeAlign::Inside && closed;
         if inside {
-            ctx.set_fill_rule(fill_rule(rule));
-            ctx.push_clip_layer(&self.banded(bp));
+            let clip = self.shown(ctx, f, self.banded(bp), Outline::Fill(rule));
+            ctx.push_clip_layer(&clip);
         }
         // One paint box for the line and the heads, so a gradient runs on into the heads.
         let paint_bounds = bounds.inflate(st.width / 2.0, st.width / 2.0);
@@ -412,10 +431,9 @@ impl Renderer {
             };
             if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, self) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
-                ctx.set_fill_rule(peniko::Fill::NonZero);
-                ctx.fill_path(&self.banded(&line));
+                self.fill_shown(ctx, f, self.banded(&line), Outline::Stroke { half: shows_half(st, closed) });
                 for head in &pieces.heads {
-                    ctx.fill_path(&self.banded(&head.outline));
+                    self.fill_shown(ctx, f, self.banded(&head.outline), Outline::Fill(FillRule::NonZero));
                 }
             }
         }
@@ -426,8 +444,7 @@ impl Renderer {
             // Punch out the interior.
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::DestOut));
             ctx.set_paint(peniko::Color::BLACK);
-            ctx.set_fill_rule(fill_rule(rule));
-            ctx.fill_path(&self.banded(bp));
+            self.fill_shown(ctx, f, self.banded(bp), Outline::Fill(rule));
             ctx.set_blend_mode(BlendMode::default());
         }
         if layered {
@@ -612,14 +629,16 @@ impl Renderer {
             Some(o) => o,
             None => Arc::new(uncached_outline(&pieces.line, st, width, f.px * 0.25, fine)),
         };
-        ctx.set_fill_rule(peniko::Fill::NonZero);
-        for clip in std::iter::once(&*line).chain(pieces.heads.iter().map(|h| &h.outline)) {
-            let clip = self.banded(clip);
+        let stroke = Outline::Stroke { half: shows_half(st, effects::stroke::is_closed(bp)) };
+        let heads = pieces.heads.iter().map(|h| (&h.outline, Outline::Fill(FillRule::NonZero)));
+        for (clip, outline) in std::iter::once((&*line, stroke)).chain(heads) {
+            let clip = self.shown(ctx, f, self.banded(clip), outline);
             let clip = &*clip;
             let cb = clip.bounding_box();
             if clip.elements().is_empty() || !cb.is_finite() {
                 continue;
             }
+            ctx.set_fill_rule(peniko::Fill::NonZero);
             ctx.push_clip_layer(clip);
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::Copy));
             for (shape, paint, b) in slices.iter() {
@@ -629,12 +648,12 @@ impl Renderer {
                 }
                 if by == kurbo::Vec2::ZERO {
                     if paint::set_paint(ctx, paint, b, f, self) {
-                        ctx.fill_path(&self.banded(shape));
+                        self.fill_shown(ctx, f, self.banded(shape), Outline::Fill(FillRule::NonZero));
                     }
                 } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, self) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
-                    ctx.fill_path(&self.banded(&shape));
+                    self.fill_shown(ctx, f, self.banded(&shape), Outline::Fill(FillRule::NonZero));
                 }
             }
             ctx.set_blend_mode(BlendMode::default());
@@ -1078,6 +1097,11 @@ fn crops() -> bool {
     return CROP_STROKES.with(std::cell::Cell::get);
     #[cfg(not(test))]
     true
+}
+
+/// Is stroke `st` of a path drawn on both sides of it and then cut to one? `closed`: the path ends closed.
+fn shows_half(st: &StrokeLayer, closed: bool) -> bool {
+    closed && matches!(st.align, StrokeAlign::Inside | StrokeAlign::Outside)
 }
 
 /// Keep the widest part of a stroke visible at small scales, including width profiles.

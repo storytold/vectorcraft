@@ -6,7 +6,9 @@ use super::{
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
 use crate::text_geom::{GlyphPlacement, RunItems};
+use crate::thin::Outline;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
+use std::borrow::Cow;
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 
@@ -400,10 +402,9 @@ impl Renderer {
                 overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
                     if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
                         r.fold_alpha(ctx, f.ink, fill);
-                        ctx.fill_path(path);
+                        r.fill_shown(ctx, f, Cow::Borrowed(path), Outline::Fill(FillRule::NonZero));
                     }
                 };
                 if probed {
@@ -541,7 +542,7 @@ impl Renderer {
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
-        let inputs = own.then(|| self.raster_inputs(f, n, fx::Reads::of(n)));
+        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))));
         let whole = |v: f64| (v - v.round()).abs() < 1e-6;
         let kept = inputs.as_ref().and_then(|inputs| {
             let e = self.type_edges.get(&key, self.stamp)?;
@@ -634,7 +635,7 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept));
+            r.on_own_pixels(|r| r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept)));
             off.flush();
             let mut pm = Pixmap::new(w, h);
             off.render_with(&mut pm, &mut r.resources, r.raster);
@@ -749,8 +750,7 @@ impl Renderer {
                         {
                             r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
-                            ctx.set_fill_rule(peniko::Fill::NonZero);
-                            ctx.fill_path(all);
+                            r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
                     });
                 }

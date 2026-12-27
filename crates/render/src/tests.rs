@@ -48,6 +48,7 @@ mod stackedmasks;
 mod strokegradient;
 mod strokeunion;
 mod symbolartstrokes;
+mod thinart;
 mod thincoverage;
 mod tileedge;
 mod typeedges;

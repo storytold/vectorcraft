@@ -1098,6 +1098,7 @@ impl Renderer {
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
     /// document's color mode, the color settings, the render mode ([`crate::RenderOptions::precise`]),
     /// the image mip option ([`crate::RenderOptions::image_mips`]), the edge smoothing mode,
+    /// whether thin shapes are widened,
     /// whether large Rasterize images can be drawn in bands ([`draws_in_bands`]), whether
     /// the draw is inside a Rasterize band, and whether it uses a nested Rasterize image's fixed grid,
     /// the hidden objects and the instance left out during symbol editing, whether
@@ -1143,6 +1144,7 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
+        self.widens(f).hash(&mut h);
         (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
             .hash(&mut h);
         // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]). The size of
@@ -1429,7 +1431,7 @@ impl Renderer {
         self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
         // The image is the same whichever tile of a picture shows it.
         let tile = self.tile_side.take();
-        self.inside_layer(|s| paint(s, &mut off, &frame));
+        self.on_own_pixels(|r| r.inside_layer(|r| paint(r, &mut off, &frame)));
         self.tile_side = tile;
         self.rasterize_band_fixed_grid = fixed_grid;
         off.flush();
@@ -2291,8 +2293,7 @@ impl Renderer {
                     {
                         r.draw_contour(ctx, f, g, ig, rule, true);
                     } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
-                        ctx.set_fill_rule(fill_rule(rule));
-                        Self::fill_effect_path(ctx, f, ig);
+                        r.fill_effect_path(ctx, f, ig, rule);
                     }
                 });
             }
