@@ -232,6 +232,19 @@ fn sublayer_settings_that_cannot_be_read_leave_a_group() {
     assert!(matches!(children[0].kind, NodeKind::Layer { template: true, printable: false, .. }), "{read:?}");
 }
 
+#[test]
+fn layer_dim_all_art_entry_restores_on_ordinary_layer() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let dict = "%_/ArtDictionary :\n%_1 /Bool (VectorCraftLayerDimAllArt) ,\n%_/XMLUID : (Tpl) ; (AI10_ArtUID) ,\n%_;\n%_\n";
+    let read = read_ok(&format!("%AI5_BeginLayer\n1 1 0 0 1 0 1 0 79 128 255 1 50 0 Lb\n(Tpl) Ln\n{dict}{red}LB\n%AI5_EndLayer--\n")).doc.layers[0]
+        .kind
+        .clone();
+    assert!(matches!(read, NodeKind::Layer { template: true, dim_images: Some(50), dim_all_art: true, .. }), "{read:?}");
+    let without =
+        read_ok(&format!("%AI5_BeginLayer\n1 1 0 0 1 0 1 0 79 128 255 1 50 0 Lb\n(Tpl) Ln\n{red}LB\n%AI5_EndLayer--\n")).doc.layers[0].kind.clone();
+    assert!(matches!(without, NodeKind::Layer { template: true, dim_images: Some(50), dim_all_art: false, .. }), "{without:?}");
+}
+
 /// The groups in a masked layer's art are under the depth limit that all containers are under.
 #[test]
 fn a_masked_layers_art_nested_past_the_depth_limit_is_refused() {

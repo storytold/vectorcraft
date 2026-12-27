@@ -307,6 +307,7 @@ pub(super) struct LayerAttrs {
     pub(super) printable: bool,
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
+    pub(super) dim_all_art: bool,
     pub(super) color: Option<LayerColor>,
     /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
     /// next is the layer's.

@@ -2194,7 +2194,7 @@ impl<'a> Reader<'a> {
                 clip,
                 preview: a.preview,
                 dim_images: a.dim,
-                dim_all_art: false,
+                dim_all_art: a.dim_all_art,
             },
         );
         layer.name = Some(a.name.clone());
@@ -2465,6 +2465,7 @@ impl<'a> Reader<'a> {
             && o.ty == "ArtDictionary"
         {
             a.uid = o.xml_uid();
+            a.dim_all_art = o.nums(crate::ai_editing::LAYER_DIM_ALL_ART_KEY).first() == Some(&1.0);
         }
         match o.ty.as_str() {
             "ArtDictionary" => {

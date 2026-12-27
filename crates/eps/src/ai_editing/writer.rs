@@ -1699,7 +1699,7 @@ impl<'a> Writer<'a> {
     /// document's object that `n` is written for: its variables are bound to the layer. A synthetic
     /// layer uses the object's name without charging it to the name budget.
     fn write_layer(&mut self, n: &Node, whole: &Node, after: &[Arc<Node>], synthetic: bool) {
-        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images, .. } = &n.kind else { return };
+        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images, dim_all_art } = &n.kind else { return };
         self.depth += 1;
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
@@ -1737,7 +1737,7 @@ impl<'a> Writer<'a> {
             flag(clips),
             ps::bytes(name.as_bytes()),
         );
-        let id = self.xml_id(if name.is_empty() { "Layer" } else { name });
+        let id = self.layer_dict(if name.is_empty() { "Layer" } else { name }, *dim_all_art);
         let bound = self.bound_variables(whole, false, false, false);
         if !bound.is_empty() {
             self.bound.push((whole.id, id, bound));
@@ -2702,10 +2702,12 @@ impl<'a> Writer<'a> {
         let _ = writeln!(self.body, " /Real (AI11TextWrapOffset) ,\n%_{} /Bool (AI11TextWrapInvert) ,", u8::from(w.invert));
     }
 
-    /// An `/ArtDictionary` whose `AI10_ArtUID` is `name` as an XML id, which it returns.
-    fn xml_id(&mut self, name: &str) -> String {
+    /// An `/ArtDictionary` for a layer, recording [`super::LAYER_DIM_ALL_ART_KEY`] when enabled
+    /// and its `AI10_ArtUID`, which it returns.
+    fn layer_dict(&mut self, name: &str, dim_all_art: bool) -> String {
         let id = self.take_id(name);
-        let _ = writeln!(self.body, "%_/ArtDictionary :\n%_/XMLUID : {} ; (AI10_ArtUID) ,\n%_;\n%_", ps::bytes(id.as_bytes()));
+        let extra = if dim_all_art { format!("%_1 /Bool ({}) ,\n", super::LAYER_DIM_ALL_ART_KEY) } else { String::new() };
+        let _ = writeln!(self.body, "%_/ArtDictionary :\n{extra}%_/XMLUID : {} ; (AI10_ArtUID) ,\n%_;\n%_", ps::bytes(id.as_bytes()));
         id
     }
 
