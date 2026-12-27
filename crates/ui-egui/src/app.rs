@@ -161,7 +161,7 @@ impl VectorcraftApp {
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
                 metric_guides: None,
-                guide_error: None,
+                guide_errors: Vec::new(),
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),

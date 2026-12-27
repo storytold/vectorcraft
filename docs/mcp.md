@@ -268,7 +268,8 @@ defaults when none are saved. They mark heights only. A glyph's side bearings
 and fitted margins have no guide. No guides show while the artboards
 are hidden, in **Trim View** or **Presentation Mode**, or when the font settings
 or the names of the glyph artboards cannot be used for a font. In the last case
-the status bar gives the reason. `view.fontMetricGuides {}` turns the guides on
+the status bar gives the reason, which stays while any drawing on screen has
+such a problem, until a newer message replaces it. `view.fontMetricGuides {}` turns the guides on
 or off and returns the new state. It is a view setting: it is not saved in the
 document and makes no undo step.
 
