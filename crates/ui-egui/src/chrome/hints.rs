@@ -680,6 +680,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Esc", true),
             (" to start over", false),
         ],
+        vectorcraft_tools::addons::parallel_offset::ID => &[
+            ("Click", true),
+            (" a curve, then click either side to create a parallel offset  |  ", false),
+            ("Up/Down", true),
+            (" to adjust the distance  |  ", false),
+            ("Esc", true),
+            (" to cancel", false),
+        ],
         "hand" => &[("Drag", true), (" to pan the view", false)],
         "zoom" => &[
             ("Click", true),
