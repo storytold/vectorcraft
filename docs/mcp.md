@@ -957,8 +957,8 @@ mark anchor. With `A=top:300:700,\u{302}=top:40:120` in **Base anchors** and
 a circumflex attaches to the circumflex. `Ấ=A+\u{302}@anchor+\u{301}@anchor`
 stacks them in the same way: `@anchor` uses the closest earlier combining mark
 that has an anchor for that position, when that mark has a base anchor for it,
-and the first component otherwise. Every mark must reach a base glyph,
-directly or through other marks. A mark that has anchors only for the other
+and the first component otherwise. Every combining mark with a mark anchor must
+reach a base glyph, directly or through other marks. A mark that has anchors only for the other
 position does not separate two stacked marks. Recipes keep the order in which
 you enter the components; text can sort marks before they attach, such as a
 dot below before a circumflex. In text, one stack can go from a bottom mark back to a top mark on it up to
