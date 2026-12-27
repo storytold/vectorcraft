@@ -18116,7 +18116,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   path while only that type is selected. On, the handles of the
   direct-selected anchors, or of every anchor of a path selected as a whole, show and drag. With a direct-selected
   anchor's handles, the ones of the anchors next to it that face it show and drag too. A selected segment shows and
-  drags its own two handles, on or off. `select.object.directionHandles` shows all handles of the selected paths and
+  drags its own two handles, on or off. `select.object.directionHandles` selects every anchor of the selected paths in
+  place of the anchors selected before, so `object.nudge` then moves them all. It shows all handles of those paths and
   lets you drag them until the selection changes, even with the preference off. `handleStyle` (`solid`, `hollow`,
   `large`) draws their ends (desktop app).
 - `interpolateControlPoints` (General › Interpolate Control Points When Moving Anchors, also the Interpolate switch in

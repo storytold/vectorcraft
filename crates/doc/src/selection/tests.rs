@@ -56,6 +56,30 @@ fn picks_are_kept_where_their_numbers_still_fit() {
     assert_eq!(s.segments, BTreeMap::from([(moved, BTreeSet::from([(0, 1)]))]));
 }
 
+/// The handles that Direction Handles shows stay in view while the picks do, and go with a change of the selection.
+#[test]
+fn direction_handles_stay_with_unchanged_picks() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.default_layer();
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let [picked, other] = [0, 1].map(|i| {
+        let id = d.alloc_id();
+        d.insert(layer, i, Node::path(id, square.clone(), crate::Appearance::default())).unwrap()
+    });
+    let mut s = Selection::default();
+    s.set([picked]);
+    s.anchors.insert(picked, (0..4).map(|k| (0, k)).collect());
+    s.direction_handles = true;
+    let marked = s.clone();
+    s.set_keeping_picks([picked], &d, &d);
+    assert!(s == marked, "the same picks");
+    s.set_keeping_picks([picked, other], &d, &d);
+    assert!(!s.direction_handles, "another object is selected");
+    let mut s = marked;
+    s.toggle_guide(NodeId(99));
+    assert!(!s.direction_handles, "a guide is selected");
+}
+
 /// A compound path's picked member stays selected in its place after an edit that moves its
 /// subpaths. Once a member is gone or two trade subpaths, a member may hold another's subpath: the
 /// compound path is selected whole.

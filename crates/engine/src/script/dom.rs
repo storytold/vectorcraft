@@ -937,6 +937,14 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     if let Some(key) = key {
         done_unless_refused(command(h, "select.key", &key))?;
     }
+    // No command sets this mark without selecting all the anchors, so it is put back here.
+    if before.direction_handles {
+        let mut s = h.session.borrow_mut();
+        let uid = s.active().map(|st| st.uid);
+        if let Some(st) = uid.and_then(|uid| s.document_mut(uid)) {
+            st.selection.keep_direction_handles(before);
+        }
+    }
     Ok(())
 }
 

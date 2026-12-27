@@ -5860,8 +5860,7 @@ fn type_on_a_path_shows_and_drags_its_paths_handles() {
     assert_eq!(handles(&ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }).len(), 2, "on its own");
     let layer = d.layers[0].id;
     let line = d.alloc_id();
-    let path =
-        craft_geom::PathData::new(vec![SubPath::new(vec![Anchor::corner(Point::new(0.0, 0.0)), Anchor::corner(Point::new(50.0, 0.0))], false)]);
+    let path = PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0)], false));
     d.insert(Some(layer), 0, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
     s.add(line);
     assert!(handles(&ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }).is_empty(), "beside a path");

@@ -1256,7 +1256,12 @@ impl Session {
         let before = st.selection.objects.clone();
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };
+        let marked = st.selection.direction_handles.then(|| st.selection.clone());
         f(&st.doc, &mut st.selection);
+        // Selecting what is selected already keeps the handles that Direction Handles shows.
+        if let Some(marked) = &marked {
+            st.selection.keep_direction_handles(marked);
+        }
         if follow_layer {
             st.selection.pen_endpoint.0 = None;
         }

@@ -261,6 +261,7 @@ impl Selection {
     /// member was added, removed or numbered anew: the others may then hold another's subpaths. Any
     /// other object is selected whole.
     pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
+        let marked = self.direction_handles.then(|| self.clone());
         let mut anchors = std::mem::take(&mut self.anchors);
         let mut segments = std::mem::take(&mut self.segments);
         let was: HashSet<NodeId> = self.objects.iter().copied().collect();
@@ -295,6 +296,21 @@ impl Selection {
         anchors.retain(|id, _| selected.contains(id));
         segments.retain(|id, _| anchors.contains_key(id));
         (self.anchors, self.segments) = (anchors, segments);
+        if let Some(marked) = marked {
+            self.keep_direction_handles(&marked);
+        }
+    }
+    /// Turn [`Self::direction_handles`] back on when it was on in `before` and the same objects, anchors, segments
+    /// and guides are selected now.
+    pub fn keep_direction_handles(&mut self, before: &Selection) {
+        if before.direction_handles
+            && self.objects == before.objects
+            && self.anchors == before.anchors
+            && self.segments == before.segments
+            && self.guides == before.guides
+        {
+            self.direction_handles = true;
+        }
     }
     /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
     /// edit renumbered its anchors. If the path was selected, it stays selected whole.
@@ -569,6 +585,7 @@ impl Selection {
     /// Add ruler guide `i` to the selection, or take it out, keeping the selected objects (a
     /// Shift-click on a guide).
     pub fn toggle_guide(&mut self, i: NodeId) {
+        self.direction_handles = false;
         self.symbol_part = None;
         self.on_path_member = None;
         if let Some(k) = self.guides.iter().position(|g| *g == i) {

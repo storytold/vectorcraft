@@ -29,6 +29,24 @@ fn a_group_on_a_locked_artboard_takes_new_paths() {
     assert_eq!(undo_steps(&s), steps + 1);
 }
 
+/// The handles that Direction Handles shows stay in view after a command selects the same art again and after a script
+/// makes a path, and go once other art is selected.
+#[test]
+fn direction_handles_stay_until_the_selection_changes() {
+    let (mut s, a, b) = doc();
+    let shown = |s: &Session| s.active().unwrap().selection.direction_handles;
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.object.directionHandles", &json!({})).unwrap();
+    assert!(shown(&s));
+    s.execute("select.add", &json!({"ids": [a.0]})).unwrap();
+    assert!(shown(&s), "the path was selected already");
+    log(&mut s, "app.activeDocument.pathItems.rectangle(100, 200, 20, 30);");
+    assert_eq!(s.active().unwrap().selection.objects, [a]);
+    assert!(shown(&s), "the script gives the selection back");
+    s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+    assert!(!shown(&s));
+}
+
 #[test]
 fn path_creation_replays_on_top_of_the_active_layer() {
     for mode in ["behind", "inside", "isolation"] {
