@@ -397,7 +397,7 @@ fn object_shear_rejects_non_object_params() {
 
 /// A non-uniform scale along rotated axes tracks the x-axis image, as before: only a shear
 /// opts out and keeps the box angle. A group turned 45° with a child reset to 0° takes the
-/// child to atan(1/3) under the scale a scale tool commits along the turned box.
+/// child to atan(1/3) under a scale along the turned box.
 #[test]
 fn oblique_scale_tracks_the_x_axis_image() {
     let mut s = session();
@@ -2942,6 +2942,54 @@ fn a_handle_drag_of_a_box_kept_square_scales_along_the_page_at_every_step() {
     let (straight, stepped) = (dragged(&[60.0]), dragged(&[20.0, 40.0, 60.0]));
     for (a, b) in straight.iter().zip(&stepped) {
         assert!(a.distance(*b) < 1e-6, "{straight:?} in one step, {stepped:?} in three");
+    }
+}
+
+/// With the bounding box turned, a Scale tool drag and a Reflect tool drag with Shift change the art as
+/// `object.scale` and `object.reflect` do: along the page's axes, about the center of the page bounds,
+/// which is not the center of a triangle's turned box. Each drag is one undo step.
+#[test]
+fn scale_and_reflect_drags_of_a_turned_triangle_match_the_commands() {
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    let turned = || {
+        let mut s = session();
+        let a = id_of(&s.execute("path.create", &json!({"d": "M200 200 L300 200 L200 250 Z"})).unwrap());
+        sel(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        (s, a)
+    };
+    // Each drag from and to a place beside the center of the page bounds, and the command it matches.
+    let cases = [
+        ("scale", (60.0, 40.0), (120.0, 40.0), false, "object.scale", json!({"sx": 200, "sy": 100})),
+        ("reflect", (40.0, 60.0), (5.0, 60.0), true, "object.reflect", json!({"axis": "vertical"})),
+    ];
+    for (tool, from, to, shift, command, params) in cases {
+        let (mut s, a) = turned();
+        let (center, before) = (page_bounds(&s).center(), anchors(&s, a));
+        assert!((center.x - selection_box(&s).center().x).abs() > 1.0, "the two centers differ across the page");
+        s.select_tool(tool, v).unwrap();
+        let n = undo_len(&s);
+        for (kind, (x, y)) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            let ev = PointerEvent::new(kind, center.x + x, center.y + y).with_mods(Mods { shift, ..Mods::default() });
+            s.pointer(&ev, v).unwrap();
+        }
+        assert_eq!(undo_len(&s), n + 1, "{tool}");
+
+        let (mut by_command, b) = turned();
+        by_command.execute(command, &params).unwrap();
+        let (got, want) = (anchors(&s, a), anchors(&by_command, b));
+        assert_ne!(got, before, "{tool} moved nothing");
+        assert_eq!(got.len(), want.len(), "{tool}");
+        for (p, q) in got.iter().zip(&want) {
+            assert!(p.distance(*q) < 1e-6, "{tool}: {got:?} is not {want:?}");
+        }
+        // Angles half a turn apart are the same box.
+        assert!(
+            near_deg(2.0 * angle(&s, a), 2.0 * angle(&by_command, b)),
+            "{tool}: the box stands at {}, not {}",
+            angle(&s, a),
+            angle(&by_command, b)
+        );
     }
 }
 

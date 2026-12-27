@@ -16993,10 +16993,12 @@ two panels' flips and the Transform panel's Scale by Percentage use the referenc
 with Use Registration Point for Symbol on and one symbol instance selected, the symbol's registration point.
 `ui.transform.flipHorizontal` and `ui.transform.flipVertical` take `basis: "page"` (the default) or `"box"`, which acts
 along the box at its kept angle, about the panel's reference point on that box.
-The Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the tool is
-the line drawn on the page.
+A Scale tool drag, and the Reflect tool's default axis and Shift steps, follow the page's axes too. Without a click that sets
+the reference point, both tools act about the center of the selection's bounds square to the page, with the selected guides
+that can be edited, or of the anchors selected with Direct Selection and any objects selected whole with them, also for a
+drag with Alt or the backquote key.
 
-A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
+A Shear tool drag acts along the box: it slides the art along the box's width or its height, whichever is nearer
 the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
 Selection, shear along the page's axes. With anchors selected, a drag released with Alt copies the whole objects, and
 one with the backquote key held transforms only their pattern tiles; both act along the box. `object.shear` and the
@@ -17004,8 +17006,8 @@ Shear dialog do not follow the box: their `axis` is a line on the page.
 
 The preference `boundingBoxStaysSquare` (General › Keep Bounding Box Square to the Page, off by default) keeps the
 bounding box square to the page after a rotation. With it on, the bounding box and its handles, the panels' reference
-point, and the Selection, Free Transform, Scale, Reflect and Shear tools go by the selection's bounds on the page, for one object
-or several. A side handle then changes the width or the height on the page, which slants a turned object. Objects keep the
+point, and the Selection, Free Transform and Shear tools go by the selection's bounds on the page, for one object
+or several, as the Scale and Reflect tools do with it on or off. A side handle then changes the width or the height on the page, which slants a turned object. Objects keep the
 angle of their bounding box, so turning the preference off shows the turned boxes again, and changing the preference
 makes no undo step. The Rotate fields still show the kept angle, and a value typed there turns the object to that angle. Object ›
 Transform › Rotate Bounding Box… and Reset Bounding Box change the kept angle, `document.inspect` reports it, and
