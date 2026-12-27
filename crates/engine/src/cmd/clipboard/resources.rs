@@ -29,11 +29,12 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku, KinsokuSet, Node,
-    NodeKind, PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art, name_template_sources,
-    name_template_sources_in,
+    NodeKind, PatternDef, Symbol, TextStyleDef, comparable_art, name_template_sources, name_template_sources_in,
 };
+pub use vectorcraft_flatten::names::SymbolOptions;
+use vectorcraft_flatten::names::{could_be_legacy_plate_prefix, has_swatch_source_tag};
+pub(in crate::cmd) use vectorcraft_flatten::names::{numbered_swatch_copy, numbered_swatch_name};
 
-use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
 use super::super::swatchlib::taken_names;
@@ -1347,42 +1348,6 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
     };
     let (ours, theirs) = (relinked(&Relink::default(), ours), relinked(r, theirs));
     ours == theirs || comparable(&ours) == comparable(&theirs)
-}
-
-/// A symbol's Symbol Options, which its document keeps by symbol name: copied with the symbol and
-/// given to it under the name pasting adds it as.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SymbolOptions {
-    /// Natural size `(w, h)` (`None`: the document records none).
-    pub size: Option<(f64, f64)>,
-    pub registration: SymbolRegistration,
-    pub export_type: SymbolExportType,
-    /// 9-slice guides (`None`: 9-slice scaling off).
-    pub nine_slice: Option<SymbolNineSlice>,
-    /// Align to Pixel Grid.
-    pub pixel_aligned: bool,
-}
-
-impl SymbolOptions {
-    /// The options `d` keeps for symbol `name`.
-    pub(in crate::cmd) fn of(d: &Document, name: &str) -> Self {
-        Self {
-            size: stored_natural_size(d, name),
-            registration: d.symbol_registration(name),
-            export_type: d.symbol_export_type(name),
-            nine_slice: d.symbol_nine_slice(name),
-            pixel_aligned: d.symbol_pixel_aligned(name),
-        }
-    }
-
-    /// Make them the options of `d`'s symbol `name`.
-    pub(in crate::cmd) fn give(&self, d: &mut Document, name: &str) {
-        set_natural_size(d, name, self.size);
-        d.set_symbol_registration(name, self.registration);
-        d.set_symbol_export_type(name, self.export_type);
-        d.set_symbol_nine_slice(name, self.nine_slice);
-        d.set_symbol_pixel_aligned(name, self.pixel_aligned);
-    }
 }
 
 /// A character or paragraph style, symbol (with the Symbol Options copied with it), pattern or
@@ -3063,44 +3028,6 @@ impl SwatchIndex {
 fn plate_copy_heads(base: &str) -> BTreeSet<String> {
     let numbers = (0..).map_while(|digits| 10usize.checked_pow(digits));
     numbers.filter_map(|i| Some(numbered_swatch_name(base, i, true).rsplit_once(' ')?.0.to_string())).collect()
-}
-
-/// Whether a name ends in the fingerprint syntax of a shortened swatch copy.
-fn has_swatch_source_tag(name: &str) -> bool {
-    name.rsplit_once('~').is_some_and(|(_, tag)| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// Old aliases reserved 21 bytes for numbering and could lose up to three more at a UTF-8 boundary.
-fn could_be_legacy_plate_prefix(name: &str) -> bool {
-    let limit = vectorcraft_doc::separated::MAX_NAME - 21;
-    (limit - 3..=limit).contains(&name.len())
-}
-
-/// A numbered swatch copy, shortening only raster plate names at a UTF-8 boundary.
-pub(in crate::cmd) fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
-    let number = format!(" {i}");
-    let source_tag = has_swatch_source_tag(base);
-    let needs_shortening = base.len().saturating_add(number.len()) > vectorcraft_doc::separated::MAX_NAME;
-    let suffix = if plate && (source_tag || needs_shortening || could_be_legacy_plate_prefix(base)) {
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(base.as_bytes());
-        format!("~{digest:x}{number}")
-    } else {
-        number
-    };
-    let mut end = base.len();
-    if plate {
-        end = end.min(vectorcraft_doc::separated::MAX_NAME.saturating_sub(suffix.len()));
-        while !base.is_char_boundary(end) {
-            end -= 1;
-        }
-    }
-    format!("{}{suffix}", &base[..end])
-}
-
-/// Whether a name is a numbered copy produced for a raster plate swatch.
-pub(in crate::cmd) fn numbered_swatch_copy(base: &str, name: &str) -> bool {
-    name.rsplit_once(' ').is_some_and(|(_, suffix)| suffix.parse::<usize>().is_ok_and(|i| i >= 2 && numbered_swatch_name(base, i, true) == name))
 }
 
 /// A plate copy with ambiguous provenance must carry the full source name's tag.

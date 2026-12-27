@@ -1,10 +1,16 @@
-use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use craft_geom::{Affine, Point, Rect, shapes};
-use vectorcraft_color::{GradientMethod, GradientPaint};
+use craft_image_codecs::{ChannelLayout, SampleType};
+use serde_json::json;
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
-    CharStyle, FillLayer, ImageObject, InlineArt, NodeId, PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
+    PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
+use vectorcraft_flatten::spots::{FlattenedSpots, Spots, coverage, uncolor};
 
 fn document() -> Document {
     let mut s = crate::Session::new();

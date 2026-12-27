@@ -12,8 +12,7 @@ use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, Im
 pub use vectorcraft_engine_base::file_name;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
-    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata,
-    samples_png, size_note, stored,
+    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, samples_png, size_note, stored,
 };
 use vectorcraft_import::load::{PSD_CLIP_LEFT_OUT, image_doc};
 pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};

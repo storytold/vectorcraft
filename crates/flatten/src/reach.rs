@@ -919,7 +919,7 @@ fn within(l: (Point, Point), corners: &[Point], margin: f64) -> bool {
 }
 
 /// How far `p` is from the line between `a` and `b`.
-fn beside(p: Point, a: Point, b: Point) -> f64 {
+pub fn beside(p: Point, a: Point, b: Point) -> f64 {
     let along = ((p - a).dot(b - a) / (b - a).hypot2()).clamp(0.0, 1.0);
     if along.is_nan() { p.distance(a) } else { p.distance(a.lerp(b, along)) }
 }
