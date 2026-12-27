@@ -56,19 +56,30 @@ pub fn symbols_note() -> String {
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
 /// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
 /// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
-/// the sink in effect here ([`crate::cancel::scope`]).
+/// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
+/// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
+/// ([`crate::source_icc::watch_inks`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
+    // The memory a test leaves for images on this thread is left on that one too.
+    #[cfg(any(test, feature = "image-room"))]
+    let room = crate::cmyk::image_room();
+    #[cfg(any(test, feature = "image-room"))]
+    let f = move || crate::cmyk::with_image_room(room, &f);
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use crate::source_icc::Handed;
         let carried = crate::cancel::carried();
+        let colors = Handed::over();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
             let f = &f;
-            let thread =
-                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || crate::cancel::run_carried(carried, relay, f)).ok()?;
+            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(f));
+            let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work).ok()?;
             // Returns once the thread has ended.
             handover.pass_on();
-            Some(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            let (done, inks) = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Handed::take_back(inks);
+            Some(done)
         });
         if let Some(done) = threaded {
             return done;
@@ -171,8 +182,11 @@ fn compound_shape_area(n: &Node, limits: &mut ShapeLimits) -> Option<PathData> {
             return None;
         }
         segments += 1 + path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>();
-        parts.push((path, rule));
-        modes.push(c.extras().shape_mode);
+        // A member without points takes no part, and does not start the area.
+        if !path.is_empty() {
+            parts.push((path, rule));
+            modes.push(c.extras().shape_mode);
+        }
         if pairs(segments) > limits.room || pairs(parts.len()) > MAX_SHAPE_PAIRS {
             return None;
         }
@@ -215,18 +229,22 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
     if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
         return;
     }
-    // Only a container isolates its art wherever it is drawn (a PDF isolates no single path), so
-    // an object whose fills or strokes blend stays as it is.
+    // Isolation has nothing to do for an object that is not a container, shows no symbol, and whose
+    // fills and strokes do not blend. What a container holds can be of any depth, so it isn't looked
+    // into, and neither is the art of a symbol.
     let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
-    if n.isolate && !container && c.blends_through() {
-        return;
-    }
+    let shows_symbols = match &c.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+        _ => false,
+    };
+    let isolates = n.isolate && (container || shows_symbols || c.blends_through());
     let c = Arc::make_mut(c);
     c.opacity *= n.opacity;
     if n.blend != BlendMode::Normal {
         c.blend = n.blend;
     }
-    c.isolate |= n.isolate && container;
+    c.isolate |= isolates;
 }
 
 /// Bring `nodes` within the cap. An object that only its opacity mask takes past it stays without
@@ -236,13 +254,16 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
 ///
 /// Merge what is deeper than [`MAX_DEPTH`] in `nodes` (each `depth` deep) into the group around
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
-/// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
-/// whether anything changed. Recurses no deeper than the cap. With `clips`, the first of `nodes` is
-/// the clipping path of the object that holds them.
-fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut ShapeLimits) -> bool {
+/// an opacity mask too deep are left out); what it held stays hidden or locked as it was. The
+/// first object of a container marked as a clipping path takes its mark. Returns whether anything
+/// changed. Recurses no deeper than the cap. With `clips`, one of `nodes` is the clipping path of
+/// the object that holds them: the marked one, else the first. With `file`, a clip's clipping path
+/// is its first member whatever is marked.
+fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, file: bool, limits: &mut ShapeLimits) -> bool {
     if !nested_deeper(nodes, depth) {
         return false;
     }
+    let by_mark = !file && nodes.iter().any(|c| c.is_clipping_path());
     // The list is rebuilt in order rather than spliced in place: replacing one container of many
     // by what it holds would move all the siblings after it each time.
     let mut out = Vec::with_capacity(nodes.len());
@@ -278,17 +299,27 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut Sha
         if depth < MAX_DEPTH {
             let clips = n.clips();
             if let Some(ch) = n.children_mut() {
-                limit(ch, depth + 1, clips, limits);
+                limit(ch, depth + 1, clips, file, limits);
             }
             out.push(a);
             continue;
         }
-        let clip = n.clips();
+        let clip = if file { n.clips().then_some(0) } else { n.clipping_path_index() };
         let (visible, locked) = (n.visible, n.locked);
         let area = compound_shape_area(n, limits);
+        let clipping = !file && n.is_clipping_path();
+        let clips_holder = clips && if by_mark { clipping && !out.iter().any(|c| c.is_clipping_path()) } else { out.is_empty() };
         let mut held = n.children_mut().map(std::mem::take).unwrap_or_default();
-        if clip && !held.is_empty() {
-            held.remove(0);
+        if let Some(k) = clip.filter(|&k| k < held.len()) {
+            held.remove(k);
+        }
+        // The first object of a clipping path that is merged clips in its place. A compound shape
+        // that becomes a path keeps the mark.
+        if clipping
+            && area.is_none()
+            && let Some(first) = held.iter_mut().find(|c| !c.is_ruler_guide())
+        {
+            Arc::make_mut(first).set_clipping_path(true);
         }
         let stays = area.is_some();
         if let Some(area) = area {
@@ -299,11 +330,11 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut Sha
             n.appearance.contents_index = None;
             // A clipping path paints its fills and strokes when it is a path, and not when it is a
             // compound shape ([`Node::clip_paint`]).
-            if clips && out.is_empty() {
+            if clips_holder {
                 n.appearance.items.clear();
             }
             n.extras_mut().compound_shape = false;
-        } else if !clip {
+        } else if clip.is_none() {
             pass_transparency(n, &mut held);
         }
         for c in &mut held {
@@ -332,9 +363,9 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut Sha
 
 /// [`limit`] for art that is one object (a symbol's, a graph design's). The object itself is 1
 /// deep, so it stays the one object it is.
-fn limit_one(art: &mut Arc<Node>, limits: &mut ShapeLimits) -> bool {
+fn limit_one(art: &mut Arc<Node>, file: bool, limits: &mut ShapeLimits) -> bool {
     let mut held = vec![art.clone()];
-    if limit(&mut held, 1, false, limits)
+    if limit(&mut held, 1, false, file, limits)
         && let Some(one) = held.pop()
     {
         *art = one;
@@ -591,16 +622,17 @@ impl Document {
     }
 
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
-    /// patterns were left out.
-    fn limit_depths(&mut self) -> (bool, bool) {
+    /// patterns were left out. With `file`, the first member of each clip is its clipping path
+    /// ([`Self::limit_file_depth_noting`]).
+    fn limit_depths(&mut self, file: bool) -> (bool, bool) {
         let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas };
-        let mut merged = limit(&mut self.layers, 1, false, &mut limits);
+        let mut merged = limit(&mut self.layers, 1, false, file, &mut limits);
         for art in self.symbols.iter_mut().map(|s| &mut s.art).chain(self.graph_designs.iter_mut().map(|g| &mut g.art)) {
-            merged |= limit_one(art, &mut limits);
+            merged |= limit_one(art, file, &mut limits);
         }
         let original = self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut());
         for p in self.patterns.iter_mut().chain(original) {
-            merged |= limit(&mut p.art, 1, false, &mut limits);
+            merged |= limit(&mut p.art, 1, false, file, &mut limits);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
             return (merged, false);
@@ -645,23 +677,98 @@ impl Document {
     /// drawn (inside their own symbol or pattern, or deeper than [`MAX_DRAWN_DEPTH`]). What an
     /// importer does to what it read. Returns whether anything changed.
     pub fn limit_depth(&mut self) -> bool {
-        let (merged, left_out) = self.limit_depths();
+        let (merged, left_out) = self.limit_depths(false);
         merged || left_out
     }
 
     /// [`Self::limit_depth`], adding [`merged_note`] and [`symbols_note`] to an importer's
-    /// `warnings` for what it did.
+    /// `warnings` for what it did, each once however often an import does it.
     pub fn limit_depth_noting(&mut self, warnings: &mut Vec<String>) {
-        let (merged, left_out) = self.limit_depths();
-        warnings.extend(merged.then(merged_note));
-        warnings.extend(left_out.then(symbols_note));
+        self.limit_depth_noting_order(warnings, false);
+    }
+
+    /// Recover file trees using the first member as the mask, before stale marks are cleared.
+    pub fn limit_file_depth_noting(&mut self, warnings: &mut Vec<String>) {
+        self.limit_depth_noting_order(warnings, true);
+    }
+
+    fn limit_depth_noting_order(&mut self, warnings: &mut Vec<String>, file: bool) {
+        let (merged, left_out) = self.limit_depths(file);
+        note_once(merged, left_out, warnings);
+    }
+
+    /// Brings `nodes` within the caps for a place in this document's layers where each is `depth`
+    /// deep (at most [`MAX_DEPTH`]), as [`Self::limit_depth`] does to what the layers hold. The
+    /// notes of what it did go to `warnings`, each once. Returns whether anything changed.
+    pub fn limit_art_noting(&self, nodes: &mut Vec<Arc<Node>>, depth: usize, warnings: &mut Vec<String>) -> bool {
+        let merged = limit(nodes, depth, false, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas });
+        let left_out = !(self.symbols.is_empty() && self.patterns.is_empty()) && {
+            let heights = heights(&self.symbols, &self.patterns);
+            strip(nodes, depth, &|used: Def, at: usize| undrawable(&heights, used, at))
+        };
+        note_once(merged, left_out, warnings);
+        merged || left_out
+    }
+}
+
+/// Adds [`merged_note`] when objects were `merged`, and [`symbols_note`] when uses of symbols or
+/// patterns were `left_out`, to `warnings`, unless it has them.
+fn note_once(merged: bool, left_out: bool, warnings: &mut Vec<String>) {
+    for note in [merged.then(merged_note), left_out.then(symbols_note)].into_iter().flatten() {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_color::cms;
+
     use super::*;
-    use crate::{NodeId, OpacityMask};
+    use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
+
+    /// A thread with a deep stack converts colors as the thread that asked for it does.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        let green = vectorcraft_color::Color::rgb(0.2, 0.7, 0.3);
+        let usual = with_deep_stack(|| green.to_rgb());
+        let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
+        assert_ne!(here, usual);
+        assert_eq!(there, here);
+    }
+
+    /// A clip merged at the depth cap loses its first member when read from a file, where a mark
+    /// on another member can be stale, and its marked member otherwise.
+    #[test]
+    fn depth_recovery_uses_file_order_only_for_files() {
+        let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Standard };
+        for file in [false, true] {
+            let leaf = |id| Arc::new(Node::path(NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+            let mut marked = leaf(2);
+            Arc::make_mut(&mut marked).set_clipping_path(true);
+            let mut nodes = vec![Arc::new(Node::new(NodeId(3), NodeKind::Group { children: vec![leaf(1), marked], clip: true }))];
+            assert!(limit(&mut nodes, MAX_DEPTH, false, file, &mut limits));
+            assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [if file { 2 } else { 1 }]);
+            assert!(!limit(&mut nodes, MAX_DEPTH, false, file, &mut limits), "recovery is stable");
+        }
+    }
+
+    /// A clipping path at the depth cap is merged into its clip, and its first object clips there
+    /// though the art lies under it.
+    #[test]
+    fn what_replaces_a_deep_clipping_path_still_clips() {
+        let leaf = |id| Arc::new(Node::path(NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+        let mut mask = Node::group(NodeId(2), vec![leaf(3), leaf(4)]);
+        mask.set_clipping_path(true);
+        let mut nodes = vec![Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![leaf(1), Arc::new(mask)], clip: true }))];
+        let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Standard };
+        assert!(limit(&mut nodes, MAX_DEPTH - 1, false, false, &mut limits));
+        let ids: Vec<u64> = nodes[0].children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(ids, [1, 3, 4]);
+        assert_eq!(nodes[0].clipping_path().map(|n| n.id), Some(NodeId(3)));
+    }
 
     /// One path in `levels` groups, each holding a second path beside the next group.
     fn nested(levels: usize) -> Arc<Node> {
@@ -900,6 +1007,24 @@ mod tests {
         }
     }
 
+    /// A member without points takes no part in the area, under another member or over it.
+    #[test]
+    fn a_compound_shape_at_the_cap_leaves_out_a_member_without_points() {
+        let empty = || Node::path(NodeId(702), PathData::default(), Default::default());
+        for (mode, at) in [(ShapeMode::Intersect, 1), (ShapeMode::Subtract, 0)] {
+            let mut bar = bar(701, 0.0, 10.0);
+            bar.extras_mut().shape_mode = mode;
+            let mut members = vec![bar];
+            members.insert(at, empty());
+            members[at].extras_mut().shape_mode = mode;
+            let d = in_group_at_cap(compound_shape(members));
+            assert_eq!(held(&d), [700], "{mode:?}");
+            let kept = d.node(NodeId(700)).expect("the shape stays");
+            let area = craft_pathops::area(kept.path_data().expect("one path"), FillRule::NonZero).abs();
+            assert!((area - 100.0).abs() < 1e-6, "{mode:?}: {area}");
+        }
+    }
+
     /// A compound path in a compound shape takes part with its hole. A hidden member and a guide
     /// take no part and stay. The shape still clips the group it is the clipping path of, and
     /// paints nothing there, as before.
@@ -953,7 +1078,7 @@ mod tests {
     fn compound_shapes_at_the_cap_share_the_room_for_their_areas() {
         let shape = || Arc::new(compound_shape(vec![bar(701, 0.0, 10.0), bar(702, 5.0, 15.0)]));
         let (mut nodes, mut limits) = (vec![shape(), shape()], ShapeLimits { room: 60, canvas: CanvasKind::Standard });
-        assert!(limit(&mut nodes, MAX_DEPTH, false, &mut limits));
+        assert!(limit(&mut nodes, MAX_DEPTH, false, false, &mut limits));
         assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [700, 701, 702]);
         assert_eq!(limits.room, 15);
     }
@@ -971,7 +1096,7 @@ mod tests {
 
         // On an infinite canvas the member is within it, and the shape becomes one path.
         let mut nodes = vec![Arc::new(shape)];
-        assert!(limit(&mut nodes, MAX_DEPTH, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Infinite }));
+        assert!(limit(&mut nodes, MAX_DEPTH, false, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Infinite }));
         assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [700]);
     }
 
@@ -998,6 +1123,37 @@ mod tests {
         (isolated.opacity, isolated.isolate) = (0.5, true);
         let d = in_group_at_cap(isolated);
         assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, false)));
+
+        // A path whose own fill blends isolates it as the group around it did, through an inner group.
+        let mut fill = bar(701, 0.0, 10.0);
+        fill.appearance = painted(1, "none").appearance.clone();
+        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
+            f.blend = BlendMode::Multiply;
+        }
+        assert!(fill.blends_through());
+        let mut inner = Node::group(NodeId(703), vec![Arc::new(fill)]);
+        inner.opacity = 0.5;
+        let mut fills = Node::group(NodeId(704), vec![Arc::new(inner)]);
+        fills.isolate = true;
+        let d = in_group_at_cap(fills);
+        assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.blend, n.isolate)), Some((0.5, BlendMode::Normal, true)));
+    }
+
+    /// The art of a symbol may blend with what is below it, so an instance or type with an inline
+    /// graphic isolates it when the group around it did.
+    #[test]
+    fn what_shows_a_symbol_in_an_isolated_group_at_the_cap_isolates_it() {
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        t.runs = vec![TextRun::inline(InlineArt::new("Art"), CharStyle::default())];
+        for (name, kind) in [("instance", instance), ("type", NodeKind::Text(Box::new(t)))] {
+            for isolate in [false, true] {
+                let mut g = Node::group(NodeId(703), vec![Arc::new(Node::new(NodeId(701), kind.clone()))]);
+                (g.opacity, g.isolate) = (0.5, isolate);
+                let d = in_group_at_cap(g);
+                assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, isolate)), "{name}");
+            }
+        }
     }
 
     /// Objects keep their own look when a group at the cap holds several, or paints, blends or
@@ -1022,19 +1178,8 @@ mod tests {
         let (mut blends, mut isolates) = (group(vec![blended()]), group(vec![blended()]));
         blends.blend = BlendMode::Multiply;
         isolates.isolate = true;
-        // Isolation carries through the inner group to a path whose own fill blends.
-        let mut fill = one();
-        fill.appearance = painted(1, "none").appearance.clone();
-        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
-            f.blend = BlendMode::Multiply;
-        }
-        assert!(fill.blends_through());
-        let mut fills = Node::group(NodeId(704), vec![Arc::new(group(vec![fill]))]);
-        fills.isolate = true;
         let two = group(vec![one(), bar(702, 5.0, 15.0)]);
-        for (case, g) in
-            [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates), ("fills", fills)]
-        {
+        for (case, g) in [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates)] {
             assert_eq!(in_group_at_cap(g).node(NodeId(701)).map(|n| n.opacity), Some(1.0), "{case}");
         }
         // The object's own blend mode shows through a group that has only an opacity.
@@ -1235,6 +1380,50 @@ mod tests {
         // A chain of any length is measured, not walked by recursion.
         let mut d = symbols(100_000, 0, "none");
         assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+    }
+
+    #[test]
+    fn art_is_limited_for_the_depth_it_goes_to() {
+        // s0 draws one object less deep than is allowed: its instance fits only 1 deep.
+        let mut d = symbols(1, MAX_DEPTH - 1, "s1");
+        while d.symbols.len() < MAX_DRAWN_DEPTH / MAX_DEPTH {
+            let i = d.symbols.len();
+            // The last one is a path, one object less deep.
+            let last = i + 1 == MAX_DRAWN_DEPTH / MAX_DEPTH;
+            let mut art = if last { painted(4, "none") } else { instance(4, &format!("s{}", i + 1)) };
+            for _ in 0..MAX_DEPTH - 1 - usize::from(last) {
+                art = Arc::new(Node::group(NodeId(5), vec![art]));
+            }
+            d.symbols.push(crate::Symbol { dynamic: false, name: format!("s{i}"), art });
+        }
+        let mut warnings = vec![];
+        for (depth, kept) in [(1, 1), (2, 0), (3, 0)] {
+            let mut art = vec![instance(6, "s0")];
+            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), kept == 0, "{depth}");
+            assert_eq!(art.len(), kept, "{depth}");
+        }
+        assert_eq!(warnings, [symbols_note()], "each note once");
+        // Groups around a path, which is MAX_DEPTH deep in the first place and merged in the next.
+        for (depth, merged) in [(3, false), (4, true)] {
+            let mut art = vec![nested(MAX_DEPTH - 3)];
+            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), merged, "{depth}");
+            assert!(!nested_deeper(&art, depth), "{depth}");
+        }
+        assert_eq!(warnings, [symbols_note(), merged_note()]);
+    }
+
+    /// An import can bring its document within the caps again after it adds objects.
+    #[test]
+    fn a_document_limited_twice_has_the_note_once() {
+        let mut d = Document::new(10.0, 10.0);
+        let mut warnings = vec![];
+        for id in [1, 2] {
+            d.layers = vec![Arc::new(Node::group(NodeId(id), vec![nested(MAX_DEPTH + 3)]))];
+            assert!(d.too_deep(None), "{id}");
+            d.limit_depth_noting(&mut warnings);
+            assert!(!d.too_deep(None), "{id}");
+        }
+        assert_eq!(warnings, [merged_note()]);
     }
 
     #[test]

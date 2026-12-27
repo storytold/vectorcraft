@@ -58,6 +58,7 @@ mod import_lines;
 mod import_mask;
 mod import_profile;
 pub use import_profile::is_cmyk_profile_note;
+mod import_reach;
 mod import_scan;
 mod import_shading;
 mod import_syllables;
@@ -83,12 +84,12 @@ mod tags;
 mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
-    PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
-    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
+    PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
+    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -98,7 +99,7 @@ pub use import_scan::form_content_limit;
 pub use import_shading::function_evaluation_limit;
 pub use import_text::style_split;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
-pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers};
+pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers, keeps_spot_plates};
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
@@ -189,6 +190,10 @@ pub struct ImportOptions {
     /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
     /// numbers gives a solid stroke either way.
     pub strokes_in_range: bool,
+    /// The document has the default swatches, and a spot ink with the name of one gets a numbered
+    /// name (default); off, it has only the file's swatches, so its inks keep the names they have in
+    /// the file, for a caller that names them among the swatches of a document of its own.
+    pub default_swatches: bool,
 }
 
 impl Default for ImportOptions {
@@ -205,6 +210,7 @@ impl Default for ImportOptions {
             embedded_fonts: true,
             line_outlines: true,
             strokes_in_range: true,
+            default_swatches: true,
         }
     }
 }
@@ -279,6 +285,10 @@ pub enum PdfError {
     /// The caller asked for the export to stop ([`vectorcraft_doc::cancel`]).
     #[error("cancelled")]
     Cancelled,
+    /// Separations that print an image whose own plates ([`vectorcraft_doc::separated`]) or CMYK ink
+    /// amounts there isn't enough memory for.
+    #[error("there isn't enough memory for the ink plates of an image")]
+    NoPlateMemory,
     #[error("cannot read PDF: {0}")]
     Parse(String),
     #[error("the PDF has no pages")]

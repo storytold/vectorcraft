@@ -13,7 +13,7 @@ pub(crate) use cut_edge::{continuous_tone, settle_cut_edges};
 pub use denoise::denoise;
 #[cfg(test)]
 pub(crate) use denoise::denoise_keeping;
-pub(crate) use denoise::{Source, denoise_nearest};
+pub(crate) use denoise::{Source, denoise_scaled};
 pub use palette::FULL_TONE_MAX;
 use palette::{Bin, HistKey, TracedAs, Used, color_palette, flat_count, flat_palette, kmeans_1d, labs, nearest_1d, nearest_lab, nearest_library};
 #[cfg(test)]
@@ -146,7 +146,7 @@ pub(crate) fn quantize_keeping(img: &Raster, params: &TraceParams) -> (Quantized
                 // that color and of the color on the other side of it (see `rare_colours`).
                 let mut traced_as: Vec<TracedAs> = vec![];
                 if flat_auto {
-                    let (found, blends) = rare_colours(img, &own_choosing, &choose, &hk, &centers);
+                    let (found, blends) = rare_colours(img, &own_choosing, &choose, &hk, &centers, params.pixel_area());
                     if !found.is_empty() {
                         let common = centers.len();
                         traced_as = blends;

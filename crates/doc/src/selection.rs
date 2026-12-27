@@ -587,6 +587,21 @@ impl Selection {
         }
         craft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
     }
+    /// The angle the selection's bounding box stands at in `doc` (counter-clockwise degrees): the
+    /// one the outermost selected objects share ([`Document::bbox_angle`]), so an object inside
+    /// another selected one adds none. 0 when their angles differ, and with direct-selected
+    /// anchors, whose box ([`Self::anchor_bounds`]) is square to the page.
+    pub fn box_angle(&self, doc: &Document) -> f64 {
+        // The first anchor found settles it. The bounds of the whole objects count only without one.
+        let mut anchors = self.anchors.iter().filter_map(|(id, set)| match &doc.node(*id)?.kind {
+            NodeKind::Path { path, .. } => set.iter().find_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)),
+            _ => None,
+        });
+        if anchors.next().is_some() || self.anchor_bounds(doc, false).is_some() {
+            return 0.0;
+        }
+        doc.bbox_angle(&crate::hit::outermost(doc, &self.objects))
+    }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
         self.anchors_box_in(doc, |_| Affine::IDENTITY)
@@ -710,10 +725,10 @@ impl Selection {
             self.key_anchor = None;
         }
         // A selected part needs its instance selected alone, with no guides, its symbol dynamic
-        // and the object still in the symbol's art as a path, compound path or type, where neither
-        // it nor a group or layer around it is hidden, locked or a template.
+        // and the object still in the symbol's art as a path, compound path, type or symbol
+        // instance, where neither it nor a group or layer around it is hidden, locked or a template.
         let editable_part = |art: &crate::Node, path: &[u32]| {
-            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::takes_part_paint)
+            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::selectable_part)
                 && (0..=path.len())
                     .all(|k| crate::symbol_overrides::part(art, &path[..k]).is_some_and(|n| n.visible && !n.locked && !n.is_template()))
         };

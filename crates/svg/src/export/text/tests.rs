@@ -265,7 +265,10 @@ fn writer_cases() -> Vec<(&'static str, Document, crate::ExportOptions, u64, u64
     inside.runs.push(TextRun::new(" plain", style()));
     inside.runs[0].style = CharStyle { underline: true, ..stroked(StrokeAlign::Inside) };
     let outside = TextObject::point(Point::new(20.0, 20.0), "Outside", stroked(StrokeAlign::Outside));
+    let mut unpainted = point("Filled type");
+    unpainted.runs[0].style.fill = Paint::None;
     vec![
+        ("unpainted point type with a fill", doc_of(unpainted, red_fill()), opts(), 1, 1),
         ("point type", doc_of(point("Plain type"), vec![]), opts(), 1, 1),
         ("point type with a fill", doc_of(point("Filled type"), red_fill()), opts(), 1, 2),
         ("type on a path", doc_of(on_path("Type on a path", style()), vec![]), opts(), 1, 2),
@@ -534,6 +537,31 @@ fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
     assert!(!source.contains(crate::source::PATH_KEY), "{source}");
 }
 
+/// The element SVG Source marks for a type object shows the object's own opacity, and the text
+/// inside it that of the object's fill.
+#[test]
+fn svg_source_keeps_the_opacity_of_an_own_fill_off_the_object() {
+    let mut t = point("A");
+    t.runs[0].style.fill = Paint::None;
+    let mut items = red_fill();
+    if let Some(AppearanceItem::Fill(f)) = items.first_mut() {
+        f.opacity = 0.5;
+    }
+    let mut doc = doc_of(t, items);
+    doc.node_mut_at(&[0, 0]).unwrap().opacity = 0.75;
+
+    let source = crate::source::project(&doc).source;
+    let tag = |name: &str| {
+        let tag = source.split(name).nth(1).unwrap_or_else(|| panic!("no {name}: {source}"));
+        &tag[..tag.find('>').unwrap()]
+    };
+    let text = tag("<text ");
+    assert!(text.contains("opacity=\"0.5\"") && text.contains("fill=\"#ff0000\"") && !text.contains("data-vc-source-node"), "{source}");
+    let object = source.lines().rfind(|l| l.contains("data-vc-source-node")).unwrap();
+    assert!(object.contains("<g ") && object.contains(" opacity=\"0.75\""), "{source}");
+    assert!(!source.contains("<path "), "{source}");
+}
+
 /// A line end or the start of a run splits a joined word where Arabic letters stand on both sides of
 /// it, marks and invisible format characters between them included, and not at a space, a line break,
 /// a zero width non-joiner or in Hebrew.
@@ -657,6 +685,47 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
         // Only the full stop on the second line is drawn right to left.
         assert!(lay.glyphs.iter().any(|g| g.rtl) && lay.glyphs.iter().filter(|g| g.byte < 3).all(|g| !g.rtl), "{pair}");
         assert_eq!(embedded_fonts_draw_bidi(&t, &lay), live, "{pair}");
+    }
+}
+
+/// The canvas draws an underline from the first glyph of its run on the line, at the height that glyph
+/// stands at: a mark that the font moves from its letter takes the line with it.
+#[test]
+fn an_underline_is_as_far_off_as_the_first_glyph_puts_it() {
+    let db = FontDb::global();
+    let lined = CharStyle { underline: true, baseline_shift: 2.0, ..style() };
+    for (text, bidi) in [("gypsy", false), ("\u{5D0}\u{5D1} abc", true)] {
+        let t = TextObject::point(Point::new(20.0, 20.0), text, lined.clone());
+        let mut lay = vectorcraft_text::layout(db, &t);
+        lay.glyphs[0].xf = Affine::translate((0.0, -3.0)) * lay.glyphs[0].xf;
+        let bars = vectorcraft_text::decorations(&lay, db, &t);
+        assert_eq!(bars.len(), 1, "{text}");
+        let top = craft_geom::kurbo::Shape::bounding_box(&bars[0].1).y0;
+        let seg = if bidi { bidi_lines(&t, &lay).unwrap().1.remove(0).segs.remove(0) } else { text_lines(&t, &lay, false).remove(0).segs.remove(0) };
+        let below = seg.decoration_metrics(&lined).unwrap().underline_offset * lined.size;
+        assert!((seg.y - lined.baseline_shift + below - top).abs() < 1e-9, "{text}: {below} below the baseline for a line at {top}");
+    }
+}
+
+/// The canvas draws a run that other characters part with a line for each part, by the first glyph of
+/// the part. One `<tspan>` can't give two of them: where they differ, the reader chooses.
+#[test]
+fn a_parted_run_gives_the_line_its_parts_share() {
+    let db = FontDb::global();
+    // Drawn as "ab ", the two letters of the other run, the run's letter and " cd".
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "ab \u{5D0}", CharStyle { underline: true, ..style() });
+    t.runs.push(TextRun::new("\u{5D1}\u{5D2} cd", style()));
+    t.para.direction = Some(vectorcraft_doc::ParaDirection::LeftToRight);
+    let mut lay = vectorcraft_text::layout(db, &t);
+    let first = lay.glyphs[0].font_id;
+    let after = lay.glyphs.iter().position(|g| g.run == 1).unwrap();
+    let part = after + lay.glyphs[after..].iter().position(|g| g.run == 0).unwrap();
+    let other = db.resolve("Inter", "Regular").unwrap().0.id();
+    for (font, shared) in [(first, true), (other, false)] {
+        lay.glyphs[part].font_id = font;
+        assert_eq!(vectorcraft_text::decorations(&lay, db, &t).len(), 2, "{shared}");
+        let by = runs_lines_by(&lay, &lay.lines[0]);
+        assert_eq!(by[&0].map(|(font, _)| font), shared.then_some(first), "{by:?}");
     }
 }
 

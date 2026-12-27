@@ -10,15 +10,17 @@
 //! the reader's own reading ([`crate::import::read_brush_object`]) before it is written: one the
 //! reader would read as another brush is left out.
 
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, SubPath};
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Calligraphic, Colorization, Direction, Scatter, Variation};
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer};
 
+use super::meshes::SETTLE_SHOWN;
 use super::{Writer, Xy};
 use crate::ai_ops;
 use crate::ps;
@@ -40,8 +42,107 @@ pub(super) struct BrushOut {
     pub art: Option<Node>,
     /// Its art section to write ([`Writer::brush_blocks`] writes it).
     section: Option<SectionArt>,
+    /// The colors [`Self::art`] draws with, collected once, when the first path is checked
+    /// ([`Writer::shades_as_drawn`]).
+    colors: OnceCell<ArtColors>,
     /// A path whose art style names it at its own settings is read with the brush on its stroke.
     pub live: bool,
+}
+
+/// Most colors of a brush's art checked for each stroke paint ([`ArtColors::shades_kept`]): as many
+/// as the reader compares for a brush in Tints and Shades.
+const MAX_SHADES: usize = 256;
+
+/// Most answers [`Writer::shades_as_drawn`] keeps; it starts again after as many.
+const MAX_AS_DRAWN: usize = 4096;
+
+/// Has path or compound path `n` no length and no height?
+fn is_point(n: &Node) -> bool {
+    n.geometric_bounds().is_none_or(|b| b.width().max(b.height()) <= 1e-9)
+}
+
+/// The colors a brush's art (checked by [`plain_art`]) draws with, each once, without those of hidden
+/// members, of fills and strokes that paint nothing ([`super::visible_items`]), and of points that draw
+/// nothing (a fill, or a stroke with butt caps).
+#[derive(Default)]
+struct ArtColors {
+    /// The first [`MAX_SHADES`] of them.
+    paints: Vec<Paint>,
+    /// [`Self::paints`] as the reader reads them back ([`ai_ops::paint_in_mode`]).
+    read: Vec<Paint>,
+    /// There are more.
+    more: bool,
+    /// The document's data holds one of them in another color model ([`is_converted`]).
+    converted: bool,
+}
+
+/// Does the data of `doc` hold solid paint `p` in another color than its own ([`ai_ops::paint_in_mode`])?
+fn is_converted(doc: &Document, p: &Paint) -> bool {
+    matches!(p, Paint::Solid { color: Color::Rgb { .. } | Color::Lab { .. }, .. }) && ai_ops::paint_in_mode(doc, p.clone()) != *p
+}
+
+impl ArtColors {
+    fn of(doc: &Document, art: &Node) -> Self {
+        fn collect(doc: &Document, n: &Node, seen: &mut HashSet<String>, out: &mut ArtColors) {
+            if !n.visible {
+                return;
+            }
+            // The members of a compound path paint nothing.
+            if let NodeKind::Group { children, .. } = &n.kind {
+                children.iter().for_each(|c| collect(doc, c, seen, out));
+                return;
+            }
+            let point = is_point(n);
+            for i in super::visible_items(n) {
+                let draws = !point || matches!(i, AppearanceItem::Stroke(s) if s.cap != LineCap::Butt);
+                let p = i.paint();
+                if !draws || !matches!(p, Paint::Solid { .. }) {
+                    continue;
+                }
+                out.converted = out.converted || is_converted(doc, p);
+                if !out.more && seen.insert(format!("{p:?}")) {
+                    if out.paints.len() < MAX_SHADES {
+                        out.paints.push(p.clone());
+                    } else {
+                        out.more = true;
+                    }
+                }
+            }
+        }
+        let mut out = Self::default();
+        collect(doc, art, &mut HashSet::new(), &mut out);
+        out.read = out.paints.iter().map(|p| ai_ops::paint_in_mode(doc, p.clone())).collect();
+        out
+    }
+
+    /// Does the brush color this art by `mode` on a stroke of paint `stroke` as it does in the CMYK
+    /// document `doc`, once the file is read back, each color within [`SETTLE_SHOWN`] a channel? The
+    /// drawn look holds the colors mixed in the document, each converted to CMYK; the reader mixes the
+    /// brush's from the converted stroke and art ([`ai_ops::paint_in_mode`]). The tints and shades of
+    /// an RGB color mix in RGB, and those of its CMYK equivalent in CMYK, which can show other colors.
+    /// No for art of more than [`MAX_SHADES`] colors, unless none of its colors or the stroke's is
+    /// converted.
+    fn shades_kept(&self, doc: &Document, mode: Colorization, stroke: &Paint) -> bool {
+        if mode == Colorization::None || !(self.converted || is_converted(doc, stroke)) {
+            return true;
+        }
+        if self.more {
+            return false;
+        }
+        let colored = |paints: &[Paint], stroke: &Paint| -> Vec<Paint> {
+            let items = paints.iter().map(|p| AppearanceItem::Fill(FillLayer::new(p.clone()))).collect();
+            let mut n = Node::path(NodeId(0), PathData::new(vec![]), Appearance { items, ..Appearance::default() });
+            vectorcraft_brush::colorize(&mut n, mode, stroke);
+            n.appearance.items.iter().map(|i| i.paint().clone()).collect()
+        };
+        let written = |p: &Paint| ai_ops::paint_in_mode(doc, p.clone());
+        let drawn = colored(&self.paints, stroke);
+        let read = colored(&self.read, &written(stroke));
+        drawn.iter().zip(read).all(|(drawn, read)| match (written(drawn).color(), read.color()) {
+            (Some(a), Some(b)) => a.to_rgb().iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() <= SETTLE_SHOWN),
+            _ => true,
+        })
+    }
 }
 
 /// A brush's art section to write: its name, the art and the space it is written in
@@ -58,11 +159,31 @@ pub(super) struct Brushes {
     sections: usize,
     /// A brush of the document was left out.
     left_out: bool,
+    /// The art of one of them held more objects than there was room for.
+    pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
+    /// Whether a brush, by name, colors its art on a stroke of a paint as it is drawn once both are
+    /// read back ([`Writer::shades_as_drawn`]), by the brush's name and the paint.
+    as_drawn: HashMap<(String, String), bool>,
+}
+
+impl Brushes {
+    /// The reader's work comparing the colors of the paths checked so far
+    /// ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> usize {
+        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    }
+
+    /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
+    pub fn compare_back(&mut self, compared: usize) {
+        if let Some(read) = &mut self.read {
+            read.compare_back(compared);
+        }
+    }
 }
 
 /// A number with at most six decimals, as brush parameters hold factors.
@@ -207,12 +328,13 @@ const ART_SETTINGS: [(&str, &str); 14] = [
 ];
 
 /// An Art brush's parameters, its art the section `art`: `None` for options the reader doesn't read
-/// ([`art_settings`]).
-fn art_params(a: &ArtBrush, art: &str) -> Option<String> {
+/// ([`art_settings`]). The `newest` files have a field, `0 0`, that older versions' don't.
+fn art_params(a: &ArtBrush, art: &str, newest: bool) -> Option<String> {
     let settings = art_settings(a)?;
     let mut numbers = vec![1.0];
     numbers.extend(settings);
-    Some(format!("2 / {art}/ / / / / 0 0/ 5 0 0 0 /  {}", nums6(&numbers)))
+    let field = if newest { " 0 0/" } else { "" };
+    Some(format!("2 / {art}/ / / / /{field} 5 0 0 0 /  {}", nums6(&numbers)))
 }
 
 /// Most opacity masks in one another's art in a brush's art: a brush's art section writes its art
@@ -410,8 +532,8 @@ impl Writer<'_> {
         let (params, art) = match &b.kind {
             BrushKind::Calligraphic(c) => (calligraphic_params(c), None),
             BrushKind::Scatter(s) => (scatter_params(s, &section)?, Some((s.art.clone(), Affine::IDENTITY))),
-            BrushKind::Art(_) if self.v14 => return None,
-            BrushKind::Art(a) => (art_params(a, &section)?, Some((a.art.clone(), Affine::IDENTITY))),
+            BrushKind::Art(_) if !self.version.holds(15) => return None,
+            BrushKind::Art(a) => (art_params(a, &section, self.version.number().is_none())?, Some((a.art.clone(), Affine::IDENTITY))),
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => return None,
         };
         let read_art = match &art {
@@ -436,7 +558,7 @@ impl Writer<'_> {
             self.brush_set.sections += 1;
         }
         let section = art.map(|(a, to_section)| (section, a, to_section));
-        Some(BrushOut { brush: b.clone(), plugin, params, art: read_art, section, live: read.live })
+        Some(BrushOut { brush: b.clone(), plugin, params, art: read_art, section, colors: OnceCell::new(), live: read.live })
     }
 
     /// A brush's art section `name`: `art` written with `to_section` taking the document's space to
@@ -455,9 +577,9 @@ impl Writer<'_> {
             self.gs.replace(Xy::OPAQUE),
             (self.clip.take(), std::mem::take(&mut self.shown)),
             (self.block_start, self.block_end),
-            // The art is the brush's own: not on `%_` lines, in a drawn look or in a symbol that
-            // first uses the brush.
-            (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol)),
+            // The art is the brush's own: not on `%_` lines, in a drawn look, in a symbol or in a
+            // pattern's tile that first uses the brush.
+            (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol), self.tile_level.take()),
             // The document's objects written with art styles, and those warned about for their hidden
             // members, by id: none of them is the brush's art, which may hold objects with the same ids.
             (std::mem::take(&mut self.styled), std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.hidden_moved)),
@@ -495,12 +617,14 @@ impl Writer<'_> {
             self.gs,
             (self.clip, self.shown),
             (self.block_start, self.block_end),
-            (self.hidden, self.in_look, self.in_symbol),
+            (self.hidden, self.in_look, self.in_symbol, self.tile_level),
             (self.styled, self.applied_groups, self.hidden_moved),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
             self.give_back(before, &text);
+            self.replaced_since(before);
+            self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
                 self.warn(super::OBJECT_LIMIT);
             }
@@ -516,12 +640,16 @@ impl Writer<'_> {
     }
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,
-    /// its settings for the object, the stroke's style and the brush by name. `None` when the brush
-    /// isn't written live, and for a Calligraphic stroke that follows its width points.
-    pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
+    /// its settings for the object (the stroke's own in place of the brush's), an Art brush's width
+    /// along the path where the stroke's width profile gives it, the stroke's style and the brush by
+    /// name. `closed`: as [`super::styles::path_profile`] takes it. `None` when the brush isn't
+    /// written live, for settings or a profile that aren't written, and for a Calligraphic stroke that
+    /// follows its width points.
+    pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
-        let (plugin, kind) = self.live_brush(name).map(|b| (b.plugin, b.brush.kind.clone()))?;
+        let written = self.live_brush(name)?;
+        let (plugin, kind) = (written.plugin, written.brush.with_stroke_options(&st.brush_options).ok()?.kind);
         if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
@@ -550,6 +678,18 @@ impl Writer<'_> {
                 for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
+                if let Some(p) = super::styles::varying_profile(st).filter(|_| st.brush_uses_width_profile) {
+                    let points = &super::styles::path_profile(st, p, closed)?.points;
+                    d.push_str("/Dictionary : /NotRecorded ,\n2 /Int (BSWidthSource) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n");
+                    super::styles::real_array(&mut d, "BSVariableWidthTValuesArray", points.iter().map(|q| q.0));
+                    if points.iter().all(|(_, left, right)| left == right) {
+                        super::styles::real_array(&mut d, "BSCenteredWidthsArray", points.iter().map(|q| q.1));
+                    } else {
+                        super::styles::real_array(&mut d, "BSLeftWidthsArray", points.iter().map(|q| q.1));
+                        super::styles::real_array(&mut d, "BSRightWidthsArray", points.iter().map(|q| q.2));
+                    }
+                    d.push_str("; (kAIBeautifulStrokesParamsDictKey) ,\n");
+                }
             }
             _ => return None,
         }
@@ -568,9 +708,10 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// Does the reader read the brushed strokes of style text `text` with their brushes on them, on an
-    /// object of `parts` subpaths ([`crate::import::BrushesRead::style_reads`])?
-    pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize) -> bool {
+    /// Does the reader read the brushed strokes of style text `text` with their brushes on them, at
+    /// the strokes' settings, on object `n` of `parts` subpaths
+    /// ([`crate::import::BrushesRead::style_reads`])?
+    pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize, n: &Node) -> bool {
         self.brush_set();
         let Some(parsed) = self.styles.parsed.get(text) else { return false };
         let written = &self.brush_set.written;
@@ -579,7 +720,56 @@ impl Writer<'_> {
                 written.iter().map(|b| (b.plugin, b.brush.name.as_str(), b.params.as_str(), b.art.as_ref())).collect();
             crate::import::BrushesRead::new(&brushes)
         });
-        read.style_reads(parsed, parts)
+        let strokes: Vec<&StrokeLayer> = n
+            .appearance
+            .items
+            .iter()
+            .filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
+            .filter(|s| s.brush.is_some() && !s.paint.is_none())
+            .collect();
+        read.style_reads(parsed, parts, n).is_some_and(|own| {
+            // A style lists the top stroke first, and the reader its strokes from the bottom up.
+            own.len() == strokes.len()
+                && own.iter().zip(&strokes).all(|(own, st)| {
+                    if own.is_empty() && st.brush_options.is_empty() {
+                        return true;
+                    }
+                    let Some(b) = written.iter().find(|b| Some(b.brush.name.as_str()) == st.brush.as_deref()) else { return false };
+                    match (b.brush.with_stroke_options(own), b.brush.with_stroke_options(&st.brush_options)) {
+                        (Ok(read), Ok(drawn)) => same_settings(&read, &drawn),
+                        _ => false,
+                    }
+                })
+        })
+    }
+
+    /// Do the live brushes on the strokes of `n` color their art, once the file is read back, as they
+    /// are drawn in the document ([`ArtColors::shades_kept`])? Worked out once for each brush and paint,
+    /// while there are at most [`MAX_AS_DRAWN`] of them. A path that is one point shows none of a brush's art.
+    pub(super) fn shades_as_drawn(&mut self, n: &Node) -> bool {
+        if self.doc.color_mode != ColorMode::Cmyk || is_point(n) {
+            return true;
+        }
+        self.brush_set();
+        super::visible_items(n).into_iter().all(|i| {
+            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), paint, brush_options, .. }) = i else { return true };
+            // The stroke can have a colorization of its own.
+            let key = (name.clone(), format!("{paint:?} {brush_options:?}"));
+            if let Some(&kept) = self.brush_set.as_drawn.get(&key) {
+                return kept;
+            }
+            let kept = self.live_brush(name).is_none_or(|b| match (b.brush.with_stroke_options(brush_options).map(|b| b.kind), &b.art) {
+                (Ok(BrushKind::Art(a)), Some(art)) => {
+                    b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, a.colorization, paint)
+                }
+                _ => true,
+            });
+            if self.brush_set.as_drawn.len() >= MAX_AS_DRAWN {
+                self.brush_set.as_drawn.clear();
+            }
+            self.brush_set.as_drawn.insert(key, kept);
+            kept
+        })
     }
 
     /// The brushes' art in a non-printing block, then the brush manager's order and the brushes in

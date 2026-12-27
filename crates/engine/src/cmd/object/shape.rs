@@ -591,6 +591,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 let bbox_angle = n.bbox_angle;
                 n.transform(xf, sc);
                 n.bbox_angle = bbox_angle;
+                n.drop_plain_port_frame();
             } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
                 // Lengthening a point creates new line geometry with no affine map from the old line.
                 let mut extras = n.extras_mut();

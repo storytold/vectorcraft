@@ -1023,6 +1023,79 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
 }
 
+/// `doc_with_rect` (a rectangle at 100–200) with a second one whose edges lie between pixels.
+fn doc_with_fractional_rect() -> vectorcraft_doc::Document {
+    let (mut d, _) = doc_with_rect();
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let r = craft_geom::shapes::rectangle(Rect::new(300.4, 300.4, 340.4, 340.4));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art())).unwrap();
+    d
+}
+
+/// With Snap to Pixel on, a drawn point goes to the nearest whole pixel, and Smart Guides show what
+/// it lines up with there: nothing for art between pixels, and nothing with Smart Guides or their
+/// display options off.
+#[test]
+fn a_point_on_a_whole_pixel_shows_the_guides_of_what_it_lines_up_with() {
+    let d = doc_with_fractional_rect();
+    let (s, p) = (Selection::default(), paint());
+    let on = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let snap = |c: &ToolContext, x: f64, y: f64| PointSnap::new(c, || Targets::for_drawing(&d, &[], None, None)).snap(c, Point::new(x, y));
+    let (q, ov) = snap(&on, 330.2, 100.3);
+    assert_eq!((q, labels(&ov)), (Point::new(330.0, 100.0), vec!["align"]), "in line with the top edge");
+    let guides = lines(&ov);
+    assert!(!guides.is_empty(), "{ov:?}");
+    for (a, b) in guides {
+        assert_eq!((a.y, b.y), (100.0, 100.0), "{ov:?}");
+    }
+    let (q, ov) = snap(&on, 99.8, 200.3);
+    assert_eq!((q, labels(&ov)), (Point::new(100.0, 200.0), vec!["anchor"]));
+    let (q, ov) = snap(&on, 103.0, 197.0);
+    assert_eq!((q, ov), (Point::new(103.0, 197.0), vec![]), "a target 3 pt away does not pull or show");
+    let (q, ov) = snap(&on, 360.2, 300.3);
+    assert_eq!((q, ov), (Point::new(360.0, 300.0), vec![]), "the edge at 300.4 is between pixels");
+    // A line from (300, 160) that meets the right side square, with a corner mark of the usual size.
+    let leave = Leave::segment(&on, Point::new(300.0, 160.0), false);
+    let (q, ov) = PointSnap::new(&on, || Targets::for_drawing(&d, &[], None, None)).snap_from(&on, Point::new(200.2, 160.1), Some(&leave));
+    assert_eq!((q, labels(&ov)), (Point::new(200.0, 160.0), vec!["perpendicular"]));
+    let mark = ov.iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(path.bounding_box()) } else { None });
+    assert!(mark.is_some_and(|b| b.width() > 1.0 && b.height() > 1.0), "{ov:?}");
+    let off = ToolContext { smart_guides: false, ..on };
+    assert_eq!(snap(&off, 330.2, 100.3), (Point::new(330.0, 100.0), vec![]));
+    let hidden = ToolContext { alignment_guides: false, anchor_path_labels: false, ..on };
+    assert_eq!(snap(&hidden, 330.2, 100.3), (Point::new(330.0, 100.0), vec![]));
+}
+
+/// With Snap to Pixel on, a resized side goes to a whole pixel, and Smart Guides show the edge it
+/// lines up with there, but not one between pixels.
+#[test]
+fn a_side_on_a_whole_pixel_shows_the_guide_of_the_edge_it_lines_up_with() {
+    use crate::bbox::scale_for_drag;
+    let d = doc_with_fractional_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let resize = |c: &ToolContext, r: Rect, x: f64| {
+        let a = scale_for_drag(r, Handle::Right, Point::new(x, r.center().y), false, false);
+        let snap = PointSnap::scaling(c, || Targets::collect(&d, &[], None));
+        let (a, ov) = snap.snap_scale(c, &OrientedBox::aligned(r), Handle::Right, a, false, false);
+        (a.transform_rect_bbox(r).x1, ov)
+    };
+    let (x, ov) = resize(&c, Rect::new(20.0, 210.0, 60.0, 230.0), 99.7);
+    assert!((x - 100.0).abs() < 1e-9, "{x}");
+    let guides = lines(&ov);
+    assert!(!guides.is_empty(), "{ov:?}");
+    for (a, b) in guides {
+        assert!((a.x - 100.0).abs() < 1e-9 && (b.x - 100.0).abs() < 1e-9, "{ov:?}");
+    }
+    let (x, ov) = resize(&c, Rect::new(210.0, 210.0, 230.0, 230.0), 300.3);
+    assert!((x - 300.0).abs() < 1e-9, "{x}");
+    assert_eq!(ov, vec![], "the edge at 300.4 is between pixels");
+    let off = ToolContext { smart_guides: false, ..c };
+    let (x, ov) = resize(&off, Rect::new(20.0, 210.0, 60.0, 230.0), 99.7);
+    assert!((x - 100.0).abs() < 1e-9, "{x}");
+    assert_eq!(ov, vec![]);
+}
+
 /// A drawing tool's snapper reuses its targets while hovering and pressing over the same document
 /// state, and gathers them again when it changes.
 #[test]

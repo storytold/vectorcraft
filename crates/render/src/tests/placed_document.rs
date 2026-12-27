@@ -7,6 +7,42 @@ use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, P
 
 use crate::*;
 
+/// A 4×4 CMYK image in magenta and yellow inks.
+static RED_INKS: std::sync::LazyLock<ImageBlob> = std::sync::LazyLock::new(|| {
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 4, [0, 233, 219, 3].repeat(16)).unwrap();
+    ImageBlob::cmyk_tiff(&inks).unwrap()
+});
+
+/// Drop the decoded pixels of [`RED_INKS`], so that the next draw reads its inks.
+fn forget_red_inks() {
+    let (key, ..) = crate::blobs::blob_key(&RED_INKS);
+    crate::images::store().remove(&key);
+}
+
+/// What a `nested-extent` file reads as ([`blue_page`]).
+fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
+    let mut d = Document::new(40.0, 20.0);
+    let (key, inner) = if bytes.ends_with(b"nib") {
+        ("inner-nib", b"nib".as_slice())
+    } else if bytes.ends_with(b"bad") {
+        ("inner-extent", b"bad".as_slice())
+    } else if bytes.ends_with(b"moved") {
+        ("inner-moved", b"moved inner page".as_slice())
+    } else {
+        ("inner-extent", b"tall".as_slice())
+    };
+    d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
+    let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+    if bytes.ends_with(b"moved") {
+        art = reshaped(Arc::new(art), "effect");
+    }
+    if bytes.ends_with(b"symbol") {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
+        art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
+    }
+    (d, art, Rect::new(0.0, 0.0, 40.0, 20.0))
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -18,14 +54,17 @@ use crate::*;
 /// 16 pt type in the family named by the rest of its first line, one whose bytes start with
 /// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, one whose
 /// bytes start with `tall` also shows a black 10×40 rectangle at its top left that reaches 20
-/// points below the artboard, one whose bytes end with `clipped` has its art clipped to the
-/// artboard, and one whose bytes start with `bad` can't be read.
+/// points below the artboard, one whose bytes start with `nib` also shows a black vertical line on
+/// its left edge that its own brush paints 10 points either side (in a symbol instance with
+/// `nib-symbol`), one whose bytes end with `clipped` has its art clipped to the artboard, and one whose bytes start with `bad` can't be read.
 /// A file starting with `cmyk-gray` reads as CMYK Gray art, translucent with `-half`;
 /// `cmyk-inks` reads as a CMYK fill whose display conversion depends on the working space.
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
+/// With the `nib` suffix the inner file is a `nib` file under a key of its own.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `red-inks` also shows [`RED_INKS`] over its left half.
 /// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
 /// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
 /// the file's own [`nib`] of 8 or 2 points. A `-symbol` suffix puts the line in a symbol of the file.
@@ -75,15 +114,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     if bytes.starts_with(b"nested-extent") {
-        let mut d = Document::new(40.0, 20.0);
-        let inner = if bytes.ends_with(b"bad") { b"bad".as_slice() } else { b"tall".as_slice() };
-        d.images.insert("inner-extent".into(), ImageBlob::new("application/json", inner.to_vec()));
-        let mut art = placed_node(2, "inner-extent", 40.0, 20.0, Affine::IDENTITY);
-        if bytes.ends_with(b"symbol") {
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
-            art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
-        }
-        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        return Some(nested_extent_page(bytes));
     }
     if bytes.starts_with(b"bad") {
         return None;
@@ -161,6 +192,19 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         };
         children.push(Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(im)))));
     }
+    if bytes.starts_with(b"red-inks") {
+        d.images.insert("red-inks-image".into(), RED_INKS.clone());
+        let im = vectorcraft_doc::ImageObject {
+            key: "red-inks-image".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(5.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        children.push(Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(im)))));
+    }
     if bytes.starts_with(b"checker") {
         let raw: Vec<u8> = (0..4).flat_map(|i| if i == 0 || i == 3 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
         let checker =
@@ -204,6 +248,21 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"tall") {
         let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         children.push(Arc::new(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 40.0)), black)));
+    }
+    if bytes.starts_with(b"nib") {
+        let mut lib = vectorcraft_brush::library(&d);
+        let brush = lib.iter_mut().find(|b| b.name == "3 pt. Round")?;
+        let vectorcraft_brush::BrushKind::Calligraphic(nib) = &mut brush.kind else { return None };
+        nib.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut()?.brush = Some("3 pt. Round".into());
+        let mut line = Arc::new(Node::path(NodeId(11), shapes::line((0.0, 9.0).into(), (0.0, 11.0).into()), look));
+        if bytes.starts_with(b"nib-symbol") {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: line });
+            line = Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY }));
+        }
+        children.push(line);
     }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -271,17 +330,28 @@ static GATE_OPENED: std::sync::Condvar = std::sync::Condvar::new();
 /// The thread drawing while the gate is shut: it never waits (a file read there is drawn exactly).
 static GATE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
 
+/// The bytes of a file whose loads are counted ([`placed_document::loads`]).
+const ONE_READ: &[u8] = b"counted reads";
+/// The bytes of a file whose loads are counted and that cannot be read.
+const UNREADABLE: &[u8] = b"counted failures";
+
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
 /// `blue_page`).
 fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     let here = std::thread::current().id();
     let holder = *GATE_HOLDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if bytes == ONE_READ || bytes == UNREADABLE {
+        placed_document::arrived(&p.key, true);
+    }
     if holder != Some(here) {
         let mut shut = GATE_SHUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *shut {
             shut = GATE_OPENED.wait(shut).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+    if bytes == UNREADABLE {
+        return None;
     }
     if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
         return Some(super::widenedcull::far_brushed_file());
@@ -409,8 +479,12 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
 /// How many times the draft tests tried to read `draft-3d-missing` again.
 static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The files the draft tests read again; `draft-3d-missing` cannot be read.
+/// The files the draft tests read again; `draft-3d-missing` cannot be read. `read-drawn-files-links`
+/// is read again only at `/art/moved.vectorcraft`.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    if p.key == "read-drawn-files-links" {
+        return (p.link.path == "/art/moved.vectorcraft").then(|| b"nib".to_vec());
+    }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return None;
@@ -445,14 +519,386 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
 
 #[test]
 fn separations_preview_uses_the_placed_documents_separated_art() {
-    let d = doc_with("separations-black-plate", b"black-plate");
+    let linked = doc_with("separations-black-plate", b"black-plate");
+    // A document prepared for output holds the art of its placed files itself.
+    let mut prepared = linked.with_placed_art().into_owned();
+    prepared.change_placed_art(prepared.used_placed_art(), |_, _| {});
+    assert_eq!(prepared.replaced_placed_art().len(), 1);
+    for (d, how) in [(linked, "linked"), (prepared, "prepared")] {
+        let mut renderer = Renderer::new();
+        let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+        let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
+        assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4], "{how}");
+        opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
+        let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+        assert!(r < 100 && g < 100 && b < 100, "{how}: the art marks the Black plate: {r}, {g}, {b}");
+    }
+}
+
+/// Art given in place of that of a file placed in another placed file is drawn and measured there.
+#[test]
+fn replaced_art_of_a_nested_file_draws_in_the_file_around_it() {
+    let _serial = serial();
+    let d = doc_with("nested-replaced", b"nested-extent");
+    let mut prepared = d.with_placed_art().into_owned();
+    let nested = format!("{}nested-replaced/inner-extent", vectorcraft_doc::placed_document::RESOURCE_PREFIX);
+    assert!(prepared.prepared_placement(&nested));
+    // The nested file's own art reaches 40 pt down, and this 45 pt: 100 pt down the document.
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 45.0)), red);
+    let before = prepared.clone();
+    prepared.set_placed_art(&nested, Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])));
+
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
     let mut renderer = Renderer::new();
-    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
-    let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
-    assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4]);
-    opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
-    let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
-    assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
+    let drawn = renderer.render(&prepared, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(80, 80), [255, 0, 0, 255], "the art given");
+    assert_eq!(renderer.changed(&before, &prepared, &opts), Changed::Everything);
+    assert_eq!(renderer.changed(&prepared, &prepared.clone(), &opts), Changed::Nothing);
+    let top = &prepared.layers[0].children().unwrap()[0];
+    let symbols = prepared.symbol_boxes();
+    for budget in [0, 3] {
+        let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, top, budget).unwrap();
+        assert!(bounds.y1 > 99.0, "budget {budget}: {bounds:?}");
+    }
+}
+
+/// The four process plates.
+const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+/// A swatch `name` of `color`, a spot ink or a process color.
+fn ink_swatch(name: &str, color: Color, spot: bool) -> vectorcraft_color::Swatch {
+    vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot }
+}
+
+/// What a file with the spot ink `ink`, a red, reads as: a 40×20 CMYK page filled with the ink.
+fn spot_page(ink: &str) -> (Document, Node, Rect) {
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut d = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.layers.clear();
+    d.swatches.push(ink_swatch(ink, red, true));
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let fill = Paint::Solid { color: red, swatch: Some(ink.into()), tint: 1.0 };
+    let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(fill, Paint::None, 0.0));
+    (d, Node::group(NodeId(0), vec![Arc::new(page)]), frame)
+}
+
+/// `d` keeps `read` as the file `key`, which `node` shows.
+fn keep_file(d: &mut Document, key: &str, node: &Node, read: (Document, Node, Rect)) {
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("a placed file") };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    d.keep_placed_read(p, blob.bytes.clone(), read);
+    d.images.insert(key.into(), blob);
+}
+
+/// A 100×100 CMYK document showing the file `key`, read as `read`, in the box (10, 10)–(90, 50).
+fn cmyk_host(key: &str, read: (Document, Node, Rect)) -> Document {
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    let node = placed_node(50, key, 40.0, 20.0, Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+    keep_file(&mut d, key, &node, read);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, node).unwrap();
+    d
+}
+
+/// The red, green and blue in the left half of [`cmyk_host`]'s box with only `plates` visible.
+fn on_plates(renderer: &mut Renderer, d: &Document, plates: &[&str]) -> [u8; 3] {
+    let _reads = d.use_prepared_placed_reads();
+    let proof = proof::ProofSetup { separations: Some(plates.iter().map(|p| p.to_string()).collect()), ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), overprint_preview: true, smooth_images: false, ..Default::default() };
+    let [r, g, b, _] = renderer.render(d, 100, 100, Affine::IDENTITY, &opts).pixel(30, 30);
+    [r, g, b]
+}
+
+/// The names of the plates of `d`, its placed files' included.
+fn plate_names(d: &Document) -> Vec<String> {
+    proof::placed_plates(d, proof::PlacedFiles::Read).plates.into_iter().map(|p| p.name).collect()
+}
+
+/// A spot ink that only a placed file has gets a plate of its own and marks no process plate.
+#[test]
+fn a_spot_ink_only_a_placed_file_has_shows_on_its_own_plate() {
+    let _serial = serial();
+    let d = cmyk_host("own-spot-ink", spot_page("Placed Ink"));
+    assert_eq!(plate_names(&d), ["Cyan", "Magenta", "Yellow", "Black", "Placed Ink"]);
+    let mut renderer = Renderer::new();
+    for plate in PROCESS {
+        assert_eq!(on_plates(&mut renderer, &d, &[plate]), [255; 3], "{plate}");
+    }
+    assert_eq!(on_plates(&mut renderer, &d, &PROCESS), [255; 3], "the four process plates together");
+    let [r, g, b] = on_plates(&mut renderer, &d, &["Placed Ink"]);
+    assert!(r < 20 && g < 20 && b < 20, "solid ink on its own plate: {r}, {g}, {b}");
+    let [r, g, b] = on_plates(&mut renderer, &d, &["Cyan", "Magenta", "Yellow", "Black", "Placed Ink"]);
+    assert!(r > 150 && g < 100 && b < 100, "the red ink with every plate visible: {r}, {g}, {b}");
+}
+
+/// The ink of a file placed in a placed file has a plate too.
+#[test]
+fn a_spot_ink_of_a_file_placed_in_a_placed_file_shows_on_its_own_plate() {
+    let _serial = serial();
+    let mut outer = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    outer.layers.clear();
+    let inner = placed_node(2, "own-spot-inner", 40.0, 20.0, Affine::IDENTITY);
+    keep_file(&mut outer, "own-spot-inner", &inner, spot_page("Inner Ink"));
+    let d = cmyk_host("own-spot-outer", (outer, Node::group(NodeId(3), vec![Arc::new(inner)]), Rect::new(0.0, 0.0, 40.0, 20.0)));
+    assert_eq!(plate_names(&d), ["Cyan", "Magenta", "Yellow", "Black", "Inner Ink"]);
+    let mut renderer = Renderer::new();
+    assert_eq!(on_plates(&mut renderer, &d, &PROCESS), [255; 3], "nothing on the process plates");
+    let [r, g, b] = on_plates(&mut renderer, &d, &["Inner Ink"]);
+    assert!(r < 20 && g < 20 && b < 20, "solid ink on its own plate: {r}, {g}, {b}");
+}
+
+/// An ink that the document and a placed file both name is one ink. The document's spot swatch of
+/// that name gives it its color; with a process swatch of that name the art separates the color it
+/// holds. A picture of the file kept for one document is not shown in another that defines the ink
+/// otherwise.
+#[test]
+fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
+    let _serial = serial();
+    let without = cmyk_host("own-spot-shared", spot_page("Shared Ink"));
+    let mut spot = without.clone();
+    spot.swatches.push(ink_swatch("Shared Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), true));
+    let mut process = without.clone();
+    process.swatches.push(ink_swatch("Shared Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), false));
+    assert_eq!(plate_names(&spot), ["Cyan", "Magenta", "Yellow", "Black", "Shared Ink"], "one plate for both");
+    assert_eq!(plate_names(&process), PROCESS, "the document's process swatch has no plate");
+
+    let mut renderer = Renderer::new();
+    let all = ["Cyan", "Magenta", "Yellow", "Black", "Shared Ink"];
+    for pass in 0..2 {
+        assert_eq!(on_plates(&mut renderer, &without, &["Magenta"]), [255; 3], "pass {pass}: the file's own spot ink");
+        let [r, g, b] = on_plates(&mut renderer, &process, &["Magenta"]);
+        assert!(r < 20 && g < 20 && b < 20, "pass {pass}: the red the art holds prints magenta: {r}, {g}, {b}");
+        assert_eq!(on_plates(&mut renderer, &process, &["Cyan"]), [255; 3], "pass {pass}: the art holds no cyan");
+        let [r, _, b] = on_plates(&mut renderer, &spot, &all);
+        assert!(r < 100 && b > 150, "pass {pass}: the document's cyan ink: {r}, {b}");
+        let [r, _, b] = on_plates(&mut renderer, &without, &all);
+        assert!(r > 150 && b < 100, "pass {pass}: the file's red ink: {r}, {b}");
+    }
+}
+
+/// One renderer shows the ink of the read that each document keeps, also when two documents share
+/// their art, swatches and image and only the kept read of the file differs.
+#[test]
+fn a_placed_files_ink_follows_the_read_that_the_document_keeps() {
+    let _serial = serial();
+    let first = cmyk_host("own-spot-kept", spot_page("First Ink"));
+    let mut second = first.clone();
+    let mut placed = None;
+    first.visit_placed(|_, p| placed = Some(p.clone()));
+    second.keep_placed_read(&placed.expect("the placed file"), first.images["own-spot-kept"].bytes.clone(), spot_page("Second Ink"));
+    let mut renderer = Renderer::new();
+    for pass in 0..2 {
+        for (d, ink) in [(&first, "First Ink"), (&second, "Second Ink")] {
+            let [r, g, b] = on_plates(&mut renderer, d, &[ink]);
+            assert!(r < 20 && g < 20 && b < 20, "pass {pass}: solid {ink} on its own plate: {r}, {g}, {b}");
+        }
+    }
+}
+
+/// A file on a regular layer defines the shared ink for listing and sampling plates.
+/// A file on a template layer, or on one with Print turned off, still contributes a swatch when it
+/// alone defines the name. Print leaves out template layers in groups too, but prints a layer in a
+/// group whose Print is off.
+#[test]
+fn a_file_on_a_layer_that_does_not_print_does_not_define_an_ink_that_prints() {
+    let _serial = serial();
+    let mut doc = cmyk_host("sample-plate-regular-ink", spot_page("Template Ink"));
+    let process = ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 0.0, 0.0), false);
+    let mut read = spot_page("Template Ink");
+    *read.0.swatch_mut("Template Ink").unwrap() = process.clone();
+    let key = "sample-plate-template-ink";
+    let placed = placed_node(51, key, 40.0, 20.0, Affine::translate((10.0, 70.0)));
+    keep_file(&mut doc, key, &placed, read);
+
+    let layer = |is_template: bool| {
+        let mut layer = Node::layer(NodeId(52), "Left Out", vectorcraft_doc::LayerColor::Preset(1));
+        if let NodeKind::Layer { template, printable, children, .. } = &mut layer.kind {
+            (*template, *printable) = (is_template, is_template);
+            children.push(Arc::new(placed.clone()));
+        }
+        layer
+    };
+    let in_group = |is_template: bool| Node::group(NodeId(53), vec![Arc::new(layer(is_template))]);
+    let above = |child: Node| {
+        let mut doc = doc.clone();
+        let parent = doc.layers[0].id;
+        doc.insert(Some(parent), 1, child).unwrap();
+        doc
+    };
+
+    let printed = above(in_group(false));
+    assert_eq!(printed.placed_swatches(proof::PlacedFiles::Drawn).swatches, std::slice::from_ref(&process), "the layer in the group prints");
+    assert_eq!(plate_names(&printed), ["Cyan", "Magenta", "Yellow", "Black"]);
+
+    for (case, child) in [("template", layer(true)), ("template in a group", in_group(true)), ("Print off", layer(false))] {
+        let mut doc = above(child);
+        let found = doc.placed_swatches(proof::PlacedFiles::Drawn);
+        assert_eq!(found.swatches, [ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true)], "{case}");
+        assert_eq!(plate_names(&doc), ["Cyan", "Magenta", "Yellow", "Black", "Template Ink"], "{case}");
+
+        let _reads = doc.use_prepared_placed_reads();
+        let mut renderer = Renderer::new();
+        let setup = proof::ProofSetup::default();
+        let at = craft_geom::Point::new(30.0, 30.0);
+        assert!(proof::sample_plate(&mut renderer, &doc, &setup, "Template Ink", at).unwrap() > 90.0);
+        assert!(proof::sample_plate(&mut renderer, &doc, &setup, "Magenta", at).unwrap() < 1.0);
+
+        doc.remove(NodeId(50)).unwrap();
+        assert_eq!(doc.placed_swatches(proof::PlacedFiles::Drawn).swatches, std::slice::from_ref(&process));
+    }
+}
+
+/// A file on a template layer in a symbol defines a shared ink exactly when print keeps that layer: it leaves
+/// out one whose art the symbol's own appearance reads.
+#[test]
+fn a_file_on_a_template_layer_in_a_symbol_defines_an_ink_as_in_print() {
+    let _serial = serial();
+    let mut host = cmyk_host("symbol-layer-ink", spot_page("Symbol Ink"));
+    let process = ink_swatch("Symbol Ink", Color::cmyk(0.0, 1.0, 0.0, 0.0), false);
+    let mut read = spot_page("Symbol Ink");
+    *read.0.swatch_mut("Symbol Ink").unwrap() = process.clone();
+    let key = "symbol-template-ink";
+    let placed = placed_node(51, key, 40.0, 20.0, Affine::IDENTITY);
+    keep_file(&mut host, key, &placed, read);
+    let mut sublayer = Node::layer(NodeId(52), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut sublayer.kind {
+        *template = true;
+        children.push(Arc::new(placed));
+    }
+    let spot = ink_swatch("Symbol Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true);
+    for (filled, ink) in [(true, &spot), (false, &process)] {
+        let mut art = Node::layer(NodeId(53), "Art", vectorcraft_doc::LayerColor::Preset(0));
+        if filled {
+            art.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        }
+        art.children_mut().unwrap().push(Arc::new(sublayer.clone()));
+        let mut doc = host.clone();
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+        assert_eq!(doc.placed_swatches(proof::PlacedFiles::Drawn).swatches, std::slice::from_ref(ink), "filled: {filled}");
+
+        let _reads = doc.use_prepared_placed_reads();
+        let selected = doc.without_template_sublayers();
+        assert_eq!(selected.with_placed_art().swatch("Symbol Ink"), Some(ink), "print, filled: {filled}");
+    }
+}
+
+/// Removing the placed file that defines an ink draws the whole preview again, since the other file
+/// that uses the ink takes its color from its own swatch now; removing the other one does not.
+#[test]
+fn removing_the_placed_file_that_defines_an_ink_redraws_everything() {
+    let _serial = serial();
+    let mut both = cmyk_host("own-spot-first", spot_page("Common Ink"));
+    let mut read = spot_page("Common Ink");
+    read.0.swatch_mut("Common Ink").unwrap().paint = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let last = placed_node(51, "own-spot-last", 40.0, 20.0, Affine::translate((10.0, 70.0)));
+    keep_file(&mut both, "own-spot-last", &last, read);
+    let layer = both.layers[0].id;
+    both.insert(Some(layer), 1, last).unwrap();
+    let found = both.placed_swatches(proof::PlacedFiles::Read);
+    assert_eq!(found.swatches, [ink_swatch("Common Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), true)], "the file placed last defines the ink");
+
+    let proof = proof::ProofSetup { separations: Some(vec!["Common Ink".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), overprint_preview: true, ..Default::default() };
+    let without = |id: u64| {
+        let mut d = both.clone();
+        d.remove(NodeId(id)).unwrap();
+        Renderer::new().changed(&both, &d, &opts)
+    };
+    assert_eq!(without(51), Changed::Everything);
+    let other = without(50);
+    assert!(matches!(other, Changed::Area(_)), "the ink stays the same: {other:?}");
+}
+
+/// The spot plate of an image in a placed file marks no process plate, also when an effect on the
+/// placed file draws the image. With a process swatch of its name in the document it prints that
+/// swatch's color on the process plates.
+#[test]
+fn an_images_spot_plate_in_a_placed_file_shows_on_its_own_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let _serial = serial();
+    let red = [0.0, 1.0, 1.0, 0.0];
+    // Two pixels: the ink solid on the left, nothing on the right.
+    let s = Separated::new(2, 1, vec![InkPlate { name: "Image Ink".into(), cmyk: red, data: vec![255, 0] }]).unwrap();
+    let mut file = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    file.layers.clear();
+    file.swatches.push(ink_swatch("Image Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true));
+    file.images.insert("own-spot-pixels".into(), ImageBlob::separated_tiff(&s, None, &[]).unwrap());
+    let im = vectorcraft_doc::ImageObject {
+        key: "own-spot-pixels".into(),
+        width: 2,
+        height: 1,
+        xf: Affine::scale(20.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let art = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(1), NodeKind::Image(Box::new(im))))]);
+    let plain = cmyk_host("own-spot-image", (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let mut moved = plain.clone();
+    let params = serde_json::json!({"moveV": 1});
+    moved.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    for (what, d) in [("plain", &plain), ("with an effect", &moved)] {
+        let mut renderer = Renderer::new();
+        assert_eq!(on_plates(&mut renderer, d, &PROCESS), [255; 3], "{what}: nothing on the process plates");
+        let [r, g, b] = on_plates(&mut renderer, d, &["Image Ink"]);
+        assert!(r < 20 && g < 20 && b < 20, "{what}: solid ink on its own plate: {r}, {g}, {b}");
+        let mut process = d.clone();
+        process.swatches.push(ink_swatch("Image Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), false));
+        let [r, g, b] = on_plates(&mut renderer, &process, &["Cyan"]);
+        assert!(r < 20 && g < 20 && b < 20, "{what}: the document's cyan: {r}, {g}, {b}");
+        assert_eq!(on_plates(&mut renderer, &process, &["Magenta"]), [255; 3], "{what}: not the red the image gives");
+    }
+}
+
+/// Separations Preview keeps the inputs read while drawing a placed file's 3D art and clears
+/// their document addresses.
+#[test]
+fn separations_preview_clears_placed_document_input_addresses() {
+    let key = "separations-placed-input-addresses";
+    let d = doc_with(key, b"extrude-low placed input addresses");
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into(), "Magenta".into()]), ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let drawn = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(renderer.placed_proof_art.contains_key(key), "the placed file is read and prepared for exact drawing");
+    assert!(drawn.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != [255; 4]), "the placed file's art draws");
+
+    // Only the placed file's Extrude reads document inputs.
+    let mut inputs = renderer.doc_inputs.iter().flatten().peekable();
+    assert!(inputs.peek().is_some(), "the placed file's inputs are kept");
+    assert!(inputs.all(|((_, address), _)| *address == 0), "the placed file's input addresses are cleared");
+}
+
+/// Separations Preview separates the 3D art of a placed document that the art of a colorized brush
+/// shows.
+#[test]
+fn separations_preview_separates_the_3d_art_of_a_placed_document_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "separations-brush-extrude";
+    let mut d = Document::new(100.0, 100.0);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.9, 0.8, 0.0));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Red Ink".into(), paint, global: true, spot: true });
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"extrude-low separations brush".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((-20.0, -10.0)));
+    let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::Tints, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Cards".into());
+    let n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let inked = |plates: &[&str]| {
+        let separations = Some(plates.iter().map(|p| p.to_string()).collect());
+        let proof = proof::ProofSetup { separations, ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+        let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        (0..100 * 100).filter(|i| img.pixel(i % 100, i / 100)[0] < 250).count()
+    };
+    assert!(inked(&["Cyan", "Magenta"]) > 100, "the file's art is drawn");
+    assert_eq!(inked(&["Red Ink"]), 0, "the unused ink is blank");
 }
 
 /// Two vector placements of one document filter its effect at their own device pixel phases.
@@ -906,6 +1352,296 @@ fn reshaped(mut placed: Arc<Node>, made: &str) -> Node {
     }
 }
 
+/// `d`, which shows one placed document, with that object given to `make` and what it makes in its
+/// place.
+fn remade(mut d: Document, make: impl FnOnce(&mut Document, Arc<Node>) -> Node) -> Document {
+    let placed = d.remove(NodeId(50)).unwrap();
+    let made = make(&mut d, placed);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, made).unwrap();
+    d
+}
+
+/// On screen, a file not read yet whose placed document only an effect or a live object draws is
+/// read once in the background, not by the frame, and shows in the next frame.
+#[test]
+fn on_screen_a_file_that_only_an_effect_shows_is_read_in_the_background() {
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let with = |mut n: Node, id: &str, params: serde_json::Value| {
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        n
+    };
+    let shadow = || serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100});
+    for what in ["effect", "group effect", "envelope", "new envelope", "shadow", "pathfinder", "symbol", "extrude"] {
+        let key = format!("unread-{what}");
+        let d = remade(doc(&key), |d, placed| match what {
+            "shadow" => with(Arc::unwrap_or_clone(placed), "stylize.dropShadow", shadow()),
+            "pathfinder" => with(Node::group(NodeId(60), vec![placed]), "pathfinder.add", serde_json::json!({})),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: placed });
+                let instance = Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+                with(instance, "distort.transform", serde_json::json!({"moveH": 4}))
+            }
+            "extrude" => {
+                let params = serde_json::json!({"render": {"mode": "rendered", "quality": "low"}});
+                with(Arc::unwrap_or_clone(placed), vectorcraft_effects::EXTRUDE, params)
+            }
+            made => reshaped(placed, made),
+        });
+        let mut r = Renderer::new();
+        let generation = placed_document::generation();
+        let gate = shut_gate();
+        let before = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        let mut read = 0;
+        d.visit_placed(|_, p| read += usize::from(vectorcraft_doc::placed_document::read_cached(p).is_some()));
+        assert_eq!(read, 0, "{what}: the frame does not read the file");
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(placed_document::pending_for(&key), "{what}: the file is being read");
+        drop(gate);
+        settle();
+        let made = placed_document::made_between(generation, placed_document::generation()).expect("known");
+        assert_eq!(made, std::iter::once(key.clone()).collect(), "{what}: the screen is told which file to draw again");
+        assert_ne!(placed_area(&d, &made), Changed::Nothing, "{what}: and it shows somewhere");
+        let after = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        settle();
+        assert!(after != before, "{what}: the file's art shows");
+        assert_eq!(placed_document::scheduled(&key), 1, "{what}: the file is read once");
+        let _read = d.with_placed_art();
+        assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}: as once an export read it");
+    }
+}
+
+/// A file that an effect shows and that can't be read is tried once, not in every frame.
+#[test]
+fn on_screen_a_file_that_an_effect_shows_and_that_cannot_be_read_is_tried_once() {
+    let _serial = serial();
+    let key = "unread-bad";
+    let d = remade(doc_with(key, b"bad effect source"), |_, placed| reshaped(placed, "effect"));
+    for _ in 0..3 {
+        render(&d, true);
+        settle();
+    }
+    assert_eq!(placed_document::scheduled(key), 1);
+}
+
+/// An effect shows the saved preview of a file that can't be read, which is read again once it is let
+/// go.
+#[test]
+fn on_screen_an_effect_shows_the_saved_preview_of_a_file_that_cannot_be_read() {
+    let _serial = serial();
+    let key = "unread-preview";
+    let mut d = remade(doc_with(key, b"bad effect source"), |_, placed| reshaped(placed, "effect"));
+    let preview = |px: [u8; 4]| {
+        let red = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, px.to_vec())
+            .expect("a 1×1 image");
+        let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+        Arc::new(png.to_vec())
+    };
+    let mut blob = d.images.get(key).unwrap().clone();
+    blob.proxy = Some(preview([255, 0, 0, 255]));
+    d.images.insert(key.into(), blob.clone());
+    render(&d, true);
+    settle();
+    assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "the preview shows");
+    settle();
+    assert_eq!(placed_document::scheduled(key), 1);
+    // A file keeps the previews read last, of at most eight images: others take the place of this one,
+    // which is let go.
+    for _ in 0..8 {
+        let other = ImageBlob { proxy: Some(preview([0, 255, 0, 255])), ..blob.clone() };
+        d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read_saved_preview(p, &other).is_some()));
+    }
+    render(&d, true);
+    settle();
+    assert_eq!(placed_document::scheduled(key), 2, "it is asked for again");
+    assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "and shows again");
+}
+
+/// A file placed in a file that an effect shows is read in the background as well, also when the
+/// outer file was read when it was placed, and its read tells the screen to draw the outer file.
+#[test]
+fn on_screen_a_file_placed_in_a_file_that_an_effect_shows_is_read() {
+    let _serial = serial();
+    let key = "unread-outer";
+    let d = remade(doc_with(key, b"nested-extent"), |_, placed| reshaped(placed, "envelope"));
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read(p, &bytes).is_some(), "the outer file is read"));
+    let generation = placed_document::generation();
+    let gate = shut_gate();
+    assert_eq!(render(&d, true).pixel(50, 30), [255; 4], "the inner file is not read yet");
+    drop(gate);
+    settle();
+    let made = placed_document::made_between(generation, placed_document::generation()).expect("known");
+    assert_eq!(made, std::iter::once(key.to_string()).collect());
+    assert_eq!(render(&d, true).pixel(50, 30), [0, 0, 255, 255], "the inner file's art shows");
+    settle();
+    assert_eq!(placed_document::scheduled(key), 1, "the files are read once");
+    // Another read of the inner file takes the place of the one kept, which is let go.
+    let mut inner = vec![];
+    d.visit_placed(|_, p| inner.push(PlacedDocument { key: "inner-extent".into(), ..p.clone() }.within(p)));
+    let page = blue_page(&inner[0], b"tall").expect("the inner file");
+    vectorcraft_doc::placed_document::prime(&inner[0], Arc::new(b"tall".to_vec()), page);
+    render(&d, true);
+    settle();
+    assert_eq!(placed_document::scheduled(key), 2, "the inner file is asked for again once its read is let go");
+}
+
+/// The bitmap of a file, and the file drawn exactly, show the art that an effect in the file makes
+/// of a file placed there that was not read before.
+#[test]
+fn a_placed_file_shows_the_file_placed_in_it_with_an_effect() {
+    let _serial = serial();
+    for progressive in [true, false] {
+        let d = doc_with(&format!("moved-outer-{progressive}"), b"nested-extent moved");
+        render(&d, progressive);
+        settle();
+        assert_eq!(render(&d, progressive).pixel(50, 30), [0, 0, 255, 255], "progressive: {progressive}");
+    }
+}
+
+/// A pattern tile shows the art that an effect in it makes of a placed file not read before.
+#[test]
+fn a_pattern_tile_shows_a_placed_file_with_an_effect() {
+    let _serial = serial();
+    let d = remade(doc("tile-moved"), |d, _| {
+        let card = reshaped(Arc::new(placed_node(51, "tile-moved", 40.0, 20.0, Affine::IDENTITY)), "effect");
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(card)]);
+        def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+        d.patterns.push(def);
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Cards"), Paint::None, 0.0);
+        Node::path(NodeId(60), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), look)
+    });
+    assert_eq!(render(&d, true).pixel(60, 30), [0, 0, 255, 255]);
+}
+
+/// A pattern tile that showed the saved preview of a file is drawn again once the file is read, with
+/// an effect or without, also where the tile of another pattern shows that tile or the object filled
+/// with it is blurred.
+#[test]
+fn a_pattern_tile_that_showed_a_preview_shows_the_file_once_it_is_read() {
+    let _serial = serial();
+    let (layout, bytes) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let red = craft_image_codecs::Image::from_raw(1, 1, layout, bytes, vec![255, 0, 0, 255]).expect("a 1×1 image");
+    let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    for (effect, nested, blurred) in
+        [(true, false, false), (false, false, false), (true, true, false), (false, true, false), (true, false, true), (false, false, true)]
+    {
+        let what = format!("effect {effect}, in another tile {nested}, blurred {blurred}");
+        let key = format!("tile-preview-{effect}-{nested}-{blurred}");
+        let mut placed = None;
+        let mut d = remade(doc_with(&key, b"bad tile source"), |d, _| {
+            let node = placed_node(51, &key, 40.0, 20.0, Affine::IDENTITY);
+            if let NodeKind::PlacedDocument(p) = &node.kind {
+                placed = Some(p.clone());
+            }
+            let card = if effect { reshaped(Arc::new(node), "effect") } else { node };
+            let mut tile = |name: &str, art: Node| {
+                let mut def = vectorcraft_doc::pattern::PatternDef::new(name, vec![Arc::new(art)]);
+                def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+                d.patterns.push(def);
+            };
+            let filled = |id: u64, pattern: &str, area: Rect| {
+                let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint(pattern), Paint::None, 0.0);
+                Node::path(NodeId(id), shapes::rectangle(area), look)
+            };
+            tile("Cards", card);
+            if nested {
+                tile("Outer", filled(61, "Cards", Rect::new(0.0, 0.0, 40.0, 20.0)));
+            }
+            let mut shown = filled(60, if nested { "Outer" } else { "Cards" }, Rect::new(10.0, 10.0, 90.0, 50.0));
+            if blurred {
+                let params = serde_json::json!({"radius": 0.1});
+                shown.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params, visible: true });
+            }
+            shown
+        });
+        let mut blob = d.images.get(key.as_str()).unwrap().clone();
+        blob.proxy = Some(Arc::new(png.to_vec()));
+        d.images.insert(key.as_str().into(), blob.clone());
+        // One renderer, which keeps the blurred raster.
+        let mut r = Renderer::new();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+        for _ in 0..2 {
+            assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(60, 30), [255, 0, 0, 255], "{what}: the preview shows");
+        }
+        let placed = placed.expect("the placed document");
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), blue_page(&placed, b"blue").expect("the file"));
+        assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(60, 30), [0, 0, 255, 255], "{what}: the file's art shows");
+    }
+}
+
+/// The screen is told to draw a file again when the file was read after an effect asked for it and
+/// before a worker began on it.
+#[test]
+fn a_file_read_before_its_job_begins_is_drawn_again() {
+    let _serial = serial();
+    let key = "read-meanwhile";
+    let d = remade(doc(key), |_, placed| reshaped(placed, "effect"));
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let gate = shut_gate();
+    // There are at most four workers, which take jobs in order: the gate holds each at one of these.
+    for i in 0..4 {
+        render(&doc(&format!("read-meanwhile-first-{i}")), true);
+    }
+    let generation = placed_document::generation();
+    render(&d, true);
+    assert!(placed_document::pending_for(key), "the effect asks for the file");
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read(p, &bytes).is_some(), "something else reads it"));
+    drop(gate);
+    settle();
+    let made = placed_document::made_between(generation, placed_document::generation()).expect("known");
+    assert!(made.contains(key), "{made:?}");
+}
+
+/// A bitmap and an effect that ask for one file at the same time have it loaded once.
+#[test]
+fn a_bitmap_and_an_effect_load_a_file_once() {
+    let _serial = serial();
+    let key = "loaded-once";
+    let d = doc_with(key, ONE_READ);
+    let blob = d.images.get(key).unwrap().clone();
+    let mut placed = None;
+    d.visit_placed(|_, p| placed = Some(p.clone()));
+    let placed = placed.expect("the placed document");
+    std::thread::scope(|threads| {
+        let gate = shut_gate();
+        threads.spawn(|| assert!(placed_document::bitmap(&placed, &blob, 1.0, false).is_some(), "the bitmap is made"));
+        threads.spawn(|| placed_document::read_for_effect(&placed, &blob));
+        // Each is loading the file, or waits for the other to.
+        placed_document::wait_arrived(key, 2);
+        drop(gate);
+    });
+    assert_eq!(placed_document::loads(key), 1);
+    assert!(vectorcraft_doc::placed_document::read_cached(&placed).is_some());
+}
+
+/// Jobs that wait while a file is tried do not try it again when it cannot be read. A job that
+/// starts later does.
+#[test]
+fn waiting_jobs_do_not_load_an_unreadable_file_again() {
+    let _serial = serial();
+    let key = "tried-once";
+    let d = doc_with(key, UNREADABLE);
+    let blob = d.images.get(key).unwrap().clone();
+    let mut placed = None;
+    d.visit_placed(|_, p| placed = Some(p.clone()));
+    let placed = placed.expect("the placed document");
+    let load = || assert!(placed_document::bitmap(&placed, &blob, 1.0, false).is_none(), "nothing can be drawn");
+    std::thread::scope(|threads| {
+        let gate = shut_gate();
+        threads.spawn(load);
+        threads.spawn(load);
+        threads.spawn(|| placed_document::read_for_effect(&placed, &blob));
+        // One is loading the file, and the others wait for it.
+        placed_document::wait_arrived(key, 3);
+        drop(gate);
+    });
+    assert_eq!(placed_document::loads(key), 1);
+    load();
+    assert_eq!(placed_document::loads(key), 2);
+}
+
 /// The placed file's line, in its art or in a symbol of the file (`-symbol`), runs along y 30 and its
 /// 8 pt brush paints it at least 4 points to each side. The document's own 2 pt brush, or a stroke
 /// without its brush, reaches y 32 at most.
@@ -1225,6 +1961,114 @@ fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     assert!(effect.is_some_and(|b| b.union(placed_box) == b), "the effect bounds contain the unread placed box: {effect:?}");
     let painted = crate::painted_bounds(&d, &group);
     assert!(painted.is_some_and(|b| b.union(placed_box) == b), "the painted bounds contain the unread placed box: {painted:?}");
+}
+
+/// The bounds an export crops to hold the brush art of a placed document, made with the file's own
+/// brush, also in a symbol instance; brush art that the file's art is clipped to its artboard
+/// without does not count.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_placed_document() {
+    let _serial = serial();
+    // The box is (10, 10)–(90, 50) at twice the file's size: the nib paints 20 pt left of x 10.
+    let d = doc_with("nib-output", b"nib output");
+    d.with_placed_art();
+    let left = |d: &Document| encode::output_bounds(d).unwrap().x0;
+    assert!((left(&d) + 10.0).abs() < 0.5, "{}", left(&d));
+    assert!(encode::art_bounds(&d).unwrap().x0 > 8.0, "the plain 1 pt stroke");
+
+    let mut held = d.clone();
+    let placed = held.remove(NodeId(50)).unwrap();
+    held.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: placed });
+    let l = held.layers[0].id;
+    let instance = Node::new(NodeId(82), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((5.0, 0.0)) });
+    held.insert(Some(l), 0, instance).unwrap();
+    assert!((left(&held) + 5.0).abs() < 0.5, "{}", left(&held));
+
+    let clipped = doc_with("nib-output-clipped", b"nib output clipped");
+    clipped.with_placed_art();
+    assert_eq!(encode::output_bounds(&clipped), encode::art_bounds(&clipped));
+}
+
+/// The Rasterize image of a symbol instance showing a placed file with another file placed in it
+/// takes in the inner file's brush art once that file is read, in a renderer that measured the
+/// image before then.
+#[test]
+fn a_rasterize_image_grows_once_a_file_placed_in_a_placed_file_is_read() {
+    let _serial = serial();
+    let mut d = doc_with("rasterize-outer", b"nested-extent nib");
+    let bytes = d.images.get("rasterize-outer").unwrap().bytes.clone();
+    let card = d.remove(NodeId(50)).unwrap();
+    let NodeKind::PlacedDocument(p) = &card.kind else { panic!("a placed file") };
+    let outer = vectorcraft_doc::placed_document::read(p, &bytes).expect("the outer file is read");
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: card.clone() });
+    let mut instance = Node::new(NodeId(82), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((20.0, 0.0)) });
+    instance.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let (inner, inner_bytes) = (&outer.art, outer.doc.images.get("inner-nib").unwrap().bytes.clone());
+    let NodeKind::PlacedDocument(p) = &inner.kind else { panic!("a file placed in the file") };
+    assert!(vectorcraft_doc::placed_document::read(p, &inner_bytes).is_some(), "the inner file is read");
+    // The box starts at x 30, and the inner file's nib paints 20 pt left of it.
+    assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(20, 30), [0, 0, 0, 255]);
+}
+
+/// The brush art of a placed file's own symbols counts in the art that an effect or an envelope
+/// makes of the placed document, with a brush that both documents have.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_placed_files_symbols_in_the_art_made_of_it() {
+    let _serial = serial();
+    for name in ["effect", "envelope"] {
+        let mut d = doc_with(&format!("nib-symbol-{name}"), format!("nib-symbol {name}").as_bytes());
+        let mut lib = vectorcraft_brush::library(&d);
+        let brush = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        let vectorcraft_brush::BrushKind::Calligraphic(nib) = &mut brush.kind else { panic!("the 3 pt. Round brush") };
+        nib.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        if name == "effect" {
+            let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 4}), visible: true };
+            d.node_mut(NodeId(50)).unwrap().appearance.effects.push(moved);
+        } else {
+            let (placed, l) = (d.remove(NodeId(50)).unwrap(), d.layers[0].id);
+            d.insert(Some(l), 0, envelope(placed, Default::default())).unwrap();
+        }
+        d.with_placed_art();
+        // The box starts at x 10, and the nib paints at least 10 points left of it.
+        let left = encode::output_bounds(&d).unwrap().x0;
+        assert!(left < 1.0, "{name}: {left}");
+    }
+}
+
+/// Two placed files that each hold a file under the same key, placed after the first 4,096
+/// placements, are each measured by their own: the plain one, on the left, adds nothing.
+#[test]
+fn exhausted_brush_budget_distinguishes_nested_files_with_the_same_key() {
+    let _serial = serial();
+    let mut d = Document::new(200.0, 100.0);
+    let rect = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0)), Appearance::default());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Rectangle".into(), art: Arc::new(rect) });
+    let inner = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Rectangle".into(), xf: Affine::IDENTITY });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(inner) });
+    // The nested instances consume the placement budget without drawing brush art.
+    let instance = Arc::new(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY }));
+    let mut children = vec![instance; 4096];
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    for (key, bytes, x) in [("brushed-parent", b"nib".as_slice(), 100.0), ("plain-parent", b"plain".as_slice(), 0.0)] {
+        let mut parent = Document::new(40.0, 20.0);
+        let child = placed_node(4, "shared-child", 40.0, 20.0, Affine::IDENTITY);
+        let NodeKind::PlacedDocument(p) = &child.kind else { panic!("a placed file") };
+        parent.keep_placed_read(p, Arc::new(bytes.to_vec()), blue_page(p, bytes).unwrap());
+        let outer = placed_node(5, key, 40.0, 20.0, Affine::translate((x, 0.0)));
+        let NodeKind::PlacedDocument(p) = &outer.kind else { panic!("a placed file") };
+        d.keep_placed_read(p, Arc::new(bytes.to_vec()), (parent, child, frame));
+        children.push(Arc::new(outer));
+    }
+    let group = Node::group(NodeId(6), children);
+    let _reads = d.use_prepared_placed_reads();
+    let bounds = crate::fx::brush_art_bounds(&d.symbol_boxes(), &group).unwrap();
+    assert!(bounds.x0 > 10.0 && bounds.x0 < 90.5, "only the file with brush art, 10 points left of x 100, counts: {bounds:?}");
 }
 
 /// A group whose Add effect unites a placed document whose file's art is clipped to its artboard,
@@ -1621,6 +2465,195 @@ fn installing_a_plugin_used_in_a_placed_document_in_brush_art_filters_its_raster
     installing_the_placed_plugin_filters_again(&d, "a placed document in brush art");
 }
 
+/// The files drawing shows are read, one in the art of a brush included; a hidden object's is not.
+#[test]
+fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let (brushed, hidden) = ("read-drawn-files-brush", "read-drawn-files-hidden");
+    let mut d = Document::new(100.0, 100.0);
+    for key in [brushed, hidden] {
+        d.images.insert(key.into(), ImageBlob::new("application/json", key.as_bytes().to_vec()));
+    }
+    let art = placed_node(d.alloc_id().0, brushed, 40.0, 20.0, Affine::IDENTITY);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Cards".into());
+    let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    let mut unseen = placed_node(d.alloc_id().0, hidden, 40.0, 20.0, Affine::IDENTITY);
+    unseen.visible = false;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, line).unwrap();
+    d.insert(Some(l), 0, unseen).unwrap();
+
+    let read = |key: &str| {
+        let NodeKind::PlacedDocument(p) = placed_node(0, key, 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+        vectorcraft_doc::placed_document::read_cached(&p).is_some()
+    };
+    assert!(!read(brushed) && !read(hidden), "nothing is read yet");
+    placed_document::read_drawn_files(&d);
+    assert!(read(brushed), "the brush draws it");
+    assert!(!read(hidden), "nothing draws it");
+}
+
+/// The brush art of a placed file in a hidden layer paints over the orange on the layer below: with
+/// its own blend mode it is a layer of its own in the first PSD, before anything read the file.
+#[test]
+fn a_psd_splits_out_the_blending_brush_art_of_a_file_in_a_hidden_layer_not_read_yet() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "psd-hidden-nib";
+    let mut d = Document::new(100.0, 60.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"nib hidden".to_vec()));
+    let orange = Appearance::basic(Paint::solid(Color::rgb8(255, 128, 0)), Paint::None, 0.0);
+    let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 60.0)), orange);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, below).unwrap();
+    // The 20 pt nib on the left edge of the file, at x 57, paints to x 47.
+    let mut placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((57.0, 20.0)));
+    placed.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut shading = Node::layer(d.alloc_id(), "Shading", vectorcraft_doc::LayerColor::Preset(1));
+    shading.visible = false;
+    shading.children_mut().unwrap().push(Arc::new(placed));
+    d.layers.push(Arc::new(shading));
+
+    let psd = encode::psd::PsdOptions { hidden_layers: true, embed_icc: false, ..Default::default() };
+    let opts = encode::RasterExportOptions { psd, ..Default::default() };
+    let (file, report) = Renderer::new().export_psd(&d, Rect::new(0.0, 0.0, 100.0, 60.0), &opts).unwrap();
+    assert!(file.windows(8).any(|w| w == b"8BIMmul "), "no layer multiplies");
+    assert!(report.lost.is_empty(), "{:?}", report.lost);
+}
+
+/// A placed file that shows one file twice, first through a link it can't be read by: the second link
+/// is tried too.
+#[test]
+fn read_drawn_files_tries_each_link_to_a_nested_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let (outer, nested) = ("read-drawn-files-outer", "read-drawn-files-links");
+    let broken = placed_node(2, nested, 40.0, 20.0, Affine::IDENTITY);
+    let mut moved = placed_node(3, nested, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &mut moved.kind else { panic!("a placed document") };
+    p.link.path = "/art/moved.vectorcraft".into();
+    let p = p.clone();
+    let mut file = Document::new(40.0, 20.0);
+    file.images.insert(nested.into(), preview_only_doc(nested).images[nested].clone());
+    let art = Node::group(NodeId(4), vec![Arc::new(broken), Arc::new(moved)]);
+
+    let mut d = doc_with(outer, b"outer");
+    let bytes = d.images[outer].bytes.clone();
+    let NodeKind::PlacedDocument(shown) = placed_node(50, outer, 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+    d.keep_placed_read(&shown, bytes, (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let _reads = d.use_prepared_placed_reads();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_none(), "nothing is read yet");
+    placed_document::read_drawn_files(&d);
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some(), "the link that works is not tried");
+}
+
+/// Files in the art of brushes that only a hidden path, a path in a hidden group or one in a template
+/// layer draws with are not read, nor is a hidden object's file in the art of a brush that is drawn.
+#[test]
+fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let uses = ["shown", "hidden-path", "hidden-group", "template-layer", "hidden-blend-key"];
+    let key = |name: &str| format!("read-drawn-files-unseen-{name}");
+    let mut d = Document::new(100.0, 100.0);
+    for name in uses.iter().chain(&["hidden-in-brush", "in-disabled-mask"]) {
+        d.images.insert(key(name), ImageBlob::new("application/json", key(name).into_bytes()));
+    }
+    let brushes = uses.map(|name| {
+        let mut art = placed_node(d.alloc_id().0, &key(name), 40.0, 20.0, Affine::IDENTITY);
+        if name == "shown" {
+            let mut unseen = placed_node(d.alloc_id().0, &key("hidden-in-brush"), 40.0, 20.0, Affine::IDENTITY);
+            unseen.visible = false;
+            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(unseen)]);
+            // A brush draws its art whether or not the art itself is hidden.
+            art.visible = false;
+        }
+        Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }
+    });
+    vectorcraft_brush::store(&mut d, &brushes);
+    let [shown, mut hidden, in_group, in_template, mut key_path] = uses.map(|name| {
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.stroke_mut().unwrap().brush = Some(name.into());
+        Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance)
+    });
+    hidden.visible = false;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(in_group)]);
+    group.visible = false;
+    let mut sublayer = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    let NodeKind::Layer { template, children, .. } = &mut sublayer.kind else { panic!("a layer") };
+    *template = true;
+    children.push(Arc::new(in_template));
+    key_path.visible = false;
+    let black = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let mut other_key = Node::path(d.alloc_id(), shapes::line((20.0, 80.0).into(), (80.0, 80.0).into()), black);
+    let mask_art = placed_node(d.alloc_id().0, &key("in-disabled-mask"), 40.0, 20.0, Affine::IDENTITY);
+    let mask = vectorcraft_doc::OpacityMask { disabled: true, ..vectorcraft_doc::OpacityMask::new(mask_art, true) };
+    other_key.extras_mut().mask = Some(Box::new(mask));
+    let keys = vec![Arc::new(key_path), Arc::new(other_key)];
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+    let l = d.layers[0].id;
+    for n in [shown, hidden, group, sublayer, blend] {
+        d.insert(Some(l), 0, n).unwrap();
+    }
+
+    placed_document::read_drawn_files(&d);
+    let read = |name: &str| {
+        let NodeKind::PlacedDocument(p) = placed_node(0, &key(name), 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+        vectorcraft_doc::placed_document::read_cached(&p).is_some()
+    };
+    assert!(read("shown"), "the brush of a visible path draws it");
+    assert!(read("hidden-blend-key"), "the steps of a blend draw the brush of its hidden key");
+    for name in ["hidden-path", "hidden-group", "template-layer", "hidden-in-brush", "in-disabled-mask"] {
+        assert!(!read(name), "nothing draws {name}");
+    }
+}
+
+/// A hidden placed file counts for the size of the art in a group with a Transform effect, whose
+/// reference box holds all its members, and in the art of a brush drawn with, and not in a plain
+/// group or a hidden one. The crop of an export counts them all.
+#[test]
+fn hidden_placed_files_are_measured_where_a_geometry_effect_counts_them() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut unseen_art = placed_node(d.alloc_id().0, "in-brush", 40.0, 20.0, Affine::IDENTITY);
+    unseen_art.visible = false;
+    let art = Node::group(d.alloc_id(), vec![Arc::new(unseen_art)]);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    let names = ["shown", "in-plain-group", "in-transformed-group", "in-hidden-group"];
+    let [shown, plain, mut transformed, mut unseen] = names.map(|name| {
+        let mut n = placed_node(d.alloc_id().0, name, 40.0, 20.0, Affine::IDENTITY);
+        n.visible = name == "shown";
+        Node::group(d.alloc_id(), vec![Arc::new(n)])
+    });
+    let double = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
+    transformed.appearance.effects.push(double.clone());
+    unseen.appearance.effects.push(double);
+    unseen.visible = false;
+    let l = d.layers[0].id;
+    for n in [shown, plain, transformed, unseen, brushed] {
+        d.insert(Some(l), 0, n).unwrap();
+    }
+    let sorted = |keys: std::collections::HashSet<String>| {
+        let mut keys: Vec<String> = keys.into_iter().collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(sorted(encode::measured_placed_keys(&d)), ["in-brush", "in-transformed-group", "shown"]);
+    assert_eq!(sorted(encode::held_placed_keys(&d)), ["in-brush", "in-hidden-group", "in-plain-group", "in-transformed-group", "shown"]);
+}
+
 /// A path with a whole-object effect filled with a pattern whose art is a placed document filters
 /// its content again when a plug-in used only in the placed art is installed and the view pans by
 /// whole pixels.
@@ -1747,6 +2780,110 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
     assert_eq!(placed_document::generation(), generation.wrapping_add(1), "the duplicate request makes the bitmap once");
     assert_eq!(placed_document::scheduled("inline-retry-1"), 0, "the pending request queues no job");
     assert!(!placed_document::pending_for("inline-retry-1"), "the make finishes before the job stops being pending");
+}
+
+/// A bitmap made without the memory for the inks of a CMYK image in its file lacks the image and is
+/// out of date: the next frame asks for it again, and it shows the image once there is memory. The
+/// screen isn't told of one that comes out the same again, so it doesn't draw over and over. A frame
+/// that draws it counts the image as left out, so a raster kept with it is drawn again too.
+#[test]
+fn a_bitmap_without_the_memory_for_an_images_inks_is_made_again() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let d = doc_with("no-inks-1", b"red-inks bitmap");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |scope| placed_document::make_here(p, d.images["no-inks-1"].clone(), 2.0, scope);
+    let generation = placed_document::generation();
+    let state = || (placed_document::scheduled("no-inks-1"), placed_document::generation().wrapping_sub(generation));
+    make(Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    assert_eq!(state(), (0, 1), "a bitmap was made");
+    let during = d.clone();
+    make(Box::new(move |make| {
+        // The bitmap is pending, so this frame only draws the one made before.
+        let before = decode_failures();
+        assert_eq!(&render(&during, true).pixel(30, 30)[..3], &[0, 0, 255], "the page without the image");
+        assert!(DecodeFailures::since(before).no_memory_for_inks(), "the frame lacks the image");
+        vectorcraft_doc::cmyk::with_image_room(1, make);
+    }));
+    assert_eq!(state(), (0, 1), "the same bitmap again");
+    placed_document::make_here_for("no-inks-1");
+    let [r, g, b, _] = render(&d, true).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "the image is drawn: {r} {g} {b}");
+    assert_eq!(state(), (1, 2), "the frame asked for a new bitmap");
+    render(&d, true);
+    assert_eq!(state(), (1, 2), "the bitmap is up to date");
+}
+
+/// A frame that shows another zoom step's bitmap while its own is made counts an image missing from
+/// the one it shows, not from the one it asked for.
+#[test]
+fn a_stand_in_bitmap_without_an_images_inks_counts_as_lacking_it() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let d = doc_with("no-inks-stand-in-1", b"red-inks stand-in");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |step, scope| placed_document::make_here(p, d.images["no-inks-stand-in-1"].clone(), step, scope);
+    make(4.0, Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    let during = d.clone();
+    // The frame draws at step 2, whose bitmap is pending.
+    make(
+        2.0,
+        Box::new(move |make| {
+            let before = decode_failures();
+            assert_eq!(&render(&during, true).pixel(30, 30)[..3], &[0, 0, 255], "step 4's bitmap, without the image");
+            assert!(DecodeFailures::since(before).no_memory_for_inks(), "the frame lacks the image");
+            make();
+        }),
+    );
+    let before = decode_failures();
+    let [r, g, b, _] = render(&d, true).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "the image is drawn: {r} {g} {b}");
+    assert!(!DecodeFailures::since(before).no_memory_for_inks(), "step 4's bitmap isn't shown");
+}
+
+/// Where no worker makes the bitmap, the frame that asks for it makes it on its own thread. An image
+/// missing from that bitmap isn't counted in the frame, which shows another zoom step's bitmap with
+/// the image.
+#[test]
+fn a_bitmap_made_in_the_frame_without_an_images_inks_is_not_counted_in_the_one_shown() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let key = "no-inks-in-frame-1";
+    let d = doc_with(key, b"red-inks in the frame");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    placed_document::make_here(p, d.images[key].clone(), 4.0, Box::new(|make| make()));
+    // The decoded image would let the frame's bitmap draw it without reading its inks.
+    forget_red_inks();
+    placed_document::make_here_for(key);
+    let generation = placed_document::generation();
+    let before = decode_failures();
+    let [r, g, b, _] = vectorcraft_doc::cmyk::with_image_room(1, || render(&d, true)).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "step 4's bitmap, with the image: {r} {g} {b}");
+    assert_eq!(decode_failures(), before, "the bitmap shown lacks no image");
+    assert_eq!((placed_document::scheduled(key), placed_document::generation().wrapping_sub(generation)), (1, 1), "the frame made its own");
+    render(&d, true);
+    assert_eq!(placed_document::scheduled(key), 2, "the one it made lacks the image, so it is made again");
+}
+
+/// Another zoom step's bitmap that lacks an image isn't counted once the frame's own can't be made:
+/// nothing would make either again, so the screen would draw over and over.
+#[test]
+fn a_stand_in_bitmap_without_an_images_inks_settles_when_no_other_can_be_made() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let d = doc_with("no-inks-stand-in-2", b"red-inks failed stand-in");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |step, scope| placed_document::make_here(p, d.images["no-inks-stand-in-2"].clone(), step, scope);
+    make(4.0, Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(2.0, Box::new(|_| panic!("the job fails")))));
+    assert!(made.is_err() && placed_document::failed_for("no-inks-stand-in-2"));
+    let before = decode_failures();
+    assert_eq!(&render(&d, true).pixel(30, 30)[..3], &[0, 0, 255], "step 4's bitmap, without the image");
+    assert!(!DecodeFailures::since(before).no_memory_for_inks(), "the frame isn't drawn again for nothing");
 }
 
 /// A bitmap asked for again after its drawn inputs become stale is made again before it stops
@@ -2441,6 +3578,154 @@ fn placed_bitmaps_follow_profile_generation() {
     render(&d, true);
     assert_eq!(placed_document::scheduled(key), warm, "the new generation reuses its bitmap");
     assert!(cms::unregister_icc(&profile.name));
+}
+
+/// While an image that a placed file links to is gone, the bitmap for new color settings shows the art
+/// of the earlier read. Once a read has found the image, the bitmap is drawn again.
+#[test]
+fn a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back() {
+    if !super::in_own_process("tests::placed_document::a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+    let _serial = serial();
+    let key = "placed-link-back";
+    let d = doc_with(key, b"link back");
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let node = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("a placed document") };
+    let [first, second, third] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK, cms::FOGRA51_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    // Reads the file in `settings` as a page of `color`, showing the stored preview of an image that is `gone`.
+    let read_in = |settings: &Arc<cms::Cms>, color: Color, gone: bool| {
+        cms::with_active(settings.clone(), || {
+            let ((), inks) = watch_inks(|| drop(cmyk_source(None)));
+            let mut file = Document::new(40.0, 20.0);
+            if gone {
+                let mut blob = ImageBlob::new("image/png", vec![1]);
+                blob.proxy = Some(blob.bytes.clone());
+                file.images.insert("gone".into(), blob);
+            }
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            vectorcraft_doc::placed_document::prime_with_inks(p, bytes.clone(), inks, (file, page, frame));
+        });
+    };
+    let shown = || {
+        cms::with_active(second.clone(), || {
+            render(&d, true);
+            settle();
+            render(&d, true).pixel(50, 30)
+        })
+    };
+    read_in(&first, Color::BLACK, false);
+    read_in(&second, Color::WHITE, true);
+    assert_eq!(shown(), [0, 0, 0, 255], "the art of the earlier read");
+    read_in(&third, Color::WHITE, false);
+    read_in(&second, Color::WHITE, false);
+    assert_eq!(shown(), [255; 4], "the art of the new read");
+}
+
+/// A placed file that reads as blue, primed with a black page read in the first color settings.
+fn placed_with_earlier_color_read(key: &str) -> (Document, Arc<Node>, [Arc<vectorcraft_color::cms::Cms>; 2]) {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+    let mut d = doc_with(key, key.as_bytes());
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let placed = d.remove(NodeId(50)).unwrap();
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed document") };
+    let [first, second] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    cms::with_active(first.clone(), || {
+        let ((), inks) = watch_inks(|| drop(cmyk_source(None)));
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        vectorcraft_doc::placed_document::prime_with_inks(p, bytes, inks, (Document::new(40.0, 20.0), page, frame));
+    });
+    (d, placed, [first, second])
+}
+
+/// An uncached envelope bends a placed file read in the active color settings.
+#[test]
+fn an_envelope_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::an_envelope_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("enveloped-uncached-inks");
+    let bent = Arc::new(envelope(placed, Default::default()));
+    let fills = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let mut fills = vec![];
+            for n in Renderer::new().live_expanded(&d.symbol_boxes(), &bent, false).iter() {
+                n.walk(&mut |m| fills.push(m.appearance.fill_paint()));
+            }
+            fills.retain(|f| !f.is_none());
+            fills
+        })
+    };
+    assert_eq!(fills(&first), [Paint::solid(Color::BLACK)], "the earlier read in its own settings");
+    assert_eq!(fills(&second), [Paint::solid(Color::rgb(0.0, 0.0, 1.0))], "a new read in the other settings");
+}
+
+/// An uncached geometry effect reshapes a placed file read in the active color settings.
+#[test]
+fn an_effect_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::an_effect_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("effect-uncached-inks");
+    let moved = Arc::new(reshaped(placed, "effect"));
+    let fills = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let art = Renderer::new().fx_art(&d.symbol_boxes(), &moved, false);
+            let mut fills = vec![];
+            art.walk(&mut |n| fills.push(n.appearance.fill_paint()));
+            fills.retain(|f| !f.is_none());
+            fills
+        })
+    };
+    assert_eq!(fills(&first), [Paint::solid(Color::BLACK)], "the earlier read in its own settings");
+    assert_eq!(fills(&second), [Paint::solid(Color::rgb(0.0, 0.0, 1.0))], "a new read in the other settings");
+}
+
+/// Halftone dots of a live object that holds a white stroke and a placed file take the colors that
+/// the file has in the active color settings, though nothing drew it in them before.
+#[test]
+fn halftone_dots_of_a_live_object_read_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::halftone_dots_of_a_live_object_read_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_effects::addons::halftone::Halftone;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("halftone-uncached-inks");
+    let white = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 1.0);
+    let stroked = Arc::new(Node::path(NodeId(51), shapes::rectangle(Rect::new(14.0, 14.0, 20.0, 20.0)), white));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![placed, stroked], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(60), NodeKind::Repeat(spec));
+    let ht = Halftone::from_params(&serde_json::json!({"frequency": 18, "angle": 0, "fromArt": true, "clip": false}));
+    let bounds = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let (region, scale) = ht.plan(bounds).unwrap();
+    // Whether there are black dots, and whether there are blue ones.
+    let dots = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let read = crate::addons::halftone::read(&d, vec![repeat.clone()], &ht, region, scale, false).unwrap();
+            assert_eq!((read.below.len() + read.above.len(), read.uncut), (1, false), "the white stroke is taken out");
+            let colors: Vec<[f32; 3]> = read.layers(&ht, bounds).0.iter().map(|(_, color)| color.to_rgb()).collect();
+            let dark = |[r, g, _]: &[f32; 3]| r.max(*g) < 0.2;
+            (colors.iter().any(|c| dark(c) && c[2] < 0.2), colors.iter().any(|c| dark(c) && c[2] > 0.8))
+        })
+    };
+    assert_eq!(dots(&first), (true, false), "the earlier read in its own settings");
+    assert_eq!(dots(&second), (false, true), "a new read in the other settings");
 }
 
 /// Display placement preserves the source mode used by pixel effects, including its fourth channel.

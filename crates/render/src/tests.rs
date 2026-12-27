@@ -28,6 +28,7 @@ mod keptpath;
 mod knockout;
 mod layeropts;
 mod longstroke;
+mod mappedart;
 mod memory;
 mod meshwarp;
 mod movedstroke;
@@ -41,6 +42,7 @@ mod rasterize;
 mod setup;
 mod sharedmasks;
 mod sourceicc;
+mod spotblend;
 mod spotgradient;
 mod stackedmasks;
 mod strokegradient;
@@ -49,6 +51,7 @@ mod symbolartstrokes;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
+mod typeitemfx;
 mod viewraster;
 mod widelayer;
 mod widenedcull;
@@ -134,6 +137,25 @@ fn a_raster_that_does_not_fit_the_memory_is_refused() {
     let long = (MAX_RASTER_SIDE + 1, 1);
     assert_eq!(limit(long, Some(1024)), limit((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024)));
     assert_ne!(limit(long, Some(1024)), limit(long, None));
+}
+
+/// An image drawn in tiles is limited by its file, beside the export's other files, and not by its
+/// sides. The memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_tiled_image_is_limited_by_the_memory_its_file_takes() {
+    use crate::options::check_tiled_memory;
+    let check = |(w, h), held_gib: u64, gib: Option<u64>| check_tiled_memory(w, h, held_gib << 30, gib.map(|g| g << 30));
+    // An A4 page at 4000 ppi, 1547 megapixels.
+    let page = (33_071, 46_772);
+    assert_eq!(check(page, 0, Some(8)), Ok(()));
+    assert!(check(page, 3, Some(8)).unwrap_err().contains("fewer artboards"), "the export's other files take the room");
+    assert!(check(page, 0, Some(4)).unwrap_err().contains("megapixels"));
+    assert!(check(page, 0, None).is_err(), "unknown memory");
+    assert_eq!(check((MAX_RASTER_SIDE * 2, 100), 0, None), Ok(()), "a side alone is no limit");
+    assert_eq!(check((16_384, 16_384), 0, Some(1)), Ok(()), "what every computer could export still passes");
+    assert!(check((16_384, 16_384), 6, Some(8)).unwrap_err().contains("fewer artboards"), "the other files took all of the room");
+    assert!(check((70_000, 70_000), 0, Some(1024)).is_err(), "more than a TIFF holds");
 }
 
 #[test]
@@ -2474,6 +2496,35 @@ fn an_undecodable_image_is_tried_once_and_marked_on_screen() {
     let export = Renderer::new().render(&d, 80, 60, Affine::IDENTITY, &RenderOptions::default());
     assert_eq!(alpha(&export), 0, "an export draws nothing there");
     assert_eq!((attempts() - tried, decode_failures() - failed), (1, 3), "and counts it without decoding it again");
+}
+
+/// An image whose pixels the document doesn't hold is counted in `decode_failures` each time it is
+/// drawn, also in the raster of an effect, which later renders draw from the cache.
+#[test]
+fn an_image_without_pixels_is_counted_for_exports() {
+    use vectorcraft_doc::{Effect, ImageObject, NodeKind};
+    for effect in [None, Some(serde_json::json!({"radius": 2.0}))] {
+        let mut d = Document::new(80.0, 60.0);
+        let im = ImageObject {
+            key: "none".into(),
+            width: 61,
+            height: 47,
+            xf: Affine::translate((10.0, 5.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let blurred = effect.is_some();
+        n.appearance.effects.extend(effect.map(|params| Effect { id: "blur.gaussian".into(), params, visible: true }));
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let mut r = Renderer::new();
+        for render in 1..=2 {
+            let failed = decode_failures();
+            r.render(&d, 80, 60, Affine::IDENTITY, &RenderOptions::default());
+            assert!(decode_failures() > failed, "render {render}, blurred {blurred}");
+        }
+    }
 }
 
 #[test]

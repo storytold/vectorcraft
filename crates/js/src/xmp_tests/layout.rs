@@ -38,10 +38,15 @@ fn is_text(p: &Prop) -> bool {
 #[test]
 fn every_layout_reads_back_the_same_metadata() {
     let packet = PACKET
-        .replace("<dc:format>", "<dc:source rdf:resource='http://s/?a=1&amp;b=2'/><dc:type> a&#10;&#9;\"b\" &lt;c&gt; \u{e9} </dc:type><dc:format>");
+        .replace("<dc:format>", "<dc:source rdf:resource='http://s/?a=1&amp;b=2'/><dc:type> a&#10;&#9;\"b\" &lt;c&gt; \u{e9} </dc:type><dc:format>")
+        .replace(
+            "<dc:subject>",
+            "<dc:relation><rdf:Bag>\n <rdf:li rdf:parseType='Resource'> <dc:x a:k='&quot;/&gt;' xmlns:a='http://a/'> 1 </dc:x>\n </rdf:li></rdf:Bag></dc:relation>\
+             <dc:rights>a <dc:x> <dc:y/> </dc:x> b</dc:rights><dc:subject>",
+        );
     let mut registry = Registry::default();
     let meta = xmp::parse(&packet, &mut registry).unwrap();
-    assert_eq!(meta.props.len(), 7);
+    assert_eq!(meta.props.len(), 9);
     let mut texts_first = meta.clone();
     texts_first.props.sort_by_key(|p| !is_text(p));
     assert_ne!(texts_first, meta, "the metadata has a text after another value");
@@ -262,17 +267,159 @@ fn aliases_with_a_value_are_named_in_comments() {
     assert!(!text(&format!("{start} m.serialize()")).contains("<!--"));
 }
 
-/// The spaces inside a structure stay as they were read, and one a script makes is on one line.
+/// The elements inside a structure, a value with a qualifier and an array of structures are on lines of
+/// their own, in the layout asked for and not in the one a packet was read in.
 #[test]
-fn the_inside_of_a_structure_keeps_its_spacing() {
-    let read = format!(
-        "{META}<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description
-        rdf:about=\"\" xmlns:ex=\"http://example.com/ns/\"><ex:s rdf:parseType=\"Resource\">   <ex:a>1</ex:a> </ex:s></rdf:Description></rdf:RDF></x:xmpmeta>"
+fn the_inside_of_a_structure_takes_the_layout() {
+    let start = "m.setStructField(NS, 's', NS, 'a', '1'); m.setStructField(NS, 's/ex:b', NS, 'c', ' 2 '); m.setProperty(NS, 'q', 'v');
+        m.setQualifier(NS, 'q', NS, 'w', 'x'); m.appendArrayItem(NS, 'l', XMPConst.PROP_IS_STRUCT, null, XMPConst.PROP_IS_ARRAY);
+        m.setStructField(NS, 'l[1]', NS, 'k', 'y');";
+    let declared = "xmlns:ex=\"http://example.com/ns/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"";
+    let (structure, qualified, array) = (
+        format!("<ex:s {declared} rdf:parseType=\"Resource\">"),
+        format!("<ex:q {declared} rdf:parseType=\"Resource\">"),
+        format!("<ex:l {declared}>"),
     );
-    let out = text(&format!("new XMPMeta({read:?}).serialize(OMIT, 0, '\\t', '')"));
-    assert!(out.contains(">   <ex:a>1</ex:a> </ex:s>\t\t</rdf:Description>"), "{out}");
-    let out = text("m.setStructField(NS, 's', NS, 'a', '1'); m.serialize(OMIT, 0, '\\t', '\\r\\n')");
-    assert!(out.contains("><ex:a>1</ex:a></ex:s>\r\n\t\t</rdf:Description>"), "{out}");
+    let lines = [
+        (0, META),
+        (1, "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"),
+        (2, "<rdf:Description rdf:about=\"\">"),
+        (3, structure.as_str()),
+        (4, "<ex:a>1</ex:a>"),
+        (4, "<ex:b rdf:parseType=\"Resource\">"),
+        (5, "<ex:c> 2 </ex:c>"),
+        (4, "</ex:b>"),
+        (3, "</ex:s>"),
+        (3, qualified.as_str()),
+        (4, "<rdf:value>v</rdf:value>"),
+        (4, "<ex:w>x</ex:w>"),
+        (3, "</ex:q>"),
+        (3, array.as_str()),
+        (4, "<rdf:Bag>"),
+        (5, "<rdf:li rdf:parseType=\"Resource\">"),
+        (6, "<ex:k>y</ex:k>"),
+        (5, "</rdf:li>"),
+        (4, "</rdf:Bag>"),
+        (3, "</ex:l>"),
+        (2, "</rdf:Description>"),
+        (1, "</rdf:RDF>"),
+        (0, "</x:xmpmeta>"),
+    ];
+    let layouts = [
+        ("OMIT", "  ", "\n", 0),
+        ("OMIT, 0, '\\t', '\\r\\n', 2", "\t", "\r\n", 2),
+        ("OMIT, 0, ' ', ''", " ", "", 0),
+        ("OMIT, 0, '', '\\n'", "", "\n", 0),
+        ("OMIT, 0, '', ''", "", "", 0),
+    ];
+    for (args, indent, newline, base) in layouts {
+        let want = lines.map(|(level, line)| format!("{}{line}", indent.repeat(base + level))).join(newline);
+        assert_eq!(text(&format!("{start} m.serialize({args})")), want, "{args}");
+        for (before, ..) in layouts {
+            assert_eq!(text(&format!("{start} new XMPMeta(m.serialize({before})).serialize({args})")), want, "{before}, then {args}");
+        }
+    }
+}
+
+/// Spaces that are a value, or that are beside other text, in an XML literal or under `xml:space`, are
+/// no indentation, and none is added there.
+#[test]
+fn spaces_that_belong_to_a_kept_value_stay() {
+    for (value, want) in [
+        // Between elements a carriage return written as a reference is a space like the others.
+        ("<ex:p rdf:parseType='Resource'> &#13;\t<ex:a> \n </ex:a> </ex:p>", ">\n\t\t\t\t<ex:a> \n </ex:a>\n\t\t\t</ex:p>\n"),
+        ("<ex:p rdf:parseType='Resource'><ex:a/><ex:b></ex:b></ex:p>", ">\n\t\t\t\t<ex:a/>\n\t\t\t\t<ex:b/>\n\t\t\t</ex:p>\n"),
+        ("<ex:p>x <ex:b> <ex:c/> </ex:b> </ex:p>", ">x <ex:b> <ex:c/> </ex:b> </ex:p>\n"),
+        ("<ex:p> <ex:b><ex:c/></ex:b>\u{a0}</ex:p>", "> <ex:b><ex:c/></ex:b>\u{a0}</ex:p>\n"),
+        ("<ex:p rdf:parseType='Literal'> <ex:b> <ex:c/></ex:b> </ex:p>", "> <ex:b> <ex:c/></ex:b> </ex:p>\n"),
+        ("<ex:p rdf:parseType='Literal'><ex:b><ex:c/></ex:b><ex:c/></ex:p>", "><ex:b><ex:c/></ex:b><ex:c/></ex:p>\n"),
+        (
+            "<ex:p rdf:parseType='Resource'> <ex:a xml:space='preserve'> <ex:b> <ex:c/> </ex:b></ex:a> <ex:d xml:space='default'> <ex:c/></ex:d></ex:p>",
+            ">\n\t\t\t\t<ex:a xml:space=\"preserve\"> <ex:b> <ex:c/> </ex:b></ex:a>\n\t\t\t\t<ex:d xml:space=\"default\">\n\t\t\t\t\t<ex:c/>\n\t\t\t\t</ex:d>\n\t\t\t</ex:p>\n",
+        ),
+        // A `parseType` counts without a prefix, and with one only in the RDF namespace, whatever the
+        // prefix is.
+        ("<ex:p parseType='Literal'> <ex:a>1</ex:a> </ex:p>", "> <ex:a>1</ex:a> </ex:p>\n"),
+        ("<ex:p rdf:parseType='Resource' xmlns:parseType='urn:p'> <ex:a>1</ex:a> </ex:p>", ">\n\t\t\t\t<ex:a>1</ex:a>\n\t\t\t</ex:p>\n"),
+        (
+            "<ex:p rdf:parseType='Resource' xmlns:o='urn:o' o:parseType='Literal'> <ex:a>1</ex:a> </ex:p>",
+            ">\n\t\t\t\t<ex:a>1</ex:a>\n\t\t\t</ex:p>\n",
+        ),
+        ("<ex:p xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#' r:parseType='Literal'> <ex:a>1</ex:a> </ex:p>", "> <ex:a>1</ex:a> </ex:p>\n"),
+        (
+            "<ex:p rdf:parseType='Resource'> <ex:a xmlns:rdf='urn:o' rdf:parseType='Literal'> <ex:b/> </ex:a> <ex:c rdf:parseType='Literal'> <ex:b/> </ex:c> </ex:p>",
+            ">\n\t\t\t\t<ex:a xmlns:rdf=\"urn:o\" rdf:parseType=\"Literal\">\n\t\t\t\t\t<ex:b/>\n\t\t\t\t</ex:a>\n\t\t\t\t<ex:c rdf:parseType=\"Literal\"> <ex:b/> </ex:c>\n\t\t\t</ex:p>\n",
+        ),
+    ] {
+        let packet = format!(
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>{value}</rdf:Description></rdf:RDF>"
+        );
+        let mut registry = Registry::default();
+        let meta = xmp::parse(&packet, &mut registry).unwrap();
+        let layout = Layout { wrapper: false, indent: "\t".into(), ..Layout::default() };
+        let out = write(&meta, &registry, &Aliases::default(), &layout).unwrap();
+        assert!(out.contains(want), "{value}\n{out}");
+        assert_eq!(xmp::parse(&out, &mut registry), Ok(meta), "{out}");
+    }
+}
+
+/// An `xml:space` on the description, or on an element around it, is not kept, and the structures inside
+/// are read as they are without it.
+#[test]
+fn an_xml_space_around_a_property_changes_nothing() {
+    let read = |rdf: &str, description: &str| {
+        let packet = format!(
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'{rdf}><rdf:Description xmlns:ex='http://example.com/ns/'{description}>\
+             <ex:p rdf:parseType='Resource'> <ex:a> 1 </ex:a> </ex:p></rdf:Description></rdf:RDF>"
+        );
+        xmp::parse(&packet, &mut Registry::default()).unwrap()
+    };
+    let plain = read("", "");
+    let Value::Other { xml, .. } = &plain.props[0].value else { panic!("the structure is kept as XML") };
+    assert!(xml.ends_with("\"Resource\"><ex:a> 1 </ex:a></ex:p>"), "{xml}");
+    assert_eq!(read("", " xml:space='preserve'"), plain);
+    assert_eq!(read(" xml:space='preserve'", ""), plain);
+}
+
+/// The metadata of a packet whose one property `n:p` is a structure with the content `fields`.
+fn structure(fields: &str, registry: &mut Registry) -> Meta {
+    let packet = format!(
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:n='http://n/'>\
+         <n:p rdf:parseType='Resource'>{fields}</n:p></rdf:Description></rdf:RDF>"
+    );
+    xmp::parse(&packet, registry).unwrap()
+}
+
+/// The lines inside a structure count toward the nodes a read takes.
+#[test]
+fn a_structure_with_more_lines_than_a_read_takes_is_refused() {
+    let mut registry = Registry::default();
+    let meta = structure(&"<n:a>x</n:a>".repeat(400_000), &mut registry);
+    let layout = |newline: &str| Layout { padding: Padding::Add(0), indent: String::new(), newline: newline.into(), ..Layout::default() };
+    // Each field is an element and its text, and a line end after it makes three nodes.
+    let out = write(&meta, &registry, &Aliases::default(), &layout("")).unwrap();
+    assert_eq!(xmp::parse(&out, &mut registry).as_ref(), Ok(&meta));
+    assert_eq!(write(&meta, &registry, &Aliases::default(), &layout("\n")).map(|out| out.len()), Err(XmpError::TooLarge));
+}
+
+/// A structure is charged for each line inside it at its own level: beside the eight lines counted for
+/// the elements around the properties, the count is exact.
+#[test]
+fn a_layout_counts_the_lines_inside_a_structure() {
+    let deep = format!("{}{}", "<n:a>".repeat(60), "</n:a>".repeat(60));
+    for (name, fields) in [("wide", "<n:a><n:b/><n:c>1</n:c></n:a><n:b></n:b>".repeat(500)), ("deep", deep)] {
+        let mut registry = Registry::default();
+        let meta = structure(&fields, &mut registry);
+        let written = |layout: &Layout| write(&meta, &registry, &Aliases::default(), layout).unwrap().len();
+        let bare = Layout { padding: Padding::Add(0), indent: String::new(), newline: String::new(), ..Layout::default() };
+        let least = written(&bare);
+        for (indent, newline, base_indent) in [(" ", "", 0), ("", "\r\n", 0), ("\t\t", "\n", 7)] {
+            let layout = Layout { indent: indent.into(), newline: newline.into(), base_indent, ..bare.clone() };
+            let (added, counted) = (written(&layout) - least, layout.bytes(&meta, &Aliases::default()));
+            let around = 8 * (newline.len() + indent.len() * (base_indent + 5));
+            assert!(added > 0 && added <= counted && counted <= added + around, "{name}: {added} bytes added, {counted} counted: {layout:?}");
+        }
+    }
 }
 
 #[test]
@@ -326,10 +473,16 @@ fn a_layout_takes_fuel_and_room_before_it_is_written() {
     let mut realm = realm();
     let src = format!(
         "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var wide = new Array(65).join(' ');
-         for (var n = 0; n < 60; n++) m.appendArrayItem(DC, 'subject', 0, 'x', XMPConst.PROP_IS_ARRAY); 0"
+         for (var n = 0; n < 60; n++) m.appendArrayItem(DC, 'subject', 0, 'x', XMPConst.PROP_IS_ARRAY);
+         var fields = new XMPMeta(); for (var n = 0; n < 60; n++) fields.setStructField(NS, 's', NS, 'f' + n, 'x'); 0"
     );
     realm.run(&src).unwrap();
-    let calls = ["m.serialize(0, 4000000)", "m.serialize(EXACT, 4000000)", "m.serialize(0, 0, wide, '\\n', 1000)"];
+    let calls = [
+        "m.serialize(0, 4000000)",
+        "m.serialize(EXACT, 4000000)",
+        "m.serialize(0, 0, wide, '\\n', 1000)",
+        "fields.serialize(0, 0, wide, '\\n', 1000)",
+    ];
     for call in calls {
         for kind in [LimitKind::Fuel, LimitKind::Heap] {
             realm.set_limits(Limits::default());

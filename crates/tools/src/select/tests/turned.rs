@@ -139,6 +139,47 @@ fn a_moving_turned_key_lines_up_by_its_drawn_edges() {
     assert!((m.translation().x - 90.0).abs() < 1e-6, "88 pt of drag stop at 90: {m:?}");
 }
 
+/// With a blend and its turned key both selected, Smart Guides line up the edges the canvas draws for
+/// a move and, with Use Preview Bounds, for a resize: the drawn right edge, x = 110, stops at the left
+/// edge of the rectangle below, x = 200. The key is stored as far as x = 130.
+#[test]
+fn a_blend_selected_with_its_turned_key_lines_up_by_its_drawn_edges() {
+    let (d, bar, _) = turned_bar();
+    let (s, p) = (selected(&[d.parent_of(bar).unwrap(), bar]), paint());
+    let c = ToolContext { smart_guides: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 93.0, 121.0));
+    t.pointer(&c, &ev(PointerKind::Drag, 140.0, 121.0));
+    let (m, drawn) = previewed(&t.pointer(&c, &ev(PointerKind::Drag, 181.0, 121.0)));
+    assert!(drawn);
+    assert!((m.translation().x - 90.0).abs() < 1e-6, "88 pt of drag stop at 90: {m:?}");
+
+    let c = ToolContext { preview_bounds: true, ..c };
+    let bx = selection_box(&c).unwrap();
+    let margin = bx.rect.x1 - 110.0;
+    assert!(margin > 0.0, "the box holds the stroke: {bx:?}");
+    let a = crate::bbox::scale_for_drag(bx.rect, Handle::Right, Point::new(199.0, bx.rect.center().y), false, false);
+    let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Right, a, false, false).0.transform_rect_bbox(bx.rect);
+    assert!((got.x1 - (200.0 + margin)).abs() < 1e-6, "the art's right edge at 200: {got:?}");
+}
+
+/// With a blend and anchors of its turned key selected, the transform tools turn and scale about the
+/// center of the box round both where they are drawn.
+#[test]
+fn a_blend_and_anchors_of_its_turned_key_transform_about_their_drawn_center() {
+    use crate::xform::{TransformKind, TransformTool};
+    let (d, bar, _) = turned_bar();
+    let mut s = selected(&[d.parent_of(bar).unwrap(), bar]);
+    s.anchors.insert(bar, [(0, 1), (0, 2)].into());
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let want = DRAWN.union(Rect::new(-210.0, -110.0, -190.0, -90.0)).center();
+    for kind in [TransformKind::Rotate, TransformKind::Scale] {
+        let at = TransformTool::new(kind).reference_point(&c).unwrap();
+        assert!(at.distance(want) < 1e-6, "{at:?}, not {want:?}");
+    }
+}
+
 /// An enclosing marquee, and the Enclosing Lasso, take a key when they hold it as drawn, and not
 /// when they hold only the place it is stored at; the whole blend goes by its drawn keys.
 #[test]

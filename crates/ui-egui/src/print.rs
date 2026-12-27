@@ -12,7 +12,7 @@
 //! ([`crate::dialogs::script_run::PRINT_KIND`], [`send_script_prints`]).
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::print::{PreviewArtwork, to_postscript};
+use vectorcraft_engine::cmd::print::{PreviewArtwork, PrintTask, to_postscript};
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
 use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
@@ -231,11 +231,12 @@ pub enum PrinterLookup<T> {
     Pending,
 }
 
-/// A paper size a printer's driver offers.
+/// A paper size a printer's driver offers, or one the user saved in macOS ([`add_saved_papers`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paper {
     /// The driver's keyword for it (`Letter`, `CR80`), or its name on Windows (with its size when another
-    /// size has the same name).
+    /// size has the same name). A saved size's is CUPS's custom size and its name, tab-separated
+    /// ([`Paper::saved_keyword`]).
     pub key: String,
     /// What the driver calls it (`US Letter`); the keyword when it gives no name.
     pub label: String,
@@ -243,6 +244,16 @@ pub struct Paper {
     pub width: f64,
     /// Height in points.
     pub height: f64,
+    /// Whether the user saved it in macOS ([`add_saved_papers`]); a driver's paper otherwise.
+    pub saved: bool,
+}
+
+impl Paper {
+    /// CUPS's keyword (`Custom.144x216`) for a size the user saved in macOS; `None` for a driver's paper.
+    pub fn saved_keyword(&self) -> Option<&str> {
+        let (keyword, _) = self.key.split_once('\t').filter(|_| self.saved)?;
+        is_paper_keyword(keyword).then_some(keyword)
+    }
 }
 
 /// Most sizes kept from one driver; a PPD is a text file from the printer vendor.
@@ -252,11 +263,22 @@ const MAX_PAPER_LABEL: usize = 128;
 /// The smallest and largest paper side the print settings take (`media: custom`), in points.
 const PAPER_SIDE: std::ops::RangeInclusive<f64> = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
 
-/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt.
+/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt. Saved sizes have their own room, so
+/// a driver's long list leaves none out.
 fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
-    if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
+    let full = papers.iter().filter(|p| p.saved == paper.saved).count() >= MAX_PAPERS;
+    if fits && !full && papers.iter().all(|p| p.key != paper.key) {
         papers.push(Paper { label: paper.label.chars().take(MAX_PAPER_LABEL).collect(), ..paper });
+    }
+}
+
+/// Add the sizes the user `saved` in macOS under Manage Custom Sizes, as (name, width, height) in points, after the
+/// driver's `papers`. The same limits as [`ppd_papers`] apply. The name is in the key too, so sizes saved under two
+/// names stay two choices.
+pub fn add_saved_papers(papers: &mut Vec<Paper>, saved: impl IntoIterator<Item = (String, f64, f64)>) {
+    for (label, width, height) in saved {
+        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height, saved: true });
     }
 }
 
@@ -280,7 +302,7 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
         } else if let Some((name, label, value)) = entry(line, "PaperDimension") {
             let mut nums = value.trim_matches('"').split_whitespace().map(str::parse::<f64>);
             let (Some(Ok(width)), Some(Ok(height)), None) = (nums.next(), nums.next(), nums.next()) else { continue };
-            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height });
+            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height, saved: false });
         }
     }
     for p in &mut papers {
@@ -310,7 +332,7 @@ pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
             let (w, h) = (paper_hundredths(size.width), paper_hundredths(size.height));
             let (width, height) = (f64::from(w) * 0.72, f64::from(h) * 0.72);
             let key = format!("{label}\t{w}x{h}");
-            push_paper(&mut papers, Paper { key, label: label.into(), width, height });
+            push_paper(&mut papers, Paper { key, label: label.into(), width, height, saved: false });
         }
     }
     // Sizes that share a name show their size in inches after it.
@@ -360,7 +382,7 @@ pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
             }
             let size = pwg_size(choice).or_else(|| cups_b_size(choice)).or_else(|| Media::from_name(choice).and_then(Media::size));
             if let Some((width, height)) = size {
-                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height });
+                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height, saved: false });
             }
         }
     }
@@ -474,7 +496,7 @@ pub fn ipp_papers(out: &str) -> Vec<Paper> {
                 continue;
             }
             if let Some((width, height)) = pwg_size(name) {
-                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height });
+                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height, saved: false });
             }
         }
     }
@@ -772,6 +794,43 @@ pub fn is_paper_keyword(k: &str) -> bool {
     !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'/' | b':' | b'=' | b'"' | b'\'' | b'\\'))
 }
 
+/// A job on its way to a printer.
+enum SpoolJob {
+    /// The document as it was when the command ran, which the worker composes.
+    Prepared(Box<PrintTask>),
+    Composed(SpoolPages),
+}
+
+/// The composed pages of a job, with what the print queue makes of them.
+struct SpoolPages {
+    pdf: Vec<u8>,
+    copies: u32,
+    collate: bool,
+    /// The warnings a job gave when it was composed after the command's reply.
+    warnings: Vec<String>,
+}
+
+impl SpoolPages {
+    /// `pdf` with the copies the engine's `reply` leaves to the print queue.
+    fn new(pdf: Vec<u8>, reply: &Value) -> Self {
+        let copies = reply.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+        Self { pdf, copies, collate: reply.get("collate").and_then(Value::as_bool).unwrap_or(true), warnings: Vec::new() }
+    }
+}
+
+impl SpoolJob {
+    fn compose(self) -> Result<SpoolPages, String> {
+        match self {
+            Self::Composed(pages) => Ok(pages),
+            Self::Prepared(task) => {
+                let composed = task.compose().map_err(|e| e.to_string())?;
+                let pdf = composed.bytes.ok_or("the print job has no data")?;
+                Ok(SpoolPages { warnings: io::notes_of(&composed.reply), ..SpoolPages::new(pdf, &composed.reply) })
+            }
+        }
+    }
+}
+
 /// `file.print` with settings: print the active document with `settings` (over the document's, or
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
@@ -858,25 +917,39 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
             q["documentColors"] = json!("srgb");
         }
     }
-    let mut v = match preview {
-        Some(preview) => app.session.execute_print_preview(&q, preview),
-        None => app.session.execute("file.print", &q),
-    }
-    .map_err(|e| e.to_string())?;
-    // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
-    if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
-        return Ok(v);
-    }
-    let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
-    let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
-    let copies = v.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
-    let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
+    // The worker that sends the job also composes it. `maxPages` answers with the pages, and a
+    // recorded step is one that worked, so those jobs are composed first.
+    let deferred = q.get("maxPages").is_none()
+        && app.ui.recording.is_none()
+        && crate::background::has_worker(app)
+        && app.services.print.as_ref().is_some_and(|s| s.shared_print().is_some());
+    let (mut v, job) = if deferred {
+        let (task, reply) = app.session.prepare_print(&q, preview).map_err(|e| e.to_string())?;
+        (reply, SpoolJob::Prepared(Box::new(task)))
+    } else {
+        let mut v = match preview {
+            Some(preview) => app.session.execute_print_preview(&q, preview),
+            None => app.session.execute("file.print", &q),
+        }
+        .map_err(|e| e.to_string())?;
+        // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
+        if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
+            return Ok(v);
+        }
+        let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
+        let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
+        let pages = SpoolPages::new(pdf, &v);
+        (v, SpoolJob::Composed(pages))
+    };
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let mut printer = s("printer").filter(|n| !n.is_empty());
-    let warnings = io::notes_of(&v);
+    let mut warnings = io::notes_of(&v);
     let service = app.services.print.as_mut().ok_or("no print service")?;
     // The driver options go to the queue as the printer offers them.
-    let mut chosen = v.as_object_mut().and_then(|o| o.remove("printerOptions")).and_then(|o| o.as_object().cloned()).unwrap_or_default();
+    let mut chosen = match &job {
+        SpoolJob::Prepared(task) => task.printer_options().iter().map(|(key, choice)| (key.clone(), json!(choice))).collect(),
+        SpoolJob::Composed(_) => v.as_object_mut().and_then(|o| o.remove("printerOptions")).and_then(|o| o.as_object().cloned()).unwrap_or_default(),
+    };
     chosen.retain(|_, value| value.as_str() != Some(""));
     let shared_options = service.shared_printer_options();
     let shared_printers = service.shared_printers();
@@ -904,6 +977,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
             label,
             None,
             move |_| {
+                let job = job.compose()?;
                 let (printer, checked) = match shared_options.filter(|_| !chosen.is_empty()) {
                     Some(list) => {
                         let name = printer
@@ -917,14 +991,14 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
                 let note = submit(&PrintJob {
                     printer: printer.as_deref(),
                     title: &title,
-                    pdf: &pdf,
-                    copies,
-                    collate,
+                    pdf: &job.pdf,
+                    copies: job.copies,
+                    collate: job.collate,
                     paper: paper.as_deref(),
                     direct_pdf,
                     options: &checked.send,
                 })?;
-                let mut receipt = json!({"note": note, "printer": printer, "printed": true});
+                let mut receipt = json!({"note": note, "warnings": job.warnings, "printer": printer, "printed": true});
                 record_options(&mut receipt, &checked);
                 Ok(receipt)
             },
@@ -932,7 +1006,15 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
                 let mut receipt = result.inspect_err(|e| {
                     crate::background::show_print_failure(app, |app| show_failure(app, format!("{failed}: {e}")));
                 })?;
-                let note = receipt.as_object_mut().and_then(|fields| fields.remove("note"));
+                for warning in io::notes_of(&receipt) {
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+                let note = receipt.as_object_mut().and_then(|fields| {
+                    fields.remove("warnings");
+                    fields.remove("note")
+                });
                 let ignored = receipt["ignoredPrinterOptions"].as_array().into_iter().flatten().filter_map(Value::as_str);
                 show_printed(app, option_status(note.as_ref().and_then(Value::as_str).unwrap_or_default(), ignored), warnings);
                 Ok(receipt)
@@ -943,7 +1025,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
             pending["printer"] = json!(pending_printer);
             pending["printed"] = json!(false);
         }
-        // Preserve the engine's pages, byte count, format and warnings in automation replies.
+        // Preserve the pages, byte count, format and warnings of a job composed here in automation replies.
         if let Some(fields) = pending.as_object() {
             for (key, value) in fields {
                 v[key] = value.clone();
@@ -951,12 +1033,13 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         }
         return Ok(v);
     }
+    let job = job.compose()?;
     let done = service.print(&PrintJob {
         printer: printer.as_deref(),
         title: &title,
-        pdf: &pdf,
-        copies,
-        collate,
+        pdf: &job.pdf,
+        copies: job.copies,
+        collate: job.collate,
         paper: paper.as_deref(),
         direct_pdf,
         options: &checked.send,

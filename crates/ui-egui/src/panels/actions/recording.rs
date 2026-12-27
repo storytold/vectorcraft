@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use craft::automation::actions::{Action, ActionList, ActionListError, ActionStep};
 use craft::automation::ui::actions::ActionSelection;
 use serde_json::{Value, json};
+use vectorcraft_doc::Document;
 
 use super::model::{self, recorded_steps_fit, recording_room, steps_that_fit};
 use super::playback::{close_step_dialog, close_stop_message};
@@ -257,6 +259,13 @@ impl WriteSnapshot {
         }
     }
 
+    /// The snapshot of an export of `doc` that waited for earlier files: the steps those journaled
+    /// meanwhile do not keep the export from being journaled, while an edit of the document does.
+    pub(crate) fn after_waiting(self, app: &VectorcraftApp, doc: Option<&Arc<Document>>) -> Self {
+        let same = doc.zip(app.session.active()).is_some_and(|(doc, now)| now.same_content(doc));
+        if same { Self { journal: Self::capture(app).journal, ..self } } else { self }
+    }
+
     /// Whether the recording that prepared the export is still in progress.
     pub(crate) fn is_recording(self, app: &VectorcraftApp) -> bool {
         self.recording.is_some() && self.recording == recording_id(app)
@@ -344,20 +353,28 @@ impl WrittenStep {
     }
 
     /// Prepares a group of file writes, checking the recording's combined step and byte limits unless
-    /// the journal changed for one of them, which leaves out every step ([`Self::journal_together`]).
+    /// the journal changed for one of them or one was given a PDF password, which leaves out every
+    /// step ([`Self::journal_together`]).
     pub(crate) fn together<const N: usize>(
         app: &mut VectorcraftApp,
         commands: [(&str, Value); N],
         made_at: WriteSnapshot,
     ) -> Result<Vec<Self>, String> {
         let changed = commands.iter().any(|(id, params)| made_at.changed(app, id, params));
-        let steps =
-            commands.into_iter().map(|(id, params)| Self::prepare(app, id, params, Some(made_at), changed, false)).collect::<Result<Vec<_>, _>>()?;
+        let has_password = commands.iter().any(|(_, params)| remove_pdf_passwords(&mut params.clone()));
+        let step = |(id, params)| Ok(Self { has_password, ..Self::prepare(app, id, params, Some(made_at), changed || has_password, false)? });
+        let steps = commands.into_iter().map(step).collect::<Result<Vec<_>, String>>()?;
         let proposed: Vec<_> = steps.iter().filter(|step| step.will_record(app)).map(|step| (step.id.as_str(), &step.params)).collect();
         if !changed && !proposed.is_empty() {
             super::model::recording_room_for(app, &proposed)?;
         }
         Ok(steps)
+    }
+
+    /// The step of an export of `doc` that waited for earlier files ([`WriteSnapshot::after_waiting`]).
+    pub(crate) fn after_waiting(mut self, app: &VectorcraftApp, doc: Option<&Arc<Document>>) -> Self {
+        self.made_at = self.made_at.map(|snapshot| snapshot.after_waiting(app, doc));
+        self
     }
 
     fn will_record(&self, app: &VectorcraftApp) -> bool {
@@ -370,7 +387,7 @@ impl WrittenStep {
     }
 
     /// Journals the steps of a validated group in order, or none when one of them is left out because
-    /// the journal changed.
+    /// the journal changed or for its PDF password.
     pub(crate) fn journal_together(app: &mut VectorcraftApp, steps: Vec<Self>) {
         let changed = steps.iter().any(|step| step.changed(app));
         for step in steps {

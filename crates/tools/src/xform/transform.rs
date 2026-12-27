@@ -32,11 +32,11 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
-use crate::drawn::{shown_selection, transform_on_canvas};
+use crate::drawn::transform_on_canvas;
 use crate::guides::level::{LevelSettings, LevelSnap, LevelTurn};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
-use crate::select::{matrix_json, selection_bounds, selection_box};
+use crate::select::{matrix_json, past_mark, selection_bounds, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Readout, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,7 +334,7 @@ impl TransformTool {
             return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
-        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown_selection(cx.doc, cx.selection), cx.bounds_measure())
+        vectorcraft_effects::preview::drawn_anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
             .map(|b| b.center())
             .or_else(|| if self.guide_lines(cx).is_empty() { selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) })
     }
@@ -669,7 +669,7 @@ impl Tool for TransformTool {
                 (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(angle, d.origin, drag, a);
-                self.measure = Some((p, self.label(angle, a, b)));
+                self.measure = Some((ev.pos, self.label(angle, a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
                 out.push(preview(cx, self.kind, m, copy, ev.backquote));
                 out
@@ -864,7 +864,7 @@ impl Tool for TransformTool {
             o.push(Overlay::Line { a, b, color: super::CYAN, dashed: true });
         }
         if let (Some((p, t)), true) = (&self.measure, cx.transform_tools_guides) {
-            o.push(Overlay::Measure { p: *p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: t.clone() });
+            o.push(Overlay::Measure { p: past_mark(cx, *p), text: t.clone() });
         }
         o
     }

@@ -15,7 +15,8 @@
 //!
 //! Levels: `info` for VectorCraft's own crates, `warn` for everything else. `RUST_LOG` replaces that
 //! with env_logger-style directives: `debug`, `warn,vectorcraft_render=trace`, `wgpu_core=info`. A
-//! directive ending in `*` matches every target that starts with it (`vectorcraft*=debug`).
+//! directive ending in `*` matches every target that starts with it (`vectorcraft*=debug`). The HTTP
+//! client's raw requests and answers, and its whole addresses, are never logged: they can hold a sign-in.
 //!
 //! This is the desktop app's logger only. `vectorcraft-cli mcp` installs its own
 //! (`vectorcraft_mcp::logging`, MCP `notifications/message`); the two never share a process.
@@ -23,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use craft::platform::logs::{self, AppLogger, LogNames, crash};
+use craft::platform::logs::{AppLogger, Filter, LogNames, crash};
 
 pub use craft::platform::logs::timestamp;
 
@@ -42,10 +43,45 @@ const APP: &str = "VectorCraft";
 /// [`AppLogger::stderr_only`] when there is none. The hook goes in before `gpu::watch_panics`,
 /// which calls it after its own check.
 pub fn install() -> Option<&'static AppLogger> {
+    static LOGGER: OnceLock<SafeLogger> = OnceLock::new();
     crash::install(APP, vectorcraft_ui_egui::os_window::version(), None);
-    let logger = logs::install(NAMES)?;
-    let _ = INSTALLED.set(logger);
-    Some(logger)
+    let spec = std::env::var("RUST_LOG").ok().filter(|spec| !spec.trim().is_empty());
+    let filter = Filter::parse(spec.as_deref().unwrap_or(&NAMES.default_filter()));
+    let max = filter.max();
+    let logger = LOGGER.get_or_init(|| SafeLogger(AppLogger::new(NAMES, filter, true)));
+    log::set_logger(logger).ok()?;
+    log::set_max_level(max);
+    let _ = INSTALLED.set(&logger.0);
+    Some(&logger.0)
+}
+
+/// The logger without the records of the HTTP client that hold a sign-in: at trace level it writes the raw bytes of
+/// every request and answer, and whole addresses. No `RUST_LOG` turns those on.
+struct SafeLogger(AppLogger);
+
+/// Whether a record like `metadata` can hold a sign-in.
+fn holds_secrets(metadata: &log::Metadata<'_>) -> bool {
+    match metadata.target() {
+        "ureq_proto::util" => true,
+        "ureq::util" => metadata.level() == log::Level::Trace,
+        _ => false,
+    }
+}
+
+impl log::Log for SafeLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        !holds_secrets(metadata) && self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !holds_secrets(record.metadata()) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
 }
 
 /// Attach `logger`'s file in `dir` ([`AppLogger::attach_dir`]), and from then on append each

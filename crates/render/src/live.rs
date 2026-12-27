@@ -23,13 +23,15 @@ use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::swatches::{node_paints, override_paints};
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
+use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d};
+use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
 type Expanded = Arc<Vec<Arc<Node>>>;
@@ -44,6 +46,10 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// what the walk of [`resources_key`] found in it, and the frame's [`DocInputs`] the walk read
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
+/// Art in its own colors, that art on the visible plates, and what they depend on.
+/// The [`DocInputs`] are those whose symbols and patterns told which objects in the art are drawn
+/// through 3D art, when it shows any ([`HeldThreeD::reads_definitions`]).
+type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>, Option<Arc<DocInputs>>);
 
 /// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
 /// trimmed stroke fell back to keeping its lobes), a
@@ -56,6 +62,13 @@ pub(crate) struct LiveCache {
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
+    /// The 3D effects held in the objects [`Renderer::separates_art`] looked into.
+    three_d: FrameCache<usize, (Weak<Node>, Arc<HeldThreeD>)>,
+    /// Art in its own colors, and that art on the visible plates ([`Renderer::separated_arts`]).
+    separated: FrameCache<usize, Separated>,
+    /// The frame (`stamp`) and document (address) that [`Renderer::separation`] last read the images
+    /// of, and their hash.
+    pub(crate) images: Option<((u64, usize), u64)>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -72,6 +85,9 @@ impl Default for LiveCache {
             meshes: FrameCache::new(lru::MESH_BUDGET, 256),
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
             distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
+            three_d: FrameCache::new(lru::WALK_BUDGET, 256),
+            separated: FrameCache::new(lru::LIVE_BUDGET, 256),
+            images: None,
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -87,6 +103,8 @@ impl LiveCache {
         self.meshes.clear();
         self.walks.clear();
         self.distorted.clear();
+        self.three_d.clear();
+        self.separated.clear();
     }
 
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
@@ -95,6 +113,8 @@ impl LiveCache {
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
+        self.three_d.sweep(stamp);
+        self.separated.sweep(stamp);
     }
 
     /// A cache whose evaluations take at most `budget` bytes.
@@ -129,7 +149,7 @@ pub fn expand_live(n: &Node) -> Vec<Node> {
 fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u64, Vec<Weak<ReadDocument>>, Option<Walked>) {
     let mut h = DefaultHasher::new();
     let mut shown = Shown::default();
-    hash_resources(symbols, n, &mut shown, &mut h);
+    hash_resources(symbols, [n], &mut shown, &mut h);
     let walked = Walked { hash: h.finish(), text: shown.text, plugins: shown.plugins };
     (walked.key(cms, names, symbols.document().raster_ppi().to_bits()), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
 }
@@ -185,25 +205,27 @@ struct Shown {
     reads: Vec<Weak<ReadDocument>>,
 }
 
-/// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
+/// Hash into `h` what the evaluation of `art` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the paints of its objects
 /// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
-/// of the art of each symbol that an instance or an inline graphic of type shows with its 9-slice
-/// guides and natural size, and the address of the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
-/// the file is read), the mounted reads of its nested files, its brush scope, and whether that art is the crossed box
+/// of the art of each symbol that an instance, an inline graphic of type or a 3D effect
+/// ([`mapped_symbols`]) shows with its 9-slice guides and natural size, and the address of the read
+/// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), the
+/// mounted reads of its nested files, its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
-/// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
-/// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
-/// and each shared symbol art once ([`first_seen`]). Placement metadata is hashed for each symbol
-/// reference. `shown` records the type, placed files, reads,
-/// such images and plug-in effects found, counting a placed file as one that can hold plug-in
-/// effects. Symbols are found by name in `symbols`.
-fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
+/// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). The work list starts
+/// with the nodes in `art` and grows with the opacity-mask, pattern and symbol art they show. Each
+/// pattern and each shared symbol art is walked once ([`first_seen`]). Placement metadata is hashed
+/// for each symbol reference. `shown` records the type, placed files, reads, such images and plug-in
+/// effects found, counting a placed file as one that can hold plug-in effects. Symbols are found by
+/// name in `symbols`. Placed files are read again when the active color settings require it, then
+/// their resources are mounted together ([`hash_placed_files`]).
+fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, art: impl IntoIterator<Item = &'a Node>, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
-    let mut todo = vec![];
-    let mut next = Some(n);
-    while let Some(art) = next {
-        art.walk(&mut |c| {
+    let mut todo: Vec<_> = art.into_iter().collect();
+    let mut files = vec![];
+    while let Some(node) = todo.pop() {
+        node.walk(&mut |c| {
             shown.plugins |= crate::effects::has_plugin_effect(c);
             let runs = match &c.kind {
                 NodeKind::Text(t) => t.runs.as_slice(),
@@ -222,8 +244,14 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
                 _ => None,
             };
-            for symbol in instance.into_iter().chain(runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))) {
-                if let Some(s) = symbols.symbol(symbol) {
+            let mapped = mapped_symbols(c);
+            let inline = runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()));
+            for symbol in instance.into_iter().chain(inline).chain(mapped.iter().map(String::as_str)) {
+                let found = symbols.symbol(symbol);
+                // Two names that share one art, of which one or the other has a symbol, show it in
+                // different places.
+                found.is_some().hash(h);
+                if let Some(s) = found {
                     (Arc::as_ptr(&s.art) as usize).hash(h);
                     // Names that share the same art can place it differently.
                     doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
@@ -234,24 +262,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 }
             }
             match &c.kind {
-                NodeKind::PlacedDocument(p) => {
-                    let (read, scoped_brushes) = p.art_read(Some(doc));
-                    read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
-                    // The art is the crossed box instead in some Outline frames.
-                    vectorcraft_doc::placed_document::crossed().hash(h);
-                    shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    let mounted = symbols.placed_resources();
-                    let effective = mounted.as_deref().unwrap_or(doc);
-                    for (key, read) in effective.nested_resource_reads(&p.key) {
-                        key.hash(h);
-                        read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
-                        shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    }
-                    // Its art, which is not walked, can hold type and plug-in effects.
-                    shown.text = true;
-                    shown.plugins = true;
-                    shown.placed = true;
-                }
+                NodeKind::PlacedDocument(p) => files.push(&**p),
                 NodeKind::Text(_) => shown.text = true,
                 // The address of the pixels the document holds for the image, which Update Link
                 // replaces under the same key ([`DocInputs`] holds them weakly).
@@ -265,8 +276,73 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 todo.push(&m.art);
             }
         });
-        next = todo.pop();
     }
+    hash_placed_files(symbols, &files, shown, h);
+}
+
+/// Hash the reads of the placed `files` for [`hash_resources`]. All of them are read again where the
+/// color settings need it before their resources are mounted, so that they are mounted once.
+fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDocument], shown: &mut Shown, h: &mut DefaultHasher) {
+    if files.is_empty() {
+        return;
+    }
+    let doc = symbols.document();
+    for p in files {
+        // A prepared document draws the reads it holds.
+        if !doc.prepared_placement(&p.key) {
+            vectorcraft_doc::placed_document::read_in_active_colors(p, doc.images.get(&p.key));
+        }
+    }
+    // The art is the crossed box instead in some Outline frames.
+    vectorcraft_doc::placed_document::crossed().hash(h);
+    let mounted = symbols.placed_resources();
+    let effective = mounted.as_deref().unwrap_or(doc);
+    for p in files {
+        let (read, scoped_brushes) = p.art_read(Some(doc));
+        read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
+        shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        for (key, read) in effective.nested_resource_reads(&p.key) {
+            key.hash(h);
+            read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+            shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        }
+    }
+    // Their art, which is not walked, can hold type and plug-in effects.
+    shown.text = true;
+    shown.plugins = true;
+    shown.placed = true;
+}
+
+/// Mount the resources for art that shows a placed document, refreshing placed-file reads for the
+/// active color settings when requested.
+pub(crate) fn placed_resources_for_art(symbols: &SymbolBoxes, a: &Node, refresh: bool) -> Option<Arc<vectorcraft_doc::Document>> {
+    if crate::effects::shows_placed_document(symbols, a) {
+        if refresh {
+            refresh_placed_files(symbols, [a]);
+        }
+        symbols.placed_resources()
+    } else {
+        None
+    }
+}
+
+/// Refresh the placed files shown by `art` for the active color settings before mounting their
+/// resources once.
+pub(crate) fn refresh_placed_files<'a>(symbols: &SymbolBoxes<'a>, art: impl IntoIterator<Item = &'a Node>) {
+    if !vectorcraft_doc::placed_document::crossed() {
+        hash_resources(symbols, art, &mut Shown::default(), &mut DefaultHasher::new());
+    }
+}
+
+/// The symbols that the 3D effects of `n`, and of the type path of type `n`, map onto their faces.
+fn mapped_symbols(n: &Node) -> Vec<String> {
+    let mut names = crate::effects::graphic_symbols(n);
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(paint) = t.type_path_paint.as_deref()
+    {
+        names.extend(crate::effects::appearance_graphic_symbols(paint));
+    }
+    names
 }
 
 /// Is `address` not in `seen` yet? It is added when it isn't.
@@ -554,18 +630,130 @@ impl Renderer {
         {
             self.live.evaluated += 1;
         }
-        let placed = crate::placed_document::shown_resources(symbols, a);
+        let placed = placed_resources_for_art(symbols, a, resources.is_none());
         let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
-        let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
+        let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
             None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
-        });
+        };
+        let ((v, fallback), solids) = crate::effects::counting_three_d_members(|| with_lobe_fallback(expand));
+        self.stats.three_d_built += solids;
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
             self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
         }
         v
+    }
+
+    /// Whether frame `f` of Separations Preview draws `a` in its own colors and separates the art
+    /// made from it: `a` has a 3D effect, or is drawn through art that holds one, in it, in the
+    /// symbols it shows or in the pattern tiles that an envelope makes part of that art.
+    /// [`crate::proof::prepare`] keeps the colors of the same objects. What a walk of `a` found is
+    /// kept with `cache`.
+    pub(crate) fn separates_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
+        if f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none()) {
+            return false;
+        }
+        if has_three_d(a) {
+            return true;
+        }
+        if !drawn_through_art(a) {
+            return false;
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let kept = self.live.three_d.get(&key, self.stamp).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a))).map(|e| e.1.clone());
+        let held = kept.unwrap_or_else(|| {
+            let held = Arc::new(HeldThreeD::of(a));
+            if cache {
+                // The weak reference keeps the node's allocation.
+                self.live.three_d.insert(key, (Arc::downgrade(a), held.clone()), held.bytes() + size_of::<Node>(), self.stamp);
+            }
+            held
+        });
+        held.alone().unwrap_or_else(|| self.doc_inputs(f.doc).three_d(f.doc).held_by(&held))
+    }
+
+    /// What the plates of art made in the inks of `doc` depend on in frame `f` ([`Separation::of`]).
+    /// The images of the frame's own document are read once a frame.
+    pub(crate) fn separation(&mut self, f: &Frame, doc: &Document) -> Option<Separation> {
+        Separation::of(doc, f.opts, || {
+            let state = || crate::proof::images_state(&doc.images);
+            if !std::ptr::eq(doc, f.doc) {
+                // Another document may be dropped, and its address used again, before the frame ends.
+                return state();
+            }
+            let at = (self.stamp, std::ptr::from_ref(doc) as usize);
+            match self.live.images {
+                Some((seen, images)) if seen == at => images,
+                _ => self.live.images.insert((at, state())).1,
+            }
+        })
+    }
+
+    /// `arts`, made from an object in its own colors ([`Self::separates_art`]), on the visible plates
+    /// of frame `f`, with the inks of `doc` ([`crate::proof::generated_three_d`]), and whether each
+    /// was kept, with `cache`, for the next frames.
+    pub(crate) fn separated_arts(&mut self, f: &Frame, doc: &Document, arts: &[Arc<Node>], cache: bool) -> (Vec<Arc<Node>>, bool) {
+        let Some(separation) = self.separation(f, doc).map(Arc::new) else { return (arts.to_vec(), cache) };
+        let mut all = cache;
+        let mut other_definitions = None;
+        let mut discard_white = None;
+        let made = arts
+            .iter()
+            .map(|art| {
+                let key = Arc::as_ptr(art) as usize;
+                if let Some(made) = self.kept_separated_art(f, art, &separation, cache) {
+                    return made;
+                }
+                let reads_definitions = HeldThreeD::of(art).reads_definitions();
+                let same_doc = std::ptr::eq(doc, f.doc);
+                let read = (reads_definitions && (same_doc || cache)).then(|| {
+                    let inputs = self.doc_inputs(f.doc);
+                    inputs.three_d(f.doc);
+                    inputs
+                });
+                let definitions = if !reads_definitions {
+                    None
+                } else if same_doc {
+                    read.as_ref().map(|inputs| inputs.three_d(f.doc))
+                } else {
+                    Some(&*other_definitions.get_or_insert_with(|| ThreeDDefinitions::of(doc)))
+                };
+                let discard_white = discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc));
+                let made = crate::proof::generated_three_d(doc, discard_white, f.opts, art, false, definitions);
+                if cache {
+                    let bytes = lru::node_bytes(art) + lru::node_bytes(&made);
+                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone(), read), bytes, self.stamp);
+                }
+                made
+            })
+            .collect();
+        (made, all)
+    }
+
+    /// Get the separated art if its source, plates and definitions still agree.
+    fn kept_separated_art(&mut self, f: &Frame, art: &Arc<Node>, separation: &Separation, cache: bool) -> Option<Arc<Node>> {
+        let key = Arc::as_ptr(art) as usize;
+        if !cache {
+            return None;
+        }
+        let (source, made, by, read) = self.live.separated.get(&key, self.stamp)?;
+        if !Arc::ptr_eq(source, art) || **by != *separation {
+            return None;
+        }
+        let made = made.clone();
+        let Some(read) = read.clone() else { return Some(made) };
+        let inputs = self.doc_inputs(f.doc);
+        if !read.same_three_d(&inputs, f.doc) {
+            return None;
+        }
+        if !Arc::ptr_eq(&read, &inputs)
+            && let Some((_, _, _, snapshot)) = self.live.separated.peek_mut(&key)
+        {
+            *snapshot = Some(inputs);
+        }
+        Some(made)
     }
 
     /// Distorted image `a`'s art for drawing through `view`
@@ -618,13 +806,13 @@ impl Renderer {
     pub(crate) fn draw_live(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let (opacity, blend) = self.object_composite(f, a);
         // A knockout blend's steps knock each other out, as in the exports (opaque ones can't show it).
-        let knockout = !f.opts.outline
-            && matches!(a.kind, NodeKind::Blend { .. })
-            && a.knockout.resolve(self.knockout)
-            && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
+        let knockout = !f.opts.outline && matches!(a.kind, NodeKind::Blend { .. }) && a.knockout.resolve(self.knockout) && {
+            let symbols = if self.separates_art(f, a, true) { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+            vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(symbols, a, true))
+        };
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
-            let blends = self.blends_through(a);
+            let blends = self.blends_through(f.symbols, a);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
             let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
@@ -634,6 +822,21 @@ impl Renderer {
         }
         self.knockout = enclosing;
         self.stats.drawn += 1;
+    }
+
+    /// Evaluate live art and separate it after evaluation when it needs its source colors.
+    fn live_art_for_plates(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> (Expanded, bool) {
+        let separated = !f.opts.outline && self.separates_art(f, a, cache);
+        let symbols = if separated { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+        let mut items = self.live_expanded(symbols, a, cache);
+        // An evaluation the cache did not keep is made again in the next frame.
+        let mut kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+        if separated {
+            let placed = crate::placed_document::shown_resources(symbols, a);
+            let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, kept);
+            (items, kept) = (Arc::new(made), all);
+        }
+        (items, kept)
     }
 
     /// Draw the evaluated content of a live node (no transparency group).
@@ -664,9 +867,7 @@ impl Renderer {
                 // evaluated, again each frame.
                 let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
                 let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
-                let items = self.live_expanded(f.symbols, a, cache);
-                // An evaluation the cache did not keep is made again in the next frame.
-                let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+                let (items, kept) = self.live_art_for_plates(f, a, cache);
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {
@@ -680,6 +881,7 @@ impl Renderer {
                     }
                 });
                 self.made_again = outer;
+                self.ask_for_placed_files(f, a, &items);
                 self.outline_type_ids.truncate(type_outer);
             }
             _ => {}

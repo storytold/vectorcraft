@@ -5,13 +5,18 @@
 //! to the bent art, so curves stay curves and long straight edges bend with the path (#3926);
 //! where that would take more anchors than chords, they are flattened and subdivided instead.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
+use vectorcraft_doc::brush_room::{self, MAX_MITER_DEG};
 use vectorcraft_doc::overprint::reshapes_only;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ArrowAlign, Document, Effect, EnvelopeKind, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextKind,
+    WidthProfile,
+};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
@@ -40,6 +45,15 @@ const MAX_WIDTH_BREAKS: usize = 256;
 /// Points on each side of the box an Auto-Sliced pattern brush corner masks its tiles with.
 const MASK_STEPS: usize = 32;
 
+/// Crossings of art outlines and corners of the path that get a point, along one subpath. Past it
+/// (a path with thousands of corners under art with long edges) the corners are joined straight,
+/// so the output stays within what the chords' own caps allow.
+const MAX_CORNER_CUTS: usize = 100_000;
+
+/// A map that bends art. Where it is cut at [`Warp::corners`], the second argument says which part
+/// a point belongs to: how many of the corners lie before it.
+type Bend<'a> = &'a dyn Fn(Point, usize) -> Point;
+
 #[derive(Clone, Copy)]
 struct Warp<'a> {
     flat_tol: f64,
@@ -47,6 +61,14 @@ struct Warp<'a> {
     doc_tol: f64,
     width_scale: f64,
     breaks: &'a [f64],
+    /// Art x, in order, where the map jumps from one side of a corner of the path to the other.
+    /// Each of them is in `breaks` too.
+    corners: &'a [f64],
+    /// For each of `corners`, where it is on the path and how far a point there is for its turn
+    /// ([`Track::corner_point`]).
+    points: &'a [(Point, f64)],
+    /// The room left for brush art along a path without corners ([`brush_room::room`]).
+    room: f64,
     source_origin: Vec2,
     /// Which opacity masks bend with the art they mask.
     scope: MaskScope,
@@ -70,6 +92,7 @@ type MaskOwners = std::collections::HashMap<*const Node, Rect>;
 /// chords would take, the path is flattened with `flat_tol` (art space) and subdivided so no chord
 /// is longer than `max_du` along x, as it always was. Both routes also split the art where it
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
+/// Where an outline crosses one of `corners`, its two sides run on to a point ([`miter`]).
 /// Stroke widths scale by `width_scale`, and the strokes that taper take a width profile from
 /// `taper` ([`taper_rows`]). Text, images and symbol instances can't bend and are
 /// dropped. The art of a linked opacity mask, and of any mask of a design's copy in a graph
@@ -78,11 +101,12 @@ type MaskOwners = std::collections::HashMap<*const Node, Rect>;
 /// mask would hide the art. A symbol instance does so at the center of the masked object, since its
 /// own bounds need the document. The strokes such an object holds scale by `width_scale` too
 /// ([`scale_held_strokes`]).
-fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
+fn warp_node(n: &Node, f: Bend<'_>, warp: Warp<'_>) -> Option<Node> {
     if let Some(masked) = warp.masks
         && keeps_kind(n)
     {
-        let a = affine_at(f, placed_box(n).unwrap_or(masked), warp.width_scale)?;
+        let whole = |p: Point| f(p, part_at(p.x, warp.corners));
+        let a = affine_at(&whole, placed_box(n).unwrap_or(masked), warp.width_scale)?;
         let mut out = prepared(n, warp.width_scale, warp.scope, true)?;
         warp.scope.transform(&mut out, a, false);
         return Some(out);
@@ -102,7 +126,7 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
-            *path = warp_path(path, f, warp.flat_tol, warp.max_du, fit_tol(warp.doc_tol), warp.breaks);
+            *path = warp_path(path, f, warp);
             if path.is_empty() {
                 return None;
             }
@@ -190,17 +214,17 @@ fn map_mask(n: &mut Node, scope: MaskScope, map: impl FnOnce(&Node, MaskScope) -
 }
 
 /// Each subpath of `p` through `f`: fitted cubics when they take no more anchors than the chords
-/// would, else the chords, both split at `breaks` ([`warp_node`]). Points `f` cannot place (not
-/// finite) are left out of the chords.
-fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f64, fit_tol: f64, breaks: &[f64]) -> PathData {
+/// would, else the chords, both split at the breaks and corners of `warp` ([`warp_node`]). Points
+/// `f` cannot place (not finite) are left out of the chords.
+fn warp_path(p: &PathData, f: Bend<'_>, warp: Warp<'_>) -> PathData {
     let mut subs = vec![];
     for sp in &p.subpaths {
-        let Some(dense) = densified(sp, flat_tol, max_du, breaks) else { continue };
-        if let Some(fit) = fitted(sp, f, fit_tol, dense.len(), breaks) {
+        let Some(dense) = densified(sp, warp) else { continue };
+        if let Some(fit) = fitted(sp, f, fit_tol(warp.doc_tol), dense.len(), warp) {
             subs.push(fit);
             continue;
         }
-        let mapped: Vec<Point> = dense.into_iter().map(f).filter(|q| q.is_finite()).collect();
+        let mapped: Vec<Point> = mapped_chords(&dense, f, sp.closed, warp).into_iter().map(|(_, q)| q).collect();
         if mapped.len() >= 2 {
             subs.push(SubPath::polyline(&mapped, sp.closed));
         }
@@ -208,14 +232,131 @@ fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f6
     PathData::new(subs)
 }
 
-/// `sp` flattened with `flat_tol` and its chords subdivided so none is longer than `max_du` along
-/// x, in art space, with a point where a chord crosses each of `breaks` (art x, in order): the
-/// points the chord route maps. `None` below two points.
-fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option<Vec<Point>> {
+/// The points of [`densified`], each in art space and through `f`, with the point two sides run on to
+/// ([`miter`]) where the outline goes from one part to another. Those `f` can't place are left out.
+fn mapped_chords(dense: &[(Point, usize)], f: Bend<'_>, closed: bool, warp: Warp<'_>) -> Vec<(Point, Point)> {
+    // Each point in art space, bent, and its part.
+    let pts: Vec<(Point, Point, usize)> = dense.iter().map(|&(p, part)| (p, f(p, part), part)).filter(|(_, q, _)| q.is_finite()).collect();
+    let mut out = Vec::with_capacity(pts.len());
+    for (i, &(art, a, part)) in pts.iter().enumerate() {
+        out.push((art, a));
+        let next = if closed && i + 1 == pts.len() { 0 } else { i + 1 };
+        let Some(&(_, b, after)) = pts.get(next) else { break };
+        if part == after {
+            continue;
+        }
+        // The nearest point apart from the end itself gives the direction there, unless the
+        // outline runs across the path to it. A closed outline goes on past its ends.
+        let (head, tail) = (&pts[..i], &pts[next + 1..]);
+        let (wrap_head, wrap_tail) = if closed { (&pts[i + 1..], &pts[..next]) } else { (&pts[..0], &pts[..0]) };
+        let apart = |q: Point, end: Point| q.distance(end) > 1e-6;
+        let before = head.iter().rev().chain(wrap_head.iter().rev()).take_while(|q| q.2 == part).find(|q| apart(q.1, a));
+        let beyond = tail.iter().chain(wrap_tail).take_while(|q| q.2 == after).find(|q| apart(q.1, b));
+        if let (Some(p), Some(q)) = (before, beyond)
+            && !same_x(p.0.x, art.x)
+            && !same_x(q.0.x, art.x)
+        {
+            out.extend(corner_point(warp, (part, after), (a, a - p.1), (b, q.1 - b)).map(|point| (art, point)));
+        }
+    }
+    out
+}
+
+/// The point ([`miter`]) an outline that ends part `from` at `a` and starts part `to` at `b` runs to
+/// at the corner between them. None where it is out of the room left for brush art, as where the
+/// art has a kink of its own at the corner: the canvas and the exports would cut it off. Art
+/// taller than the room at that corner is cut off already, and its points may be half as far again as
+/// its edges put them.
+fn corner_point(warp: Warp<'_>, (from, to): (usize, usize), a: (Point, Vec2), b: (Point, Vec2)) -> Option<Point> {
+    if from.abs_diff(to) != 1 {
+        return None;
+    }
+    let &(at, factor) = warp.points.get(from.min(to))?;
+    let edge = a.0.distance(at).max(b.0.distance(at));
+    let most = if edge > warp.room * factor { 1.5 * edge } else { warp.room };
+    miter(a, b).filter(|q| q.distance(at) <= most * factor * (1.0 + 1e-9))
+}
+
+/// The point outside a corner where an edge that ends at `a` going `ta` and one that starts at `b`
+/// going `tb` meet when both run straight on. `None` where they don't meet ahead (on the inside of
+/// the turn, or where the art narrows faster than the corner opens) or turn by more than
+/// [`MAX_MITER_DEG`]: there the two ends are joined by a straight line.
+fn miter((a, ta): (Point, Vec2), (b, tb): (Point, Vec2)) -> Option<Point> {
+    let (la, lb) = (ta.hypot(), tb.hypot());
+    if !(la > 0.0 && lb > 0.0) {
+        return None;
+    }
+    let (ta, tb) = (ta / la, tb / lb);
+    if ta.dot(tb) < MAX_MITER_DEG.to_radians().cos() {
+        return None;
+    }
+    let (gap, turn) = (b - a, ta.cross(tb));
+    let (on, back) = (gap.cross(tb) / turn, ta.cross(gap) / turn);
+    (on > 1e-6 && back > 1e-6).then(|| a + ta * on).filter(|q| q.is_finite())
+}
+
+/// Whether two art x are the same but for rounding.
+fn same_x(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-11 * a.abs().max(1.0)
+}
+
+/// The part ([`Bend`]) of a piece of an outline whose middle is at art x `x`. A piece that runs
+/// along a corner itself is after it, on the side [`Track::frame`] takes there.
+fn part_at(x: f64, corners: &[f64]) -> usize {
+    corners.partition_point(|&c| c < x || same_x(c, x))
+}
+
+/// How many times the outlines that [`warp_node`] bends for `n` cross `corners` (art x, in order),
+/// counted to a little past `most`: those of the opacity masks that bend with the art included, and
+/// not those of the objects in a mask that move as one ([`keeps_kind`]).
+fn corner_cuts(n: &Node, corners: &[f64], most: usize) -> usize {
+    if corners.is_empty() {
+        return 0;
+    }
+    let mut cuts = 0;
+    // Each object with the scope around it, and whether it is in the art of a mask.
+    let mut stack = vec![(n, MaskScope::default(), false)];
+    while let Some((n, outer, in_mask)) = stack.pop() {
+        if in_mask && keeps_kind(n) {
+            continue;
+        }
+        let scope = outer.at(n);
+        match &n.kind {
+            NodeKind::Path { path, .. } => {
+                for sp in &path.subpaths {
+                    for i in 0..sp.segment_count() {
+                        if cuts > most {
+                            return cuts;
+                        }
+                        let c = sp.segment(i);
+                        let xs = [c.p0.x, c.p1.x, c.p2.x, c.p3.x];
+                        let (lo, hi) = xs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                        cuts += crossed(corners, lo, hi).len();
+                    }
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
+                stack.extend(children.iter().map(|c| (c.as_ref(), scope, in_mask)));
+            }
+            // Nothing is drawn for it, its mask included.
+            _ => continue,
+        }
+        if let Some(m) = n.extras().mask.as_deref().filter(|m| scope.moves(m)) {
+            stack.push((m.art.as_ref(), scope.mask_art(), true));
+        }
+    }
+    cuts
+}
+
+/// `sp` flattened with the flattening tolerance of `warp` and its chords subdivided so none is
+/// longer than `max_du` along x, in art space, with a point where a chord crosses each of the
+/// breaks: the points the chord route maps, each with its part ([`Bend`]). Where the outline goes
+/// from one part to another the point is there twice, once in each. `None` below two points.
+fn densified(sp: &SubPath, warp: Warp<'_>) -> Option<Vec<(Point, usize)>> {
     let mut bp = BezPath::new();
     sp.to_bezpath_into(&mut bp);
     let mut pts = vec![];
-    craft_geom::flatten(bp.iter(), flat_tol.max(1e-4), |e| {
+    craft_geom::flatten(bp.iter(), warp.flat_tol.max(1e-4), |e| {
         if let PathEl::MoveTo(q) | PathEl::LineTo(q) = e {
             pts.push(q);
         }
@@ -228,10 +369,10 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
     }
     let segs = if sp.closed { pts.len() } else { pts.len() - 1 };
     let mut dense = vec![*pts.first()?];
-    for (i, (&a, &b)) in pts.iter().zip(pts.iter().cycle().skip(1)).take(segs).enumerate() {
-        let k = (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB);
+    for (&a, &b) in pts.iter().zip(pts.iter().cycle().skip(1)).take(segs) {
+        let k = chord_steps(a, b, warp.max_du);
         // The breaks the chord crosses, as parameters along it in order, go in among the even ones.
-        let mut cuts: Vec<f64> = crossed(breaks, a.x, b.x).iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
+        let mut cuts: Vec<f64> = crossed(warp.breaks, a.x, b.x).iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
         cuts.sort_by(f64::total_cmp);
         let mut cuts = cuts.into_iter().peekable();
         for j in 1..=k {
@@ -239,13 +380,66 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
             while let Some(t) = cuts.next_if(|&t| t < even) {
                 dense.push(a.lerp(b, t));
             }
-            if sp.closed && i == segs - 1 && j == k {
-                break;
-            }
             dense.push(a.lerp(b, even));
         }
     }
-    Some(dense)
+    let part: Vec<usize> = dense.windows(2).map(|w| part_at((w[0].x + w[1].x) / 2.0, warp.corners)).collect();
+    let mut out = Vec::with_capacity(dense.len() + 2);
+    for (w, (&now, &before)) in dense.windows(2).zip(part.iter().zip(part.iter().take(1).chain(&part))) {
+        if out.is_empty() || now != before {
+            out.push((w[0], now));
+        }
+        out.push((w[1], now));
+    }
+    // A closed outline ends where it starts, so that point is only kept in a part of its own.
+    if sp.closed && part.first() == part.last() {
+        out.pop();
+    }
+    #[cfg(test)]
+    DENSE_POINTS.set(DENSE_POINTS.get() + out.len());
+    Some(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many points [`densified`] has made on this thread.
+    pub(crate) static DENSE_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The even steps [`densified`] takes along the chord from `a` to `b`.
+fn chord_steps(a: Point, b: Point, max_du: f64) -> usize {
+    (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB)
+}
+
+/// At least as many points as [`mapped_chords`] gives for `sp`, cut by `steps` and at `corners`
+/// ([`Warp::corners`]), none of them made. The counting ends with the segment that takes it past
+/// `most`. Part steps count too, one more than the length gives, so the same art a little longer or
+/// shorter counts for little more or less.
+fn dense_count(sp: &SubPath, steps: &Steps, corners: &[f64], most: usize) -> usize {
+    // The corners a chord crosses or ends at. Each can add the point it has on the corner's other side
+    // ([`densified`]) and the one its two sides run on to ([`miter`]).
+    let met = |a: f64, b: f64| {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let from = corners.partition_point(|&c| c < lo && !same_x(c, lo));
+        corners[from..].partition_point(|&c| c < hi || same_x(c, hi))
+    };
+    let mut count = 1.0f64;
+    for i in 0..sp.segment_count() {
+        let c = sp.segment(i);
+        let el = if sp.segment_is_line(i) { PathEl::LineTo(c.p3) } else { PathEl::CurveTo(c.p1, c.p2, c.p3) };
+        let mut from = c.p0;
+        craft_geom::flatten([PathEl::MoveTo(c.p0), el], steps.flat_tol.max(1e-4), |e| {
+            if let PathEl::LineTo(to) = e {
+                count += ((to.x - from.x).abs() / steps.max_du + 1.0).min(MAX_SUB as f64);
+                count += (crossed(&steps.breaks, from.x, to.x).len() + 2 * met(from.x, to.x)) as f64;
+                from = to;
+            }
+        });
+        if count > most as f64 {
+            break;
+        }
+    }
+    count.ceil() as usize
 }
 
 /// The values of `breaks` (in order) strictly between `a` and `b`, either way round.
@@ -285,13 +479,15 @@ fn crossings(c: &CubicBez, line: bool, breaks: &[f64]) -> Vec<f64> {
 const FIT_DEPTH: u32 = 12;
 /// Parameter step of the finite differences that stand in for the bend's derivative.
 const FIT_DT: f64 = 1e-6;
+/// Share of a piece of an outline its direction at a corner of the path is read over.
+const MITER_DT: f64 = 1e-4;
 /// Sections a fitted piece is checked at the ends of (the ends themselves are exact).
 const FIT_CHECKS: usize = 8;
 /// Share of the flattening tolerance the fitted curves hold to. The chords were exact at their
 /// points and a few hundredths off between them, so a straight edge bends about as closely.
 const FIT_SHARE: f64 = 0.25;
 /// Tolerance paths are flattened to before art is laid along them.
-const TRACK_TOL: f64 = 0.05;
+pub(crate) const TRACK_TOL: f64 = 0.05;
 
 pub(crate) fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     tracks(bp, TRACK_TOL).iter().any(|track| !track.closed)
@@ -340,11 +536,45 @@ fn fit_tol(doc_tol: f64) -> f64 {
 ///
 /// A segment is first split where its x crosses one of `breaks` (art x, in order), so a turn of
 /// the map there lands on an anchor rather than between the checked positions.
-fn fitted(sp: &SubPath, f: &dyn Fn(Point) -> Point, tol: f64, most: usize, breaks: &[f64]) -> Option<SubPath> {
+///
+/// Where the outline goes from one part of the map to another ([`Bend`]), the two ends are joined
+/// through the point they run on to ([`miter`]), or straight where there is none.
+fn fitted(sp: &SubPath, f: Bend<'_>, tol: f64, most: usize, warp: Warp<'_>) -> Option<SubPath> {
     if !(tol.is_finite() && tol > 0.0) {
         return None;
     }
-    let start = f(sp.anchors.first()?.p);
+    // Each segment, whether it is a line, and the parameters of a piece of it.
+    let mut pieces: Vec<(CubicBez, bool, (f64, f64))> = vec![];
+    for i in 0..sp.segment_count() {
+        let c = sp.segment(i);
+        let line = sp.segment_is_line(i);
+        // A line's handles sit on its ends, which stalls its parameter there; thirds keep it even.
+        let c = if line { CubicBez::new(c.p0, c.p0.lerp(c.p3, 1.0 / 3.0), c.p0.lerp(c.p3, 2.0 / 3.0), c.p3) } else { c };
+        let mut t0 = 0.0;
+        for t1 in crossings(&c, line, warp.breaks).into_iter().chain([1.0]) {
+            pieces.push((c, line, (t0, t1)));
+            t0 = t1;
+        }
+    }
+    let part: Vec<usize> = pieces.iter().map(|(c, _, (t0, t1))| part_at(c.eval((t0 + t1) / 2.0).x, warp.corners)).collect();
+    // An end of a piece and the direction the outline runs in there: none across the path, where
+    // running on would leave the art's own edge.
+    let end = |i: usize, last: bool| {
+        let ((c, _, (t0, t1)), &part) = (pieces.get(i)?, part.get(i)?);
+        let step = (t1 - t0) * MITER_DT;
+        let (t, inside) = if last { (*t1, t1 - step) } else { (*t0, t0 + step) };
+        let (at, near) = (c.eval(t), c.eval(inside));
+        let (p, q) = (f(at, part), f(near, part));
+        let way = if same_x(at.x, near.x) {
+            Vec2::ZERO
+        } else if last {
+            p - q
+        } else {
+            q - p
+        };
+        (p.is_finite() && way.is_finite()).then_some((p, way))
+    };
+    let start = f(sp.anchors.first()?.p, *part.first()?);
     if !start.is_finite() {
         return None;
     }
@@ -352,24 +582,33 @@ fn fitted(sp: &SubPath, f: &dyn Fn(Point) -> Point, tol: f64, most: usize, break
     bp.move_to(start);
     // Pieces allowed: an open subpath's first anchor is one more, a closed one's last piece ends on it.
     let mut room = if sp.closed { most } else { most.checked_sub(1)? };
-    for i in 0..sp.segment_count() {
-        let c = sp.segment(i);
-        let line = sp.segment_is_line(i);
-        // A line's handles sit on its ends, which stalls its parameter there; thirds keep it even.
-        let c = if line { CubicBez::new(c.p0, c.p0.lerp(c.p3, 1.0 / 3.0), c.p0.lerp(c.p3, 2.0 / 3.0), c.p3) } else { c };
-        let at = |t: f64| Some(f(c.eval(t))).filter(|q| q.is_finite());
-        let mut t0 = 0.0;
-        for t1 in crossings(&c, line, breaks).into_iter().chain([1.0]) {
-            fit_into(&at, (t0, t1), line, tol, FIT_DEPTH, &mut bp, &mut room)?;
-            t0 = t1;
+    for (i, ((c, line, span), &now)) in pieces.iter().zip(&part).enumerate() {
+        let at = |t: f64| Some(f(c.eval(t), now)).filter(|q| q.is_finite());
+        fit_into(&at, *span, *line, tol, FIT_DEPTH, &mut bp, &mut room)?;
+        let next = if sp.closed && i + 1 == pieces.len() { 0 } else { i + 1 };
+        let Some(&after) = part.get(next) else { break };
+        if after == now {
+            continue;
+        }
+        let (a, b) = (end(i, true)?, end(next, false)?);
+        if let Some(tip) = corner_point(warp, (now, after), a, b) {
+            bp.line_to(tip);
+        }
+        // A closed subpath's last join ends on its first anchor, where `close_path` takes it.
+        if next > 0 {
+            room = room.checked_sub(1)?;
+            bp.line_to(b.0);
         }
     }
     if sp.closed {
         bp.close_path();
     }
     // The last piece ends on the first anchor's image, so a closed subpath merges it back in; the
-    // count is checked again for a map that jumps right there and keeps the two apart.
-    PathData::from_bezpath(&bp).subpaths.into_iter().next().filter(|s| s.anchors.len() <= most)
+    // count is checked again for a map that jumps right there and keeps the two apart. The points
+    // of the corners come on top of it on both routes.
+    let around = part.last().filter(|_| sp.closed).into_iter().chain(&part);
+    let tips = around.clone().zip(around.skip(1)).filter(|(a, b)| a != b).count();
+    PathData::from_bezpath(&bp).subpaths.into_iter().next().filter(|s| s.anchors.len() <= most + tips)
 }
 
 /// Pieces for parameters `t0..t1` of the bent segment `at` onto `bp`, which ends at `at(t0)`:
@@ -641,13 +880,16 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
     }
     warp_node(
         art,
-        &f,
+        &|p, _| f(p),
         Warp {
             flat_tol,
             max_du: MAX_SEG / along.max_scale(),
             doc_tol: flat_tol * scale,
             width_scale: cross.abs(),
             breaks: &[],
+            corners: &[],
+            points: &[],
+            room: 0.0,
             source_origin: t.source_origin,
             scope: MaskScope::default(),
             masks: None,
@@ -663,11 +905,17 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
 struct ProfileOutlines(std::cell::RefCell<std::collections::HashMap<(*const Node, usize), Option<PathData>>>);
 
 /// Width factors at both sides of the path, with arc-length positions to sample explicitly.
+#[derive(Clone, Copy)]
 struct WidthVariation<'a> {
     sides: &'a dyn Fn(f64) -> (f64, f64),
     outlines: Option<&'a ProfileOutlines>,
     marks: &'a [f64],
     seam_marks: [Option<f64>; 4],
+    /// The corners of the path (vertices of the track and their arc lengths) where the art's
+    /// outlines run on to a point.
+    corners: &'a [(usize, f64)],
+    /// [`Warp::room`].
+    room: f64,
     profile: bool,
     constant: bool,
     extensions: [Option<(f64, Point, Vec2)>; 2],
@@ -787,7 +1035,7 @@ fn scale_rows(out: &mut Appearance, k: f64, taper: bool) {
 /// Give the strokes in `out`, the appearance of `n`, that taper a width profile that follows `taper`
 /// where `f` puts their path, times the profile they have. The arrowheads follow the width at their
 /// ends.
-fn taper_rows(n: &Node, out: &mut Appearance, f: &dyn Fn(Point) -> Point, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) {
+fn taper_rows(n: &Node, out: &mut Appearance, f: Bend<'_>, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) {
     let Some(path) = taper_path(n) else { return };
     let mut rows: Vec<&mut StrokeLayer> = out
         .items
@@ -823,17 +1071,18 @@ struct TaperPoint {
 
 impl TaperLine {
     /// `None` where [`warp_path`] would leave the subpath out.
-    fn new(sp: &SubPath, f: &dyn Fn(Point) -> Point, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) -> Option<Self> {
-        let mut art = densified(sp, warp.flat_tol, warp.max_du, warp.breaks)?;
+    fn new(sp: &SubPath, f: Bend<'_>, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) -> Option<Self> {
+        // As drawn: with the points it runs to at the path's corners.
+        let mut chords = mapped_chords(&densified(sp, warp)?, f, sp.closed, warp);
         if sp.closed {
-            art.push(*art.first()?);
+            chords.push(*chords.first()?);
         }
         let mut points: Vec<TaperPoint> = vec![];
         let mut last: Option<Point> = None;
         let mut placed = 0.0;
-        for p in art {
-            let (q, factor) = (f(p), taper(p));
-            if !(q.is_finite() && factor.is_finite()) {
+        for (p, q) in chords {
+            let factor = taper(p);
+            if !factor.is_finite() {
                 continue;
             }
             placed += last.map_or(0.0, |before| q.distance(before));
@@ -1061,6 +1310,7 @@ fn outline_profile_art(
                 visible: st.visible,
                 effects: vec![],
                 overprint: st.overprint,
+                darkened: st.darkened,
                 open: Default::default(),
             };
             Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
@@ -1083,13 +1333,20 @@ fn outline_profile_art(
     out
 }
 
-/// Bend brush art with separate width factors for each side of the path.
+/// Bend brush art with separate width factors for each side of the path, its outlines run on to a
+/// point at the corners in `width`.
 fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, width: &WidthVariation<'_>) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
     let height = profile_height(art, b, width.profile);
     let reach = height / 2.0 * cross;
-    let f = |p: Point| {
+    let (mut vertices, mut corners): (Vec<usize>, Vec<f64>) = width.corners.iter().filter_map(|&(v, s)| Some((v, along.x_at(s)? + x0))).unzip();
+    if corner_cuts(art, &corners, MAX_CORNER_CUTS) > MAX_CORNER_CUTS {
+        vertices.clear();
+        corners.clear();
+    }
+    let points: Vec<(Point, f64)> = vertices.iter().map(|&v| t.corner_point(v)).collect();
+    let f = |p: Point, part: usize| {
         let s = along.at(p.x - x0);
         let (left, right) = (width.sides)(s);
         let offset = (p.y - cy) * cross * ((left + right) / 2.0) + reach * ((right - left) / 2.0);
@@ -1100,14 +1357,16 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
                 return point + tangent * (s - at) + crate::track::normal(tangent) * offset;
             }
         }
-        t.map(s, offset)
+        let lo = part.checked_sub(1).and_then(|i| vertices.get(i)).copied().unwrap_or(0);
+        let hi = vertices.get(part).copied().unwrap_or(t.segments());
+        t.map_between(s, offset, (lo, hi))
     };
     let span = along.span();
     if width.constant
         && along.is_linear()
         && width.extensions.iter().all(Option::is_none)
         && t.is_straight(span.0, span.1)
-        && let Some(transform) = affine_fit(&f, b, 1e-6)
+        && let Some(transform) = affine_fit(&|p| f(p, 0), b, 1e-6)
     {
         return affine_node(art, transform, cross.abs() * width.mean(span.0));
     }
@@ -1129,27 +1388,19 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             s
         })
     };
-    let scale = along.max_scale().max(cross.abs()).max(1e-6);
-    let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
-    let marks = if width.profile {
-        width_marks_in_span(width.marks, span).collect()
-    } else {
-        pen_breaks(width.marks, span, &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
-    };
-    let mut breaks: Vec<f64> = marks.into_iter().filter_map(|s| along.x_at(s)).map(|x| x + x0).collect();
-    breaks.extend(width.seam_marks.iter().flatten().filter_map(|at| along.x_at(*at)).map(|x| x + x0));
-    breaks.extend(width.extensions.iter().flatten().filter_map(|(at, ..)| along.x_at(*at)).map(|x| x + x0));
-    breaks.sort_by(f64::total_cmp);
-    breaks.dedup();
+    let Steps { scale, flat_tol, max_du, breaks } = Steps::new(b, along, cross, reach, width, &corners);
     warp_node(
         &art,
         &f,
         Warp {
             flat_tol,
-            max_du: MAX_SEG / along.max_scale(),
+            max_du,
             doc_tol: flat_tol * scale,
             width_scale: cross.abs(),
             breaks: &breaks,
+            corners: &corners,
+            points: &points,
+            room: width.room,
             source_origin: t.source_origin,
             scope,
             masks: None,
@@ -1157,6 +1408,35 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             taper: width.outlines.is_some().then_some(&taper),
         },
     )
+}
+
+/// How finely [`bend_widened`] cuts art into chords, as [`densified`] takes it.
+struct Steps {
+    scale: f64,
+    flat_tol: f64,
+    max_du: f64,
+    breaks: Vec<f64>,
+}
+
+impl Steps {
+    /// `reach`: how far the art lies from the path at a width factor of 1. `corners`: where the art is
+    /// cut at the path's corners ([`Warp::corners`]).
+    fn new(b: Rect, along: AlongMap, cross: f64, reach: f64, width: &WidthVariation<'_>, corners: &[f64]) -> Self {
+        let scale = along.max_scale().max(cross.abs()).max(1e-6);
+        let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
+        let marks = if width.profile {
+            width_marks_in_span(width.marks, along.span()).collect()
+        } else {
+            pen_breaks(width.marks, along.span(), &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
+        };
+        let mut breaks: Vec<f64> = marks.into_iter().filter_map(|s| along.x_at(s)).map(|x| x + b.x0).collect();
+        breaks.extend(width.seam_marks.iter().flatten().filter_map(|at| along.x_at(*at)).map(|x| x + b.x0));
+        breaks.extend(width.extensions.iter().flatten().filter_map(|(at, ..)| along.x_at(*at)).map(|x| x + b.x0));
+        breaks.extend(corners);
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        Self { scale, flat_tol, max_du: MAX_SEG / along.max_scale(), breaks }
+    }
 }
 
 /// At most `MAX_WIDTH_BREAKS` authored marks strictly inside a span.
@@ -1243,14 +1523,14 @@ fn art_runs(t: &Track) -> Vec<(f64, f64)> {
     bounds.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-/// The art on [s0, s1] of `t`, with the given cross scale and width variation.
-fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, Rect), cross: f64, width: &WidthVariation<'_>) -> Option<Node> {
+/// Where art `w` long goes on [s0, s1] of a track and its cross scale there, for the given cross
+/// scale and width variation. `None` for a run of no length.
+fn run_map(a: &ArtBrush, (s0, s1): (f64, f64), w: f64, cross: f64, width: &WidthVariation<'_>) -> Option<(AlongMap, f64)> {
     let l = s1 - s0;
     if l <= 1e-9 {
         return None;
     }
-    let w = b.width();
-    let (along, cross) = match a.scale {
+    Some(match a.scale {
         ArtScale::Stretch => (AlongMap::linear(w, s0, s1), cross),
         // Scaled across as much as along, times the stroke weight and the width, as the other modes are.
         ArtScale::Proportional => (AlongMap::linear(w, s0, s1), l / w * cross),
@@ -1266,21 +1546,109 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
                 (AlongMap { xs: [0.0, g0, g1, w], ss: [s0, s0 + g0 * c0, s1 - (w - g1) * c1, s1] }, cross)
             }
         }
-    };
-    bend_widened(t, art, b, along, cross, width)
+    })
+}
+
+/// The corners of the path (vertices of `t` and their arc lengths) within the run that `along` places
+/// art on. At each of them the art's outer edges run on until they meet ([`miter`]).
+fn run_corners(a: &ArtBrush, t: &Track, along: AlongMap) -> Vec<(usize, f64)> {
+    // With Overlap each run ends at the corners, so there are none within it.
+    let (from, to) = along.span();
+    if a.overlap { vec![] } else { t.path_corners_between(from, to) }
 }
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
-/// without a recording). The copies come off `room` ([`charge`]).
-pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
-    let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
+/// without a recording). The copies come off `room`.
+pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
+    let mut out = vec![];
+    each_run(a, bp, weight, stroke, origin, &mut |t, run, (art, b), cross, width| {
+        if !room.start(art) {
+            return ControlFlow::Break(());
+        }
+        let piece = run_map(a, run, b.width(), cross, width).and_then(|(along, cross)| {
+            let corners = run_corners(a, t, along);
+            bend_widened(t, art, b, along, cross, &WidthVariation { corners: &corners, ..*width })
+        });
+        if let Some(n) = piece {
+            room.charge(&n, || anchors_of(&n));
+            out.push(n);
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+/// At least as many objects and points as [`art`] works out for `bp`, counted before any is made: each
+/// art segment takes steps by the length of its run, up to [`MAX_SUB`] for a chord, and the points it
+/// gets at the path's corners, whatever anchors the pieces end up with. `None` when it is more than
+/// `most`, which ends the counting, and for art with a stroke that may draw ([`crate::strokes_draw`]),
+/// an opacity mask or an object other than a path, compound path or group, which can take more.
+pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, most: usize) -> Option<usize> {
+    let mut counted = true;
+    a.art.walk(&mut |n| {
+        counted &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+            && n.extras().mask.is_none()
+            && !crate::strokes_draw(n);
+    });
+    if !counted {
+        return None;
+    }
+    let objects = a.art.count_with_masks();
+    let mut count = 0usize;
+    each_run(a, bp, weight, stroke, Vec2::ZERO, &mut |t, run, (art, b), cross, width| {
+        let Some((along, cross)) = run_map(a, run, b.width(), cross, width) else { return ControlFlow::Continue(()) };
+        count = count.saturating_add(objects);
+        let corners: Vec<f64> = run_corners(a, t, along).into_iter().filter_map(|(_, s)| along.x_at(s)).map(|x| x + b.x0).collect();
+        let steps = Steps::new(b, along, cross, profile_height(art, b, width.profile) / 2.0 * cross, width, &corners);
+        let add = |path: &PathData, times: usize, count: &mut usize| {
+            for sp in &path.subpaths {
+                if *count > most {
+                    return;
+                }
+                let dense = dense_count(sp, &steps, &corners, most - *count);
+                *count = count.saturating_add(dense.saturating_mul(times));
+            }
+        };
+        art.walk(&mut |n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                add(path, 1, &mut count);
+            }
+            // At an uneven width, a stroke that draws nothing is still worked out: the object is split
+            // into a path for each fill and stroke ([`outline_profile_art`]), and each path is bent and
+            // read again for the width there ([`taper_rows`]), with the points of the stroke's profile.
+            if width.outlines.is_none() || n.appearance.painted_strokes().next().is_none() {
+                return;
+            }
+            let split = n.appearance.items.len();
+            let profiles = n.appearance.painted_strokes().fold(0usize, |sum, s| {
+                let own = s.profile.as_ref().map_or(0, |p| p.points.len());
+                sum.saturating_add(own.saturating_add(TAPER_STEPS))
+            });
+            count = count.saturating_add(split).saturating_add(profiles);
+            match &n.kind {
+                NodeKind::Path { path, .. } => add(path, 2 * split, &mut count),
+                NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).for_each(|p| add(p, 2 * split, &mut count)),
+                _ => {}
+            }
+        });
+        if count > most { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    (count <= most).then_some(count)
+}
+
+/// What [`each_run`] calls for a run: the track, the run's ends on it, the oriented art and its
+/// bounds, the cross scale and the width variation.
+type VisitRun<'a> = dyn FnMut(&Track, (f64, f64), (&Node, Rect), f64, &WidthVariation<'_>) -> ControlFlow<()> + 'a;
+
+/// Call `visit` for each run of `bp` that art brush `a` places its art on, in order, until it breaks.
+fn each_run(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, visit: &mut VisitRun<'_>) {
+    let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return };
     let profile = active_profile(stroke);
     let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
     let (light, heavy) = a.width_range();
     let width = light.max(heavy);
     let cross = weight * if profile.is_some() { a.width } else { width } / 100.0;
-    let mut out = vec![];
     for t in tracks_at(bp, TRACK_TOL, origin) {
         let l = t.len();
         if l <= 1e-9 {
@@ -1309,22 +1677,19 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
             outlines: outlines.as_ref(),
             marks: &marks,
             seam_marks: [None; 4],
+            corners: &[],
+            room: brush_room::room(stroke.brush_weight(), 1.0),
             profile: profile.is_some(),
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
             extensions: [None; 2],
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if *room == 0 {
-                return out;
-            }
-            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &variation) {
-                charge(room, &n, || anchors_of(&n));
-                out.push(n);
+            if visit(&t, run, (&art, b), cross, &variation).is_break() {
+                return;
             }
         }
     }
-    out
 }
 
 /// One of a scatter brush's values for the next copy: Fixed takes the first of `(a, b)`, Random a
@@ -1372,8 +1737,8 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
-/// A scatter brush's copies along `bp`, taken off `room` ([`charge`]).
-pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut usize) -> Vec<Node> {
+/// A scatter brush's copies along `bp`, taken off `room`.
+pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut Room<'_>) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
     let aw = spacing_width(&sc.art, b);
     let ah = b.height().max(1e-3);
@@ -1415,10 +1780,12 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             // Page rotation is counter-clockwise on screen (y-down), like the calligraphic angle.
             let base = if sc.rotation_relative_to_path { tg.y.atan2(tg.x) } else { 0.0 };
             let xf = Affine::translate(place.to_vec2()) * Affine::rotate(base - rot) * Affine::scale(size) * Affine::translate(-b.center().to_vec2());
-            let mut n = sc.art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
-            if out.full() {
+            let copy = || {
+                let mut n = sc.art.clone();
+                n.transform(xf, true);
+                Some(n)
+            };
+            if !out.place(&sc.art, copy) {
                 break;
             }
         }
@@ -1450,44 +1817,150 @@ fn anchors_of(n: &Node) -> usize {
     total
 }
 
-/// Take the objects of piece `n` and their `anchors` off `room`, what the caller still wants made
-/// (`usize::MAX`: all of it).
-fn charge(room: &mut usize, n: &Node, anchors: impl FnOnce() -> usize) {
-    if *room != usize::MAX {
-        *room = room.saturating_sub(n.count_with_masks().saturating_add(anchors()));
+fn path_anchors(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum()
+}
+
+/// The points `n` itself holds other than the anchors of a path it draws: the points of its mesh, the
+/// size of its type ([`crate::type_size`]), and the anchors of the paths type runs in, along or
+/// around, of a blend's spine and of an envelope.
+fn held_points(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Mesh(m) => m.points.len(),
+        NodeKind::Text(t) => {
+            let frame = match &t.kind {
+                TextKind::Area { frame } | TextKind::OnPath { path: frame, .. } => path_anchors(frame),
+                TextKind::Point => 0,
+            };
+            t.wrap.iter().map(|w| path_anchors(&w.path)).fold(crate::type_size(t).saturating_add(frame), usize::saturating_add)
+        }
+        NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, path_anchors),
+        NodeKind::Envelope { kind, .. } => match &**kind {
+            EnvelopeKind::Mesh { points, .. } => points.len(),
+            EnvelopeKind::TopObject { path, .. } => path_anchors(path),
+            EnvelopeKind::Warp { .. } => 0,
+        },
+        _ => 0,
     }
 }
 
-/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room` ([`charge`]).
+/// How much of a stroke's pieces the caller still wants made. None is made once it is spent.
+pub(crate) enum Room<'a> {
+    /// All of the pieces.
+    All,
+    /// Pieces of this many objects, their anchors and the size of their type ([`crate::type_size`]).
+    Size(&'a mut usize),
+    /// Pieces of strokes in `doc` within `left`, with what [`crate::draws_brushed`] found of `doc`.
+    Objects { left: &'a mut crate::PieceRoom, doc: &'a Document, known: &'a mut crate::Known },
+}
+
+impl Room<'_> {
+    fn spent(&self) -> bool {
+        match self {
+            Room::All => false,
+            Room::Size(left) => **left == 0,
+            Room::Objects { left, .. } => left.spent(),
+        }
+    }
+
+    /// Take a copy of `art` off what is left before a piece is made of it, whatever the piece keeps
+    /// of the art. False when nothing is left for the piece.
+    fn start(&mut self, art: &Node) -> bool {
+        if let Room::Objects { left, .. } = self
+            && !left.spent()
+        {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                left.copied = left.copied.saturating_sub(1);
+                left.points = left.points.saturating_sub(held_points(n));
+            });
+        }
+        !self.spent()
+    }
+
+    /// Take piece `n`, whose paths hold `anchors` anchors ([`anchors_of`]), off what is left.
+    fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
+        match self {
+            Room::All => {}
+            Room::Size(left) => {
+                let mut size = n.count_with_masks().saturating_add(anchors());
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        size = size.saturating_add(crate::type_size(t));
+                    }
+                });
+                **left = left.saturating_sub(size);
+            }
+            Room::Objects { left, doc, known } => {
+                // Every anchor of a piece of any size, where [`anchors_of`] gives up past [`MAX_WALK`] nodes.
+                // The mask of an instance that is left out later is one of them: it was made for the
+                // piece too, and only its objects come off the room for copies.
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    if let NodeKind::Path { path, .. } = &n.kind {
+                        left.points = left.points.saturating_sub(path_anchors(path));
+                    }
+                });
+                left.objects = left.objects.saturating_sub(crate::kept_objects(doc, n, known));
+            }
+        }
+    }
+}
+
+/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room`.
 ///
 /// A piece is taken whole or not at all, so the art a brush places is never half-drawn; the
 /// total is therefore the budget plus at most one piece.
-struct Budget<'a> {
+struct Budget<'a, 'r> {
     out: Vec<Node>,
     anchors: usize,
-    room: &'a mut usize,
+    room: &'a mut Room<'r>,
 }
 
-impl<'a> Budget<'a> {
-    fn new(room: &'a mut usize) -> Self {
+impl<'a, 'r> Budget<'a, 'r> {
+    fn new(room: &'a mut Room<'r>) -> Self {
         Self { out: vec![], anchors: 0, room }
     }
 
-    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing.
+    /// Whether there is room for a piece made of `art`, whose copy comes off it ([`Room::start`]).
+    fn start(&mut self, art: &Node) -> bool {
+        !self.full() && self.room.start(art)
+    }
+
+    /// Whether there is room for the pieces [`auto_corner`] makes of `side`, one on each side of the
+    /// corner unless one is centered on it. Their copies come off it even where the corner has no room
+    /// for a piece or turns by nearly 180°.
+    fn start_corner(&mut self, source: CornerSource, side: &Node) -> bool {
+        let copies = match source {
+            CornerSource::None => 0,
+            CornerSource::AutoCentered => 1,
+            CornerSource::AutoBetween | CornerSource::AutoSliced | CornerSource::AutoOverlap => 2,
+        };
+        (0..copies).all(|_| self.start(side))
+    }
+
+    /// Take the piece `make` makes of `art`. False, with nothing made, when there is no room.
+    fn place(&mut self, art: &Node, make: impl FnOnce() -> Option<Node>) -> bool {
+        let room = self.start(art);
+        if room {
+            self.take(make());
+        }
+        room
+    }
+
+    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing more.
     fn take(&mut self, n: Option<Node>) {
         let Some(n) = n else { return };
         if self.full() {
             return;
         }
         let anchors = anchors_of(&n);
-        charge(self.room, &n, || anchors);
+        self.room.charge(&n, || anchors);
         self.anchors = self.anchors.saturating_add(anchors);
         self.out.push(n);
     }
 
     /// Whether the budget is spent, so the caller can stop walking the path.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS || *self.room == 0
+        self.anchors >= MAX_ANCHORS || self.room.spent()
     }
 }
 
@@ -1527,6 +2000,8 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
         outlines: None,
         marks: marks.unwrap_or_default(),
         seam_marks: [None; 4],
+        corners: &[],
+        room: 0.0,
         profile: false,
         constant: false,
         extensions: [None; 2],
@@ -1715,7 +2190,7 @@ fn recount(tiles: &mut Vec<(f64, f64)>, avail: f64, add_space: bool, natural: &d
 /// to fill the run, Add Space keeps the lengths and shares out what is left between the tiles
 /// (around a lone tile), and Approximate keeps both and centers the tiles on the run.
 fn varied_side_tiles(
-    out: &mut Budget<'_>,
+    out: &mut Budget<'_, '_>,
     t: &Track,
     pb: &PatternBrush,
     side: &(Node, Rect),
@@ -1766,8 +2241,7 @@ fn varied_side_tiles(
     let mut s0 = a + lead;
     for &(w, g) in &tiles {
         let w = w * stretch;
-        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks)));
-        if out.full() {
+        if !out.place(&side.0, || tile_scaled(t, side, s0, s0 + w, k, Some(marks))) {
             break;
         }
         s0 += w + space.unwrap_or(g * stretch);
@@ -1907,13 +2381,16 @@ fn auto_corner(
         let taper = |q: Point| f(q).1;
         warp_node(
             corner_art,
-            &|q| f(q).0,
+            &|p, _| f(p).0,
             Warp {
                 flat_tol,
                 max_du,
                 doc_tol: flat_tol * k,
                 width_scale: stroke_scale,
                 breaks: &breaks,
+                corners: &[],
+                points: &[],
+                room: 0.0,
                 source_origin: t.source_origin,
                 scope,
                 masks: None,
@@ -2003,13 +2480,15 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
     if kept.len() < 3 {
         return None;
     }
-    let mask = Node::path(NodeId(0), PathData::new(vec![SubPath::polyline(&kept, true)]), Appearance::default());
+    let mut mask = Node::path(NodeId(0), PathData::new(vec![SubPath::polyline(&kept, true)]), Appearance::default());
+    // Marked: a tile made of a clipping path keeps its own mark.
+    mask.set_clipping_path(true);
     Some(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(n)], clip: true }))
 }
 
 /// Place a start or end tile whose length is sized at its midpoint, returning how much path it uses.
 fn place_end_tile(
-    out: &mut Budget<'_>,
+    out: &mut Budget<'_, '_>,
     art: &(Node, Rect),
     (start, end): (f64, f64),
     is_start: bool,
@@ -2025,7 +2504,7 @@ fn place_end_tile(
         return 0.0;
     }
     let next = edge + direction * length;
-    out.take(paint(art, edge.min(next), edge.max(next)));
+    out.place(&art.0, || paint(art, edge.min(next), edge.max(next)));
     length
 }
 
@@ -2100,8 +2579,8 @@ fn pattern_runs(corners: &[(usize, f64)], length: f64, closed: bool) -> Vec<Patt
 /// A pattern brush's tiles along `bp`. With a scale that follows the pen (its pressure, tilt,
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
-/// middle, and each corner tile at the scale at its corner. The tiles come off `room` ([`charge`]).
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
+/// middle, and each corner tile at the scale at its corner. The tiles come off `room`.
+pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
     // The corner artwork arms point along the tile axes, as left by its flips.
     let arms = Vec2::new(if pb.flip_along { -1.0 } else { 1.0 }, if pb.flip_across { -1.0 } else { 1.0 });
     let arm_angle = arms.y.atan2(arms.x);
@@ -2148,6 +2627,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             outlines: outlines.as_ref(),
             marks,
             seam_marks: [None; 4],
+            corners: &[],
+            room: 0.0,
             profile: true,
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
             extensions: [None; 2],
@@ -2174,6 +2655,9 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {
+                    if !out.start_corner(source, &side.0) {
+                        break;
+                    }
                     let (pieces, trim) =
                         auto_corner(&t, i, source, &side, base_scale, corner_room(&corners, ci, l, t.closed), profile_width.as_ref());
                     for n in pieces {
@@ -2209,9 +2693,11 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                 * Affine::rotate(angle)
                 * Affine::scale(kc)
                 * Affine::translate(-bb.center().to_vec2());
-            let mut n = art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
+            out.place(art, || {
+                let mut n = art.clone();
+                n.transform(xf, true);
+                Some(n)
+            });
         }
         let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or((0.0, 0.0), |t| t.unwrap_or((corner_half, corner_half)));
         let runs = pattern_runs(&corners, l, t.closed);
@@ -2274,8 +2760,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let (w, g) = (tw * f, gap * f);
                     for i in 0..n.min(20000) {
                         let s0 = a + i as f64 * (w + g);
-                        out.take(tile(&side, s0, s0 + w, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + w, k)) {
                             break;
                         }
                     }
@@ -2286,8 +2771,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let lead = if n == 1 { (avail - tw) / 2.0 } else { 0.0 };
                     for i in 0..n.min(20000) {
                         let s0 = a + lead + i as f64 * (tw + g.max(0.0));
-                        out.take(tile(&side, s0, s0 + tw, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + tw, k)) {
                             break;
                         }
                     }
@@ -2298,8 +2782,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let lead = (avail - used) / 2.0;
                     for i in 0..n.min(20000) {
                         let s0 = a + lead + i as f64 * unit;
-                        out.take(tile(&side, s0, s0 + tw, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + tw, k)) {
                             break;
                         }
                     }
@@ -2424,6 +2907,42 @@ mod tests {
         one_way(a, b).max(one_way(b, a))
     }
 
+    /// A warp at one tolerance with no breaks.
+    fn plain(tol: f64, max_du: f64) -> Warp<'static> {
+        Warp {
+            flat_tol: tol,
+            max_du,
+            doc_tol: tol,
+            width_scale: 1.0,
+            breaks: &[],
+            corners: &[],
+            points: &[],
+            room: 0.0,
+            source_origin: Vec2::ZERO,
+            scope: MaskScope::default(),
+            masks: None,
+            owners: None,
+            taper: None,
+        }
+    }
+
+    /// Art that can only be drawn as chords gets its point at a corner of the path too, on the
+    /// closing side of its outline as well, where the next point is the outline's first.
+    #[test]
+    fn chords_run_to_a_point_at_a_corner() {
+        let mut bp = BezPath::new();
+        bp.move_to((-5.0, 0.0));
+        bp.line_to((0.0, 0.0));
+        bp.line_to((0.0, -5.0));
+        let t = tracks(&bp, 0.05).remove(0);
+        let f = |p: Point, part: usize| t.map_between(p.x, p.y, if part == 0 { (0, 1) } else { (1, 2) });
+        let outline = SubPath::polyline(&[(0.0, 2.0), (0.0, -2.0), (10.0, -2.0), (10.0, 2.0)].map(Point::from), true);
+        let warp = Warp { breaks: &[5.0], corners: &[5.0], points: &[t.corner_point(1)], room: 24.0, ..plain(0.25, 100.0) };
+        let chords: Vec<Point> =
+            mapped_chords(&densified(&outline, warp).expect("the outline flattens"), &f, true, warp).into_iter().map(|(_, q)| q).collect();
+        assert!(chords.iter().any(|p| p.distance(Point::new(2.0, 2.0)) < 1e-6), "the outer edges meet at (2, 2): {chords:?}");
+    }
+
     /// #3926: on a bend the tile is fitted with cubics instead of flattened into chords. A circle
     /// tile bent round a circle stays a handful of smooth curves, closer to the bent art than the
     /// chords were, in a small fraction of their anchors.
@@ -2452,7 +2971,7 @@ mod tests {
         let f = |p: Point| t.map(along.at(p.x - x0), p.y - cy);
         let tol = tolerance(b.height().max(b.width()));
         let exact = traced(art, &f, 1000);
-        let chords: Vec<Point> = densified(art, tol, MAX_SEG, &[]).expect("the tile flattens").into_iter().map(f).collect();
+        let chords: Vec<Point> = densified(art, plain(tol, MAX_SEG)).expect("the tile flattens").into_iter().map(|(p, _)| f(p)).collect();
         let curves = traced(sp, &|p| p, 200);
         let (e_curves, e_chords) = (apart(&curves, &exact), apart(&chords, &exact));
         // Checked at eight points a piece, so a little room between them.
@@ -2478,7 +2997,7 @@ mod tests {
         let allowed: usize = path
             .subpaths
             .iter()
-            .filter_map(|sp| densified(sp, 0.25, 1.5, &[]))
+            .filter_map(|sp| densified(sp, plain(0.25, 1.5)))
             .map(|dense| 1 + (FIT_CHECKS + 3) * (2 * dense.len() + FIT_DEPTH as usize + 1) + dense.len())
             .sum();
         let finite = |n: &Node| match &n.kind {
@@ -2496,26 +3015,11 @@ mod tests {
         for (i, f) in maps.iter().enumerate() {
             // Past the allowance the map places nothing, so a warp that keeps calling it stops.
             let calls = std::cell::Cell::new(0usize);
-            let counted = |p: Point| {
+            let counted = |p: Point, _| {
                 calls.set(calls.get() + 1);
                 if calls.get() > allowed { Point::new(f64::NAN, f64::NAN) } else { f(p) }
             };
-            let out = warp_node(
-                &tile,
-                &counted,
-                Warp {
-                    flat_tol: 0.25,
-                    max_du: 1.5,
-                    doc_tol: 0.25,
-                    width_scale: 1.0,
-                    breaks: &[],
-                    source_origin: Vec2::ZERO,
-                    scope: MaskScope::default(),
-                    masks: None,
-                    owners: None,
-                    taper: None,
-                },
-            );
+            let out = warp_node(&tile, &counted, plain(0.25, 1.5));
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
                 (3, out) => assert!(out.is_none(), "a map that places nothing draws nothing"),
@@ -2529,7 +3033,17 @@ mod tests {
     /// and from the pen otherwise.
     fn pen<'a>(sides: &'a dyn Fn(f64) -> (f64, f64), outlines: Option<&'a ProfileOutlines>) -> WidthVariation<'a> {
         let profile = outlines.is_some();
-        WidthVariation { sides, outlines, marks: &[], seam_marks: [None; 4], profile, constant: false, extensions: [None; 2] }
+        WidthVariation {
+            sides,
+            outlines,
+            marks: &[],
+            seam_marks: [None; 4],
+            corners: &[],
+            room: 0.0,
+            profile,
+            constant: false,
+            extensions: [None; 2],
+        }
     }
 
     /// A linked opacity mask on brush art bends and widens with the art, on a bent run and on a
@@ -2583,6 +3097,8 @@ mod tests {
                     outlines: None,
                     marks: &[],
                     seam_marks: [None; 4],
+                    corners: &[],
+                    room: 0.0,
                     profile: false,
                     constant: false,
                     extensions: [None; 2],
@@ -2623,6 +3139,8 @@ mod tests {
                     outlines: Some(&outlines),
                     marks: &[],
                     seam_marks: [None; 4],
+                    corners: &[],
+                    room: 0.0,
                     profile: true,
                     constant: false,
                     extensions: [None; 2],
@@ -2644,19 +3162,8 @@ mod tests {
         let placed = |art: Node, f: &dyn Fn(Point) -> Point| {
             let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(b), Appearance::default());
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
-            let warp = Warp {
-                flat_tol: 0.25,
-                max_du: 1.5,
-                doc_tol: 0.25,
-                width_scale: 2.0,
-                breaks: &[],
-                source_origin: Vec2::ZERO,
-                scope: MaskScope::default(),
-                masks: None,
-                owners: None,
-                taper: None,
-            };
-            let out = warp_node(&n, f, warp).expect("the art is drawn");
+            let warp = Warp { width_scale: 2.0, ..plain(0.25, 1.5) };
+            let out = warp_node(&n, &|p, _| f(p), warp).expect("the art is drawn");
             (*out.extras().mask.as_deref().expect("the mask is kept").art).clone()
         };
         let image = vectorcraft_doc::ImageObject {
@@ -2678,6 +3185,44 @@ mod tests {
         let NodeKind::SymbolInstance { xf: got, .. } = out.kind else { panic!("the mask keeps its symbol instance") };
         let origin = got * Point::ORIGIN;
         assert!(origin.distance(Point::new(-493.0, 0.0)) < 1e-9, "the instance moves as the masked object does, got {origin:?}");
+    }
+
+    /// The points an object holds beside the anchors of a path: the bytes of its type with the anchors
+    /// of its frame, its path and what it wraps round, the anchors of a blend's spine, and the points
+    /// or the path of an envelope.
+    #[test]
+    fn held_points_count_type_blends_and_envelopes() {
+        use vectorcraft_doc::{BlendSpec, TextObject, TextWrap, WrapShape};
+        // Four and three anchors.
+        let square = || craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let bent = || PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(5.0, 5.0), Point::new(10.0, 0.0)], false));
+        let text = |kind: TextKind, wraps: usize| {
+            let wrap = vec![WrapShape { path: bent(), member_ends: vec![], wrap: TextWrap::default() }; wraps];
+            NodeKind::Text(Box::new(TextObject { kind, wrap, ..TextObject::point(Point::ZERO, "Ag", Default::default()) }))
+        };
+        let envelope = |kind: EnvelopeKind| NodeKind::Envelope {
+            content: vec![],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let spine = BlendSpec { spine: Some(bent()), ..Default::default() };
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        for (what, kind, points) in [
+            ("point type", text(TextKind::Point, 0), 2),
+            ("area type", text(TextKind::Area { frame: square() }, 0), 6),
+            ("area type round two objects", text(TextKind::Area { frame: square() }, 2), 12),
+            ("type on a path", text(TextKind::OnPath { path: bent(), start: 0.0, end: None }, 0), 5),
+            ("blend", NodeKind::Blend { children: vec![], spec: Default::default() }, 0),
+            ("blend along a spine", NodeKind::Blend { children: vec![], spec: Box::new(spine) }, 3),
+            ("warp", envelope(arc), 0),
+            ("mesh envelope", envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 4),
+            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None }), 3),
+        ] {
+            assert_eq!(held_points(&Node::new(NodeId(1), kind)), points, "{what}");
+        }
     }
 
     /// The strokes of what an envelope, blend, Repeat or Intertwine object in a mask's art holds, of

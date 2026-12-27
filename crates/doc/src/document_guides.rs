@@ -261,19 +261,19 @@ impl Document {
         fn has(c: &Node, s: &SymbolBoxes, rect: Rect, exact: bool) -> bool {
             match &c.kind {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                    let Some((clip, rest)) = children.split_first() else { return false };
+                    let Some((clip, mut rest)) = crate::split_clipping_path(children) else { return false };
                     let paint = clip.clip_paint();
                     if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
                         return true;
                     }
                     if !exact {
                         // The part of `rect` inside the clip's box lies inside `rect`.
-                        return rest.iter().any(|m| has(m, s, rect, false));
+                        return rest.any(|m| has(m, s, rect, false));
                     }
                     // The members show only inside the clip's box.
                     let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };
                     let inside = Rect::new(b.x0.max(rect.x0), b.y0.max(rect.y0), b.x1.min(rect.x1), b.y1.min(rect.y1));
-                    rest.iter().any(|m| has(m, s, inside, true))
+                    rest.any(|m| has(m, s, inside, true))
                 }
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect, exact)),
                 NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
@@ -832,6 +832,11 @@ impl Document {
     /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
         let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut linked = false;
+        parts.iter().for_each(|part| part.walk(&mut |n| linked |= n.extras().connector.is_some()));
+        if !linked {
+            return copies;
+        }
         let mut renamed = std::collections::HashMap::new();
         let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
         while let Some((source, copy)) = pairs.pop() {
@@ -854,8 +859,11 @@ impl Document {
                         Some(b)
                     });
                 }
-                connector.keep_copied_route =
-                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
+                connector.keep_copied_route = match (connector.start, connector.end) {
+                    (Some(_), Some(_)) => connector.keep_copied_route,
+                    (None, None) => false,
+                    _ => connector.keep_copied_route || was_fully_bound,
+                };
                 node.extras_mut().connector = Some(connector);
                 found = true;
             }
@@ -920,6 +928,7 @@ impl Document {
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
+            t.cached_fit = None;
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {

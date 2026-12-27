@@ -40,6 +40,22 @@ pub(super) struct OnPath {
     ids: usize,
     /// The groups' records.
     records: Vec<String>,
+    /// How many of the times in [`Writer::left_out`] were in objects taken out with their art style,
+    /// which are written again without it ([`Writer::cut_on_path`]).
+    pub(super) cut: usize,
+}
+
+impl OnPath {
+    /// What an object's dictionary takes ([`Writer::on_path_role`]), for [`Self::member_back`].
+    pub(super) fn member(&self) -> (Option<(NodeId, String)>, bool) {
+        (self.role.clone(), self.styled)
+    }
+
+    /// The object written since [`Self::member`] was taken out: what its dictionary took is left for
+    /// the object written in its place.
+    pub(super) fn member_back(&mut self, member: (Option<(NodeId, String)>, bool)) {
+        (self.role, self.styled) = member;
+    }
 }
 
 /// The `Persistent ID` number `n`.
@@ -185,12 +201,19 @@ impl Writer<'_> {
         self.on_path.rebound = rebound;
         self.on_path.role = outer;
         // Groups on a path inside this one have added their records.
-        if !whole || self.left_out_since(charged) || self.on_path.records.len() >= MAX_ON_PATH_RECORDS {
+        let left_out = self.left_out - charged.left_out != self.on_path.cut - charged.on_path_cut;
+        if !whole || left_out || self.on_path.records.len() >= MAX_ON_PATH_RECORDS {
             self.warn(ON_PATH);
             return true;
         }
         self.on_path.records.push(record(on_path, first));
         true
+    }
+
+    /// An object taken out since `c` is written again without its art style: the times art of it was left
+    /// out don't count for the Objects on Path group it is in.
+    pub(super) fn cut_on_path(&mut self, c: super::Charges) {
+        self.on_path.cut = c.on_path_cut + (self.left_out - c.left_out);
     }
 
     /// The place of each member of Objects on Path group `g` in its record: the path at 0, then the

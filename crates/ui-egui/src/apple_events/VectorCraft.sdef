@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="VectorCraft Terminology">
+	<suite name="Standard Suite" code="core" description="Documents and the commands that work on them.">
+		<enumeration name="save options" code="savo">
+			<enumerator name="yes" code="yes " description="Save the changes."/>
+			<enumerator name="no" code="no  " description="Discard the changes."/>
+			<enumerator name="ask" code="ask " description="Leave a document with unsaved changes open and report an error."/>
+		</enumeration>
+		<class name="application" code="capp" description="VectorCraft.">
+			<property name="name" code="pnam" type="text" access="r" description="The name of the application."/>
+			<property name="version" code="vers" type="text" access="r" description="The version of the application."/>
+			<element type="document" access="r"/>
+			<responds-to command="open artwork"/>
+			<responds-to command="do script"/>
+		</class>
+		<class name="document" code="docu" description="An open document. Document 1 is the one in front.">
+			<property name="name" code="pnam" type="text" access="r" description="The name on the document's tab."/>
+			<property name="id" code="ID  " type="integer" access="r" description="A number that names the document while it is open."/>
+			<property name="modified" code="imod" type="boolean" access="r" description="Whether the document has unsaved changes."/>
+			<property name="file" code="file" access="r" description="The document's file. It is missing value for a document that was never saved, and for a file outside the folders that automation may read.">
+				<type type="file"/>
+				<type type="missing value"/>
+			</property>
+			<responds-to command="save"/>
+			<responds-to command="close"/>
+			<responds-to command="export"/>
+		</class>
+		<command name="get" code="coregetd" description="Get a document, or a property of the application or of a document.">
+			<direct-parameter type="specifier" description="What to get."/>
+			<result type="any" description="Its value."/>
+		</command>
+		<command name="count" code="corecnte" description="Count the open documents.">
+			<direct-parameter type="specifier" description="The documents, or the application."/>
+			<parameter name="each" code="kocl" type="type" optional="yes" description="The class of the objects to count."/>
+			<result type="integer" description="The number of objects."/>
+		</command>
+		<command name="exists" code="coredoex" description="Check whether an object exists.">
+			<direct-parameter type="specifier" description="The object."/>
+			<result type="boolean" description="True if it exists."/>
+		</command>
+		<command name="save" code="coresave" description="Save a document.">
+			<direct-parameter type="specifier" description="The document."/>
+			<parameter name="in" code="kfil" type="file" optional="yes" description="The file to save to, which becomes the document's file. Its extension gives the format."/>
+		</command>
+		<command name="close" code="coreclos" description="Close a document.">
+			<direct-parameter type="specifier" description="The document."/>
+			<parameter name="saving" code="savo" type="save options" optional="yes" description="What to do with unsaved changes. The default is ask."/>
+			<parameter name="saving in" code="kfil" type="file" optional="yes" description="The file to save to before closing."/>
+		</command>
+	</suite>
+	<suite name="VectorCraft Suite" code="VCft" description="Commands of VectorCraft.">
+		<command name="open artwork" code="VCftopen" description="Open files that automation may read, and give their documents. AppleScript's own open opens files as the Finder does and gives none.">
+			<direct-parameter description="The file or files.">
+				<type type="file"/>
+				<type type="file" list="yes"/>
+			</direct-parameter>
+			<result description="The document, or a list of documents for a list of files.">
+				<type type="document"/>
+				<type type="document" list="yes"/>
+			</result>
+		</command>
+		<command name="export" code="VCftexpo" description="Write a copy of a document to a file. The document keeps its own file.">
+			<direct-parameter type="specifier" description="The document."/>
+			<parameter name="to" code="kfil" type="file" description="The file to write."/>
+			<parameter name="as" code="fltp" type="text" optional="yes" description="The format, such as &quot;svg&quot; or &quot;pdf&quot;. By default the file's extension gives it."/>
+		</command>
+		<command name="do script" code="miscdosc" description="Run a JavaScript script and wait until it ends.">
+			<direct-parameter description="The text of the script, or a script file.">
+				<type type="text"/>
+				<type type="file"/>
+			</direct-parameter>
+			<result type="text" description="The lines the script wrote to the Script Console, if any."/>
+		</command>
+	</suite>
+</dictionary>

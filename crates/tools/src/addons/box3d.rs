@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, ellipse_arc_with_anchors};
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::shape::{box_params, space_moves, turned_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -831,6 +832,8 @@ impl CustomShape {
 pub struct Box3dTool {
     start: Option<Point>,
     last: Point,
+    /// Where the pointer is before snapping: the label shows beside it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub shape: &'static str,
@@ -864,6 +867,7 @@ impl Default for Box3dTool {
         Self {
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             shape: "box3d",
@@ -1023,6 +1027,7 @@ impl Tool for Box3dTool {
                 let Some(mut s) = self.start else { return vec![] };
                 let radial = matches!(self.shape, "polygon" | "star" | "spiral");
                 let leave = (!radial).then(|| Leave::diagonal(s, ev.mods.shift && craft_geom::constrain_axes(cx.constrain_angle).is_none()));
+                self.raw = ev.pos;
                 let pos = self.snap.drag(cx, ev.pos, leave.as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 space_moves(&mut s, &mut self.last, ev, self.began);
@@ -1108,7 +1113,7 @@ impl Tool for Box3dTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = self.snap.guides().to_vec();
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
+            let p = past_mark(cx, self.raw);
             let (r, _) = turned_box(s, self.last, self.mods, cx.constrain_angle);
             o.push(Overlay::Measure { p, text: cx.size_label(r.width(), r.height()) });
         }

@@ -14,6 +14,15 @@ pub struct Effect {
 }
 
 impl Effect {
+    /// Whether this visible effect can create pixels without painted input. SVG filters also
+    /// require validation by the effect evaluator.
+    pub fn paints_without_input(&self) -> bool {
+        self.visible
+            && (self.id == "svg.filter"
+                || (self.id == "rasterize"
+                    && self.params.get("background").and_then(serde_json::Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("white"))))
+    }
+
     /// Whether this effect gives an image's fill or stroke a shape to paint: it is a visible
     /// Convert to Shape or Outline Object.
     pub fn gives_image_shape(&self) -> bool {
@@ -27,7 +36,8 @@ impl Effect {
     /// Whether the group of an object's art carries this effect of the object, for an object that is
     /// no group or layer (type, a symbol instance, a path drawn as pieces). A visible Pathfinder
     /// effect does nothing on such an object, but would combine the pieces of its art in the group,
-    /// so it stays off it.
+    /// so it stays off it. With a 3D effect it combines the faces of any object but a symbol instance,
+    /// and the group carries it ([`crate::Node::effects_as_group`]).
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
@@ -63,6 +73,10 @@ pub struct FillLayer {
     /// them out (Overprint Preview and Separations Preview show it).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub overprint: bool,
+    /// Whether `blend` is Darken in place of Normal because the fill overprints, in a document as
+    /// it is drawn or printed ([`crate::overprint::darken_overprints`]). Never saved.
+    #[serde(skip)]
+    pub darkened: bool,
     /// What Don't Fill Open Paths did with this fill in a document as it is drawn
     /// ([`crate::Document::with_open_fills_hidden`]). Never saved.
     #[serde(skip)]
@@ -87,6 +101,7 @@ impl FillLayer {
             visible: true,
             effects: vec![],
             overprint: false,
+            darkened: false,
             open: Default::default(),
         }
     }
@@ -162,6 +177,9 @@ pub struct StrokeLayer {
     /// Overprint Stroke (see [`FillLayer::overprint`]).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub overprint: bool,
+    /// Whether `blend` is Darken because the stroke overprints (see [`FillLayer::darkened`]).
+    #[serde(skip)]
+    pub darkened: bool,
     /// How a gradient paint maps onto the stroke (within, along or across it).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub gradient_mode: StrokeGradientMode,
@@ -272,6 +290,7 @@ impl StrokeLayer {
             effects: vec![],
             arrow_align: ArrowAlign::Extend,
             overprint: false,
+            darkened: false,
             gradient_mode: StrokeGradientMode::Within,
             pressure: None,
             tilt: None,

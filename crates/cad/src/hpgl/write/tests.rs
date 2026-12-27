@@ -402,6 +402,97 @@ fn live_art_past_its_limit_is_left_out() {
     assert_eq!(text(&out), "IN;PU;SP0;");
 }
 
+/// `steps` steps between a clipping group with a red member and a blue path.
+fn group_to_path_blend(steps: u32) -> Document {
+    doc_with(|d| {
+        let clip = Node::path(d.alloc_id(), rect(10.0, 10.0, 30.0, 30.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let member = filled(d, rect(10.0, 10.0, 30.0, 30.0), Color::rgb8(255, 0, 0));
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let last = filled(d, rect(150.0, 10.0, 170.0, 30.0), Color::rgb8(0, 0, 255));
+        vec![blend_of(d, vec![window, last], steps)]
+    })
+}
+
+/// The first step of a blend between a clipping group and a path is the clipping group with the
+/// path's fill as its own: the outline of that fill is drawn with the pen of the path.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_drawn() {
+    let d = group_to_path_blend(3);
+    let out = plot(&d, &HpglOptions { version: Version::Hpgl2, ..opts(&d) });
+    assert!(!out.warnings.iter().any(|w| w == LIVE_LEFT_OUT), "{:?}", out.warnings);
+    let lines = polylines(&super::super::import(&out.bytes).unwrap().document);
+    // The reader's artboard is round what the art paints, whose left edge is at 10.
+    let edge = lines.iter().flat_map(|l| &l.0).map(|p| p.x).fold(f64::INFINITY, f64::min) - 10.0;
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    for (x0, x1) in [(45.0, 65.0), (80.0, 100.0), (115.0, 135.0), (150.0, 170.0)] {
+        let inside = |p: &Point| (x0 - 0.2..=x1 + 0.2).contains(&(p.x - edge));
+        let drawn = lines.iter().any(|(points, color)| color.as_ref() == Some(&blue) && points.iter().any(inside));
+        assert!(drawn, "a blue outline from {x0} to {x1}: {lines:?}");
+    }
+}
+
+/// The fills that groups among the steps have of their own count toward the plot's limit (1,000 in
+/// tests): 450 steps fit, and the fills of the 225 that are groups do not all fit after them.
+#[test]
+fn the_paint_of_steps_past_the_limit_for_live_art_is_reported() {
+    for (steps, warned) in [(3, false), (450, true)] {
+        let d = group_to_path_blend(steps);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == LIVE_LEFT_OUT), warned, "{steps} steps: {:?}", out.warnings);
+        assert!(text(&out).contains("PD"), "{steps} steps are plotted");
+    }
+}
+
+#[test]
+fn invisible_group_paint_leaves_room_to_plot_a_later_blend() {
+    let mut d = Document::new(200.0, 100.0);
+    let first = filled(&mut d, rect(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    let last = filled(&mut d, rect(150.0, 10.0, 170.0, 30.0), Color::BLACK);
+    let mut painted = Node::group(d.alloc_id(), vec![Arc::new(first.clone())]);
+    painted.appearance = first.appearance.clone();
+    let blend = blend_of(&mut d, vec![first, last], 3);
+    let blend_art = vectorcraft_effects::expand_live(Some(&d), &blend);
+    let room = blend_art.iter().map(|c| c.count() as u64).sum::<u64>();
+
+    for hidden in [true, false] {
+        let mut skipped = Node::group(d.alloc_id(), vec![Arc::new(painted.clone())]);
+        skipped.visible = !hidden;
+        skipped.opacity = if hidden { 1.0 } else { 0.0 };
+        let expanded = Node::group(d.alloc_id(), vec![Arc::new(skipped)]);
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.origin = Some(Point::ZERO);
+        walk.generated = MAX_GENERATED - room;
+
+        walk.paint_groups(&mut [expanded]);
+        walk.node(&blend, false);
+
+        assert!(!walk.warnings.iter().any(|w| w == LIVE_LEFT_OUT), "hidden {hidden}: {:?}", walk.warnings);
+        assert!(!walk.runs.is_empty(), "blend plots with hidden {hidden}");
+    }
+}
+
+/// A placed file whose baked art takes more than what is left of the limit is drawn as the file has
+/// it, with a warning.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_drawn_as_the_file_has_it() {
+    let draw = |baked: Option<(usize, u64)>| {
+        let d = crate::tests::with_placed_file("hpgl-baked-too-large", baked.map(|(n, _)| n));
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.generated = baked.map_or(0, |(_, generated)| generated);
+        walk.node(&d.layers[0], false);
+        (walk.runs.len(), [vectorcraft_effects::REPEATER_UNDISTORTED, LIVE_LEFT_OUT].map(|w| walk.warned(w)))
+    };
+    let (own, warned) = draw(None);
+    assert!(own > 0 && warned == [false; 2]);
+    let (all, warned) = draw(Some((200, 0)));
+    assert!(all > own && warned == [false; 2]);
+    // More than the whole limit, and more than what other art left of it.
+    for baked in [(1_200, 0), (200, 900)] {
+        assert_eq!(draw(Some(baked)), (own, [true, false]), "{baked:?}");
+    }
+}
+
 /// A line shorter than a plotter unit draws nothing and takes no pen.
 #[test]
 fn a_line_that_draws_nothing_takes_no_pen() {
@@ -560,6 +651,109 @@ fn clear_gradient() -> vectorcraft_color::GradientPaint {
     let mut g = vectorcraft_color::GradientPaint::new(Default::default());
     g.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
     g
+}
+
+/// An open path that Document Setup leaves unfilled plots as the path itself, and `plots_nothing`
+/// counts it as drawn. One that has no fill plots nothing, as with the setting off.
+#[test]
+fn an_open_path_left_unfilled_plots_and_counts_as_drawn() {
+    for (fill, nothing) in [(Paint::solid(Color::BLACK), false), (Paint::None, true)] {
+        let mut d = doc_with(|d| {
+            let line = craft_geom::SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 40.0)], false);
+            vec![Node::path(d.alloc_id(), PathData::new(vec![line]), Appearance::basic(fill.clone(), Paint::None, 0.0))]
+        });
+        for on in [false, true] {
+            d.setup.dont_fill_open_paths = on;
+            assert_eq!(text(&plot(&d, &opts(&d))) == "IN;PU;SP0;", nothing, "{fill:?}, setting: {on}");
+            let drawn = d.with_open_fills_hidden();
+            let n = &drawn.layers[0].children().unwrap()[0];
+            assert_eq!(plots_nothing(&drawn, &Default::default(), n), nothing, "{fill:?}, setting: {on}");
+        }
+    }
+}
+
+/// With the fills of open paths taken away, an open path that had only a gradient with every stop at
+/// 0% opacity plots nothing. One that had a red fill plots its line in black, also under a stroke
+/// of such a gradient, with a geometry effect, beside a closed subpath (which stays red) and in a
+/// symbol's art.
+#[test]
+fn an_open_path_left_unfilled_plots_by_the_color_its_fill_showed() {
+    let (red, clear) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::Gradient(Box::new(clear_gradient())));
+    for (fill, stroke, plots) in [(&clear, &Paint::None, false), (&clear, &clear, false), (&red, &clear, true), (&red, &Paint::None, true)] {
+        let cases = [false, true].into_iter().flat_map(|m| [(m, false, false), (m, true, false), (m, false, true), (m, true, true)]);
+        for (mixed, effect, symbol) in cases {
+            let mut art = Vec::new();
+            let mut d = doc_with(|d| {
+                let line = craft_geom::SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 40.0)], false);
+                let mut path = PathData::new(vec![line]);
+                if mixed {
+                    path.subpaths.extend(rect(70.0, 10.0, 90.0, 30.0).subpaths);
+                }
+                let mut n = Node::path(d.alloc_id(), path, Appearance::basic(fill.clone(), stroke.clone(), 1.0));
+                if effect {
+                    let params = serde_json::json!({"scaleH": 50, "scaleV": 100});
+                    n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+                }
+                if !symbol {
+                    return vec![n];
+                }
+                art.push(Arc::new(n));
+                vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY })]
+            });
+            if symbol {
+                let art = Arc::new(Node::group(d.alloc_id(), art));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art });
+            }
+            d.setup.dont_fill_open_paths = true;
+            let case = format!("{fill:?}, {stroke:?}, mixed: {mixed}, effect: {effect}, symbol: {symbol}");
+            let mut pens = plot(&d, &opts(&d)).pens;
+            pens.sort();
+            let expected: &[[u8; 3]] = match (plots, mixed) {
+                (false, _) => &[],
+                (true, false) => &[[0, 0, 0]],
+                (true, true) => &[[0, 0, 0], [255, 0, 0]],
+            };
+            assert_eq!(pens, expected, "{case}");
+            if !effect {
+                let drawn = d.with_open_fills_hidden();
+                let held = if symbol { &drawn.symbols[0].art } else { &drawn.layers[0] };
+                assert_eq!(plots_nothing(&drawn, &Default::default(), &held.children().unwrap()[0]), !plots, "{case}");
+            }
+        }
+    }
+}
+
+/// An open path that a colored stroke draws plots in that color alone once its fill is taken away,
+/// also when the stroke's own geometry effect makes it a piece of its own, apart from a stroke of a
+/// gradient with every stop at 0% opacity, and in a symbol's art beside a closed subpath.
+#[test]
+fn an_open_path_left_unfilled_plots_once_when_its_stroke_draws() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let cases = [None, Some(false), Some(true)].into_iter().flat_map(|e| [(false, e), (true, e)]);
+    for (mixed, effect) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let line = craft_geom::SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 40.0)], false);
+        let mut path = PathData::new(vec![line]);
+        if mixed {
+            path.subpaths.extend(rect(70.0, 10.0, 90.0, 30.0).subpaths);
+        }
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(red.clone(), blue.clone(), 1.0));
+        if let Some(strokes) = effect {
+            let params = serde_json::json!({"moveH": 5, "strokes": strokes});
+            let stroke = n.appearance.stroke_mut().unwrap();
+            let mut under = stroke.clone();
+            under.paint = Paint::Gradient(Box::new(clear_gradient()));
+            stroke.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            n.appearance.insert_item(1, AppearanceItem::Stroke(under));
+        }
+        let in_layer = doc_with(|_| vec![n.clone()]);
+        let in_symbol = symbol_doc(Node::group(d.alloc_id(), vec![Arc::new(n)]), |_| {});
+        for mut d in [in_layer, in_symbol] {
+            d.setup.dont_fill_open_paths = true;
+            let pens = plot(&d, &opts(&d)).pens;
+            assert!(pens.contains(&[0, 0, 255]) && !pens.contains(&[0; 3]), "mixed: {mixed}, effect: {effect:?}, {pens:?}");
+        }
+    }
 }
 
 /// A fill or stroke whose gradient has only stops at 0% opacity plots as one without a paint: it
@@ -2460,6 +2654,39 @@ fn plots_read_back_as_the_same_lines() {
                 [Paint::solid(Color::rgb8(0, 0, 0)), Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255))].map(Some)
             );
         }
+    }
+}
+
+/// A marked clipping path above the art it clips plots as it does below that art: a path that is
+/// filled, stroked or both, and type whose characters and frame paint.
+#[test]
+fn a_clipping_path_above_its_art_plots_the_same() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let mut type_clip =
+        TextObject::point(Point::ZERO, "H", CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() });
+    type_clip.kind = vectorcraft_doc::TextKind::Area { frame: rect(20.0, 20.0, 180.0, 90.0) };
+    type_clip.type_path_paint = Some(Box::new(Appearance::basic(red.clone(), Paint::None, 0.0)));
+    let path =
+        |fill: Paint, stroke: Paint| Node::path(vectorcraft_doc::NodeId(0), rect(20.0, 20.0, 40.0, 40.0), Appearance::basic(fill, stroke, 1.0));
+    for (what, clip) in [
+        ("filled", path(blue.clone(), Paint::None)),
+        ("stroked", path(Paint::None, red.clone())),
+        ("both", path(blue, red)),
+        ("type", Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(type_clip)))),
+    ] {
+        let mut above = doc_with(|d| {
+            let mut clip = clip;
+            clip.id = d.alloc_id();
+            let art = stroked(d, line((0.0, 30.0), (200.0, 30.0)), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+            group.set_clips(true);
+            vec![group]
+        });
+        above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1), "{what}");
+        let mut below = above.clone();
+        below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        assert_eq!(text(&plot(&above, &opts(&above))), text(&plot(&below, &opts(&below))), "{what}");
     }
 }
 

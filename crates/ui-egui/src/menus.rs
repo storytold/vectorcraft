@@ -63,16 +63,20 @@ pub(crate) fn heading(label: &'static str) -> Node {
 
 mod context;
 mod entries;
+pub(crate) mod grid_options;
 mod invoke;
 mod labels;
 pub(crate) mod model;
 pub mod native;
+pub(crate) mod point_options;
 pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 mod slots;
+pub(crate) mod smart_guides;
 pub(crate) mod snapping_presets;
 mod state;
 mod submenus;
+pub(crate) mod tool_switches;
 mod tree;
 mod ui_commands;
 
@@ -80,15 +84,20 @@ pub use context::context_items;
 pub(crate) use context::shown_labels;
 #[cfg(test)]
 use entries::flatten;
-pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};
+pub use entries::{
+    InsertableItem, MenuEntry, app_step_label, context_entries, insertable, insertable_items, menu_entries, plays_from_window_menu, plays_in_app,
+    shown_label,
+};
 pub use invoke::{click_target, invoke};
-pub(crate) use invoke::{graph_dialog, story_start};
+pub(crate) use invoke::{graph_dialog, snapping_options_opener, story_start};
+#[cfg(test)]
+pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
-pub(crate) use labels::{effect_item_label, flip_state, shows_a_name};
+pub(crate) use labels::{action_state, actions, flip_state, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
 pub use run::{check_params, run_ui_command};
-pub(crate) use run::{normalize_panel, opt_bool, opt_index, opt_number};
+pub(crate) use run::{normalize_panel, only_params, opt_bool, opt_index, opt_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
 #[cfg(test)]

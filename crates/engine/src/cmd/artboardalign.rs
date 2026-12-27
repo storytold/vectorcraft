@@ -255,6 +255,3 @@ fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
 fn along(horiz: bool, d: f64) -> Vec2 {
     if horiz { Vec2::new(d, 0.0) } else { Vec2::new(0.0, d) }
 }
-
-#[cfg(test)]
-mod tests;

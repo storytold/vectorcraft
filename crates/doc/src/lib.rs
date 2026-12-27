@@ -16,6 +16,7 @@ pub use art_bounds::KeptArtBounds;
 pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
+pub mod brush_room;
 pub mod cancel;
 pub mod canvas;
 pub mod clipnest;
@@ -47,18 +48,22 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
+mod symbol_variants;
 pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
     EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
-    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art,
+    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
+pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
+pub mod action_studio;
 pub mod links;
 pub mod live;
+pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
 pub mod marks;
 mod mem;
@@ -81,6 +86,7 @@ pub mod ppi;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;
+pub mod random_transform;
 pub mod range;
 pub mod rastersettings;
 mod reach;
@@ -104,11 +110,12 @@ pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::SymbolBoxes;
+pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
+mod tiff_page;
 pub mod trace;
 pub mod twist;
 pub mod variables;
@@ -134,8 +141,8 @@ pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
-    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint,
-    SeriesStrokeStyle, TickLength, ValueAxisSide,
+    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SERIES_GRAYS,
+    SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide, default_gray, default_series_color,
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
@@ -146,23 +153,23 @@ pub use live::{
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
-pub use node::Scaling;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
-    ShapeSource,
+    BentType, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras,
+    NodeId, NodeKind, OpacityMask, ShapeSource, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
+pub use node::{RepeaterExtent, Scaling};
 pub use orient::OrientedBox;
-pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
+pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
 pub use perspective::PerspectiveAttachment;
 pub use placed_document::{PageBox, PlacedDocument};
 pub use profiles::ColorProfiles;
 pub use puppet::{PuppetPin, PuppetPins};
 pub use rastersettings::{RasterColorModel, RasterEffectsSettings};
 pub use selection::{AnchorRef, SegmentRef, Selection, SymbolPart};
-pub use setup::{Background, DocSetup, ExportText, GridSize, Quotes};
+pub use setup::{Background, DocSetup, ExportText, GridSize, QuoteContext, Quotes};
 pub use slices::{CellAlign, CellVAlign, Slice, SliceArea, SliceKind, SliceOptions, SliceSource};
 pub use style_libs::StyleLibrary;
 pub use text::FontHeightReference;
@@ -173,8 +180,8 @@ pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind,
-    TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign,
+    TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
@@ -189,6 +196,7 @@ use vectorcraft_color::{Swatch, SwatchGroup};
 
 mod artboard;
 mod canvas_range;
+mod clipping_paths;
 mod document;
 mod document_ext;
 mod materials;
@@ -207,6 +215,7 @@ pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
+pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
 pub use document_guides::{AngledGuides, GuideTransform};
@@ -230,13 +239,18 @@ pub struct SvgSourceId {
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
-pub struct BrushPlate(Arc<BrushPlateData>);
+pub struct BrushPlate {
+    data: Arc<BrushPlateData>,
+    spot_ink: bool,
+    postscript: bool,
+    /// Made by [`Self::drawn`].
+    drawn: bool,
+}
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
-    postscript: bool,
 }
 
 impl BrushPlate {
@@ -251,15 +265,28 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false }
+    }
+
+    /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
+    /// ink takes ([`inks::tree_blends_on_spot_ink`]).
+    #[must_use]
+    pub fn on_spot_ink(self, spot_ink: bool) -> Self {
+        Self { spot_ink, ..self }
+    }
+
+    /// Whether this is a spot ink's plate ([`Self::on_spot_ink`]).
+    pub fn is_spot_ink(&self) -> bool {
+        self.spot_ink
     }
 
     pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
-        self.0.symbols.get(name).map(Arc::as_ref)
+        self.data.symbols.get(name).map(Arc::as_ref)
     }
 
     pub fn has_source_symbols(&self) -> bool {
-        !self.0.symbols.is_empty()
+        !self.data.symbols.is_empty()
     }
 
     /// Keep a converter for brush artwork drawn on PostScript plates.
@@ -268,19 +295,39 @@ impl BrushPlate {
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols };
+        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false }
     }
 
+    /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.
     pub fn is_postscript(&self) -> bool {
-        self.0.postscript
+        self.postscript && !self.drawn
+    }
+
+    /// Whether overprinting art that puts some of the ink down replaces the ink below it, as on
+    /// every PostScript plate, drawn ([`Self::drawn`]) or not.
+    pub fn replaces_ink(&self) -> bool {
+        self.postscript
+    }
+
+    /// Whether this is a PostScript plate that is drawn before it is written ([`Self::drawn`]).
+    pub fn is_drawn(&self) -> bool {
+        self.drawn
+    }
+
+    /// The same conversion for drawing a PostScript plate where its transparency is flattened: the
+    /// drawn art shows the ink its overprints leave as it is
+    /// ([`overprint::darken_uneven_overprints`]).
+    pub fn drawn(&self) -> Self {
+        Self { drawn: true, ..self.clone() }
     }
 
     pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
-        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
+        self.data.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
     }
 
     pub fn convert(&self, piece: &mut Node) {
-        (self.0.convert)(piece);
+        (self.data.convert)(piece);
     }
 }
 
@@ -292,7 +339,7 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.data, &other.data) && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
     }
 }
 
@@ -518,6 +565,12 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The font names, each with the style asked for, that the document's type still has as its file
+    /// gave them because the installed fonts were not cataloged yet: they become a family and a
+    /// style once they are. Copies of the document carry them, the undo history's included. Never
+    /// saved.
+    #[serde(skip)]
+    pub unresolved_fonts: BTreeSet<(String, String)>,
     /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
     /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
     /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo

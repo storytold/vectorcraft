@@ -1,5 +1,257 @@
 use super::*;
 
+/// `v` as the attributes of a style.
+fn attrs(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+/// A paragraph style saves the character attributes it gives only when it has any, and a style
+/// saved without them reads as one that gives none.
+#[test]
+fn a_paragraph_styles_character_attributes_are_saved_only_when_set() {
+    use serde_json::json;
+    let mut style = TextStyleDef::new("Body", attrs(json!({"space_after": 6.0})));
+    let bare = json!({"name": "Body", "attrs": {"space_after": 6.0}});
+    assert_eq!(serde_json::to_value(&style).unwrap(), bare);
+    assert_eq!(serde_json::from_value::<TextStyleDef>(bare).unwrap(), style);
+    style.char_attrs = attrs(json!({"size": 24.0}));
+    let saved = serde_json::to_value(&style).unwrap();
+    assert_eq!(saved["char_attrs"], json!({"size": 24.0}));
+    assert_eq!(serde_json::from_value::<TextStyleDef>(saved).unwrap(), style);
+}
+
+/// The character attributes a file gives a paragraph style are kept in range as a character
+/// style's are, count towards the document's memory, and hold swatch links that follow the swatch.
+#[test]
+fn a_paragraph_styles_character_attributes_are_treated_as_a_character_styles() {
+    use serde_json::json;
+    let red = Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some("Brand".into()), tint: 1.0 };
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.para_styles.push(TextStyleDef::new("Body", Default::default()));
+    let other = crate::Document::new(100.0, 100.0);
+    let bare = d.retained_bytes(&other);
+    let given = json!({"akiLeft": 5000, "small_caps": 500.0, "size": 1.0e12, "fill": red});
+    let as_char = {
+        let mut d = d.clone();
+        d.char_styles.push(TextStyleDef::new("Same", attrs(given.clone())));
+        d.keep_values_in_range();
+        d.char_styles[0].attrs.clone()
+    };
+    d.para_styles[0].char_attrs = attrs(given);
+    d.keep_values_in_range();
+    assert_eq!(d.para_styles[0].char_attrs, as_char);
+    assert_eq!(as_char["akiLeft"].as_f64(), Some(MAX_AKI));
+    assert!(d.retained_bytes(&other) > bare);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut to_blue = |c: &mut Color, link: &mut Option<String>, _: &mut f32| link.as_deref() == Some("Brand") && std::mem::replace(c, blue) != blue;
+    assert_eq!(d.map_solid_paints(&mut to_blue), 1);
+    let fill: Paint = serde_json::from_value(d.para_styles[0].char_attrs["fill"].clone()).unwrap();
+    assert_eq!(fill, Paint::Solid { color: blue, swatch: Some("Brand".into()), tint: 1.0 });
+}
+
+/// The layers under a character's own overrides: `[Normal Character Style]`, then the paragraph
+/// style's character attributes over `[Normal Paragraph Style]`'s, then its character style. A
+/// change of paragraph style moves only the attributes the character takes from the paragraph
+/// style, and leaves a character without any alone.
+#[test]
+fn a_character_takes_what_its_paragraph_style_gives_under_its_own_style() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"size": 10.0, "h_scale": 90.0}))));
+    d.char_styles.push(TextStyleDef::new("Emphasis", attrs(json!({"tracking": 50.0}))));
+    for (name, chars) in [(NORMAL_PARA, json!({"size": 11.0, "tracking": 5.0})), ("Body", json!({"size": 24.0})), ("Bare", json!({}))] {
+        d.para_styles.push(TextStyleDef { char_attrs: attrs(chars), ..TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    assert!(styles.holds_chars());
+    let look = |st: &CharStyle| (st.size, st.tracking, st.h_scale);
+    assert_eq!(look(&styles.base(None)), (11.0, 5.0, 90.0));
+    assert_eq!(look(&styles.base(Some("Body"))), (24.0, 5.0, 90.0));
+    assert_eq!(look(&styles.base(Some("Bare"))), look(&styles.base(None)));
+    let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+    let base = styles.base(None);
+    let emphasis = CharStyle { style_name: Some("Emphasis".into()), tracking: 50.0, ..base.clone() };
+    let own_size = CharStyle { size: 30.0, ..base.clone() };
+    let mut moved = |cur: &CharStyle| changes.follow(None, Some("Body"), cur).as_ref().map(look);
+    assert_eq!(moved(&base), Some((24.0, 5.0, 90.0)));
+    assert_eq!(moved(&emphasis), Some((24.0, 50.0, 90.0)));
+    assert_eq!(moved(&own_size), None, "its own size stays");
+    // Clearing overrides keeps the character style's tracking.
+    let loose = CharStyle { size: 30.0, tracking: 70.0, h_scale: 200.0, ..emphasis };
+    assert_eq!(changes.clear(None, Some("Body"), &loose).as_ref().map(look), Some((24.0, 50.0, 200.0)));
+    // Without character attributes nothing changes.
+    let none = TypeStyles::of(&crate::Document::new(100.0, 100.0));
+    assert!(!none.holds_chars());
+    assert_eq!(TypeChanges::new(none.clone(), none).follow(None, Some("Body"), &base), None);
+}
+
+/// What new type was given by neither a style nor a person is saved only when there is such a value.
+/// A character saved without it reads as one that has none, and an unknown language as no value.
+#[test]
+fn the_values_new_type_was_made_with_are_saved_only_when_set() {
+    use serde_json::json;
+    let plain = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, ..CharStyle::default() };
+    let mut saved = serde_json::to_value(&plain).unwrap();
+    assert_eq!(saved.get("newType"), None);
+    assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap().new_type, NewTypeDefaults::default());
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    assert_eq!(
+        serde_json::to_value(CharStyle { new_type: made, ..plain.clone() }).unwrap()["newType"],
+        json!({"language": "de", "charAlign": "emBoxCenter"})
+    );
+    for (file, read) in [
+        (json!({"language": "de", "charAlign": "emBoxCenter"}), made),
+        (json!({"language": "de"}), NewTypeDefaults { language: Some("de"), char_align: None }),
+        (json!({"language": "no such language"}), NewTypeDefaults::default()),
+    ] {
+        saved["newType"] = file;
+        assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap(), CharStyle { new_type: read, ..plain.clone() });
+    }
+}
+
+/// Type that still has the language and the Character Alignment it was made with takes a paragraph
+/// style's, and gets its own back from a style that sets none. Without a record of them, or once a
+/// person set the same values, both are overrides.
+#[test]
+fn values_nobody_set_follow_the_paragraph_style() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    let chars = attrs(json!({"language": "fr", "charAlign": "icfTop"}));
+    d.para_styles.push(TextStyleDef { char_attrs: chars, ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    let new = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, new_type: made, ..CharStyle::default() };
+    let body = changes.follow(None, Some("Body"), &new).unwrap();
+    assert_eq!((body.language.as_deref(), body.char_align, body.new_type), (Some("fr"), CharAlign::IcfTop, made));
+    assert_eq!(changes.follow(Some("Body"), None, &body), Some(new.clone()));
+    assert_eq!(changes.clear(Some("Body"), None, &CharStyle { language: Some("tr".into()), ..body }), Some(new.clone()));
+    let mut set = new.clone();
+    set.choose_language(Some("de".into()));
+    set.choose_char_align(CharAlign::EmBoxCenter);
+    assert_eq!(set, CharStyle { new_type: NewTypeDefaults::default(), ..new });
+    assert_eq!(changes.follow(None, Some("Body"), &set), None);
+}
+
+/// New type is in the document's language where no style sets one: it takes a paragraph style's
+/// language, as type in the default language does, and goes back to the document's. A language set on
+/// the character, or given by the Normal character style, is another matter.
+#[test]
+fn type_in_the_documents_language_takes_a_paragraph_styles() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.setup.language = "German".into();
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(json!({"language": "fr"})), ..TextStyleDef::new("Body", Default::default()) });
+    let german = crate::setup::char_language("German").unwrap();
+    assert!(german.is_some());
+    let styles = TypeStyles::of(&d);
+    assert_eq!(styles.new_type().language.as_deref(), german);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let set = |l: Option<&str>| CharStyle { language: l.map(str::to_string), ..CharStyle::default() };
+    let french = Some(Some("fr".to_string()));
+    assert_eq!(changes.follow(None, Some("Body"), &set(german)).map(|st| st.language), french);
+    assert_eq!(changes.follow(None, Some("Body"), &set(None)).map(|st| st.language), french);
+    assert_eq!(changes.follow(None, Some("Body"), &set(Some("tr"))), None, "its own language stays");
+    assert_eq!(changes.follow(Some("Body"), None, &set(Some("fr"))).map(|st| st.language), Some(german.map(str::to_string)));
+    // The default language in the Normal character style leaves new type in the document's.
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"language": null}))));
+    let styles = TypeStyles::of(&d);
+    assert_eq!(styles.new_type().language.as_deref(), german);
+    assert_eq!(TypeChanges::new(styles.clone(), styles).follow(None, Some("Body"), &set(german)).map(|st| st.language), french);
+    d.char_styles.pop();
+    // With a language in the Normal character style, the document's is one set on the character.
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"language": "it"}))));
+    let styles = TypeStyles::of(&d);
+    assert_eq!(styles.new_type().language.as_deref(), Some("it"));
+    assert_eq!(TypeChanges::new(styles.clone(), styles).follow(None, Some("Body"), &set(german)), None);
+}
+
+/// A style that gives another font drops the old font's Variable Font settings, and a style's
+/// attributes that a file gives and no style sets are left out.
+#[test]
+fn a_paragraph_styles_font_drops_the_old_fonts_settings() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    let chars = json!({"font_family": "Other Family", "style_name": "Injected", "kerningBefore": 40.0});
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(chars), ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let plain = styles.base(None);
+    let cur = CharStyle { font_version: Some("1.0".into()), font_axes: [("wght".to_string(), 500.0)].into_iter().collect(), ..plain };
+    let st = TypeChanges::new(styles.clone(), styles).follow(None, Some("Body"), &cur).unwrap();
+    assert_eq!((st.font_family.as_str(), st.font_version, st.font_axes.len()), ("Other Family", None, 0));
+    assert_eq!((st.style_name, st.kerning_before), (None, cur.kerning_before));
+}
+
+/// The Variable Font settings of `[Normal Paragraph Style]` are for the font under it, also when
+/// `[Normal Character Style]` is the one that names it: a paragraph style that names the same font
+/// keeps them, and one that names another font does not.
+#[test]
+fn a_paragraph_style_that_repeats_the_normal_font_keeps_its_settings() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"font_family": "Lead", "font_style": "Bold"}))));
+    let styles = [
+        (NORMAL_PARA, json!({"fontAxes": {"wght": 500.0}})),
+        ("Same", json!({"font_family": "Lead", "font_style": "Bold"})),
+        ("Other", json!({"font_family": "Lead", "font_style": "Light"})),
+    ];
+    for (name, chars) in styles {
+        d.para_styles.push(TextStyleDef { char_attrs: attrs(chars), ..TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    let axes = |para| styles.base(Some(para)).font_axes.get("wght").copied();
+    assert_eq!(axes("Same"), Some(500.0));
+    assert_eq!(axes("Other"), None);
+}
+
+/// A character style that names the font of `[Normal Character Style]` has that font's settings
+/// except under a paragraph style in another font, so a change of paragraph style brings them back
+/// and drops them again though neither paragraph style sets any.
+#[test]
+fn a_change_of_paragraph_font_brings_back_the_normal_fonts_settings() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"font_family": "Lead", "fontAxes": {"wght": 300.0}}))));
+    d.char_styles.push(TextStyleDef::new("Word", attrs(json!({"font_family": "Lead"}))));
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(json!({"font_family": "Other"})), ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+    let mut word = styles.layered(Some("Body"), Some("Word"));
+    word.style_name = Some("Word".into());
+    assert_eq!((word.font_family.as_str(), word.font_axes.len()), ("Lead", 0));
+    let plain = changes.follow(Some("Body"), None, &word).unwrap();
+    assert_eq!((plain.font_family.as_str(), plain.font_axes.get("wght")), ("Lead", Some(&300.0)));
+    assert_eq!(changes.follow(None, Some("Body"), &plain).map(|st| st.font_axes.len()), Some(0));
+    // Settings set on the character stay.
+    let own = CharStyle { font_axes: [("wght".to_string(), 700.0)].into_iter().collect(), ..plain };
+    assert_eq!(changes.follow(None, Some("Body"), &own), None);
+}
+
+/// A paragraph style's version and Variable Font settings are for its own font: a character set in
+/// another font gets neither, and one that goes back to the font under the style gets that font's.
+#[test]
+fn a_paragraph_styles_font_settings_stay_with_its_font() {
+    use serde_json::json;
+    let axes = |v: f64| [("wght".to_string(), v)].into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"font_family": "Under", "fontAxes": {"wght": 300.0}}))));
+    let chars = json!({"font_family": "Lead", "fontAxes": {"wght": 500.0}, "font_version": "1.0", "size": 20.0});
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(chars), ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+    let word = CharStyle { font_family: "Word".into(), ..CharStyle::default() };
+    let st = changes.follow(None, Some("Body"), &word).unwrap();
+    assert_eq!((st.font_family.as_str(), st.font_version, st.font_axes.len(), st.size), ("Word", None, 0, 20.0));
+    // Set in the style's font by hand, a word keeps its own settings.
+    let same = CharStyle { font_family: "Lead".into(), ..CharStyle::default() };
+    let st = changes.follow(None, Some("Body"), &same).unwrap();
+    assert_eq!((st.font_family.as_str(), st.font_version, st.font_axes.len(), st.size), ("Lead", None, 0, 20.0));
+    let st = changes.clear(None, Some("Body"), &word).unwrap();
+    assert_eq!((st.font_family.as_str(), st.font_version.as_deref(), &st.font_axes), ("Lead", Some("1.0"), &axes(500.0)));
+    let back = changes.follow(Some("Body"), None, &styles.base(Some("Body"))).unwrap();
+    assert_eq!((back.font_family.as_str(), back.font_version, back.font_axes), ("Under", None, axes(300.0)));
+}
+
 /// A type path's own fill and stroke are saved only when set, read back as saved, and point type,
 /// which has no type path, shows none.
 #[test]
@@ -144,7 +396,7 @@ fn insert_aki_is_saved_only_when_set() {
     // A character style from a file is kept in range the same way.
     let mut d = crate::Document::new(100.0, 100.0);
     let attrs = serde_json::json!({"akiLeft": 5000, "akiRight": -1});
-    d.char_styles.push(TextStyleDef { name: "Spaced".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    d.char_styles.push(TextStyleDef::new("Spaced", attrs.as_object().cloned().unwrap_or_default()));
     d.keep_values_in_range();
     assert_eq!((d.char_styles[0].attrs["akiLeft"].as_f64(), d.char_styles[0].attrs["akiRight"].as_f64()), (Some(MAX_AKI), Some(0.0)));
 }
@@ -179,7 +431,7 @@ fn diacritic_positions_are_saved_only_when_set() {
     // A character style from a file is kept in range the same way.
     let mut d = crate::Document::new(100.0, 100.0);
     let attrs = serde_json::json!({"diacriticHorizontal": 5000, "diacriticVertical": -5000});
-    d.char_styles.push(TextStyleDef { name: "Moved".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    d.char_styles.push(TextStyleDef::new("Moved", attrs.as_object().cloned().unwrap_or_default()));
     d.keep_values_in_range();
     let kept = |key: &str| d.char_styles[0].attrs[key].as_f64();
     assert_eq!((kept("diacriticHorizontal"), kept("diacriticVertical")), (Some(MAX_DIACRITIC_POSITION), Some(-MAX_DIACRITIC_POSITION)));
@@ -207,7 +459,7 @@ fn tsume_is_saved_only_when_set_and_kept_in_range() {
     let mut d = crate::Document::new(100.0, 100.0);
     for tsume in [500, -1] {
         let attrs = serde_json::json!({ "tsume": tsume });
-        d.char_styles.push(TextStyleDef { name: format!("Tight {tsume}"), attrs: attrs.as_object().cloned().unwrap_or_default() });
+        d.char_styles.push(TextStyleDef::new(format!("Tight {tsume}"), attrs.as_object().cloned().unwrap_or_default()));
     }
     d.keep_values_in_range();
     assert_eq!((d.char_styles[0].attrs["tsume"].as_f64(), d.char_styles[1].attrs["tsume"].as_f64()), (Some(MAX_TSUME), Some(0.0)));
@@ -233,7 +485,7 @@ fn warichu_break_chars_are_saved_only_when_set_and_kept_in_range() {
     assert_eq!((damaged.warichu_chars_before, damaged.warichu_chars_after), (1, 10));
     let mut d = crate::Document::new(100.0, 100.0);
     let attrs = serde_json::json!({"warichuCharsBefore": 2.6, "warichuCharsAfter": 99, "warichuLines": 0});
-    d.char_styles.push(TextStyleDef { name: "Breaks".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    d.char_styles.push(TextStyleDef::new("Breaks", attrs.as_object().cloned().unwrap_or_default()));
     d.keep_values_in_range();
     let kept = |key: &str| d.char_styles[0].attrs[key].as_u64();
     assert_eq!((kept("warichuCharsBefore"), kept("warichuCharsAfter"), kept("warichuLines")), (Some(3), Some(10), Some(1)));
@@ -303,18 +555,23 @@ fn character_stroke_numbers_are_kept_in_range() {
     assert_eq!(CharStyle::check_whole_numbers(saved.as_object().unwrap()), Ok(()));
 }
 
-/// A character style saved with a null miter limit holds the largest one once its file opens, as
-/// its type does, so the style commands take it. A style's other nulls and limits stay.
+/// A style saved with a null miter limit, a paragraph style's character attributes included, holds
+/// the largest one once its file opens, as its type does, so the style commands take it. A style's
+/// other nulls and limits stay.
 #[test]
 fn a_character_styles_null_miter_limit_becomes_the_largest() {
     use serde_json::{Value, json};
     let mut d = crate::Document::new(100.0, 100.0);
     for attrs in [json!({"stroke_miter_limit": null, "leading": null}), json!({"stroke_miter_limit": 4.0}), json!({"size": 12.0})] {
-        d.char_styles.push(TextStyleDef { name: "Inked".into(), attrs: attrs.as_object().cloned().unwrap() });
+        let attrs = attrs.as_object().cloned().unwrap();
+        d.para_styles.push(TextStyleDef { char_attrs: attrs.clone(), ..TextStyleDef::new("Inked", Default::default()) });
+        d.char_styles.push(TextStyleDef::new("Inked", attrs));
     }
     d.keep_values_in_range();
-    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| s.attrs.get("stroke_miter_limit").and_then(Value::as_f64)).collect();
+    let limit = |attrs: &serde_json::Map<String, Value>| attrs.get("stroke_miter_limit").and_then(Value::as_f64);
+    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| limit(&s.attrs)).collect();
     assert_eq!(limits, [Some(500.0), Some(4.0), None]);
+    assert_eq!(d.para_styles.iter().map(|s| limit(&s.char_attrs)).collect::<Vec<_>>(), limits);
     assert_eq!(d.char_styles[0].attrs.get("leading"), Some(&Value::Null));
     assert_eq!(CharStyle::check_whole_numbers(&d.char_styles[0].attrs), Ok(()));
 }
@@ -580,6 +837,20 @@ fn list_levels_count_their_own_numbers_and_save_only_past_the_first() {
     saved["listLevelCounts"] = serde_json::json!((1..=20).collect::<Vec<u32>>());
     let opened = serde_json::from_value::<TextObject>(saved).unwrap();
     assert_eq!(opened.list_level_counts, (1..=8).collect::<Vec<u32>>(), "a file keeps only the counts of levels 2 to 9");
+}
+
+/// A frame saves which of its end paragraphs are in polytonic Greek only when one of them is, so the
+/// frames of a symbol's art, which are in no thread, keep their line breaks when a file opens.
+#[test]
+fn a_frame_saves_its_polytonic_ends_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "λέγοντες", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("polytonicEnds").is_none());
+    for (first, last, saved_as) in [(true, false, r#"{"first":true}"#), (false, true, r#"{"last":true}"#)] {
+        t.polytonic_ends = PolytonicEnds { first, last };
+        let saved = serde_json::to_value(&t).unwrap();
+        assert_eq!(saved["polytonicEnds"].to_string(), saved_as);
+        assert_eq!(serde_json::from_value::<TextObject>(saved).unwrap().polytonic_ends, t.polytonic_ends);
+    }
 }
 
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
@@ -1385,6 +1656,35 @@ fn an_unchanged_overlap_is_measured_once() {
     member.transform(Affine::translate((5.0, 0.0)), false);
     assert_wraps_by(&moved, Rect::new(15.0, 0.0, 20.0, 20.0), "moved");
     assert_eq!(measured() - start, 2);
+}
+
+/// The wrap work estimate counts the marked clipping path, not the clip's bottom member.
+#[test]
+fn marked_clip_wrap_estimate_matches_the_selected_outline() {
+    use std::sync::Arc;
+
+    use crate::{Appearance, Document, Node, NodeKind};
+    use craft_geom::shapes;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.default_layer();
+    let id = doc.alloc_id();
+    doc.insert(layer, usize::MAX, Node::new(id, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let mut artwork = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+    artwork.subpaths.extend(shapes::ellipse(Rect::new(10.0, 10.0, 80.0, 80.0)).subpaths);
+    let art = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
+    let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default_art());
+    mask.set_clipping_path(true);
+    let selected = wrap_outline(&mask);
+    let mut clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+    clip.extras_mut().wrap = Some(TextWrap::default());
+    assert_eq!(wrap_outline(&clip), selected);
+    doc.insert(layer, usize::MAX, clip).unwrap();
+    let anchors: usize = selected.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    // The clip is a group, so each subpath may also end a member.
+    let member_ends = selected.subpaths.len();
+    assert_eq!(wrap_work(&doc), anchors + member_ends + 1);
+    assert_eq!(wrap_copy_units(&doc), anchors + selected.subpaths.len() + member_ends + 1);
 }
 
 #[test]

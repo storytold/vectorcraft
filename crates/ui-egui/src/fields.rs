@@ -5,10 +5,11 @@ mod pastes;
 use craft::behavior::NumberCodec;
 use craft::ui::contract::{Bind, Entry};
 use craft::ui::patterns::blend_keys::{BlendKeyEntry, BlendShortcut, blend_entries as framework_blend_entries};
-use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, Units};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, Units};
 use craft::ui::text::NumberField;
 use egui::Ui;
 use vectorcraft_color::BlendMode;
+pub use vectorcraft_ui_dialogs::lengths::bare_points;
 
 /// Every blend mode with its Shift+Alt letter, in the order of the menu.
 fn blend_table() -> Vec<(BlendMode, BlendShortcut)> {
@@ -58,12 +59,6 @@ pub fn effect_blend_modes() -> Vec<(BlendKeyEntry<String>, Label)> {
 /// `mode`'s name in the interface language.
 fn mode_label(mode: BlendMode) -> Label {
     Label::from(crate::i18n::t(mode.label()))
-}
-
-/// `lengths` with `bare_points` (Numbers Without Units Are Points) applied: a bare number in a picas
-/// field counts as points.
-pub fn bare_points(lengths: LengthUnits, on: bool) -> LengthUnits {
-    if on && lengths.shown == UnitKind::Picas { lengths.bare_in(UnitKind::Points) } else { lengths }
 }
 
 /// The codec of a size field: a length field's reader at the document unit's decimals for the shown unit (`35.2778 mm`),

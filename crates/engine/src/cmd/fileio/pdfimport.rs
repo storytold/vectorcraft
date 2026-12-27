@@ -372,10 +372,11 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// left with the gap a PDF's artboards open with, and a layer named after the page. On its trim box,
 /// a page shows its bleed box round the artboard, and the document's bleed is the pages' bleed (the
 /// widest on each side); the artboards are then the gap apart plus the bleed on both sides. The document opens
-/// in CMYK when most of the pages read in CMYK, unless `o.color_mode` names a mode. Refused without a
-/// path, for any other file, with a password (a linked page is read again without one), with
-/// `textAs: outlines` (a linked page shows the file's own type) and for a file over
-/// [`document::MAX_FILE`] → the document and the notes of reading its pages.
+/// in CMYK when most of the pages read in CMYK; the caller puts it in the mode `o.color_mode` names
+/// ([`super::load::ReadFile::finish_read`]). Refused without a path, for any other file, with a
+/// password (a linked page is read again without one), with `textAs: outlines` (a linked page shows
+/// the file's own type) and for a file over [`document::MAX_FILE`] → the document and the notes of
+/// reading its pages.
 pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     const C: &str = "document.open";
     let file = super::file_name(name);
@@ -489,9 +490,6 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         doc.color_mode = ColorMode::Cmyk;
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
-    }
-    if let Some(mode) = o.color_mode.filter(|m| *m != doc.color_mode) {
-        super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, o.grays);
     }
     Ok((doc, warnings))
 }

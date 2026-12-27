@@ -7,6 +7,7 @@ use std::ops::RangeInclusive;
 
 use craft::behavior::{EditEvent, Mixed};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::pickers::Select;
@@ -19,6 +20,7 @@ use egui::{Rect, Stroke, pos2};
 use serde_json::{Map, Value};
 
 use super::effect_params::{EffectCx, FILM_GRAIN_FIELDS, GLASS, SHADES, choices, generic, glass_textures, texturizer_textures};
+use super::tool_options::set_reference;
 use super::transform_each::{self, ScaleLink};
 use super::{duotone, effect_adjust, form};
 
@@ -77,6 +79,11 @@ pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
             transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT)
         })
         .companions(["scaleH", "scaleV", "moveH", "moveV", "rotate"])
+        // The row's own key holds no value.
+        .on_set(|fields, key, value| match key {
+            TRANSFORM_ROW => Err(FieldRefusal::Unknown.message(key)),
+            _ => transform_each::set_group_number(fields, key, value),
+        })
         .full_width(),
         Param::section(lbl!("Options")),
         Param::new("objects", lbl!("Transform Objects"), ParamKind::bool(true)),
@@ -86,7 +93,7 @@ pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         Param::new("reflectX", lbl!("Reflect X"), ParamKind::bool(false)),
         Param::new("reflectY", lbl!("Reflect Y"), ParamKind::bool(false)),
         Param::new("random", lbl!("Random"), ParamKind::bool(false)),
-        Param::custom("__reference", lbl!("Reference Point"), |ui, fields, _| transform_each::reference_point(ui, fields)).companions(["reference"]),
+        Param::custom("reference", lbl!("Reference Point"), |ui, fields, _| transform_each::reference_point(ui, fields)).on_set(set_reference),
     ]
 }
 
@@ -372,9 +379,40 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         }
         row.output
     })
-    .companions(["centerX", "centerY"]);
+    .companions(["centerX", "centerY"])
+    // The row's own key holds no value.
+    .on_set(|fields, key, value| {
+        if key == BLUR_CENTER_ROW {
+            return Err(FieldRefusal::Unknown.message(key));
+        }
+        let share = value.as_f64().filter(|share| (0.0..=1.0).contains(share)).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+        fields.set(key, share);
+        Ok(())
+    });
     let rows = generic(cx, fields).into_iter().filter(|p| !matches!(p.key.as_str(), "centerX" | "centerY"));
     rows.chain([center]).collect()
+}
+
+/// Vector Bevel (Effect › Stylize › Vector Bevel…).
+pub(super) fn vector_bevel(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
+    let profiles: Vec<(String, Label)> =
+        vectorcraft_effects::vector_bevel::PROFILES.iter().map(|(id, label)| ((*id).to_owned(), data_label(label))).collect();
+    let directions = vec![("inside".to_owned(), lbl!("To Inside")), ("outside".to_owned(), lbl!("To Outside"))];
+    let joins = vec![("miter".to_owned(), lbl!("Miter")), ("round".to_owned(), lbl!("Round")), ("bevel".to_owned(), lbl!("Bevel"))];
+    vec![
+        Param::section(lbl!("Bevel")),
+        Param::new("profile", lbl!("Profile:"), ParamKind::choice(profiles, Some("flat".into()))),
+        Param::new("direction", lbl!("Direction:"), ParamKind::radio(directions, Some("inside".into()))).options_in_row(),
+        Param::new("join", lbl!("Corner Join:"), ParamKind::radio(joins, Some("miter".into()))).options_in_row(),
+        Param::number("size", lbl!("Size:"), 12.0, 1.0, 1).bounds(Some(0.1), Some(500.0)).length(cx.lengths),
+        Param::new("depth", lbl!("Depth:"), ParamKind::range(1.0, 100.0, 100.0, SliderScale::Linear)).unit(UnitKind::Percent).decimals(0),
+        Param::section(lbl!("Lighting")),
+        Param::new("lightAngle", lbl!("Angle:"), ParamKind::range(-180.0, 180.0, 135.0, SliderScale::Linear)).unit(UnitKind::Degrees).decimals(0),
+        Param::new("lightElevation", lbl!("Elevation:"), ParamKind::range(0.0, 90.0, 35.0, SliderScale::Linear)).unit(UnitKind::Degrees).decimals(0),
+        percent_range("contrast", lbl!("Contrast:"), 70.0),
+        percent_range("highlight", lbl!("Highlight:"), 55.0),
+        Param::new("steps", lbl!("Smoothness Steps:"), ParamKind::int(Some(1), Some(32), 8)),
+    ]
 }
 
 #[cfg(test)]
@@ -389,36 +427,7 @@ mod tests {
     use serde_json::{Value, json};
     use vectorcraft_doc::NodeId;
 
-    fn draw(app: &mut crate::VectorcraftApp, ui: &mut Ui) {
-        if let Some(dialogs) = app.dialogs() {
-            dialogs.with(|host| host.run(ui));
-        }
-        super::super::host::pump(app, ui.ctx());
-    }
-
-    /// The dialog of `effect` opened live over a new rectangle, with the rectangle's id.
-    fn open(effect: &str) -> (Panel, DialogId, NodeId) {
-        let mut app = crate::testing::windowed(crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let id = NodeId(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
-        let mut panel = Panel::new(app, draw);
-        panel.room(egui::vec2(900.0, 800.0));
-        panel.app().run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        panel.frame();
-        let dialog = panel.app().effect_dialogs.effect.as_ref().unwrap().id;
-        (panel, dialog, id)
-    }
-
-    /// The parameters of the live `effect` on the node `id`.
-    fn live(panel: &Panel, id: NodeId, effect: &str) -> Value {
-        let app = panel.app();
-        let node = app.session.active().unwrap().doc.node(id).unwrap().clone();
-        node.appearance.effects.iter().find(|e| e.id == effect).map(|e| e.params.clone()).unwrap_or(Value::Null)
-    }
-
-    fn still_open(panel: &Panel, dialog: DialogId) -> bool {
-        panel.app().effect_dialogs.effect.as_ref().is_some_and(|d| d.id == dialog)
-    }
+    include!("../tests/support/dialogs/effect_rows/tests.rs");
 
     #[test]
     fn texture_escape_restores_the_texture_the_keys_highlighted() {
@@ -596,79 +605,6 @@ mod tests {
         assert!(radius > 0.1 && radius < 1.0, "{radius}");
     }
 
-    /// A rectangle that has `effect` with `params` over its own, with its id and no dialog open.
-    fn saved(effect: &str, params: &Value) -> (Panel, NodeId) {
-        let (mut panel, dialog, id) = open(effect);
-        panel.click("OK");
-        panel.frame();
-        panel.frame();
-        assert!(!still_open(&panel, dialog), "{effect}");
-        {
-            let mut app = panel.app();
-            let state = app.session.doc_mut().unwrap();
-            let doc = std::sync::Arc::make_mut(&mut state.doc);
-            let stored = &mut doc.node_mut(id).unwrap().appearance.effects[0].params;
-            for (key, value) in params.as_object().unwrap() {
-                stored[key] = value.clone();
-            }
-        }
-        (panel, id)
-    }
-
-    /// The dialog that edits the first effect of the selection, an `effect`.
-    fn edit(panel: &mut Panel, effect: &str) -> DialogId {
-        panel.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
-        panel.frame();
-        panel.app().effect_dialogs.effect.as_ref().unwrap().id
-    }
-
-    /// Whether the dialog refuses `value` for its field `key`, as `ui.dialog.set` gives it.
-    fn refuses(panel: &Panel, dialog: DialogId, key: &str, value: f64) -> bool {
-        let app = panel.app();
-        let ctx = app.ui_ctx.clone().unwrap();
-        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, key, json!(value))).is_err()
-    }
-
-    /// Crystallize's Cell Size goes from 3 to 300 points: a size typed past an end becomes that end, which the live
-    /// preview draws and OK stores, and `ui.dialog.set` is refused.
-    #[test]
-    fn a_distance_typed_past_its_range_becomes_the_nearer_end() {
-        const CRYSTALLIZE: &str = "pixelate.crystallize";
-        let (mut panel, dialog, id) = open(CRYSTALLIZE);
-        for (text, end) in [("900", 300.0), ("1", 3.0)] {
-            panel.click_role("Cell Size", Role::SPIN_BUTTON);
-            panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text(text);
-            panel.key(Key::Tab, Modifiers::NONE);
-            assert_eq!(json_fields(&panel.app(), dialog)["cellSize"].as_f64(), Some(end), "{text} typed");
-            assert_eq!(live(&panel, id, CRYSTALLIZE)["cellSize"].as_f64(), Some(end), "{text} in the preview");
-        }
-        assert!(refuses(&panel, dialog, "cellSize", 301.0));
-        assert!(refuses(&panel, dialog, "cellSize", 2.0));
-        set(&panel.app(), dialog, "cellSize", json!(300.0));
-        panel.frame();
-        panel.click("OK");
-        panel.frame();
-        panel.frame();
-        assert!(!still_open(&panel, dialog));
-        assert_eq!(live(&panel, id, CRYSTALLIZE)["cellSize"].as_f64(), Some(300.0));
-    }
-
-    /// A tile that Scale Strokes & Effects took past its range can be set up to the size reached and no further. The
-    /// same number stored without that record leaves the documented range.
-    #[test]
-    fn a_scaled_tile_keeps_the_sizes_up_to_the_one_reached() {
-        const MOSAIC: &str = "texture.mosaicTiles";
-        let (mut panel, _) = saved(MOSAIC, &json!({"tileSize": 240.0, "_scaled": {"tileSize": 240.0}}));
-        let dialog = edit(&mut panel, MOSAIC);
-        assert!(!refuses(&panel, dialog, "tileSize", 200.0));
-        assert!(refuses(&panel, dialog, "tileSize", 241.0));
-        let (mut panel, _) = saved(MOSAIC, &json!({"tileSize": 240.0}));
-        let dialog = edit(&mut panel, MOSAIC);
-        assert!(refuses(&panel, dialog, "tileSize", 200.0));
-        assert!(!refuses(&panel, dialog, "tileSize", 100.0));
-    }
-
     /// An effect saved with a number past what its field takes keeps it when OK is clicked without an edit.
     #[test]
     fn dialogs_keep_a_stored_number_past_their_field() {
@@ -737,6 +673,19 @@ mod tests {
 
     fn center(fields: &Value) -> (Value, Value) {
         (fields["centerX"].clone(), fields["centerY"].clone())
+    }
+
+    #[test]
+    fn the_blur_center_takes_only_a_share_from_0_to_1() {
+        let (panel, dialog, _) = open(RADIAL_BLUR);
+        let original = center(&json_fields(&panel.app(), dialog));
+        for value in [json!(1.5), json!(-0.01), json!("0.5"), Value::Null] {
+            let r = crate::testing::control_reply(&mut panel.app(), "ui.dialog.set", json!({"field": "centerX", "value": value}));
+            assert_eq!(r["error"], format!("`centerX` can't take {value}"), "{r}");
+        }
+        assert_eq!(center(&json_fields(&panel.app(), dialog)), original);
+        set(&panel.app(), dialog, "centerX", json!(1.0));
+        assert_eq!(center(&json_fields(&panel.app(), dialog)).0.as_f64(), Some(1.0));
     }
 
     #[test]

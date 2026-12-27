@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -13,6 +14,7 @@ use vectorcraft_svg::ExportOptions;
 use super::encode::{ARTBOARD_PARAMS, ArtboardPick, Encoded};
 use super::{ARTBOARD, ARTBOARDS, FormatOption, RANGE};
 use crate::cmd::links::LinkBase;
+use crate::cmd::rasterfx::LostImages;
 
 /// The options `document.formats` lists for SVG (the defaults are [`ExportOptions::default`]'s).
 pub const OPTIONS: &[FormatOption] = &[
@@ -23,7 +25,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "useArtboards",
         ty: "boolean",
         default: "true",
-        description: "false: one SVG of the bounds of all art instead of artboards (several artboards write one file each; a named artboard's file holds only the art over it)",
+        description: "false: one SVG of the bounds of all art, its brush art and effects included, instead of artboards (several artboards write one file each; a named artboard's file holds only the art over it)",
     },
     FormatOption {
         name: "styling",
@@ -205,12 +207,49 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
     vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false)
 }
 
+/// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
+/// effects included ([`super::export_art_bounds`]), and with `hidden` the hidden art the file keeps,
+/// measured as if it were shown. The hidden members of compound shapes and Pathfinder effects do not
+/// count: the file holds the results, which are made without them. Type is measured in the
+/// document's own composite fonts, as the writer draws it. `None` when there is no such art.
+pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom::Rect> {
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let page = super::export_art_bounds(doc, "svg");
+    let is_hidden = |n: &Node| !n.visible;
+    if !hidden || !doc.any_node(is_hidden) {
+        return page;
+    }
+    let mut shown = doc.clone();
+    let mut clips = HashSet::new();
+    shown.edit_nodes_where(crate::cmd::pathops::cuts_members, |n| drop_hidden_members(n, &mut clips));
+    shown.edit_nodes_where(|n| is_hidden(n) && !clips.contains(&n.id), |n| n.visible = true);
+    craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"))
+}
+
+/// Takes the hidden members out of `n` and of the groups and sublayers in it. A clipping group or
+/// layer keeps a hidden clipping path, its first member, so that no other member clips in its place.
+/// The ids of those clipping paths go to `clips`: they stay hidden, as the operation leaves them out.
+fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
+    let mut clip_path = n.clips();
+    let Some(children) = n.children_mut() else { return };
+    children.retain(|c| {
+        let clips_others = std::mem::take(&mut clip_path);
+        if clips_others && !c.visible {
+            clips.insert(c.id);
+        }
+        clips_others || c.visible
+    });
+    for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })) {
+        drop_hidden_members(Arc::make_mut(c), clips);
+    }
+}
+
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
 pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>) -> Result<Encoded, String> {
     use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
 
-    let encode = || encode_flattening(doc, p, compressed, base, crate::cmd::rasterfx::flatten_pixel_effects_for);
+    let encode = || encode_flattening(doc, p, compressed, base, crate::cmd::rasterfx::flatten_pixel_effects_noting);
     if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
 }
 
@@ -219,7 +258,7 @@ fn encode_flattening(
     p: &Value,
     compressed: bool,
     base: LinkBase<'_>,
-    flatten: impl Fn(&Document, bool) -> Option<Document>,
+    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages),
 ) -> Result<Encoded, String> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (opts, boards, chosen) = plan(doc, p)?;
@@ -254,7 +293,12 @@ fn encode_flattening(
     // Render effects SVG cannot represent faithfully, including source-model Darkness shadows.
     let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
     let flatten = |source: &Document| {
-        if links { crate::cmd::rasterfx::flatten_svg_link_effects(source, filters) } else { (flatten(source, filters), None) }
+        if links {
+            crate::cmd::rasterfx::flatten_svg_link_effects(source, filters)
+        } else {
+            let (flat, lost) = flatten(source, filters);
+            (flat, None, lost)
+        }
     };
     // Preparation can report a fallback anywhere in the document. Keep its counts local
     // and check its warnings against the source art that the SVG writes.
@@ -265,7 +309,7 @@ fn encode_flattening(
             (prepared, outline, rasterize_band_warning(before))
         })
     };
-    let ((flat, previews), outline, band) = without_lobe_fallback(|| prepare(doc));
+    let ((flat, previews, lost), outline, band) = without_lobe_fallback(|| prepare(doc));
     let mut enc = Encoded { warnings, ..Encoded::default() };
     if outline {
         let regions = regions.as_deref().unwrap_or_default();
@@ -275,7 +319,7 @@ fn encode_flattening(
             written_outline
                 || (!regions.is_empty()
                     && padding_sources_report_outline(doc, regions, &opts, |source| {
-                        let ((prepared, _), fallback, _) = prepare(source);
+                        let ((prepared, ..), fallback, _) = prepare(source);
                         fallback
                             && super::export::art_over_any(prepared.as_ref().unwrap_or(source), regions)
                                 .layers
@@ -320,10 +364,18 @@ fn encode_flattening(
         }
     };
     let observer = links.then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
+    // SVG Tiny leaves out the raster effects that are not images by now, so its page has no room for them.
+    let unfiltered = (!filters && boards.contains(&None)).then(|| {
+        let mut d = doc.clone();
+        d.edit_nodes_where(|n| !crate::cmd::rasterfx::raster_fx(n).is_empty(), |n| crate::cmd::rasterfx::strip_raster(n, false));
+        d
+    });
+    let measured = unfiltered.as_ref().unwrap_or(doc);
     for artboard in boards {
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
-        let file = ExportOptions { artboard, artboard_title: chosen, ..opts.clone() };
+        let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
+        let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
         let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();
         for l in out.linked {
@@ -339,6 +391,8 @@ fn encode_flattening(
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
     }
+    // The writer finds only the finished pixels of the raster effects made into images.
+    lost.note_over(source, regions.as_deref(), hidden, opts.profile == vectorcraft_svg::Profile::Tiny12, &mut enc.warnings);
     checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
         previews.warn(&mut enc.warnings);
@@ -430,7 +484,7 @@ fn tiny_reports_fallbacks_in_rasterized_child_masks() {
                 &json!({"profile": "tiny12", "artboard": board}),
                 false,
                 LinkBase::default(),
-                crate::cmd::rasterfx::flatten_pixel_effects_for,
+                crate::cmd::rasterfx::flatten_pixel_effects_noting,
             )
             .unwrap()
         });
@@ -566,7 +620,7 @@ fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboar
             if d.node(id).is_some() {
                 note_lobe_fallback();
             }
-            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+            crate::cmd::rasterfx::flatten_pixel_effects_noting(d, filters)
         };
         with_trim_inner_lobes(true, || {
             for profile in ["svg11", "tiny12"] {
@@ -625,7 +679,7 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
             if far.last().is_some_and(|id| d.node(*id).is_some()) {
                 note_lobe_fallback();
             }
-            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+            crate::cmd::rasterfx::flatten_pixel_effects_noting(d, filters)
         };
         let p = json!({"artboard": 0});
         let out = with_trim_inner_lobes(true, || encode_flattening(&doc, &p, false, LinkBase::default(), flatten).unwrap());
@@ -759,7 +813,7 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
         if d.node(bad).is_some() {
             note_lobe_fallback();
         }
-        None
+        (None, LostImages::default())
     };
     with_trim_inner_lobes(true, || {
         for (p, expected) in [(json!({"artboard": 0}), false), (json!({"artboard": 1}), true), (json!({"artboards": [0, 1]}), true)] {
@@ -780,7 +834,7 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
             if d.symbols.iter().any(|s| s.name == "Heavy Arc") {
                 note_lobe_fallback();
             }
-            None
+            (None, LostImages::default())
         };
         for (board, included) in [(0, false), (1, true)] {
             let svg = encode_flattening(&doc, &json!({"artboard": board}), false, LinkBase::default(), flatten_symbol).unwrap();

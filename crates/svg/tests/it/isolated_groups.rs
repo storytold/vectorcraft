@@ -294,6 +294,113 @@ fn type_after_an_isolated_layer_leaves_its_sublayers() {
     assert!(drawn.rgba.chunks(4).all(|p| p[2] > 250), "no green where the type is");
 }
 
+/// A translucent, clipped or masked group around an instance, or a translucent instance, is marked
+/// when the symbol's art blends with the art below, and comes back drawing as it did.
+#[test]
+fn groups_around_an_instance_come_back_from_svg_as_they_were() {
+    let rect = |d: &mut Document, r: Rect, color: Color| {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    };
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for around in ["half-opaque group", "clip group", "masked group", "half-opaque instance"] {
+        for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
+            let mut d = Document::new(40.0, 40.0);
+            let yellow = rect(&mut d, page, Color::rgb8(255, 255, 0));
+            let mut cyan = rect(&mut d, page, Color::rgb8(0, 255, 255));
+            cyan.blend = blend;
+            let dot = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0), Color::BLACK);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(cyan), Arc::new(dot)]);
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            if around != "half-opaque instance" {
+                let clip = around == "clip group";
+                let mut outline = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 40.0), Color::BLACK);
+                outline.appearance = Default::default();
+                let children = clip.then_some(outline).into_iter().chain([n]).map(Arc::new).collect();
+                n = Node::new(d.alloc_id(), NodeKind::Group { children, clip });
+            }
+            n.isolate = isolate;
+            match around {
+                "clip group" => {}
+                "masked group" => {
+                    let white = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 40.0), Color::WHITE);
+                    n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+                }
+                _ => n.opacity = 0.5,
+            }
+            let layer = d.layers[0].id;
+            for n in [yellow, n] {
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let what = format!("{around}, {blend:?}, isolate {isolate}");
+            let svg = export(&d, &ExportOptions::default());
+            let blends = blend != BlendMode::Normal && !isolate;
+            assert_eq!(svg.contains("data-vc-blend-through"), blends, "{what}: {svg}");
+            let (canvas, back) = (render_artboard(&d), render_artboard(&import(&svg).unwrap()));
+            // Multiplied with the yellow, the cyan has no blue.
+            let blue = canvas.pixel(20, 20)[2];
+            assert_eq!(blue < 4, blends, "{what}: {blue}");
+            assert_similar(&back, &canvas, 4.0, 0.01);
+        }
+    }
+}
+
+/// A translucent instance in the art of an inline graphic is marked too. The stroke in that art scales
+/// with the type, so SVG export writes the art in place, without object ids.
+#[test]
+fn a_translucent_instance_in_an_inline_graphic_comes_back_from_svg_as_it_was() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    let filled = |d: &mut Document, r: Rect, color: Color| {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    };
+    for isolate in [false, true] {
+        let mut d = Document::new(60.0, 60.0);
+        let yellow = filled(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::rgb8(255, 255, 0));
+        let mut cyan = filled(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb8(0, 255, 255));
+        cyan.blend = BlendMode::Multiply;
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(cyan) });
+        let mut mark = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        (mark.opacity, mark.isolate) = (0.5, isolate);
+        let line = shapes::line(Point::new(2.0, 2.0), Point::new(8.0, 2.0));
+        let line = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(mark), Arc::new(line)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+        // The type shows the 10 pt high art 40 pt high, from (10, 10) to (50, 50).
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt::new("Holder"), style)];
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let layer = d.layers[0].id;
+        for n in [yellow, text] {
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        d.resolve_inline_art();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.contains("data-vc-blend-through"), !isolate, "isolate {isolate}: {svg}");
+        let (canvas, back) = (render_artboard(&d), render_artboard(&import(&svg).unwrap()));
+        // Half cyan over the yellow: multiplied with it, the cyan has no blue.
+        let [red, _, blue, _] = canvas.pixel(30, 30);
+        assert!((100..=160).contains(&red), "isolate {isolate}: {red}");
+        assert_eq!(blue < 4, !isolate, "isolate {isolate}: {blue}");
+        assert_similar(&back, &canvas, 4.0, 0.01);
+    }
+}
+
+/// SVG isolates a translucent `<use>`: the instance made of it isolates its art when that blends.
+#[test]
+fn a_translucent_use_of_a_symbol_comes_in_isolated() {
+    let symbol = |art: &str| format!(r#"<symbol id="open" overflow="visible">{art}<path d="M0 0h1v1z"/></symbol>"#);
+    let plain = r#"<rect width="40" height="40" fill="cyan"/>"#;
+    for (art, opacity, isolated) in [(CYAN, ".999", true), (CYAN, "1", false), (plain, ".999", false)] {
+        let body = format!(r##"{}<use xlink:href="#open" id="shown" opacity="{opacity}"/>"##, symbol(art));
+        let mut found = vec![];
+        import(&svg(&body)).unwrap().walk(|n| found.extend(matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(n.isolate)));
+        assert_eq!(found, [isolated], "{body}");
+        assert_eq!(mixes(&body), art == CYAN && !isolated, "{body}");
+    }
+}
+
 /// The mark works on the art of a symbol, which SVG writes once and shows with `<use>`: the instances
 /// come back as instances, their art blending as it did.
 #[test]

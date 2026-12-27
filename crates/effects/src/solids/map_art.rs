@@ -13,7 +13,7 @@
 //! has one surface, its swept side (in a group, the side of the member with the longest profile).
 //! A map whose number is past the object's surfaces draws nothing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -420,6 +420,19 @@ impl MeshMap {
     }
 }
 
+/// The document whose symbols Map Art places on the meshes of an export, and whether some of that art
+/// was left out past the drawing limits ([`MeshMaps::within`]).
+pub(crate) struct MapSource<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) left_out: Cell<bool>,
+}
+
+impl<'a> MapSource<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, left_out: Cell::new(false) }
+    }
+}
+
 /// The maps of one 3D effect as its meshes carry them.
 pub(crate) struct MeshMaps {
     maps: Arc<Vec<SurfaceMap>>,
@@ -472,6 +485,17 @@ impl MeshMaps {
             let place = m.placement(*bounds, center, false);
             pieces.iter().all(|piece| straight_pieces(&(place * piece.path.to_bezpath()), &mut points).is_some()) && points <= MAX_ELEMENTS
         })
+    }
+
+    /// The maps to put on the meshes: these when their art [`fits`](Self::fits) the surfaces that
+    /// `surface` gives. Past the limits `source` notes that art was left out, and the faces are meshes
+    /// without it (`None`); with Invisible Geometry, which hides the faces, no surface is a mesh.
+    pub(crate) fn within(self, source: &MapSource, surface: impl Fn(usize) -> Option<(SurfaceKind, Point)>) -> Option<Self> {
+        if self.fits(surface) {
+            return Some(self);
+        }
+        source.left_out.set(true);
+        self.bare.then(|| Self { maps: Arc::default(), art: vec![], bare: true })
     }
 
     /// The map on the surface at `index`, counted from 0 through the object's surfaces.

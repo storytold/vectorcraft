@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile, normalize_profile_start};
+use vectorcraft_doc::{Document, EmptyInstances, Node, NodeId, NodeKind, PuppetPin, SymbolBoxes, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
-use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
+use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, runs_round, smooth_closed_start, stroke_owner,
-    warp_from_rest, warp_node_with,
+    PinSet, arap, bounds_in_perspective, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
+    smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
@@ -148,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attach to Active Plane",
             [],
             None,
-            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane, keeping each one's proportions, its bounds' top-left corner and which way is up and right; an object already on that plane stays where it is",
+            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane, keeping each one's proportions, its bounds' top-left corner and which way is up and right; an object already on that plane stays where it is; fails when it would take part of an object, or a corner of the box of one that moves as a whole (an image, placed document, gradient mesh, envelope, repeat or Intertwine group), past the plane's horizon",
             has_doc,
             attach
         ),
@@ -158,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move in Perspective",
             [],
             None,
-            "{ids?|id?, from: [x,y], to: [x,y], plane?, copy?: bool (move copies, as Alt-dragging does), perpendicular?: bool (move along the plane's normal instead, as pressing 5 while dragging does), snap?: bool (default: View › Perspective Grid › Snap to Grid), constrain?: bool (default false; constrain each in-plane move to its plane's nearest axis or 45° diagonal)} slide objects within their own planes (unattached objects attach to `plane`/the active plane first); snapping pulls the nearer edge of the first plane's joint bounds toward a gridline within a quarter cell while preserving the constrained direction, and moves every object on that plane, at any depth, by the same plane offset; Transform Again repeats it",
+            "{ids?|id?, from: [x,y], to: [x,y], plane?, copy?: bool (move copies, as Alt-dragging does), perpendicular?: bool (move along the plane's normal instead, as pressing 5 while dragging does), snap?: bool (default: View › Perspective Grid › Snap to Grid), constrain?: bool (default false; constrain each in-plane move to its plane's nearest axis or 45° diagonal)} slide objects within their own planes (unattached objects attach to `plane`/the active plane first); snapping pulls the nearer edge of the first plane's joint bounds toward a gridline within a quarter cell while preserving the constrained direction, and moves every object on that plane, at any depth, by the same plane offset; fails past the plane's horizon as perspective.attach does; Transform Again repeats it",
             has_doc,
             persp_move
         ),
@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw in Perspective",
             [],
             None,
-            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane (snapping its corners to gridlines within a quarter cell)",
+            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane: with `at`, at its size in plane units from there; without it, keeping the top-left and bottom-right corners of its box in place, or the two ends of a shape.line or shape.arc (snapping them to gridlines within a quarter cell; corners that would snap to the same gridline keep their distance, and so do the ends of a line on its longer axis); a level or upright line starts where it was drawn (or on the gridlines it snaps to) and lies along the plane's axis, unless that would shrink it to a point or put it beyond the horizon; an arc with a rotation that snapping would flatten moves onto the gridlines whole",
             has_doc,
             persp_draw
         ),
@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform in Perspective",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?} transform objects within their own planes (Perspective Selection tool handles; unattached objects attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
+            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?, onePlane?: bool (transform only the objects on the plane of the first object in perspective with measurable bounds on its plane, or every target if none has measurable bounds; default: on without ids and id for a matrix that does more than move, otherwise off; a saved step without it transforms them all)} transform objects within their own planes (Perspective Selection tool handles; unattached objects that `onePlane` does not leave out attach to `plane`/the active plane first); fails past the plane's horizon as perspective.attach does; Transform Again repeats it → {ids}",
             has_doc,
             persp_transform
         ),
@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Plane",
             [],
             None,
-            "{plane?: left|right|ground (default: the active plane), offset?: pt (where along its normal; 0 is its place in the grid's definition) | by?: pt, objects?: none|move|copy (default none: the objects on the plane stay; move: they move with it, as Shift-dragging a plane widget does; copy: copies of them do, as Alt-dragging does)} → {plane, offset, ids}",
+            "{plane?: left|right|ground (default: the active plane), offset?: pt (where along its normal; 0 is its place in the grid's definition) | by?: pt, objects?: none|move|copy (default none: the objects on the plane stay; move: they move with it, as Shift-dragging a plane widget does; copy: copies of them do, as Alt-dragging does; fails when an object would go past the plane's horizon, as perspective.attach does)} → {plane, offset, ids}",
             has_doc,
             plane_move
         ),
@@ -823,14 +823,15 @@ fn samples_of(p: &Value, key: &str) -> Option<Vec<Sample>> {
 
 /// What a liquify stroke may reach: the paths it can edit, each with the box no dab outside
 /// changes it ([`reach_bounds`]), and the objects it leaves as they are (type, symbols, images,
-/// graphs, meshes, and envelopes, repeats and blends with their contents), each with its bounds
-/// and what it is. Hidden and locked objects, the art on a locked artboard, and guides are
-/// neither.
+/// graphs, meshes, and envelopes, repeats and blends with their contents), each with the box of
+/// its art ([`EmptyInstances::drawn_box`]) and what it is. Hidden and locked objects, the art on a
+/// locked artboard, guides, and instances of a symbol that is missing or draws nothing are neither.
 #[derive(Default)]
 struct Targets {
     paths: Vec<(NodeId, Rect)>,
     blocked: Vec<(NodeId, Rect, &'static str)>,
-    /// Every object listed (selected roots may hold each other).
+    /// Every object measured (selected roots may hold each other, or be parts of one object that
+    /// is left alone).
     seen: std::collections::HashSet<NodeId>,
 }
 
@@ -855,8 +856,9 @@ impl Targets {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
         let mut t = Self::default();
         let locks = d.locked_artboards();
+        let mut symbols = EmptyInstances::new(d, &[]);
         if roots.is_empty() {
-            d.layers.iter().for_each(|l| t.visit(l, &locks));
+            d.layers.iter().for_each(|l| t.visit(l, &locks, &mut symbols));
             return t;
         }
         let editable = |id| d.is_editable_with(&locks, id);
@@ -867,27 +869,27 @@ impl Targets {
             }
             // Inside a graph, an envelope, a repeat or a blend: that object is what is left alone.
             match chain.iter().filter_map(|a| d.node(*a)).find_map(|a| Some((a, not_liquified(a)?))) {
-                Some((a, what)) => t.block(a, what),
-                None => t.visit(n, &locks),
+                Some((a, what)) => t.block(a, what, &mut symbols),
+                None => t.visit(n, &locks, &mut symbols),
             }
         }
         t
     }
 
-    fn block(&mut self, n: &Node, what: &'static str) {
-        if let Some(b) = n.geometric_bounds()
-            && self.seen.insert(n.id)
+    fn block(&mut self, n: &Node, what: &'static str, symbols: &mut EmptyInstances) {
+        if self.seen.insert(n.id)
+            && let Some(b) = symbols.drawn_box(n)
         {
             self.blocked.push((n.id, b, what));
         }
     }
 
-    fn visit(&mut self, n: &Node, locks: &vectorcraft_doc::LockedArtboards) {
+    fn visit(&mut self, n: &Node, locks: &vectorcraft_doc::LockedArtboards, symbols: &mut EmptyInstances) {
         if !n.visible || n.locked {
             return;
         }
         if let Some(what) = not_liquified(n) {
-            return self.block(n, what);
+            return self.block(n, what, symbols);
         }
         match &n.kind {
             NodeKind::Path { guide: false, path, .. } => {
@@ -898,7 +900,7 @@ impl Targets {
                 }
             }
             // The objects of a layer on a locked artboard, members and all, are left out.
-            _ => n.children().into_iter().flatten().filter(|c| !(n.is_layer() && locks.holds(c))).for_each(|c| self.visit(c, locks)),
+            _ => n.children().into_iter().flatten().filter(|c| !(n.is_layer() && locks.holds(c))).for_each(|c| self.visit(c, locks, symbols)),
         }
     }
 }

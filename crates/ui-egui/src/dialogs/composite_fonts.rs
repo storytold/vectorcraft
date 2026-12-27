@@ -1176,6 +1176,8 @@ impl StackDialog for CompositeFontsDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(fonts, selected, units, set, custom, entry, entry_mode, picked_char, sample, font_keys, set_keys);
+
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         let rejected = |value: &Value| FieldRefusal::Rejects(value).message(field);
         let index = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| rejected(value));

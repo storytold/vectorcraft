@@ -33,7 +33,8 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{CellMarks, Segmented, Swatch};
 use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{FieldRefusal, StackDialog};
-use craft::ui::display::{Picture, Text};
+use craft::ui::display::{Picture, Shade, Text};
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
@@ -43,7 +44,7 @@ use craft::ui::primitives::{IconSpec, Revision};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::requests::EyedropperRequest;
 use craft::ui::text::NumberField;
-use craft::ui::value_drag::Slider;
+use craft::ui::value_drag::SliderScale;
 use egui::{Color32, ColorImage, Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization, CornerSource, Direction, PatternBrush, PatternFit, Scatter, Variation};
@@ -335,8 +336,9 @@ struct PenSize {
     mode: fn(&DialogFields) -> Variation,
 }
 
-/// The row of `size`: a slider, the second value (live only for a mode that follows the pen) and
-/// how the value varies.
+/// The row of `size`: a logarithmic slider and editable percentage field (always enabled, even in
+/// Fixed mode, so widths below 100% can be dialed in or typed directly), how the value varies, and
+/// the second value (live only for a mode that follows the pen).
 fn pen_size_row(size: PenSize) -> Param {
     let PenSize { key, max_key, mode_key, label, max_label, mode_label, range, mode } = size;
     Param::custom(key, label, move |ui, f, _| {
@@ -344,13 +346,23 @@ fn pen_size_row(size: PenSize) -> Param {
         let entries = variation_entries(&PEN_SIZE_MODES);
         Row::new()
             .show(ui, |ui, _| {
-                let slid = Slider::new(Bind::given(clamped(f, key, range)), range.0..=range.1).step(1.0).label(label).id_salt(key).show(ui);
-                if let Some(value) = slid.events.landed() {
+                let slid = SliderField::new(label, Bind::given(clamped(f, key, range)), range.0..=range.1)
+                    .layout(SliderFieldLayout::Inline)
+                    .scale(SliderScale::Log)
+                    .step(1.0)
+                    .typed_decimals(0)
+                    .unit_kind(UnitKind::Percent)
+                    .field_decimals(FieldDecimals::Fixed(0))
+                    .marks(&[100.0])
+                    .id_salt(key)
+                    .show(ui);
+                if let Some(value) = slid.edit.events.landed() {
                     // The slider quantizes new edits; Cancel restores the exact opening value.
                     f.set(key, *value);
                 }
-                number_cell(ui, f, max_key, max_label, range, UnitKind::Percent, mode.follows_pen());
                 id_select(ui, f, mode_key, mode_label, &entries, mode.id().to_string());
+                Text::new(tl!("Max:")).shade(if mode.follows_pen() { Shade::Normal } else { Shade::Muted }).show(ui);
+                number_cell(ui, f, max_key, max_label, range, UnitKind::Percent, mode.follows_pen());
             })
             .output
     })
@@ -477,7 +489,7 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
                 && let Some(pattern) = json_field(f, "__patterns").and_then(Value::as_array).and_then(|a| a.iter().find(|p| p["name"] == name))
                 && let Ok(pattern) = serde_json::from_value::<PatternDef>(pattern.clone())
             {
-                def[art] = serde_json::to_value(Node::new(NodeId(0), NodeKind::Group { children: pattern.art, clip: false })).unwrap_or_default();
+                def[art] = vectorcraft_brush::art_json(Node::new(NodeId(0), NodeKind::Group { children: pattern.art, clip: false }));
                 def[format!("{art}_frame")] = json!(pattern.tile);
                 def[format!("{art}_swatch")] = json!(name);
                 if art.ends_with("corner") {
@@ -748,13 +760,13 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
         .output
 }
 
-/// `art`, with the room its brushes and effects can paint in, scaled to fit a picture of `size` pixels, centered and
+/// `art`, with what its brushes and effects paint, scaled to fit a picture of `size` pixels, centered and
 /// transparent where nothing paints, drawn with the resources of `doc`. White when `art` has no size to fit, or lies too
 /// far out to place a region of its size.
 fn art_image(doc: &Document, art: &Node, size: [usize; 2]) -> ColorImage {
     let draw = || {
         let symbols = doc.symbol_boxes();
-        let painted = vectorcraft_render::painted_bounds_with(&symbols, art).filter(|b| b.is_finite());
+        let painted = vectorcraft_render::painted_extent_with(&symbols, art).filter(|b| b.is_finite());
         let b = painted.or_else(|| art.visual_bounds_with(&symbols)).or_else(|| art.geometric_bounds_with(&symbols))?;
         let [w, h] = size.map(|side| side as f64);
         let k = ((w - 8.0) / b.width().max(1e-6)).min((h - 8.0) / b.height().max(1e-6));

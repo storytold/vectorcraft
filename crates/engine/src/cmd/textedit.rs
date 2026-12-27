@@ -5,7 +5,10 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::text::{FileFonts, TypeStyles, text_hash};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, RubySpan, Selection, TextKind, TextObject, TextRun, TypeFragment,
+};
 use vectorcraft_text::{FontDb, FontFace, edit};
 
 use super::fonts::font_unavailable;
@@ -27,6 +30,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected), paras?: [{…}…] (the attributes of the paragraphs the inserted text is in, one each, as a saved document's text object has them; default: the paragraph the range starts in and the ones the insertion starts keep its attributes), ruby?: [{start, end, text, position?, align?, sizePercent?, overhang?}…] (the object's ruby after the edit; default: the ruby it has moves with the text)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
             has_doc,
             edit_range
+        ),
+        cmd!(
+            "text.paste",
+            "Paste Text",
+            [],
+            None,
+            "{id, start?: byte (default 0), end?: byte (default: the end of the text), clear?: [id…] (as text.editRange), swatchConflict?, profileMismatch? (as edit.paste)} put the characters the Type tool or a script copied last in place of bytes start..end of the plain text with their character and paragraph attributes and ruby, as one undo step, what the Type tool runs for characters copied from another document (or whose resources were taken out of this one since). A pasted paragraph that joins text of the paragraph it is pasted into takes that paragraph's attributes. The symbols of their inline graphics, patterns, swatches, character and paragraph styles, composite fonts and Kinsoku sets they use come in as edit.paste brings those of objects: one of the same name that differs comes in renamed, and by default a global or spot color whose name the document gives another color takes the document's. An error when the clipboard holds no characters copied from type → {id, caret, added, merged, renamed, warnings, profileMismatch? (as edit.paste)}",
+            has_doc,
+            paste_type
         ),
         cmd!(
             "text.startList",
@@ -87,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -231,6 +243,9 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
     // The first frame takes the whole story first, so the replace keeps the story's first style
     // and paragraph styles follow as for one type object.
     let t = text_mut(d, first).ok_or(EngineError::NoNode(first))?;
+    if let Some(fonts) = same_story_fonts(&frames, text) {
+        t.file_fonts = Some(fonts);
+    }
     t.runs = vectorcraft_text::thread::story(&refs);
     t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&refs, &[]));
     set_plain_text(d, first, text)?;
@@ -247,6 +262,24 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
         refresh_bounds(t);
     }
     Ok(last)
+}
+
+/// The fonts a file carries for the story of `frames`, for one frame to hold it whole, when `text` is
+/// the text the story has and every frame with text is drawn in the same ones.
+fn same_story_fonts(frames: &[TextObject], text: &str) -> Option<Box<FileFonts>> {
+    let mut filled = frames.iter().filter(|t| t.runs.iter().any(|r| !r.text.is_empty()));
+    let first = filled.next()?;
+    let fonts = first.file_fonts_in_use();
+    if fonts.is_empty() || !filled.all(|t| t.file_fonts_in_use() == fonts) {
+        return None;
+    }
+    let story: String = frames.iter().flat_map(|t| &t.runs).map(|r| r.text.as_str()).collect();
+    if story != text {
+        return None;
+    }
+    let mut kept = first.file_fonts.clone()?;
+    kept.text = text_hash([text]);
+    Some(kept)
 }
 
 /// The byte offset that `k` holds, read with [`index`].
@@ -319,36 +352,123 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let caret = s.edit("Typing", |d, _| {
-        for other in &clear {
-            let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
-            let len = edit::runs_len(&t.runs);
-            t.splice_paras(0, len, "");
-            edit::replace_range(&mut t.runs, 0, len, "");
-            t.ruby_after_replace(0, len, 0);
-            refresh_bounds(t);
-        }
+        clear_text(d, &clear)?;
+        let type_styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-        // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
-        // are plain-text bytes).
-        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
-        if let Some(paras) = paras {
-            let first = t.paragraphs_in(a, a).start;
-            let mut styles = t.paragraph_styles();
-            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
-                given.keep_spacing_in_range();
-                *own = given;
-            }
-            t.set_paragraph_styles(styles);
-        }
-        if let Some(ruby) = ruby {
-            t.ruby = ruby;
-            t.normalize_ruby();
-        }
+        let new = edit::Replacement { insert: &insert, runs: styled.as_deref(), paras, ruby };
+        let caret = edit::replace_styled(t, a, b, new, &type_styles);
         refresh_bounds(t);
         Ok(caret)
     })?;
     Ok(json!({"id": id.0, "caret": caret}))
+}
+
+/// Remove the whole text of each type object of `clear`.
+fn clear_text(d: &mut vectorcraft_doc::Document, clear: &[NodeId]) -> Result<()> {
+    for other in clear {
+        let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
+        let len = edit::runs_len(&t.runs);
+        t.splice_paras(0, len, "");
+        edit::replace_range(&mut t.runs, 0, len, "");
+        t.ruby_after_replace(0, len, 0);
+        refresh_bounds(t);
+    }
+    Ok(())
+}
+
+/// Whether a frame of the story `id` belongs to differs between the documents, once the story's text
+/// has flowed again. The cached measurements of the text are not compared.
+fn story_differs(before: &vectorcraft_doc::Document, after: &vectorcraft_doc::Document, id: NodeId) -> bool {
+    let stored = |d: &vectorcraft_doc::Document, f: NodeId| match d.node(f).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => {
+            let mut t = (**t).clone();
+            (t.cached_bounds, t.cached_ink) = (None, None);
+            t.cached_baselines.clear();
+            Some(t)
+        }
+        _ => None,
+    };
+    after.story_of(id).into_iter().any(|f| stored(before, f) != stored(after, f))
+}
+
+/// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
+/// with the resources they use. A paste that leaves the document as it is makes no undo step.
+fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.paste";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+    let mut t = text_ref(s, id)?;
+    let (a, b) = range_of(p, edit::runs_len(&t.runs), C)?;
+    let plain = t.plain_text();
+    let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
+    let clear = clear_param(s, p, id, C)?;
+    let choices = super::clipboard::resources::SwatchChoices::parse(C, p)?;
+    let profile = super::colormgmt::PasteProfile::param(p, C)?;
+    let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(C, "the clipboard holds no characters copied from type"))?;
+    let st = s.doc()?;
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
+    // The first paragraph starts in an earlier frame of the story, and the last one goes on in a
+    // later frame, unless `clear` takes the text of those frames out.
+    let (first_continues, continues) = {
+        let story = st.doc.story_of(id);
+        let text = |f: &NodeId| super::threads::text_of(&st.doc, *f);
+        let stays = |f: &&NodeId| !clear.contains(f);
+        let (earlier, later) = story.split_at(story.iter().position(|f| *f == id).unwrap_or(story.len()));
+        let later = later.get(1..).unwrap_or_default();
+        let first = if earlier.iter().all(|f| stays(&f)) {
+            t.first_para_continues
+        } else {
+            let texts: Vec<&TextObject> = earlier.iter().filter(stays).filter_map(text).chain([&t]).collect();
+            vectorcraft_text::thread::continued(&texts).last() == Some(&true)
+        };
+        (first, vectorcraft_text::thread::joins_later(later.iter().filter(stays).filter_map(text)))
+    };
+    t.first_para_continues = first_continues;
+    let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
+    let clip = s.clipboard.for_type(&copied, &joined);
+    // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
+    let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, same_doc);
+    let clip = converted.unwrap_or(clip);
+    let added = std::cell::Cell::new(false);
+    let (caret, imported) = s.edit_validated(
+        "Paste",
+        |d, _| {
+            let (mut f, imported) = clip.type_into(d, &choices, same_doc)?;
+            // Without one entry for each paragraph, the text takes the attributes where it goes.
+            if copied.paras.len() != joined.len() {
+                f.paras.clear();
+            }
+            // The type is measured in the document's composite fonts, those that came with it
+            // included, which are registered once the paste is done.
+            let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+            clear_text(d, &clear)?;
+            let type_styles = TypeStyles::of(d);
+            let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
+            t.first_para_continues = first_continues;
+            let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
+            let around = edit::ParagraphEdit::of(t, a, b);
+            let caret = edit::paste_range(t, a, b, &f, continues);
+            around.follow(t, caret, f.runs.is_empty(), &type_styles);
+            added.set(imported.added > 0);
+            refresh_bounds(t);
+            Ok((caret, imported))
+        },
+        |stage| {
+            if let crate::session::EditValidation::BeforeCommit { before, doc, commit, .. } = stage {
+                *commit = added.get() || std::iter::once(&id).chain(&clear).any(|f| story_differs(before, doc, *f));
+            }
+            Ok(())
+        },
+    )?;
+    let mut reply = json!({
+        "id": id.0,
+        "caret": caret,
+        "added": imported.added,
+        "merged": imported.merged,
+        "renamed": imported.renamed,
+        "warnings": imported.warnings,
+    });
+    super::edit::report_paste_profiles(&mut reply, report);
+    Ok(reply)
 }
 
 /// The `clear` param of `text.editRange`: other type objects whose text the edit removes, each
@@ -1077,7 +1197,7 @@ impl CharChange {
     /// [`Self::apply`].
     fn apply_cjk(&self, st: &mut CharStyle) {
         if let Some(v) = self.char_align {
-            st.char_align = v;
+            st.choose_char_align(v);
         }
         if let Some(v) = self.char_direction {
             st.char_direction = v;
@@ -1217,7 +1337,7 @@ impl CharChange {
             st.font_height_reference = v;
         }
         if let Some(v) = &self.language {
-            st.language.clone_from(v);
+            st.choose_language(v.clone());
         }
         if self.clear_glyph_alternate {
             st.glyph_alternate = None;
@@ -2080,6 +2200,33 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "start": a, "end": b}))
 }
 
+/// Takes the path `pid` out of the document and puts the type `n` made from it on top of the contents
+/// of `parent`. The Intertwine and Live Paint groups the path leaves are settled as `node.move`
+/// settles them. Refuses type that `parent` can't intertwine, and a path whose leaving would make an
+/// ordinary group named as a tracing one.
+fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: NodeId, n: Node) -> Result<()> {
+    const C: &str = "text.createInPath";
+    if let Some(what) = super::intertwine::refused_in(d, Some(parent), &n) {
+        return Err(bad(C, format!("{what} can't be intertwined")));
+    }
+    let from = d.parent_of(pid);
+    let is_tracing = |d: &Document| from.and_then(|f| d.node(f)).is_some_and(super::is_trace_group);
+    let was_tracing = is_tracing(d);
+    let live_paint = super::buildcmds::LivePaintMove::plan(d, &[pid], Some(parent), false)?;
+    let left = super::intertwine::groups_of(d, &[pid]);
+    let id = n.id;
+    d.keep_template_sources(&[pid], |d| {
+        d.remove(pid)?;
+        d.insert(Some(parent), usize::MAX, n)
+    })?;
+    if is_tracing(d) && !was_tracing {
+        return Err(bad(C, "Only Image Trace can make a tracing: rename the group the path is in first"));
+    }
+    super::intertwine::settle_members(d, &[], &left)?;
+    live_paint.finish(d, sel, &[id])?;
+    Ok(())
+}
+
 fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.createInPath";
     let pid = object_param(p, "path", C)?.ok_or_else(|| bad(C, "missing `path` (a path object id)"))?;
@@ -2092,6 +2239,17 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     let NodeKind::Path { path, .. } = &node.kind else { return Err(bad(C, "`path` must be a path object")) };
     if path.is_empty() {
         return Err(bad(C, "the path is empty"));
+    }
+    let parent = super::create::art_parent(s, p, C)?;
+    if parent.is_some() {
+        let d = &s.doc()?.doc;
+        if !d.is_editable(pid) {
+            return Err(bad(C, "the path is hidden or locked"));
+        }
+        // The clipping path stays in its clip group, as `node.move` keeps it there.
+        if d.position(pid).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
+            return Err(bad(C, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
+        }
     }
     if !on_path && !path.is_closed() && path.bounds().is_none_or(|b| b.width() < 1.0 || b.height() < 1.0) {
         return Err(bad(C, "area type needs a path that encloses an area"));
@@ -2121,6 +2279,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         paras: Vec::new(),
         first_para_continues: false,
         first_para_lead: None,
+        polytonic_ends: Default::default(),
         area: Default::default(),
         path_effect: Default::default(),
         path_align: Default::default(),
@@ -2131,13 +2290,16 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         anti_alias: Default::default(),
         system_layout: false,
         fractional_widths: true,
+        whole_width: 1.0,
         list_count: 0,
         file_fonts: None,
+        source_lines: None,
         list_level_counts: Vec::new(),
         type_path_paint: None,
         cached_bounds: None,
         cached_baselines: Vec::new(),
         cached_ink: None,
+        cached_fit: None,
     };
     // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
     if flip {
@@ -2157,14 +2319,19 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         refresh_bounds(&mut t);
     }
     let id = s.edit(if on_path { "Type on a Path" } else { "Area Type" }, |d, sel| {
-        let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
-        d.remove(pid)?;
         let id = d.alloc_id();
         let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
         n.appearance = Appearance::default().into();
         n.opacity = node.opacity;
         n.name = node.name.clone();
-        d.insert(par, idx, n)?;
+        match parent {
+            Some(parent) => type_out_of_path(d, sel, pid, parent, n)?,
+            None => {
+                let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
+                d.remove(pid)?;
+                d.insert(par, idx, n)?;
+            }
+        }
         sel.set([id]);
         Ok(id)
     })?;
@@ -2215,6 +2382,56 @@ pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
     let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
     Some((id, at("start"), at("end"), story))
+}
+
+/// An ordered character range, or None at a caret. During typing, the tool's byte offsets
+/// refer to text that may not be in the document yet. Otherwise, local ranges round down
+/// to character boundaries when both offsets are within the document text.
+pub(crate) fn selected_characters(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
+    let (id, a, b, story) = selection_scope(s)?;
+    if super::edit::typing_in_progress(s) {
+        return (a != b).then_some((id, a.min(b), a.max(b), story));
+    }
+    round_character_scope(s, (id, a, b, story))
+}
+
+fn round_character_scope(s: &Session, (id, a, b, story): (NodeId, usize, usize, bool)) -> Option<(NodeId, usize, usize, bool)> {
+    if a == b {
+        return None;
+    }
+    let (start, end) = (a.min(b), a.max(b));
+    // After Select All in threaded text the range stands for the whole text of every frame.
+    let doc = &s.active()?.doc;
+    let story = story && !super::threads::story_of(doc, id).is_empty();
+    let runs = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) if !story => &t.runs,
+        _ => return Some((id, start, end, story)),
+    };
+    let (mut offset, mut rounded_start, mut rounded_end) = (0, None, None);
+    for run in runs {
+        let next = offset + run.text.len();
+        if rounded_start.is_none() && start <= next {
+            rounded_start = Some(offset + edit::floor_char(&run.text, start - offset));
+        }
+        if end <= next {
+            rounded_end = Some(offset + edit::floor_char(&run.text, end - offset));
+            break;
+        }
+        offset = next;
+    }
+    let Some(rounded_end) = rounded_end else {
+        return Some((id, start, end, story));
+    };
+    let (start, end) = (rounded_start.unwrap_or(rounded_end), rounded_end);
+    (start < end).then_some((id, start, end, story))
+}
+
+/// The characters [`selected_characters`] reads, for an edit: the typing session ends first, as for
+/// [`editing_range`].
+pub(crate) fn editing_characters(s: &mut Session) -> Result<Option<(NodeId, usize, usize)>> {
+    let raw = selection_scope(s);
+    editing_range(s)?;
+    Ok(raw.and_then(|scope| round_character_scope(s, scope)).map(|(id, start, end, _)| (id, start, end)))
 }
 
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
@@ -2460,6 +2677,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             paras: Vec::new(),
             first_para_continues: false,
             first_para_lead: None,
+            polytonic_ends: Default::default(),
             area: Default::default(),
             path_effect: Default::default(),
             path_align: Default::default(),
@@ -2470,13 +2688,16 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             anti_alias: Default::default(),
             system_layout: t.system_layout,
             fractional_widths: t.fractional_widths,
+            whole_width: t.whole_width,
             list_count: 0,
             file_fonts: None,
+            source_lines: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
+            cached_fit: None,
         };
         for r in &mut h.runs {
             r.style.tracking = tr;
@@ -2532,9 +2753,14 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The newest step whose document lacks the text created it: when the document now is that one
     // plus the text (and its id), roll back to it without a trace. Intervening identity edits
-    // keep their history even when the palette's final values match the earlier snapshot.
+    // keep their history even when the palette's final values match the earlier snapshot. When a
+    // script run emptied the text, the discard joins the run's step, so Undo gives the text back.
     let st = s.doc_mut()?;
+    let first = st.undo_group.as_ref().and_then(|group| group.first.as_ref());
+    let run_step = st.history.undo.last().filter(|e| e.label == crate::script::STEP_LABEL);
+    let joins_run = first.zip(run_step).is_some_and(|(first, e)| std::sync::Arc::ptr_eq(&e.doc, first));
     if st.interaction.is_none()
+        && !joins_run
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
         && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())

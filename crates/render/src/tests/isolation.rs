@@ -107,6 +107,274 @@ fn a_group_blend_mode_applies_again_to_the_non_isolated_result() {
     assert_near(render(&d).pixel(50, 50), [o[0], o[1], o[2]], "screened multiply");
 }
 
+/// A new symbol of `d` named `name` with art `art`, and an instance of it in place.
+fn instance_of(d: &mut Document, name: &str, art: Node) -> Node {
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+}
+
+/// `n` with half of it hidden by a white opacity mask.
+fn half_masked(d: &mut Document, mut n: Node) -> Node {
+    let white = rect(d, Rect::new(0.0, 0.0, 50.0, 100.0), [1.0; 3]);
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+    n
+}
+
+fn assert_same_picture(got: &Rendered, want: &Rendered, what: &str) {
+    assert_eq!((got.pixels.len(), want.pixels.len()), (40_000, 40_000), "{what}: 100 × 100 pixels");
+    let worst = got.pixels.iter().zip(&want.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "{what}: differs by {worst}/255");
+}
+
+/// A group around an instance blends with the art below as the group around the symbol's art does.
+#[test]
+fn a_group_around_an_instance_blends_as_the_symbols_art_does() {
+    type Make = fn(&mut Document, Node) -> Node;
+    let around: [(&str, Make); 7] = [
+        ("half opaque", |d, n| group(d, vec![n], 0.5, Blend::Normal, false)),
+        ("screened", |d, n| group(d, vec![n], 0.6, Blend::Screen, false)),
+        ("isolated", |d, n| group(d, vec![n], 0.5, Blend::Normal, true)),
+        ("masked", |d, n| {
+            let g = group(d, vec![n], 1.0, Blend::Normal, false);
+            half_masked(d, g)
+        }),
+        ("clipped", |d, n| {
+            let clip = clip_path(d, Rect::new(30.0, 30.0, 70.0, 70.0));
+            let mut g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
+            g.opacity = 0.5;
+            g
+        }),
+        ("knockout", |d, n| {
+            let lower = rect(d, Rect::new(10.0, 10.0, 60.0, 60.0), [0.1, 0.9, 0.3]);
+            let mut g = group(d, vec![lower, n], 1.0, Blend::Normal, false);
+            g.knockout = Knockout::On;
+            g
+        }),
+        ("in another group", |d, n| {
+            let inner = group(d, vec![n], 1.0, Blend::Normal, false);
+            group(d, vec![inner], 0.5, Blend::Normal, false)
+        }),
+    ];
+    let shown: [(&str, Make); 3] = [
+        ("instance", |d, art| instance_of(d, "Mark", art)),
+        ("nested instance", |d, art| {
+            let inner = instance_of(d, "Mark", art);
+            let holder = group(d, vec![inner], 1.0, Blend::Normal, false);
+            instance_of(d, "Holder", holder)
+        }),
+        ("instance with an override", |d, mut art| {
+            let member = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            let blend = std::mem::replace(&mut member.blend, Blend::Normal);
+            let mut n = instance_of(d, "Mark", art);
+            n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], blend: Some(blend), ..Default::default() }];
+            n
+        }),
+    ];
+    for (what, wrap) in around {
+        let drawn = |show: Option<Make>, blend: Blend| {
+            render(&doc(|d| {
+                let mut member = multiply(d);
+                member.blend = blend;
+                let art = group(d, vec![member], 1.0, Blend::Normal, false);
+                let n = if let Some(show) = show { show(d, art) } else { art };
+                wrap(d, n)
+            }))
+        };
+        for blend in [Blend::Normal, Blend::Multiply] {
+            let art = drawn(None, blend);
+            for (how, show) in shown {
+                assert_same_picture(&drawn(Some(show), blend), &art, &format!("{what}, {how}, {blend:?}"));
+            }
+        }
+        // The blue channel of the square is full: Multiply lets the backdrop's 20% through.
+        let [plain, multiplied] = [Blend::Normal, Blend::Multiply].map(|blend| drawn(None, blend).pixel(40, 40)[2]);
+        assert_eq!(plain.abs_diff(multiplied) > 40, what != "isolated", "{what}: blue is {plain} plain and {multiplied} multiplied");
+    }
+}
+
+/// A half-opaque group in a symbol's art multiplies with the square below it in that art when the
+/// instance is an element of an isolated knockout group, as when the art itself is.
+#[test]
+fn groups_in_symbol_art_blend_with_the_art_below_them_in_a_knockout_group() {
+    const LOWER: [f32; 3] = [0.9, 0.5, 0.2];
+    let want = lerp(LOWER, blend_rgb(Blend::Multiply, LOWER, S), 0.5);
+    for how in ["art", "instance", "instance in a group", "nested instance"] {
+        let drawn = render(&doc(|d| {
+            let m = multiply(d);
+            let half = group(d, vec![m], 0.5, Blend::Normal, false);
+            let lower = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), LOWER);
+            let mut n = group(d, vec![lower, half], 1.0, Blend::Normal, false);
+            // One element of the knockout group, not two.
+            n.knockout = Knockout::Off;
+            if how != "art" {
+                n = instance_of(d, "Mark", n);
+            }
+            if how == "nested instance" {
+                n = instance_of(d, "Holder", n);
+            } else if how == "instance in a group" {
+                n = group(d, vec![n], 1.0, Blend::Normal, false);
+            }
+            let below = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), [1.0, 0.0, 0.0]);
+            let mut knockout = group(d, vec![below, n], 1.0, Blend::Normal, true);
+            knockout.knockout = Knockout::On;
+            knockout
+        }));
+        assert_near(drawn.pixel(40, 50), want, how);
+    }
+}
+
+/// Half-opaque and masked instances, with no group around them, blend with the art below through
+/// their own transparency. Isolate Blending on the instance ends that.
+#[test]
+fn a_transparent_instance_blends_as_its_symbols_art_does() {
+    let multiplied = blend_rgb(Blend::Multiply, B, S);
+    for isolate in [false, true] {
+        let inside = if isolate { S } else { multiplied };
+        let make = |masked: bool, grouped: bool| {
+            render(&doc(|d| {
+                let m = multiply(d);
+                let art = group(d, vec![m], 1.0, Blend::Normal, false);
+                let mut n = instance_of(d, "Mark", art);
+                n.isolate = isolate;
+                if grouped {
+                    return group(d, vec![n], 0.5, Blend::Normal, false);
+                }
+                if masked {
+                    return half_masked(d, n);
+                }
+                n.opacity = 0.5;
+                n
+            }))
+        };
+        assert_near(make(false, false).pixel(40, 50), lerp(B, inside, 0.5), &format!("half opaque, isolate {isolate}"));
+        assert_near(make(false, true).pixel(40, 50), lerp(B, inside, 0.5), &format!("in a half-opaque group, isolate {isolate}"));
+        let masked = make(true, false);
+        assert_near(masked.pixel(40, 50), inside, &format!("masked, isolate {isolate}"));
+        assert_near(masked.pixel(60, 50), B, &format!("hidden by the mask, isolate {isolate}"));
+    }
+}
+
+/// A renderer that drew a group around an instance draws it anew when the symbol's art, or the art
+/// of a symbol in that, takes another blend mode. The group itself is the same object throughout.
+#[test]
+fn a_group_around_an_instance_follows_its_symbols_blend_mode() {
+    for nested in [false, true] {
+        let mut d = doc(|d| {
+            let member = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+            let mut n = instance_of(d, "Mark", member);
+            if nested {
+                let holder = group(d, vec![n], 1.0, Blend::Normal, false);
+                n = instance_of(d, "Holder", holder);
+            }
+            let inner = group(d, vec![n], 1.0, Blend::Normal, false);
+            group(d, vec![inner], 0.5, Blend::Normal, false)
+        });
+        let mut r = Renderer::new();
+        for blend in [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Normal] {
+            Arc::make_mut(&mut d.symbols[0].art).blend = blend;
+            let drawn = render_with(&mut r, &d, &RenderOptions::default());
+            let what = format!("{blend:?}, nested {nested}");
+            assert_near(drawn.pixel(50, 50), lerp(B, blend_rgb(blend, B, S), 0.5), &what);
+        }
+    }
+}
+
+/// Symbols that hold each other draw to the end in a half-opaque group.
+#[test]
+fn a_group_around_symbols_that_hold_each_other_is_drawn() {
+    let d = doc(|d| {
+        let back = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "B".into(), xf: Affine::IDENTITY });
+        let m = multiply(d);
+        let art = group(d, vec![m, back], 1.0, Blend::Normal, false);
+        let a = instance_of(d, "A", art);
+        let holder = group(d, vec![a.clone()], 1.0, Blend::Normal, false);
+        instance_of(d, "B", holder);
+        group(d, vec![a], 0.5, Blend::Normal, false)
+    });
+    assert_eq!(d.symbols.len(), 2);
+    let drawn = render(&d).pixel(50, 50);
+    // Each time round, the square multiplies with the picture below it once more.
+    let once = to8(lerp(B, blend_rgb(Blend::Multiply, B, S), 0.5));
+    assert!(drawn[3] == 255 && rgb(drawn).iter().zip(once).filter(|(got, most)| **got <= most + 2).count() == 3, "{drawn:?}, at most {once:?}");
+}
+
+/// A symbol whose art holds an instance of that symbol draws without that instance, however it is
+/// held: by itself, with effects, in a group with effects or a clip group, as an opacity mask, or in a
+/// live object. The square beside it is drawn once.
+#[test]
+fn a_symbol_that_holds_itself_draws_without_the_inner_instance() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{Effect, RepeatSpec};
+    type Holder = fn(&mut Document, Node) -> Node;
+    fn effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
+        n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        n
+    }
+    let holders: [(&str, Holder); 9] = [
+        ("itself", |_, n| n),
+        ("blurred", |_, n| effect(n, "blur.gaussian", serde_json::json!({"radius": 2}))),
+        ("roughened", |_, n| effect(n, "distort.roughen", serde_json::json!({"size": 2}))),
+        ("roughened group", |d, n| effect(group(d, vec![n], 1.0, Blend::Normal, false), "distort.roughen", serde_json::json!({"size": 2}))),
+        ("mask", |d, n| {
+            let mut masked = rect(d, Rect::new(90.0, 90.0, 95.0, 95.0), S);
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(n, true)));
+            masked
+        }),
+        ("blend", |d, n| {
+            let far = rect(d, Rect::new(90.0, 90.0, 95.0, 95.0), S);
+            Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(far)], spec: Default::default() })
+        }),
+        ("repeat", |d, n| Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(n)], 3, Some(5.0))))),
+        ("envelope", |d, n| {
+            let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(n)],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            Node::new(d.alloc_id(), envelope)
+        }),
+        ("clip group", |d, n| {
+            let clip = clip_path(d, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut held = group(d, vec![clip, n], 1.0, Blend::Normal, false);
+            held.set_clips(true);
+            held
+        }),
+    ];
+    for (what, hold) in holders {
+        let d = doc(|d| {
+            let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::IDENTITY });
+            let held = hold(d, inner);
+            let square = multiply(d);
+            let art = group(d, vec![square, held], 1.0, Blend::Normal, false);
+            instance_of(d, "Self", art)
+        });
+        // In the square, beside the steps of the blend. A second square would multiply once more.
+        assert_near(render(&d).pixel(25, 75), blend_rgb(Blend::Multiply, B, S), what);
+    }
+}
+
+/// An instance with Crop Marks, alone or after another effect, draws its symbol's art inside the
+/// marks: the instance in the group that the effect makes is not one in the symbol's own art.
+#[test]
+fn an_instance_with_crop_marks_draws_its_art() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0}));
+    for effects in [vec![], vec![shadow]] {
+        let d = doc(|d| {
+            let art = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+            let mut n = instance_of(d, "Mark", art);
+            n.appearance.effects = effects.iter().cloned().chain([effect("cropMarks", serde_json::json!({}))]).collect();
+            assert!(effects::has_crop_marks(&n));
+            n
+        });
+        assert_near(render(&d).pixel(50, 50), S, &format!("{effects:?}"));
+    }
+}
+
 /// An open black path with a sharp corner at `x`, 50.5 pointing left, its stroke `width` wide with
 /// a miter that reaches 50 times half the drawn width past the corner.
 fn sharp_corner(d: &mut Document, x: f64, width: f64) -> Node {
@@ -936,6 +1204,36 @@ fn nested_isolated_blending_groups_stay_within_the_offscreen_budget() {
     });
     render_with(&mut r, &within, &RenderOptions::default());
     assert_eq!(r.stats.view_sized, 0, "a group within the budget");
+}
+
+/// Nested groups that fill a tile of a picture blend with the art below them as they do in the
+/// picture drawn whole.
+#[test]
+fn nested_groups_blend_alike_in_a_tile_and_in_the_whole_picture() {
+    let nested = |groups: usize| {
+        doc(|d| {
+            let art = multiply(d);
+            (0..groups).fold(art, |n, _| group(d, vec![n], 0.9, Blend::Normal, false))
+        })
+    };
+    let d = nested(3);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let whole = Renderer::new().render_region_with(&d, page, 1.0, &opts);
+    let tile = crate::renderer::PixelRect { x: 40, y: 40, width: 20, height: 20 };
+    let part = Renderer::new().render_region_part(&d, page, 1.0, &opts, tile, 20);
+    let (tiled, drawn) = (part.pixel(10, 10), whole.pixel(50, 50));
+    let furthest = tiled.iter().zip(drawn).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(furthest <= 1, "{tiled:?} in the tile, {drawn:?} in the whole picture");
+
+    // One group more than a tile keeps offscreen: a narrow tile at the picture's edge, which its
+    // groups cover with fewer pixels, draws the last one as the others do.
+    let deep = nested(17);
+    let narrow = crate::renderer::PixelRect { x: 60, y: 40, width: 4, height: 20 };
+    let mut r = Renderer::new();
+    let full = r.render_region_part(&deep, page, 1.0, &opts, tile, 20).pixel(10, 10);
+    let edge = r.render_region_part(&deep, page, 1.0, &opts, narrow, 20).pixel(2, 10);
+    assert_eq!(full, edge, "a full tile and a narrow one");
 }
 
 /// An isolated type frame composites its stroke blend within the text object before the backdrop.

@@ -1,9 +1,11 @@
 //! Retype panel (Window › Retype): the fonts whose glyphs match the selected outlined text, ranked
-//! by how many of its shapes each matches (`type.retypeFonts`), each with a sample
+//! by how many of its shapes each matches (`type.retypeScan`), each with a sample
 //! (<https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html>,
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/apply-retype-suggested-fonts-to-live-text.html>).
 //! Find Matching Fonts lists ten, after reading the installed fonts not loaded yet off the UI
-//! thread ([`crate::retype_runs`]), and Find more font matches at the end of the list five more. The
+//! thread ([`crate::retype_runs`]), and Find more font matches at the end of the list five more. It
+//! also opens the scan mode on the canvas ([`scan`]), which borders the words found and lists the
+//! fonts of the one picked; Exit ends it. The
 //! list stays after the selection changes, so choosing a font in it sets that font on the live text
 //! selected then, as the font menus do. The Script menu limits the next search to the fonts and
 //! characters of one script. The sample field sets the text the samples show, and the
@@ -34,6 +36,7 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 
+pub(crate) mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod similar;
 #[cfg(target_arch = "wasm32")]
@@ -65,7 +68,7 @@ pub enum Size {
 const SIZES: [(Size, &str, ThumbSize); 3] =
     [(Size::Small, "small", ThumbSize::Small), (Size::Medium, "medium", ThumbSize::Medium), (Size::Large, "large", ThumbSize::Large)];
 
-/// The script whose fonts and characters a search compares (`type.retypeFonts`' `script`), as the
+/// The script whose fonts and characters a search compares (`type.retypeScan`'s `script`), as the
 /// Script menu has it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Script {
@@ -145,6 +148,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         app.status(e);
     }
+    if scan::scanning(app) {
+        let hint = if scan::runs_on_canvas(app) {
+            tl!("Click a word with a border, or drag a marquee around other text.")
+        } else {
+            tl!("Switch to another tool, such as Selection, to pick a word.")
+        };
+        Text::new(hint).shade(Shade::Muted).show(ui);
+        if Button::new(tl!("Exit")).show(ui).clicked() {
+            run = Some(("retype.exitScan", json!({})));
+        }
+    }
     let typed = TextField::new(tl!("Type your text to preview"), Bind::given(Mixed::Same(app.ui.retype.text.clone())))
         .placeholder(tl!("Type your text to preview"))
         .keeps_on_escape()
@@ -154,7 +168,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
     if app.ui.retype.searched {
+        let before = app.ui.retype.favorites_only;
         ToggleButton::new(tl!("Show Favorites"), Bind::bound(&mut app.ui.retype.favorites_only)).show(ui);
+        if app.ui.retype.favorites_only != before {
+            scan::filter_chosen(app);
+        }
     }
     Divider::horizontal().show(ui);
     if similar::shown(app) {
@@ -309,18 +327,22 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new("retype.reset"), CommandState::new().enabled(app.ui.retype.searched));
 }
 
-/// The Retype panel's UI commands: `retype.find`, `retype.list`, `retype.setScript`,
-/// `retype.preview`, `retype.reset`, `retype.downloadFont` and `retype.stopDownload`.
+/// The Retype panel's UI commands: `retype.find`, `retype.list`, `retype.scan`, `retype.pick`,
+/// `retype.exitScan`, `retype.setScript`, `retype.preview`, `retype.reset`, `retype.downloadFont`
+/// and `retype.stopDownload`.
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
         "retype.find" => find(app, p),
         "retype.list" => Ok(list(app)),
         "retype.downloadFont" | "retype.stopDownload" => similar::command(app, id, p).map(|()| list(app)),
+        "retype.scan" | "retype.pick" | "retype.exitScan" => scan::command(app, id, p),
         "retype.setScript" => set_script(app, p),
         "retype.preview" => preview(app, p),
         "retype.reset" => {
             // A search Find Matching Fonts started does not fill the list again.
             crate::retype_runs::drop_panel_search(app);
+            scan::end(app);
+            scan::clear_exit_filter(app);
             let v = &mut app.ui.retype;
             (v.searched, v.fonts, v.rest, v.shapes, v.truncated) = (false, vec![], vec![], 0, false);
             similar::reset(app);
@@ -347,7 +369,8 @@ fn list(app: &VectorcraftApp) -> Value {
     })
 }
 
-/// `retype.find {more?, installed?}`: show the panel and list the first ten fonts matching the
+/// `retype.find {more?, installed?}`: show the panel, open the scan mode and list the first ten fonts matching the
+/// words with the largest border of the
 /// selected outlined text or placed-image lettering (with `installed` false, the loaded fonts only) in the Script menu's
 /// script, or with `more` add the next five the last search found, whatever is selected now → what `retype.list` returns. The
 /// list stays as it was when the search fails.
@@ -378,10 +401,10 @@ pub(crate) fn find_in_background(app: &mut VectorcraftApp, p: &Value) -> Result<
     // A bad more is an error here too, as `retype.find` has it.
     crate::menus::opt_bool(p, "more")?;
     let params = search_params(app, p);
-    crate::retype_runs::start(app, "type.retypeFonts", params, true)
+    crate::retype_runs::start(app, "type.retypeScan", params, true)
 }
 
-/// `type.retypeFonts`' params for a new search with `retype.find`'s params `p`, in the Script menu's
+/// `type.retypeScan`'s params for a new search with `retype.find`'s params `p`, in the Script menu's
 /// script.
 fn search_params(app: &VectorcraftApp, p: &Value) -> Value {
     let mut q = json!({ "count": MAX, "script": script_name(app.ui.retype.script) });
@@ -391,37 +414,30 @@ fn search_params(app: &VectorcraftApp, p: &Value) -> Value {
     q
 }
 
-/// Shows the panel and lists the first ten fonts `type.retypeFonts` with params `p` finds for the
-/// selected outlined text → what `retype.list` returns. The list stays as it was when the search
+/// Shows the panel, runs `type.retypeScan` with params `p` on the selected outlined text, lists the
+/// first ten fonts of the words with the largest border, or of the marquee `p` gives, and opens the
+/// scan mode ([`scan`]) → what `retype.list` returns. The list stays as it was when the search
 /// fails.
 pub(crate) fn search(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let r = app.session.execute("type.retypeFonts", p).map_err(|e| e.to_string())?;
+    let r = app.session.execute("type.retypeScan", p).map_err(|e| e.to_string())?;
     crate::panel_docking::reveal_panel(app, ID)?;
-    let mut fonts: Vec<Found> = r["fonts"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|f| {
-                    Some(Found {
-                        family: f["family"].as_str()?.to_string(),
-                        style: f["style"].as_str()?.to_string(),
-                        matched: f["matched"].as_u64()?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    scan::found(app, p, &r);
+    Ok(list(app))
+}
+
+/// The fonts of a reply that has them under `fonts`.
+fn found(r: &Value) -> Vec<Found> {
+    let font = |f: &Value| {
+        Some(Found { family: f["family"].as_str()?.to_string(), style: f["style"].as_str()?.to_string(), matched: f["matched"].as_u64()? })
+    };
+    r["fonts"].as_array().into_iter().flatten().filter_map(font).collect()
+}
+
+/// Lists the first ten of `fonts`, found by comparing `shapes` shapes, and keeps the others for Find more font matches.
+fn list_fonts(app: &mut VectorcraftApp, mut fonts: Vec<Found>, shapes: u64, truncated: bool) {
     let rest = fonts.split_off(fonts.len().min(FIRST));
     let v = &mut app.ui.retype;
-    (v.searched, v.fonts, v.rest, v.shapes) = (true, fonts, rest, r["shapes"].as_u64().unwrap_or(0));
-    v.truncated = r["truncated"].as_bool().unwrap_or(false);
-    // The letter shapes similar fonts are found by are Latin, so a search for Japanese offers none.
-    if p["script"] == script_name(Script::Japanese) {
-        similar::reset(app);
-    } else {
-        similar::look(app);
-    }
-    Ok(list(app))
+    (v.searched, v.fonts, v.rest, v.shapes, v.truncated) = (true, fonts, rest, shapes, truncated);
 }
 
 /// `retype.setScript {script}`: the script `retype.find` is limited to from now on (all, roman or

@@ -5,6 +5,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
 
 use super::*;
+use crate::solids::members;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();
@@ -803,6 +804,15 @@ fn lost_edges_are_found_at_any_size() {
     // The inner circle reaches 1.4e-6 pt past the outer one.
     let touching = two(circle(100.0, 100.0), circle(125.0 + 1.4e-6, 50.0));
     assert!(keeps_edges(&touching), "a sliver too thin for the area is not an edge");
+}
+
+/// The check for lost edges counts its boolean first, and takes a path as it is when no steps are
+/// left for it.
+#[test]
+fn the_check_for_lost_edges_stops_at_the_steps_left() {
+    let twice = PathData::new([square(100.0, 100.0, 10.0), square(100.0, 100.0, 10.0)].into_iter().flat_map(|p| p.subpaths).collect());
+    assert!(!keeps_edges(&twice));
+    assert!(vectorcraft_three_d::within_geometry_work(1, || keeps_edges(&twice)));
 }
 
 /// A subpath of one anchor draws nothing, so it does not stand in the way of the solid.

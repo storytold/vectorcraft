@@ -3,11 +3,14 @@ use std::rc::Rc;
 
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
+use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
 use crate::tests::panel_harness::Panel as Harness;
 use crate::tests::picks::{answer_dialog, open_dialogs, poll, scripted};
+
+include!("../../tests/support/panels/libraries/tests.rs");
 
 /// A point inside the panel's list below every item, in the harness's room (300 x 1600).
 const BELOW: Pos2 = pos2(150.0, 1400.0);
@@ -18,13 +21,6 @@ const SOURCE: &str = "Dragged";
 thread_local! {
     /// What the test's drag source carries: art off the canvas or a swatch from another panel.
     static CARRIED: RefCell<Option<PanelDrag>> = const { RefCell::new(None) };
-}
-
-/// An app with a 200 x 200 document.
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app
 }
 
 /// The panel under a one-row list whose row drags what [`CARRIED`] holds when the drag starts, through the drag
@@ -59,16 +55,6 @@ fn bottom(panel: &Harness, name: &str) -> Pos2 {
     pos2(r.center().x, r.bottom() - 2.0)
 }
 
-/// A 10-point-tall rectangle at `x`, added to the library as graphic `name` when there is one →
-/// its ids.
-fn art(app: &mut VectorcraftApp, x: f64, name: Option<&str>) -> Vec<vectorcraft_doc::NodeId> {
-    let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 10.0 + x, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    if let Some(name) = name {
-        app.run("library.add", json!({"kind": "graphic", "ids": [id], "name": name})).unwrap();
-    }
-    vec![vectorcraft_doc::NodeId(id)]
-}
-
 /// New art at `x`, as the canvas drags it.
 fn art_drag(app: &mut VectorcraftApp, x: f64) -> PanelDrag {
     let ids = art(app, x, None);
@@ -79,32 +65,6 @@ fn art_drag(app: &mut VectorcraftApp, x: f64) -> PanelDrag {
 fn graphics(app: &mut VectorcraftApp) -> Vec<String> {
     let got = app.run("library.get", json!({})).unwrap();
     got["graphics"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap().to_string()).collect()
-}
-
-/// The search field filters items by name, ignoring case; groups show after the ungrouped
-/// items, and a search nothing matches says so (#926).
-#[test]
-fn the_panel_searches_and_shows_groups() {
-    let mut app = app();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    for (name, color) in [("Ocean Blue", "#0044aa"), ("Sun Yellow", "#ffcc00")] {
-        app.run("library.add", json!({"kind": "fillColor", "color": color, "name": name})).unwrap();
-    }
-    let t = app.run("text.create", json!({"x": 10, "y": 80, "text": "Type"})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [t]})).unwrap();
-    app.run("library.add", json!({"kind": "charStyle", "name": "Headline"})).unwrap();
-    app.run("library.createGroup", json!({"name": "Warm", "items": [{"kind": "fillColor", "item": "Sun Yellow"}]})).unwrap();
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-    assert!(panel.shows("Headline") && panel.shows("Warm"));
-    assert!(panel.rect("Headline").top() < panel.rect("Warm").top(), "groups come after the ungrouped items");
-    // "BLUE" finds the blue swatch only: the style and the group without a match are hidden.
-    panel.type_into("Search", "BLUE");
-    assert!(panel.shows("Ocean Blue") && !panel.shows("Headline") && !panel.shows("Warm"));
-    panel.type_into("Search", "yellow");
-    assert!(panel.shows("Warm") && !panel.shows("Headline"));
-    panel.type_into("Search", "zzz");
-    assert!(panel.shows("No results"));
 }
 
 /// A library imported from `styles` (character style names) and `groups` ([(name, its styles)])
@@ -381,51 +341,6 @@ fn the_list_view_shows_hex_values_and_takes_drops_by_row() {
     assert!(!panel.shows("#0044aa"), "back to chips");
 }
 
-#[test]
-fn cmyk_library_items_show_ink_values_and_apply_the_stored_color() {
-    let mut app = app();
-    app.run("file.new", json!({"colorMode": "cmyk"})).unwrap();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    // Original synthetic swatch values from the stock replay. An unnamed drop is keyed by its values.
-    let paint = json!({"c": 18, "m": 72, "y": 27, "k": 11});
-    let added = app.run("library.add", json!({"kind": "fillColor", "color": paint})).unwrap();
-    let key = added["name"].as_str().unwrap();
-    app.run("library.add", json!({"kind": "fillColor", "name": "Print Pink", "color": {"c": 24, "m": 64, "y": 20, "k": 9}})).unwrap();
-    app.run("library.add", json!({"kind": "fillColor", "name": "Ocean Blue", "color": "#0044aa"})).unwrap();
-    let id = art(&mut app, 10.0, None)[0];
-    let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color();
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-
-    let ink_values = "C 18% M 72% Y 27% K 11%";
-    let tip = format!("{key}, {ink_values}");
-    assert!(panel.shows(&tip), "the tile's accessible name includes the stored ink values");
-    assert!(panel.painted(&tip).is_empty(), "the tooltip is absent before hovering");
-    panel.hover(&tip);
-    panel.advance(2.0);
-    panel.frame();
-    panel.frame();
-    assert!(!panel.painted(&tip).is_empty(), "the actual tooltip shows the CMYK components");
-    assert!(panel.shows("Print Pink, C 24% M 64% Y 20% K 9%"));
-    assert!(panel.shows("Ocean Blue"), "RGB tile keeps its name");
-
-    let cmyk = Color::cmyk(0.18, 0.72, 0.27, 0.11);
-    assert_ne!(fill(&panel), Some(cmyk));
-    panel.frame_with(vec![egui::Event::PointerGone]);
-    panel.frame();
-    panel.click(&tip);
-    assert_eq!(fill(&panel), Some(cmyk), "the tile still applies the exact stored CMYK color");
-    let library = panel.app().run("library.get", json!({})).unwrap();
-    assert_eq!(library["colors"][0]["name"], key, "the displayed values do not replace the item key");
-
-    panel.app().ui.libraries_list_view = true;
-    panel.frame();
-    assert!(!panel.painted(ink_values).is_empty(), "list paints the original ink values");
-    assert!(panel.description(key).is_some_and(|text| text.contains(ink_values)), "the list reads the ink values with the name");
-    assert!(panel.description("Print Pink").is_some_and(|text| text.contains("C 24% M 64% Y 20% K 9%")));
-    assert!(panel.description("Ocean Blue").is_some_and(|text| text.contains("#0044aa")));
-}
-
 /// Dragging in the panel and dropping on it: items move before or after another of their kind
 /// and into or out of groups, groups move by their headers, art and swatches are added where they
 /// are dropped, and a click on a gradient or pattern paints the selection.
@@ -530,13 +445,6 @@ fn an_unnamed_colors_row_rounds_its_values_as_its_name_does() {
         let beside = panel.description(&name).unwrap_or_default();
         assert!(beside.contains(values), "{name}'s row: {beside}");
     }
-}
-
-/// The open dialog opened last, and the value of its field `name`.
-fn last_dialog(app: &VectorcraftApp) -> (craft::ui::dialog::DialogId, Value) {
-    let open = open_dialogs(app);
-    let last = open.last().expect("a dialog is open");
-    (last.id, last.fields.as_ref().and_then(|f| f.get("name")).cloned().unwrap_or_default())
 }
 
 /// Enter a name through the real text field, then let the held OK run its library command.
@@ -674,144 +582,6 @@ fn a_character_styles_menu_applies_adds_renames_and_deletes() {
     assert_eq!(panel.app().session.active().unwrap().doc.char_styles.len(), 1, "the document's style stays");
 }
 
-/// A color theme shows under Color Themes in both views. Its menu and a double click add it to the
-/// document's swatches as a color group, a click does not, and without a document the menu's row is
-/// disabled. Rename… and Delete act on the library's theme.
-#[test]
-fn a_color_theme_is_added_to_the_swatches() {
-    let mut app = app();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    app.run("swatch.newGroup", json!({"name": "Duo", "colors": ["#112233", "#445566"]})).unwrap();
-    app.run("library.add", json!({"kind": "colorTheme", "colorGroup": "Duo"})).unwrap();
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-    let added = |panel: &Harness| {
-        let app = panel.app();
-        let groups = &app.session.active().unwrap().doc.swatch_groups;
-        groups.iter().filter(|g| g.name.starts_with("Duo")).map(|g| (g.name.clone(), g.swatches.len())).collect::<Vec<_>>()
-    };
-    // A tile is named with its colors.
-    let tile = "Duo, R=17 G=34 B=51, R=68 G=85 B=102";
-    assert!(panel.shows("Color Themes") && panel.shows(tile));
-    panel.click(tile);
-    assert!(added(&panel).is_empty(), "a click adds nothing");
-    // Away from the click's time, so the next click does not count as its second.
-    panel.advance(2.0);
-    panel.secondary_click(tile);
-    let undo = panel.app().session.active().unwrap().history.undo.len();
-    panel.click("Add to Swatches");
-    assert_eq!(added(&panel), [("Duo".to_string(), 2)]);
-    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
-    for list in [false, true] {
-        panel.app().ui.libraries_list_view = list;
-        panel.advance(2.0);
-        panel.frame();
-        let before = added(&panel).len();
-        panel.double_click(if list { "Duo" } else { tile });
-        assert_eq!(added(&panel).len(), before + 1, "a double click adds it, list view {list}");
-    }
-    panel.advance(2.0);
-    panel.secondary_click("Duo");
-    panel.click("Rename…");
-    let (id, name) = last_dialog(&panel.app());
-    assert_eq!(name, json!("Duo"));
-    answer_dialog(&mut panel.app(), id, &[("name", json!("Pair"))], true);
-    for _ in 0..2 {
-        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
-    }
-    assert!(panel.app().session.active().is_none());
-    panel.frame();
-    panel.secondary_click("Pair");
-    assert!(panel.shows("Add to Swatches") && !panel.enabled("Add to Swatches"), "no document to add to");
-    panel.click("Delete");
-    assert!(panel.app().session.libraries.all()[0].1.color_themes.is_empty());
-}
-
-/// Type "Sale" at 31 pt, added to the document → its id.
-fn sale(app: &mut VectorcraftApp) -> NodeId {
-    NodeId(app.run("text.create", json!({"x": 10, "y": 80, "text": "Sale", "size": 31})).unwrap()["id"].as_u64().unwrap())
-}
-
-/// The characters and the first character's size of each type object in the document.
-fn type_objects(panel: &Harness) -> Vec<(String, f64)> {
-    let app = panel.app();
-    let mut found = vec![];
-    app.session.active().unwrap().doc.walk(|n| {
-        if let NodeKind::Text(t) = &n.kind {
-            found.push((t.plain_text(), t.runs[0].style.size));
-        }
-    });
-    found
-}
-
-/// Add Content adds the selected type as text, shown under Text in both views. Its menu places a
-/// copy, or the text without its styles, or puts it into the type the Type tool edits, a row that is
-/// disabled otherwise. A double click places a copy and a click does not. Rename… and Delete act on
-/// the library's item.
-#[test]
-fn a_text_item_is_added_and_placed_from_the_panel() {
-    let mut app = app();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    let id = sale(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-    panel.click("Add Content");
-    panel.click_menu_item("Text");
-    assert!(panel.shows("Text") && panel.shows("Sale"));
-    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    panel.frame();
-
-    let styled = ("Sale".to_string(), 31.0);
-    let plain = ("Sale".to_string(), vectorcraft_doc::CharStyle::default().size);
-    assert_ne!(styled, plain);
-    panel.click("Sale");
-    assert!(type_objects(&panel).is_empty(), "a click places nothing");
-    panel.advance(2.0);
-    panel.secondary_click("Sale");
-    assert!(!panel.menu_item_enabled("Place Inline"), "no type is being edited");
-    panel.click_menu_item("Place Copy");
-    assert_eq!(type_objects(&panel), std::slice::from_ref(&styled));
-    panel.advance(2.0);
-    panel.secondary_click("Sale");
-    panel.click_menu_item("Place Without Styles");
-    assert_eq!(type_objects(&panel), [styled.clone(), plain]);
-    for list in [false, true] {
-        panel.app().ui.libraries_list_view = list;
-        panel.advance(2.0);
-        panel.frame();
-        let before = type_objects(&panel).len();
-        panel.double_click("Sale");
-        assert_eq!(type_objects(&panel).len(), before + 1, "a double click places a copy, list view {list}");
-    }
-
-    let into = panel.app().run("text.create", json!({"x": 10, "y": 50, "text": "Big "})).unwrap()["id"].as_u64().unwrap();
-    {
-        let mut app = panel.app();
-        app.run("select.set", json!({"ids": [into]})).unwrap();
-        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
-        app.session.set_tool_option("textSelection", &json!({"editing": into, "anchor": 4, "caret": 4}));
-    }
-    panel.advance(2.0);
-    panel.frame();
-    panel.secondary_click("Sale");
-    assert!(panel.menu_item_enabled("Place Inline"));
-    panel.click_menu_item("Place Inline");
-    assert!(type_objects(&panel).iter().any(|(text, _)| text == "Big Sale"), "{:?}", type_objects(&panel));
-
-    panel.advance(2.0);
-    panel.secondary_click("Sale");
-    panel.click_menu_item("Rename…");
-    let (dialog, name) = last_dialog(&panel.app());
-    assert_eq!(name, json!("Sale"));
-    answer_dialog(&mut panel.app(), dialog, &[("name", json!("Offer"))], true);
-    panel.frame();
-    panel.secondary_click("Offer");
-    panel.click_menu_item("Delete");
-    assert!(panel.app().session.libraries.all()[0].1.texts.is_empty());
-}
-
 /// One type object dragged off the canvas is added as text, and with Ctrl or Command held at the
 /// drop as a graphic; with other art it is part of a graphic. What is selected at the drop does not
 /// matter.
@@ -834,39 +604,6 @@ fn dragged_type_is_added_as_text_or_with_the_command_key_as_a_graphic() {
         let lib = panel.app().session.libraries.get("Brand").unwrap().clone();
         assert_eq!((lib.texts.len(), lib.graphics.len()), want, "with art {with_art}, {mods:?}");
     }
-}
-
-/// Rename… in the menu of a graphic, a gradient, a pattern and a paragraph style opens the name
-/// dialog with the item's name (a graphic's name, not its id), and OK renames that item alone.
-#[test]
-fn a_graphic_gradient_pattern_and_paragraph_style_rename_from_their_menu() {
-    let mut app = app();
-    let data = json!({
-        "name": "Brand",
-        "graphics": [{"id": "graphic-7", "name": "Logo", "width": 10.0, "height": 10.0, "data": ""}],
-        "patterns": [{"name": "Checks", "pattern": "Checks", "data": ""}],
-        "paraStyles": [{"name": "Body", "attrs": {}}],
-    });
-    app.run("library.import", json!({"data": data.to_string()})).unwrap();
-    let glow = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
-    app.run("swatch.new", json!({"name": "Glow", "gradient": glow})).unwrap();
-    app.run("library.add", json!({"kind": "fillGradient", "swatch": "Glow"})).unwrap();
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-    let mut names = ["Glow", "Checks", "Body", "Logo"];
-    for (i, new) in ["Dusk", "Tiles", "Text", "Mark"].into_iter().enumerate() {
-        let old = std::mem::replace(&mut names[i], new);
-        panel.secondary_click(old);
-        panel.click("Rename…");
-        let (id, name) = last_dialog(&panel.app());
-        assert_eq!(name, json!(old), "the dialog opens with the item's name");
-        answer_dialog(&mut panel.app(), id, &[("name", json!(new))], true);
-        panel.frame();
-        let app = panel.app();
-        let lib = app.session.libraries.get("Brand").unwrap();
-        assert_eq!(lib.items().map(|(.., name)| name).collect::<Vec<_>>(), names);
-    }
-    assert_eq!(panel.app().session.libraries.get("Brand").unwrap().graphics[0].id, "graphic-7");
 }
 
 fn the_panel_menu_creates_a_library_and_acts_on_the_current_one() {
@@ -975,34 +712,6 @@ fn a_shrunk_thumbnail_keeps_its_color_beside_clear_pixels() {
     for p in small.pixels() {
         // test-lint: allow all-unguarded a pixel always has three color channels
         assert!(p[3] > 0 && [200, 30, 30].iter().zip(p.0).all(|(&want, c)| m(c, p[3]).abs_diff(m(want, p[3])) <= 1), "{p:?}");
-    }
-}
-
-/// A library longer than the panel scrolls: the wheel over the items brings the last one into view, in the list view
-/// and in the thumbnail view, while the footer's New Group stays in view.
-#[test]
-fn a_long_library_scrolls_with_the_wheel() {
-    for list in [false, true] {
-        let mut app = app();
-        app.run("library.create", json!({"name": "Brand"})).unwrap();
-        for i in 0..400 {
-            app.run("library.add", json!({"kind": "fillColor", "color": format!("#{:06x}", i * 0x9731), "name": format!("Swatch {i}")})).unwrap();
-        }
-        app.ui.libraries_list_view = list;
-        let mut panel = Harness::new(app, show);
-        panel.room(egui::vec2(300.0, 400.0));
-        panel.frame();
-        panel.frame();
-        assert!(panel.in_view("Swatch 0"), "the first item shows (list view {list})");
-        assert!(!panel.in_view("Swatch 399"), "the last item starts out of view (list view {list})");
-        let at = panel.rect("Swatch 0").center();
-        for _ in 0..40 {
-            panel.scroll_at(at, -400.0);
-        }
-        panel.frame();
-        assert!(panel.in_view("Swatch 399"), "the wheel scrolls the last item into view (list view {list})");
-        assert!(!panel.in_view("Swatch 0"), "the first item scrolls out of view (list view {list})");
-        assert!(panel.in_view("New Group"), "the footer stays in view (list view {list})");
     }
 }
 
@@ -1270,6 +979,112 @@ fn gradient_chips_show_the_stored_geometry() {
     }
 }
 
+/// A graphic's document in front, changed, in an app whose background writes wait for the gate, and
+/// the files written.
+fn gated_logo() -> (VectorcraftApp, crate::tests::background::Gate, crate::tests::background::Files) {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let gate = crate::tests::background::Gate::default();
+    let (files, written) = (crate::tests::background::Files::default(), gate.clone());
+    let sink = files.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |path: &str, bytes: &[u8]| {
+        written.wait();
+        sink.lock().unwrap().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    crate::tests::background::threaded(&mut app);
+    app.session.prefs.background_save = true;
+    app.run(EDIT_GRAPHIC, json!({"item": "Logo"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    (app, gate, files)
+}
+
+/// The stored art of the first graphic of the library Brand.
+fn brand_data(app: &VectorcraftApp) -> String {
+    app.session.libraries.get("Brand").unwrap().graphics[0].data.clone()
+}
+
+/// A Save As to a given path writes in the background without a save flow. Save follows it and
+/// then writes the document's new file, not the library.
+#[test]
+fn save_follows_a_background_save_as_of_a_graphics_document() {
+    let (mut app, gate, files) = gated_logo();
+    let before = brand_data(&app);
+    assert_eq!(app.run("file.saveAs", json!({"path": "/docs/logo.vectorcraft"})).unwrap()["background"], true);
+    assert!(app.session.active().unwrap().path.is_none(), "the file is not written yet");
+    app.run("shape.rectangle", json!({"x": 80, "y": 0, "width": 9, "height": 9})).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap(), json!({"background": true, "queued": true}));
+    gate.open();
+    crate::background::wait_all(&mut app);
+    assert_eq!(crate::tests::background::written(&files), ["/docs/logo.vectorcraft"; 2]);
+    assert!(!app.session.active().unwrap().is_dirty());
+    assert_eq!(brand_data(&app), before, "the library keeps the graphic as it was");
+}
+
+/// Save waits for other work on the graphic's document, such as an export. The queued save of
+/// another document, which starts meanwhile and comes to the front to ask for its file, does not get
+/// that Save. Its document is in front afterwards, for the answer.
+#[test]
+fn save_goes_to_the_graphics_document_when_a_queued_save_asks_something() {
+    use crate::background::{Kind, Waits};
+    let (mut app, gate, files) = gated_logo();
+    let before = brand_data(&app);
+    let logo = app.session.active().unwrap().uid;
+    let held = gate.clone();
+    crate::background::run(
+        &mut app,
+        true,
+        "Exporting".into(),
+        Some(logo),
+        move |_| {
+            held.wait();
+            Ok(json!({}))
+        },
+        |_, r| r,
+    )
+    .unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    let started = std::rc::Rc::new(std::cell::Cell::new(None));
+    let front = started.clone();
+    crate::background::queue(&mut app, Waits::Document, Kind::Save, "Saving".into(), move |app| {
+        front.set(app.session.active().map(|st| st.uid));
+        Ok(json!({"pending": "fileDialog"}))
+    })
+    .unwrap();
+    let index = app.session.documents().iter().position(|st| st.uid == logo).unwrap();
+    app.session.set_active(index);
+    let waited = gate.open_on_wait();
+    let r = app.run("file.save", json!({})).unwrap();
+    assert!(waited.get(), "Save waits for the export: {r}");
+    assert_eq!(started.get(), Some(other), "the queued save ran with its document in front");
+    assert_eq!(r["kind"], "graphic", "{r}");
+    assert_ne!(brand_data(&app), before);
+    assert_eq!(app.session.active().map(|st| st.uid), Some(other), "the document that asks is in front");
+    let saved = app.session.documents().iter().find(|st| st.uid == logo).unwrap();
+    assert!(!saved.is_dirty() && crate::tests::background::written(&files).is_empty());
+}
+
+/// The fonts a graphic opens without are asked about, once: not when its document is only brought
+/// to the front.
+#[test]
+fn a_graphic_opened_without_its_fonts_asks_about_them() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Gone", "font": "Zz Missing Family"})).unwrap()["id"].clone();
+    app.run("library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"})).unwrap();
+    let edit = |app: &mut VectorcraftApp| apply(app, "brand", Act::Run(EDIT_GRAPHIC, json!({"item": "Logo"})));
+    edit(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.session.documents().len(), 2, "{}", app.ui.status);
+    assert_eq!(app.ui.pending_fonts, [uid]);
+    app.ui.pending_fonts.clear();
+    edit(&mut app);
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.ui.pending_fonts.is_empty());
+}
+
 #[test]
 fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
     use vectorcraft_engine::cmd::library::ItemRef;
@@ -1286,4 +1101,189 @@ fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
     assert_eq!(membership.group_of(ItemKind::CharStyle, "Accent"), Some(1));
     assert_eq!(membership.group_of(ItemKind::ParaStyle, "Accent"), None);
     assert_eq!(membership.group_of(ItemKind::Color, "Other"), None);
+}
+
+/// Copy To and Move To in an item's menu list the other libraries, and copy or move the item to
+/// the one picked. The status bar says so.
+#[test]
+fn an_items_menu_copies_or_moves_it_to_another_library() {
+    let (mut panel, client) = beside_client();
+    pick_from_menu(&mut panel, "B", "Copy To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["A", "B", "C", "D"], "the original stays");
+    assert_eq!(styles_in(&panel, &client), ["B"]);
+    assert_eq!(panel.app().ui.status, "Copied 1 item to Client & Co");
+    pick_from_menu(&mut panel, "D", "Move To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["A", "B", "C"]);
+    assert_eq!(group_names(&mut panel.app()), [("Warm".to_string(), vec![]), ("Cool".into(), vec![])]);
+    assert_eq!(styles_in(&panel, &client), ["B", "D"]);
+    assert_eq!(panel.app().ui.status, "Moved 1 item to Client & Co");
+}
+
+/// The menu of a selected item acts on every selected one, whichever group it is in; the menu of
+/// another item acts on that one.
+#[test]
+fn the_menu_of_a_selected_item_acts_on_the_selection() {
+    let (mut panel, client) = beside_client();
+    for name in ["C", "A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Copy To", "Client & Co");
+    assert_eq!(styles_in(&panel, &client), ["A", "C", "D"]);
+    assert_eq!(panel.app().ui.status, "Copied 3 items to Client & Co");
+    pick_from_menu(&mut panel, "D", "Move to Group", "Cool");
+    let grouped = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(group_names(&mut panel.app()), [("Warm".to_string(), vec![]), ("Cool".into(), grouped(&["A", "C", "D"]))]);
+    pick_from_menu(&mut panel, "C", "Move To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["B"]);
+    assert_eq!(styles_in(&panel, &client), ["A", "C", "D"], "the same styles are there already");
+
+    let (mut panel, _) = beside_client();
+    for name in ["A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    panel.secondary_click("B");
+    panel.click_menu_item("Delete");
+    assert_eq!(style_order(&mut panel.app()), ["A", "C", "D"], "`B` was not selected");
+    for name in ["A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    panel.secondary_click("D");
+    panel.click_menu_item("Delete");
+    assert_eq!(style_order(&mut panel.app()), ["C"], "`B`'s menu had selected it alone");
+}
+
+/// Dragging a selected item takes the selected ones of its list along, in their order: beside
+/// another item, and into a group.
+#[test]
+fn dragging_a_selected_item_moves_the_selected_ones() {
+    let mut panel = ordered();
+    for name in ["A", "B"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    let to = bottom(&panel, "C");
+    panel.drag_to("A", to, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(style_order(&mut panel.app()), ["C", "A", "B", "D"]);
+    panel.drag("B", "Cool", Modifiers::NONE);
+    panel.frame();
+    assert_eq!(group_names(&mut panel.app()), [("Warm".into(), vec!["D".to_string()]), ("Cool".into(), vec!["A".into(), "B".into()])]);
+}
+
+/// The panel over library Order's styles A to D, D in Warm and Cool empty, with a library "Client & Co"
+/// beside it → the panel and Client's id.
+fn beside_client() -> (Harness, String) {
+    let mut app = app();
+    let client = app.run("library.create", json!({"name": "Client & Co"})).unwrap()["id"].as_str().unwrap().to_string();
+    styled(&mut app, &["A", "B", "C", "D"], &[("Warm", &["D"]), ("Cool", &[])]);
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    (panel, client)
+}
+
+/// Two libraries of one name show the names of their files in the menus, and the row picked is the
+/// library the item goes to.
+#[test]
+fn libraries_of_one_name_are_told_apart_in_the_menus() {
+    let mut app = app();
+    let ids: Vec<String> =
+        (0..2).map(|_| app.run("library.create", json!({"name": "Client"})).unwrap()["id"].as_str().unwrap().to_string()).collect();
+    styled(&mut app, &["A"], &[]);
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Copy To", &format!("Client ({})", ids[1]));
+    assert_eq!((styles_in(&panel, &ids[0]), styles_in(&panel, &ids[1])), (vec![], vec!["A".to_string()]));
+}
+
+/// With one library there is nowhere to copy or move an item to: both rows are disabled.
+#[test]
+fn copy_to_and_move_to_need_another_library() {
+    let mut panel = ordered();
+    panel.secondary_click("A");
+    assert!(!panel.menu_item_enabled("Copy To") && !panel.menu_item_enabled("Move To"));
+    assert!(panel.menu_item_enabled("Move to Group"));
+}
+
+/// A Ctrl/Cmd or Shift click selects without using the item, also across the groups; a plain click
+/// uses the item and selects it alone.
+#[test]
+fn modified_clicks_select_items_without_using_them() {
+    let mut panel = ordered();
+    let t = panel.app().run("text.create", json!({"x": 10, "y": 80, "text": "Type"})).unwrap()["id"].clone();
+    panel.app().run("select.set", json!({"ids": [t]})).unwrap();
+    panel.frame();
+    let used = |panel: &Harness| panel.app().session.active().unwrap().doc.char_styles.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let selected = |panel: &Harness| ["A", "B", "C", "D"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    panel.click_with("A", Modifiers::COMMAND);
+    panel.click_with("C", Modifiers::SHIFT);
+    panel.click_with("D", Modifiers::COMMAND);
+    panel.frame();
+    assert_eq!(selected(&panel), ["A", "B", "C", "D"]);
+    panel.click_with("B", Modifiers::COMMAND);
+    panel.frame();
+    assert_eq!(selected(&panel), ["A", "C", "D"], "a second Ctrl/Cmd click takes an item out");
+    assert!(used(&panel).is_empty(), "none is used: {:?}", used(&panel));
+    panel.click("D");
+    panel.frame();
+    assert_eq!(selected(&panel), ["D"], "the picks in the other lists go too");
+    assert_eq!(used(&panel), ["D"]);
+}
+
+/// Shift with an arrow key extends the picks of a list and keeps those of the others.
+#[test]
+fn a_range_from_the_keyboard_keeps_the_other_picks() {
+    let mut panel = ordered();
+    panel.click_with("D", Modifiers::COMMAND);
+    panel.click_with("A", Modifiers::COMMAND);
+    panel.key(Key::ArrowDown, Modifiers::SHIFT);
+    panel.frame();
+    let selected: Vec<&str> = ["A", "B", "C", "D"].into_iter().filter(|name| panel.selected(name)).collect();
+    assert_eq!(selected, ["A", "B", "D"]);
+}
+
+/// A selected item that a search hides is no longer selected: the menu acts on what shows.
+#[test]
+fn hidden_items_are_not_acted_on() {
+    let (mut panel, client) = beside_client();
+    for name in ["A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    panel.type_into("Search", "a");
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Move To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["B", "C", "D"]);
+    assert_eq!(styles_in(&panel, &client), ["A"]);
+}
+
+/// `row` of the submenu `head` of `item`'s context menu picked.
+fn pick_from_menu(panel: &mut Harness, item: &str, head: &str, row: &str) {
+    panel.secondary_click(item);
+    panel.click_menu_item(head);
+    panel.frame();
+    panel.click_menu_item(row);
+    panel.frame();
+}
+
+/// The character styles of library `id`.
+fn styles_in(panel: &Harness, id: &str) -> Vec<String> {
+    panel.app().session.libraries.get(id).unwrap().char_styles.iter().map(|t| t.def.name.clone()).collect()
+}
+
+/// Another library shown starts with nothing selected, whatever the names of its items.
+#[test]
+fn a_selection_ends_with_its_library() {
+    let (mut panel, client) = beside_client();
+    panel.app().run("library.copyItems", json!({"items": [{"kind": "charStyle", "item": "A"}], "to": client})).unwrap();
+    panel.frame();
+    panel.click_with("A", Modifiers::COMMAND);
+    panel.frame();
+    assert!(panel.selected("A"));
+    panel.app().run("library.setCurrent", json!({"library": client})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("A") && !panel.selected("A"));
 }

@@ -45,7 +45,8 @@ pub(super) const PATTERN_REUSE: u32 = 16;
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB).
+/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
+/// are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
@@ -58,6 +59,27 @@ pub(super) const CLIPS_LEFT_OUT: &str =
 /// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
+
+/// Warning: type filled and stroked with text knockout off stayed type though the strokes of its glyphs
+/// overlap other glyphs ([`super::builder`]).
+pub(super) const STROKES_KNOCK_OUT: &str = "some see-through text that is filled and stroked has text knockout turned off: \
+     where only the stroke of a letter reaches another letter, the two do not show through each other as in the file";
+
+/// Warning: where glyphs in text with replacement text overlap, their see-through strokes are over the fills
+/// of all of them, and strokes on the same type object do not show through each other ([`super::builder`]).
+pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has see-through strokes: \
+     where its letters overlap, the strokes are over the fills of all of them, \
+     and strokes on the same type object do not show through each other";
+
+/// Warning: the objects of a see-through group over other art of its knockout group became elements of
+/// that group.
+pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
+     its objects hide each other where they overlap";
+
+/// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
+/// overlap.
+pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \
+     some that overlap hide each other where they are see-through";
 
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
@@ -295,18 +317,29 @@ pub const RESHAPED_TEXT_NOTE: &str =
 pub const CONFLICTING_GLYPHS_NOTE: &str =
     "text that uses a different glyph for a character than the rest of its font (such as an alternate letter) was kept as outlines";
 
+/// Warning: see-through, blended or masked type whose glyphs overlap and show through each other (text
+/// knockout off, or glyphs of two text objects, ISO 32000-1, 9.3.8) was kept as outlines: one type object
+/// draws its glyphs as one.
+pub const OVERLAPPING_GLYPHS_NOTE: &str = "text whose overlapping letters show through each other was kept as outlines";
+
+/// [`OVERLAPPING_GLYPHS_NOTE`] where the steps to tell whether the glyphs overlap ran out
+/// ([`super::overlap`]).
+pub(super) const UNTOLD_OVERLAPS_NOTE: &str = "text too complex to tell whether its overlapping letters show through each other was kept as outlines";
+
 /// The end of the warning that glyphs whose characters the file doesn't name were kept as
 /// outlines, after "text in" and the font's name.
 pub const UNNAMED_CHARACTERS_NOTE: &str = "whose characters the file doesn't name (U+FFFD) was kept as outlines";
 
 /// Is `note` one of the warnings that glyphs were kept as outlines ([`OUTLINED_TEXT_NOTE`],
 /// [`UNMATCHED_GLYPHS_NOTE`], [`RESHAPED_TEXT_NOTE`], [`CONFLICTING_GLYPHS_NOTE`],
-/// [`UNNAMED_CHARACTERS_NOTE`])?
+/// [`OVERLAPPING_GLYPHS_NOTE`], [`UNNAMED_CHARACTERS_NOTE`])?
 pub fn is_outlines_note(note: &str) -> bool {
     note == OUTLINED_TEXT_NOTE
         || note == UNMATCHED_GLYPHS_NOTE
         || note == RESHAPED_TEXT_NOTE
         || note == CONFLICTING_GLYPHS_NOTE
+        || note == OVERLAPPING_GLYPHS_NOTE
+        || note == UNTOLD_OVERLAPS_NOTE
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 
@@ -456,6 +489,28 @@ fn page_read_result<T>(result: Result<T, PdfError>) -> Result<T, PdfError> {
     })
 }
 
+/// The document a PDF is read into, with no artboards and layers yet.
+fn blank_document(opts: &ImportOptions) -> Document {
+    let mut doc = Document::new(1.0, 1.0);
+    doc.title = "Imported PDF".into();
+    doc.artboards.clear();
+    doc.layers.clear();
+    if !opts.default_swatches {
+        doc.swatches.clear();
+        doc.swatch_groups.clear();
+    }
+    doc
+}
+
+/// Makes `doc` a CMYK document, with the CMYK default swatches when `opts` has it take the defaults.
+fn make_cmyk(doc: &mut Document, opts: &ImportOptions) {
+    doc.color_mode = ColorMode::Cmyk;
+    if opts.default_swatches {
+        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
+        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    }
+}
+
 /// [`read_with_reader_options`] of `original`, the PDF `bytes` read with `reader`.
 fn read_opened(
     bytes: &[u8],
@@ -480,10 +535,7 @@ fn read_opened(
     let mut settings = interpreter_settings(sink.clone(), incomplete.clone());
     ocgs.set_interpreter_visibility(&mut settings, all_on);
 
-    let mut doc = Document::new(1.0, 1.0);
-    doc.title = "Imported PDF".into();
-    doc.artboards.clear();
-    doc.layers.clear();
+    let mut doc = blank_document(opts);
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
     b.strokes_in_range = opts.strokes_in_range;
@@ -493,6 +545,7 @@ fn read_opened(
     b.warnings = notes;
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
+    b.written_here = crate::file_info::written_here(original);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
     let cache = InterpreterCache::new();
     let mut x = 0.0;
@@ -550,7 +603,8 @@ fn read_opened(
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
         let placed = ai && !scan.shadings.is_empty();
-        let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
+        let drawn = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
+        let counted = (tied || placed) && drawn() == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {
             scan.inks.clear();
@@ -561,6 +615,7 @@ fn read_opened(
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
+        b.measure_type3(&mut scan, pdf.xref(), &settings);
         let mut ctx = Context::new(xf, view, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);
@@ -698,9 +753,7 @@ fn read_opened(
     }
     // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
     if b.colors.cmyk_document() {
-        doc.color_mode = ColorMode::Cmyk;
-        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
-        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+        make_cmyk(&mut doc, opts);
     }
     // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
     let icc_cmyk = b.colors.icc_cmyk;
@@ -762,11 +815,13 @@ fn read_opened(
 fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) {
     let layered = parts.iter().any(|(g, _)| g.is_some());
     let Some((None, art)) = parts.first_mut() else { return };
-    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline.
+    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline, and
+    // one that isolates its blending.
     let fill = art.first().is_some_and(|n| {
         layered
             && n.name.as_deref() != Some(STROKED_FILL)
             && n.blend == BlendMode::Normal
+            && !n.isolate
             && white_cover(n, page)
             && n.appearance.fill().is_some_and(|f| matches!(f.paint, Paint::Solid { swatch: None, .. }))
             && n.geometric_bounds().is_some_and(|b| contains(page.inflate(0.5, 0.5), b))
@@ -886,6 +941,54 @@ fn interpreter_settings(sink: Arc<Mutex<Vec<String>>>, incomplete: Arc<AtomicBoo
     }
 }
 
+/// Mask art that several objects use, by its address: as it was read, and moved. The first is kept so
+/// that no other art gets its address.
+type MovedMasks = HashMap<*const Node, (Arc<Node>, Arc<Node>)>;
+
+/// Moves `n` by `shift` with its masks, which imported objects are all linked to. Mask art that several
+/// objects use ([`Builder::fresh_mask`]) is moved once, and they still share it.
+fn shift_art(n: &mut Arc<Node>, shift: Affine, moved: &mut MovedMasks) {
+    let n = Arc::make_mut(n);
+    shift_masks(n, shift, moved);
+    n.transform(shift, false);
+    link_masks(n);
+}
+
+/// Moves the masks of `n` and of the objects in it by `shift`, and unlinks them, so that they stay there
+/// when `n` moves.
+fn shift_masks(n: &mut Node, shift: Affine, moved: &mut MovedMasks) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        if Arc::strong_count(&m.art) == 1 {
+            shift_art(&mut m.art, shift, moved);
+        } else {
+            let read = Arc::clone(&m.art);
+            m.art = match moved.get(&Arc::as_ptr(&read)) {
+                Some((_, art)) => Arc::clone(art),
+                None => {
+                    let mut art = Arc::clone(&read);
+                    shift_art(&mut art, shift, moved);
+                    moved.insert(Arc::as_ptr(&read), (read, Arc::clone(&art)));
+                    art
+                }
+            };
+        }
+        m.linked = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        shift_masks(Arc::make_mut(c), shift, moved);
+    }
+}
+
+/// Links the masks of `n` and of the objects in it again ([`shift_masks`]).
+fn link_masks(n: &mut Node) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        m.linked = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        link_masks(Arc::make_mut(c));
+    }
+}
+
 /// Moves a `.ai` page's art (`art`, its bounds) right until it clears the art before it (at
 /// `clear`), and its lines of type with it. Gives how far.
 fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, first_id: u64, clear: f64, art: Rect) -> f64 {
@@ -893,9 +996,10 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     let dx = Some((clear - art.x0).max(0.0)).filter(|dx| dx.is_finite()).unwrap_or(0.0);
     if dx > 0.0 {
         let shift = Affine::translate((dx, 0.0));
+        let mut moved = MovedMasks::new();
         for (_, v) in parts.iter_mut() {
             for n in v.iter_mut() {
-                Arc::make_mut(n).transform(shift, false);
+                shift_art(n, shift, &mut moved);
             }
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
@@ -948,6 +1052,45 @@ mod tests {
     thread_local! {
         // Raises the token before the visibility read returns its result to the importer.
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+    }
+
+    /// Mask art that several objects use is moved once with them, the art of a mask in it too, and is still
+    /// shared afterwards. A copy of its own moves as well.
+    #[test]
+    fn a_page_moves_mask_art_that_its_objects_share_once() {
+        use craft_geom::PathData;
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+        let square = |id: u64| {
+            let path = PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1));
+            Node::path(NodeId(id), path, Appearance::default())
+        };
+        let masked = |id: u64, art: &Arc<Node>| {
+            let mut n = square(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::clone(art), ..OpacityMask::new(square(0), true) }));
+            Arc::new(n)
+        };
+        let inner = Arc::new(square(1));
+        let shared = Arc::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]));
+        let own = Arc::new(square(5));
+        let page = vec![masked(6, &shared), Arc::new(Node::group(NodeId(7), vec![masked(8, &shared)])), masked(9, &own)];
+        drop(own);
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(10, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        let mut parts = [(None, page)];
+        assert_eq!(shift_ai_page(&mut parts, &mut b, 0, 30.0, Rect::new(0.0, 0.0, 10.0, 10.0)), 30.0);
+        let [(_, art)] = parts;
+        let mask = |n: &Arc<Node>| n.extras().mask.as_deref().cloned().unwrap();
+        let first = |n: &Arc<Node>| n.children().and_then(|c| c.first()).cloned().unwrap();
+        let (a, b, c) = (mask(&art[0]), mask(&first(&art[1])), mask(&art[2]));
+        assert!(Arc::ptr_eq(&a.art, &b.art), "one art for both objects");
+        let (x, y) = (mask(&a.art.children().unwrap()[0]), mask(&a.art.children().unwrap()[1]));
+        assert!(Arc::ptr_eq(&x.art, &y.art), "one art for both objects of the mask");
+        let to = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+        for (what, n) in [("object", &art[0]), ("mask", &a.art), ("mask in the mask", &x.art), ("mask of its own", &c.art)] {
+            assert_eq!(n.geometric_bounds(), to, "{what}");
+        }
+        assert!([a, b, c, x, y].iter().all(|m| m.linked));
+        assert_eq!(shared.geometric_bounds(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "the art read stays");
     }
 
     #[test]

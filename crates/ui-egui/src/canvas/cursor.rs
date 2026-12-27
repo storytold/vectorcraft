@@ -7,6 +7,10 @@ use crate::CacheKey;
 /// [`crate::CanvasCache::waits_for_still`] set renders a heavy document again.
 pub const STILL_SECS: f64 = 0.2;
 
+/// How long (seconds) a frame that leaves out a CMYK image, for want of memory for its inks, is
+/// shown before the canvas renders it again ([`crate::CanvasCache::no_inks`]).
+pub const INKS_RETRY_SECS: f64 = 2.0;
+
 /// How long (seconds) the view must stay still before the canvas hit-tests the art under the
 /// pointer again, for Object Highlighting and the tool's cursor. While the view pans, zooms or
 /// turns under a resting pointer, the document point under it changes every frame, and hit-testing

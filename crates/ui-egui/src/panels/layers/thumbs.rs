@@ -27,15 +27,23 @@ pub(crate) struct NodeThumb {
     pub node: NodeId,
 }
 
+/// The name of the store of document `uid`'s [`layer_thumbnails`].
+pub(crate) fn layer_store(uid: u64) -> (&'static str, u64) {
+    ("vc-layer-thumbs", uid)
+}
+
 /// The thumbnails of one document's Layers panel, one store for each document: node ids repeat across
 /// documents, and a key shared by two would show one document's picture for the other's row.
 pub(crate) fn layer_thumbnails(ctx: &egui::Context, uid: u64) -> Thumbnails<LayerThumb<RowId>> {
-    Thumbnails::in_context(ctx, ("vc-layer-thumbs", uid), ThumbnailOptions::new())
+    Thumbnails::in_context(ctx, layer_store(uid), ThumbnailOptions::new())
 }
+
+/// The name of the store of the [`link_thumbnails`].
+pub(crate) const LINK_THUMBS: &str = "vc-link-thumbs";
 
 /// The thumbnails of the Links panel's rows, for every document.
 pub(crate) fn link_thumbnails(ctx: &egui::Context) -> Thumbnails<NodeThumb> {
-    Thumbnails::in_context(ctx, "vc-link-thumbs", ThumbnailOptions::new())
+    Thumbnails::in_context(ctx, LINK_THUMBS, ThumbnailOptions::new())
 }
 
 /// Forget every thumbnail of document `uid`'s Layers panel, when it closes.
@@ -350,7 +358,7 @@ fn weigh(n: &Node, nodes: usize, anchors: usize, masks: bool, doc: Option<&Docum
             NodeKind::Mesh(m) => left.take(m.points.len().saturating_mul(MESH_POINT_ANCHORS)),
             NodeKind::Image(im) => left.take((im.width as usize).saturating_mul(im.height as usize) / IMAGE_PIXELS_PER_ANCHOR),
             NodeKind::PlacedDocument(p) => {
-                left.look_up(&p.key) && vectorcraft_doc::placed_document::read_cached(p).is_some_and(|e| inside(&e.art, &e.doc, left, depth))
+                left.look_up(&p.key) && vectorcraft_doc::placed_document::check_kept(p, |art, doc| inside(art, doc, left, depth))
             }
             _ => true,
         }

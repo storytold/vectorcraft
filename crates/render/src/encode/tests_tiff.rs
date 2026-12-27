@@ -2,9 +2,12 @@
 
 use craft_tiff::Tiff;
 use craft_tiff::tags;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::Appearance;
 
 use super::jpeg::ColorModel;
 use super::tiff::{self as t, ByteOrder, Compression, Image, Layout, Photometric, TiffOptions};
+use super::*;
 
 fn ifd0(file: &[u8]) -> craft_tiff::Ifd {
     Tiff::parse(file).expect("a TIFF").ifds.into_iter().next().expect("IFD0")
@@ -184,6 +187,87 @@ fn big_images_take_several_strips_in_either_order() {
             assert_eq!(pixels(&file).len(), (w * h) as usize, "{order:?} lzw {lzw}");
         }
     }
+}
+
+/// A 45 × 150 pt document with a black ellipse over most of it, off the pixel grid.
+fn tall_doc() -> Document {
+    let mut d = Document::new(45.0, 150.0);
+    let id = d.alloc_id();
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(4.3, 6.7, 38.1, 141.2));
+    let n = Node::path(id, ellipse, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// A grey TIFF drawn in tiles shows what the page drawn in one piece shows, also where tiles meet.
+#[test]
+fn a_tiled_gray_file_matches_the_page_drawn_whole() {
+    let d = tall_doc();
+    let region = d.artboards[0].rect;
+    for (lzw, order) in [(true, ByteOrder::Little), (false, ByteOrder::Big)] {
+        let tiff = TiffOptions { lzw, byte_order: order, embed_icc: true, color_model: ColorModel::Gray };
+        let o = RasterExportOptions { ppi: 144.0, tiff, ..Default::default() };
+        let ro = RenderOptions { supersample: false, ..o.render_options(RasterFormat::Tiff) };
+        let whole = Renderer::new().render_region_with(&d, region, o.scale(), &ro);
+        let whole = pixels(&t::encode(&whole, o.ppi, None, &o.tiff).unwrap());
+        let file = t::export_gray_tiles(&mut Renderer::new(), &d, region, &o, 40).unwrap();
+        let ifd = ifd0(&file);
+        assert_eq!((ifd.u32(tags::IMAGE_WIDTH), ifd.u32(tags::IMAGE_LENGTH)), (Some(90), Some(300)));
+        assert_eq!(ifd.u16(tags::SAMPLES_PER_PIXEL), Some(1));
+        assert_eq!(&ifd.bytes(tags::ICC_PROFILE).unwrap()[16..20], b"GRAY");
+        // 90 bytes a row: 91 rows a strip.
+        assert_eq!(ifd.u32(tags::ROWS_PER_STRIP), Some(91));
+        assert_eq!(tag_u32_vec(&ifd, tags::STRIP_OFFSETS).unwrap().len(), 4);
+        let tiled = pixels(&file);
+        assert_eq!(tiled.len(), whole.len());
+        assert!(whole.contains(&0) && whole.contains(&255), "the page has black and white pixels");
+        let off = tiled.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(3), "a pixel is {off:?} levels off");
+    }
+}
+
+#[test]
+fn a_canceled_tiled_file_is_an_error() {
+    let d = tall_doc();
+    let tiff = opts(ColorModel::Gray);
+    let o = RasterExportOptions { tiff, ..Default::default() };
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    let export = || vectorcraft_doc::cancel::scope(&token, None, || t::export_gray(&mut Renderer::new(), &d, d.artboards[0].rect, &o));
+    assert!(export().is_ok());
+    token.cancel();
+    assert_eq!(export(), Err("cancelled".to_string()));
+}
+
+/// The rows of a file written as they come fill whole strips and are all there, and pixels stored
+/// as they are are refused before any is drawn when they pass the 4 GiB of a TIFF.
+#[test]
+fn a_file_written_in_rows_refuses_what_it_cannot_store() {
+    let layout = |compression| Layout { byte_order: ByteOrder::Little, compression, ppi: 72.0, icc: None, xmp: None };
+    let writer = |w, h, compression| t::GrayWriter::new(w, h, layout(compression));
+    // 4,096 bytes a row: two rows a strip.
+    let mut file = writer(4096, 5, Compression::Lzw).unwrap();
+    assert_eq!(file.rows_per_strip(), 2);
+    assert!(file.add(&[0; 100]).is_err(), "part of a row");
+    assert!(file.add(&[0; 4096]).is_err(), "part of a strip");
+    assert!(file.add(&[0; 6 * 4096]).is_err(), "more rows than the image has");
+    file.add(&[10; 4 * 4096]).unwrap();
+    file.add(&[20; 4096]).unwrap();
+    let px = pixels(&file.finish().unwrap());
+    assert_eq!((px.len(), px[4 * 4096 - 1], px[4 * 4096]), (5 * 4096, 10, 20));
+
+    let mut short = writer(4096, 5, Compression::Lzw).unwrap();
+    short.add(&[0; 2 * 4096]).unwrap();
+    assert!(short.finish().is_err(), "three rows are missing");
+
+    assert!(writer(0, 5, Compression::Lzw).is_err());
+    let e = writer(65_536, 65_536, Compression::None).err().expect("refused");
+    assert!(e.contains("too large for TIFF"), "{e}");
+    assert!(writer(65_536, 65_536, Compression::Lzw).is_ok(), "the compressed size is known once it is written");
+    // The pixels alone fit in 4 GiB; with the list of the strips they don't. Known before drawing.
+    let check = |lzw| t::check_gray_size(65_535, 65_536, &TiffOptions { lzw, ..opts(ColorModel::Gray) });
+    assert!(check(false).unwrap_err().contains("too large for TIFF"));
+    assert_eq!(check(true), Ok(()));
 }
 
 #[test]

@@ -15,7 +15,7 @@ use krilla::image::Image;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, LinearGradient, RadialGradient, SpreadMethod, Stop, Stroke, StrokeDash, SweepGradient};
-use krilla::text::{Glyph, GlyphId, KrillaGlyph};
+use krilla::text::{GlyphId, KrillaGlyph};
 use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
@@ -39,10 +39,11 @@ mod long_stroke;
 mod nodes;
 mod paint;
 mod text;
+mod tile_inks;
 mod transparency;
 mod writer;
 
-pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
@@ -52,6 +53,8 @@ use images::png_16_bit;
 pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
+#[cfg(test)]
+pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer};
 
 /// Layout against the document's current inline symbol dimensions.
@@ -71,9 +74,17 @@ pub(crate) struct Exporter<'a> {
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
-    images: HashMap<String, Option<Image>>,
-    /// `Some` while opacity mask art is written: whether an image in it was left out.
+    /// The images made so far (`None`: left out), by what they were made from.
+    images: HashMap<images::ImageKey, Option<Image>>,
+    /// `Some` while opacity mask art is written: whether an image in it was left out, or other art
+    /// past the coordinates a file holds ([`Exporter::past_limits`]). `None` for [`Self::unseen_art`].
     image_left_out: Option<bool>,
+    /// While art that shows nothing is drawn ([`Exporter::with_unseen`]), the art of the opacity masks
+    /// in it included: what of it is left out changes nothing in the picture.
+    unseen_art: bool,
+    /// Whether a CMYK image of the page's own art ([`Exporter::on_page`]) was left out, or written
+    /// in RGB or without its spot plates, because there isn't enough memory for its inks.
+    pub(crate) lacks_inks: bool,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
     /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
     shared_masks: nodes::SharedMasks,
@@ -83,10 +94,30 @@ pub(crate) struct Exporter<'a> {
     piece_image: Option<images::PieceImage>,
     /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
     /// has a `None` entry.
-    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
+    mask_alphas: HashMap<images::ImageKey, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
+    /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern),
+    /// the linked file and the type being written, which places the art in it: images are resampled,
+    /// distorted images are cut, and strokes and the clips outside them are outlined for their size
+    /// under it.
+    tile_placement: craft_geom::Affine,
+    /// The space of the cell of the tiling pattern being drawn → the page: the cell's stream starts
+    /// without the transform the pattern is painted under ([`Exporter::on_page`]). The identity
+    /// outside of such cells.
+    cell_space: craft_geom::Affine,
+    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
+    /// size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]). 1 outside of patterns.
+    drawn_share: f64,
+    /// The parts of the page (or of the form or pattern cell being written) outside which what is drawn
+    /// shows nothing: while opacity mask art is drawn, the box of the masked object, and while the cell
+    /// of a tiling pattern is drawn in mask art, the parts of it that the fill shows. Empty where all of it
+    /// can show.
+    art_parts: Vec<craft_geom::Rect>,
+    /// The clipping paths around what is drawn, each with its space → the space of the page (or of the
+    /// form or pattern cell being written): art outside one of them shows nothing.
+    art_clips: Vec<clip::ArtClip>,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
@@ -110,13 +141,18 @@ pub(crate) struct Exporter<'a> {
     /// its parts, which would put transparency back in the file ([`Self::masks_parts`]). While
     /// [`Writer::page`] draws art, this is false on a page the flattener left some transparency on.
     pub flattened: bool,
-    /// Whether a long path was drawn through a soft mask of its parts since [`Writer::page`] started
-    /// drawing the art of a page.
+    /// Whether a long path was drawn through a soft mask of its parts, or an overprinting pattern in a
+    /// transparency group, since [`Writer::page`] started drawing the art of a page.
     masked: bool,
     translucent_contour: bool,
-    /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
-    /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
-    sweeps: bool,
+    /// The file may hold PostScript calculator functions, which PDF/A forbids. Without them a
+    /// conic gradient is drawn as an image, not a sweep shading ([`Self::area_paint`]), and a
+    /// gradient of several inks has no DeviceN space ([`Self::spot_stops`]).
+    calculators: bool,
+    /// While opacity mask art, a gradient along or across a stroke, or a composite print job is
+    /// written: a gradient or mesh that mixes a spot ink with colors written in RGB or Lab keeps
+    /// those as they show, without the ink ([`Self::spot_stops`]).
+    pub(crate) shown_colors: bool,
     /// Images may have 16 bits a sample (PDF 1.5 and later); in earlier files they are written at
     /// 8 bits ([`embed`]).
     sixteen_bit: bool,
@@ -173,6 +209,16 @@ pub(crate) struct Exporter<'a> {
     page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
+    /// Whether what is drawn is in a form or a pattern cell marked to overprint: a tiling pattern filled
+    /// there overprints too ([`Self::overprinted_tiles`]).
+    tiles_overprint: bool,
+    /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
+    /// unless they can overprint.
+    tiles_knock_out: bool,
+    /// How the objects in the tiles of the overprinting patterns written so far overlap.
+    tile_inks: tile_inks::KnownTiles,
+    /// Which patterns nested too deep in such tiles are written as one paint with a blend mode.
+    blending_stand_ins: tile_inks::BlendingStandIns,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
     /// draws its overprinting fills and strokes ([`vectorcraft_doc::overprint::darken_overprints`]).
     pub darken_overprints: bool,
@@ -191,8 +237,16 @@ pub(crate) struct Exporter<'a> {
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
-    /// Tiling patterns being drawn inside tiling patterns ([`Self::tiling`]).
+    /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
+    /// What the pattern tiles written one by one may still hold.
+    pub(crate) tile_work: vectorcraft_effects::TileWork,
+    /// What those in knockout masks may still hold, counted apart from the others; what the others may
+    /// while a knockout mask is being drawn.
+    mask_tile_work: vectorcraft_effects::TileWork,
+    /// What the pattern tiles in the knockout masks of knockout groups inside a knockout mask have
+    /// held so far, together ([`Self::knockout_mask`]).
+    nested_mask_tiles: usize,
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).
     pub left_out: HashSet<String>,

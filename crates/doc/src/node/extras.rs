@@ -4,6 +4,7 @@ use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
 use craft_geom::{Affine, Point, Rect};
+use std::sync::Arc;
 
 /// The clipping child and separated paint excluded from its parent's geometry effects.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -43,6 +44,19 @@ impl ClipPaintBounds {
     }
 }
 
+/// The part an object has in the art of type that an envelope bends ([`NodeExtras::bent_type`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BentType {
+    /// The group of the type's outlines. `own_paint`: how many of them the type's own fills and
+    /// strokes paint, 0 to 2.
+    Outlines { own_paint: usize },
+    /// The outline that the type's own fills and strokes below its characters paint, or the one that
+    /// those above them do.
+    OwnPaint,
+    /// The painted frame or path of the type.
+    Frame,
+}
+
 /// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapeSource {
@@ -52,6 +66,31 @@ pub struct ShapeSource {
     /// It draws only strokes: a stroke outlined as a filled path, or a shape apart from the object's
     /// fills that its strokes paint.
     pub stroke: bool,
+}
+
+/// How the images that Transform effects place are counted for an object in evaluated art
+/// ([`NodeExtras::image_marks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMarks {
+    /// How often the placed images around the object draw it: at least 1.
+    pub draws: usize,
+    /// How many placed images the object is in.
+    pub images: usize,
+    /// How many of [`Self::images`] are around the symbol instance that the object is in the art of
+    /// ([`crate::symbol_overrides::dynamic_art`]).
+    pub symbol_images: usize,
+    /// The indices, in order, of the Transform effects of the object that move the art a later
+    /// Rasterize effect makes its image of, not the image of an earlier one.
+    pub moves_art: Vec<usize>,
+    /// No image that a fill's or stroke's own Rasterize effect makes is moved: the Transform effects
+    /// after it move the art the image is made of.
+    pub items_stay: bool,
+}
+
+impl Default for ImageMarks {
+    fn default() -> Self {
+        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false }
+    }
 }
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
@@ -75,11 +114,35 @@ pub struct NodeExtras {
     /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
-    /// While an effect runs on the art of a group: this group is what one path draws with its own
-    /// geometry effects. A Transform effect treats it as that path: it copies one with a linked
-    /// opacity mask whole, mask included, and without copies it scales its raster effects and moves
-    /// its SVG filters. Copies keep it. Documents do not save it.
+    /// While an effect runs on the art of a group: this group is what one path, image or symbol
+    /// instance draws with its own geometry and 3D effects. A Transform effect treats it as that object: it
+    /// copies an image, a symbol instance ([`Self::drawn_instance`]), and a path with a linked
+    /// opacity mask, whole, mask included, and without copies it scales its raster
+    /// effects and moves its SVG filters. Copies keep it. Documents do not save it.
     pub drawn_object: bool,
+    /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
+    /// symbol's art. Copies keep it. Documents do not save it.
+    pub drawn_instance: bool,
+    /// While the images that Transform effects place are measured, drawn or exported: how often those
+    /// around this object draw it, and which of its Transform effects place none. Copies keep it.
+    /// Documents do not save it, and nothing in a document sets it.
+    pub image_marks: Option<Box<ImageMarks>>,
+    /// While a group's effects run on the art for clicks: this group holds an object that keeps its 3D
+    /// effect and, last, the art that effect draws. The effects around it take only that art into their
+    /// reference box. Copies keep it. Documents do not save it.
+    pub measured_by_last: bool,
+    /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
+    /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
+    /// Copies keep them. Documents do not save them.
+    pub inside_symbols: Option<std::sync::Arc<[String]>>,
+    /// While an effect runs on the art of a group: the effect left this object as it was, with all in
+    /// it, for example past the limits on the art. The run takes the mark off. Documents do not save it.
+    pub kept_shape: bool,
+    /// While a Pathfinder operation or an effect makes the art that an envelope bends: this group is
+    /// the flat art of a symbol instance in perspective, which is drawn through this map
+    /// ([`Node::projection`]). The envelope draws the art through the map before it bends it, and
+    /// clears the mark. Documents do not save it.
+    pub flat_of: Option<Box<craft_geom::Homography>>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -113,11 +176,18 @@ pub struct NodeExtras {
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// Child indices of the appearance rows under the characters in temporary raster effect art.
+    /// The range starts after any painted type frame. Documents do not save it.
+    pub type_rows_below: std::ops::Range<usize>,
     /// The group holds the art of one inline graphic in a group of type's glyph outlines
     /// ([`Self::type_outlines`]): effects on the type measure its letters without it, its placed
     /// gradients follow its own paths, and Outline view draws it hollow. Documents do not save
     /// this flag.
     pub inline_art: bool,
+    /// The group holds the art of a symbol instance that a Pathfinder operation works on: the own
+    /// fills and strokes of the groups around it do not paint it, as they do not paint the
+    /// instance. Documents do not save this flag. That of [`Self::instance_art`] they do.
+    pub operand_instance: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -131,9 +201,9 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
-    /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
-    /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
-    /// strokes. Documents do not save this flag.
+    /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
+    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
+    /// each character with a stroke weight above 0. Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
@@ -171,7 +241,8 @@ pub struct NodeExtras {
     /// others there. Item `k` is the area of tier `k + 2`; [`NodeExtras::intertwine`] is tier 1
     /// (see [`crate::intertwine`]).
     pub intertwine_tiers: Vec<PathData>,
-    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options; `None`: the defaults).
+    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options), which mark it as one under
+    /// any name. `None`: the defaults, on a group known by its name.
     pub live_paint_gaps: Option<Box<crate::live_paint::GapOptions>>,
     /// Object › Objects on Path: the group's path and the objects attached to it (see
     /// [`crate::objects_on_path`]).
@@ -215,7 +286,12 @@ pub struct NodeExtras {
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
-    /// The source stain when this instance's colors have been separated for a print plate.
+    /// The source fill paints of this instance's overrides, in the same order, while drawing
+    /// a separation plate, for the color glyphs in its art.
+    pub plate_override_fills: Option<Box<[Option<vectorcraft_color::Paint>]>>,
+    /// The source stain for Separations Preview. When it matches the instance's fill, a full stain
+    /// keeps its swatch on visible solid paints. On another key of a blend this holds the source
+    /// fill, which mixes into the stain of its steps.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
     /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
     /// print plate. Brush evaluation separates it for the sampled brush strokes.
@@ -258,10 +334,11 @@ pub struct NodeExtras {
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
     pub image_quad: Option<Box<[Point; 4]>>,
     /// A CMYK image whose inks show through the CMYK ICC profile its file embeds instead of the
-    /// working CMYK profile: a CMYK TIFF opened as a document while Color Settings' CMYK policy is
-    /// Preserve Embedded Profiles. Its inks and profile are kept as the file has them; separations
-    /// and exports of its inks are unchanged. Unset, and for an image without a usable embedded
-    /// profile, its inks show through the working CMYK profile.
+    /// document's: one a document took in, from any file format, while Color Settings' CMYK policy
+    /// was Preserve Embedded Profiles. Its inks and profile are kept as the file has them;
+    /// separations and exports of its inks are unchanged. Unset, for an image without a usable
+    /// embedded profile, and in a CMYK document, its inks show through the document's CMYK profile
+    /// (the working one when it has none).
     pub embedded_profile: bool,
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
@@ -275,9 +352,33 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
+    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
+    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
+    /// mark.
+    pub symbol_art: bool,
+    /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
+    /// shapes to a compound shape or a live Pathfinder effect around it. Art expanded under
+    /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
+    /// leaves in a compound shape or in a group with a Pathfinder effect.
+    pub raised_copy: bool,
+    /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
+    /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
+    /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
+    /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
+    pub object_pieces: bool,
+    /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
+    /// the faces of the group as those of one object, as it does for the type outside an envelope.
+    /// Documents do not save it.
+    pub bent_type: Option<BentType>,
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
+    /// Whether the meshes of a 3D effect show the gradients, the freeform gradients and the patterns
+    /// that paint this path in one color each: a piece that a clipping path left of a shape does not
+    /// tell where they are on that shape. Only the pieces that meshes are built from have the marks;
+    /// documents do not save them.
+    pub mesh_one_color: [bool; 3],
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -297,6 +398,16 @@ pub struct NodeExtras {
     /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
     /// with those squares here. Documents do not save it.
     pub layout_box: Option<Rect>,
+    /// The box that the freeform gradients painting this path fit, when it is not the box of the
+    /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
+    /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
+    /// from; documents do not save it.
+    pub gradient_box: Option<Rect>,
+    /// For a piece that a clipping path leaves of a shape, the whole shape with the one fill or
+    /// stroke that paints the piece, when its gradient follows the outline: a contour gradient, or
+    /// one along or across a stroke. A 3D effect sets it on the pieces its meshes are built from;
+    /// documents do not save it.
+    pub gradient_art: Option<std::sync::Arc<Node>>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -307,6 +418,12 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     design_mask_link: None,
     mask_copied_whole: None,
     drawn_object: false,
+    drawn_instance: false,
+    image_marks: None,
+    measured_by_last: false,
+    inside_symbols: None,
+    kept_shape: false,
+    flat_of: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
@@ -319,7 +436,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
+    type_rows_below: 0..0,
     inline_art: false,
+    operand_instance: false,
     converted_type: false,
     outlined_text_stroke: false,
     shape_source: None,
@@ -349,6 +468,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     art_stroke_scale: None,
     repeater_color: None,
     plate_override_strokes: None,
+    plate_override_fills: None,
     plate_stain: None,
     plate_repeater_color: None,
     mounted_stroke_path: None,
@@ -367,11 +487,18 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    symbol_art: false,
+    raised_copy: false,
+    object_pieces: false,
+    bent_type: None,
     pattern_tiles: false,
+    mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,
     slicing_box: None,
     layout_box: None,
+    gradient_box: None,
+    gradient_art: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
@@ -413,6 +540,265 @@ impl Node {
     #[inline]
     pub fn extras_if_any(&mut self) -> Option<&mut NodeExtras> {
         self.extras.0.as_deref_mut()
+    }
+
+    /// Give this object, which takes the place of `from`, the text wrap options of `from`, so area
+    /// type goes on wrapping around it. The options stay on one object: the parts made of a path,
+    /// compound path, type, image or gradient mesh lose the copies they hold. What a group or live
+    /// object holds keeps its own. Art of a symbol instance or placed document that has wrap objects
+    /// inside and no options itself goes without the options, which would stop those objects from
+    /// moving type. Options that the art itself has are replaced, and what it holds keeps its own. An
+    /// object whose outline is over [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from` has none,
+    /// not even options it held already, and its parts lose their copies in the same way. Nothing
+    /// changes when `from` has no text wrap. Returns whether the outline limit drops the options.
+    #[must_use = "a command warns when the outline limit drops the options"]
+    pub fn take_text_wrap(&mut self, from: &Node) -> bool {
+        if from.extras().wrap.is_none() {
+            return false;
+        }
+        let size = crate::text::wrap_outline_units(self);
+        let too_large = size > crate::text::MAX_TAKEN_WRAP && size > crate::text::wrap_outline_units(from);
+        match from.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Mesh(_) => {
+                if self.holds_text_wrap() {
+                    self.clear_text_wrap();
+                }
+            }
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if self.extras().wrap.is_none() && self.holds_text_wrap() => return false,
+            _ => {}
+        }
+        self.extras_mut().wrap = from.extras().wrap.filter(|_| !too_large);
+        too_large
+    }
+
+    /// Move the text wrap options that the shown objects in this live object or compound path all
+    /// have to the object itself, so area type wraps around it and they are in the document once
+    /// ([`Self::move_text_wrap`]). The boundary of a Repeater does not count. Nothing changes when
+    /// the object has options already.
+    pub fn gather_text_wrap(&mut self) {
+        if self.extras().wrap.is_some() {
+            return;
+        }
+        let boundary = usize::from(self.repeater_boundary().is_some());
+        let sources = self.children().map_or(0, Vec::len).saturating_sub(boundary);
+        // Measuring a Repeater lays out its copies, so it waits until there are options to move.
+        if self.children().is_none_or(|children| shared_text_wrap(&children[..sources]).is_none()) {
+            return;
+        }
+        let units = crate::text::wrap_outline_units(self);
+        let Some(children) = self.children_mut() else { return };
+        let wrap = Self::move_text_wrap(units, &mut children[..sources]);
+        self.extras_mut().wrap = wrap;
+    }
+
+    /// Take the text wrap options that the shown objects of `sources` all have off them, for the
+    /// object made of them, whose outline is `units` large ([`crate::text::wrap_outline_units`]).
+    /// `None`, with `sources` as they are, when the options differ, when one has none, or when either
+    /// the new object or the sources together have an outline that is over
+    /// [`crate::text::MAX_TAKEN_WRAP`] and larger than the other's. The options of what a group
+    /// holds do not count as the group's.
+    pub fn move_text_wrap(units: usize, sources: &mut [Arc<Node>]) -> Option<crate::TextWrap> {
+        let wrap = shared_text_wrap(sources)?;
+        let all = shown_outline_units(sources.iter().map(Arc::as_ref));
+        if !wrap_fits(units, all) || !wrap_fits(all, units) {
+            return None;
+        }
+        for n in sources.iter_mut().filter(|n| n.visible) {
+            Arc::make_mut(n).extras_mut().wrap = None;
+        }
+        Some(wrap)
+    }
+
+    /// The text wrap options this object gives each shown object of `objects`, which take its place:
+    /// its own, unless their outlines together are over [`crate::text::MAX_TAKEN_WRAP`] and larger
+    /// than its own.
+    pub fn text_wrap_to_give<'a>(&self, objects: impl IntoIterator<Item = &'a Node>) -> Option<crate::TextWrap> {
+        let wrap = self.extras().wrap?;
+        // Measuring a live object goes through all it holds, so it waits until the size matters.
+        let units = shown_outline_units(objects);
+        (units <= crate::text::MAX_TAKEN_WRAP || units <= crate::text::wrap_outline_units(self)).then_some(wrap)
+    }
+
+    /// `n` with the text wrap options `wrap` when there are some and it is shown, else as it is.
+    pub fn with_text_wrap(n: &Arc<Node>, wrap: Option<crate::TextWrap>) -> Arc<Node> {
+        let mut n = Arc::clone(n);
+        if wrap.is_some() && n.visible {
+            Arc::make_mut(&mut n).extras_mut().wrap = wrap;
+        }
+        n
+    }
+
+    /// Give the shown objects of `objects`, which take the place of this live object, compound path
+    /// or compound shape, its text wrap options ([`Self::text_wrap_to_give`]). They keep their own
+    /// when it has none to give. The boundary of a Repeater gets none.
+    pub fn give_text_wrap(&self, objects: &mut [Node]) {
+        let boundary = self.repeater_boundary();
+        let takes = |n: &Node| n.visible && Some(n.id) != boundary;
+        if let Some(wrap) = self.text_wrap_to_give(objects.iter().filter(|n| takes(n))) {
+            for n in objects.iter_mut().filter(|n| takes(n)) {
+                n.extras_mut().wrap = Some(wrap);
+            }
+        }
+    }
+
+    /// The members of this group or compound path that take its text wrap options, and the others: type
+    /// wraps around the clipping path of a clip group, so only that takes them.
+    fn members_by_text_wrap(&self) -> (Vec<&Arc<Node>>, Vec<&Arc<Node>>) {
+        let clip = self.clipping_path_index();
+        let (mut taking, mut others) = (vec![], vec![]);
+        for (i, c) in self.children().into_iter().flatten().enumerate() {
+            if clip.is_none_or(|clip| clip == i) { &mut taking } else { &mut others }.push(c);
+        }
+        (taking, others)
+    }
+
+    /// The text wrap options this group or compound path gives its shown members when they take its
+    /// place ([`Self::text_wrap_to_give`]). A clip group gives them to its clipping path, and has none to
+    /// give when that is hidden.
+    pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
+        let (taking, _) = self.members_by_text_wrap();
+        self.text_wrap_to_give(taking.iter().map(|n| &***n)).filter(|_| taking.iter().any(|n| n.visible))
+    }
+
+    /// The members of this group or compound path as they are when they take its place: the shown ones
+    /// have its text wrap options, also in place of their own, so type goes on wrapping around them. In a
+    /// clip group only the clipping path has the options, and the shown art it clipped has none. The
+    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]).
+    pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
+        let (taking, clipped) = self.members_by_text_wrap();
+        let Some(wrap) = self.text_wrap_for_members() else { return taking.into_iter().chain(clipped).cloned().collect() };
+        let taking = taking.iter().map(|n| Self::with_text_wrap(n, Some(wrap)));
+        let clipped = clipped.into_iter().cloned().map(|mut n| {
+            if n.shows_text_wrap() {
+                Arc::make_mut(&mut n).clear_shown_text_wrap();
+            }
+            n
+        });
+        taking.chain(clipped).collect()
+    }
+
+    /// Does type find text wrap options in this object: its own, or those of a shown object in a group?
+    fn shows_text_wrap(&self) -> bool {
+        self.visible
+            && (self.extras().wrap.is_some()
+                || matches!(self.kind, NodeKind::Group { .. }) && self.children().into_iter().flatten().any(|c| c.shows_text_wrap()))
+    }
+
+    /// Take the text wrap options that type finds off this object when it is shown: its own and those
+    /// of the shown objects in a group, at any depth.
+    pub fn clear_shown_text_wrap(&mut self) {
+        if !self.visible {
+            return;
+        }
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = None;
+        }
+        if let NodeKind::Group { children, .. } = &mut self.kind {
+            for c in children.iter_mut().filter(|c| c.visible) {
+                Arc::make_mut(c).clear_shown_text_wrap();
+            }
+        }
+    }
+
+    /// Give this object, the one result of combining `sources`, the text wrap options they share. A
+    /// source without options of its own that is a group counts with those its shown members share.
+    /// Nothing changes when the options differ, when a shown source has none, or when the outline
+    /// of this object is over [`crate::text::MAX_TAKEN_WRAP`] and larger than those of the sources
+    /// together. Returns whether that limit drops the options.
+    pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) -> bool {
+        let shared = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.found_text_wrap()));
+        if shared.is_none() {
+            return false;
+        }
+        let units = crate::text::wrap_outline_units(self);
+        // The sources can be in different layers, so each is measured on its own. Measuring one can
+        // take the overlap of its clipping path, so it waits until the size matters.
+        let shown = sources.iter().filter(|n| n.visible);
+        let from = || shown.fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
+        let fits = units <= crate::text::MAX_TAKEN_WRAP || units <= from();
+        if fits {
+            self.extras_mut().wrap = shared;
+        }
+        !fits
+    }
+
+    /// The text wrap options of this object, else those that the shown members of a group share. The
+    /// clipping path of a clip group does not count.
+    pub fn found_text_wrap(&self) -> Option<crate::TextWrap> {
+        self.extras().wrap.or_else(|| match &self.kind {
+            NodeKind::Group { children, .. } => {
+                let clip = self.clipping_path_index();
+                let shown = children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible);
+                same_text_wrap(shown.map(|(_, c)| c.found_text_wrap()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Replace the text wrap options that the shown members of this group, which has none itself, share
+    /// ([`Self::take_shared_text_wrap`]) by those of `from`, which this group takes the place of. Returns
+    /// whether they were replaced: not when `from` has none, when the members share none, or when the
+    /// outlines of the objects with the options are together over [`crate::text::MAX_TAKEN_WRAP`] and
+    /// larger than that of `from`.
+    pub fn replace_shared_text_wrap(&mut self, from: &Node) -> bool {
+        let Some(wrap) = from.extras().wrap else { return false };
+        if self.extras().wrap.is_some() || self.found_text_wrap().is_none() {
+            return false;
+        }
+        let mut found = vec![];
+        self.found_wrap_objects(&mut found);
+        if !wrap_fits(shown_outline_units(found), crate::text::wrap_outline_units(from)) {
+            return false;
+        }
+        self.set_found_text_wrap(wrap);
+        true
+    }
+
+    /// Put the objects whose options [`Self::found_text_wrap`] finds in `found`.
+    fn found_wrap_objects<'a>(&'a self, found: &mut Vec<&'a Node>) {
+        if self.extras().wrap.is_some() {
+            found.push(self);
+        } else if let NodeKind::Group { children, .. } = &self.kind {
+            let clip = self.clipping_path_index();
+            for (_, c) in children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
+                c.found_wrap_objects(found);
+            }
+        }
+    }
+
+    /// Set the options that [`Self::found_text_wrap`] finds to `wrap`.
+    fn set_found_text_wrap(&mut self, wrap: crate::TextWrap) {
+        let clip = self.clipping_path_index();
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = Some(wrap);
+        } else if let NodeKind::Group { children, .. } = &mut self.kind {
+            for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
+                Arc::make_mut(c).set_found_text_wrap(wrap);
+            }
+        }
+    }
+
+    /// The id of a Repeater's boundary.
+    pub fn repeater_boundary(&self) -> Option<NodeId> {
+        match &self.kind {
+            NodeKind::Repeat(spec) => spec.boundary().map(|b| b.id),
+            _ => None,
+        }
+    }
+
+    /// Does this object or anything in it have text wrap options?
+    pub fn holds_text_wrap(&self) -> bool {
+        self.extras().wrap.is_some() || self.children().into_iter().flatten().any(|c| c.holds_text_wrap())
+    }
+
+    /// Take the text wrap options off this object and everything in it.
+    fn clear_text_wrap(&mut self) {
+        if self.extras().wrap.is_some() {
+            self.extras_mut().wrap = None;
+        }
+        for c in self.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).clear_text_wrap();
+        }
     }
 
     /// The live shape of a path object, if it is one.
@@ -465,6 +851,29 @@ impl Node {
     pub(crate) fn extras_box(&self) -> Option<&NodeExtras> {
         self.extras.0.as_deref()
     }
+}
+
+/// The text wrap options that all of `wraps` are, when there is one and none is missing.
+fn same_text_wrap(mut wraps: impl Iterator<Item = Option<crate::TextWrap>>) -> Option<crate::TextWrap> {
+    let first = wraps.next().flatten()?;
+    wraps.all(|w| w == Some(first)).then_some(first)
+}
+
+/// The text wrap options that every shown object of `objects` has itself, when there is one.
+fn shared_text_wrap(objects: &[Arc<Node>]) -> Option<crate::TextWrap> {
+    same_text_wrap(objects.iter().filter(|n| n.visible).map(|n| n.extras().wrap))
+}
+
+/// The anchors and subpaths of the outlines type would wrap around with each shown object of
+/// `objects` a wrap object ([`crate::text::wrap_outline_units`]).
+fn shown_outline_units<'a>(objects: impl IntoIterator<Item = &'a Node>) -> usize {
+    crate::text::outline_units_together(objects.into_iter().filter(|n| n.visible))
+}
+
+/// May an outline of `units` take the text wrap of one of `from`: it is within
+/// [`crate::text::MAX_TAKEN_WRAP`], or no larger than that one.
+fn wrap_fits(units: usize, from: usize) -> bool {
+    units <= crate::text::MAX_TAKEN_WRAP || units <= from
 }
 
 /// [`Node::extras_mut`]: the node's extras while they change.

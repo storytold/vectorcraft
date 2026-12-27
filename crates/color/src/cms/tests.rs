@@ -679,6 +679,42 @@ fn repeated_document_sync_preserves_context_until_settings_or_profiles_change() 
     assert!(unregister_icc(&profile.name));
 }
 
+/// A thread that finds an earlier version of a profile leaves the contexts the other threads share
+/// on the version the app has now.
+#[test]
+fn a_retained_profile_stays_out_of_the_shared_contexts() {
+    const CHILD: &str = "VC_COLOR_RETAINED_PROFILE_CHILD";
+    const TEST: &str = "cms::tests::a_retained_profile_stays_out_of_the_shared_contexts";
+    if std::env::var_os(CHILD).is_none() {
+        // Working settings and profile generations are process-wide.
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let register = |builtin, name: &str| drop(register_icc(&icc::builtin_rgb_bytes(builtin).unwrap(), Some(name.into())).unwrap());
+    let is = |cms: &Cms, profile: &IccProfile| matches!(&cms.rgb, RgbSpace::Icc(p) if std::ptr::eq(p.as_ref(), profile));
+    let (work, assigned) = ("Retained working RGB", "Retained document RGB");
+    register(DISPLAY_P3, work);
+    register(DISPLAY_P3, assigned);
+    set_active(&ColorSettings { rgb: work.into(), ..Default::default() }).unwrap();
+    let old = [work, assigned].map(|name| RetainedProfile::resolve(name).unwrap());
+    let old_assigned = old[1].icc.clone();
+    register(PROPHOTO_RGB, work);
+    register(PROPHOTO_RGB, assigned);
+
+    let on_thread = RetainedProfile::with_lookups(old.into(), || {
+        working();
+        active();
+        for_document(Some(assigned), None)
+    });
+    assert!(is(&on_thread, &old_assigned), "the thread's own context has the version it retained");
+    let now = |name| loaded_or_carried(name).unwrap();
+    assert!(is(&working(), &now(work)));
+    assert!(is(&active(), &now(work)));
+    assert!(is(&for_document(Some(assigned), None), &now(assigned)));
+}
+
 #[test]
 fn a_document_gets_the_same_context_for_the_same_profiles() {
     // Other tests load profiles meanwhile, and a load makes the contexts again: try until one pair

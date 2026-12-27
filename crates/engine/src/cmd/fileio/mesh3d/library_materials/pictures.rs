@@ -80,11 +80,13 @@ impl Pictures {
     }
 
     /// The indices of the pictures `draw` makes for `of`, which are drawn once. `draw` reserves the
-    /// pixels of each picture before it decodes, changes or encodes it.
+    /// pixels of each picture before it decodes, changes or encodes it. A canceled export draws no
+    /// more of them.
     pub fn draw(&mut self, of: Use, draw: impl FnOnce(&mut Drawn) -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<usize>, String> {
         if let Some(known) = self.drawn.get(&of) {
             return Ok(known.clone());
         }
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let made = draw(&mut self.drawn_pixels)?;
         let made = made.into_iter().map(|png| self.add(png)).collect::<Result<Vec<_>, _>>()?;
         self.drawn.insert(of, made.clone());

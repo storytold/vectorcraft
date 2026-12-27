@@ -193,8 +193,8 @@ fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections:
 /// opacity-mask art included, are numbered by their place, and what names them by id follows
 /// ([`renumber`]), so art still differs when, say, another child is the path of an Objects on Path
 /// group. A link to an object outside `art` keeps the id it names. Blends take the matches they draw
-/// with. Two things files do not keep are left out: the measurements of type and the session state
-/// of an expanded mesh.
+/// with. Two things files do not keep are left out: the measurements of type, with the sizes its
+/// inline graphics take from their symbols, and the session state of an expanded mesh.
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
@@ -213,6 +213,8 @@ fn settle(n: &mut Node) {
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.cached_fit = None;
+        t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).for_each(|a| a.bounds = None);
     }
     if let Some(e) = n.extras_if_any() {
         e.mesh_ink_sources = None;
@@ -443,20 +445,28 @@ impl Document {
 
     /// Visit stored objects that pass `include` along with all their ancestors, in stored-art order.
     /// The predicate receives the mask at a mask root, and a flag at a symbol definition root.
-    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>, bool) -> bool, mut f: impl FnMut(&'a Node)) {
+    pub fn visit_stored_where<'a>(&'a self, include: impl Fn(&Node, Option<&OpacityMask>, bool) -> bool, mut f: impl FnMut(&'a Node, StoredPlace)) {
         for (root, r) in self.stored_roots() {
-            visit_where(root, StoredPlace { root: r, mask_of: None }, None, matches!(r, StoredRoot::Symbol(_)), &include, &mut |n, _| f(n));
+            let place = StoredPlace { root: r, mask_of: None };
+            visit_where(root, place, None, matches!(r, StoredRoot::Symbol(_)), &include, &mut |n, place| f(n, place));
         }
     }
 
-    /// Where object `id` is stored: the root, and the steps from it.
+    /// Is the art at `root` a symbol variant's ([`Document::variant_base`])? It is worked out from
+    /// its base symbol's art, so its objects are drawn but never listed or changed by their ids.
+    pub fn is_variant_art(&self, root: StoredRoot) -> bool {
+        matches!(root, StoredRoot::Symbol(i) if self.symbols.get(i).is_some_and(|s| self.variant_base(&s.name).is_some()))
+    }
+
+    /// Where object `id` is stored: the root, and the steps from it. The art of symbol variants is
+    /// passed over ([`Self::is_variant_art`]).
     fn stored_path(&self, id: NodeId) -> Option<(StoredPlace, Vec<Step>)> {
         if let Some(path) = self.index_path(id) {
             let (first, rest) = path.split_first()?;
             return Some((StoredPlace { root: StoredRoot::Layer(*first), mask_of: None }, rest.iter().map(|i| Step::Child(*i)).collect()));
         }
         // Not in the layer tree: in mask art (in the layers too) or in a definition's art.
-        for (root, r) in self.stored_roots() {
+        for (root, r) in self.stored_roots().filter(|(_, r)| !self.is_variant_art(*r)) {
             let (mut steps, mut mask_of) = (vec![], None);
             if find(root, id, &mut steps, &mut mask_of) {
                 return Some((StoredPlace { root: r, mask_of }, steps));
@@ -465,8 +475,16 @@ impl Document {
         None
     }
 
+    /// How deep stored object `id` ([`Self::stored_node`]) is nested: 1 for a layer or the art of a
+    /// symbol, graph design or pattern, and one more in each container or opacity mask, as the cap
+    /// on nesting counts it ([`crate::MAX_DEPTH`]).
+    pub fn stored_depth(&self, id: NodeId) -> Option<usize> {
+        self.stored_path(id).map(|(_, steps)| steps.len() + 1)
+    }
+
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
-    /// [`Self::node`] finds it, else the first in visiting order.
+    /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
+    /// are not found ([`Self::is_variant_art`]).
     pub fn stored_node(&self, id: NodeId) -> Option<(&Arc<Node>, StoredPlace)> {
         let (place, steps) = self.stored_path(id)?;
         let root = self.stored_roots().find(|(_, r)| *r == place.root)?.0;
@@ -488,13 +506,48 @@ impl Document {
         for step in &steps {
             clips = match step {
                 Step::Mask => false,
-                Step::Child(i) if n.clips() => *i == 0,
+                Step::Child(i) if n.clips() => n.clipping_path_index() == Some(*i),
                 Step::Child(_) => clips,
             };
             let Some(next) = at(n, std::slice::from_ref(step)) else { return false };
             n = next;
         }
         clips
+    }
+
+    /// Whether each root of stored art, in the order of the layers and then of the art of symbols,
+    /// graph designs and patterns and of [`Document::mounted_art`], may be drawn in a knockout group.
+    /// Instances of one symbol can be inside and outside such a group, so a symbol's art may be, and
+    /// so may a graph design's and mounted art. A pattern's tile is a picture of its own.
+    pub(crate) fn roots_in_knockout_groups(&self) -> Vec<bool> {
+        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root)).collect()
+    }
+
+    fn root_in_knockout_group(&self, root: StoredRoot) -> bool {
+        match root {
+            StoredRoot::Layer(_) => self.page_knockout,
+            StoredRoot::Symbol(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => true,
+            StoredRoot::Pattern { .. } => false,
+        }
+    }
+
+    /// Whether stored object `id` ([`Self::stored_node`]) may be drawn where the objects around it
+    /// knock each other out ([`Node::members_knock_out`]): in the layers as the canvas draws it, and
+    /// in the art of a symbol, a graph design or [`Document::mounted_art`] as if an instance were in a
+    /// knockout group. Opacity-mask art takes no part in a knockout group around its object.
+    pub fn stored_in_knockout_group(&self, id: NodeId) -> bool {
+        let Some((place, steps)) = self.stored_path(id) else { return false };
+        let Some((mut n, root)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
+        let mut enclosing = self.root_in_knockout_group(root);
+        for step in &steps {
+            enclosing = match step {
+                Step::Mask => false,
+                Step::Child(_) => n.members_knock_out(enclosing),
+            };
+            let Some(next) = at(n, std::slice::from_ref(step)) else { return false };
+            n = next;
+        }
+        enclosing
     }
 
     /// Gives the objects outside the layer tree (in opacity-mask art and in the art of symbols,
@@ -612,6 +665,8 @@ mod tests {
         let mut seen = vec![];
         d.visit_stored(|n, _| seen.push(n.id.0));
         assert_eq!(seen, [d.layers[0].id.0, 10, 11, 12, 13, 14]);
+        let depths = [d.layers[0].id.0, 10, 11, 12, 13, 14, 99].map(|id| d.stored_depth(NodeId(id)));
+        assert_eq!(depths, [Some(1), Some(2), Some(3), Some(1), Some(1), Some(1), None]);
     }
 
     #[test]
@@ -624,6 +679,57 @@ mod tests {
         assert_eq!(before.graph_designs[0].art.name, None, "the earlier document is unchanged");
         d.stored_node_mut(NodeId(11)).unwrap().name = Some("mask".into());
         assert_eq!(d.stored_node(NodeId(11)).unwrap().0.name.as_deref(), Some("mask"));
+    }
+
+    /// An object in a symbol or a graph design may be drawn in a knockout group unless a group of the
+    /// art itself has the setting off. One in a pattern or in mask art is only in the groups of that art.
+    #[test]
+    fn stored_objects_that_may_be_in_a_knockout_group_are_told_apart() {
+        use crate::Knockout::{Off, On};
+        let grouped = |id: u64, knockout: crate::Knockout, member: u64| {
+            let mut g = Node::group(NodeId(id), vec![Arc::new(rect(member))]);
+            g.knockout = knockout;
+            Arc::new(g)
+        };
+        let mut d = doc([12, 13, 14]);
+        d.symbols.push(Symbol { name: "Off".into(), art: grouped(30, Off, 31), dynamic: false });
+        d.patterns.push(PatternDef::new("On", vec![grouped(32, On, 33)]));
+        let ids = [10, 11, 12, 13, 14, 30, 31, 32, 33, 99];
+        let may_be = |d: &Document| ids.map(|id| d.stored_in_knockout_group(NodeId(id)));
+        assert_eq!(may_be(&d), [false, false, true, true, false, true, false, false, true, false]);
+        assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "the layer, two symbols, the design and two patterns");
+        d.page_knockout = true;
+        assert_eq!(may_be(&d), [true, false, true, true, false, true, false, false, true, false], "Page Knockout Group");
+    }
+
+    /// The objects of a symbol variant's art are visited, but not found by their ids, which name
+    /// copies of its base symbol's objects.
+    #[test]
+    fn the_objects_of_a_variant_are_not_found_by_id() {
+        let mut d = doc([12, 13, 14]);
+        d.symbols[0].art = Arc::new(masked(12, rect(15)));
+        d.symbols.push(Symbol { name: "S variant".into(), art: Arc::new(masked(16, rect(17))), dynamic: true });
+        d.set_symbol_variant("S variant", Some(&crate::SymbolVariant { of: "S".into(), swaps: vec![] }));
+        let mut seen = vec![];
+        d.visit_stored(|n, _| seen.push(n.id.0));
+        assert_eq!(seen, [d.layers[0].id.0, 10, 11, 12, 15, 16, 17, 13, 14]);
+        assert_eq!([0, 1].map(|i| d.is_variant_art(StoredRoot::Symbol(i))), [false, true]);
+        assert_eq!([12, 15, 16, 17].map(|id| d.stored_node(NodeId(id)).is_some()), [true, true, false, false]);
+        assert!(d.stored_node_mut(NodeId(16)).is_none());
+        assert_eq!([12, 16, 17].map(|id| d.variant_source(NodeId(id))), [None, Some(NodeId(12)), Some(NodeId(15))]);
+    }
+
+    /// A clip group's marked object is its clipping path wherever it lies in the group, and the object
+    /// below it is art.
+    #[test]
+    fn a_marked_clipping_path_is_told_apart_above_its_art() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut path = rect(12);
+        path.set_clipping_path(true);
+        let mut group = Node::group(NodeId(10), vec![rect(11).into(), path.into()]);
+        group.set_clips(true);
+        d.insert(d.default_layer(), 0, group).unwrap();
+        assert_eq!([11, 12].map(|id| d.stored_in_clipping_path(NodeId(id))), [false, true]);
     }
 
     /// A clip group's first object is its clipping path in every stored art, with what it holds. Its
@@ -887,6 +993,9 @@ mod tests {
     fn comparable_art_leaves_out_what_files_do_not_keep() {
         let type_in_mask = |id: u64, measured: bool| {
             let mut t = crate::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Hi", crate::CharStyle::default());
+            let mut mark = crate::InlineArt::new("Mark");
+            mark.bounds = measured.then_some(Rect::new(0.0, 0.0, 5.0, 5.0));
+            t.runs.push(crate::TextRun::inline(mark, crate::CharStyle::default()));
             if measured {
                 t.cached_bounds = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
                 t.cached_baselines = vec![(craft_geom::Point::ZERO, craft_geom::Point::new(10.0, 0.0))];

@@ -1,3 +1,4 @@
+use super::synth::ShapeDamage;
 use super::*;
 
 #[test]
@@ -98,6 +99,39 @@ fn gradient_angle_and_centre_follow_the_group_transform() {
 }
 
 #[test]
+fn a_contour_gradient_opens_with_its_last_color_at_the_center() {
+    for version in [10, 11] {
+        let doc = read(&synth::contour_gradient(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let mut items = Vec::new();
+        flat(&doc.layers[0].items, &mut items);
+        let radial: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Path(Path { fill: Fill::Radial { cx, cy, stops }, .. }) => Some((*cx, *cy, stops)),
+                _ => None,
+            })
+            .collect();
+        let [(cx, cy, stops)] = radial.as_slice() else { panic!("v{version}: expected one radial fill, got {}", radial.len()) };
+        assert!(near(*cx, 0.25) && near(*cy, 0.375), "v{version}: center {cx}, {cy}");
+        let [center, outline] = stops.as_slice() else { panic!("v{version}: expected two stops, got {}", stops.len()) };
+        assert!(near(center.offset, 0.0) && near(center.color.b, 1.0) && near(center.color.r, 0.0), "v{version}: {center:?}");
+        assert!(near(outline.offset, 1.0) && near(outline.color.r, 1.0) && near(outline.color.b, 0.0), "v{version}: {outline:?}");
+        assert!(doc.warnings.iter().any(|w| w.contains("contour gradients were drawn as radial gradients")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_contour_gradient_in_freehand_8_and_9_is_refused_by_name() {
+    for version in [8, 9] {
+        assert_eq!(
+            message(&synth::contour_gradient(version)),
+            "the FreeHand file has a contour gradient, which cannot be read from this FreeHand version",
+            "v{version}"
+        );
+    }
+}
+
+#[test]
 fn linear_gradient_is_normal_to_the_transformed_bands() {
     // The local square is 10 by 10. Its origin maps to (80, 95) on the y-down page.
     for (matrix, input, degrees, from, to) in [
@@ -152,8 +186,9 @@ proptest::proptest! {
     #[test]
     fn mutated_demo_never_panics(
         edits in proptest::collection::vec((0usize..4000, proptest::prelude::any::<u8>()), 0..12),
+        macbinary in proptest::prelude::any::<bool>(),
     ) {
-        let mut bytes = synth::demo();
+        let mut bytes = if macbinary { synth::macbinary(b"Drawing", &synth::demo()) } else { synth::demo() };
         let n = bytes.len().max(1);
         for (at, b) in edits {
             if let Some(slot) = bytes.get_mut(at % n) {
@@ -273,6 +308,7 @@ fn count_cubics(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Group(kids) => count_cubics(kids),
             Item::ClipGroup { clip, children } => path_cubics(clip) + count_cubics(children),
+            Item::Blend { ends, .. } => count_cubics(&ends[..]),
             Item::Path(path) | Item::Compound(path) => path_cubics(path),
             Item::Text(_) | Item::Image(_) => 0,
         })
@@ -285,6 +321,7 @@ fn count_paths(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Path(_) => 1,
             Item::Group(kids) | Item::ClipGroup { children: kids, .. } => count_paths(kids),
+            Item::Blend { ends, .. } => count_paths(&ends[..]),
             Item::Compound(_) | Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
@@ -343,6 +380,69 @@ fn a_wrapped_header_is_visible_before_the_whole_chunk_arrives() {
     assert!(crate::has_header(&wrapped[..13]));
     assert!(is_freehand(&wrapped));
     assert!(read(&wrapped, Limits::default()).is_err(), "a truncated wrapper must still be rejected");
+}
+
+fn chunk_wrapped(drawing: &[u8]) -> Vec<u8> {
+    let mut file = vec![0x1C, 0x08, 0x0A, 0x80, 0x04];
+    file.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+    file.extend(drawing);
+    file
+}
+
+#[test]
+fn a_drawing_in_a_macbinary_file_opens_like_the_drawing_itself() {
+    // Version 8 stores its records raw and later versions compress them.
+    for version in [8, 11] {
+        let drawing = synth::demo_at(version);
+        let bare = read(&drawing, Limits::default()).unwrap();
+        for inner in [chunk_wrapped(&drawing), drawing] {
+            let file = synth::macbinary(b"Drawing", &inner);
+            assert!(is_freehand(&file) && crate::has_header(&file), "v{version}");
+            assert!(has_drawing_structure(&file) && may_be_drawing(&file), "v{version}");
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert_eq!((&doc.pages, &doc.layers, &doc.warnings), (&bare.pages, &bare.layers, &bare.warnings), "v{version}");
+        }
+    }
+}
+
+#[test]
+fn a_macbinary_file_reports_what_is_wrong_with_its_data_fork() {
+    let drawing = synth::demo_at(11);
+    let file = synth::macbinary(b"Drawing", &drawing);
+    let cut = &file[..128 + 40];
+    assert!(is_freehand(cut) && may_be_drawing(cut) && !has_drawing_structure(cut));
+    assert_eq!(message(cut), "the FreeHand file's data block runs past the end of the file");
+    assert_eq!(message(&file[..128]), "the FreeHand file is cut off in the header");
+    assert!(message(&synth::macbinary(b"Drawing", b"AGD2")).starts_with("unsupported FreeHand version 7:"));
+
+    // The drawing is looked for at the start of the data fork only.
+    let mut later = vec![0; 16];
+    later.extend(&drawing);
+    let later = synth::macbinary(b"Drawing", &later);
+    assert!(!is_freehand(&later) && !may_be_drawing(&later));
+    assert_eq!(message(&later), "not a FreeHand file");
+    // Nor does a damaged header lead to it.
+    let mut damaged = file;
+    damaged[2] ^= 1;
+    assert!(!is_freehand(&damaged));
+    assert_eq!(message(&damaged), "not a FreeHand file");
+}
+
+#[test]
+fn a_macbinary_file_named_after_freehand_is_not_a_drawing() {
+    let file = synth::macbinary(b"FreeHand11 notes", b"plain text");
+    assert!(!is_freehand(&file));
+    assert_eq!(message(&file), "not a FreeHand file");
+    assert!(is_freehand(&synth::macbinary(b"Drawing", b"FreeHand11")), "the product text of the data fork still counts");
+
+    // The name does not count either when the rest of the header is invalid.
+    let empty = synth::macbinary(b"FreeHand11 notes", b"");
+    let mut damaged = file;
+    damaged[124] ^= 1;
+    for (case, file) in [("an empty data fork", empty), ("a wrong checksum", damaged)] {
+        assert!(!is_freehand(&file), "{case}");
+        assert_eq!(message(&file), "not a FreeHand file", "{case}");
+    }
 }
 
 #[test]
@@ -513,6 +613,7 @@ fn has_path(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Path(_) => true,
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_path(kids),
+        Item::Blend { ends, .. } => has_path(&ends[..]),
         Item::Compound(_) | Item::Text(_) | Item::Image(_) => false,
     })
 }
@@ -666,6 +767,7 @@ fn text_of(doc: &crate::Document) -> String {
                     }
                 }
                 Item::Group(kids) | Item::ClipGroup { children: kids, .. } => walk(kids, out),
+                Item::Blend { ends, .. } => walk(&ends[..], out),
                 Item::Path(_) | Item::Compound(_) | Item::Image(_) => {}
             }
         }
@@ -680,7 +782,7 @@ fn text_of(doc: &crate::Document) -> String {
 /// reader took the whole placement record.
 #[test]
 fn text_on_a_path_opens_with_the_art_stored_after_it() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         assert_eq!(text_of(&doc), "Curved", "v{version}");
         let paths: Vec<_> = doc.layers.iter().flat_map(|layer| &layer.items).filter(|item| matches!(item, Item::Path(_))).collect();
@@ -706,7 +808,7 @@ fn only_text(doc: &crate::Document) -> &Text {
 /// transform moves it by (30, 40).
 #[test]
 fn text_on_a_path_follows_its_path_through_its_own_transform() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         let text = only_text(&doc);
         assert!(near(text.x, 50.0) && near(text.y, 110.0), "v{version}: {} {}", text.x, text.y);
@@ -732,8 +834,71 @@ fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
 }
 
 #[test]
-fn text_on_a_path_in_freehand_8_is_refused_by_name() {
-    assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
+fn text_in_a_box_drawn_around_its_one_line_stands_on_its_stored_baseline() {
+    for version in 8..=11 {
+        let doc = read(&synth::one_line_box("One line", 9, version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0], "v{version}");
+        assert_eq!(text.baseline, Some([0.0, 16.0]), "v{version}");
+    }
+    // The stored line ends before the text does, so the box hides the rest of it.
+    let doc = read(&synth::one_line_box("One line", 3, 9), Limits::default()).expect("opens");
+    let text = only_text(&doc);
+    assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0]);
+    assert_eq!(text.baseline, None);
+}
+
+fn run_texts(text: &Text) -> Vec<&str> {
+    text.runs.iter().map(|run| run.text.as_str()).collect()
+}
+
+/// The square is stored at (100, 200), and its group moves it to the baseline at the start of the
+/// shape.
+#[test]
+fn shapes_in_a_line_of_text_stand_in_for_their_letters() {
+    for (version, on_path) in (8..=11u8).flat_map(|version| [(version, false), (version, true)]) {
+        let doc = read(&synth::shapes_in_text(version, on_path, ShapeDamage::None), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert_eq!(text.path.is_some(), on_path, "v{version}");
+        assert_eq!(run_texts(text), ["\u{FFFC}", "\u{FFFC}", "-12"], "v{version}");
+        let shapes: Vec<_> = text.runs.iter().map(|run| run.shape.as_deref()).collect();
+        let [Some(first), Some(second), None] = shapes.as_slice() else { panic!("v{version}: {shapes:?}") };
+        for shape in [first, second] {
+            assert_eq!((shape.width, shape.height), (32.0, 40.0), "v{version}");
+            let mut art = Vec::new();
+            flat(&shape.items, &mut art);
+            let [Item::Group(_), Item::Path(square)] = art.as_slice() else { panic!("v{version}: {art:?}") };
+            let points: Vec<_> = square.subpaths.iter().flat_map(|sub| sub.cubics.iter().map(|c| c[2])).collect();
+            let far = |axis: usize, pick: fn(f64, f64) -> f64| points.iter().map(|p| p[axis]).reduce(pick).expect("points");
+            let corners = [far(0, f64::min), far(1, f64::min), far(0, f64::max), far(1, f64::max)];
+            assert!(corners.iter().zip([0.0, -30.0, 30.0, 0.0]).all(|(a, b)| near(*a, b)), "v{version}: {corners:?}");
+            assert!(matches!(square.fill, Fill::Solid(c) if near(c.r, 1.0) && near(c.g, 0.0)), "v{version}: {:?}", square.fill);
+        }
+        assert!(!doc.warnings.iter().any(|w| w.starts_with("shapes in a line of text")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_damaged_shape_in_text_is_left_out_with_one_warning() {
+    use ShapeDamage as D;
+    let unreadable = "shapes in a line of text that are missing, empty or damaged were left out (1)";
+    let holds_text = "shapes in a line of text that hold text of their own were left out (1)";
+    for (damage, warning) in [
+        (D::NoProperty, unreadable),
+        (D::WrongHolder, unreadable),
+        (D::WrongGroup, unreadable),
+        (D::NoHeight, unreadable),
+        (D::NoWidth, unreadable),
+        (D::NoArt, unreadable),
+        (D::HoldsText, holds_text),
+    ] {
+        for on_path in [false, true] {
+            let doc = read(&synth::shapes_in_text(9, on_path, damage), Limits::default()).unwrap_or_else(|e| panic!("{damage:?}: {e}"));
+            assert_eq!(run_texts(only_text(&doc)), ["\u{FFFC}", "-12"], "{damage:?}");
+            let warnings: Vec<_> = doc.warnings.iter().filter(|w| w.starts_with("shapes in a line of text")).collect();
+            assert_eq!(warnings, [warning], "{damage:?}");
+        }
+    }
 }
 
 /// The triangle is stored after the image, so it only comes back right when the reader took the
@@ -747,13 +912,98 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
             panic!("v{version}: {:?}", doc.layers)
         };
-        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let ImageFile::Stored(joined) = &image.file else { panic!("v{version}: {:?}", image.file) };
+        assert_eq!(**joined, *file, "v{version}: the pieces are joined in the order of the list");
         let corners = |image: &Image| [image.origin, image.right, image.down];
         assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
-        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        let ImageFile::Stored(again) = &again.file else { panic!("v{version}: {:?}", again.file) };
+        assert!(std::sync::Arc::ptr_eq(joined, again), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The triangle is stored after the records that name the file, so it only comes back right when the
+/// reader took each of them whole.
+#[test]
+fn a_linked_image_names_its_file_and_keeps_its_place_in_every_version() {
+    for version in 8..=11u8 {
+        let bytes = synth::linked_image("logo.tif", br"C:\art\logo.tif", version);
+        let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        for (image, x) in [(image, 50.0), (again, 110.0)] {
+            assert_eq!([image.origin, image.right, image.down], [[x, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+            let ImageFile::Linked(file) = &image.file else { panic!("v{version}: {:?}", image.file) };
+            assert_eq!((file.name.as_str(), file.path.as_deref()), ("logo.tif", Some(r"C:\art\logo.tif")), "v{version}");
+        }
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The name decides which file is looked for, so it never holds a folder, and a path that ends in
+/// another name or cannot be read is not used.
+#[test]
+fn a_linked_image_keeps_only_a_plain_file_name_and_a_path_that_ends_in_it() {
+    let linked = |name: &str, path: &[u8]| {
+        let doc = read(&synth::linked_image(name, path, 9), Limits::default()).unwrap();
+        match doc.layers[0].items.first() {
+            Some(Item::Image(Image { file: ImageFile::Linked(file), .. })) => Some((file.name.clone(), file.path.clone())),
+            _ => {
+                assert_eq!(doc.warnings, ["placed images that name no file were left out (2)"], "{name:?}");
+                None
+            }
+        }
+    };
+    let found = |name: &str, path: Option<&str>| Some((name.to_string(), path.map(str::to_string)));
+    assert_eq!(linked("Logo.TIF", b"/art/logo.tif"), found("Logo.TIF", Some("/art/logo.tif")));
+    assert_eq!(linked("logo.tif", b"Disk:art:logo.tif"), found("logo.tif", Some("Disk:art:logo.tif")));
+    assert_eq!(linked("logo.tif", b"C:\\art\\other.tif"), found("logo.tif", None));
+    assert_eq!(linked("logo.tif", b""), found("logo.tif", None));
+    // The code page of the path is not known. The name is stored in Unicode.
+    assert_eq!(linked("caf\u{e9}.tif", b"C:\\art\\caf\xe9.tif"), found("caf\u{e9}.tif", None));
+    assert_eq!(linked(r"..\..\secret.tif", br"C:\art\secret.tif"), found("secret.tif", Some(r"C:\art\secret.tif")));
+    for name in ["", "..", r"C:\art\", "a\nb.tif"] {
+        assert_eq!(linked(name, b""), None, "{name:?}");
+    }
+}
+
+#[test]
+fn a_placed_image_says_whether_its_white_is_see_through() {
+    for version in 8..=11u8 {
+        for transparent in [false, true] {
+            let file = synth::placed_image_with(&[1, 2, 3], version, transparent);
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+            assert_eq!(image.transparent, transparent, "v{version}");
+        }
+    }
+}
+
+/// The triangle is stored after the tile fill, so it only comes back right when the reader took the
+/// whole record.
+#[test]
+fn a_tile_fill_keeps_its_art_and_its_place_in_every_version() {
+    let tiling = synth::Tiling { matrix: [2.0, 2.0, 5.0, 6.0], scale: [0.5, 1.0], offset: [10.0, 0.0], ..Default::default() };
+    for version in 8..=11u8 {
+        for unknown in [[0, 0], [1, 0], [0, 1]] {
+            let what = format!("v{version} {unknown:?}");
+            let bytes = synth::tile_fill(synth::Tiling { unknown, ..tiling }, version);
+            let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(doc.warnings.len(), usize::from(unknown != [0, 0]), "{what}: {:?}", doc.warnings);
+            let [Item::Path(filled), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("{what}: {:?}", doc.layers) };
+            assert_eq!(triangle.subpaths[0].start, [1.0, 78.0], "{what}");
+            let Fill::Tile { tile, xf } = &filled.fill else { panic!("{what}: {:?}", filled.fill) };
+            assert_eq!(tile.bounds, [10.0, -40.0, 20.0, -20.0], "{what}");
+            assert_eq!(count_paths(&tile.items), 2, "{what}");
+            // The upper left corner is 20 up in the tile. It goes to (10, 20), then to (25, 46) on
+            // the page, which is 80 high.
+            assert_eq!(*xf, [1.0, 0.0, 0.0, 2.0, 25.0, 34.0], "{what}");
+        }
     }
 }
 
@@ -766,7 +1016,8 @@ fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count(
         let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
             panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
         };
-        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+        let ImageFile::Stored(joined) = &image.file else { panic!("{size}: a stored file") };
+        assert!(**joined == file, "{size}: {} bytes came back", joined.len());
     }
 }
 
@@ -795,12 +1046,181 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
             Item::Path(path) => path.subpaths[0].start,
             other => panic!("v{version}: {other:?}"),
         };
-        let [Item::Group(first), Item::Group(second), triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Blend { ends, steps: 3 }, triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Group(first), Item::Group(second)] = &**ends else { panic!("v{version}: {ends:?}") };
         let starts = |items: &[Item]| items.iter().map(start).collect::<Vec<_>>();
         assert_eq!(starts(first), [[10.0, 80.0], [10.0, 60.0]], "v{version}");
         assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
         assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
-        assert_eq!(doc.warnings, ["blends were drawn without their steps (1)"], "v{version}");
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+/// The triangle is stored after the envelope, so it only comes back right when the reader took the
+/// whole envelope record.
+#[test]
+fn art_in_a_perspective_envelope_fills_its_corners() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::perspective_envelope(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let [Item::Group(squares), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let corners: Vec<[[f64; 2]; 4]> = squares
+            .iter()
+            .map(|item| {
+                let Item::Path(path) = item else { panic!("v{version}: {item:?}") };
+                let sub = &path.subpaths[0];
+                [sub.start, sub.cubics[0][2], sub.cubics[1][2], sub.cubics[2][2]]
+            })
+            .collect();
+        let at =
+            |found: [f64; 2], wanted: [f64; 2]| assert!(near(found[0], wanted[0]) && near(found[1], wanted[1]), "v{version}: {found:?} {wanted:?}");
+        let [low, low_right, high, high_right] = corners.as_slice() else { panic!("v{version}: {corners:?}") };
+        at(low[0], [50.0, 90.0]);
+        at(low_right[1], [150.0, 70.0]);
+        at(high_right[2], [150.0, 30.0]);
+        at(high[3], [50.0, 10.0]);
+        // The squares meet where the lines between opposite corners of the envelope cross.
+        let middle = [50.0 + 200.0 / 3.0, 50.0];
+        for corner in [low[2], low_right[3], high[1], high_right[0]] {
+            at(corner, middle);
+        }
+        at(triangle.subpaths[0].start, [0.0, 100.0]);
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn an_envelope_that_cannot_be_used_shows_its_art_where_it_was_drawn() {
+    // Two sides of this outline cross.
+    let crossed = [[50.0, 10.0], [150.0, 70.0], [150.0, 30.0], [50.0, 90.0]];
+    let square = || ("Path", synth::perspective_test_square());
+    let doc = read(&synth::in_perspective(&[square()], crossed, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(path)] = kids.as_slice() else { panic!("{kids:?}") };
+    assert_eq!(path.subpaths[0].start, [5.0, 95.0]);
+    assert_eq!(path.subpaths[0].cubics[1][2], [25.0, 75.0]);
+    assert_eq!(doc.warnings, ["art was drawn without its perspective, because its envelope could not be used (1)"]);
+
+    let doc = read(&synth::in_perspective(&[], crossed, 9), Limits::default()).expect("a drawing");
+    assert!(matches!(doc.layers[0].items.as_slice(), [Item::Path(_)]), "{:?}", doc.layers);
+    assert_eq!(doc.warnings, ["perspective envelopes without art were left out (1)"]);
+}
+
+#[test]
+fn an_envelope_that_holds_itself_or_another_one_is_read_once() {
+    let inner = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let outer = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    // Record 3 is a square, and record 4 an envelope around it. The outer envelope holds both.
+    let art = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 3, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&art, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(alone), Item::Path(nested)] = kids.as_slice() else { panic!("{kids:?}") };
+    let end = |path: &Path| path.subpaths[0].cubics[1][2];
+    // The inner envelope makes the square 100 pt wide, so it fills the outer one by itself.
+    assert!(near(nested.subpaths[0].start[0], 50.0) && near(nested.subpaths[0].start[1], 90.0), "{nested:?}");
+    assert!(near(end(nested)[0], 150.0) && near(end(nested)[1], 30.0), "{nested:?}");
+    assert!(end(alone)[0] < 150.0, "{alone:?}");
+    assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+    // Record 6 is the group the outer envelope holds, so this envelope holds its own group.
+    let cycle = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 6, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&cycle, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    assert!(matches!(kids.as_slice(), [Item::Path(_)]), "{kids:?}");
+    assert!(doc.warnings.iter().any(|w| w.contains("cyclic")), "{:?}", doc.warnings);
+}
+
+/// The strokes of [`synth::arrow_lines`] in order. The unpainted triangle after them only comes back
+/// right when the reader took the whole of each arrowhead record.
+fn arrow_strokes(doc: &crate::Document, what: &str) -> Vec<Stroke> {
+    let mut items = doc.layers[0].items.iter();
+    let Some(Item::Path(triangle)) = items.next_back() else { panic!("{what}: {:?}", doc.layers) };
+    assert_eq!((triangle.subpaths[0].start, &triangle.stroke), ([0.0, 100.0], &None), "{what}");
+    let strokes: Vec<Stroke> = items
+        .map(|item| match item {
+            Item::Path(path) => path.stroke.clone().unwrap_or_else(|| panic!("{what}: a path without its stroke")),
+            other => panic!("{what}: {other:?}"),
+        })
+        .collect();
+    assert_eq!(strokes.len(), 5, "{what}");
+    strokes
+}
+
+#[test]
+fn strokes_keep_the_arrowhead_of_each_end() {
+    // The older kind stores the same shape twelve times larger.
+    for (kind, size) in [(5, 1.0), (1, 12.0)] {
+        let art = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.25]].map(|p| p.map(|v| v * size));
+        for version in 8..=11u8 {
+            let what = format!("kind {kind} v{version}");
+            let doc = read(&synth::arrow_lines(kind, &art, version), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let strokes = arrow_strokes(&doc, &what);
+            let ends: Vec<_> = strokes.iter().map(|stroke| (stroke.start_arrow.is_some(), stroke.end_arrow.is_some())).collect();
+            // Art without a point draws nothing, and a closed path has no ends.
+            assert_eq!(ends, [(true, false), (false, true), (true, true), (false, false), (false, false)], "{what}");
+            let head = strokes[0].start_arrow.as_ref().expect("a start");
+            for other in [&strokes[1].end_arrow, &strokes[2].start_arrow, &strokes[2].end_arrow] {
+                assert!(other.as_ref().is_some_and(|other| std::sync::Arc::ptr_eq(other, head)), "{what}: one record, one arrowhead");
+            }
+            // One unit is four line widths, and y runs down.
+            let sides = head.outline.cubics.iter().map(|side| side[2]);
+            let corners: Vec<[f64; 2]> = std::iter::once(head.outline.start).chain(sides).collect();
+            let expected = [[-1.0, -2.0], [4.0, 0.0], [-1.0, 1.0], [-1.0, -2.0]];
+            assert_eq!(corners.len(), expected.len(), "{what}: {corners:?}");
+            assert!(corners.iter().zip(expected).all(|(got, want)| near(got[0], want[0]) && near(got[1], want[1])), "{what}: {corners:?}");
+            assert!(head.outline.closed, "{what}");
+            assert_eq!(
+                doc.warnings,
+                ["arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing (4)"],
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arrowheads_that_are_not_filled_shapes_are_left_off_with_a_warning() {
+    let art = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]];
+    for (kind, warning) in [
+        (2, "arrowheads drawn as an outline were left off (4)"),
+        (6, "arrowheads drawn as an outline were left off (4)"),
+        (3, "arrowheads of an unknown kind were left off (4)"),
+    ] {
+        let what = format!("kind {kind}");
+        let doc = read(&synth::arrow_lines(kind, &art, 9), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&doc, &what), [(false, false); 5], "{what}");
+        assert_eq!(doc.warnings, [warning], "{what}");
+    }
+}
+
+/// Whether each stroke of [`arrow_strokes`] has an arrowhead at its start and at its end.
+fn arrow_ends(doc: &crate::Document, what: &str) -> Vec<(bool, bool)> {
+    arrow_strokes(doc, what).iter().map(|stroke| (stroke.start_arrow.is_some(), stroke.end_arrow.is_some())).collect()
+}
+
+/// The paths of the drawing have 14 nodes.
+#[test]
+fn arrowhead_art_does_not_spend_the_nodes_of_the_paths() {
+    let limits = Limits { max_nodes: 14, ..Limits::default() };
+    let art: Vec<[f64; 2]> = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]].into_iter().cycle().take(15).collect();
+    for version in 8..=11u8 {
+        let what = format!("v{version}");
+        let full = read(&synth::arrow_lines(5, &art[..14], version), limits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&full, &what), [(true, false), (false, true), (true, true), (false, false), (false, false)], "{what}");
+        let past = read(&synth::arrow_lines(5, &art, version), limits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&past, &what), [(false, false); 5], "{what}");
+        assert_eq!(past.warnings, ["arrowheads past the safety limit were left off (4)"], "{what}");
+    }
+}
+
+/// A record counts its points in 16 bits, so art of 65,535 points has no room for one more.
+#[test]
+fn a_synthetic_arrowhead_of_as_many_points_as_a_record_can_count_opens() {
+    let art = vec![[0.0, 0.0]; 65_535];
+    for version in [8, 9] {
+        let what = format!("v{version}");
+        let doc = read(&synth::arrow_lines(5, &art, version), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&doc, &what), [(false, false); 5], "{what}");
+        assert_eq!(doc.warnings, ["arrowheads that are too large or have too many points were left off (4)"], "{what}");
     }
 }
 
@@ -814,6 +1234,20 @@ fn path_nodes_do_not_spend_the_object_budget() {
     assert_eq!(count_cubics(&doc.layers[0].items), 128);
     let err = read(&bytes, Limits { max_nodes: 127, ..limits }).expect_err("one node past the limit");
     assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read");
+}
+
+/// The square and the triangle have 7 nodes, and the outline of the envelope has 4 more.
+#[test]
+fn the_outline_of_an_envelope_does_not_spend_the_nodes_of_the_paths() {
+    let corners = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    for version in 8..=11u8 {
+        let bytes = synth::in_perspective(&[("Path", synth::perspective_test_square())], corners, version);
+        let limits = Limits { max_nodes: 7, ..Limits::default() };
+        let doc = read(&bytes, limits).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(matches!(doc.layers[0].items.as_slice(), [Item::Group(_), Item::Path(_)]), "v{version}: {:?}", doc.layers);
+        let err = read(&bytes, Limits { max_nodes: 6, ..limits }).expect_err("one node past the limit");
+        assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read", "v{version}");
+    }
 }
 
 #[test]
@@ -834,7 +1268,9 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 17);
+    for version in 8..=11 {
+        assert!(seeds.iter().any(|(name, _)| *name == format!("demo-v{version}.fh")), "version {version}");
+    }
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }
