@@ -101,13 +101,10 @@ impl Trailing {
     }
 }
 
-/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
-/// menus.
+/// The start of the bar in every window frame: the brand mark, the ArtCraft mark, Home and the menus.
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
-    if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
-        let image = || (*brand::image()).clone();
-        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
-    }
+    let image = || (*brand::image()).clone();
+    Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
     // A `Picture` takes no click, so the mark is the icon of a button.
     let about = tl!("About VectorCraft");
     let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);

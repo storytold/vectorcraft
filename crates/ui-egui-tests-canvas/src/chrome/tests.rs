@@ -252,28 +252,30 @@ fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
     bar
 }
 
-/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
-/// one, and stays inside the bar at UI scales 1 and 2.
+/// The app icon, the ArtCraft mark and Home start the bar in that order in every window frame, on one line, and stay
+/// inside the bar at UI scales 1 and 2 and in a narrow window.
 #[test]
-fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+fn the_app_icon_and_the_artcraft_mark_sit_left_of_home_in_every_window_frame() {
     use craft::host::target::WindowChrome;
-    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+    for chrome in [WindowChrome::Integrated, WindowChrome::Native, WindowChrome::Inset] {
         let mut bar = app_bar_in(chrome);
-        for scale in [1.0_f32, 2.0] {
+        for (scale, width) in [(1.0_f32, 1600.0_f32), (2.0, 1600.0), (2.0, 800.0)] {
+            let case = format!("{chrome:?} at scale {scale}, {width} wide");
             bar.app().session.prefs.ui_scaling = f64::from(scale);
             bar.fixture.ctx().set_zoom_factor(scale);
-            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.fixture.window(egui::vec2(width, 1000.0) / scale);
             bar.settle();
-            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
-            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
-            let home = rect("Home").expect("Home shows");
+            let rect = |name: &str| bar.app_bar_control(name).unwrap_or_else(|| panic!("{case}: {name} is missing from {:?}", bar.names())).rect;
+            let (icon, mark, home) = (rect("VectorCraft"), rect("About VectorCraft"), rect("Home"));
             let window = bar.fixture.ctx().content_rect();
             let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
-            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
-            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
-            let icon = rect("VectorCraft");
-            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
-            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+            let strip = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), title));
+            for (name, rect) in [("the app icon", icon), ("the mark", mark), ("Home", home)] {
+                assert!(strip.contains_rect(rect), "{case}: {name} at {rect:?} is outside the {title} pt bar");
+                assert!((rect.center().y - mark.center().y).abs() <= 1.0, "{case}: {name} at {rect:?} is not level with the mark {mark:?}");
+            }
+            assert!(icon.right() <= mark.left(), "{case}: the app icon {icon:?} is not left of the mark {mark:?}");
+            assert!(mark.right() <= home.left(), "{case}: the mark {mark:?} is not left of Home {home:?}");
         }
     }
 }
