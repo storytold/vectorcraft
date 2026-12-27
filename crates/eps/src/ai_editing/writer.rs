@@ -43,7 +43,7 @@ mod variables;
 pub(super) use blends::FILE_OBJECTS_LOOKED_AT;
 pub(super) use blends::{BLENDS, FileBlends, counted_at_full_size, symbols_at_full_size, unbaked_blends};
 #[cfg(test)]
-pub(super) use brushes::{BRUSH_EFFECTS, BRUSHES};
+pub(super) use brushes::{BRUSH_EFFECTS, BRUSH_SEEDS, BRUSHES};
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,

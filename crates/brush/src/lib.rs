@@ -25,6 +25,7 @@ use std::sync::Arc;
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
@@ -39,7 +40,8 @@ pub use serde_json;
 pub const DOC_KEY: &str = "brushes";
 /// Key of the current brush name (used by the Paintbrush tool) in `Document::unknown`.
 pub const CURRENT_KEY: &str = "currentBrush";
-/// Key of the Scatter seed aliases in `Document::unknown`.
+/// Key of the aliases that brushes under another name take their random variation from in
+/// `Document::unknown`.
 pub const SEED_NAMES: &str = "brushSeedNames";
 
 /// A named brush.
@@ -1267,7 +1269,7 @@ impl BrushLookup {
 
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
     /// ([`resolve_stroke`]).
-    fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+    pub fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
         resolve_stroke(doc, stroke, |key, name| {
             let Some(key) = key else { return self.get(doc, name).map(|brush| (brush, false)) };
             doc.placed_brush_owner(key)?;
@@ -1355,7 +1357,12 @@ pub fn with_placed_brushes(doc: &Document) -> std::borrow::Cow<'_, Document> {
 /// The placed documents in the art of the brushes that visible strokes of `art` draw with, those of
 /// the brushes used in that art included.
 pub fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
-    dependencies(doc, |f| art.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c))), |n, f| walk_with_masks(n, &mut |c| f(c)))
+    dependencies(doc, |f| art.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c))), |n, f| walk_with_masks(n, &mut |c| f(c)), false)
+}
+
+/// [`brush_dependencies`] of hidden strokes too, whose brushes an editable copy keeps.
+fn all_brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+    dependencies(doc, |f| art.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c))), |n, f| walk_with_masks(n, &mut |c| f(c)), true)
 }
 
 /// [`brush_dependencies`] of what drawing shows: `drawn` without its hidden objects and template
@@ -1367,7 +1374,9 @@ pub fn drawn_brush_dependencies(doc: &Document, drawn: &[&Node], resources: &[&N
         drawn.iter().for_each(|n| walk_shown(n, false, &mut |c| f(c)));
         resources.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c)));
     };
-    dependencies(doc, art, |n, f| if hidden_too { walk_with_masks(n, &mut |c| f(c)) } else { walk_shown(n, true, &mut |c| f(c)) })
+    let in_brush =
+        |n: &Node, f: &mut dyn FnMut(&Node)| if hidden_too { walk_with_masks(n, &mut |c| f(c)) } else { walk_shown(n, true, &mut |c| f(c)) };
+    dependencies(doc, art, in_brush, false)
 }
 
 /// Visit `n` and what drawing shows in it, the art of opacity masks that are not disabled included,
@@ -1391,12 +1400,221 @@ pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
     walk(n, forced, false, f);
 }
 
+/// A brush of a placed file that strokes in the file's art use.
+struct FileBrush {
+    /// The placement key of the file.
+    key: String,
+    /// The name in the file's library.
+    name: String,
+    /// The name its random variation starts from ([`SEED_NAMES`]).
+    seed: String,
+    brush: Brush,
+}
+
+impl FileBrush {
+    /// Whether `brush` draws as this one does, its variation starting from `seed`. A brush whose art
+    /// uses resources or brushes of its file is like no other.
+    fn is_like(&self, brush: &Brush, seed: &str) -> bool {
+        self.seed == seed && self.brush.kind == brush.kind && !self.brush.art().into_iter().any(uses_file)
+    }
+}
+
+/// Whether brush art `n` uses resources or brushes of the file it is from.
+fn uses_file(n: &Node) -> bool {
+    let mut brushed = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| brushed |= brushed_strokes(n).next().is_some());
+    brushed || vectorcraft_doc::placed_document::uses_resources(n)
+}
+
+/// The brushes `uses` lists of files placed in `doc`, by placement key, with those that the art of
+/// these brushes strokes with, each read once; and the names of the brushes that the files do not
+/// have or that can't be read.
+fn file_brushes(
+    doc: &Document,
+    uses: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> (Vec<FileBrush>, std::collections::HashSet<String>) {
+    let (mut found, mut missing) = (vec![], std::collections::HashSet::new());
+    for (key, mut pending) in uses {
+        let Some(source) = doc.placed_brush_owner(&key) else {
+            missing.extend(pending);
+            continue;
+        };
+        let mut seen = pending.clone();
+        while let Some(name) = pending.pop_first() {
+            let Some(brush) = stored_brush(&source, &name) else {
+                missing.insert(name);
+                continue;
+            };
+            let brush = as_drawn(&source, brush);
+            for root in brush.art() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                    let used = brushed_strokes(n).filter_map(|stroke| stroke.brush.as_ref());
+                    pending.extend(used.filter(|name| seen.insert((*name).clone())).cloned());
+                });
+            }
+            found.push(FileBrush { key: key.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
+        }
+    }
+    (found, missing)
+}
+
+/// The brush names that `doc` uses: those of its library, stored entries that can't be read
+/// included, and those its graphic styles and strokes name, including strokes in brush art.
+/// Strokes that use a placed file's brush reserve no name in the document.
+fn names_in_use(doc: &Document, library: &[Brush]) -> std::collections::HashSet<String> {
+    let mut names: std::collections::HashSet<String> = library.iter().map(|b| b.name.clone()).collect();
+    let stored = doc.unknown.get(DOC_KEY).and_then(serde_json::Value::as_array).into_iter().flatten();
+    names.extend(stored.filter_map(|entry| Some(entry.get("name")?.as_str()?.to_owned())));
+    for root in doc.art_roots().map(Arc::as_ref).chain(library.iter().flat_map(Brush::art)) {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            names.extend(brushed_strokes(n).filter(|stroke| stroke.brush_placement.is_none()).filter_map(|stroke| stroke.brush.clone()));
+        });
+    }
+    names.extend(doc.graphic_styles.iter().flat_map(|style| &style.appearance.items).filter_map(|item| match item {
+        AppearanceItem::Stroke(stroke) => stroke.brush.clone(),
+        AppearanceItem::Fill(_) => None,
+    }));
+    names
+}
+
+/// `doc` with the brushes that the art of its placed files strokes with in its own library, for a
+/// copy of the document that replaces the files with their art and holds one brush library. Once
+/// [`Document::with_placed_art`] mounts the files, the strokes of their art, symbols and patterns
+/// name those brushes ([`Document::set_carried_brushes`]). A brush that the document has with the
+/// same name and look is used as it is; any other is added, under its own name when nothing in the
+/// document uses that, else numbered ("Name 2", "Name 3"…). Its random variation starts from the name
+/// it has in its file ([`SEED_NAMES`]) and from the coordinates of the path it draws, so the art of a
+/// file that is moved, scaled or rotated gets other random values than the canvas shows. A stroke
+/// whose file or brush can't be read keeps its brush name, and draws with the document's own brush of
+/// that name when there is one. With `editable`, the brushes are those of the art that editable copies
+/// are made from ([`Document::with_editable_placed_art`]). Borrowed when no stroke needs another name
+/// or brush.
+pub fn carry_placed_brushes(doc: &Document, editable: bool) -> std::borrow::Cow<'_, Document> {
+    use std::borrow::Cow;
+
+    let Cow::Owned(mut scoped) = with_placed_brushes(doc) else { return Cow::Borrowed(doc) };
+    scoped.scope_placed_brushes(all_brush_dependencies);
+    let (found, missing) = {
+        // The files are mounted for this search alone.
+        let _reads = doc.nest_placed_reads();
+        let mounted = if editable { scoped.with_editable_placed_art() } else { scoped.with_placed_art() };
+        file_brushes(&mounted, mounted.mounted_brush_uses())
+    };
+    let mut out = doc.clone();
+    let Some(names) = join_brushes(&mut out, &found, missing) else { return Cow::Borrowed(doc) };
+    out.set_carried_brushes(names, all_brush_dependencies);
+    Cow::Owned(out)
+}
+
+/// Put the brushes that strokes of `doc` name with the placed file they are from
+/// ([`StrokeLayer::brush_placement`]) in its own library, as [`carry_placed_brushes`] does, and name
+/// them there: art made of a placed document that stays in the document has these strokes. A brush
+/// that can't be read, or whose art uses images, patterns, symbols or placed files that `doc` does
+/// not hold, is not added, and its strokes name the document's own brush of that name.
+pub fn join_placed_brushes(doc: &mut Document) {
+    let mut uses = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for root in doc.art_roots() {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            for stroke in brushed_strokes(n) {
+                if let (Some(key), Some(name)) = (&stroke.brush_placement, &stroke.brush) {
+                    uses.entry(key.to_string()).or_default().insert(name.clone());
+                }
+            }
+        });
+    }
+    if uses.is_empty() {
+        return;
+    }
+    let (mut found, mut missing) = file_brushes(doc, uses);
+    found.retain(|file| {
+        let held = doc.holds_placed_resources(&file.key) || !file.brush.art().into_iter().any(vectorcraft_doc::placed_document::uses_resources);
+        if !held {
+            missing.insert(file.name.clone());
+        }
+        held
+    });
+    let names = join_brushes(doc, &found, missing).unwrap_or_default();
+    for root in doc.art_roots_mut() {
+        vectorcraft_doc::placed_document::name_joined_brushes(root, &names);
+    }
+}
+
+/// Give the brushes `found` a place in `doc`'s library: a brush that `doc` has with the same name and
+/// look, else the brush itself, under its own name when neither `doc` nor `reserved` has that, else
+/// numbered. → the names here of those whose names differ from the ones in their files; `None` when
+/// none does and no brush was added.
+fn join_brushes(
+    doc: &mut Document,
+    found: &[FileBrush],
+    reserved: std::collections::HashSet<String>,
+) -> Option<vectorcraft_doc::placed_document::CarriedBrushes> {
+    if found.is_empty() {
+        return None;
+    }
+    let own = library(doc);
+    let mut taken = reserved;
+    taken.extend(names_in_use(doc, &own));
+    let own: HashMap<&str, &Brush> = own.iter().map(|b| (b.name.as_str(), b)).collect();
+    // The next number to try for each name, and the places in `found` of the brushes added so far, by
+    // their names in their files.
+    let mut next: HashMap<&str, u64> = HashMap::new();
+    let mut alike: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut given: Vec<String> = Vec::with_capacity(found.len());
+    let mut added = vec![];
+    let mut names = vectorcraft_doc::placed_document::CarriedBrushes::new();
+    for (i, file) in found.iter().enumerate() {
+        let name = file.name.as_str();
+        let held = own.get(name).filter(|b| file.is_like(b, seed_name(doc, name))).map(|_| name.to_owned());
+        let held = held.or_else(|| {
+            let same = alike.get(name)?.iter().find(|&&j| file.is_like(&found[j].brush, &found[j].seed))?;
+            Some(given[*same].clone())
+        });
+        let name_here = held.unwrap_or_else(|| {
+            let from = next.entry(name).or_insert(2);
+            let mut free = name.to_owned();
+            while !taken.insert(free.clone()) {
+                free = format!("{name} {from}");
+                *from += 1;
+            }
+            alike.entry(name).or_default().push(i);
+            added.push(i);
+            free
+        });
+        if name_here != name {
+            names.entry(file.key.clone()).or_default().insert(file.name.clone(), name_here.clone());
+        }
+        given.push(name_here);
+    }
+    if added.is_empty() && names.is_empty() {
+        return None;
+    }
+    let same_names = std::collections::BTreeMap::new();
+    let brushes: Vec<Brush> = added
+        .iter()
+        .map(|&i| {
+            let file = &found[i];
+            let mut brush = Brush { name: given[i].clone(), kind: file.brush.kind.clone() };
+            for art in brush.art_mut() {
+                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.key, names.get(&file.key).unwrap_or(&same_names));
+            }
+            brush
+        })
+        .collect();
+    append(doc, &brushes);
+    for &i in &added {
+        set_seed_name(doc, &given[i], &found[i].seed);
+    }
+    Some(names)
+}
+
 /// The placed documents in the art of the brushes that visible strokes of the objects `art` visits
-/// draw with. `in_brush` visits the objects of a brush's art to look at.
+/// draw with, hidden strokes included with `hidden`. `in_brush` visits the objects of a brush's art to
+/// look at.
 fn dependencies(
     doc: &Document,
     art: impl Fn(&mut dyn FnMut(&Node)),
     in_brush: impl Fn(&Node, &mut dyn FnMut(&Node)),
+    hidden: bool,
 ) -> Vec<vectorcraft_doc::PlacedDocument> {
     // The built-in brushes carry no placed artwork.
     if !doc.unknown.contains_key(DOC_KEY) {
@@ -1405,13 +1623,8 @@ fn dependencies(
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = std::collections::BTreeSet::new();
     let mut enqueue = |node: &Node, pending: &mut std::collections::BTreeSet<String>| {
-        let type_path = match &node.kind {
-            NodeKind::Text(text) => text.type_path_paint.as_deref(),
-            _ => None,
-        };
-        for item in node.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
-            if let AppearanceItem::Stroke(stroke) = item
-                && stroke.visible
+        for stroke in brushed_strokes(node) {
+            if (hidden || stroke.visible)
                 && stroke.brush_placement.is_none()
                 && let Some(name) = &stroke.brush
                 && seen.insert(name.clone())
@@ -1589,6 +1802,24 @@ pub fn append(doc: &mut Document, added: &[Brush]) {
     if added.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
+}
+
+/// The name that the random variation of `doc`'s brush `name` starts from: the one [`SEED_NAMES`] has
+/// for it, else its own.
+pub fn seed_name<'a>(doc: &'a Document, name: &'a str) -> &'a str {
+    doc.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name)
+}
+
+/// Make the random variation of `doc`'s brush `name` start from `seed` ([`seed_name`]).
+fn set_seed_name(doc: &mut Document, name: &str, seed: &str) {
+    if seed_name(doc, name) == seed {
+        return;
+    }
+    let aliases = doc.unknown.entry(SEED_NAMES).or_insert_with(|| serde_json::json!({}));
+    if !aliases.is_object() {
+        *aliases = serde_json::json!({});
+    }
+    aliases[name] = serde_json::Value::String(seed.to_owned());
 }
 
 /// Preserve the random stroke placements of brushes copied under private resource names.
@@ -1931,16 +2162,16 @@ fn stroke_pieces_at(
     let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key));
     let owner = owner.as_deref().unwrap_or(doc);
     let name = brush.name.as_str();
-    let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
+    let salt = seed_name(owner, name);
     let seed_of = |salt| match source_path {
         Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
         None => track::seed_of(bp, salt, origin),
     };
     let seed = std::cell::OnceCell::new();
-    let scatter_seed = || *seed.get_or_init(|| seed_of(seed_name));
+    let scatter_seed = || *seed.get_or_init(|| seed_of(salt));
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(name)),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(salt)),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(salt)),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed(), room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, room),
@@ -2115,7 +2346,9 @@ fn brush_paint_items(n: &mut Node) -> impl Iterator<Item = &mut AppearanceItem> 
     n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items))
 }
 
-fn mark_brush_overprints(n: &mut Node) {
+/// Make the art `n` of a stroke's brush ([`stroke_pieces`]) overprint as an overprinting stroke does:
+/// its fills and strokes in Normal mode, colorized images and type.
+pub fn mark_brush_overprints(n: &mut Node) {
     for item in brush_paint_items(n) {
         if item.blend() == BlendMode::Normal {
             *item.overprint_mut() = true;

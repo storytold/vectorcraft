@@ -3347,6 +3347,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         let mut out = vec![];
         let threaded = super::threads::frames(d);
         let mut selected = sel.objects.clone();
+        let placed_brushes = super::pathops::PlacedBrushes::name();
         for id in &roots {
             let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
@@ -3355,6 +3356,9 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
                 selected.extend_from_slice(&out[from..]);
             }
         }
+        drop(placed_brushes);
+        // Art that keeps strokes of a placed file, such as that of an opacity mask, keeps their brushes.
+        vectorcraft_brush::join_placed_brushes(d);
         if selected != sel.objects {
             sel.set(selected);
         }
