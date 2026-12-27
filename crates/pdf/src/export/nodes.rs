@@ -249,8 +249,66 @@ fn on_page(m: &Measured, page: Rect) -> bool {
 }
 
 /// Whether `b` is a box with an area.
-fn has_area(b: Rect) -> bool {
+pub(super) fn has_area(b: Rect) -> bool {
     b.x0 < b.x1 && b.y0 < b.y1
+}
+
+/// How far the `f32` numbers of a file can move art between `v0` and `v1` that it writes in a space placed
+/// at `scale`; 0 where that is less than 0.01. The control points of a cubic segment lie at most 5 times
+/// as far from the origin as the segment does.
+fn rounding(v0: f64, v1: f64, scale: f64) -> f64 {
+    let off = 5.0 * v0.abs().max(v1.abs()) * f64::from(f32::EPSILON) / 2.0 * scale;
+    if off >= 0.01 { off } else { 0.0 }
+}
+
+/// `b` grown by how far the numbers of a file can move the art in it ([`rounding`]).
+pub(super) fn rounded_out(b: Rect) -> Rect {
+    b.inflate(rounding(b.x0, b.x1, 1.0), rounding(b.y0, b.y1, 1.0))
+}
+
+/// `shown`, the box of art that is written in the box `own` and placed by `placed`, grown by how far the
+/// numbers of a file can move it ([`rounding`]).
+pub(super) fn placed_out(own: Rect, placed: Affine, shown: Rect) -> Rect {
+    let [a, b, c, d, ..] = placed.as_coeffs();
+    let scale = (a * a + b * b + c * c + d * d).sqrt();
+    let off = rounding(own.x0, own.x1, scale).max(rounding(own.y0, own.y1, scale));
+    shown.inflate(off, off)
+}
+
+/// Whether `n` holds a placed document, and the names of the symbols that it shows.
+fn placed_art(n: &Node) -> (bool, HashSet<&str>) {
+    let (mut placed, mut symbols) = (false, HashSet::new());
+    n.walk(&mut |c| match &c.kind {
+        NodeKind::PlacedDocument(_) => placed = true,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            symbols.insert(symbol.as_str());
+        }
+        NodeKind::Text(t) => symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())),
+        _ => {}
+    });
+    (placed, symbols)
+}
+
+/// The names of the symbols of `doc` whose art holds a placed document, itself or in the symbols it shows.
+fn symbols_placing(doc: &Document) -> HashSet<&str> {
+    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut left = vec![];
+    for symbol in &doc.symbols {
+        let (placed, shown) = placed_art(&symbol.art);
+        if placed {
+            left.push(symbol.name.as_str());
+        }
+        for name in shown {
+            shown_in.entry(name).or_default().push(&symbol.name);
+        }
+    }
+    let mut placing = HashSet::new();
+    while let Some(name) = left.pop() {
+        if placing.insert(name) {
+            left.extend(shown_in.get(name).into_iter().flatten());
+        }
+    }
+    placing
 }
 
 /// The points of patch (`r`, `c`) of valid mesh `m` in the order a Type 6 shading lists them: down
@@ -1179,6 +1237,11 @@ impl Exporter<'_> {
             let mask_art = self.image_left_out.is_some();
             if !mask_art || rects_overlap(area, page) {
                 let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
+                let paper = self.paper;
+                let within = paper.intersect(rounded_out(area));
+                if has_area(within) {
+                    self.paper = within;
+                }
                 let page = if narrow { page.intersect(area) } else { page };
                 if let Some(fill) = &fill {
                     let text = matches!(clip.kind, NodeKind::Text(_));
@@ -1188,6 +1251,7 @@ impl Exporter<'_> {
                 } else {
                     self.children(s, &rest, page);
                 }
+                self.paper = paper;
             }
             self.art_clips.pop();
             s.pop();
@@ -1361,7 +1425,7 @@ impl Exporter<'_> {
             && (printable || self.non_printing)
             && let Some(&i) = self.layer_index.get(&address(n))
         {
-            self.pdf_layer(s, n, i, page);
+            self.pdf_layer(s, n, i, page, measured);
             return;
         }
         if !force && !n.visible {
@@ -1526,11 +1590,91 @@ impl Exporter<'_> {
     /// Draw layer `n` as PDF layer `i`: hidden layers and sublayers are written too (their group
     /// is off).
     #[inline(never)]
-    fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect) {
+    fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect, measured: Option<&Measured>) {
         let enclosing = std::mem::replace(&mut self.in_layer, address(n));
-        let paper = self.paper;
-        crate::forms::layer_form(s, i, paper, |s| self.node(s, n, page, true));
+        let own = measured.is_none().then(|| self.measure(n));
+        let measured = measured.or(own.as_ref());
+        let area = self.layer_area(n, measured);
+        crate::forms::layer_form(s, i, area, |s| self.measured_node(s, n, page, true, measured));
         self.in_layer = enclosing;
+    }
+
+    /// The area the layer paints within the page and open clips. Uses the full available area
+    /// when the layer paints nothing there or its bounds are uncertain.
+    fn layer_area(&self, n: &Node, measured: Option<&Measured>) -> Rect {
+        let mut certain = true;
+        let drawn = measured.and_then(|m| self.drawn_box(n, m, self.paper, &mut certain));
+        drawn.filter(|_| certain).unwrap_or(self.paper)
+    }
+
+    /// The box of what `n` paints within `within`. Hidden PDF layers count too.
+    /// Clears `certain` if the bounds may miss painted art.
+    fn drawn_box(&self, n: &Node, measured: &Measured, within: Rect, certain: &mut bool) -> Option<Rect> {
+        if n.opacity <= 0.0 {
+            return None;
+        }
+        let written = self.written();
+        let bounds = match &n.kind {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+                let members = n.editing_children().iter().zip(&measured.members).filter(|(c, _)| written.writes(c));
+                // Its own fills and strokes go round members that paint nothing too.
+                if n.appearance.items.iter().any(|i| self.item_shows(i)) {
+                    *certain &= !self.brushed(n) && !self.places_document(n);
+                    n.visual_of_members(members.map(|(_, m)| m.bounds))
+                } else {
+                    return members.map(|(c, m)| self.drawn_box(c, m, within, certain)).fold(None, craft_geom::union_opt);
+                }
+            }
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                *certain &= !self.brushed(n);
+                let whole = measured.bounds?;
+                let (clip, clipped) = vectorcraft_doc::split_clipping_path(children)?;
+                let paint = clip.clip_paint();
+                let shows = |part: &Node| {
+                    self.draws_something(part)
+                        && match &part.kind {
+                            NodeKind::Text(t) => self.painted_type_box(part, t, Some(whole)).is_some(),
+                            _ => true,
+                        }
+                };
+                let painted = [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(shows);
+                if painted || !whole.is_finite() || n.appearance.items.iter().any(|i| self.item_shows(i)) {
+                    Some(whole)
+                } else {
+                    let within = within.intersect(rounded_out(whole));
+                    let mut inside = true;
+                    let members = clipped.filter(|c| written.writes(c)).map(|c| self.drawn_box(c, &self.measure(c), within, &mut inside));
+                    let art = members.fold(None, craft_geom::union_opt);
+                    return if inside { art } else { Some(within).filter(|b| has_area(*b)) };
+                }
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } if !self.draws_something(n) => None,
+            NodeKind::Text(t) => {
+                *certain &= !self.brushed(n) && !self.places_document(n);
+                let past = measured.bounds.is_some_and(|b| b.is_finite() && !has_area(rounded_out(b).intersect(within)));
+                if past || !*certain {
+                    return None;
+                }
+                self.type_box(n, t, measured.bounds)
+            }
+            _ => {
+                *certain &= !self.brushed(n) && !self.places_document(n);
+                measured.bounds
+            }
+        }?;
+        if !bounds.is_finite() {
+            *certain = false;
+            return None;
+        }
+        let bounds = rounded_out(bounds).intersect(within);
+        has_area(bounds).then_some(bounds)
+    }
+
+    /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in the symbols
+    /// it shows.
+    fn places_document(&self, n: &Node) -> bool {
+        let (placed, symbols) = placed_art(n);
+        placed || symbols.iter().any(|name| self.symbols_placing.get_or_init(|| symbols_placing(self.doc)).contains(name))
     }
 
     /// Open opacity mask `m` over what is drawn next, which paints in the box `area` (anywhere on `page`
@@ -4332,6 +4476,40 @@ mod tests {
         assert!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
         let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
         (pixels, MASKS_DRAWN.get())
+    }
+
+    #[test]
+    fn a_box_grows_by_the_rounding_of_the_space_its_art_is_written_in() {
+        let own = Rect::new(16_384.0, 0.0, 16_384.000_9, 1.0);
+        let enlarged = Affine::new([4096.0, 0.0, 0.0, 1.0, -4096.0 * 16_384.0, 0.0]);
+        let shown = enlarged.transform_rect_bbox(own);
+        // The file holds 16384 for the right edge.
+        let moved = shown.x1 - (enlarged * craft_geom::Point::new(f64::from(own.x1 as f32), 0.0)).x;
+        assert!(moved > 3.0 && placed_out(own, enlarged, shown).x1 >= shown.x1 + moved, "{moved}");
+        assert_eq!(placed_out(own, Affine::IDENTITY, own), own);
+        let near = Rect::new(-1000.0, 0.0, 1000.0, 10.0);
+        assert_eq!(rounded_out(near), near);
+    }
+
+    #[test]
+    fn symbols_that_hold_each_other_end_the_search_for_placed_documents() {
+        let mut d = Document::new(10.0, 10.0);
+        let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
+            key: "placed-1".into(),
+            bounding: true,
+            page_box: vectorcraft_doc::placed_document::PageBox::Crop,
+            width: 4.0,
+            height: 2.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let first = Node::group(NodeId(0), vec![instance("Second").into(), Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))).into()]);
+        for (name, art) in [("First", first), ("Second", instance("First")), ("Loop", instance("Loop"))] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        assert_eq!(symbols_placing(&d), HashSet::from(["First", "Second"]));
     }
 
     /// An instance of a dynamic symbol whose art holds an instance of the same symbol with the same

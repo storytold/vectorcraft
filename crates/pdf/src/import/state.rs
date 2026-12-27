@@ -899,6 +899,8 @@ pub(super) struct Builder<'p> {
     pub(super) intent_cmyk: Option<Vec<u8>>,
     /// Whether this app wrote the file ([`crate::file_info::written_here`]).
     pub(super) written_here: bool,
+    /// The clip to the box of a layer's form comes next ([`Scan::layer_forms`]).
+    pub(super) layer_begins: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
