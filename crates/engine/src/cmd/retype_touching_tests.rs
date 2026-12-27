@@ -5,12 +5,13 @@ use craft_geom::{FillRule, PathData};
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, RetypeIndex};
+use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NEAR_FITS, RetypeIndex, Script};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::{
-    COMPARED, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Part, PartReading, Piece, Reading, Room, Run, Search, Step,
-    Touching, anchors, best_row, cut_parts, fitted, near_keys, on_one_line, read, read_batch, reading_from_fits, reading_of, runs, separated,
+    COMPARED, Cut, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Near, Part, PartReading, Piece, RUN_OUTLINES, Reading, Room,
+    Run, Search, Step, Touching, anchors, best_row, cut_parts, fitted, near_keys, on_one_line, prefer_whole_glyphs, preferred_face, read, read_batch,
+    read_latin, reading_from_fits, reading_of, runs, separated, unread_ink,
 };
 use crate::Session;
 
@@ -96,6 +97,123 @@ fn a_part_is_read_as_its_letters_from_the_left() {
             assert!((m.scale * 1000.0 - size).abs() < size * 0.03 && m.origin.y.abs() < size * 0.03, "{} at {:?}", m.scale, m.origin);
         }
     }
+}
+
+#[test]
+fn many_fonts_are_compared_by_their_latin_characters_first() {
+    let d = document();
+    let faces = bundled().loaded_faces();
+    assert!(faces.len() * RUN_OUTLINES > NEAR_FITS, "{} fonts have more outlines than a run is compared with", faces.len());
+    let read_with = |text: &str, faces: &[Arc<FontFace>]| {
+        let pieces = [piece(0, touching(text, 36.0))];
+        let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![]], script: None, tolerance: TOLERANCE };
+        let (read, _) = read(&search, &mut Room::new(1), || faces.to_vec()).unwrap();
+        let [part] = <[Touching; 1]>::try_from(read).unwrap_or_else(|read| panic!("{text}: {} parts are read", read.len()));
+        part.letters
+    };
+    let others = |letters: &[Letter]| letters.iter().flat_map(|l| &l.matches).filter(|m| !Script::Roman.has(m.ch)).count();
+    // One font has room for all its characters: the o is also the Cyrillic and the Greek one.
+    assert!(others(&read_with("do", &[sans()])) > 0);
+    assert_eq!(others(&read_with("do", &faces)), 0, "letters that Latin reads take no comparison with other characters");
+    // What Latin does not read is compared with every character.
+    let letters = read_with("жд", &faces);
+    assert_eq!(letters.len(), 2);
+    assert!(letters.iter().zip("жд".chars()).all(|(l, ch)| l.matches.iter().any(|m| m.ch == ch)));
+}
+
+#[test]
+fn a_glyph_of_another_script_is_not_cut_into_latin_letters() {
+    let d = document();
+    let pieces = [piece(0, glyph('ж', 36.0)), piece(1, touching("do", 36.0))];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![], vec![]], script: None, tolerance: TOLERANCE };
+    // Both parts, as if Latin letters read them in two.
+    let mut read = [0, 1].map(|piece| {
+        let borders = vec![0.0, 10.0, 20.0];
+        let part = Part { piece, turn: 0.0, height: 24.0, borders, runs: vec![], faces: vec![], beside: vec![], limited: false };
+        let reading = Reading { spans: vec![(0, 1), (1, 2)], worst: 0.01, lines: vec![], lines_omitted: false, whole: vec![] };
+        (part, PartReading { best: Some(reading), incomplete: false })
+    });
+    let unknown = prefer_whole_glyphs(&search, &mut read, &bundled().loaded_faces(), None).unwrap();
+    assert!(unknown.is_empty(), "no limit is reached");
+    let [zhe, cut] = read.map(|(_, reading)| reading.best.unwrap());
+    assert_eq!(zhe.spans, [(0, 2)]);
+    assert!(zhe.whole.iter().any(|m| m.ch == 'ж' && m.face.id() == sans().id()));
+    assert_eq!(cut.spans, [(0, 1), (1, 2)], "the d and the o stay cut");
+}
+
+#[test]
+fn a_whole_latin_glyph_gives_way_to_a_closer_one_of_another_script() {
+    let d = document();
+    let pieces = [piece(0, glyph('ж', 36.0)), piece(1, touching("do", 36.0))];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![], vec![]], script: None, tolerance: TOLERANCE };
+    let part = |piece| {
+        let borders = vec![0.0, 10.0, 20.0];
+        Part { piece, turn: 0.0, height: 24.0, borders, runs: vec![], faces: vec![], beside: vec![], limited: false }
+    };
+    // The first part as if a Latin letter fitted it whole, and the second as if two did.
+    let latin = || {
+        let whole = vec![GlyphMatch { residual: TOLERANCE, ..n_match(sans()) }];
+        let whole = Reading { spans: vec![(0, 2)], worst: TOLERANCE, lines: vec![], lines_omitted: false, whole };
+        let split = Reading { spans: vec![(0, 1), (1, 2)], worst: 0.01, lines: vec![], lines_omitted: false, whole: vec![] };
+        [(part(0), whole), (part(1), split)].map(|(part, best)| (part, PartReading { best: Some(best), incomplete: false }))
+    };
+    let mut read = latin();
+    read[0].1.incomplete = true;
+    assert!(prefer_whole_glyphs(&search, &mut read, &bundled().loaded_faces(), None).unwrap().is_empty());
+    assert!(read[0].1.incomplete, "a limit that the Latin characters reached stays known");
+    let chars: Vec<char> = read[0].1.best.as_ref().unwrap().whole.iter().map(|m| m.ch).collect();
+    assert_eq!((chars.first(), chars.last()), (Some(&'ж'), Some(&'n')), "the closest one comes first");
+    // Without a comparison left, the whole glyph stays, and the letters of the other part are unsure.
+    let mut near = Near::left(&[], &[]);
+    near.work = 0;
+    let mut read = latin();
+    let unknown = prefer_whole_glyphs(&search, &mut read, &bundled().loaded_faces(), Some(&mut near)).unwrap();
+    assert_eq!(unknown, HashSet::from([1]));
+    let kept = &read[0].1;
+    assert!(kept.incomplete && kept.best.as_ref().unwrap().whole.iter().map(|m| m.ch).eq(['n']));
+}
+
+#[test]
+fn latin_letters_leave_half_of_the_shared_comparisons() {
+    let d = document();
+    let pieces = [piece(0, touching("жд", 36.0))];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![]], script: None, tolerance: TOLERANCE };
+    let mut room = Room::new(1);
+    let (parts, _) = cut_parts(&search, &mut room).unwrap();
+    assert_eq!(parts.len(), 1);
+    let mut near = Near::left(&[], &[]);
+    near.work = 2000;
+    let (read, left) = read_latin(&search, &mut room, parts, &bundled().loaded_faces(), None, Some(&mut near)).unwrap();
+    assert_eq!((read.len(), left.len(), near.work), (0, 1, 1000));
+}
+
+#[test]
+fn only_latin_readings_of_an_unread_outline_are_read_again() {
+    let cut = |piece| Cut::from_fits(piece, vec![], TOLERANCE);
+    let (mut known, mut latin) = (vec![cut(0)], vec![cut(1), cut(2)]);
+    let again = unread_ink(&|cuts| cuts.keys().copied().filter(|piece| *piece < 2).collect(), &mut known, &mut latin);
+    assert_eq!(again.iter().map(|part| part.piece).collect::<Vec<_>>(), [1]);
+    assert_eq!([known, latin].map(|cuts| cuts.iter().map(Cut::piece).collect::<Vec<_>>()), [[0], [2]]);
+}
+
+#[test]
+fn of_fonts_about_as_close_the_first_one_compared_is_set() {
+    let [first, second, third] = [("Source Sans 3", "Regular"), ("Source Serif 4", "Regular"), ("Source Sans 3", "Bold")]
+        .map(|(family, style)| bundled().face(family, style).unwrap());
+    let order = [first.id(), second.id(), third.id()];
+    let fit = |face: &Arc<FontFace>, residual| GlyphMatch { residual, ..n_match(face.clone()) };
+    let set = |letters: &[Vec<GlyphMatch>], order: &[u32]| preferred_face(letters.iter().map(Vec::as_slice), order, TOLERANCE);
+    // The letter furthest from its glyph tells how close a font is; the second font's is 0.001 closer.
+    let near = [vec![fit(&first, 0.004), fit(&second, 0.009)], vec![fit(&second, 0.002), fit(&first, 0.010)]];
+    assert_eq!(set(&near, &order), Some(first.id()));
+    assert_eq!(set(&near, &[second.id(), first.id()]), Some(second.id()));
+    // A font that is clearly closer is taken wherever it comes.
+    let far = [vec![fit(&first, 0.004), fit(&second, 0.004)], vec![fit(&first, 0.012), fit(&second, 0.004)]];
+    assert_eq!(set(&far, &order), Some(second.id()));
+    // A font without a glyph for one of the letters is not taken.
+    let partial = [vec![fit(&first, 0.001), fit(&third, 0.004)], vec![fit(&third, 0.004)]];
+    assert_eq!(set(&partial, &order), Some(third.id()));
+    assert_eq!(set(&[vec![fit(&first, 0.001)], vec![fit(&third, 0.001)]], &order), None);
 }
 
 #[test]
