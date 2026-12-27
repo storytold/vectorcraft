@@ -69,6 +69,20 @@ fn scale_text_attributes_keeps_whole_point_advances() {
     assert!(moved.is_empty(), "{}", moved.join("\n"));
 }
 
+#[test]
+fn a_turned_glyph_is_centered_in_its_rounded_cell() {
+    let st = CharStyle { rotation: 30.0, ..style(13.0) };
+    let mut t = point("V", st);
+    let flat = layout(db(), &t);
+    t.set_whole_widths(false, false);
+    let rounded = layout(db(), &t);
+    let (a, b) = (&flat.glyphs[0], &rounded.glyphs[0]);
+    assert!((a.advance - b.advance).abs() > 1e-6);
+    assert_eq!(b.advance, a.advance.round());
+    let moved = b.xf * b.pivot - a.xf * a.pivot;
+    assert!((moved.x - (b.advance - a.advance) * 0.5).abs() < 1e-6 && moved.y.abs() < 1e-6);
+}
+
 /// Type with fractional advances has no such width to keep, and type that gets fractional advances
 /// back forgets it.
 #[test]

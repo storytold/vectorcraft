@@ -51,7 +51,7 @@ pub(crate) struct SGlyph {
     /// The Insert Aki Left and Right `adv` holds, in points: on the last glyph of its cluster, 0
     /// on the others. Justification does not stretch or narrow it.
     pub aki: f64,
-    /// The space Tsume ([`tighten`]) took before the cluster's ink, in points, on every glyph of
+    /// The space Tsume took before the cluster's ink, in points, on every glyph of
     /// its cluster: `dx` is that much smaller.
     pub tsume_shift: f64,
     /// The space Tsume took out of `adv`, in points: on the last glyph of its cluster, 0 on the
@@ -68,8 +68,14 @@ pub(crate) struct SGlyph {
     pub spacing: f64,
     /// Baseline shift in points (positive = up).
     pub bshift: f64,
-    /// Character rotation in degrees (counter-clockwise).
+    /// Counterclockwise rotation in degrees.
     pub rotation: f64,
+    /// Character Rotation turns the character about the middle of a cell of its own.
+    pub turns_in_cell: bool,
+    /// Placement within a turned horizontal cluster.
+    pub turn: Option<Turn>,
+    /// Distance in points from the pen to the prospective center of an unturned cluster.
+    pub flat_turn_center: Option<f64>,
     pub ascent: f64,
     pub descent: f64,
     pub leading: f64,
@@ -228,7 +234,39 @@ pub(crate) struct Wari {
     pub em: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turn {
+    /// Horizontal distance from this glyph's pen to the center of the turned cell.
+    pub cell: f64,
+    /// Horizontal distance from this glyph's original pen to the cluster center.
+    pub own: f64,
+    /// Height of the rotation center above the baseline.
+    pub up: f64,
+    /// This glyph's share of the turned cell, before spacing.
+    pub width: f64,
+}
+
+impl Turn {
+    pub fn scale(&mut self, k: f64) {
+        self.cell *= k;
+        self.own *= k;
+        self.width *= k;
+    }
+}
+
 impl SGlyph {
+    /// Scale the glyph and its horizontal placement.
+    pub(crate) fn scale_across(&mut self, k: f64) {
+        self.sx *= k;
+        self.dx *= k;
+        self.flat_turn_center = self.flat_turn_center.map(|center| center * k);
+        if let Some(t) = &mut self.turn {
+            t.scale(k);
+        }
+        self.kern_shift = (self.kern_shift - self.aki_shift) * k + self.aki_shift;
+        self.lead *= k;
+    }
+
     /// A space between words. Not a space inside a warichu block, which is set with its block and
     /// takes no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
@@ -330,6 +368,20 @@ pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     }
     h.tracking = 0.0;
     h.spacing = 0.0;
+    // Among turned letters the hyphen turns in a cell of its own, as they do.
+    let (width, height) = (h.adv, h.sy * h.face.upem);
+    let (sin, cos) = g.rotation.to_radians().sin_cos();
+    let cell = (width * cos).abs() + (height * sin).abs();
+    h.turn = (g.turns_in_cell && g.rotation != 0.0 && width > 0.0 && cell.is_finite()).then(|| Turn {
+        cell: cell * 0.5,
+        own: width * 0.5,
+        up: h.face.cap_height() * h.sy * 0.5,
+        width: cell,
+    });
+    if h.turn.is_some() {
+        h.adv = cell;
+    }
+    h.flat_turn_center = None;
     h.dx = 0.0;
     h.dy = 0.0;
     h.kern_shift = 0.0;
@@ -1323,7 +1375,7 @@ fn source_run_at(runs: &[(Range<usize>, &CharStyle)], span: &Range<usize>, byte:
 /// own character ranges during shaping, so feature-only differences do not split a cluster.
 /// Horizontal type does not read Standard Vertical Roman Alignment or the tate-chu-yoko offsets.
 /// The space before a line's first character ([`space_before`]), Insert Aki ([`aki`]) and Tsume
-/// ([`tighten`]) come from the cluster's first character, so they do not split a ligature or a
+/// ([`cluster_trim`]) come from the cluster's first character, so they do not split a ligature or a
 /// letter from its marks either. Warichu Settings count only on characters marked Warichu ([`warichu_alike`]).
 fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
     // Exhaustive, like `shapes_alike`: compare borrowed fields without copying feature lists.
@@ -1470,7 +1522,7 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
 /// character style's name, leading, baseline shift, rotation, Character Alignment, Character
 /// Direction (text is shaped apart where its bidi level changes), Kashidas, the kerning (each glyph takes its
 /// run's, see [`shape_segment`]), the space before a line's first character ([`space_before`]),
-/// Insert Aki ([`aki`]), Tsume ([`tighten`]), the Adjust Diacritic Positions (each mark glyph takes
+/// Insert Aki ([`aki`]), Tsume ([`cluster_trim`]), the Adjust Diacritic Positions (each mark glyph takes
 /// its run's), the OpenType features, the East Asian glyph form and the tracking (each run's features,
 /// and the standard ligatures its tracking drops ([`ligatures_suppressed_by`]), apply to its own
 /// characters, as features over a range of the one buffer).
@@ -1770,6 +1822,9 @@ fn inline_glyph(
         spacing: if adv.is_finite() { adv - width } else { 0.0 },
         bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
         rotation: 0.0,
+        turns_in_cell: false,
+        turn: None,
+        flat_turn_center: None,
         ascent: ascent.max(mid + h * 0.5),
         descent: descent.max(h * 0.5 - mid),
         leading: st.effective_leading(),
@@ -1826,9 +1881,8 @@ struct Shaped {
     /// from their letters and the character-level pass matches ([`crate::harakat`]); empty
     /// otherwise (glyphs keep their shaping-cluster start).
     chars: Vec<u32>,
-    /// Each glyph's x advance without the font's pair kerning, the width Tsume measures, when
-    /// horizontal type with Tsume sets the same glyphs without it; empty otherwise.
-    unkerned: Vec<i32>,
+    /// Advance and offsets without pair kerning, for Tsume and rotated cells.
+    unkerned: Vec<(i32, i32, i32)>,
 }
 
 /// The features that turn the whole-text features `base` into `own` over the clusters `range`, put
@@ -2021,8 +2075,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         }
         ranged
     };
-    // Tsume on any of the segment's characters.
-    let tsume_here = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| s.tsume > 0.0);
+    let uses_turn_cell = |s: &CharStyle| !feats.vertical && !feats.pen_rotation && !s.warichu;
+    let turns = |s: &CharStyle| s.rotation != 0.0 && uses_turn_cell(s);
+    let needs_own_widths = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| s.tsume > 0.0 || turns(s));
     // Shape the segment as if all of it were in `st`, with the features `more` on top.
     let shape_in = |st: &CharStyle, more: &[Feature]| {
         // A BCP 47 tag is short ASCII; anything else (a file may hold anything) is shaped without one.
@@ -2096,14 +2151,13 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                     *proportional = full.iter().zip(raw).map(|(a, b)| a.2 != b.2).collect();
                 }
             }
-            if tsume_here {
-                // Tsume measures each glyph on its own width: the same glyphs set without the
-                // font's pair kerning (`kern` and `apkn`) give it.
+            if needs_own_widths {
+                // Shape without pair kerning to get the glyphs' own advances and offsets.
                 let mut bare = along_features.clone();
                 bare.extend([b"kern", b"apkn"].map(|t| feature_over(Tag::new(t), 0, &range)));
                 let bare = shape(&bare, along);
                 if same_glyphs(&bare) {
-                    *unkerned = bare.iter().map(|g| g.2).collect();
+                    *unkerned = bare.iter().map(|g| (g.2, g.4, g.5)).collect();
                 }
             }
             if feats.proportional_vertical(st) {
@@ -2272,6 +2326,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         return shape_apart(chosen_apart, out);
     }
     let mut hyphen_run = None;
+    let (mut first, mut start) = (out.len(), 0);
     for (gi, &(gid, cl, xa, xo, yo)) in raw.iter().enumerate() {
         let cl = cl as usize;
         let (run, gst) = run_at(cl);
@@ -2297,7 +2352,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         let mut adv = xa as f64 * k * hs;
         // The glyph's own width, without the font's pair kerning and before the tracking, manual
         // kerning and Insert Aki after it: what Tsume measures.
-        let mut own = unkerned.get(gi).map_or(adv, |&u| f64::from(u) * k * hs);
+        let mut own = unkerned.get(gi).map_or(adv, |&(u, ..)| f64::from(u) * k * hs);
         // The chosen glyph takes its own advance.
         let chosen = chosen_at(gi);
         let gid = match chosen {
@@ -2359,6 +2414,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             spacing,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
+            turns_in_cell: uses_turn_cell(gst),
+            turn: None,
+            flat_turn_center: None,
             ascent,
             descent,
             leading: gst.effective_leading(),
@@ -2383,44 +2441,106 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             hyphen: None,
             hyphen_stroked: false,
         });
-        // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
-        // complete, along the line. In vertical type a glyph that stands upright is measured down
-        // the column instead, once its cell is known ([`crate::layout`]).
-        if last_in_cluster && !invisible && gst.tsume > 0.0 {
-            let first = out.iter().rposition(|g| g.byte != cl).map_or(0, |i| i + 1);
-            tighten(db, out.get_mut(first..).unwrap_or_default(), own, gst.tsume);
+        if last_in_cluster {
+            let glyphs = &mut out[first..];
+            let turn_cell = uses_turn_cell(gst)
+                && !invisible
+                && !ch.is_control()
+                && !crate::justify::is_format_control(ch)
+                && unicode_general_category::get_general_category(ch) != unicode_general_category::GeneralCategory::Format;
+            let bare = |i: usize, g: &SGlyph| {
+                let at = start + i;
+                let (_, _, xa, xo, yo) = raw[at];
+                let (a, x, y) = unkerned.get(at).copied().unwrap_or((xa, xo, yo));
+                let advance = if i == gi - start { own } else { f64::from(a) * k * hs };
+                (advance, g.dx + (f64::from(x) - f64::from(xo)) * k * hs, g.dy - (f64::from(y) - f64::from(yo)) * k * vs)
+            };
+            if !(turn_cell && turn_cluster(db, glyphs, bare, gst.tsume, size * vs)) && !invisible && gst.tsume > 0.0 {
+                let last = gi - start;
+                let (left, right) = cluster_trim(db, glyphs, |i, g| (if i == last { own } else { g.adv }, g.dx), gst.tsume);
+                for g in glyphs.iter_mut() {
+                    g.dx -= left;
+                    g.tsume_shift = left;
+                }
+                if let Some(g) = glyphs.last_mut() {
+                    g.adv -= left + right;
+                    g.tsume = left + right;
+                }
+            }
+            first = out.len();
+            start = gi + 1;
         }
     }
 }
 
-/// Tsume ([`CharStyle::tsume`]) on one cluster: `glyphs` are its glyphs in the order they are
-/// drawn along the line, the last one with `own` as its width before the tracking, kerning and
-/// Insert Aki its advance holds. `tsume` percent of the blank space between the cluster's own width
-/// and its ink, on each side, comes out of the cluster's advance, and its glyphs are drawn the
-/// left side's share earlier ([`SGlyph::tsume`] and [`SGlyph::tsume_shift`] hold both, for Optical
-/// kerning to measure the pair without them). A cluster without ink, such as a space, or with a
-/// width that is not positive, keeps its place and width. The ink is what the glyph paints
-/// ([`painted_box`]): its color art or bitmap when it has one, else its outline.
-fn tighten(db: &FontDb, glyphs: &mut [SGlyph], own: f64, tsume: f64) {
-    let Some(last) = glyphs.len().checked_sub(1) else { return };
+/// Set the cluster center and project the cell when the cluster turns.
+fn turn_cluster(db: &FontDb, glyphs: &mut [SGlyph], metrics: impl Fn(usize, &SGlyph) -> (f64, f64, f64), tsume: f64, height: f64) -> bool {
+    let Some(first) = glyphs.first() else { return false };
+    let (sin, cos) = first.rotation.to_radians().sin_cos();
+    let up = first.face.cap_height() * first.sy * 0.5;
+    let (left, right) = cluster_trim(
+        db,
+        glyphs,
+        |i, g| {
+            let (advance, dx, _) = metrics(i, g);
+            (advance, dx)
+        },
+        tsume,
+    );
+    let width = match &*glyphs {
+        // The advance of an unturned glyph may hold the font's pair kerning.
+        [g] if g.rotation == 0.0 => g.face.advance(g.gid) * g.sx,
+        _ => glyphs.iter().enumerate().map(|(i, g)| metrics(i, g).0).sum::<f64>(),
+    } - left
+        - right;
+    let cell = (width * cos).abs() + (height * sin).abs();
+    if !(width > 0.0 && cell.is_finite()) {
+        return false;
+    }
+    if first.rotation == 0.0 {
+        let mut pen = 0.0;
+        for g in glyphs {
+            g.flat_turn_center = Some(width * 0.5 - pen);
+            pen += g.adv;
+        }
+        return false;
+    }
+    let (mut pen, mut placed) = (0.0, 0.0);
+    let last = glyphs.len() - 1;
+    for (i, g) in glyphs.iter_mut().enumerate() {
+        let (advance, dx, dy) = metrics(i, g);
+        let advance = advance - if i == last { left + right } else { 0.0 };
+        let share = (advance / width) * cell;
+        g.turn = Some(Turn { cell: cell * 0.5 - placed, own: width * 0.5 - pen, up, width: share });
+        g.dx = dx - left;
+        g.dy = dy;
+        g.adv = share + g.spacing;
+        pen += advance;
+        placed += share;
+    }
+    true
+}
+
+/// What Tsume ([`CharStyle::tsume`], `tsume` percent) takes off the left and right of one cluster:
+/// its share of the blank space between the cluster's own width and its ink on each side. `glyphs`
+/// are in the order they are drawn along the line, and `metrics` gives each one's own advance and
+/// x offset. The ink is what a glyph paints ([`painted_box`]). Zero for a cluster without ink or
+/// with a width that is not positive.
+fn cluster_trim(db: &FontDb, glyphs: &[SGlyph], metrics: impl Fn(usize, &SGlyph) -> (f64, f64), tsume: f64) -> (f64, f64) {
+    if tsume <= 0.0 {
+        return (0.0, 0.0);
+    }
     let (mut pen, mut ink): (f64, Option<(f64, f64)>) = (0.0, None);
     for (i, g) in glyphs.iter().enumerate() {
+        let (advance, dx) = metrics(i, g);
         if let Some(b) = painted_box(db, g) {
-            let (a, b) = (pen + g.dx + b.x0 * g.sx, pen + g.dx + b.x1 * g.sx);
+            let (a, b) = (pen + dx + b.x0 * g.sx, pen + dx + b.x1 * g.sx);
             let (lo, hi) = (a.min(b), a.max(b));
             ink = Some(ink.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
         }
-        pen += if i == last { own } else { g.adv };
+        pen += advance;
     }
-    let Some((left, right)) = ink.and_then(|ink| tsume_shares(ink, pen, tsume)) else { return };
-    for g in glyphs.iter_mut() {
-        g.dx -= left;
-        g.tsume_shift = left;
-    }
-    if let Some(g) = glyphs.get_mut(last) {
-        g.adv -= left + right;
-        g.tsume = left + right;
-    }
+    ink.and_then(|ink| tsume_shares(ink, pen, tsume)).unwrap_or_default()
 }
 
 /// What Tsume `tsume` (percent) takes off before and after ink running from `lo` to `hi` along a

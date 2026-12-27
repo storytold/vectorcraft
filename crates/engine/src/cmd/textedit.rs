@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Touch Type",
             [],
             None,
-            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for the first character of a line and a right-to-left character); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a wider or narrower character moves the ones after it by the change in its width. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
+            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for the first character of a line and a right-to-left character); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a change in the character's advance from scaling or rotation moves the ones after it by that amount. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
             has_doc,
             touch_type
         ),
@@ -2118,18 +2118,26 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         at.to_vec2().dot(along)
     };
     // Scaling or rotation in the same call may intentionally turn the glyph's font placement
-    // about its pen. Keep that change while compensating placement lost to manual kerning.
+    // about its pen, and the pen about the middle of the character. Keep that change while
+    // compensating placement lost to manual kerning.
     let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| super::given(p, key).is_some()) {
         let mut trial = t.clone();
         touch(&mut trial, None, None, 0.0);
         let l = vectorcraft_text::layout(db, &trial);
-        let intrinsic = |h: &vectorcraft_text::PositionedGlyph| h.xf * Point::ZERO - h.xf * h.pivot;
-        same(&l).map_or(Vec2::ZERO, |h| intrinsic(&h) - intrinsic(g))
+        let intrinsic = |h: &vectorcraft_text::PositionedGlyph, turned: bool| {
+            let pen = h.xf * h.unturned * h.pivot;
+            // A turned character is centered in its cell: measure from the start of its width.
+            let start = if turned { (h.origin - pen).dot(d) + h.width_start } else { 0.0 };
+            h.xf * Point::ZERO - (pen + d * start)
+        };
+        same(&l).map_or(Vec2::ZERO, |h| {
+            let turned = [&h, g].iter().any(|g| g.unturned != Affine::IDENTITY);
+            intrinsic(&h, turned) - intrinsic(g, turned)
+        })
     } else {
         Vec2::ZERO
     };
-    // How much further the character's new scales advance it along the line: the character laid
-    // out alone, in point type of the same orientation, before and after the change.
+    // Measure the advance change from scale and rotation in point type of the same orientation.
     let grown = {
         let mut alone = TextObject { kind: TextKind::Point, runs: edit::slice_runs(&t.runs, a, b), paras: Vec::new(), ..t.clone() };
         let advance = |o: &TextObject| {
@@ -2139,9 +2147,9 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         edit::style_range(&mut alone.runs, 0, b - a, |st| change.apply(st));
         (advance(&alone) - old) * lay.fit_scale
     };
-    // The character lands `moved` further on, and the character after it on its line keeps its
-    // distance from it, wider or narrower only by the character's new scales.
-    let goal = pen(g) + moved + intrinsic_delta.dot(along);
+    // Move the character by `moved` and the next one by the change in advance. A right-to-left
+    // character's pen is at its far end, which the change moves too.
+    let goal = pen(g) + moved + intrinsic_delta.dot(along) + if g.rtl { grown } else { 0.0 };
     let next_goal = lay.glyphs.iter().find(|h| h.byte == b && h.len > 0 && h.line == g.line).map(|h| pen(h) + grown);
     let prev_goal = prev.map(pen);
     let mut k = if moved != 0.0 { (em_prev.map(|ep| moved / ep * 1000.0), Some(-moved / em * 1000.0)) } else { (None, None) };

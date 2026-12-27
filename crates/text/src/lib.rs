@@ -225,12 +225,14 @@ pub struct PositionedGlyph {
     /// the path ([`GlyphBend`]) so it meets its neighbours, and `xf` is only the straight glyph
     /// nearest it (for the caret, hit testing and tools). `None`: the glyph is drawn through `xf`.
     pub bend: Option<GlyphBend>,
-    /// Font units → font units: `xf * unturned` places the glyph as it would be placed without
-    /// its Character Rotation. The identity for a glyph without one.
+    /// In font units, `xf * unturned` places the glyph without Character Rotation, centered
+    /// in its cell. The identity when the glyph has no rotation.
     pub unturned: Affine,
-    /// Font units: `xf * pivot` is the point its Character Rotation turns it about, its pen
-    /// position after composition spacing adjustments, moved by its baseline shift.
+    /// In font units, `xf * pivot` is the drawn pen before the font's glyph offsets.
+    /// A horizontal cluster carries that pen around its cell center when it turns.
     pub pivot: Point,
+    /// Character Rotation center in font units, including the prospective center at zero rotation.
+    pub turn_center: Point,
     /// A ligature (one glyph that alone stands for several characters, grapheme clusters, of the
     /// text): the caret stop between each two of them, in logical order, as the byte offset of the
     /// later character and how far the caret stands along the glyph's own width ([`Self::width`])
@@ -244,6 +246,7 @@ pub struct PositionedGlyph {
     /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). For a
     /// glyph standing upright in vertical type ([`Self::upright`]), the length of its cell down the
     /// column with the Proportional Metrics change to it, and for a tate-chu-yoko glyph its advance.
+    /// A turned horizontal glyph takes its share of the rotated cell.
     pub width: f64,
     /// How far right of the left end of its advance the glyph's own width ([`Self::width`]) starts,
     /// in text space: the font's placement of the glyph (`GPOS` x placement), less a leading space

@@ -43,6 +43,29 @@ fn a_font_without_a_hyphen_takes_the_fallback_fonts() {
     }
 }
 
+/// The hyphen after turned letters, automatic or soft, takes a turned cell as they do, and the
+/// underline stays along the line.
+#[test]
+fn a_hyphen_and_an_underline_follow_turned_letters() {
+    let db = crate::tests::db();
+    for text in ["internationalization internationalization", "international\u{ad}ization"] {
+        let style = CharStyle { size: 20.0, rotation: 90.0, underline: true, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 290.0, 300.0).to_path(0.1)) };
+        t.xf = Affine::IDENTITY;
+        t.para.hyphenate = !text.contains('\u{ad}');
+        let lay = layout(db, &t);
+        let hyphen = lay.glyphs.iter().find(|g| g.len == 0).expect("a word breaks");
+        assert!((hyphen.advance - 20.0).abs() < 1e-6, "a quarter turn takes one em: {}", hyphen.advance);
+        assert!(((hyphen.xf * hyphen.turn_center).x - hyphen.origin.x - 10.0).abs() < 1e-6, "the hyphen turns in the middle of its cell");
+        let face = db.face_by_id(hyphen.font_id).unwrap();
+        let (offset, thickness) = face.underline;
+        let bar = decorations(&lay, db, &t)[0].1.bounding_box();
+        let top = lay.lines[0].baseline - offset * 20.0 / face.units_per_em();
+        assert!((bar.y0 - top).abs() < 1e-6 && (bar.height() - thickness * 20.0 / face.units_per_em()).abs() < 1e-6, "{bar:?}");
+    }
+}
+
 /// In a font without a space, a line still ends at a soft hyphen, with the hyphen drawn, and the
 /// characters beside a soft hyphen keep their widths, left to right and right to left.
 #[test]

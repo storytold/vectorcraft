@@ -82,7 +82,14 @@ fn joining(c: char) -> Joining {
 /// character other than a mark joining the letter after it, and `b` starting with a letter that
 /// joins the one before it?
 fn joined(text: &str, a: &SGlyph, b: &SGlyph) -> bool {
-    if a.face.id() != b.face.id() || a.level != b.level || !a.level.is_rtl() || a.byte + a.len != b.byte || !(a.cursive && b.cursive) {
+    if a.turn.is_some()
+        || b.turn.is_some()
+        || a.face.id() != b.face.id()
+        || a.level != b.level
+        || !a.level.is_rtl()
+        || a.byte + a.len != b.byte
+        || !(a.cursive && b.cursive)
+    {
         return false;
     }
     let last = text.get(a.byte..a.byte + a.len).and_then(|s| s.chars().rev().find(|&c| joining(c) != Joining::Transparent));

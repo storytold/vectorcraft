@@ -415,8 +415,10 @@ fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Re
             if !on {
                 continue;
             }
-            // Font units run y down in the glyph's transform: the bar's top is at -offset.
-            let (top, bottom) = ((g.xf * Point::new(0.0, -offset)).y, (g.xf * Point::new(0.0, -offset + thickness)).y);
+            // Font units run y down in the glyph's transform: the bar's top is at -offset. A
+            // turned glyph's bar stays along the line.
+            let xf = g.xf * g.unturned;
+            let (top, bottom) = ((xf * Point::new(0.0, -offset)).y, (xf * Point::new(0.0, -offset + thickness)).y);
             let bar = Rect::new(x0, top.min(bottom), x1, top.max(bottom));
             if bar.width() > 0.0 && bar.height() > 0.0 && bar.width().is_finite() && bar.height().is_finite() {
                 out.push((g.run, bar));
