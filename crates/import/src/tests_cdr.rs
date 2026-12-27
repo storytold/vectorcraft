@@ -797,11 +797,17 @@ fn tagged(body: &[u8]) -> Vec<u8> {
 
 /// The fill record `id` of version 13 with a linear fountain fill from `from` to `to`.
 fn fountain(id: u32, from: [u8; 12], to: [u8; 12]) -> Vec<u8> {
+    fountain_of(id, 50, &[(0, from), (100, to)])
+}
+
+/// The fill record `id` of version 13 with a linear fountain fill of `stops`, positions in percent,
+/// and the midpoint `midpoint`, in percent.
+fn fountain_of(id: u32, midpoint: u8, stops: &[(u16, [u8; 12])]) -> Vec<u8> {
     let mut body = vec![0; 42];
     body[0] = 1;
-    body[38] = 50;
-    body[40..42].copy_from_slice(&2u16.to_le_bytes());
-    for (offset, color) in [(0u16, from), (100, to)] {
+    body[38] = midpoint;
+    body[40..42].copy_from_slice(&(stops.len() as u16).to_le_bytes());
+    for &(offset, color) in stops {
         body.push(1);
         body.extend(12u32.to_le_bytes());
         body.extend(color);
@@ -816,13 +822,19 @@ fn fountain(id: u32, from: [u8; 12], to: [u8; 12]) -> Vec<u8> {
 /// The argument of a graded transparency of version 13 from (10, 5) to (30, 25), made of the gray
 /// fountain fill `fill`.
 fn graded_transparency(fill: u32) -> (u32, Vec<u8>) {
+    graded_transparency_between(fill, [10.0, 5.0, 30.0, 25.0])
+}
+
+/// The argument of a graded transparency of version 13 between the points `ends`, x and y of each,
+/// made of the gray fountain fill `fill`.
+fn graded_transparency_between(fill: u32, ends: [f64; 4]) -> (u32, Vec<u8>) {
     let v = V(1300);
     let mut body = vec![0u8; 117];
     body[0] = 5;
     body[9..13].copy_from_slice(&1u32.to_le_bytes());
     body[29..33].copy_from_slice(&1u32.to_le_bytes());
     body[37..39].copy_from_slice(&1u16.to_le_bytes());
-    body[41..57].copy_from_slice(&[v.coord(10.0), v.coord(5.0), v.coord(30.0), v.coord(25.0)].concat());
+    body[41..57].copy_from_slice(&ends.map(|c| v.coord(c)).concat());
     body[57..61].copy_from_slice(&125u32.to_le_bytes());
     body[69..77].copy_from_slice(&100f64.to_le_bytes());
     body[81..85].copy_from_slice(&2u32.to_le_bytes());
@@ -848,6 +860,76 @@ fn fountain_fills_and_graded_transparency_open_without_a_warning() {
         assert_eq!((matches!(paint.paint, Paint::Gradient(_)), square.extras().mask.is_some()), (fill == 1, fill == 3), "{fill}");
         assert_eq!(square.opacity, 1.0, "{fill}");
     }
+}
+
+/// The gray inks of the opaque and the clear end of a graded transparency.
+fn white_and_black() -> [[u8; 12]; 2] {
+    [synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4])]
+}
+
+/// The outline table with outline 2, black, `width` points wide, of line type `line_type`.
+fn black_outline(line_type: u16, width: f64) -> synth::Node {
+    let black = synth::color(2, [0, 0, 0, 100]);
+    list(b"otlt", vec![chunk(b"outl", V(1300).outline(2, synth::Pen { line_type, width, cap: 0, join: 0 }, &black, &[]))])
+}
+
+/// A clipping path takes no graded transparency, so neither does its outline behind the fill: the
+/// container shows whole, with the warning.
+#[test]
+fn a_graded_container_with_its_outline_behind_the_fill_shows_whole() {
+    let [white, black] = white_and_black();
+    let fills = vec![V(1300).fill(1, &synth::color(5, [0, 0, 255, 0])), fountain(2, white, black)];
+    // Line type 0x12 puts the outline behind the fill.
+    let tables = vec![synth::clpt(vec![(5, vec![filled_square(1, None, vec![])])]), black_outline(0x12, 4.0)];
+    let extra = vec![synth::container(5), (10, 2u32.to_le_bytes().to_vec()), graded_transparency(2)];
+    let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, tables, vec![filled_square(1, None, extra)])).unwrap();
+    let art = paths(&doc);
+    let [outline, clip, inside] = art.as_slice() else { panic!("{art:?}") };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
+    assert_eq!([outline, clip, inside].map(|n| n.extras().mask.is_some()), [false; 3]);
+    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
+    assert!(w.starts_with("CDR lenses, graded transparency"), "{w}");
+}
+
+/// The mask of a graded transparency covers all that a hairline outline can paint, miter spikes
+/// included.
+#[test]
+fn a_graded_transparency_covers_a_hairline_outline() {
+    use vectorcraft_doc::appearance::AppearanceItem;
+    let [white, black] = white_and_black();
+    let fills = vec![V(1300).fill(1, &synth::color(5, [0, 0, 255, 0])), fountain(2, white, black)];
+    let extra = vec![(10, 2u32.to_le_bytes().to_vec()), graded_transparency(2)];
+    let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, vec![black_outline(2, 0.0)], vec![filled_square(1, None, extra)])).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let [AppearanceItem::Fill(_), AppearanceItem::Stroke(stroke)] = square.appearance.items.as_slice() else { panic!("{:?}", square.appearance) };
+    let painted = square.geometric_bounds().unwrap().inflate(stroke.reach(), stroke.reach());
+    let covered = square.extras().mask.as_ref().unwrap().art.geometric_bounds().unwrap();
+    assert_eq!(covered.union(painted), covered, "{painted:?}");
+}
+
+/// Graded transparencies left out for their far ends use none of the stops that a drawing's
+/// gradients share, and their midpoints are not named as approximated.
+#[test]
+fn graded_transparencies_left_out_leave_the_gradients_their_stops() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::appearance::AppearanceItem;
+    let (red, blue) = (synth::color(5, [0, 0, 255, 0]), synth::color(5, [255, 0, 0, 0]));
+    let [white, _] = white_and_black();
+    let fills = vec![fountain(1, red, blue), fountain_of(2, 70, &[(0, white); 256]), V(1300).fill(3, &red)];
+    // The matrix takes the far end 40,000,000 points away. The file lists objects front to back and
+    // they are read from the back, so the gradient comes after 1024 masks of 256 stops.
+    let far = filled_square(3, Some([100.0, 0.0, 0.0, 100.0, 0.0, 0.0]), vec![graded_transparency_between(2, [0.0, 0.0, 400_000.0, 0.0])]);
+    let mut objects = vec![filled_square(1, None, vec![])];
+    objects.extend(vec![far; 1024]);
+    let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, vec![], objects)).unwrap();
+    let art = paths(&doc);
+    assert_eq!(art.len(), 1025);
+    assert_eq!(art.iter().filter(|n| n.extras().mask.is_some()).count(), 0);
+    let items = &art[1024].appearance.items;
+    assert!(matches!(items.as_slice(), [AppearanceItem::Fill(f)] if matches!(f.paint, Paint::Gradient(_))), "{items:?}");
+    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
+    assert!(w.starts_with("CDR lenses, graded transparency"), "{w}");
 }
 
 /// A bitmap that the drawing crops keeps its pixels and is clipped to the crop, without a warning.

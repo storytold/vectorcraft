@@ -246,7 +246,9 @@ impl Builder {
                     // two in a group of their own.
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
                     let (outline, clip) = if behind {
-                        let outline = self.shape(&cd::Shape { fill: None, fountain: None, tiles: None, ..(**container).clone() }, to_doc, false);
+                        // The clipping path takes no graded transparency, so its outline takes none.
+                        let only = cd::Shape { fill: None, fountain: None, tiles: None, opacity_mask: None, ..(**container).clone() };
+                        let outline = self.shape(&only, to_doc, false);
                         (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
                         (None, self.shape(container, to_doc, true))
@@ -336,19 +338,12 @@ impl Builder {
         // not attach a mask to the clip path or to the objects it clips (R93).
         let mask_path = if s.opacity_mask.is_some() && !clipping {
             let bounds = path.control_bounds();
-            let stroke = s
-                .outline
-                .as_ref()
-                .map(|o| {
-                    if o.scale_with {
-                        let [a, b, c, d, _, _] = s.matrix.0;
-                        o.width * (a * d - b * c).abs().sqrt()
-                    } else {
-                        o.width
-                    }
-                })
-                .unwrap_or(0.0);
-            let margin = if stroke.is_finite() { stroke.abs() * 64.0 + 1.0 } else { 1.0 };
+            // The reach of the stroke as drawn: an outline of width 0 is a hairline.
+            let reach = items.iter().fold(0.0, |farthest: f64, item| match item {
+                AppearanceItem::Stroke(stroke) => farthest.max(stroke.reach()),
+                AppearanceItem::Fill(_) => farthest,
+            });
+            let margin = reach + 1.0;
             bounds
                 .map(|b| b.inflate(margin, margin))
                 .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
@@ -385,14 +380,24 @@ impl Builder {
     /// reads luminance, so gray ink 0 (white) is opaque and gray ink 1 (black) is transparent.
     fn opacity_mask_art(&mut self, mask: &cd::OpacityMask, mask_path: &PathData, m: Affine) -> Option<Node> {
         let fill = &mask.fill;
+        // The placement first: a mask left out for it converts no stops.
+        let mut geom = GradientGeom {
+            start: Point::new(mask.ends[0].x, mask.ends[0].y),
+            end: Point::new(mask.ends[1].x, mask.ends[1].y),
+            aspect: 1.0,
+            focal: None,
+        };
+        geom.transform(m, GradientKind::Linear);
+        let length = (geom.end - geom.start).hypot();
+        if !geom.start.is_finite() || !geom.end.is_finite() || length <= 1e-9 || length > crate::MAX_COORD * 4.0 {
+            return None;
+        }
         let Some(left) = self.fountain_stops_left.checked_sub(fill.stops.len()) else {
             self.note(Warning::TooDeep);
             return None;
         };
-        self.fountain_stops_left = left;
         let raw_midpoint = f32::from(fill.midpoint) / 100.0;
         let midpoint = raw_midpoint.clamp(0.01, 0.99);
-        self.fountain_approximated |= midpoint != raw_midpoint || (midpoint != 0.5 && fill.stops.len() != 2);
         let mut stops = Vec::with_capacity(fill.stops.len());
         for stop in &fill.stops {
             let cd::Color::Gray(ink) = stop.color else { return None };
@@ -405,17 +410,9 @@ impl Builder {
         if stops.len() == 2 {
             stops[0].midpoint = midpoint;
         }
-        let mut geom = GradientGeom {
-            start: Point::new(mask.ends[0].x, mask.ends[0].y),
-            end: Point::new(mask.ends[1].x, mask.ends[1].y),
-            aspect: 1.0,
-            focal: None,
-        };
-        geom.transform(m, GradientKind::Linear);
-        let length = (geom.end - geom.start).hypot();
-        if !geom.start.is_finite() || !geom.end.is_finite() || length <= 1e-9 || length > crate::MAX_COORD * 4.0 {
-            return None;
-        }
+        // A mask left out above uses none of the stops and approximates nothing.
+        self.fountain_stops_left = left;
+        self.fountain_approximated |= midpoint != raw_midpoint || (midpoint != 0.5 && fill.stops.len() != 2);
         let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
         paint.geom = Some(geom);
         paint.angle = geom.angle_deg();
