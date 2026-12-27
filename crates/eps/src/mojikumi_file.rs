@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 
 use vectorcraft_doc::text::KINSOKU_SETS_MAX;
-use vectorcraft_doc::{MojikumiClass, MojikumiSet, MojikumiSpacing};
+use vectorcraft_doc::{MojikumiClass, MojikumiSet};
 use vectorcraft_eps_read::import::mojikumi_file::{
     CLASS_SETS, FILE_KEY, LAST_CHARACTERS, LAST_PRIORITY, LINE_EDGE, PARAGRAPH_START, TABLE_SETS, spreads, thousandths,
 };
@@ -368,8 +368,8 @@ fn merged_classes(set: &MojikumiSet) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::Mojikumi;
     use vectorcraft_doc::MojikumiClass::*;
+    use vectorcraft_doc::{Mojikumi, MojikumiSpacing};
 
     use super::*;
 
