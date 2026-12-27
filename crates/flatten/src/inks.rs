@@ -7,19 +7,19 @@ use vectorcraft_doc::{Background, ColorMode, Document, ImageBlob, RasterColorMod
 
 /// Do images of raster effects in `d` hold ink amounts? With the document's color model, in a CMYK
 /// document.
-pub(super) fn holds_inks(d: &Document) -> bool {
+pub fn holds_inks(d: &Document) -> bool {
     d.color_mode == ColorMode::Cmyk && d.raster_effects.color_model == RasterColorModel::Document
 }
 
 /// Can such an image in `d` be see-through, so that it needs an opacity mask? Not over a white
 /// background that covers every pixel ([`vectorcraft_doc::RasterEffectsSettings::finish_coverage`]).
-pub(super) fn can_need_mask(d: &Document) -> bool {
+pub fn can_need_mask(d: &Document) -> bool {
     let look = &d.raster_effects;
     holds_inks(d) && (look.background != Background::White || look.clipping_mask)
 }
 
 /// The pixels of some art as ink amounts and coverage.
-pub(crate) struct InkPixels {
+pub struct InkPixels {
     width: u32,
     height: u32,
     /// C, M, Y and K bytes, 0 is no ink. The coverage is divided out: a pixel holds the inks of the
@@ -117,7 +117,7 @@ impl InkPixels {
 }
 
 /// The ink of art that covers `alpha` of a pixel and leaves `ink` on it.
-pub(super) fn divided(ink: u8, alpha: u8) -> u8 {
+pub fn divided(ink: u8, alpha: u8) -> u8 {
     let (v, a) = (u32::from(ink), u32::from(alpha));
     (v * 255 + a / 2).checked_div(a).map_or(0, |v| v.min(255) as u8)
 }

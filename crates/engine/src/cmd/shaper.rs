@@ -897,11 +897,8 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     }
     Ok(json!({"id": target.0}))
 }
-/// The layer an opacity mask, a pattern or a symbol is edited in, which stays isolated while that
-/// mode is on.
-pub(super) fn editing_layer(d: &Document) -> Option<NodeId> {
-    d.mask_edit.map(|m| m.layer).or_else(|| d.pattern_edit.as_ref().map(|e| e.layer)).or_else(|| d.symbol_edit.as_ref().map(|e| e.layer))
-}
+
+pub(super) use vectorcraft_flatten::intertwine::editing_layer;
 /// Leave ordinary isolation, Construction mode included. While an opacity mask, pattern or symbol
 /// is edited, its editing layer stays isolated.
 fn end_isolation(s: &mut Session) -> Result<()> {
