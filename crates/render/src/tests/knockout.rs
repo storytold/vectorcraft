@@ -831,6 +831,164 @@ fn nested_masked_objects_blend_with_the_art_below_the_knockout_group() {
     }
 }
 
+/// A clip group of `members`, set to `knockout`, that area type clips. The type has an orange frame
+/// from 10 to 90, painted with `blend`, and a green "I". Also the pixel in the middle of the letter.
+fn in_framed_type(d: &mut Document, knockout: Knockout, blend: Blend, members: Vec<Node>) -> (Node, (u32, u32)) {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let style = CharStyle { size: 50.0, fill: Paint::solid(Color::rgb(0.0, 1.0, 0.0)), ..CharStyle::default() };
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "I", style);
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)) };
+    let mut frame = Appearance::basic(Paint::solid(Color::rgb(ORANGE[0], ORANGE[1], ORANGE[2])), Paint::None, 0.0);
+    frame.fill_mut().unwrap().blend = blend;
+    text.type_path_paint = Some(Box::new(frame));
+    let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let middle = crate::effects::clip_outline(&clip).unwrap().0.bounding_box().center();
+    let children = std::iter::once(clip).chain(members).map(Arc::new).collect();
+    let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    g.knockout = knockout;
+    (g, (middle.x as u32, middle.y as u32))
+}
+
+/// The members of a clip group that knocks out hide each other and the characters that clip them,
+/// and show the frame of the type below them: a half-opaque member mixes with the frame, and a
+/// Multiply member multiplies with it. A blend mode on another member or on the frame does not
+/// change that, and neither does isolating the group. Without Knockout Group the members show the
+/// red member below them.
+#[test]
+fn members_of_a_knockout_clip_group_show_the_frame_of_the_clipping_type() {
+    const ALL: Rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    type Members = fn(&mut Document) -> Vec<Node>;
+    let half: Members = |d| {
+        let mut n = square(d, ALL, VIOLET);
+        n.opacity = 0.5;
+        vec![n]
+    };
+    let multiply: Members = |d| {
+        let mut n = square(d, ALL, VIOLET);
+        n.blend = Blend::Multiply;
+        vec![n]
+    };
+    // The Multiply square lies outside the letter.
+    let beside: Members = |d| {
+        let mut half = square(d, ALL, VIOLET);
+        half.opacity = 0.5;
+        let mut corner = square(d, Rect::new(85.0, 85.0, 90.0, 90.0), VIOLET);
+        corner.blend = Blend::Multiply;
+        vec![half, corner]
+    };
+    let red = [1.0, 0.0, 0.0];
+    let over = |under: [f32; 3], multiplies: bool| {
+        if multiplies { mixed(under, [0, 1, 2].map(|i| under[i] * VIOLET[i]), 1.0) } else { mixed(under, VIOLET, 0.5) }
+    };
+    let cases = [
+        ("half opaque", Blend::Normal, half, false),
+        ("Multiply", Blend::Normal, multiply, true),
+        ("half opaque beside Multiply", Blend::Normal, beside, false),
+        ("half opaque over a Multiply frame", Blend::Multiply, half, false),
+    ];
+    for (what, frame, members, multiplies) in cases {
+        // Over white, a Multiply group looks as a Normal one.
+        let groups = [
+            (Knockout::On, false, Blend::Normal),
+            (Knockout::On, true, Blend::Normal),
+            (Knockout::On, false, Blend::Multiply),
+            (Knockout::Off, false, Blend::Normal),
+        ];
+        for (knockout, isolate, blend) in groups {
+            let mut d = Document::new(100.0, 100.0);
+            let mut art = vec![square(&mut d, ALL, red)];
+            art.extend(members(&mut d));
+            let (mut g, (x, y)) = in_framed_type(&mut d, knockout, frame, art);
+            (g.isolate, g.blend) = (isolate, blend);
+            d.insert(Some(d.layers[0].id), 0, g).unwrap();
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+            let at = Affine::translate((8.0 - f64::from(x), 8.0 - f64::from(y)));
+            let part = Renderer::new().render(&d, 16, 16, at, &opts);
+            let want = over(if knockout == Knockout::On { ORANGE } else { red }, multiplies);
+            for (drawn, px) in [("whole", whole.pixel(x, y)), ("part", part.pixel(8, 8))] {
+                assert_eq!(channels_near(px, want), 3, "{what}, {knockout:?}, isolated {isolate}, {blend:?}, {drawn}: {px:?}, want {want:?}");
+            }
+            let corner = whole.pixel(12, 88);
+            assert_eq!(channels_near(corner, mixed(ORANGE, ORANGE, 1.0)), 3, "{what}, {knockout:?}: the frame outside the letter is {corner:?}");
+        }
+    }
+}
+
+/// In a view that the clipping letter fills, a half-opaque member of a knockout clip group with a
+/// Multiply square in it still multiplies with the frame of the type.
+#[test]
+fn a_view_inside_the_clipping_letter_blends_nested_members_with_the_frame() {
+    let mut d = Document::new(100.0, 100.0);
+    let all = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (red, mut violet) = (square(&mut d, all, [1.0, 0.0, 0.0]), square(&mut d, all, VIOLET));
+    violet.blend = Blend::Multiply;
+    let mut half = group_of(&mut d, Knockout::Off, vec![violet]);
+    half.opacity = 0.5;
+    let (g, (x, y)) = in_framed_type(&mut d, Knockout::On, Blend::Normal, vec![red, half]);
+    d.insert(Some(d.layers[0].id), 0, g).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let zoomed = Affine::translate((8.0, 8.0)) * Affine::scale(16.0) * Affine::translate((-f64::from(x) - 0.5, -f64::from(y) - 0.5));
+    let want = mixed(ORANGE, [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]), 0.5);
+    let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(x, y);
+    let inside = Renderer::new().render(&d, 16, 16, zoomed, &opts).pixel(8, 8);
+    for (drawn, px) in [("whole", whole), ("inside", inside)] {
+        assert_eq!(channels_near(px, want), 3, "{drawn}: {px:?}, want {want:?}");
+    }
+}
+
+/// At the edges of the clipping letter the top member of a knockout clip group mixes with the frame
+/// alone: the red member that it hides leaves no fringe.
+#[test]
+fn a_hidden_member_leaves_no_fringe_at_the_edge_of_the_clipping_letter() {
+    let mut d = Document::new(100.0, 100.0);
+    let all = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (red, mut violet) = (square(&mut d, all, [1.0, 0.0, 0.0]), square(&mut d, all, VIOLET));
+    violet.blend = Blend::Multiply;
+    let (g, (x, y)) = in_framed_type(&mut d, Knockout::On, Blend::Normal, vec![red, violet]);
+    d.insert(Some(d.layers[0].id), 0, g).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut partly = 0;
+    for shift in [0.0, 0.25, 0.5, 0.75] {
+        let r = Renderer::new().render(&d, 101, 100, Affine::translate((shift, 0.0)), &opts);
+        // From inside the left edge of the frame, past the right edge of the letter.
+        for column in 12..=x + 10 {
+            let px = r.pixel(column, y);
+            // How much of the pixel the letter covers, from its red: 1 is the frame and 0.6 the member.
+            let cover = (1.0 - f32::from(px[0]) / 255.0) / (ORANGE[0] - ORANGE[0] * VIOLET[0]);
+            partly += u32::from(cover > 0.2 && cover < 0.8);
+            let want = mixed(ORANGE, [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]), cover);
+            assert_eq!(channels_near(px, want), 3, "shifted {shift}, column {column}: {px:?}, want {want:?}");
+        }
+    }
+    assert!(partly > 0, "no pixel is partly covered by the letter");
+}
+
+/// A clip group that knocks out, as an element of other knockout groups, isolated or not, keeps the
+/// frame of the type that clips it under a Multiply member.
+#[test]
+fn a_nested_knockout_clip_group_keeps_the_frame_of_the_clipping_type() {
+    let want = mixed(ORANGE, [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]), 1.0);
+    let isolated: Tweak = |_, n| n.isolate = true;
+    let plain: Tweak = |_, _| {};
+    for (what, tweak) in [("plain", plain), ("isolated", isolated)] {
+        for levels in [1, 2, crate::group::MAX_KNOCKOUT_PASSES as usize + 1] {
+            let mut d = Document::new(100.0, 100.0);
+            let all = Rect::new(0.0, 0.0, 100.0, 100.0);
+            let (red, mut violet) = (square(&mut d, all, [1.0, 0.0, 0.0]), square(&mut d, all, VIOLET));
+            violet.blend = Blend::Multiply;
+            let (g, (x, y)) = in_framed_type(&mut d, Knockout::On, Blend::Normal, vec![red, violet]);
+            let n = in_knockout_groups(&mut d, g, levels, tweak);
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            // The frame is larger than the document, so every level has room for its own pixels.
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let px = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &opts).pixel(x, y);
+            assert_eq!(channels_near(px, want), 3, "{what}, {levels} levels: {px:?}, want {want:?}");
+        }
+    }
+}
+
 /// In an element of an isolated knockout group, on its own and inside seven more knockout groups,
 /// the same objects multiply with the orange square below them in the element. A half-opaque element
 /// whose opacity defines its knockout shape leaves half of the red square below it.
