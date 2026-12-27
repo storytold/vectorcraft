@@ -30562,7 +30562,7 @@ Commands:
   slice is two open paths, one along its outside and one along its hole. A shape that is not cut as a slice keeps the
   setting and is drawn whole. → `{id, shape}`.
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
-  defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
+  defaults for the `count`, `a` and `b` not given, and keeps the rest, `sliceOpen` included) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
   bounding box, measured using the box's stored angle, which may differ from the shape's rotation) and no `center`,
   that point of the box keeps its place; `basis: "page"` takes the point on the box square to the page instead
   (`"box"` is the default). With `center`, the shape moves to that center. With both omitted, its center

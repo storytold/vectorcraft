@@ -39,6 +39,7 @@ const STEM_PX: f64 = 24.0;
 /// A parametric shape and how its slice is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawnShape {
+    /// Its numbers.
     pub shape: ParametricShape,
     /// Draw a slice without the straight edges to the shape's center (a ring's: across to its
     /// hole), as open paths along the outline. A shape that is not sliced is drawn whole either way.
@@ -63,8 +64,8 @@ impl DrawnShape {
 
     /// The shape `path` is when it is this shape's outline moved, turned or scaled. `moved` is the
     /// transform an open slice keeps ([`shape_data::moved`]); it counts only when it gives `path`.
-    fn recover(&self, path: &PathData, moved: Option<Affine>) -> Option<Self> {
-        let known = moved.filter(|_| self.open_slice()).and_then(|m| self.shape.transformed_with_open_slice(path, m, true));
+    fn recover(&self, path: &PathData, moved: Affine) -> Option<Self> {
+        let known = if self.open_slice() { self.shape.transformed_with_open_slice(path, moved, true) } else { None };
         let shape = known.or_else(|| self.shape.recover_with_open_slice(path, self.slice_open))?;
         Some(Self { shape, ..*self })
     }
@@ -158,9 +159,9 @@ pub fn read_drawn(n: &Node) -> Option<DrawnShape> {
     let v: Value = serde_json::from_str(text).ok()?;
     let s = apply_drawn(DrawnShape::closed(ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0)), &v).ok()?;
     let fp = v.get("fp").and_then(Value::as_str).and_then(|f| u64::from_str_radix(f, 16).ok())?;
-    let moved = shape_data::moved(&v);
+    let moved = shape_data::moved(&v)?;
     // A straight open slice stretched along or across its line can have the same outline with other numbers.
-    let as_drawn = fp == fingerprint(path) && (moved.is_none() || !s.open_slice());
+    let as_drawn = fp == fingerprint(path) && (moved == Affine::IDENTITY || !s.open_slice());
     if as_drawn { Some(s) } else { s.recover(path, moved) }
 }
 
@@ -940,9 +941,11 @@ mod tests {
         let entry: Value = serde_json::from_str(&stored(&DrawnShape::closed(s), &path)).unwrap();
         assert_eq!(entry.get("sliceOpen"), None);
         let mut n = Node::path(NodeId(7), path, Appearance::default_art());
-        let mut bad = entry;
-        bad["sliceOpen"] = json!(1);
-        n.edit_attrs(|a| a.data = vec![(KEY.into(), bad.to_string())]);
-        assert_eq!(read_drawn(&n), None);
+        for (key, value) in [("sliceOpen", json!(1)), ("moved", json!([1, 0, 0, 1, 5]))] {
+            let mut bad = entry.clone();
+            bad[key] = value;
+            n.edit_attrs(|a| a.data = vec![(KEY.into(), bad.to_string())]);
+            assert_eq!(read_drawn(&n), None, "{key}");
+        }
     }
 }

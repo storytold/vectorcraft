@@ -768,6 +768,30 @@ fn a_straight_open_slice_stays_a_shape_when_it_is_moved_turned_and_scaled() {
     s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 0, "sliceEnd": 0})).unwrap();
     let b = path(&s, id).bounds().unwrap();
     assert!((b.width() - 120.0).abs() < 1e-6 && (b.height() - 200.0).abs() < 1e-6, "{b:?}");
+    // The whole shape is closed and keeps the setting for its next slice.
+    assert!(path(&s, id).subpaths[0].closed);
+    assert_eq!(slice_open(&s, id), Some(true));
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 90})).unwrap();
+    assert!(!path(&s, id).subpaths[0].closed);
+    refuses(&mut s, "addon.pathtools.shape.create", &[json!({"center": [50, 50], "sliceOpen": "yes"})]);
+}
+
+#[test]
+fn opening_a_slice_in_global_edit_keeps_the_matching_slice_a_shape() {
+    let mut s = session();
+    let slice = |s: &mut Session, x: i32| {
+        let params = json!({"kind": "ellipse", "center": [x, 100], "width": 80, "height": 80, "sliceStart": 0, "sliceEnd": 90});
+        id_of(&s.execute("addon.pathtools.shape.create", &params).unwrap())
+    };
+    let (a, b) = (slice(&mut s, 100), slice(&mut s, 250));
+    select(&mut s, &[a]);
+    let edit = s.execute("select.globalEdit", &json!({"size": true})).unwrap();
+    assert_eq!(edit["ids"], json!([a.0, b.0]));
+    s.execute("addon.pathtools.shape.set", &json!({"id": a.0, "sliceOpen": true})).unwrap();
+    assert!(!path(&s, b).subpaths[0].closed);
+    assert_eq!(slice_open(&s, b), Some(true));
+    let peer = shape_of(&s, b).unwrap();
+    assert!(peer.center.distance(Point::new(250.0, 100.0)) < 1e-6, "{peer:?}");
 }
 
 #[test]

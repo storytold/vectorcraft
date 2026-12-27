@@ -873,6 +873,7 @@ impl Changed {
             check_outline(n, &model)?;
             // The stored shape goes with the outline it draws.
             CustomShape::copy_stored(&model, n);
+            vectorcraft_doc::shape_data::copy_stored(&model, n);
             n.kind = model.kind;
             n.bbox_angle = model.bbox_angle;
         }
