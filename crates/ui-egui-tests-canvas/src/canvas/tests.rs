@@ -3791,7 +3791,16 @@ fn a_forward_delete_starts_the_text_carets_blink_over() {
 #[test]
 fn rotated_point_and_area_text_keep_the_editor_keys() {
     // Vertical type turns every glyph a quarter turn, so its caret is horizontal at 0°.
-    for (area, vertical, angle) in [(false, false, 0.0_f64), (false, false, 90.0), (true, false, -90.0), (true, false, 89.0), (false, true, 0.0)] {
+    for (area, vertical, angle) in [
+        (false, false, 0.0_f64),
+        (false, false, 90.0),
+        (true, false, 0.0),
+        (true, false, 30.0),
+        (true, false, 90.0),
+        (true, false, -90.0),
+        (true, false, 89.0),
+        (false, true, 0.0),
+    ] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
         let y = if area { 195.0 } else { 248.0 };
@@ -3851,6 +3860,72 @@ fn rotated_point_and_area_text_keep_the_editor_keys() {
         let screen_mode = app.ui.screen_mode;
         frame(&mut app, tap(egui::Key::F).to_vec());
         assert_eq!(app.ui.screen_mode, screen_mode);
+    }
+}
+
+/// The blank corner of a rotated frame's bounding box cannot take the editor from another frame.
+#[test]
+fn area_type_click_edits_the_frame_under_the_pointer() {
+    for angle in [0.0_f64, 30.0] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui.task_bar = false;
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let mut add_frame = |y, text| {
+            let made = app
+                .session
+                .execute("text.create", &json!({"x": 210, "y": y, "text": text, "size": 24, "area": {"width": 220, "height": 70}}))
+                .unwrap();
+            made["id"].as_u64().unwrap()
+        };
+        let lower = add_frame(205, "Lower");
+        let upper = add_frame(265, "Upper");
+        app.session.execute("select.set", &json!({"ids": [upper]})).unwrap();
+        let origin = Point::new(320.0, 300.0);
+        app.session.execute("object.rotate", &json!({"angle": angle, "origin": [origin.x, origin.y]})).unwrap();
+        app.select_tool("type");
+
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        // This point is inside the lower frame. At 30° it is also in the upper frame's page bounds, outside its path.
+        let at = app.canvas_view().unwrap().to_screen(Point::new(224.0, 225.0));
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
+        frame(&mut app, vec![]);
+        let out = frame(&mut app, tap(egui::Key::End).to_vec());
+        assert_eq!(app.session.tool_options()["editing"], json!(lower), "upper frame at {angle}°");
+        let tree = out.platform_output.accesskit_update.expect("the canvas accessibility tree");
+        assert!(tree.nodes.iter().any(|(id, node)| *id == tree.focus && node.role() == egui::accesskit::Role::MultilineTextInput));
+
+        frame(&mut app, vec![egui::Event::Text("X".into())]);
+        assert_eq!(plain(&app, lower), "LowerX");
+        assert_eq!(plain(&app, upper), "Upper");
+
+        frame(&mut app, tap(egui::Key::Escape).to_vec());
+        frame(&mut app, vec![]);
+        assert!(!app.session.tool_wants_text());
+        app.select_tool("type");
+        frame(&mut app, vec![]);
+        // Click well below and to the right of the upper frame's only line, away from its edges.
+        let empty_interior = origin + (Affine::rotate(-angle.to_radians()) * Point::new(45.0, 15.0)).to_vec2();
+        let at = app.canvas_view().unwrap().to_screen(empty_interior);
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_options()["editing"], json!(upper), "empty interior at {angle}°");
     }
 }
 
