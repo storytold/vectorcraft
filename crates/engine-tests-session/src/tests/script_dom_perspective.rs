@@ -300,6 +300,42 @@ fn bring_in_perspective_takes_the_position_in_the_runs_coordinates() {
     assert!(nearest(&corners, expected) < 1e-6, "{corners:?} has a corner at {expected:?}");
 }
 
+/// A script and its journal both place the object on the locked artboard. The script uses one undo
+/// step, and a subsequent command that names the object is refused.
+#[test]
+fn bring_in_perspective_puts_an_object_on_a_locked_artboard() {
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let mut s = doc();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let g = grid_of(&s);
+    let at = g.to_page(Plane::Left, g.domain(Plane::Left).center()).unwrap();
+    s.execute("artboard.new", &json!({"x": at.x - 5.0, "y": at.y - 5.0, "width": 60, "height": 60})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    assert!(s.active().unwrap().doc.is_editable(id));
+    let steps = undo_steps(&s);
+    let start = s.journal.len();
+    let at = to_script(&s, at);
+    run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let corners = anchors(&mut s);
+    assert!(nearest(&corners, at) < 1e-6, "{corners:?} has a corner at {at:?}");
+    let d = &s.active().unwrap().doc;
+    assert_eq!(grid_of(&s).attachment_of(d, id), Some((Plane::Left, 0.0)));
+    assert!(!d.is_editable(id));
+
+    assert!(s.journal.iter().skip(start).any(|(command, _)| command == "perspective.attach"));
+    let mut replayed = Session::new();
+    for (command, params) in s.journal.iter() {
+        replayed.replay(command, params).unwrap_or_else(|e| panic!("{command} replays: {e}"));
+    }
+    assert_eq!(replayed.active().unwrap().doc.node(id).unwrap(), d.node(id).unwrap());
+
+    let e = failure(&mut s, &format!("vc.run('perspective.release', {{ids: [{}]}});", id.0));
+    assert!(e.contains("on a locked artboard"), "{e}");
+}
+
 #[test]
 fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
     let mut s = doc();

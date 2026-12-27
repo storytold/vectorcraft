@@ -24,7 +24,7 @@ use super::{
     blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::adjust_noting_images;
-use crate::group::{has_plain_group_paint, member_shapes, paints};
+use crate::group::{draws, has_plain_group_paint, member_shapes};
 use crate::reshape::{clip_bounds, geometry_makes_copies, is_drawn_image};
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
@@ -288,7 +288,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         // A shape painted anew holds none of the lines of the gradients of what it is the shape of.
         let mut shape = match &art.kind {
             NodeKind::Text(t) if painted && art.visible && *total <= most => {
-                PathData::from_bezpath(&crate::reshape::glyph_outlines(t).1).anchor_count()
+                PathData::from_bezpath(&crate::reshape::glyph_outlines(t)).anchor_count()
             }
             NodeKind::Text(_) => 0,
             _ => own.saturating_sub(paint_lines(art)),
@@ -321,7 +321,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
             // that cross the shape.
             let mut geometry = None;
-            for row in art.appearance.items.iter().filter(|i| paints(i)) {
+            for row in art.appearance.items.iter().filter(|i| draws(i)) {
                 let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
                     let (bounds, members) = geometry.get_or_insert_with(|| {
                         let counted = without_replaced(art, instances);

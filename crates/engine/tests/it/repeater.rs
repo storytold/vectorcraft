@@ -1115,23 +1115,30 @@ fn symbol_color_bypasses_reuse_and_survives_export() {
     assert_eq!(restored.pixels, ordinary.pixels, "generated colors must not change the symbol definition or ordinary cache");
 }
 
+/// A Repeat made from the paths of a compound path, given by id, repeats the compound path whole. An
+/// unknown id is an error that changes nothing.
 #[test]
-fn repeat_makers_reject_compound_destinations_atomically() {
+fn repeat_makers_take_the_compound_path_of_the_paths_given() {
     for command in ["object.repeat.radial", "object.repeat.grid", "object.repeat.mirror"] {
-        let mut s = session();
-        let (boundary, source) = shapes(&mut s);
-        s.execute("object.compoundPath.make", &json!({})).unwrap();
-        let compound = s.doc().unwrap().selection.objects[0];
-        let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
-        assert!(s.execute(command, &json!({"ids":[u64::MAX]})).is_err());
-        assert!(s.execute(command, &json!({"ids":[source.0,boundary.0]})).is_err(), "{command}");
-        assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(undo_steps(&s), steps);
-        let id = id_of(&s.execute(command, &json!({"ids":[compound.0]})).unwrap());
-        let doc = &s.doc().unwrap().doc;
-        assert!(matches!(doc.node(id).unwrap().kind, NodeKind::Repeat(_)));
-        assert!(doc.node(id).unwrap().geometric_bounds().is_some());
+        for whole in [true, false] {
+            let mut s = session();
+            let (boundary, source) = shapes(&mut s);
+            s.execute("object.compoundPath.make", &json!({})).unwrap();
+            let compound = s.doc().unwrap().selection.objects[0];
+            let before = s.doc().unwrap().doc.clone();
+            let steps = undo_steps(&s);
+            assert!(s.execute(command, &json!({"ids":[u64::MAX]})).is_err());
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+            let ids = if whole { vec![compound.0] } else { vec![source.0, boundary.0] };
+            let id = id_of(&s.execute(command, &json!({ "ids": ids })).unwrap());
+            assert_eq!(undo_steps(&s), steps + 1, "{command}");
+            let doc = &s.doc().unwrap().doc;
+            let NodeKind::Repeat(repeat) = &doc.node(id).unwrap().kind else { panic!("{command}: not a Repeat") };
+            assert_eq!(repeat.source.len(), 1, "{command}");
+            assert_eq!(repeat.source[0].as_ref(), before.node(compound).unwrap(), "{command}");
+            assert!(doc.node(id).unwrap().geometric_bounds().is_some());
+        }
     }
 }
 

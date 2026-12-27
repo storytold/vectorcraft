@@ -531,6 +531,30 @@ fn type_is_written_as_outlines() {
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
 }
 
+/// The fill of stroked type shows where two contours of a letter overlap, alone and under a letter that
+/// runs against it, and is open where one contour lies under that letter.
+#[test]
+fn the_fill_of_stroked_type_follows_the_contours_of_its_font() {
+    let style = CharStyle { size: 100.0, fill: red(), stroke: blue(), stroke_width: 1.0, ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(Point::new(10.0, 80.0), false, style).unwrap();
+    let d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let reds: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            crate::scene::Op::Fill { path, rule, rgb: [255, 0, 0], .. } => Some((path, *rule)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reds.len(), 1);
+    let (path, rule) = reds[0];
+    assert_eq!(rule, craft_geom::FillRule::NonZero);
+    let shown = |x: f64| kurbo::Shape::winding(path, Point::new(x, 45.0)) != 0;
+    // The ends of the crossbar in the left stem, which the bar crosses, and in the right stem, and the
+    // crossbar under the bar beside the left stem.
+    assert_eq!((shown(29.0), shown(60.0), shown(35.0)), (true, true, false));
+}
+
 /// The inline graphics of type are written with its outlines.
 #[test]
 fn inline_graphics_are_written_with_their_type() {

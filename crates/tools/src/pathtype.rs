@@ -1,5 +1,6 @@
 //! Type on a path's brackets: selected type on a path shows a start, a centre and an end bracket
-//! with the Selection and Direct Selection tools. Dragging the start or end bracket sets where the
+//! with the Selection and Direct Selection tools, and so does text fitted to a path
+//! ([`crate::fit_text`]) when the group that holds both is selected. Dragging the start or end bracket sets where the
 //! type begins or ends along its path; dragging the centre bracket slides the type along the path
 //! (its brackets with it) and, dragged across the path, flips the type to the other side
 //! (Cmd/Ctrl held: it only slides). Each drag is one undo step of `type.pathOptions`. The tools
@@ -83,7 +84,7 @@ pub struct Brackets {
 impl Brackets {
     /// The brackets of the selected type on a path the tools can edit (outside perspective).
     pub fn of(cx: &ToolContext) -> Vec<Self> {
-        cx.selection.objects.iter().filter_map(|id| Self::of_node(cx, *id)).collect()
+        shown(cx).filter_map(|id| Self::of_node(cx, id)).collect()
     }
 
     fn of_node(cx: &ToolContext, id: NodeId) -> Option<Self> {
@@ -225,11 +226,23 @@ impl Fit {
     }
 }
 
-/// Whether the selection holds more than [`MAX_POINTS`] / [`POINTS_EACH`] type on a path objects,
-/// in perspective or not (counting stops there).
+/// The type on a path whose brackets show: what is selected, and in each selected group the text
+/// fitted to a path of that group.
+fn shown<'a>(cx: &ToolContext<'a>) -> impl Iterator<Item = NodeId> + 'a {
+    let (doc, selection) = (cx.doc, cx.selection);
+    let selected = selection.objects.iter().filter_map(|id| doc.node(*id));
+    let fitted = move |n: &&std::sync::Arc<vectorcraft_doc::Node>| vectorcraft_doc::fitted_text::fitted(n).is_some() && !selection.contains(n.id);
+    selected.flat_map(move |n| {
+        let own = matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. }));
+        let children = if let NodeKind::Group { children, .. } = &n.kind { children.as_slice() } else { &[] };
+        own.then_some(n.id).into_iter().chain(children.iter().filter(fitted).map(|n| n.id))
+    })
+}
+
+/// Whether the selection shows the brackets of more than [`MAX_POINTS`] / [`POINTS_EACH`] type on
+/// a path objects, in perspective or not (counting stops there).
 fn too_many(cx: &ToolContext) -> bool {
-    let on_path = |id: &&NodeId| cx.doc.node(**id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. })));
-    cx.selection.objects.iter().filter(on_path).nth(MAX_POINTS / POINTS_EACH).is_some()
+    shown(cx).nth(MAX_POINTS / POINTS_EACH).is_some()
 }
 
 /// The selected type on a path's bracket nearest `p` within [`HIT_PX`], and how far it is.

@@ -95,7 +95,7 @@ fn a_contour_fill_between_two_spot_inks_prints_them_over_each_other() {
         set_spot(&mut d, spot);
         let mut g = gradient(GradientKind::Contour, colors);
         g.geom = None;
-        g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 40.0 });
+        g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 40.0, ..Default::default() });
         let n = page(&mut d, Paint::Gradient(Box::new(g)));
         add(&mut d, n);
         let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
