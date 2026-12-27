@@ -4768,7 +4768,8 @@ fn a_drag_over_a_reduced_contour_gradient() {
             (frame.reused, frame.contour_reduced)
         })
     };
-    assert_eq!(vectorcraft_render::with_contour_work_limit(1 << 11, drag), [(true, true); 2], "sampling it takes too much work");
+    // The still frame before the drag is not kept, so the first frame of the drag has none to find what moved.
+    assert_eq!(vectorcraft_render::with_contour_work_limit(1 << 11, drag), [(false, true), (true, true)], "sampling it takes too much work");
     assert_eq!(drag(), [(true, false); 2], "a gradient at the view's resolution");
 }
 
