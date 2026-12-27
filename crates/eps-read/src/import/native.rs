@@ -57,7 +57,7 @@ pub(super) use build::placed_documents;
 use build::{Frame, MADE, prune_unseen};
 pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 #[cfg(test)]
-pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends};
+pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends, waiting_art};
 pub(crate) use build::{keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 #[cfg(test)]
 use compare::{

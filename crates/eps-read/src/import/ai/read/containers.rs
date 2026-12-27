@@ -2984,8 +2984,9 @@ impl<'a> Reader<'a> {
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
                 // On `%_` lines as its steps are, it is an object after its drawn look
-                // ([`Self::style_marker`]). On plain lines, its keys are its own, not copies on `%_`
-                // lines that the `strip` of a look around it would remove.
+                // ([`Self::style_marker`]), and an object that comes in keeps what it holds. On plain
+                // lines, its keys are its own, not copies on `%_` lines that the `strip` of a look
+                // around it would remove.
                 if self.hidden_ids.contains(&steps.id) {
                     self.hidden_ids.insert(blend.id);
                 } else {

@@ -13023,7 +13023,7 @@ fn a_symbol_with_a_groups_look_of_type_is_kept_only_when_the_contents_take_its_p
 
 /// Where [`warped_style`] puts its Warp.
 #[derive(Clone, Copy)]
-enum WarpOn {
+pub(super) enum WarpOn {
     Object,
     Fill,
     Stroke,
@@ -13031,7 +13031,7 @@ enum WarpOn {
 
 /// An art style section with style `Warped`: a red fill with Effect › Warp › Arc at `bend` percent on
 /// `on`.
-fn warped_style(bend: f64, on: WarpOn) -> String {
+pub(super) fn warped_style(bend: f64, on: WarpOn) -> String {
     let basic = |name: &str, body: &str| {
         format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
     };
