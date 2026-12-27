@@ -3,7 +3,7 @@
 use super::{RDF, Registry, XML, XmpError, is_ncname};
 
 /// The most steps of a path. A value a packet can hold is less deep.
-const MAX_STEPS: usize = 64;
+pub(crate) const MAX_STEPS: usize = 64;
 
 /// A step from a node of a property's value to one of its children.
 #[derive(Clone, Debug, PartialEq, Eq)]

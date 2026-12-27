@@ -377,6 +377,7 @@ fn moving_a_templates_only_source_to_a_layer_is_refused() {
     refused_by_template(&mut s, "layer.move", &json!({"ids": [art.0], "target": layer.0}));
     refused_by_template(&mut s, "node.move", &json!({"id": art.0, "parent": layer.0}));
     refused_by_template(&mut s, "layer.merge", &json!({"ids": [art.0, layer.0]}));
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[art, layer]).merge, "the panel menu does not offer it");
     let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
     select(&mut s, &[art, outside]);
     refused_by_template(&mut s, "addon.arrange.match", &json!({"stacking": true}));
@@ -541,6 +542,64 @@ fn cleanup_leaves_out_the_boundary_of_a_repeater() {
         }
     }
     assert_eq!(spec(&s, repeater).boundary().unwrap().id, compound);
+}
+
+/// What unwrapping leaves is measured along the Repeater's own axes, as its layout measures it: a
+/// level line has no height to place along level axes, and it has one along turned axes.
+#[test]
+fn a_needless_group_is_told_by_the_repeaters_own_axes() {
+    for (angle, to, needless) in [(0.0, (210.0, 0.0), false), (45.0, (210.0, 0.0), true), (0.0, (210.0, 10.0), true)] {
+        let mut s = session();
+        let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+        name(&mut s, art, "Tile");
+        let group = id_of(&s.execute("object.group", &json!({"ids": [art.0]})).unwrap());
+        name(&mut s, group, "Tile");
+        let outer = tile_repeater(&mut s, &[group]);
+        s.edit("Turn the Repeater round a line", |doc, _| {
+            let NodeKind::Path { path, .. } = &mut doc.node_mut(art).unwrap().kind else { panic!("a path") };
+            *path = craft_geom::shapes::line(Point::new(200.0, 0.0), to.into());
+            let NodeKind::Repeat(spec) = &mut doc.node_mut(outer).unwrap().kind else { panic!("a Repeater") };
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.angle = angle;
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[group]);
+        let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessGroups"], "scope": "selection"})).unwrap();
+        assert_eq!(fixed["total"], u64::from(needless), "a line to {to:?} at {angle} degrees");
+        assert_eq!(s.doc().unwrap().doc.parent_of(art), Some(if needless { outer } else { group }));
+    }
+}
+
+/// A Template Repeater fits a clip group by its clipping path and places all its art, which the one
+/// member that has the area's name does not stand in for.
+#[test]
+fn a_clip_group_that_a_template_places_is_not_needless() {
+    for members in [1, 2] {
+        for placed in [false, true] {
+            let mut s = session();
+            let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+            name(&mut s, art, "Tile");
+            let beside = rect(&mut s, 212.0, 0.0, 5.0, 5.0);
+            let mask = rect(&mut s, 195.0, -5.0, 30.0, 30.0);
+            let mut ids = vec![art.0, mask.0];
+            ids.extend((members == 2).then_some(beside.0));
+            let clip = id_of(&s.execute("object.clippingMask.make", &json!({"ids": ids})).unwrap());
+            name(&mut s, clip, "Tile");
+            s.edit("Unpaint the clipping path", |doc, _| {
+                doc.node_mut(mask).unwrap().appearance.items.clear();
+                Ok(())
+            })
+            .unwrap();
+            if placed {
+                tile_repeater(&mut s, &[clip]);
+            }
+            select(&mut s, &[clip]);
+            let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "selection"})).unwrap();
+            assert_eq!(fixed["total"], u64::from(!placed), "{members} members, in a Repeater: {placed}");
+            assert_eq!(s.doc().unwrap().doc.node(clip).is_some(), placed, "{members} members, in a Repeater: {placed}");
+        }
+    }
 }
 
 #[test]

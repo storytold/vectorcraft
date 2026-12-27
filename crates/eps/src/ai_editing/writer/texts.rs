@@ -2928,7 +2928,7 @@ mod tests {
         let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
         let plain = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Radial, stops)) };
         let points = |x: f64| Freeform { points: vec![FreeformPoint::new(Point::new(x, 0.0), Color::BLACK)], ..Freeform::default() };
-        let contour = |direction| Some(ContourGradient { distance: 12.0, direction });
+        let contour = |direction| Some(ContourGradient { distance: 12.0, direction, ..Default::default() });
         let at = |g: GradientGeom| GradientPaint { geom: Some(g), ..plain.clone() };
         let paints = [
             plain.clone(),

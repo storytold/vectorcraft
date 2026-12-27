@@ -13,7 +13,7 @@ use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, Swatch, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
 use vectorcraft_render::effects;
 
 use super::super::{Clipboard, SymbolOptions};
@@ -471,8 +471,8 @@ impl<'a> Writer<'a> {
                         own.push(name);
                     }
                 }
-                // [`Self::doc`] is an RGB document whatever the objects were copied from.
-                let embedded = self.clip.source_color_mode != ColorMode::Cmyk && vectorcraft_render::shows_embedded_profile(&self.doc, n);
+                // [`Self::doc`] has the color mode of the document the objects were copied from.
+                let embedded = vectorcraft_render::shows_embedded_profile(&self.doc, n);
                 match self.image(img, embedded) {
                     Some(kind) => kind,
                     None => {

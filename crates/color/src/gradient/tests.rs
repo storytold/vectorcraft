@@ -316,6 +316,13 @@ fn added_stops_between_close_stops_show_the_mix_at_every_offset() {
     }
 }
 
+/// The size of a ramp counts the room its lists keep.
+#[test]
+fn the_size_of_a_ramp_counts_its_spare_room() {
+    let ramp: Ramp = Ramp { stops: Vec::with_capacity(8), ends: Vec::with_capacity(4) };
+    assert!(ramp.heap_bytes() >= 8 * std::mem::size_of::<(f32, [f32; 4])>() + 4 * std::mem::size_of::<(f32, usize)>());
+}
+
 /// Stops that already mix as inks stay as they are; others become their curve's stops, separated
 /// into inks, mixed linearly in them, with the opacities kept.
 #[test]

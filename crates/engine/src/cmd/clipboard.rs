@@ -47,6 +47,7 @@ pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
+use super::links::LinkPaths;
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
@@ -54,7 +55,7 @@ use crate::session::each_text_in;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg, warnings: [text] (as for document.export: art the SVG leaves out or changes)} the copied objects as standalone SVG ({svg: null} when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg, warnings: [text] (as for document.export: art the SVG leaves out or changes)} the copied objects as standalone SVG ({svg: null} when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from where the document the objects came from was when they were copied)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -144,13 +145,23 @@ fn layer_as_group(layer: &Node) -> Option<Node> {
     Some(group)
 }
 
-/// The file access in force where a [`Clipboard`] was copied; none for one read from a file or
-/// another app.
+/// How the linked files of a [`Clipboard`] are read: the file access in force where it was copied,
+/// and where its links are looked for from. Neither for one read from a file or another app.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CopyScope(Option<ScopeHandle>);
+pub(crate) struct CopyScope {
+    access: Option<ScopeHandle>,
+    links: LinkPaths,
+}
+
+impl CopyScope {
+    /// That of a Copy from the open document `st` on this thread.
+    fn of(st: &DocState) -> Self {
+        Self { access: Some(ScopeHandle::capture()), links: LinkPaths::of(st) }
+    }
+}
 
 impl PartialEq for CopyScope {
-    // The scope does not change the clipboard's content.
+    // They do not change the clipboard's content.
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -203,7 +214,7 @@ pub struct Clipboard {
     /// The open document the objects came from ([`DocState::uid`]): pasting back into it uses its
     /// own resources as they are now.
     pub source_doc: Option<u64>,
-    /// File access in force at Copy, kept in memory for deferred encoders.
+    /// File access in force and the document's location at Copy, kept in memory for deferred encoders.
     pub(crate) copy_scope: CopyScope,
     /// The artboards copied with the Artboard tool (`artboard.copy`); `nodes` are then their art.
     /// Pasting adds a copy of each with the art.
@@ -257,9 +268,6 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
-    /// The color mode of the document the objects came from: a CMYK document shows a CMYK image
-    /// through its own profile, never through the one the image embeds.
-    pub source_color_mode: vectorcraft_doc::ColorMode,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
 }
@@ -269,6 +277,8 @@ pub struct Clipboard {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SourceSettings {
+    /// A CMYK document shows a CMYK image through its own profile, never through the one the image
+    /// embeds.
     pub color_mode: ColorMode,
     pub color_profiles: ColorProfiles,
     /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
@@ -594,11 +604,12 @@ impl Clipboard {
     /// ([`Self::type_range`]) and as point type with the document resources it uses. `None` when
     /// there are no characters to copy.
     pub fn of_type(st: &DocState, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
-        Self::of_type_in(&st.doc, st.uid, id, range)
+        Self::of_type_in(&st.doc, Some(st), id, range)
     }
 
-    /// Copies type and its resources from the supplied document snapshot.
-    pub fn of_type_in(doc: &Document, uid: u64, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
+    /// Copies type and its resources from the supplied document snapshot, one of the open document
+    /// `source` (`None`: of no open document).
+    pub fn of_type_in(doc: &Document, source: Option<&DocState>, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
         let text = |id: NodeId| match &doc.node(id)?.kind {
             NodeKind::Text(t) => Some(t),
             _ => None,
@@ -623,8 +634,8 @@ impl Clipboard {
         t.set_paragraph_styles(fragment.paras.clone());
         t.keep_type_values_in_range();
         let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-        clip.source_doc = Some(uid);
-        clip.copy_scope = CopyScope(Some(ScopeHandle::capture()));
+        clip.source_doc = source.map(|st| st.uid);
+        clip.copy_scope = source.map(CopyScope::of).unwrap_or_default();
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_measured = doc.type_measured.clone();
         clip.source_canvas = doc.canvas;
@@ -712,7 +723,7 @@ impl Clipboard {
             source_artboard,
             source_layers,
             source_doc: Some(st.uid),
-            copy_scope: CopyScope(Some(ScopeHandle::capture())),
+            copy_scope: CopyScope::of(st),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
@@ -925,7 +936,7 @@ impl Clipboard {
     /// images of a CMYK document don't show through the profiles they embed in it either.
     pub(super) fn shown_document(&self) -> Document {
         let mut d = self.to_document();
-        if self.source_color_mode == ColorMode::Cmyk {
+        if self.source_settings.color_mode == ColorMode::Cmyk {
             d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
         }
         self.source_settings.give(&mut d);
@@ -1036,7 +1047,6 @@ impl Clipboard {
             read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
-            source_color_mode: self.source_color_mode,
             import: self.import,
         }
     }
@@ -1095,7 +1105,7 @@ impl Clipboard {
     /// Runs `f`, which makes a format of the clipboard, with the file access of both the Copy and the
     /// calling thread: it reads no linked file that the script or automation that copied could not.
     fn with_copy_scope<T>(&self, f: impl FnOnce() -> T) -> T {
-        match &self.copy_scope.0 {
+        match &self.copy_scope.access {
             Some(scope) => scope.clone().within_current().run(f),
             None => f(),
         }
@@ -1109,7 +1119,8 @@ impl Clipboard {
 
     /// The objects as standalone SVG, with the warnings an SVG export gives about art it leaves out
     /// or changes; `None` when there are none. Linked files that the clipboard holds only as
-    /// previews are read again, as for the PDF and the PNG ([`Self::pdf`], [`Self::png`]).
+    /// previews are read again, as for the PDF and the PNG ([`Self::pdf`], [`Self::png`]): a relative
+    /// path is followed from where the document was at Copy.
     pub fn svg_with_warnings(&self) -> Result<Option<flavours::Svg>> {
         self.svg_of(|_| {})
     }
@@ -1129,7 +1140,9 @@ impl Clipboard {
             // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
             // documents keep bare numbers: they are pixels to web consumers too.
             d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
-            let (bytes, warnings) = super::fileio::encode_with_warnings(&d, "svg", &json!({ "useArtboards": false, "objectIds": "minimal" }))?;
+            let options = json!({ "useArtboards": false, "objectIds": "minimal" });
+            let base = self.copy_scope.links.base();
+            let (bytes, warnings) = super::fileio::encode_with_warnings_and_base(&d, "svg", &options, base)?;
             let svg = String::from_utf8(bytes).map_err(|e| crate::EngineError::Other(e.to_string()))?;
             Ok(Some((svg, warnings)))
         })
@@ -1148,8 +1161,8 @@ impl Session {
 
     /// Would the internal clipboard's SVG name a linked image's file outside the read roots in
     /// force? It names the file of an image whose pixels the clipboard doesn't hold. A relative
-    /// path is followed from the document the objects came from while it is open; otherwise it
-    /// counts as outside.
+    /// path is followed from where the document the objects came from was at Copy; without a file,
+    /// it counts as outside.
     pub fn clipboard_svg_refused(&self) -> bool {
         self.check_clipboard_svg("clipboard.exportSvg").is_err()
     }
@@ -1159,9 +1172,7 @@ impl Session {
         if crate::file_access::current().is_none() || !self.clipboard.has_art() {
             return Ok(());
         }
-        let from = self.docs.iter().find(|d| Some(d.uid) == self.clipboard.source_doc);
-        let base = from.map_or_else(super::links::LinkBase::default, super::links::LinkBase::of);
-        super::fileio::check_images_in(cmd, "svg", &self.clipboard.to_document(), base, &json!({}))
+        super::fileio::check_images_in(cmd, "svg", &self.clipboard.to_document(), self.clipboard.copy_scope.links.base(), &json!({}))
     }
 }
 

@@ -18,7 +18,7 @@ use super::crop::{crop_of, unclipped_crop_of};
 use super::encode::with_single_artboard;
 use super::export_names::{check_encoded_reply, check_reply};
 use super::{
-    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
+    ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings_and_base, merge, with_black_output, writable,
     write_encoded, write_or_return,
 };
 
@@ -304,12 +304,17 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
 
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
 /// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
-/// appears as a whole string in the document's saved form, so instances, inline graphics, symbol
-/// overrides, graphic styles and brushes all keep what they name. Pattern swatches are library
+/// appears as a whole string value in the document's saved form, so instances, inline graphics, symbol
+/// overrides, graphic styles and brushes all keep what they name. The name of a field, such as the
+/// document's `title`, does not count. Pattern swatches are library
 /// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
 pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
-    let quoted = |name: &str| serde_json::to_string(name).unwrap_or_default();
+    // Compact JSON puts a colon straight after the name of a field, and never after a value.
+    let names = |text: &str, name: &str| {
+        let quoted = serde_json::to_string(name).unwrap_or_default();
+        text.match_indices(&quoted).any(|(at, found)| text.get(at + found.len()..).is_none_or(|rest| !rest.starts_with(':')))
+    };
     let mut rest = doc.clone();
     let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
     let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
@@ -324,8 +329,8 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     let mut kept = HashSet::new();
     // Each round looks for the names left in what the previous round kept.
     loop {
-        let (named_symbols, other_symbols): (Vec<_>, Vec<_>) = symbols.into_iter().partition(|s| text.contains(&quoted(&s.name)));
-        let (named_patterns, other_patterns): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|p| text.contains(&quoted(&p.name)));
+        let (named_symbols, other_symbols): (Vec<_>, Vec<_>) = symbols.into_iter().partition(|s| names(&text, &s.name));
+        let (named_patterns, other_patterns): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|p| names(&text, &p.name));
         (symbols, patterns) = (other_symbols, other_patterns);
         if named_symbols.is_empty() && named_patterns.is_empty() {
             break;
@@ -648,7 +653,9 @@ pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
 /// into one image, with one work allowance) and whether it leaves out the layers at 0% opacity,
 /// `check` is given the art over [`with_overlapping_art`]'s areas instead (the whole document if
-/// that list is empty), and its prepared images are checked over `regions`.
+/// that list is empty), and its prepared images are checked over `regions`. The notes of
+/// [`contour_warnings_over`], or with a flattener [`flattened_contour_warnings_over`], follow when
+/// `prepare` drew a contour gradient that calls for one.
 /// Writers that prepare the raster effects of more art than they write use it to warn only about
 /// the art they write.
 pub(super) fn with_band_warning_over<R>(
@@ -658,18 +665,84 @@ pub(super) fn with_band_warning_over<R>(
     hidden: HiddenArtwork,
     prepare: impl FnOnce() -> R,
     shared: impl FnOnce(&R) -> Option<(f64, bool)>,
-    check: impl FnOnce(&Document) -> Option<Document>,
-) -> (R, Option<&'static str>) {
+    check: impl Fn(&Document) -> Option<Document>,
+) -> (R, Vec<&'static str>) {
+    use crate::cmd::rasterfx::{RASTERIZE_BAND_FALLBACK, contour_counts, contour_warnings};
+
+    let contours = contour_counts();
     let (out, drew) = vectorcraft_render::without_rasterize_band_fallbacks(|| {
         let before = vectorcraft_render::rasterize_band_fallbacks();
         let out = prepare();
         (out, vectorcraft_render::rasterize_band_fallbacks() != before)
     });
-    let written_drew = drew && {
-        let prepare_regions = shared(&out).map_or_else(|| regions.to_vec(), |(ppi, omits)| with_overlapping_art(written, regions, ppi, omits));
-        band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), check)
-    };
-    (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
+    let drew_contours = contour_warnings(contours).next().is_some();
+    let mut warnings = vec![];
+    if !drew && !drew_contours {
+        return (out, warnings);
+    }
+    let shared = shared(&out);
+    if drew {
+        let prepare_regions = shared.map_or_else(|| regions.to_vec(), |(ppi, omits)| with_overlapping_art(written, regions, ppi, omits));
+        if band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), &check) {
+            warnings.push(RASTERIZE_BAND_FALLBACK);
+        }
+    }
+    if drew_contours {
+        warnings.extend(match shared {
+            Some(flattener) => flattened_contour_warnings_over(written, regions, flattener, hidden, check),
+            None => contour_warnings_over(written, regions, hidden, check),
+        });
+    }
+    (out, warnings)
+}
+
+/// The notes for the contour gradients that `prepare` draws into images with their first stop or at a
+/// lower resolution ([`contour_warnings`](crate::cmd::rasterfx::contour_warnings)). `prepare` gets the
+/// art of `doc` that reaches any of `regions` (all of it when there is none), with only the symbols
+/// and patterns that art uses. A clipping group or a symbol instance that is kept whole can give the
+/// note for a part of it outside the regions. The warnings of the writers cover the gradients they
+/// write themselves.
+pub(crate) fn contour_warnings_over(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce(&Document) -> Option<Document>,
+) -> Vec<&'static str> {
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    let before = crate::cmd::rasterfx::contour_counts();
+    vectorcraft_render::without_rasterize_band_fallbacks(|| without_lobe_fallback(|| prepare(artwork)));
+    crate::cmd::rasterfx::contour_warnings(before).collect()
+}
+
+/// [`contour_warnings_over`] for the flattener, whose lowest resolution is `ppi` and which leaves out
+/// the layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
+/// beside a region can turn a gradient that reaches the region into an
+/// image, and `prepare` gets that art too ([`with_overlapping_art`]). Without a contour gradient in the
+/// art that reaches the regions there is no note. With one, a gradient beside the regions that art over
+/// them overlaps can give the note.
+pub(crate) fn flattened_contour_warnings_over(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    (ppi, omits_clear): (f64, bool),
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce(&Document) -> Option<Document>,
+) -> Vec<&'static str> {
+    if !regions.is_empty() && !holds_contour(&raster_art_over_any(doc, regions), hidden) {
+        return vec![];
+    }
+    contour_warnings_over(doc, &with_overlapping_art(doc, regions, ppi, omits_clear), hidden, prepare)
+}
+
+/// Whether the art of `doc`, a symbol or pattern that it uses, or a brush can hold a contour gradient.
+/// True when the document can't be written out to look.
+fn holds_contour(doc: &Document, hidden: HiddenArtwork) -> bool {
+    let mut used = without_unused_resources(doc, hidden).unwrap_or_else(|| doc.clone());
+    // Swatches draw nothing: the art that uses one holds its paint.
+    used.swatches = Default::default();
+    used.swatch_groups = Default::default();
+    serde_json::to_string(&used).map_or(true, |text| text.contains("\"Contour\""))
 }
 
 /// `regions` followed by one box per region, grown until the art reaching that region and its
@@ -1392,10 +1465,11 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let (selection, fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
-    check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &p)?;
+    let base = crate::cmd::links::LinkBase::of(s.doc()?);
+    check_images_in(C, f.id, &d, base, &p)?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &p)?;
+    let (bytes, mut warnings) = encode_with_warnings_and_base(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &p, base)?;
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
@@ -1431,7 +1505,7 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let background = if transparent { "transparent" } else { "white" };
     let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
-    let (bytes, warnings) = encode_with_warnings(doc, "png", &opts)?;
+    let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
     // The pixel size, from the PNG header.
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
     write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))

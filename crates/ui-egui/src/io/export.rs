@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use vectorcraft_engine::cmd::MeshExport;
 use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
 use vectorcraft_engine::cmd::fileio::ScreenExport;
+use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -106,7 +107,7 @@ fn export_with_crop(
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = app.session.prefs.warn_type_over_artboard_edge;
     // A tool that waits for its next click keeps the open document from being laid out in the fonts now.
-    let (expanded, doc, crop_lobe_fallback, own_title, uid, document_fonts) = app.session.with_layout_now(|session| {
+    let (expanded, doc, crop_lobe_fallback, own_title, uid, links, document_fonts) = app.session.with_layout_now(|session| {
         let st = session.active().ok_or("no document")?;
         if f.id == "eps" {
             fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
@@ -133,11 +134,24 @@ fn export_with_crop(
             std::borrow::Cow::Borrowed(_) => None,
             std::borrow::Cow::Owned(options) => Some(options),
         };
-        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, st.document_fonts()))
+        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, LinkPaths::of(st), st.document_fonts()))
     })?;
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
-    let export =
-        Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at, document_fonts };
+    let export = Export {
+        f,
+        selection,
+        params,
+        expanded,
+        doc,
+        links,
+        trim_inner_lobes,
+        type_edges,
+        crop_lobe_fallback,
+        own_title,
+        uid,
+        made_at,
+        document_fonts,
+    };
     export_path(app, path, f, None, move |app, path| write_export(app, export, path))
 }
 
@@ -170,6 +184,8 @@ struct Export {
     params: Value,
     expanded: Option<Value>,
     doc: Arc<vectorcraft_doc::Document>,
+    /// Where the document's links are looked for from.
+    links: LinkPaths,
     document_fonts: Option<Arc<vectorcraft_engine::cmd::documentfonts::DocumentFonts>>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
@@ -187,8 +203,21 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at, document_fonts } =
-        export;
+    let Export {
+        f,
+        selection,
+        params,
+        expanded,
+        doc,
+        links,
+        trim_inner_lobes,
+        type_edges,
+        crop_lobe_fallback,
+        own_title,
+        uid,
+        made_at,
+        document_fonts,
+    } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -263,7 +292,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
     let encode = move |doc: &vectorcraft_doc::Document, params: &Value| {
-        checking_type_edges(type_edges, || with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all(doc, f.id, params)))
+        checking_type_edges(type_edges, || with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all_with_base(doc, f.id, params, links.base())))
     };
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) {
         Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)

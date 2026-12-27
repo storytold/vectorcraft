@@ -1,5 +1,6 @@
 use vectorcraft_doc::hit::drawn_transform;
 
+use crate::cmd::edit::{check_editable, not_editable};
 use crate::cmd::oncanvas::holding;
 use crate::history::Holds;
 
@@ -149,16 +150,10 @@ fn plane_param(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Plane> {
     Ok(plane)
 }
 
-/// The objects a perspective command acts on: the outermost of `ids` (each once, in the order first
-/// given), else the selection's roots.
-pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
-    match named_ids(p)? {
-        Some(v) => {
-            let mut seen = std::collections::HashSet::new();
-            Ok(outermost(&s.doc()?.doc, v.into_iter().filter(|id| seen.insert(*id)).collect()))
-        }
-        None => selected_roots(s),
-    }
+enum TargetEdit {
+    Copy,
+    Release,
+    Transform,
 }
 
 /// Whether the running command is a saved step, which keeps the choices it was recorded with. A command that a
@@ -167,10 +162,54 @@ fn plays_saved_step(s: &Session) -> bool {
     s.replaying() && s.keeps_notes()
 }
 
-/// Named roots or the selection's perspective targets in paint order.
-fn edited_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// Returns the outermost named targets in input order, or the selection's roots.
+/// In-place edits check named objects and layers. Transforms also check the objects in each named layer.
+fn roots(s: &Session, p: &Value, edit: TargetEdit, on_locked_artboard: bool, cmd: &str) -> Result<Vec<NodeId>> {
+    let Some(v) = named_ids(p)? else { return selected_roots(s) };
+    let d = &s.doc()?.doc;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<NodeId> = v.into_iter().filter(|id| seen.insert(*id)).collect();
+    if matches!(edit, TargetEdit::Copy) {
+        return Ok(outermost(d, ids));
+    }
+    let objects = ids.iter().copied().filter(|id| d.node(*id).is_some_and(|n| !n.is_layer())).collect();
+    check_perspective_editable(d, &outermost(d, objects), on_locked_artboard, cmd)?;
+
+    if matches!(edit, TargetEdit::Release) {
+        let layers: Vec<_> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(|n| n.is_layer())).collect();
+        check_editable(d, &layers, cmd)?;
+        return Ok(outermost(d, ids));
+    }
+
+    let ids = outermost(d, ids);
+    let mut layer_targets = Vec::new();
+    for layer in ids.iter().filter_map(|id| d.node(*id)).filter(|n| n.is_layer()) {
+        layer_targets.push(layer.id);
+        layer_targets.extend(layer.layer_art(false));
+    }
+    if !layer_targets.is_empty() {
+        check_editable(d, &layer_targets, cmd)?;
+    }
+    Ok(ids)
+}
+
+/// Checks named objects and their ancestors, allowing a locked artboard only when requested.
+fn check_perspective_editable(d: &Document, ids: &[NodeId], on_locked_artboard: bool, cmd: &str) -> Result<()> {
+    if !on_locked_artboard {
+        return check_editable(d, ids, cmd);
+    }
+    for &id in ids {
+        if d.ancestry(id).is_some_and(|a| a.iter().any(|i| d.node(*i).is_some_and(|n| !n.visible || n.locked))) {
+            return Err(not_editable(cmd, id));
+        }
+    }
+    Ok(())
+}
+
+/// Named roots, which are `given` by [`roots`], or the selection's perspective targets in paint order.
+fn edited_roots(s: &Session, p: &Value, given: Vec<NodeId>) -> Result<Vec<NodeId>> {
     if named_ids(p)?.is_some() {
-        return roots(s, p);
+        return Ok(given);
     }
     refuse_symbol_part(s)?;
     let st = s.doc()?;
@@ -259,9 +298,11 @@ fn attach_in(d: &mut Document, symbols: &SymbolBoxes, g: &mut PerspectiveGrid, i
 }
 
 pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = roots(s, p)?;
+    const C: &str = "perspective.attach";
+    let on_locked_artboard = switch_or(p, "onLockedArtboard", false, C)?;
+    let ids = roots(s, p, TargetEdit::Transform, on_locked_artboard, C)?;
     let mut g = grid_of(&s.doc()?.doc);
-    let plane = plane_param(&g, p, "perspective.attach")?;
+    let plane = plane_param(&g, p, C)?;
     // With no object to attach, or only objects on that plane already, when the document holds the
     // grid already, the document and its undo history stay as they are.
     let d = &s.doc()?.doc;
@@ -287,7 +328,7 @@ pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn release(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = roots(s, p)?;
+    let ids = roots(s, p, TargetEdit::Release, false, "perspective.release")?;
     let mut g = grid_of(&s.doc()?.doc);
     // When releasing leaves every object as it is (none is in perspective) and the document holds
     // the grid already, the document and its undo history stay as they are.
@@ -450,14 +491,16 @@ fn matrix_json(m: Affine) -> Value {
 
 pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.move";
-    let ids = roots(s, p)?;
+    let (perp, copy) = (switch_or(p, "perpendicular", false, C)?, switch_or(p, "copy", false, C)?);
+    let on_locked_artboard = switch_or(p, "onLockedArtboard", false, C)?;
+    let edit = if copy { TargetEdit::Copy } else { TargetEdit::Transform };
+    let ids = roots(s, p, edit, on_locked_artboard, C)?;
     let from = point_param(p, "from").ok_or_else(|| bad(C, "missing from"))?;
     let to = point_param(p, "to").ok_or_else(|| bad(C, "missing to"))?;
     if ![from.x, from.y, to.x, to.y].iter().all(|v| v.is_finite()) {
         return Err(bad(C, "from and to must be finite"));
     }
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
-    let (perp, copy) = (switch_or(p, "perpendicular", false, C)?, switch_or(p, "copy", false, C)?);
     let constrain = switch_or(p, "constrain", false, C)?;
     // `snap_fix` uses Snap to Grid's setting for a `snap` that is not true or false.
     check_switches(p, &["snap"], C)?;
@@ -547,8 +590,9 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Named edit targets or selection roots on the plane of the perspective box, as determined by
-/// [`PerspectiveGrid::resized_together`]. With no box, use all those targets or roots.
-fn roots_on_one_plane(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// [`PerspectiveGrid::resized_together`]. With no box, use all those targets or roots. `given` is
+/// what [`roots`] gives.
+fn roots_on_one_plane(s: &Session, p: &Value, given: Vec<NodeId>) -> Result<Vec<NodeId>> {
     let named = named_ids(p)?;
     let st = s.doc()?;
     let d = &st.doc;
@@ -557,11 +601,11 @@ fn roots_on_one_plane(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if let Some(named) = named {
         // Preserve unknown IDs so the transform rejects them.
         if named.iter().any(|id| d.node(*id).is_none()) {
-            return roots(s, p);
+            return Ok(given);
         }
         return Ok(g.resized_together(d, &named).unwrap_or_else(|| g.edit_targets(d, &named)));
     }
-    let ids = edited_roots(s, p)?;
+    let ids = edited_roots(s, p, given)?;
     let listed = g.selection_targets(d, &st.selection.objects);
     let Some(kept) = g.resized_together(d, &listed) else { return Ok(ids) };
     let kept: std::collections::HashSet<_> = kept.into_iter().collect();
@@ -586,20 +630,22 @@ fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Res
     let [a, b, c, d, ..] = m.as_coeffs();
     let scales_selection = named_ids(p)?.is_none() && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
     let one_plane = switch_or(p, "onePlane", scales_selection && !plays_saved_step(s), C)?;
+    let copy = switch_or(p, "copy", false, C)?;
+    let edit = if copy { TargetEdit::Copy } else { TargetEdit::Transform };
+    let given = roots(s, p, edit, false, C)?;
     let ids = if one_plane {
-        let ids = roots_on_one_plane(s, p)?;
+        let ids = roots_on_one_plane(s, p, given)?;
         s.note_journal("onePlane", json!(true));
         ids
     } else if repeat_edited_roots {
         // Kept also when the ordinary selection roots are the same objects now: the step may be played on
         // another selection.
         s.note_journal("onePlane", json!(false));
-        edited_roots(s, p)?
+        edited_roots(s, p, given)?
     } else {
-        roots(s, p)?
+        given
     };
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
-    let copy = switch_or(p, "copy", false, C)?;
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
         let to = depth + dz;
         if to.abs() > persp::MAX_DEPTH {
@@ -967,10 +1013,12 @@ pub fn perspective_click(s: &Session, cmd: &str, params: &Value, at: Point) -> O
 /// mode, to be edited; exiting isolation projects it again ([`finish_edit_text`]).
 pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let id = named_id(p)?.or_else(|| st.selection.objects.first().copied()).ok_or_else(|| EngineError::Other("select type in perspective".into()))?;
+    let named = named_id(p)?;
+    let id = named.or_else(|| st.selection.objects.first().copied()).ok_or_else(|| EngineError::Other("select type in perspective".into()))?;
     if !st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)) && n.projection().is_some()) {
         return Err(EngineError::Other("select type in perspective".into()));
     }
+    check_editable(&st.doc, named.as_slice(), "perspective.editText")?;
     s.edit("Edit Text", |d, _| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         let h = n.projection().ok_or_else(|| EngineError::Other("select type in perspective".into()))?;

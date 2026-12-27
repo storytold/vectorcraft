@@ -6,7 +6,7 @@
 use craft_geom::{Affine, FillRule};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, LiveShape, Node, NodeKind};
+use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
 use super::super::super::layer::make_layer;
 use super::super::super::newart::NewArt;
@@ -62,13 +62,13 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
     // In Flood Fill's own preview the current fill is the one the interaction began with: a
     // preview's selected rectangles may have given their color to the new-art paints since. A
     // batch step takes the live fill, as the steps before it left it.
-    let current = st.interaction.as_ref().filter(|_| s.previewing && s.batch_stash.is_none()).map_or(&s.paint.fill, |it| &it.paint.fill);
+    let current = st.interaction.as_ref().filter(|_| s.previewing && s.batch_stash.is_none()).map_or(&s.paint, |it| &it.paint);
     let fill = match p.get("color") {
         Some(v) => {
             let color = color_value(v).filter(finite).ok_or_else(|| bad(COMMAND, format!("bad color {v}")))?;
             Paint::solid(super::super::super::paint::new_color(s, p, color))
         }
-        None => match current {
+        None => match &current.fill {
             Paint::None => return Err(bad(COMMAND, "the current fill is None: pick a fill or give `color`")),
             paint => paint.clone(),
         },
@@ -92,7 +92,7 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
     }
     let found = found.map(|l| l.id);
     let rects: Vec<_> = boards.iter().filter_map(|i| d.artboards.get(*i).map(|a| a.rect)).collect();
-    let look = NewArt::plain(Appearance::basic(fill, Paint::None, 0.0));
+    let look = NewArt::plain_fill(current, true, fill, 0.0);
     let (layer, created, ids) = s.edit("Flood Fill Artboards", |d, sel| {
         let (layer, created) = match found {
             Some(id) => (id, false),

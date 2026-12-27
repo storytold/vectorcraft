@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
 
-use crate::tags::{Around, Tagging};
+use crate::tags::{Around, Tag, Tagging};
 
 use super::clip::ArtClip;
 use super::exporter::{
@@ -198,7 +199,7 @@ struct ClipPaints {
     /// The opacity masks that the parts share.
     shared: SharedMasks,
     /// The tagging override of the strokes.
-    stroke_tagging: Option<Tagging>,
+    stroke_tagging: Option<StrokeTags>,
 }
 
 /// The fill of a clipping path while it is drawn, with the artwork it clips or before it.
@@ -206,12 +207,45 @@ struct ClipFill<'a> {
     node: &'a Node,
     /// What is around what the clipping path paints ([`crate::tags::PageLinks::open`]).
     own: Around,
-    /// Whether the clipping path is type.
-    text: bool,
+    /// The clipping path.
+    clip: &'a Node,
+    /// Whether the clipping path paints strokes over the artwork.
+    stroked: bool,
     /// The opacity masks that the parts of the clipping path share.
     shared: &'a mut SharedMasks,
     /// How the strokes of the clipping path are tagged, once its fill is drawn.
-    stroke_tagging: Option<Tagging>,
+    stroke_tagging: Option<StrokeTags>,
+}
+
+/// How the type in the strokes that a clipping path paints is tagged, after its fills.
+enum StrokeTags {
+    /// As other passes of type that the fills tagged.
+    Reuse(Tagging),
+    /// As in the fills, without the characters in this range of the inline graphic.
+    SkipNested(Range<usize>),
+}
+
+/// The frame positions in a clipping path that paints as a group of type.
+fn clip_frame_order(clip: &Node) -> HashMap<NodeId, usize> {
+    let mut order = HashMap::new();
+    clip.walk(&mut |frame| {
+        if matches!(frame.kind, NodeKind::Text(_)) {
+            let index = order.len();
+            order.entry(frame.id).or_insert(index);
+        }
+    });
+    order
+}
+
+/// Put the inline clipping frames in reading order in the slots where the two passes record them.
+fn order_inline_frames(clip: &Node, filled: &mut [(NodeId, String)], stroked: &mut [(NodeId, String)]) {
+    let order = clip_frame_order(clip);
+    let mut slots: Vec<_> = filled.iter_mut().chain(stroked).filter(|(id, _)| order.contains_key(id)).collect();
+    let mut frames: Vec<_> = slots.iter_mut().map(|slot| (slot.0, std::mem::take(&mut slot.1))).collect();
+    frames.sort_by_key(|(id, _)| order.get(id));
+    for (slot, frame) in slots.into_iter().zip(frames) {
+        *slot = frame;
+    }
 }
 
 /// The drawing of an opacity mask.
@@ -1181,8 +1215,7 @@ impl Exporter<'_> {
                 let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
                 let page = if narrow { page.intersect(area) } else { page };
                 if let Some(fill) = &fill {
-                    let text = matches!(clip.kind, NodeKind::Text(_));
-                    let mut fill = ClipFill { node: fill, own, text, shared: &mut shared, stroke_tagging: None };
+                    let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
                     self.knockout_children(s, &rest, page, false, Some(&mut fill));
                     stroke_tagging = fill.stroke_tagging;
                 } else {
@@ -1193,12 +1226,25 @@ impl Exporter<'_> {
             s.pop();
         }
         if let Some(stroke) = stroke {
-            if let Some(stroke_tagging) = stroke_tagging {
-                let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
-                self.clip_part(s, (&stroke, own), page, &mut shared);
-                self.tagging = tagging;
-            } else {
-                self.clip_part(s, (&stroke, own), page, &mut shared);
+            match stroke_tagging {
+                Some(StrokeTags::Reuse(tagging)) => {
+                    let tagging = std::mem::replace(&mut self.tagging, tagging);
+                    self.clip_part(s, (&stroke, own), page, &mut shared);
+                    self.tagging = tagging;
+                }
+                Some(StrokeTags::SkipNested(filled)) => {
+                    let Tagging::Inside(shown) = &mut self.tagging else { return };
+                    let before = shown.skip_nested.len();
+                    let stroke_start = shown.nested.len();
+                    shown.skip_nested.extend(shown.nested[filled.clone()].iter().map(|(id, _)| *id));
+                    self.clip_part(s, (&stroke, own), page, &mut shared);
+                    if let Tagging::Inside(shown) = &mut self.tagging {
+                        shown.skip_nested.truncate(before);
+                        let (earlier, stroked) = shown.nested.split_at_mut(stroke_start);
+                        order_inline_frames(clip, &mut earlier[filled], stroked);
+                    }
+                }
+                None => self.clip_part(s, (&stroke, own), page, &mut shared),
             }
         }
     }
@@ -1213,21 +1259,30 @@ impl Exporter<'_> {
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
-    /// Draw `fill`, whose box is `measured` when the caller has it.
+    /// Draw `fill`, whose box is `measured` when the caller has it, and set how the type in the strokes
+    /// of its clipping path is tagged after it.
     fn clip_fill(&mut self, s: &mut Surface, fill: &mut ClipFill, page: Rect, measured: Option<&Measured>) {
+        let clips_as_type = fill.clip.clips_as_type();
         let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
         let before = (self.tags.len(), nested(&self.tagging));
         std::mem::swap(&mut self.shared_masks, fill.shared);
         let outside = self.linked.enter(fill.own);
+        let grouped = clips_as_type && matches!(fill.clip.kind, NodeKind::Group { .. });
+        let reserved = (grouped && fill.stroked && matches!(self.tagging, Tagging::On)).then(|| self.reserve_tags(fill.clip));
+        if let Some(tags) = &reserved {
+            self.tagging = Tagging::Reserved(tags.clone());
+        }
         self.measured_node(s, fill.node, page, false, measured);
         self.linked.enter(outside);
         std::mem::swap(&mut self.shared_masks, fill.shared);
-        if fill.text {
-            if nested(&self.tagging) > before.1 {
-                fill.stroke_tagging = Some(Tagging::Off);
-            } else if self.tags.len() > before.0 {
-                fill.stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
-            }
+        let after = nested(&self.tagging);
+        if let Some(tags) = reserved {
+            self.tagging = Tagging::On;
+            fill.stroke_tagging = Some(StrokeTags::Reuse(Tagging::AgainFrom(tags)));
+        } else if clips_as_type && after > before.1 {
+            fill.stroke_tagging = Some(StrokeTags::SkipNested(before.1..after));
+        } else if clips_as_type && self.tags.len() > before.0 {
+            fill.stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again).map(StrokeTags::Reuse);
         }
     }
 
@@ -1279,8 +1334,7 @@ impl Exporter<'_> {
         }
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
-            let text = matches!(clip.kind, NodeKind::Text(_));
-            let mut fill = ClipFill { node: fill, own, text, shared: &mut shared, stroke_tagging: None };
+            let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
             self.clip_fill(s, &mut fill, page, None);
             stroke_tagging = fill.stroke_tagging;
         }
@@ -1351,6 +1405,30 @@ impl Exporter<'_> {
     fn carries_layers(&self, n: &Node) -> bool {
         let written = |n: &Node| self.layer_index.contains_key(&address(n));
         self.layers && (written(n) || matches!(&n.kind, NodeKind::Group { children, clip: true } if children.iter().any(|c| written(c))))
+    }
+
+    /// Reserve a tag for each type object in `clip`, in their reading order, before a pass marks any
+    /// of them, and count each to the link it is in. A tag that no pass uses gets no element.
+    fn reserve_tags(&mut self, clip: &Node) -> Arc<HashMap<NodeId, u32>> {
+        fn reserve(ex: &mut Exporter, n: &Node, places: &mut HashMap<NodeId, u32>) {
+            if matches!(n.kind, NodeKind::Text(_))
+                && !places.contains_key(&n.id)
+                && let Ok(index) = u32::try_from(ex.tags.len())
+            {
+                places.insert(n.id, index);
+                ex.linked.add_text(index);
+                ex.tags.push(Tag { node: n.id, actual: None });
+            }
+            for c in n.children().into_iter().flatten() {
+                let outside = ex.open_link(c);
+                reserve(ex, c, places);
+                ex.linked.enter(outside);
+            }
+        }
+
+        let mut places = HashMap::new();
+        reserve(self, clip, &mut places);
+        Arc::new(places)
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.

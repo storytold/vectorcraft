@@ -11,7 +11,7 @@ use craft::ui::primitives::{CachedTexture, ContentPainterCx, FacePaint};
 use craft_geom::kurbo::{Point, Rect as Bounds};
 use egui::emath::GuiRounding;
 use egui::{Color32, Mesh, Rect, Shape, Stroke, pos2};
-use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{Color, ContourCorners, ContourDirection, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
 use crate::panels::color::printable_paint;
 
@@ -293,10 +293,14 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
         return (0..n)
             .map(|k| {
                 let p = at(k);
-                let from_edge = p.x.min(b.width() - p.x).min(p.y).min(b.height() - p.y);
-                let depth = (from_edge / reach).clamp(0.0, 1.0) as f32;
-                let t = if contour.direction == vectorcraft_color::ContourDirection::Inward { depth } else { 1.0 - depth };
-                rgba(sample(t))
+                let from_sides = (p.x.min(b.width() - p.x), p.y.min(b.height() - p.y));
+                if contour.direction == ContourDirection::Inward {
+                    return rgba(sample((from_sides.0.min(from_sides.1) / reach).clamp(0.0, 1.0) as f32));
+                }
+                // Out from a shape whose sides are `reach` inside the chip's.
+                let (across, down) = ((reach - from_sides.0).max(0.0), (reach - from_sides.1).max(0.0));
+                let out = if contour.corners == ContourCorners::Sharp { across.max(down) } else { across.hypot(down) };
+                rgba(sample((out / reach).clamp(0.0, 1.0) as f32))
             })
             .collect();
     }
@@ -327,14 +331,22 @@ fn rgba((c, a): (Color, f32)) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// The smallest aspect a chip shows.
+const CHIP_ASPECT_MIN: f64 = 0.25;
+
 /// The geometry `gp` has on a chip of `bounds`.
 fn chip_geom(gp: &GradientPaint, bounds: Bounds) -> GradientGeom {
     // A placed gradient keeps its direction; a fresh one is fitted to the chip at its angle.
     let angle = gp.geom.map_or(gp.angle, |g| g.angle_deg());
     let mut geom = GradientGeom::fit(gp.gradient.kind, bounds, if angle.is_finite() { angle } else { 0.0 });
-    // A mirrored conic's chip turns the way the gradient does on its object.
-    if gp.gradient.kind == GradientKind::Conic && gp.geom.is_some_and(|g| g.is_mirrored()) {
-        geom.aspect = -1.0;
+    // The chip shows the shape the gradient has on its object: its aspect, with a mirrored conic turning the same way,
+    // and its focal point at the same place in the ellipse.
+    if gp.gradient.kind.is_centered()
+        && let Some(placed) = gp.geom.filter(|g| g.aspect.is_finite())
+    {
+        // A thinner ellipse would fall between the points a chip is sampled at.
+        geom.aspect = placed.aspect.abs().clamp(CHIP_ASPECT_MIN, 1.0 / CHIP_ASPECT_MIN).copysign(placed.aspect);
+        geom.keep_focal_from(&placed);
     }
     geom
 }
@@ -345,6 +357,53 @@ mod tests {
     use vectorcraft_color::GradientStop;
 
     include!("tests/support/paint_preview/tests.rs");
+
+    /// The chip of an outward contour goes round the shape's corners as the gradient does: round
+    /// ones are farther from the shape than its sides are, and sharp ones as far as its sides.
+    #[test]
+    fn an_outward_contour_chip_shows_its_corners() {
+        use vectorcraft_color::ContourGradient;
+        let chip = |direction, corners| {
+            let mut gp = paint(GradientKind::Contour, 0.0);
+            gp.contour = Some(ContourGradient { direction, corners, ..Default::default() });
+            let colors = gradient_chip_colors(&gp, 20.0, 20.0, 20, 20);
+            // Three points in from the left side at its middle, and from both sides of the corner.
+            (colors[10 * 21 + 3].r(), colors[3 * 21 + 3].r())
+        };
+        let (side, corner) = chip(ContourDirection::Outward, ContourCorners::Round);
+        assert!(corner + 20 < side, "round: {corner} at the corner, {side} at the side");
+        let (side, corner) = chip(ContourDirection::Outward, ContourCorners::Sharp);
+        assert_eq!(corner, side);
+        assert_eq!(chip(ContourDirection::Inward, ContourCorners::Sharp), chip(ContourDirection::Inward, ContourCorners::Round));
+    }
+
+    /// A chip of a radial gradient half as tall as it is wide is an ellipse too, and shows the focal point at the same
+    /// place in it, whatever the size of the object the gradient lies on.
+    #[test]
+    fn radial_chip_keeps_the_aspect_and_the_focal_point() {
+        let at = |colors: &[Color32], i: usize, j: usize| colors[j * 5 + i].r();
+        let mut gp = paint(GradientKind::Radial, 0.0);
+        let c = craft_geom::kurbo::Point::new(50.0, 50.0);
+        let round = vectorcraft_color::GradientGeom { start: c, end: c + craft_geom::kurbo::Vec2::new(10.0, 0.0), aspect: 1.0, focal: None };
+        gp.geom = Some(round);
+        let circle = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+        let same = |a: u8, b: u8| a.abs_diff(b) <= 2;
+        assert!(same(at(&circle, 2, 1), at(&circle, 1, 2)), "{circle:?}");
+        gp.geom = Some(vectorcraft_color::GradientGeom { aspect: 0.5, ..round });
+        let ellipse = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+        assert!(same(at(&ellipse, 1, 2), at(&circle, 1, 2)), "as wide: {ellipse:?}");
+        // The edge of the ellipse is halfway up the chip, where the circle is halfway along.
+        assert!(same(at(&ellipse, 2, 1), at(&circle, 0, 2)), "half as tall: {ellipse:?}");
+        // On the grid of a 20 pt chip, whose rows miss the center, a very thin ellipse still shows its first color.
+        gp.geom = Some(vectorcraft_color::GradientGeom { aspect: 0.01, ..round });
+        let (cols, rows) = chip_grid(&gp.gradient, 20.0, 20.0);
+        let thin = gradient_chip_colors(&gp, 20.0, 20.0, cols, rows);
+        assert!(thin.iter().any(|c| c.r() > 60), "{thin:?}");
+        let focal = Some(c + craft_geom::kurbo::Vec2::new(5.0, 0.0));
+        gp.geom = Some(vectorcraft_color::GradientGeom { focal, ..round });
+        let off_center = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+        assert!(at(&off_center, 3, 2) > at(&off_center, 1, 2), "lighter near the focal point: {off_center:?}");
+    }
 
     /// A gradient that repeats or reflects as many times as a chip has cells (8 on a 24-point chip)
     /// still shows its runs: the grid gets more cells than runs, so its points do not all sample

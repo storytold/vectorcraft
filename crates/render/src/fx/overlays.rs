@@ -36,7 +36,7 @@ pub fn plugin_overlays(n: &Node, steps: &mut effects::Steps) -> Option<Vec<Arc<e
     // As drawing paints its fills and strokes: with the paints its effects carried along.
     let carried = carried(n, &carry);
     let paints = carried.as_deref().unwrap_or(n);
-    let ctx = GeomContext::of(paints);
+    let ctx = GeomContext { source: Some(n), ..GeomContext::of(paints) };
     for item in paints.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
         showing(item_effects(item), &g, &ctx.item(item), (&mut out, steps))?;
     }

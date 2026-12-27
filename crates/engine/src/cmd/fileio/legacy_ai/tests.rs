@@ -54,7 +54,7 @@ fn instance(d: &mut Document, name: &str, xf: Affine) -> Node {
 /// `d` written as a version 7 file and read back, with the save's warnings.
 fn written(d: &Document) -> (Document, Vec<String>) {
     let f = super::super::format("ai").unwrap();
-    let out = encode("document.export", f, d, &json!({"aiVersion": "7"})).unwrap();
+    let out = encode("document.export", f, d, &json!({"aiVersion": "7"}), LinkBase::default()).unwrap();
     (vectorcraft_eps::import(&out.files[0].1).unwrap().document, out.warnings)
 }
 

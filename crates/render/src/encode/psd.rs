@@ -724,8 +724,9 @@ struct Parts<'a> {
 pub struct LayerReport {
     /// The objects whose pixels no longer blend with the layers below them.
     pub lost: Vec<LostBlend>,
-    /// The art that the records draw, bottom first, each part visible as its record draws it (a
-    /// hidden layer's record holds its pixels) and holding the hidden objects its pixels leave out.
+    /// The art that the records draw, bottom first, each part visible and at full opacity as its record
+    /// draws it (the record of a hidden or see-through layer holds its pixels) and holding the hidden
+    /// objects its pixels leave out.
     /// The merged image draws the visible art of the document besides.
     pub art: Vec<Arc<Node>>,
 }
@@ -979,7 +980,7 @@ impl Parts<'_> {
     fn draw(&mut self, n: &Node) -> Record {
         let name = n.display_name();
         let mut part = n.clone();
-        self.art.push(Arc::new(Node { visible: true, ..n.clone() }));
+        self.art.push(Arc::new(Node { visible: true, opacity: 1.0, ..n.clone() }));
         (part.visible, part.opacity, part.blend) = (true, 1.0, BlendMode::Normal);
         let layer = if part.is_layer() {
             part
@@ -1270,7 +1271,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
             let by = by.in_group(n);
             members.any(|c| inside(c, by)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
-                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
+                || items().any(|i| effects::draws(i) && has_shape(by.doc, n, i))
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => {

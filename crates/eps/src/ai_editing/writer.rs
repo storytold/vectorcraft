@@ -1952,6 +1952,8 @@ impl<'a> Writer<'a> {
     /// a graph written with the records `graph`, each series' group with its tag.
     fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
         self.in_graph |= graph.is_some();
+        // The effects written with the group take the paths written for its type.
+        let _shapes = vectorcraft_effects::TypeOnOnePath::in_members_of(n);
         if opaque_warp_pieces(self.doc, n) {
             self.warp_pieces(children);
         } else if !self.on_path_members(n, children) {
@@ -2855,6 +2857,7 @@ impl<'a> Writer<'a> {
     /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
         let mask_taken_out = self.mask_taken_out;
+        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
         self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
@@ -3799,7 +3802,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Type `n` as a group of what Type › Create Outlines makes of it
-    /// ([`vectorcraft_effects::outline_text`]): each run's glyphs with their underline and
+    /// ([`vectorcraft_effects::outline_text_to_paint`]): each run's glyphs with their underline and
     /// strikethrough, its color glyphs, and the object's own fills and strokes; then its inline
     /// graphics as their symbols' art where the layout places them, as the PDF page draws them;
     /// last, with text wrap options, the rectangle of its bounds ([`Self::wrap_bounds`]). The group
@@ -3836,16 +3839,11 @@ impl<'a> Writer<'a> {
         let state = self.state;
         #[cfg(test)]
         TYPE_OUTLINED.with(|c| c.set(c.get() + 1));
-        let outlined = vectorcraft_effects::outline_text(&node);
+        let outlined = vectorcraft_effects::outline_text_to_paint(&node);
         let pieces = outlined.as_ref().and_then(|o| o.children()).map(Vec::as_slice).unwrap_or_default();
-        // The object's fills and strokes above the Characters row, when they paint, are the last
-        // piece: the inline graphics go under it, as the PDF page draws them.
-        let above = !node.appearance.split_contents().1.is_empty() && {
-            let bare = Node { appearance: Default::default(), ..node.clone() };
-            let glyphs = vectorcraft_effects::outline_text(&bare).and_then(|o| o.children().map(Vec::len)).unwrap_or_default();
-            pieces.len() > glyphs
-        };
-        let (under, over) = pieces.split_at(pieces.len() - usize::from(above));
+        // The inline graphics go under the object's fills and strokes above the Characters row, as the
+        // PDF page draws them.
+        let (under, over) = pieces.split_at(pieces.len() - Self::pieces_above(&node, pieces));
         let anchors = self.outlines_made(pieces);
         let mut whole = self.glyphs(under);
         if let Some(t) = resolved.as_ref().filter(|_| whole && self.nest < MAX_NEST && !self.cut_away(n)) {
@@ -3903,6 +3901,15 @@ impl<'a> Writer<'a> {
             self.state(locked, hidden);
         }
         self.end_group("U", xy);
+    }
+
+    /// How many of `pieces`, the outlines of type `n`, draw its fills and strokes above the Characters
+    /// row: the last ones, when the type has letters.
+    fn pieces_above(n: &Node, pieces: &[Arc<Node>]) -> usize {
+        // The first piece of type with a painted frame or path is that one.
+        let framed = matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some());
+        let letters = pieces.get(usize::from(framed)..).unwrap_or_default();
+        vectorcraft_effects::pieces_of_rows(letters, n.appearance.split_contents().1)
     }
 
     /// An unpainted closed rectangle at the geometric bounds of type, a symbol instance or a live
@@ -4256,13 +4263,13 @@ fn object_count(subpaths: usize) -> usize {
 }
 
 /// The objects that group `n`'s own fills and strokes
-/// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that paints,
+/// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that draws,
 /// the shapes of `n`'s members ([`object_count`]), in a group when there are several.
 fn own_paint_objects(doc: &Document, n: &Node) -> usize {
     let shapes = vectorcraft_effects::member_shapes(Some(doc), n);
     let count = |p: &PathData| object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count());
     let each = shapes.iter().map(|(p, _)| count(p)).fold(usize::from(shapes.len() > 1), usize::saturating_add);
-    n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count().saturating_mul(each)
+    n.appearance.items.iter().filter(|i| vectorcraft_effects::draws(i)).count().saturating_mul(each)
 }
 
 /// [`own_paint_objects`] of `n` and of the groups in it.

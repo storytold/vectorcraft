@@ -59,7 +59,7 @@ fn pinned_shape(doc: &Document, n: &Node) -> Option<Appearance> {
     // Share the renderer's actual temporary object carry and skipped-effect flags.
     let temporary = carried(n, &object_carry);
     let paints = temporary.as_deref().unwrap_or(n);
-    let context = GeomContext { doc: Some(doc), ..GeomContext::of(paints) };
+    let context = GeomContext { doc: Some(doc), source: Some(n), ..GeomContext::of(paints) };
     let mut appearance = (*n.appearance).clone();
     let mut changed = false;
     for (index, original) in n.appearance.items.iter().enumerate().filter(|(_, item)| unplaced(item)) {

@@ -8,8 +8,9 @@ use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::analysis::OutlineOutput;
-use super::apply::{paints_stroke, stroked};
+use super::analysis::{OutlineOutput, draws_nothing_at_opacity};
+use super::apply::{EFFECT_INCOMPLETE, paints_stroke, stroked};
+use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Rect, Result, effects};
 use crate::placed::{box_nodes, expand_read};
 use crate::symbols::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
@@ -374,11 +375,18 @@ impl Files {
     }
 
     /// Replace symbol instance `id` of `d`, in a file's art, by the art it draws. One that stays
-    /// takes nothing off the limit.
-    pub fn open_symbol(&mut self, d: &mut Document, id: NodeId) -> Result<()> {
+    /// takes nothing off the limit. The art drawn for an instance that shows is an error when a geometry
+    /// effect in it could not be applied in full, which only counts with
+    /// [`FlattenOptions::whole_effects`]; an instance that does not show then stays.
+    pub fn open_symbol(&mut self, d: &mut Document, id: NodeId, o: &FlattenOptions) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
-        let mut left = self.left;
-        if expand_drawn_instance(d, id, &mut left)?.ok_or_else(too_many)? {
+        let (mut left, mut incomplete) = (self.left, false);
+        let expanded = expand_drawn_instance(d, id, &mut left, o.whole_effects.then_some(&mut incomplete))?;
+        // The fill or stroke of a group around it paints no shape of an instance.
+        if incomplete && d.is_visible(id) && !draws_nothing_at_opacity(d, id) {
+            return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+        }
+        if expanded.ok_or_else(too_many)? {
             self.left = left;
         } else {
             self.stay.insert(id);

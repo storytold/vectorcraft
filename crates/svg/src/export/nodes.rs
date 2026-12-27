@@ -1279,8 +1279,8 @@ impl Writer<'_> {
     /// native fill carries it.
     fn editable_geometry(&self, n: &Node, tag: &str, items: &[(&AppearanceItem, &AppearanceItem)], bounds: Option<Rect>) -> (bool, bool) {
         let editable = self.opts.editor_markers
-            && !self.anonymous
-            && !self.suppress_identity
+            && !self.identity_hidden(n)
+            && !self.type_frames
             && tag == "path"
             && n.appearance.effects.is_empty()
             && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });
@@ -2048,6 +2048,18 @@ impl Writer<'_> {
         std::mem::swap(&mut self.shared_masks, shared);
         self.node(part);
         std::mem::swap(&mut self.shared_masks, shared);
+    }
+
+    /// [`Writer::identified_elsewhere`] with the objects in `parts` of what a clipping group of type paints, which
+    /// have their identity there. `parts` of other clipping paths (not `grouped`) add none.
+    fn identified_with(&self, grouped: bool, parts: &[&Option<Arc<Node>>]) -> HashSet<vectorcraft_doc::NodeId> {
+        let mut ids = self.identified_elsewhere.clone();
+        for part in parts.iter().copied().flatten().filter(|_| grouped) {
+            part.walk(&mut |n| {
+                ids.insert(n.id);
+            });
+        }
+        ids
     }
 
     /// The masks that the painted `parts` of a clipping path share, none of them defined yet.
@@ -3408,7 +3420,12 @@ impl Writer<'_> {
         self.wrapped = member_over_nothing(n, isolated);
         // The elements of a knockout group don't blend with each other.
         self.lowest &= blending.is_some() || sole_member(n).is_some();
+        // A group's pieces can share its source id, as a type frame does with its effects wrapper.
+        let shared_id = children.iter().any(|child| child.id == n.id) && self.identified_elsewhere.insert(n.id);
         self.group_children(n, children, blending.as_ref(), None);
+        if shared_id {
+            self.identified_elsewhere.remove(&n.id);
+        }
         self.wrapped = false;
         self.depth -= 1;
         self.line("</g>");
@@ -3445,6 +3462,21 @@ impl Writer<'_> {
             return;
         };
         self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
+    }
+
+    /// The compound path `n` as one shape of the paths its visible `children` have.
+    fn compound_body(&mut self, n: &Node, children: &[Arc<Node>], rule: FillRule) {
+        let paths: Vec<&PathData> = visible_compound_paths(children)
+            .map(|(child, path)| {
+                stroke::note_baked_lobe_fallback(child);
+                path
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let d: Vec<String> = paths.iter().map(|p| self.path_d(p, self.xf)).collect();
+        self.shape(n, &d.join(" "), None, &paths, rule, export_shape_bounds(n));
     }
 
     pub(super) fn node_body(&mut self, n: &Node) {
@@ -3498,6 +3530,8 @@ impl Writer<'_> {
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+                let grouped = matches!(clip.kind, NodeKind::Group { .. }) && clip.clips_as_type();
+                let (filled, drawn) = (self.identified_with(grouped, &[&fill]), self.identified_with(grouped, &[&fill, &stroke]));
                 let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());
                 let wrapped = background.is_some() || stroke.is_some();
                 let mut wrapper = None;
@@ -3506,16 +3540,21 @@ impl Writer<'_> {
                     wrapper = self.body.trim_end().len().checked_sub(1);
                     self.depth += 1;
                     if let Some(background) = &background {
-                        // A synthetic background can wrap several pieces with the same source
-                        // id. Give its identity to one wrapper when no character part owns it.
-                        let owns_identity = fill.is_none() && stroke.is_none();
+                        // A single clipping object's background uses an identity wrapper when
+                        // no character part owns its identity.
+                        let owns_identity = !grouped && fill.is_none() && stroke.is_none();
                         if owns_identity {
                             let id = self.id_attr(clip);
                             self.line(&format!("<g{id}>"));
                             self.depth += 1;
                         }
-                        let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+                        let suppressed = self.suppress_identity;
+                        self.suppress_identity |= !grouped;
+                        let elsewhere = std::mem::replace(&mut self.identified_elsewhere, drawn);
+                        let frames = std::mem::replace(&mut self.type_frames, true);
                         self.clip_part(background, &mut shared);
+                        self.type_frames = frames;
+                        self.identified_elsewhere = elsewhere;
                         self.suppress_identity = suppressed;
                         if owns_identity {
                             self.depth -= 1;
@@ -3543,10 +3582,12 @@ impl Writer<'_> {
                 self.depth -= 1;
                 self.line("</g>");
                 if let Some(stroke) = &stroke {
-                    // One element keeps the clipping path's id.
+                    // One element keeps the clipping path's id, and one that of each object in a group of type.
                     let suppressed = self.suppress_identity;
-                    self.suppress_identity |= fill.is_some();
+                    self.suppress_identity |= !grouped && fill.is_some();
+                    let elsewhere = std::mem::replace(&mut self.identified_elsewhere, filled);
                     self.clip_part(stroke, &mut shared);
+                    self.identified_elsewhere = elsewhere;
                     self.suppress_identity = suppressed;
                 }
                 if wrapped {
@@ -3575,19 +3616,7 @@ impl Writer<'_> {
                 let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
-            NodeKind::Compound { children, rule } => {
-                let paths: Vec<&PathData> = visible_compound_paths(children)
-                    .map(|(child, path)| {
-                        stroke::note_baked_lobe_fallback(child);
-                        path
-                    })
-                    .collect();
-                if paths.is_empty() {
-                    return;
-                }
-                let d: Vec<String> = paths.iter().map(|p| self.path_d(p, self.xf)).collect();
-                self.shape(n, &d.join(" "), None, &paths, *rule, export_shape_bounds(n));
-            }
+            NodeKind::Compound { children, rule } => self.compound_body(n, children, *rule),
             NodeKind::Text(t) => self.text_node(n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => self.image_node(n, im),
             NodeKind::SymbolInstance { symbol, xf } => {

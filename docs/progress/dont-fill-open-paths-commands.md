@@ -1,0 +1,3 @@
+# Don't Fill Open Paths: tools and commands follow the setting
+
+With File › Document Setup › Don't Fill Open Paths on, the Shape Builder, the Eraser, Object › Expand, Expand Appearance, Rasterize, Artwork Cleanup and Document Info work with what an open path draws, so a fill that the setting hides is not used, expanded or counted. `docs/mcp.md` has the rules for each command. Live Paint and Pathfinder work the same with the setting on or off: Live Paint takes the colors of its faces from closed paths only, and Pathfinder uses the area an open path encloses. Tests are in `crates/engine-tests-draw/src/tests/open_path_fills.rs`. Headline numbers unchanged.

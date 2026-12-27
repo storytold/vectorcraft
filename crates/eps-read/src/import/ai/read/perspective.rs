@@ -364,12 +364,7 @@ impl Reader<'_> {
         if !self.hidden_ids.contains(&id) || !self.perspective.plugin_art.remove(&id) || f.clips.contains(&at) {
             return;
         }
-        f.children.remove(at);
-        for clip in &mut f.clips {
-            if *clip > at {
-                *clip -= 1;
-            }
-        }
+        super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
         self.hidden_ids.remove(&id);
     }
 

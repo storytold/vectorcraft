@@ -79,6 +79,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
 use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
+use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
@@ -88,6 +89,7 @@ use super::{
 };
 use crate::cmd::appearance_owner;
 use crate::cmd::create::refuses_art;
+use crate::cmd::gradient::{new_art_paint_on, new_stroke_bounds};
 use crate::{DocState, Document, NodeId, NodeKind};
 
 pub(super) mod text_path;
@@ -1516,7 +1518,10 @@ fn set_paint(h: &super::Host, item: Item, fill: bool, color: Option<Color>) -> s
 /// compound shape whose paint it shows, as new art takes it; or a pattern where new art places it.
 /// A fill or stroke of none gives black. A pattern the document does not have throws an error.
 fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Result<Value, HostError> {
-    let mut ap = h.session.borrow().new_art();
+    let (mut ap, shaped) = {
+        let s = h.session.borrow();
+        (s.new_art(), matches!(s.paint.swatch_place(fill), Some(SwatchPlace::Gradient { .. })).then(|| s.paint.shown(fill)))
+    };
     let top = |ap: &vectorcraft_doc::Appearance| if fill { ap.fill_paint() } else { ap.stroke_paint() };
     let what = if fill { "filled" } else { "stroked" };
     let paint = top(&ap);
@@ -1531,6 +1536,15 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
             })
         }
         Paint::Solid { color, .. } => Ok(json!({"color": colors::param(color), "keepModel": true})),
+        // The current gradient, chosen as a swatch, fits the box of the fill or stroke it is given to.
+        Paint::Gradient(_) if shaped.as_ref() == Some(&paint) => {
+            let bounds = read_path(h, item, |st, n, _| {
+                let owner = appearance_owner(&st.doc, n);
+                if fill { owner.geometric_bounds() } else { new_stroke_bounds(owner, &paint) }
+            })?;
+            let Paint::Gradient(g) = new_art_paint_on(&paint, bounds) else { return Ok(json!({"none": true})) };
+            Ok(json!({"gradient": gradient_params(&g), "keepModel": true}))
+        }
         Paint::Gradient(g) => {
             let mut g = g.clone();
             if g.geom.is_some() || g.freeform.is_some() {

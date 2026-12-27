@@ -641,6 +641,45 @@ fn a_baked_stroke_keeps_its_raster_effects() {
 }
 
 #[test]
+fn expand_keeps_transparency_on_a_painted_row_with_an_input_only_svg_filter() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut doc = Document::new(100.0, 100.0);
+    let fill = n.appearance.fill_mut().unwrap();
+    let transparency = (0.4, vectorcraft_doc::color::BlendMode::Multiply);
+    (fill.opacity, fill.blend) = transparency;
+    fill.effects = vec![fx(crate::SVG_FILTER, json!({"xml": r#"<filter id="f"><feOffset dx="4"/></filter>"#}))];
+    let expanded = expand_leaf(&mut doc, &n, &mut |_, _, _, _| None).unwrap();
+    let [piece, _] = expanded.children().unwrap().as_slice() else { panic!("expanded fill and stroke") };
+    let row = &piece.appearance.items[0];
+    assert!(piece.has_default_transparency());
+    assert_eq!((row.opacity(), row.blend()), transparency);
+}
+
+#[test]
+fn expand_keeps_transparency_on_the_row_for_a_drawn_bitmap() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut doc = Document::new(100.0, 100.0);
+    let limit = vectorcraft_doc::appearance::MAX_RASTERIZE;
+    let transparency = (0.4, vectorcraft_doc::color::BlendMode::Multiply);
+    for (following, drawn) in [(limit - 1, true), (limit, false)] {
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = transparency;
+        fill.effects = vec![fx("rasterize", json!({"colorModel": "bitmap", "background": "transparent"}))];
+        fill.effects.extend(std::iter::repeat_n(fx("rasterize", json!({})), following));
+        let expanded = expand_leaf(&mut doc, &n, &mut |_, _, _, _| None).unwrap();
+        let [piece, _] = expanded.children().unwrap().as_slice() else { panic!("expanded fill and stroke") };
+        let row = &piece.appearance.items[0];
+        if drawn {
+            assert!(piece.has_default_transparency());
+            assert_eq!((row.opacity(), row.blend()), transparency);
+        } else {
+            assert_eq!((piece.opacity, piece.blend), transparency);
+            assert_eq!((row.opacity(), row.blend()), (1.0, Default::default()));
+        }
+    }
+}
+
+#[test]
 fn a_baked_stroke_leaves_dither_behind() {
     // Strokes ignore dither, so the filled outline goes without it and looks as the stroke did.
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
@@ -1003,6 +1042,33 @@ fn export_keeps_the_image_slice_on_clipping_type_fills_and_strokes() {
     let fill = &inner.children().unwrap()[1];
     assert_eq!(fill.extras().slice.as_deref(), Some(&slice));
     assert_eq!(stroke.extras().slice.as_deref(), Some(&slice));
+}
+
+#[test]
+fn baking_a_clipping_story_keeps_the_groups_paints_on_the_inner_clip() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let mut d = Document::new(400.0, 400.0);
+    let style =
+        CharStyle { font_family: HEIGHT_FAMILY.into(), size: 30.0, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 60.0), "I", style);
+    let mut frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    frame.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));
+    let mut story = Node::group(d.alloc_id(), vec![Arc::new(frame)]);
+    story.extras_mut().clip_pieces = true;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(story), Arc::new(art)], clip: true });
+    let fill = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    group.appearance = Appearance::basic(fill.clone(), stroke.clone(), 2.0).into();
+
+    let wrapper = clip_group_with_type_clip(&mut d, &group).unwrap();
+    assert!(!wrapper.clips());
+    assert!(wrapper.appearance.items.is_empty());
+    let inner = wrapper.children().unwrap().iter().find(|n| n.clips()).unwrap();
+    assert_eq!(inner.appearance.fill_paint(), fill);
+    assert_eq!(inner.appearance.stroke_paint(), stroke);
 }
 
 #[test]

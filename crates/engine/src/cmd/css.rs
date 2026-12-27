@@ -8,8 +8,8 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, lossy_source, note_texts, write_export_file,
-    write_file,
+    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes_and_base, lossy_source, note_texts,
+    write_export_file, write_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -141,6 +141,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
     let (mut sheet, output) = sheet(s, p, ids, C)?;
+    let base = super::links::LinkBase::of(s.doc()?);
     // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
     // error when no other object has one. A path that paints nothing has a box, so it keeps its rule, and
     // so does art that its clips hide.
@@ -155,7 +156,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             let kept = match &r.image {
                 Some(name) => match output.isolated(&[r.id], name) {
                     Some((d, _)) => {
-                        pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?));
+                        pictures.push((name.clone(), encode_with_notes_and_base(&d, "png", &json!({}), base)?));
                         true
                     }
                     None => false,

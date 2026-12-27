@@ -11,9 +11,10 @@ pub(super) fn req_str<'a>(a: &'a Args, k: &str) -> Result<&'a str, String> {
 }
 
 /// A file tool's path made absolute against this process's working directory when it goes to the app
-/// (the open window). Headless, and for an empty path, it is returned as given.
+/// (the open window). Headless, and for an empty path, it is returned as given. A window that could
+/// not be reached is an error: the call might reach it and use the path from another folder.
 pub(super) fn absolute_path(b: &dyn Backend, p: &str) -> Result<String, String> {
-    if p.is_empty() || !b.has_ui() {
+    if p.is_empty() || !b.ui()? {
         return Ok(p.to_owned());
     }
     let abs = std::path::absolute(p).map_err(|e| format!("{p}: {e}"))?;

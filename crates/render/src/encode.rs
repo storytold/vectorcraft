@@ -649,7 +649,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
         matches!(n.kind, NodeKind::Group { clip: false, .. })
             && n.id == parent
             && !n.appearance.effects.iter().any(|e| e.visible)
-            && !n.appearance.items.iter().any(crate::effects::paints)
+            && !n.appearance.items.iter().any(crate::effects::draws)
     }
     /// Is layer `n` tested by the objects of its evaluated art: does it have a Pathfinder effect, and
     /// with it a geometry effect or, when it clips, any other effect?
@@ -686,7 +686,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
     /// with the raster effects listed before that effect (`carried`)? The copies of a clipping layer
     /// that its Pathfinder effect leaves clipping clip too.
     fn is_carrying_copy(n: &Node, layer: vectorcraft_doc::NodeId, carried: bool) -> bool {
-        carried && matches!(n.kind, NodeKind::Group { .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::paints)
+        carried && matches!(n.kind, NodeKind::Group { .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::draws)
     }
     /// Bounds of an evaluated object's painting contents: containers with paint of their own are
     /// measured whole, and unpainted result pieces are left out.
@@ -696,7 +696,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
         }
         match &c.kind {
             NodeKind::Layer { template: true, .. } => None,
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::paints) => m.drawn(c, Some(c), None),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::draws) => m.drawn(c, Some(c), None),
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } if !fx::has_object_fx(c) => {
                 children.iter().skip(usize::from(c.extras().shaper.is_some())).fold(None, |acc, c| craft_geom::union_opt(acc, painting_bounds(m, c)))
             }
@@ -864,7 +864,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
                 NodeKind::Layer { template: true, .. } => None,
                 NodeKind::Layer { .. } if !c.visible => None,
                 NodeKind::Layer { .. }
-                    if c.appearance.items.iter().any(crate::effects::paints)
+                    if c.appearance.items.iter().any(crate::effects::draws)
                         || c.appearance.effects.iter().any(|e| e.visible && !crate::effects::is_geometry_only(&e.id)) =>
                 {
                     m.drawn(c, Some(c), None).and_then(&mut *keep)
@@ -874,7 +874,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
                     let members = evaluated_members(symbols, c, source, false, cache);
                     on_members(m, c, source, &members.members, &members, cache, keep_boxes)
                 }
-                NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::paints) => m.drawn(c, Some(c), None).and_then(&mut *keep),
+                NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::draws) => m.drawn(c, Some(c), None).and_then(&mut *keep),
                 NodeKind::Path { .. } | NodeKind::Compound { .. } if member.is_some_and(|m| lookup.retained.contains(&Arc::as_ptr(m))) => {
                     m.drawn(c, None, None).and_then(&mut *keep)
                 }

@@ -390,7 +390,7 @@ fn check_places_outlines_of(doc: Document, shown: &Document, frames: [NodeId; 2]
     let mut outlined = shown.clone();
     for id in frames {
         let work = &mut crate::cmd::flatten::LiveClipWork::default();
-        assert!(crate::cmd::flatten::outline_text_in_place(&mut outlined, id, work, &|_| {}).unwrap().is_some());
+        assert!(crate::cmd::flatten::outline_text_in_place(&mut outlined, id, work, &|_| false, &|_| {}).unwrap().is_some());
     }
     let want = outline_boxes(&outlined);
     assert!(want.len() >= 2, "each frame's outlines: {want:?}");

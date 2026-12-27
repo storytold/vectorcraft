@@ -652,7 +652,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(what) = targets.iter().filter_map(|id| d.node(*id)).find_map(|n| crate::cmd::intertwine::refused_in(d, parent, n)) {
             return Err(bad(C, format!("{what} can't be intertwined")));
         }
-        placed = targets.iter().map(|i| (*i, d.parent_of(*i))).collect::<Vec<(NodeId, Option<NodeId>)>>();
+        placed = crate::cmd::intertwine::Placed::leaving(d, &targets, parent);
         left = crate::cmd::intertwine::groups_of(d, &targets);
     }
     let count = json!({ "source": source.0, "count": targets.len() });
@@ -664,7 +664,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sc = scaling(s, &q);
     sc.patterns = transform_patterns(s, &q, &ids)?;
     let measure = s.bounds_measure();
-    let before = s.doc()?.doc.clone();
+    let doc = &s.doc()?.doc;
+    let before = (!left.is_empty() || !checked.is_empty()).then(|| Arc::clone(doc));
     s.edit_with_mesh_transforms("Match Objects", |d, _, record| {
         for id in unchanged {
             record(id, Affine::IDENTITY, sc);
@@ -696,13 +697,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 let moved = d.remove_many(&targets)?;
                 d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
                 // Targets moved out of an Intertwine group leave it as ordinary art.
-                crate::cmd::intertwine::settle_members(d, &placed, &left)
+                crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
             })?;
         }
-        if !checked.is_empty() {
+        if let Some(before) = before.as_deref().filter(|_| !checked.is_empty()) {
             // Measured on a snapped copy: the edit itself snaps once, after Global Edit.
             let mut snapped = d.clone();
-            crate::cmd::refresh_pixel_aligned(&before, &mut snapped);
+            crate::cmd::refresh_pixel_aligned(before, &mut snapped);
             for (id, _) in &xfs {
                 let Some(at) = checked.get(id) else { continue };
                 let ob = effects::preview::oriented_bounds_with(&snapped, &[*id], measure);

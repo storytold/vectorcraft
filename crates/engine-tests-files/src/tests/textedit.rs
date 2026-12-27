@@ -3722,6 +3722,35 @@ fn a_fill_chosen_with_characters_selected_colours_only_them() {
     assert!(obj(&s, id).runs.iter().all(|r| r.style.fill == before));
 }
 
+/// A pattern swatch chosen for selected characters that have a pattern keeps that pattern's placement,
+/// as on a path (#1970).
+#[test]
+fn a_pattern_swatch_chosen_with_characters_selected_keeps_the_placement() {
+    let mut s = session();
+    for name in ["Dots", "Bars"] {
+        let tile = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": name, "edit": false})).unwrap();
+    }
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    click(&mut s, 50.0, 300.0);
+    let id = s.doc().unwrap().selection.objects[0];
+    s.tool_text("Sample Text", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 6}));
+    for (cmd, fill) in [("paint.setFill", true), ("paint.setStroke", false)] {
+        let paint = |s: &Session| {
+            let t = obj(s, id);
+            assert_eq!(t.runs[0].text, "Sample");
+            if fill { t.runs[0].style.fill.clone() } else { t.runs[0].style.stroke.clone() }
+        };
+        s.execute(cmd, &json!({"pattern": "Dots", "patternMatrix": [2, 0, 0, 2, 5, 7]})).unwrap();
+        let Paint::Pattern { xf, .. } = paint(&s) else { panic!("{cmd}: no pattern") };
+        assert_ne!(xf, craft_geom::Affine::IDENTITY);
+        s.execute(cmd, &json!({"swatch": "Bars"})).unwrap();
+        assert_eq!(paint(&s), Paint::Pattern { pattern: "Bars".into(), xf }, "{cmd}");
+    }
+}
+
 /// A fill or stroke that the characters selected with the Type tool have already records no undo
 /// step: the step to redo stays and the document stays unmodified.
 #[test]
@@ -3737,6 +3766,11 @@ fn a_fill_the_selected_characters_have_records_no_undo_step() {
     // A blue fill, undone, leaves a step to redo.
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
+    // A glyph choice on the S, in a run that goes on past it, as a file may have.
+    let id = s.doc().unwrap().selection.objects[0];
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+    text.runs[0].style.glyph_alternate = Some(vectorcraft_doc::GlyphChoice { ch: 'S', gid: 1, font: "Other".into(), version: String::new() });
     s.doc_mut().unwrap().mark_saved();
     let history = |s: &Session| {
         let st = s.doc().unwrap();
@@ -3747,6 +3781,11 @@ fn a_fill_the_selected_characters_have_records_no_undo_step() {
     s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     assert_eq!(history(&s), before);
+    // Part of the run has them too, and the run stays whole.
+    s.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!((history(&s), obj(&s, id).runs[0].text.as_str()), (before, "Sample"));
 }
 
 fn left(s: &Session, id: NodeId) -> f64 {

@@ -155,6 +155,8 @@ pub fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     let (path, _) = node_path(l)?;
     let (g, carry) = apply_geometry_carrying(&l.appearance.effects, &path, path.bounds()?, &GeomContext { doc: Some(doc), ..GeomContext::of(l) });
     let mut m = with_path(l, g);
+    // A fill that paints only the closed subpaths goes by those the path had before its effects.
+    vectorcraft_render::effects::keep_parts(l, &mut m, Some(doc));
     // Its gradients move with the outline, as the canvas paints them.
     if carry.moves(&m.appearance) {
         carry.apply(&mut m.appearance);
@@ -189,7 +191,7 @@ pub fn fill_shape(doc: &Document, l: &Node, item: &AppearanceItem, path: &PathDa
 }
 
 /// Path or compound path `l` with `path` as its path, a plain path.
-fn with_path(l: &Node, path: PathData) -> Node {
+pub fn with_path(l: &Node, path: PathData) -> Node {
     let mut m = l.clone();
     m.kind = match &l.kind {
         NodeKind::Path { rule, clipping, guide, .. } => NodeKind::Path { path, rule: *rule, live: None, clipping: *clipping, guide: *guide },

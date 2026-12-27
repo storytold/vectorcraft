@@ -4922,7 +4922,7 @@ fn a_marquee_follows_the_letters_of_turned_type() {
 fn outward_contour(distance: f64) -> Paint {
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
     let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+    let contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
     Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }))
 }
 
@@ -8096,6 +8096,33 @@ fn a_clipping_frame_that_only_crop_marks_draw_is_not_hit() {
         // One point outside the frame, within the tolerance.
         let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true);
         assert_eq!(got, hit);
+    }
+}
+
+/// The painted frames of a story that clips are selectable beside its letters, each of them, and unpainted ones are not.
+#[test]
+fn painted_frames_of_a_clipping_story_are_hit() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    for painted in [true, false] {
+        let mut d = Document::new(500.0, 400.0);
+        let frames = [100.0, 300.0].map(|x| {
+            let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)) };
+            let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+            t.type_path_paint = painted.then(|| Box::new(stroke));
+            Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))
+        });
+        let clip = d.alloc_id();
+        let mut story = Node::group(clip, frames.to_vec());
+        story.extras_mut().clip_pieces = true;
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(story), Arc::new(art)]);
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let at = |x: f64| hit_test(&d, Point::new(x, 150.0), HitOptions { tol: 1.0, ..Default::default() }).map(|h| h.leaf);
+        let hit = painted.then_some(clip);
+        assert_eq!([at(205.0), at(405.0), at(250.0)], [hit, hit, None], "painted: {painted}");
     }
 }
 

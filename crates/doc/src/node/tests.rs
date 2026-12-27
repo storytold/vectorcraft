@@ -1084,7 +1084,7 @@ fn perspective_type_visual_bounds_take_in_strokes_the_projection_enlarges() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use crate::text::{CharStyle, TextObject};
     let contour = Paint::Gradient(Box::new(GradientPaint {
-        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
     }));
     let style = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
@@ -1109,7 +1109,7 @@ fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use crate::text::{CharStyle, TextObject};
     let contour = Paint::Gradient(Box::new(GradientPaint {
-        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
     }));
     let fill = CharStyle { fill: contour.clone(), ..Default::default() };
@@ -1771,6 +1771,160 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
         n.extras_mut().mask = Some(Box::new(OpacityMask::new(path.clone(), true)));
     }
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
+}
+
+#[test]
+fn clip_paint_keeps_the_identity_of_frames_with_no_fill_copy() {
+    use crate::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let set_identity = |n: &mut Node, name: &str| {
+        n.name = Some(name.into());
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/story".into();
+            a.image_map = ImageMap::Polygon;
+            a.data.push(("role".into(), name.into()));
+        });
+    };
+    let frame = |id: u64, name: &str, fill: Paint| {
+        let style = CharStyle { fill, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let mut text = TextObject::point(craft_geom::Point::ORIGIN, "Ab", style);
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)) };
+        let mut node = Node::new(NodeId(id), NodeKind::Text(Box::new(text)));
+        set_identity(&mut node, name);
+        Arc::new(node)
+    };
+    let both = frame(3, "Both", Paint::solid(Color::BLACK));
+    let stroke_only = frame(4, "Stroke only", Paint::None);
+    let nested = Node::group(NodeId(2), vec![both.clone(), stroke_only.clone()]);
+    let mut story = Node::group(NodeId(1), vec![Arc::new(nested)]);
+    set_identity(&mut story, "Story");
+    story.extras_mut().clip_pieces = true;
+
+    let mut paint = story.clip_paint();
+    paint.keep_shared_stroke_links();
+    let fill = paint.fill.unwrap();
+    let stroke = paint.stroke.unwrap();
+    let fill_frames = fill.children().unwrap()[0].children().unwrap();
+    let stroke_frames = stroke.children().unwrap()[0].children().unwrap();
+    assert_eq!(fill_frames.len(), 1);
+    assert_eq!(stroke_frames.len(), 2);
+    let link = ObjectAttributes { url: "https://example.com/story".into(), image_map: ImageMap::Polygon, ..Default::default() };
+    for (original, fill, stroke) in [(&story, &fill, &stroke), (both.as_ref(), fill_frames[0].as_ref(), stroke_frames[0].as_ref())] {
+        assert_eq!(fill.name, original.name);
+        assert_eq!(fill.extras().attrs, original.extras().attrs);
+        assert_eq!(stroke.name, None);
+        assert_eq!(stroke.extras().attrs.as_deref(), Some(&link));
+    }
+    assert_eq!(stroke_frames[1].name, stroke_only.name);
+    assert_eq!(stroke_frames[1].extras().attrs, stroke_only.extras().attrs);
+}
+
+/// A clipping path that is a group of type paints its members' frames, fills and strokes when it is marked as a group of
+/// pieces, each part holding the members that have it, and nothing without the mark.
+#[test]
+fn a_marked_group_of_type_paints_as_its_members_do() {
+    use crate::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let black = || Paint::solid(Color::BLACK);
+    let frame = |id: u64, fill: Paint, stroke: Paint, framed: bool| {
+        let style = CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::ORIGIN, "Ab", style);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)) };
+        t.type_path_paint = framed.then(|| Box::new(Appearance::basic(black(), Paint::None, 0.0)));
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+    };
+    let mut hidden = frame(6, black(), black(), true);
+    Arc::make_mut(&mut hidden).visible = false;
+    let members = vec![frame(2, black(), Paint::None, false), frame(3, Paint::None, black(), true), frame(4, black(), black(), false), hidden];
+    let mut group = Node::group(NodeId(1), members);
+    group.name = Some("Story".into());
+    group.extras_mut().wrap = Some(crate::TextWrap { offset: 3.0, invert: false });
+    assert!(!group.clips_as_type());
+    let paint = group.clip_paint();
+    assert!(paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none(), "{paint:?}");
+
+    group.extras_mut().clip_pieces = true;
+    assert!(group.clips_as_type());
+    let paint = group.clip_paint();
+    // The members of a part that show, with whether they are type.
+    let shown = |part: &Option<Node>| -> Vec<(u64, bool)> {
+        let part = part.as_ref().unwrap();
+        assert!(!part.extras().clip_pieces && part.extras().wrap.is_none(), "{part:?}");
+        part.children().unwrap().iter().filter(|c| c.visible).map(|c| (c.id.0, matches!(c.kind, NodeKind::Text(_)))).collect()
+    };
+    assert_eq!(shown(&paint.background), [(3, false)], "the painted frame, as a path");
+    assert_eq!(shown(&paint.fill), [(2, true), (4, true)]);
+    assert_eq!(shown(&paint.stroke), [(3, true), (4, true)]);
+    assert_eq!(paint.background.unwrap().name, None, "the characters have the name");
+
+    // A path among the type paints its fill below the clipped art and its stroke above it.
+    let path = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default_art());
+    group.children_mut().unwrap().push(Arc::new(path));
+    let paint = group.clip_paint();
+    let looks = [&paint.fill, &paint.stroke].map(|part| {
+        let last = part.as_ref().unwrap().children().unwrap().last().unwrap();
+        (last.id.0, last.appearance.has_drawn_fill(), last.appearance.has_drawn_stroke())
+    });
+    assert_eq!(looks, [(8, true, false), (8, false, true)]);
+
+    let mut plain = Node::group(NodeId(5), vec![Arc::new(Node::path(NodeId(7), Default::default(), Appearance::default_art()))]);
+    plain.extras_mut().clip_pieces = true;
+    assert!(!plain.clips_as_type(), "a group of pieces without type");
+}
+
+#[test]
+fn a_marked_group_keeps_path_paint_in_its_own_pass() {
+    use crate::text::{CharStyle, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let black = Paint::solid(Color::BLACK);
+    let style = CharStyle { fill: black.clone(), stroke: black.clone(), stroke_width: 1.0, ..Default::default() };
+    let text = TextObject::point(Point::ORIGIN, "Ab", style);
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0));
+    let filled = Node::path(NodeId(3), rect.clone(), Appearance::basic(black.clone(), Paint::None, 1.0));
+    let stroked = Node::path(NodeId(4), rect, Appearance::basic(Paint::None, black, 1.0));
+    let mut group = Node::group(NodeId(1), vec![Arc::new(text), Arc::new(filled), Arc::new(stroked)]);
+    group.extras_mut().clip_pieces = true;
+
+    let paint = group.clip_paint();
+    let fill = paint.fill.unwrap();
+    let stroke = paint.stroke.unwrap();
+    let fill_members = fill.children().unwrap();
+    let stroke_members = stroke.children().unwrap();
+    assert!(fill_members[1].appearance.has_drawn_fill());
+    assert!(stroke_members[2].appearance.has_drawn_stroke());
+    assert!(!fill_members[2].appearance.has_drawn_stroke(), "a paintless fill row does not bring a stroke into the fill pass");
+    assert!(!stroke_members[1].appearance.has_drawn_fill(), "a paintless stroke row does not bring a fill into the stroke pass");
+}
+
+/// In a document separated for one plate, an overprinting row without a paint counts as one that
+/// draws, so a path in a marked group has it in the part for its own kind of row only.
+#[test]
+fn a_marked_group_on_a_plate_keeps_paintless_overprinting_rows_in_their_own_pass() {
+    use crate::text::{CharStyle, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let black = Paint::solid(Color::BLACK);
+    let style = CharStyle { fill: black.clone(), stroke: black.clone(), stroke_width: 1.0, ..Default::default() };
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "Ab", style))));
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0));
+    let mut filled = Node::path(NodeId(3), rect.clone(), Appearance::basic(black.clone(), Paint::None, 1.0));
+    filled.appearance.stroke_mut().unwrap().overprint = true;
+    let mut stroked = Node::path(NodeId(4), rect, Appearance::basic(Paint::None, black, 1.0));
+    stroked.appearance.fill_mut().unwrap().overprint = true;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(text), Arc::new(filled), Arc::new(stroked)]);
+    group.extras_mut().clip_pieces = true;
+
+    // Each path of a part, with whether each of its rows is a fill.
+    let rows = |part: &Node| -> Vec<(u64, Vec<bool>)> {
+        part.children().unwrap()[1..].iter().map(|n| (n.id.0, n.appearance.items.iter().map(|i| i.is_fill()).collect())).collect()
+    };
+    let paint = group.clip_paint_on(true);
+    assert_eq!(rows(&paint.fill.unwrap()), [(3, vec![true]), (4, vec![true])], "the fill part holds no stroke row");
+    assert_eq!(rows(&paint.stroke.unwrap()), [(3, vec![false]), (4, vec![false])], "the stroke part holds no fill row");
 }
 
 /// The ids of `n` and the objects in it that have text wrap options, with those options.
@@ -2829,6 +2983,22 @@ fn clipping_type_keeps_an_effect_only_frame_as_background() {
     text.type_path_paint.as_mut().unwrap().effects = appearance.effects;
     node.visible = false;
     assert!(node.clip_paint().background.is_none());
+}
+
+/// A white image on the frame of clipping type is art while it is among the last 16 Rasterize
+/// effects, the only ones drawn.
+#[test]
+fn clipping_type_counts_only_the_last_sixteen_rasterize_effects_on_the_frame() {
+    let on = |back: &str| crate::Effect { id: "rasterize".into(), params: serde_json::json!({"background": back}), visible: true };
+    for (clear_count, kept) in [(16, false), (15, true)] {
+        let mut text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let effects = std::iter::once(on("white")).chain(std::iter::repeat_n(on("transparent"), clear_count)).collect();
+        text.type_path_paint = Some(Box::new(Appearance { effects, ..Default::default() }));
+        let mut node = Node::new(NodeId(9), NodeKind::Text(Box::new(text)));
+        node.set_clipping_path(true);
+        assert_eq!(node.clip_paint().background.is_some(), kept, "{clear_count} transparent Rasterize effects after white");
+    }
 }
 
 /// A stroke of no weight is art of a clipping path when an effect of its own paints without input:

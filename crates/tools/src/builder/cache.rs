@@ -1,5 +1,5 @@
 use super::lookup::{drawn_outlines, faces_of, shape_builder_shapes, shapes_for};
-use super::map::{BuilderMap, sorted_roots};
+use super::map::{BuilderMap, sorted_roots, whole_roots};
 use super::{Arc, Document, NodeId, PathData, Point, Receiver, ToolContext, TryRecvError, po};
 
 /// What a [`RegionCache`] map was built for: the document's address and revision, the selected ids
@@ -104,10 +104,10 @@ impl RegionCache {
     /// The inputs of the selection's map, back → front, and their drawn outlines (Shape Builder
     /// only).
     pub(super) fn inputs(&self, cx: &ToolContext, open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<PathData>) {
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
         if self.live {
-            (shapes_for(cx.doc, &roots).0, vec![])
+            (shapes_for(cx.doc, &whole_roots(cx.doc, &cx.selection.objects)).0, vec![])
         } else {
+            let roots = sorted_roots(cx.doc, &cx.selection.objects);
             let (shapes, leaves) = shape_builder_shapes(cx.doc, &roots, open_filled_as_closed);
             let outlines = drawn_outlines(cx.doc, &leaves);
             (shapes, outlines)

@@ -937,7 +937,8 @@ fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> s
     if pd.is_closed() {
         return Ok(true);
     }
-    if has_painted_ancestor_stroke(doc, id) {
+    // An open path whose fill does not draw is a line.
+    if has_painted_ancestor_stroke(doc, id) || doc.hides_open_fill_of(id) {
         return Ok(false);
     }
     // A compound path's member is painted by the compound path; a painted stroke there keeps
@@ -963,12 +964,97 @@ fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> s
     unresolved.map_or(Ok(true), Err)
 }
 
+/// Has path `id` a visible fill, its own or that of the compound path it is a member of?
+fn paints_area(doc: &Document, id: NodeId) -> bool {
+    let compound = doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
+    compound.or_else(|| doc.node(id)).is_some_and(has_fill)
+}
+
+/// The part of the Eraser's `region` that target `id` (geometry `pd`, fill rule `rule`) can lose area
+/// in ([`scoped_cutter`]). A refusal is an error when `region` reaches the fill of `pd`, and `None`
+/// when it does not.
+fn painted_cutter(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule, region: &PathData) -> Result<Option<PathData>> {
+    let scoped = scoped_cutter(doc, id, region).or_else(|e| {
+        // Contours of the compound path away from this member do not affect the fill inside it.
+        let Some(bounds) = pd.bounds().map(craft_geom::shapes::rectangle) else { return Err(e) };
+        let within = po::try_boolean(region, FillRule::NonZero, &bounds, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+        scoped_cutter(doc, id, &within)
+    });
+    match scoped {
+        Ok(painted) => Ok(Some(painted)),
+        Err(e) if fills_part_of(&eraser_fill_operand(pd.clone()), rule, region)? => Err(refused(e)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// [`erase_target`] of a target that is not erased as one area. A filled path whose open subpaths Don't
+/// Fill Open Paths leaves unfilled loses area in its closed subpaths, and `outline` cuts the others.
+/// `outline` cuts any other target whole.
+fn erase_lines(
+    doc: &Document,
+    id: NodeId,
+    pd: &PathData,
+    rule: FillRule,
+    region: &PathData,
+    outline: &dyn Fn(&PathData) -> Option<Vec<PathData>>,
+) -> Result<Option<Vec<PathData>>> {
+    // Under a painted stroke of a compound path, group or layer the whole path is cut as an outline.
+    let compound = doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
+    let stroked = compound.is_some_and(has_painted_stroke) || has_painted_ancestor_stroke(doc, id);
+    if !paints_area(doc, id) || !doc.hides_open_fill_of(id) || stroked {
+        return Ok(outline(pd));
+    }
+    // A stroked closed subpath that encloses no area has only its line to cut. Those whose fills cancel each
+    // other stay closed: opening one would show the fill of the others.
+    let own_stroke = compound.is_none() && doc.node(id).is_some_and(has_painted_stroke);
+    let mut unresolved = None;
+    let mut areas = vec![];
+    for sp in &pd.subpaths {
+        let area = sp.closed.then(|| if own_stroke { po::try_area(&PathData::single(sp.clone()), rule) } else { Ok(f64::INFINITY) });
+        areas.push(area.is_some_and(|area| match area {
+            Ok(area) => area > 1e-6,
+            Err(e) => {
+                unresolved = unresolved.take().or_else(|| outline(&PathData::single(sp.clone())).map(|_| e));
+                true
+            }
+        }));
+    }
+    if !areas.contains(&true) {
+        return Ok(outline(pd));
+    }
+    let closed = PathData::new(pd.subpaths.iter().zip(&areas).filter(|(_, area)| **area).map(|(sp, _)| sp.clone()).collect());
+    let mut left = match painted_cutter(doc, id, &closed, rule, region)? {
+        Some(region) => erase_filled_area(&closed, rule, &region, Vec::new)?,
+        None => None,
+    };
+    let took_area = left.is_some();
+    // The region reaches only the stroke, and whether that is cut on its own depends on the unresolved area.
+    if let Some(e) = unresolved.filter(|_| !took_area) {
+        return Err(refused(e));
+    }
+    let mut changed = false;
+    let mut subpaths: Vec<SubPath> = vec![];
+    // The subpaths keep their order, by which a blend pairs those of its keys. What is left of the area goes
+    // in the place of the first closed one.
+    for (sp, area) in pd.subpaths.iter().zip(areas) {
+        let pieces = if area { took_area.then(|| left.take().unwrap_or_default()) } else { outline(&PathData::single(sp.clone())) };
+        changed |= pieces.is_some();
+        match pieces {
+            Some(pieces) => subpaths.extend(pieces.into_iter().flat_map(|piece| piece.subpaths)),
+            None => subpaths.push(sp.clone()),
+        }
+    }
+    Ok(changed.then(|| if subpaths.is_empty() { vec![] } else { vec![PathData::new(subpaths)] }))
+}
+
 /// The pieces of target `id` (geometry `pd`, fill rule `rule`) outside the Eraser's `region`,
 /// or `None` when nothing is erased. An area target loses only the area painted within `region`.
 /// A refusal is an error when `region` reaches the target and the cut cannot be computed.
 /// If the target has a painted stroke, a piece stays open along the longest straight run of an implicit
 /// closing edge unless an explicit segment overlaps that edge by more than the chord tolerance.
-/// Other targets are cut by `outline`.
+/// Other targets are cut by `outline`. With Don't Fill Open Paths on, a filled path of open and
+/// closed subpaths loses area in the closed ones, and its open ones are cut by `outline`; it stays one
+/// path. With a painted stroke, `outline` also cuts the closed ones that enclose no area.
 fn erase_target(
     doc: &Document,
     id: NodeId,
@@ -979,20 +1065,10 @@ fn erase_target(
 ) -> Result<Option<Vec<PathData>>> {
     let unresolved = match erase_as_area(doc, id, pd, rule) {
         Ok(true) => None,
-        Ok(false) => return Ok(outline(pd)),
+        Ok(false) => return erase_lines(doc, id, pd, rule, region, outline),
         Err(e) => Some(e),
     };
-    let scoped = scoped_cutter(doc, id, region).or_else(|e| {
-        // Contours of the compound path away from this member do not affect the fill inside it.
-        let Some(bounds) = pd.bounds().map(craft_geom::shapes::rectangle) else { return Err(e) };
-        let within = po::try_boolean(region, FillRule::NonZero, &bounds, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)?;
-        scoped_cutter(doc, id, &within)
-    });
-    let region = &match scoped {
-        Ok(painted) => painted,
-        Err(e) if fills_part_of(&eraser_fill_operand(pd.clone()), rule, region)? => return Err(refused(e)),
-        Err(_) => return Ok(None),
-    };
+    let Some(region) = &painted_cutter(doc, id, pd, rule, region)? else { return Ok(None) };
     // The pieces of an earlier Knife cut share an edge, and stay separate when they are in one path.
     if pd.is_closed()
         && keeps_pieces_in_one_path(doc, id)
@@ -1134,7 +1210,11 @@ fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
 fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> std::result::Result<PathData, po::PathOpsError> {
     let parent = doc.parent_of(id).and_then(|p| doc.node(p));
     let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return Ok(cutter.clone()) };
-    let whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| eraser_fill_operand(p.clone()).subpaths).collect());
+    let mut whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.clone()).collect());
+    if doc.hides_open_fill_of(id) {
+        whole.subpaths.retain(|sp| sp.closed);
+    }
+    let whole = eraser_fill_operand(whole);
     let intersect = |pd: &PathData| po::try_boolean(pd, *rule, cutter, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION);
     intersect(&whole).or_else(|e| contours_near(&whole, cutter).map_or(Err(e), |near| intersect(&near)))
 }

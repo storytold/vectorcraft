@@ -1113,10 +1113,7 @@ impl<'s, 'a> Search<'s, 'a> {
         }
         let mut text_source = None;
         let bp = if let Some(text) = text {
-            let mut bp = text.layout.to_bezpath();
-            for (_, bar) in &text.bars {
-                bp.extend(bar.iter());
-            }
+            let bp = vectorcraft_effects::whole_type_outline(&text.layout, &text.bars, &n.appearance.items).into_stroke();
             text_source = vectorcraft_doc::placed_document::mounted_source_xf(n, text.text.xf, self.mounted_origin).map(|xf| xf * &bp);
             text.text.xf * bp
         } else if let Some(bp) = vectorcraft_brush::node_bezpath(n) {
@@ -1716,7 +1713,7 @@ mod tests {
         let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         stops[0].opacity = 0.5;
         let fill = Paint::Gradient(Box::new(GradientPaint {
-            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         }));
         // The letter is narrower than its size of 20, so its fill ends before x = 120.

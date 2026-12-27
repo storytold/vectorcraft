@@ -666,7 +666,7 @@ fn outlined_walk_by_walk(d: &mut Document, kept: &[NodeId], o: &FlattenOptions) 
                 }
             });
             for t in texts {
-                let Some(out) = outline_text_in_place(d, t.id, &mut LiveClipWork::default(), &|_| {}).unwrap() else { continue };
+                let Some(out) = outline_text_in_place(d, t.id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap() else { continue };
                 if d.node(root).is_none() {
                     id = out.id;
                 }

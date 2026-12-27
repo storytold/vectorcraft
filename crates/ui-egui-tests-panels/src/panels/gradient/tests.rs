@@ -5,6 +5,7 @@ use vectorcraft_ui_egui::testing::steps::AppSteps;
 use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Key, Modifiers, Pos2, pos2, vec2};
+use vectorcraft_color::ContourCorners;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
@@ -24,6 +25,24 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let paint = current(&rig.app()).unwrap().contour().unwrap();
     assert_eq!(paint.direction, ContourDirection::Outward);
     assert!(rig.number("Distance").is_some());
+}
+
+/// An outward contour offers round and sharp corners, and an inward one, which has the same corners
+/// either way, neither. The choice is kept while the ramp runs inward.
+#[test]
+fn only_an_outward_contour_offers_its_corners() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour"}})));
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    rig.click("Outward");
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!((on(&rig, "Round Corners"), on(&rig, "Sharp Corners")), (Some(Mixed::Same(true)), Some(Mixed::Same(false))));
+    rig.click("Sharp Corners");
+    let corners = |rig: &Rig| current(&rig.app()).unwrap().contour().unwrap().corners;
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
+    assert_eq!(on(&rig, "Sharp Corners"), Some(Mixed::Same(true)));
+    rig.click("Inward");
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
 }
 
 /// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
@@ -2466,6 +2485,19 @@ fn the_aspect_field_is_dimmed_for_the_default_gradient() {
     }
     let rig = Rig::new(app(json!({"gradient": {"kind": "radial"}})));
     assert!(!rig.disabled("Aspect Ratio"), "a radial gradient on the selected rectangle");
+}
+
+/// A gradient swatch chosen as the fill for new art shows the aspect that new art takes, which the
+/// field does not edit there.
+#[test]
+fn the_aspect_field_shows_the_aspect_of_the_current_swatch() {
+    let mut app = app(json!({"color": "#20965f"}));
+    app.run("swatch.new", json!({"name": "Glow", "gradient": {"kind": "radial", "aspect": 50}})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Glow"})).unwrap();
+    let rig = Rig::new(app);
+    assert_eq!(rig.number("Aspect Ratio"), Some(50.0));
+    assert!(rig.disabled("Aspect Ratio"));
 }
 
 /// Cmd/Ctrl-click on the Gradient Fill box gives an unpainted stroke (no paint, no weight) the

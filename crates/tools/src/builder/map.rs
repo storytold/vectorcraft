@@ -1,4 +1,4 @@
-use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, node_outline, outline_snap, shape_builder_shapes};
+use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, fill_closes, node_outline, outline_snap, shape_builder_shapes};
 use super::*;
 
 /// Shape Builder hover hatch colour (neutral grey) and Live Paint highlight red.
@@ -434,19 +434,16 @@ impl BuilderMap {
 
 /// What a merge needs of each input besides the map: its outline as drawn ([`node_outline`]) and
 /// whether its fill closes its open subpaths (Consider Open Filled Paths as Closed, and a fill row
-/// that draws).
+/// that draws there, [`fill_closes`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeInput {
     pub outline: Option<PathData>,
     pub fill_closes: bool,
 }
 
-/// The [`MergeInput`] of each of `leaves`.
-pub fn merge_inputs(leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeInput> {
-    leaves
-        .iter()
-        .map(|l| MergeInput { outline: node_outline(l).map(|o| o.0), fill_closes: open_filled_as_closed && l.appearance.has_drawn_fill() })
-        .collect()
+/// The [`MergeInput`] of each of `leaves`, objects of `doc`.
+pub fn merge_inputs(doc: &Document, leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeInput> {
+    leaves.iter().map(|l| MergeInput { outline: node_outline(l).map(|o| o.0), fill_closes: open_filled_as_closed && fill_closes(doc, l) }).collect()
 }
 
 /// What is left of an input a merge or a delete changes: its faces not touched, united except
@@ -734,6 +731,30 @@ pub fn sorted_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     v.sort();
     v.dedup_by(|a, b| a.1 == b.1);
     v.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front.
+/// Layers are left out, a path of a compound path stands for the compound path, and an object
+/// inside another one of them is left out.
+pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let paths = doc.index_paths(ids.iter().copied());
+    let mut placed: Vec<(&[usize], NodeId)> = paths
+        .iter()
+        .filter(|(_, path)| doc.node_at(path).is_some_and(|n| !n.is_layer()))
+        .map(|(id, path)| match path.split_last().and_then(|(_, up)| Some((up, doc.node_at(up)?))) {
+            Some((up, n)) if matches!(n.kind, NodeKind::Compound { .. }) => (up, n.id),
+            _ => (path.as_slice(), *id),
+        })
+        .collect();
+    placed.sort_unstable();
+    let mut roots: Vec<(&[usize], NodeId)> = vec![];
+    for (path, id) in placed {
+        // In tree order, what an object holds comes right after it.
+        if roots.last().is_none_or(|(held, _)| !path.starts_with(held)) {
+            roots.push((path, id));
+        }
+    }
+    roots.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Sample points along a polyline every `step` units (always including the vertices).

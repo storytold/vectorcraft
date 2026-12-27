@@ -267,7 +267,7 @@ fn a_contour_gradient_in_an_enlarged_tile_keeps_visible_samples() {
     let stops = [(0.4, 0.001), (0.4, 1.0), (0.6, 1.0), (0.6, 0.001)]
         .map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) });
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops.to_vec()));
-    g.contour = Some(ContourGradient { distance: 1.0, direction: ContourDirection::Inward });
+    g.contour = Some(ContourGradient { distance: 1.0, direction: ContourDirection::Inward, ..Default::default() });
     let square = craft_geom::shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
     let art = Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0));
     let mut d = scaled_tile(art, 10.0, Affine::scale(2.0));

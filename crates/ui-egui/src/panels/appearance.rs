@@ -920,7 +920,7 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     }
     let fill = match cx.node {
         Some(n) => indicator_paint(cx.app, &n.appearance.fill_paint()),
-        None => indicator_paint(cx.app, &cx.app.session.paint.fill),
+        None => indicator_paint(cx.app, &cx.app.session.paint.shown(true)),
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {

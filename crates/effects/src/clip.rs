@@ -313,8 +313,12 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
             || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
             || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected(c)))
     }
+    fn effected_frame(n: &Node) -> bool {
+        n.type_path_shape().is_some_and(|p| effected(&p))
+            || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected_frame(c)))
+    }
     let clip = n.clipping_path().filter(|c| c.visible && !crate::has_pathfinder(n));
-    let Some(clip) = clip.filter(|c| effected(c) || c.type_path_shape().is_some_and(|p| effected(&p))) else { return Vec::new() };
+    let Some(clip) = clip.filter(|c| effected(c) || effected_frame(c)) else { return Vec::new() };
     let paint = clip.clip_paint();
     [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
 }
@@ -375,7 +379,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(&rest);
     let pieces = m.children_mut()?;
-    if matches!(first.kind, NodeKind::Text(_)) {
+    if first.clips_as_type() {
         pieces.drain(background..pieces.len() - (rest.len() - guides));
     }
     if pieces.len() == rest.len() - guides {
@@ -425,7 +429,7 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
         || paints_through_plugin(n)
         || (container
             && (n.appearance.effects.iter().any(|e| e.visible && e.id == crate::TRAP)
-                || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))))
+                || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))))
     {
         return true;
     }

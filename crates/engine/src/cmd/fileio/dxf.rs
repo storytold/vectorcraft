@@ -279,7 +279,9 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     };
     let regions: Vec<(Rect, bool)> = drawings.iter().map(|&(_, region, crop)| (region, crop)).collect();
     let outs = vectorcraft_cad::export_drawings(doc, &opts, &regions).map_err(|e| bad(C, e))?;
-    let mut enc = Encoded::default();
+    // A drawing that isn't cropped holds all the art.
+    let areas = regions.iter().map(|&(region, crop)| crop.then_some(region)).collect();
+    let mut enc = Encoded { areas, ..Encoded::default() };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
     for ((board, _, _), out) in drawings.into_iter().zip(outs) {
         let mut warnings = out.warnings;

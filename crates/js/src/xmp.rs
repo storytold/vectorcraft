@@ -38,6 +38,8 @@ use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, XML_NS
 
 pub(crate) mod alias;
 pub(crate) mod date;
+pub(crate) mod list;
+pub(crate) mod merge;
 pub(crate) mod path;
 pub(crate) mod tree;
 pub(crate) mod walk;
@@ -142,7 +144,7 @@ pub(crate) enum XmpError {
 }
 
 /// The kind of an array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Form {
     Bag,
     Seq,
@@ -1256,11 +1258,36 @@ pub struct PacketSpan {
 }
 
 /// The characters of whitespace padding just before the `<?xpacket end=` trailer of `packet` (XMP
-/// Specification Part 1, 7.3), or 0 when it has no trailer.
+/// Specification Part 1, 7.3), or 0 when it has no trailer or no metadata before it.
 pub(crate) fn pad_size(packet: &str) -> usize {
+    let before = trailer(packet).ok().flatten().map_or("", |(before, _)| before);
+    before.len() - before.trim_end_matches([' ', '\t', '\r', '\n']).len()
+}
+
+/// Does the wrapper around the whole text `packet` leave it writable? One with no wrapper has no mark
+/// that makes it read only. A text that is not well-formed or has no `rdf:RDF` is searched for its marks
+/// as [`find_packet`] does.
+pub fn is_packet_writeable(packet: &str) -> bool {
+    match trailer(packet) {
+        Ok(found) => found.is_none_or(|(_, writeable)| writeable),
+        Err(_) => find_packet(packet.as_bytes()).is_none_or(|span| span.writeable),
+    }
+}
+
+/// The text before the `<?xpacket end=` trailer of the wrapper around the metadata of `packet`, and
+/// whether the trailer is `end="w"`. The marks in a comment, in a CDATA section, inside the metadata or
+/// around another element are not the wrapper's. `None` when there is none, and an error when the text
+/// before it is not well-formed or no metadata is found.
+fn trailer(packet: &str) -> Result<Option<(&str, bool)>, XmpError> {
     let options = Options { names: Names::AsWritten, doctype: Doctype::Reject, unknown_entity: UnknownEntity::Error, ..Options::default() }.strict();
     let mut events = options.events(packet.as_bytes());
-    let (mut depth, mut rooted, mut begun) = (0usize, false, false);
+    let mut depth = 0usize;
+    // For each prefix whether it stands for the RDF namespace, innermost last, and the prefixes with the
+    // depth that declares them. One lookup finds a prefix, however many are in scope.
+    let mut bound: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut declared: Vec<(usize, String)> = Vec::new();
+    // The depth of the wrapper's header, and whether the metadata has started.
+    let (mut wrapper, mut rooted): (Option<usize>, bool) = (None, false);
     loop {
         let event = match events.next() {
             Ok(Some(event)) => Ok(event),
@@ -1268,27 +1295,47 @@ pub(crate) fn pad_size(packet: &str) -> usize {
             Err(error) => Err(error),
         };
         match event {
-            Ok(craft_xml::Event::Start { .. }) => depth += 1,
-            Ok(craft_xml::Event::End { .. }) => {
-                depth = depth.saturating_sub(1);
-                rooted |= depth == 0;
+            Ok(craft_xml::Event::Start { name, attrs }) => {
+                depth += 1;
+                for (key, uri) in attrs.iter().filter(|(key, _)| is_decl(key)) {
+                    let prefix = key.strip_prefix("xmlns:").unwrap_or_default().to_string();
+                    bound.entry(prefix.clone()).or_default().push(uri == RDF);
+                    declared.push((depth, prefix));
+                }
+                let (prefix, local) = name.split_once(':').unwrap_or(("", &name));
+                // A prefix that nothing declares may be meant for RDF.
+                rooted |= local == "RDF" && bound.get(prefix).and_then(|all| all.last()).map_or(!prefix.is_empty(), |rdf| *rdf);
             }
-            Ok(craft_xml::Event::Pi { target, data }) if depth == 0 && target == "xpacket" => {
-                if !rooted && data.starts_with("begin=") {
-                    begun = [format!("id=\"{WRAPPER_ID}\""), format!("id='{WRAPPER_ID}'")].iter().any(|id| data.contains(id));
-                } else if rooted
-                    && begun
-                    && matches!(data.trim_end_matches([' ', '\t', '\r', '\n']), "end=\"r\"" | "end=\"w\"" | "end='r'" | "end='w'")
-                {
-                    let before = &packet[..events.span().start];
-                    return before.len() - before.trim_end_matches([' ', '\t', '\r', '\n']).len();
+            Ok(craft_xml::Event::End { .. }) => {
+                while let Some((_, prefix)) = declared.pop_if(|(at, _)| *at == depth) {
+                    bound.get_mut(&prefix).and_then(Vec::pop);
+                }
+                depth = depth.saturating_sub(1);
+                wrapper = wrapper.filter(|at| *at <= depth);
+            }
+            Ok(craft_xml::Event::Pi { target, data }) if target == "xpacket" => {
+                if data.starts_with("begin=") {
+                    if !rooted && wrapper.is_none_or(|at| at == depth) {
+                        let ids = [format!("id=\"{WRAPPER_ID}\""), format!("id='{WRAPPER_ID}'")];
+                        wrapper = ids.iter().any(|id| data.contains(id)).then_some(depth);
+                    }
+                } else if wrapper == Some(depth) && !rooted {
+                    // It is around something else.
+                    wrapper = None;
+                } else if wrapper == Some(depth) {
+                    let writeable = match data.trim_end_matches([' ', '\t', '\r', '\n']) {
+                        "end=\"r\"" | "end='r'" => false,
+                        "end=\"w\"" | "end='w'" => true,
+                        _ => continue,
+                    };
+                    return Ok(packet.get(..events.span().start).map(|before| (before, writeable)));
                 }
             }
-            Err(_) => return 0,
+            Err(_) => return Err(XmpError::Malformed),
             _ => {}
         }
     }
-    0
+    if depth == 0 && rooted { Ok(None) } else { Err(XmpError::Malformed) }
 }
 
 /// The first UTF-8 packet in `bytes` that has both ends of its wrapper (XMP Specification Part 1,

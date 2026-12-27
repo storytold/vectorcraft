@@ -95,7 +95,7 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
 
 /// Does `t` draw a glyph, an underline or a strikethrough that a Pathfinder effect can combine?
 pub(crate) fn has_letters(t: &TextObject) -> bool {
-    !crate::reshape::glyph_outlines(t).1.elements().is_empty()
+    !crate::reshape::glyph_outlines(t).elements().is_empty()
 }
 
 /// Type `n` as the one nonzero path in document space that the shapes of its letters fill: what its
@@ -105,7 +105,7 @@ pub(crate) fn letters_outline(doc: Option<&Document>, n: &Node) -> Option<PathDa
     let NodeKind::Text(t) = &n.kind else { return None };
     combined_type_outline(doc, n).or_else(|| {
         let t = resolved(doc, t);
-        Some(PathData::from_bezpath(&crate::reshape::glyph_outlines(&t).1).transformed(t.xf))
+        Some(PathData::from_bezpath(&crate::reshape::glyph_outlines(&t)).transformed(t.xf))
     })
 }
 
@@ -116,7 +116,7 @@ pub(crate) fn letter_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, 
     let shapes: Vec<_> = if let Some(pieces) = combined_type_pieces(doc, n) {
         pieces.iter().filter_map(leaf_geometry).collect()
     } else {
-        let runs = crate::reshape::glyph_outlines(&resolved(doc, t)).0;
+        let runs = crate::reshape::glyph_outlines_by_run(&resolved(doc, t));
         runs.iter().map(|run| (PathData::from_bezpath(run).transformed(t.xf), FillRule::NonZero)).collect()
     };
     shapes.into_iter().filter(|(path, _)| !path.is_empty()).collect()

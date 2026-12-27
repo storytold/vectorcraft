@@ -701,23 +701,24 @@ pub(crate) fn node(d: &mut Document, s: &Source, link: LinkInfo, bounding: bool)
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
 }
 
-/// `d` for output: linked images and placed documents that keep only their previews get their
-/// files back, else output as their previews, with a warning. The art of the stored brushes counts
-/// too.
-pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
-    full_documents_for(d, super::super::links::OutputArt::All)
+/// `d` for output, its links looked for from `base`: linked images and placed documents that keep
+/// only their previews get their files back, else output as their previews, with a warning. The
+/// warnings count all the art `d` stores, that of the stored brushes and hidden art too. An export
+/// that leaves art out gives those of the art it draws
+/// ([`crate::cmd::fonts::drawn_preview_warnings`]).
+pub(crate) fn full_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    full_documents_for(d, base, super::super::links::OutputArt::All)
 }
 
 /// [`full_documents`] for a copy whose placed documents become editable groups
 /// ([`vectorcraft_format::placed_as_groups`]): the files linked in the template sublayers that
 /// drawing leaves out of a placed file's art are found too. Linked images that keep only their
 /// previews give a warning when `image_warnings` is set.
-pub(in crate::cmd) fn editable_documents(d: &Document, image_warnings: bool) -> (Cow<'_, Document>, Vec<String>) {
-    full_documents_for(d, super::super::links::OutputArt::Editable { image_warnings })
+pub(in crate::cmd) fn editable_documents<'a>(d: &'a Document, base: LinkBase<'_>, image_warnings: bool) -> (Cow<'a, Document>, Vec<String>) {
+    full_documents_for(d, base, super::super::links::OutputArt::Editable { image_warnings })
 }
 
-fn full_documents_for<'a>(d: &'a Document, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
-    let base = LinkBase::default();
+fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
     let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
     if !art.warns_of_images() {
         warnings.clear();

@@ -365,7 +365,8 @@ impl SmartPenTool {
                 let Some((id, si, _)) = self.active(cx) else { return vec![] };
                 self.stop();
                 let end = if first { "first" } else { "last" };
-                vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", end], "subpaths": [si, osi]}))]
+                let params = json!({"ids": [id.0, other.0], "ends": ["last", end], "subpaths": [si, osi], "drawing": true});
+                vec![Action::Exec("path.join".into(), params)]
             }
             Hit::Segment(id, si, seg, t) => {
                 self.press = Some(press(Target::Segment { id, si, seg, t }));
