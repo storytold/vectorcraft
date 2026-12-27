@@ -5,7 +5,8 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
 use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
@@ -36,30 +37,6 @@ impl Style {
         let blend = if n.blend == BlendMode::Normal { self.blend } else { n.blend };
         Style { opacity: self.opacity * n.opacity, blend, ..self }
     }
-}
-
-/// All subpaths of a path or compound path node, in document coordinates, with its fill rule.
-pub fn node_path(n: &Node) -> Option<(PathData, FillRule)> {
-    match &n.kind {
-        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
-        NodeKind::Compound { children, rule } => {
-            let mut subs = vec![];
-            for c in children {
-                if let Some((p, _)) = node_path(c) {
-                    subs.extend(p.subpaths);
-                }
-            }
-            Some((PathData::new(subs), *rule))
-        }
-        NodeKind::Text(t) => Some((text_outline(t), FillRule::NonZero)),
-        _ => None,
-    }
-}
-
-/// Glyph outlines of a text object in document coordinates.
-pub fn text_outline(t: &TextObject) -> PathData {
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    PathData::from_bezpath(&lay.to_bezpath()).transformed(t.xf)
 }
 
 /// Leaf shapes (paths, compound paths, text) of a subtree in paint order; guides and clipping

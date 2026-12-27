@@ -27,6 +27,7 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 | L4 | `graph` | the axes, labels and series art that Object › Graph draws from a graph's data |
 | L4 | `quicklook` | bounded extraction of a native file's embedded preview, scaled to a thumbnail |
 | L4 | `import` | image files and foreign drawings to art: PSD and its layers, JPEG 2000, JPEG XL, HEIF, AVIF, PCX, TGA, Pixar, `.pcraft`, CorelDRAW, FreeHand and Affinity |
+| L4 | `addons` | the part of the built-in add-ons that needs no session: cutting, packaging, print marks, cleanup, color masks and path tools |
 | L4 | `script` | what a script's run uses without a document: its limits, console, files, includes, dialogs, ScriptUI windows and option classes |
 | L4 | `text-import` | plain text, RTF and Word files to area type, with the pictures in a Word document |
 | L4 | `tools` | tool state machines: pointer events in, commands and overlays out (Pen, Direct Selection, smart guides…) |
