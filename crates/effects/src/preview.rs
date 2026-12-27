@@ -40,7 +40,8 @@
 //! [`spread_stack`]). [`visual_bounds`] and [`bounds_in`] measure the art without raster effects.
 //! In one object, the art of at most 4,096 symbol instances is measured with its geometry, 3D and
 //! raster effects and trimmed strokes, and the other instances in it are measured without them.
-//! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]).
+//! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]),
+//! and the art of a Rasterize image counts once for all the places of the image ([`Drawn::staged_paint`]).
 //! Evaluating the blends, envelopes and repeats in one object for the raster effects in them makes at
 //! most 131,072 objects, and past that the others are measured without those effects. Those with a
 //! geometry or 3D effect or a perspective of their own do not count. The passes that measure an
@@ -70,12 +71,12 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    container_outer_effects, copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged,
-    finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster,
-    has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder,
-    item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images, raster_effects,
-    raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged, without_carried_marks,
-    without_clipped_raster, without_outer_crop_marks,
+    container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, evaluate_container, expanded_live_group,
+    expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
+    has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster,
+    is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images,
+    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged,
+    without_carried_marks, without_clipped_raster, without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -629,7 +630,7 @@ fn is_effected_intertwine(n: &Node) -> bool {
 
 /// The box of the region that clipping path `clip` clips to ([`crate::clip_outline`]), `None` when it
 /// clips to nothing, as when Offset Path shrinks it away.
-fn clip_region_box(clip: &Node) -> Option<Rect> {
+pub fn clip_region_box(clip: &Node) -> Option<Rect> {
     let (region, _) = crate::clip_outline(clip)?;
     (!region.elements().is_empty()).then(|| region.bounding_box())
 }
@@ -685,7 +686,7 @@ fn clear_type_rows_in(n: &mut Node, area: bool) {
     let own = &n.appearance.effects;
     let outlined = match &n.kind {
         // Revolve builds no art from type.
-        NodeKind::Text(_) => !area || has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n),
+        NodeKind::Text(_) => !area || has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n) || n.combines_letters(),
         NodeKind::Intertwine { .. } => outlines_type(n),
         // A 3D effect on a group's own fill or stroke leaves its members as they are, and so does Trap.
         _ => {
@@ -1134,6 +1135,12 @@ struct InstanceCount {
 
 impl InstanceCount {
     const FULL: Self = Self { left: MAX_INSTANCES, paid: 0, counted: 0 };
+
+    /// The count after two measurements of the same instances that began with the same count: the
+    /// instances count once, as many as in the measurement that counted more.
+    fn once_with(self, other: Self) -> Self {
+        Self { left: self.left.min(other.left), paid: self.paid.min(other.paid), counted: self.counted.max(other.counted) }
+    }
 }
 
 /// An object whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
@@ -1734,10 +1741,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         // The clip, the box on the page and the extent are on the document's grid, the same in every frame.
         let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, fx));
-        let page = needs_raster_page(fx, a, clip.is_some()).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
+        let clipped_stroke = cuts_to_stroke(n) && has_raster_clip(fx);
+        let clipped = clip.is_some() || clipped_stroke;
+        let page = needs_raster_page(fx, a, clipped).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
         let extent = needs_extent(fx).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.raster_extent(n)).flatten())).flatten();
         let Some(base) = RasterBounds::painted(content.bounds, page, extent, a) else { return Painted { bounds: None, raster: true } };
-        let clip = clip.map(|g| outline_bounds(&g, a, base.page.is_some()));
+        let clip =
+            clip.map(|g| outline_bounds(&g, a, base.page.is_some())).or_else(|| clipped_stroke.then_some(RasterBounds { empty: false, ..base }));
         Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
     }
 
@@ -1987,13 +1997,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(art)
     }
 
-    /// The art that blend, envelope or repeat `n`, or type that geometry effects reshape or whose own
-    /// fills and strokes have raster effects, is drawn as before its own raster stack, with the raster
-    /// effects in it. `None` for other type and past [`MAX_LIVE_OBJECTS`].
+    /// The art that blend, envelope or repeat `n`, or type that geometry or Pathfinder effects reshape
+    /// or whose own fills and strokes have raster effects, is drawn as before its own raster stack,
+    /// with the raster effects in it. `None` for other type and past [`MAX_LIVE_OBJECTS`].
     fn live_art(&self, n: &Node) -> Option<Node> {
         let mut art = if self.projects(n) {
             self.own_art(n)?.0
-        } else if !geometry_effects(n).is_empty() || has_item_geometry(n) || has_type_row_raster(n) || n.projection().is_some() {
+        } else if !geometry_effects(n).is_empty()
+            || has_item_geometry(n)
+            || has_type_row_raster(n)
+            || n.projection().is_some()
+            || n.combines_letters()
+        {
             reshape(Some(self.symbols.document()), n, None)?
         } else {
             // A distorted Repeater's group carries the geometry effects of its boundary.
@@ -2065,12 +2080,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let (sources, live_objects) = (self.instances.replace(before.0), self.live_objects.replace(before.1));
         reach = reach.max(self.members_reach(n, self.outlined_type.get()));
         self.live_objects.set(self.live_objects.get().min(live_objects));
-        let members = self.instances.get();
-        self.instances.set(InstanceCount {
-            left: sources.left.min(members.left),
-            paid: sources.paid.min(members.paid),
-            counted: sources.counted.max(members.counted),
-        });
+        self.instances.set(sources.once_with(self.instances.get()));
         reach.max(self.steps_reach(n))
     }
 
@@ -2518,9 +2528,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
     }
 
-    /// The effected outline used to clip a Rasterize stack.
+    /// The effected outline used to clip a Rasterize stack. `None` for the effects of a stroke, which
+    /// cut to the outline of what the stroke paints ([`cuts_to_stroke`]).
     fn raster_clip(&self, n: &Node, item: Option<&AppearanceItem>, fx: &[RasterFx]) -> Option<BezPath> {
-        if !has_raster_clip(fx) || item.is_some_and(|item| !item.is_fill()) {
+        if !has_raster_clip(fx) || cuts_to_stroke(n) || item.is_some_and(|item| !item.is_fill()) {
             return None;
         }
         // A 3D effect clips to the outline of the projected art.
@@ -2602,18 +2613,28 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// The paint of a staged Rasterize in each later Transform placement. Each place is measured in its
     /// own frame, and they share the stage, what is made of it and what it measures on the document's
-    /// grid ([`Self::placing`]).
+    /// grid ([`Self::placing`]). The instances and the live objects in the stage count once, as many as
+    /// in the place that counts most: the renderer draws them in one image.
     fn staged_paint(&self, n: &Node, a: Affine) -> Option<Option<Rect>> {
         let stage = self.raster_stage(n)?;
         let RasterStage { node, maps } = &*stage;
+        let before = (self.instances.get(), self.live_objects.get());
+        let mut left = before;
         let place = |m: &Affine| {
             #[cfg(test)]
             STAGED_PAINTS.set(STAGED_PAINTS.get() + 1);
+            self.instances.set(before.0);
+            self.live_objects.set(before.1);
             let frame = a * *m;
             let measure = |c: &Node| self.bounds_in(c, frame);
-            self.paint(node, frame, &mut || measure(node), &measure, true).bounds
+            let bounds = self.paint(node, frame, &mut || measure(node), &measure, true).bounds;
+            left = (left.0.once_with(self.instances.get()), left.1.min(self.live_objects.get()));
+            bounds
         };
-        Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
+        let bounds = self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y)));
+        self.instances.set(left.0);
+        self.live_objects.set(left.1);
+        Some(bounds)
     }
 
     /// A path, type, an image or a symbol instance whose own Rasterize effect is followed by Transform
@@ -3249,7 +3270,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 }
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
-/// fill's or stroke's (a group or layer: also a Pathfinder effect).
+/// fill's or stroke's (a group, layer or type: also a Pathfinder effect).
 fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
@@ -3258,7 +3279,7 @@ fn reshapes(n: &Node) -> bool {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
         }
-        _ => needs_outline(n) && (!geometry_effects(n).is_empty() || has_item_geometry(n)),
+        _ => needs_outline(n) && (!geometry_effects(n).is_empty() || has_item_geometry(n) || n.combines_letters()),
     }
 }
 
@@ -4125,6 +4146,55 @@ mod tests {
         assert!(measured(true, &no_live_objects) && measured(true, &no_instances), "the same object");
         assert!(!measured(false, &no_live_objects), "live objects of another object");
         assert!(!measured(false, &no_instances), "instances of another object");
+    }
+
+    /// The instances and the live objects in the art of a Rasterize image count once for all the
+    /// places that a Transform effect turns or scales the image to, so the shadows in it keep their
+    /// reach in every place.
+    #[test]
+    fn the_places_of_an_image_count_what_is_in_its_symbol_art_once() {
+        use craft_geom::shapes;
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{Effect, RepeatSpec, Symbol};
+
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let mut doc = Document::new(400.0, 300.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        square.appearance.effects.push(effect("stylize.dropShadow", json!({"x": 0, "y": 40, "blur": 0})));
+        let grid = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square)], 10.0, 10.0)));
+        // Two sizes of the nested symbol, which do not share their measurements.
+        let nested = |id, scale| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::scale(scale) });
+        let art = Node::group(NodeId(5), vec![Arc::new(nested(3, 1.0)), Arc::new(nested(4, 2.0))]);
+        for (name, art) in [("Grid", grid), ("Art", art)] {
+            doc.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        let symbols = doc.symbol_boxes();
+        for more in [json!({"rotate": 10}), json!({"scaleH": 90, "scaleV": 90}), json!({"rotate": 10, "reflectX": true})] {
+            // The paint of the image in the places that `copies` copies give it, what is left of the
+            // allowances `left`, and whether they were enough.
+            let measured = |copies: u32, left: (usize, usize)| {
+                let mut params = more.clone();
+                params["copies"] = json!(copies);
+                let mut instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 100.0)) });
+                let image = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent"});
+                instance.appearance.effects = vec![effect("rasterize", image), effect("distort.transform", params)];
+                let drawn = Drawn::new(&symbols);
+                drawn.instances.set(InstanceCount { left: left.0, ..InstanceCount::FULL });
+                drawn.live_objects.set(left.1);
+                let bounds = drawn.staged_paint(&instance, Affine::IDENTITY).flatten().unwrap();
+                (bounds, (drawn.instances.get().left, drawn.live_objects.get()), !drawn.ran_out.get())
+            };
+            let (_, left, enough) = measured(1, (MAX_INSTANCES, MAX_LIVE_OBJECTS));
+            let used = (MAX_INSTANCES - left.0, MAX_LIVE_OBJECTS - left.1);
+            // The instance and the two in its art.
+            assert!(enough && used.0 == 3 && used.1 > 0, "{more}: {used:?}");
+            let (whole, left, enough) = measured(10, (MAX_INSTANCES, MAX_LIVE_OBJECTS));
+            assert_eq!((MAX_INSTANCES - left.0, MAX_LIVE_OBJECTS - left.1, enough), (used.0, used.1, true), "{more}");
+            // What two places take is enough for eleven.
+            assert_eq!(measured(10, used), (whole, (0, 0), true), "{more}");
+        }
     }
 
     /// An envelope measures the art of a symbol instance as the instance draws it and as the envelope

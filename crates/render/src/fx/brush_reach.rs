@@ -2,6 +2,7 @@
 //! of their art and for Rasterize. [`super::effect_cull_bounds`] measures a brushed stroke by the
 //! plain stroke's width.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,14 +11,17 @@ use craft_geom::{BezPath, FillRule, PathData, union_opt};
 use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, symbol_overrides::dynamic_art};
+use vectorcraft_doc::symbol_overrides::{count_images_around, dynamic_art, shared_art_in_images};
+use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, TextObject};
+use vectorcraft_text::TextLayout;
 
 use super::bounds::{
-    any_shown_symbol, apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran,
-    rasterize_stage, shown_symbol_art_holds, spread, staged_reach, stages_art, symbol_art_holds, with_own_raster_reach, with_raster_reach,
+    any_shown_symbol, apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
+    painted_reach, paints, ran, rasterize_stage, shown_symbol_art_holds, spread, staged_reach, stages_art, symbol_art_holds, symbol_counts_images,
+    with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
-use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
+use super::{Affine, AppearanceItem, GeomContext, Node, NodeId, NodeKind, Rect, Shape, SymbolBoxes, effects};
 
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
 /// Later placements use cached source brush bounds, per-stroke reach and cull bounds. For brushes
@@ -65,6 +69,278 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     measured(symbols, |m| m.strokes(n, &bare, &path))
 }
 
+/// The objects, anchors and bytes of type that [`each_brushed_stroke`] makes for a row of a scatter or
+/// art brush before it leaves out further copies of its art. The pieces along a path that no effect
+/// changes are made whole. The tiles of a pattern brush depend on the path, so none is left out.
+const COPIED_PIECES: usize = 200_000;
+
+/// Calls `f` with each stroke that `n` of `doc` paints with a brush that has art of its own, and the
+/// pieces of that art ([`vectorcraft_brush::node_pieces`]), made along the path that the renderer
+/// draws the stroke on ([`crate::Renderer`]): the outline of a path as the effects of `n` and of the
+/// stroke leave it, the type path and the outlines of the characters of type, the shapes of the
+/// members of a group or layer for its own strokes, and the shapes that the effects of an image give
+/// its strokes. The strokes of the members of `n` are not among them. A 3D effect draws no brush on
+/// its faces, only on the strokes beside a fill or stroke that has the effect.
+///
+/// `layout` is that of type `n` when the caller has it. The boolean passed to `f` says whether the
+/// stroke can draw elsewhere than its pieces are: effects can move it, or a scatter or art brush, whose
+/// every copy shows the same art, has more copies than the limit on them. A transparent piece gives its
+/// brush art in a group with zero opacity. Strokes without a width give none. `n` counts as visible, as
+/// the output draws the art of a symbol. `brushes` keeps the brushes of `doc` it looks up.
+pub fn each_brushed_stroke(
+    brushes: &vectorcraft_brush::BrushLookup,
+    doc: &Document,
+    n: &Node,
+    layout: Option<&TextLayout>,
+    f: &mut dyn FnMut(&vectorcraft_doc::StrokeLayer, bool, Vec<Node>),
+) {
+    let laid_out = match &n.kind {
+        NodeKind::Text(t) => layout.map(|layout| (&**t, layout)),
+        _ => None,
+    };
+    let mut strokes = BrushedStrokes { brushes, doc, laid_out, part: 0, left: vec![], f };
+    if n.visible {
+        strokes.node(n, false, false, None, true);
+    } else {
+        let mut shown = n.clone();
+        shown.visible = true;
+        strokes.node(&shown, false, false, None, true);
+    }
+}
+
+/// Whether the 3D effect of `n` of `doc`, such as a group, layer, symbol instance, blend, envelope or
+/// repeat, draws the art in it as solids, whose faces draw the outlines of its strokes without a brush.
+/// False, without building the solids, when no stroke in `n` can have a brush.
+pub fn solid_hides_brushes(doc: &Document, n: &Node) -> bool {
+    effects::exports_three_d(n)
+        && can_hold_brush(n)
+        && effects::three_d_bounds_art_in(Some(doc), n).is_some_and(|art| {
+            let mut brushed = false;
+            each_brushed_piece(&art, true, &mut |_, _| brushed = true);
+            !brushed
+        })
+}
+
+/// Whether `n` or an object in it has a brushed stroke, or shows a symbol, whose art can have one.
+fn can_hold_brush(n: &Node) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| {
+        found = found
+            || match &c.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
+                _ => vectorcraft_brush::reach(c) > 0.0,
+            };
+    });
+    found
+}
+
+/// Identifies rows that share a copy budget for the same brush.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BrushRow {
+    /// The own fill or stroke of a group or layer that the row is part of.
+    part: usize,
+    index: usize,
+    from_source: bool,
+    has_effects: bool,
+    paints: bool,
+}
+
+/// The copies of a brush's art that a row can still give.
+struct RowCopies {
+    brush: Arc<vectorcraft_brush::Brush>,
+    row: BrushRow,
+    /// What is left of [`COPIED_PIECES`].
+    left: usize,
+    /// Whether the art was given as drawing anywhere.
+    anywhere: bool,
+}
+
+/// The walk of [`each_brushed_stroke`].
+struct BrushedStrokes<'a> {
+    brushes: &'a vectorcraft_brush::BrushLookup,
+    doc: &'a Document,
+    /// The type whose layout the caller has, and that layout.
+    laid_out: Option<(&'a TextObject, &'a TextLayout)>,
+    /// [`BrushRow::part`] of the art walked.
+    part: usize,
+    left: Vec<RowCopies>,
+    f: &'a mut dyn FnMut(&vectorcraft_doc::StrokeLayer, bool, Vec<Node>),
+}
+
+impl BrushedStrokes<'_> {
+    /// The strokes of `n`. `changed`: effects can have moved `n`. `budgeted`: `n` can be one of many
+    /// copies. With `source`, `n` is art made of that object.
+    fn node(&mut self, n: &Node, changed: bool, budgeted: bool, source: Option<&Node>, paints: bool) {
+        let type_path = match &n.kind {
+            NodeKind::Text(t) => t.type_path_appearance(),
+            _ => None,
+        };
+        let brushed = self.draws_art(&n.appearance.items) || type_path.is_some_and(|a| self.draws_art(&a.items));
+        if !brushed && !effects::has_painted_effects(n) {
+            return;
+        }
+        let changed = changed || n.appearance.effects.iter().any(|e| e.visible);
+        let paints = paints && n.opacity > 0.0;
+        if self.three_d(n, changed, source, paints) {
+            return;
+        }
+        match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => return self.container(n, changed, paints),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) => {}
+            _ => return,
+        }
+        // The image of a Rasterize effect is made of the art before the Transform effects that place it.
+        if let Some(group) = effects::placed_image_group(n) {
+            return each_brushed_piece(&group, paints, &mut |piece, paints| self.node(piece, changed, budgeted, source, paints));
+        }
+        if let Some((stage, _)) = rasterize_stage(self.doc, n) {
+            return self.node(&stage, changed, budgeted, source, paints);
+        }
+        if matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) {
+            return self.type_or_image(n, changed, budgeted, source, paints);
+        }
+        if effects::has_transform_art(n)
+            && let Some(art) = effects::reshape(Some(self.doc), n, None)
+        {
+            let original_path = (!changed).then(|| node_bezpath(n)).flatten();
+            return each_brushed_piece(&art, paints, &mut |piece, paints| {
+                let same_path = original_path.as_ref().is_some_and(|path| node_bezpath(piece).as_ref() == Some(path));
+                self.strokes(piece, !same_path, Some(source.unwrap_or(n)), true, paints, None);
+            });
+        }
+        self.strokes(n, changed, source, budgeted, paints, None);
+    }
+
+    /// Whether one of `items` paints with a brush that has art of its own.
+    fn draws_art(&self, items: &[AppearanceItem]) -> bool {
+        items
+            .iter()
+            .filter(|i| paints(i))
+            .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.width > 0.0 && self.brushes.stroke(self.doc, s).is_some_and(|brush| brush.has_art())))
+    }
+
+    /// The strokes of `n` in the art of its 3D effect. False when it has none, or one that builds
+    /// nothing: the effect then draws nothing of its own.
+    fn three_d(&mut self, n: &Node, changed: bool, source: Option<&Node>, paints: bool) -> bool {
+        if !effects::has_revolve(n) && !effects::has_solid(n) {
+            return false;
+        }
+        let Some(art) = effects::three_d_bounds_art_in(Some(self.doc), n) else { return false };
+        let mut brushed = false;
+        each_brushed_piece(&art, true, &mut |_, _| brushed = true);
+        if brushed {
+            let (art, _) = effects::finish_solids(Some(self.doc), art);
+            let original_path = (!changed).then(|| node_bezpath(n)).flatten();
+            each_brushed_piece(&art, paints, &mut |piece, paints| {
+                let same_path = original_path.as_ref().is_some_and(|path| node_bezpath(piece).as_ref() == Some(path));
+                self.node(piece, !same_path, true, Some(source.unwrap_or(n)), paints);
+            });
+        }
+        true
+    }
+
+    /// The own strokes of group or layer `n`, on the shapes of its members.
+    fn container(&mut self, n: &Node, changed: bool, paints: bool) {
+        let Some(art) = effects::evaluate_container(Some(self.doc), n) else { return };
+        effects::each_own_paint_art(n, &art, &mut |row, art| {
+            self.part = row;
+            each_brushed_piece(art, paints, &mut |piece, paints| self.node(piece, changed, true, None, paints));
+        });
+    }
+
+    /// The strokes of type `n`, on its type path and on the outlines of its characters, or of image
+    /// `n`, on the shapes that its effects give them.
+    fn type_or_image(&mut self, n: &Node, changed: bool, budgeted: bool, source: Option<&Node>, paints: bool) {
+        if let Some(art) = effects::reshape(Some(self.doc), n, None) {
+            return each_brushed_piece(&art, paints, &mut |piece, paints| self.node(piece, true, true, Some(source.unwrap_or(n)), paints));
+        }
+        let NodeKind::Text(t) = &n.kind else { return };
+        if let Some(path) = n.type_path_shape() {
+            self.node(&path, changed, budgeted, None, paints);
+        }
+        if self.draws_art(&n.appearance.items) {
+            // The characters around inline graphics take the room that the symbols have now.
+            let t = &*self.doc.inline_resolved(t);
+            let geom = match self.laid_out {
+                Some((of, layout)) if std::ptr::eq(of, t) || of == t => crate::text_geom::laid_out_geom(t, layout),
+                _ => crate::text_geom::text_geom(t),
+            };
+            let mut outlines = geom.stroke(None).into_owned();
+            outlines.apply_affine(t.xf);
+            self.strokes(n, changed, source, budgeted, paints, Some(outlines));
+        }
+    }
+
+    /// The strokes of path or compound path `n`, or those of type `n` along the `outlines` of its
+    /// characters. With `source`, `n` is a piece made of that object.
+    fn strokes(&mut self, n: &Node, changed: bool, source: Option<&Node>, budgeted: bool, piece_paints: bool, outlines: Option<BezPath>) {
+        let changed = changed || n.appearance.effects.iter().any(|e| e.visible);
+        let ctx = GeomContext { doc: Some(self.doc), ..GeomContext::of(n) };
+        let is_type = outlines.is_some();
+        let mut path = outlines;
+        for (index, item) in n.appearance.items.iter().enumerate() {
+            let AppearanceItem::Stroke(stroke) = item else { continue };
+            if !paints(item) || stroke.width <= 0.0 {
+                continue;
+            }
+            let Some(brush) = self.brushes.stroke(self.doc, stroke).filter(|b| b.has_art()) else { continue };
+            let same_art = !matches!(brush.kind, BrushKind::Pattern(_));
+            let row = self.row(n, (index, item), source, piece_paints && stroke.opacity > 0.0);
+            let changed = changed || row.has_effects || source.is_some_and(|source| !source.appearance.items.contains(item));
+            let at = self.left.iter().position(|r| Arc::ptr_eq(&r.brush, &brush) && r.row == row).unwrap_or_else(|| {
+                self.left.push(RowCopies { brush, row, left: COPIED_PIECES, anywhere: false });
+                self.left.len() - 1
+            });
+            let copies = &mut self.left[at];
+            if budgeted && same_art && copies.left == 0 && copies.anywhere {
+                continue;
+            }
+            if path.is_none() {
+                path = node_bezpath(n).map(|path| effected_path(self.doc, n, &path));
+            }
+            let Some(path) = &path else { return };
+            // Effects that reshape a stroke of type make other art of the type.
+            let along = if is_type { Cow::Borrowed(path) } else { Cow::Owned(apply(&stroke.effects, path, &ctx.item(item))) };
+            // The pieces that can draw on one page and not on another are made whole, as they are drawn.
+            let whole = !same_art || !is_type && !changed && copies.left > 0;
+            let most = if whole { usize::MAX } else { copies.left.max(1) };
+            let mut room = most;
+            if let Some(pieces) = self.brushes.pieces_along(self.doc, &along, stroke, &mut room) {
+                copies.left = copies.left.saturating_sub(most - room);
+                let changed = changed || room == 0;
+                copies.anywhere |= changed && !pieces.is_empty();
+                (self.f)(stroke, changed, if piece_paints { pieces } else { vec![transparent(pieces)] });
+            }
+        }
+    }
+
+    /// The row of `item`, the fill or stroke at `index` of `n`, a piece made of `source`.
+    fn row(&self, n: &Node, (index, item): (usize, &AppearanceItem), source: Option<&Node>, paints: bool) -> BrushRow {
+        let split = source.filter(|source| n.appearance.items.len() != source.appearance.items.len());
+        let original = split.and_then(|source| {
+            let mut matches = source.appearance.items.iter().enumerate().filter(|(_, i)| *i == item);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        });
+        BrushRow {
+            part: self.part,
+            index: original.unwrap_or(index),
+            from_source: split.is_none() || original.is_some(),
+            has_effects: item.effects().iter().any(|e| e.visible),
+            paints,
+        }
+    }
+}
+
+/// `pieces` in a group with zero opacity.
+fn transparent(pieces: Vec<Node>) -> Node {
+    let mut group = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+    group.opacity = 0.0;
+    group.isolate = true;
+    group
+}
+
 /// [`brush_art_bounds`] of `n`, with its placements and live objects and the objects made for them taken
 /// from `left`. `None` when some of its brush art is estimated instead of made: past `left`, or where a
 /// live object is not evaluated.
@@ -72,6 +348,26 @@ pub(crate) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell
     let estimated = Cell::new(false);
     let b = measured_with(symbols, left, Some(&estimated), |m| m.object(n));
     (!estimated.get()).then_some(b)
+}
+
+/// The outline, to fill non-zero, of what the first stroke of path or compound path `n` paints along
+/// its geometry with the object's geometry effects: the area of its brush art ([`pieces_outline`]) or,
+/// without a brush or when the art paints nothing, the outline of its line and arrowheads. `None`
+/// without a stroke.
+pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
+    let doc = symbols.document();
+    let st = n.appearance.items.iter().find_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None })?;
+    let path = effected_path(doc, n, &node_bezpath(n)?);
+    let brushed = measured(symbols, |m| {
+        let brush = m.brushes.stroke(doc, st)?;
+        let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &path, st);
+        Some(pieces_outline(symbols, &pieces, pieces_bounds(symbols, &pieces)?, false).0)
+    });
+    let outline = brushed.unwrap_or_else(|| {
+        let width = effects::stroke::aligned_width(st, effects::stroke::is_closed(&path));
+        crate::stroke::painted_outline(&path, GeomContext::of(n).rule, st, width, effects::stroke::OUTLINE_TOL)
+    });
+    Some((outline, FillRule::NonZero))
 }
 
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
@@ -102,13 +398,17 @@ struct SymbolBrushBounds {
     inline_depth: u32,
     /// Whether the template layers in the art count ([`reads_templates`]).
     templates: bool,
+    /// The counts of surrounding placed images ([`images_around`]), or the default when they do not affect image placement.
+    images_around: (usize, usize),
     changes: Vec<SymbolOverride>,
     plate_strokes: Option<Box<[Option<Paint>]>>,
     bounds: Option<Rect>,
     reach: f64,
 }
 
-type FileBrushKey = (*const Document, *const Node, usize, u32);
+/// The file's document and art, the depths of placed files and inline graphics, and the images around the
+/// placed document ([`images_around`]).
+type FileBrushKey = (*const Document, *const Node, usize, u32, (usize, usize));
 type BrushMeasurement = (Option<Rect>, f64);
 // The retained read keeps both source addresses valid for the lifetime of the cache.
 type FileBrushes = RefCell<HashMap<FileBrushKey, (Arc<ReadDocument>, BrushMeasurement)>>;
@@ -270,14 +570,14 @@ impl Measure<'_, '_> {
                     return None;
                 }
                 let (b, reach) = if exact {
-                    self.file_brush_bounds(&read)
+                    self.file_brush_bounds(n, &read)
                 } else {
-                    let key = (Arc::as_ptr(&read.doc), Arc::as_ptr(&read.art), self.depth, self.inline_depth.get());
+                    let key = (Arc::as_ptr(&read.doc), Arc::as_ptr(&read.art), self.depth, self.inline_depth.get(), images_around(n));
                     let cached = self.file_brushes.borrow().get(&key).map(|(_, b)| *b);
                     if let Some(b) = cached {
                         b
                     } else {
-                        let b = self.file_brush_bounds(&read);
+                        let b = self.file_brush_bounds(n, &read);
                         self.file_brushes.borrow_mut().insert(key, (read, b));
                         b
                     }
@@ -400,7 +700,10 @@ impl Measure<'_, '_> {
         let b = crate::text_geom::text_geom(&t).inlines.iter().fold(None, |acc, ig| {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { return acc };
             let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
-            let instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            let mut instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            if let Some(marks) = &n.extras().image_marks {
+                instance.extras_mut().image_marks = Some(marks.clone());
+            }
             union_opt(acc, self.symbol_instance(&instance, &art.symbol, placement.xf, Some(placement.stroke_scale)))
         });
         self.inline_depth.set(depth);
@@ -431,13 +734,17 @@ impl Measure<'_, '_> {
         let art = self.symbols.measure_art(symbol, |source| {
             if inline.is_some() {
                 let mut art = crate::node_checks::place(source, xf, inline, None);
-                Arc::make_mut(&mut art).visible = true;
+                let shown = Arc::make_mut(&mut art);
+                shown.visible = true;
+                count_images_around(shown, n);
                 Some(art)
             } else {
-                let make = || effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n)));
+                let has_effects = has_object_fx(n);
+                let art_of = if has_effects { effects::instance_as_drawn } else { effects::instance_as_art };
+                let make = || art_of(Some(doc), n, Some(&dynamic_art(source, n)));
                 // Effects evaluate the live objects in the instance's art. Outlining type can
                 // evaluate live objects in its inline graphics even for an instance without effects.
-                let art = if has_object_fx(n) { self.made(make)? } else { self.made_counting(make, |_| 0)? };
+                let art = if has_effects { self.made(make)? } else { self.made_counting(make, |_| 0)? };
                 art.map(|mut art| {
                     if reads_templates(n) {
                         show_templates(&mut art);
@@ -451,16 +758,19 @@ impl Measure<'_, '_> {
 
     /// Measures brush bounds and per-stroke reach once per set of appearance changes and inline
     /// nesting depth after the placement budget runs out. Stroke scaling is applied at placement, so
-    /// nested scales need no extra cache entries. The symbol boxes refuse recursive symbols, and an
-    /// empty entry guards reentry during measurement.
+    /// nested scales need no extra cache entries. The cache distinguishes counts of surrounding placed
+    /// images only when they affect which images the art places. The symbol boxes refuse recursive
+    /// symbols, and an empty entry guards reentry during measurement.
     fn symbol_brush_bounds(&self, symbol: &str, n: &Node) -> BrushMeasurement {
         let extras = n.extras();
         let changes = &extras.symbol_overrides;
         let plate_strokes = &extras.plate_override_strokes;
         let templates = reads_templates(n);
+        let images_around = if symbol_counts_images(self.symbols, symbol, n) { images_around(n) } else { (1, 0) };
         let matches = |entry: &SymbolBrushBounds| {
             entry.inline_depth == self.inline_depth.get()
                 && entry.templates == templates
+                && entry.images_around == images_around
                 && entry.plate_strokes == *plate_strokes
                 && if plate_strokes.is_some() {
                     entry.changes == *changes
@@ -479,6 +789,7 @@ impl Measure<'_, '_> {
                 entries.push(SymbolBrushBounds {
                     inline_depth: self.inline_depth.get(),
                     templates,
+                    images_around,
                     changes: changes.clone(),
                     plate_strokes: plate_strokes.clone(),
                     bounds: None,
@@ -508,7 +819,8 @@ impl Measure<'_, '_> {
         measured.unwrap_or_default()
     }
 
-    fn file_brush_bounds(&self, read: &ReadDocument) -> BrushMeasurement {
+    /// The bounds and reach of the brush art in the file that `n` shows, in the file's coordinates.
+    fn file_brush_bounds(&self, n: &Node, read: &ReadDocument) -> BrushMeasurement {
         // The file's strokes draw with its own brushes, and its type with its composite fonts.
         let _reads = read.doc.use_prepared_placed_reads();
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
@@ -527,7 +839,8 @@ impl Measure<'_, '_> {
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
         };
-        (file.object(&read.art), file.reach.get())
+        let counted = shared_art_in_images(&read.art, n);
+        (file.object(counted.as_ref().unwrap_or(&read.art)), file.reach.get())
     }
 
     /// Leaves room for the brush reach around the object's cull box, including its placement and effects.
@@ -884,6 +1197,17 @@ fn holds_shown_template(n: &Node) -> bool {
     holds
 }
 
+/// How often the placed images around `n`, which shows a symbol or a placed file, draw it, and how many
+/// there are. Every count past [`effects::MAX_IMAGE_DRAWS`] is the same, as none leaves room for an image
+/// in the art.
+pub(super) fn images_around(n: &Node) -> (usize, usize) {
+    match n.extras().image_marks.as_deref().filter(|marks| marks.images > 0) {
+        Some(marks) if marks.draws > effects::MAX_IMAGE_DRAWS => (usize::MAX, usize::MAX),
+        Some(marks) => (marks.draws, marks.images),
+        None => (1, 0),
+    }
+}
+
 /// Make the template layers in `n` ordinary layers.
 fn show_templates(n: &mut Node) {
     if let NodeKind::Layer { template, .. } = &mut n.kind {
@@ -910,6 +1234,7 @@ mod tests {
     use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol, TextObject};
 
     use super::*;
+    use crate::tests_fontchange::with_fonts_unchanged;
 
     /// A document whose symbol Nib is a line drawn with a 100 pt nib, and type that shows the symbol
     /// inline.
@@ -933,6 +1258,119 @@ mod tests {
 
     fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
         vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+    }
+
+    /// Past the placement budget, the brush art of a symbol whose object places an image is measured by
+    /// the images around the type or instance that shows it, whichever is measured first. Without room
+    /// for the image, its Transform effect enlarges the art directly. Art without image-placing effects
+    /// shares one cache entry across different image counts.
+    #[test]
+    fn estimated_brush_art_in_placed_images_does_not_depend_on_what_is_measured_first() {
+        let (mut doc, _) = inline_nib_file();
+        let shown = |marks: Option<(usize, usize)>| {
+            let mut n = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+            n.extras_mut().image_marks = marks.map(|(draws, images)| Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
+            n
+        };
+        let (none, few, many) = (shown(None), shown(Some((2, 1))), shown(Some((4004, 9))));
+        let measure = |symbols: &SymbolBoxes<'_>, first: &Node, second: &Node, entries| {
+            let mut second_box = None;
+            let first_box = measured_with(symbols, &Cell::new(0), None, |m| {
+                let b = m.symbol_brush_bounds("Nib", first).0;
+                second_box = m.symbol_brush_bounds("Nib", second).0;
+                assert_eq!(m.symbol_brushes.borrow()["Nib"].len(), entries);
+                let runs = symbols.art_measured();
+                assert_eq!(m.symbol_brush_bounds("Nib", second).0, second_box);
+                assert_eq!(symbols.art_measured(), runs, "a kept measurement is found without a search of the art");
+                b
+            });
+            (first_box.expect("the first box"), second_box.expect("the second box"))
+        };
+        let (plain_few, plain_many) = measure(&doc.symbol_boxes(), &few, &many, 1);
+        assert_eq!(plain_few, plain_many);
+
+        Arc::make_mut(&mut doc.symbols[0].art).appearance.effects = vec![
+            effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "addAround": 30})),
+            effect("distort.transform", serde_json::json!({"scaleH": 300, "scaleV": 300})),
+        ];
+        let symbols = doc.symbol_boxes();
+        let (few_first, many_second) = measure(&symbols, &few, &many, 2);
+        let (many_first, few_second) = measure(&symbols, &many, &few, 2);
+        assert_eq!([few_first, many_second], [few_second, many_first]);
+        assert!(few_first.width() > many_first.width() + 1.0, "the room is enlarged with the image: {few_first:?}, {many_first:?}");
+        let (alone, in_images) = measure(&symbols, &none, &many, 2);
+        assert_eq!([alone, in_images], [few_first, many_first]);
+    }
+
+    /// The brush art of an inline graphic places its Rasterize image within the limits with the images
+    /// around the type that shows the graphic. With eight around it, a Transform effect enlarges the
+    /// image and the room in it. With nine, it enlarges the art, and the room keeps its size. Past the
+    /// placement budget, the two are measured apart.
+    #[test]
+    fn brush_art_in_an_inline_graphic_counts_the_images_around_its_type() {
+        let (mut doc, text) = inline_nib_file();
+        Arc::make_mut(&mut doc.symbols[0].art).appearance.effects = vec![
+            effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "addAround": 30})),
+            effect("distort.transform", serde_json::json!({"scaleH": 300, "scaleV": 300})),
+        ];
+        let symbols = doc.symbol_boxes();
+        let in_images = |images: usize| {
+            let mut n = text.clone();
+            n.extras_mut().image_marks = Some(Box::new(vectorcraft_doc::ImageMarks { draws: 1, images, ..Default::default() }));
+            n
+        };
+        let (eight, nine) = (in_images(8), in_images(9));
+        let [none, few, many] = with_fonts_unchanged(|| [&text, &eight, &nine].map(|n| brush_art_bounds(&symbols, n).expect("brush art")));
+        assert_eq!(few, none);
+        assert!(few.width() > many.width() + 1.0, "the room is enlarged with the image: {few:?}, {many:?}");
+
+        measured_with(&symbols, &Cell::new(0), None, |m| {
+            let bounds = [&eight, &nine].map(|n| m.object(n).is_some());
+            assert_eq!(bounds, [true, true]);
+            assert_eq!(m.symbol_brushes.borrow()["Nib"].len(), 2);
+        });
+    }
+
+    /// The brush art in a placed file places its Rasterize image within the limits with the images around the
+    /// placed document. With eight around it, a Transform effect enlarges the image and the room in it. With
+    /// nine, it enlarges the art, and the room keeps its size. Past the placement budget, the two are
+    /// measured apart.
+    #[test]
+    fn brush_art_in_a_placed_file_counts_the_images_around_the_placed_document() {
+        let (file, _) = inline_nib_file();
+        let mut art = (*file.symbols[0].art).clone();
+        art.appearance.effects = vec![
+            effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "addAround": 30})),
+            effect("distort.transform", serde_json::json!({"scaleH": 300, "scaleV": 300})),
+        ];
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/nib.vectorcraft"),
+            key: "nib-in-images".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(200.0, 100.0);
+        doc.keep_placed_read(&placed, Arc::new(b"nib".to_vec()), (file, art, Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let in_images = |images: usize| {
+            let mut n = Node::new(NodeId(3), NodeKind::PlacedDocument(Box::new(placed.clone())));
+            n.extras_mut().image_marks = (images > 0).then(|| Box::new(vectorcraft_doc::ImageMarks { draws: 1, images, ..Default::default() }));
+            n
+        };
+        let [none, few, many] = [0, 8, 9].map(|images| brush_art_bounds(&symbols, &in_images(images)).expect("brush art"));
+        assert_eq!(few, none);
+        assert!(few.width() > many.width() + 1.0, "the room is enlarged with the image: {few:?}, {many:?}");
+
+        measured_with(&symbols, &Cell::new(0), None, |m| {
+            let [few, many] = [8, 9].map(|images| m.object(&in_images(images)).expect("brush art"));
+            assert!(few.width() > many.width() + 1.0, "past the budget: {few:?}, {many:?}");
+            assert_eq!(m.file_brushes.borrow().len(), 2);
+        });
     }
 
     /// The brush art under a group's Drop Shadow is measured without the shadow's reach, and in a

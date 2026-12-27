@@ -410,14 +410,17 @@ impl Node {
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
     /// also only its characters' fills or strokes). The fills keep the strokes as hidden strokes
     /// when an Outline Stroke effect takes its settings from them. A type path is returned
-    /// separately as background artwork, outside the glyph clip. `None` where it paints nothing, as
-    /// right after Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke
+    /// separately as background artwork, outside the glyph clip, when a fill or stroke of it paints or
+    /// its Crop Marks draw around it. `None` where it paints nothing, as right after Make Clipping
+    /// Mask. When a Transform effect of the object, or of a fill or stroke
     /// that paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of
     /// a clipping path, so the effect draws them as it draws any path. Only paths, compound paths and
     /// type paint as clipping paths, and so does a group of the pieces a clipping path's fills and
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
+    /// The parts of type leave out a Pathfinder effect that would combine their letters
+    /// ([`Self::combines_letters`]).
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -450,39 +453,41 @@ impl Node {
                 if n.extras().wrap.is_some() {
                     n.extras_mut().wrap = None;
                 }
+                // Type clips by all its letters, so its paint is not combined either.
+                if n.combines_letters() {
+                    n.appearance.effects = n.appearance.effects_on_art();
+                }
                 n
             })
         };
         let (fill, stroke) = (part(true), part(false));
-        let background = self
-            .type_path_shape()
-            .filter(|frame| {
-                self.visible
-                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i))
-                        || frame.appearance.effects.iter().any(crate::Effect::paints_without_input))
-            })
-            .map(|mut frame| {
-                if !self.effects_on_pieces().is_empty() {
-                    let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
-                    outer.take_effects_on_pieces(self);
-                    frame = outer;
-                }
-                frame.visible = self.visible;
-                frame.opacity = self.opacity;
-                frame.blend = self.blend;
-                frame.isolate = self.isolate;
-                frame.knockout_shape = self.knockout_shape;
-                frame.locked = self.locked;
-                frame.extras_mut().mask = self.extras().mask.clone();
-                // With no character artwork, this is the only surviving owner of the
-                // source identity, including after geometry baking gives pieces fresh ids.
-                if fill.is_none() && stroke.is_none() {
-                    frame.name = self.name.clone();
-                    frame.extras_mut().attrs = self.extras().attrs.clone();
-                    frame.extras_mut().slice = self.slice_for_art();
-                }
-                frame
-            });
+        let draws = |n: &Node| {
+            n.appearance.has_crop_marks()
+                || n.appearance.effects.iter().any(crate::Effect::paints_without_input)
+                || n.appearance.items.iter().any(|i| item(i.is_fill(), i))
+        };
+        let background = self.type_path_shape().filter(|frame| self.visible && draws(frame)).map(|mut frame| {
+            if !self.effects_on_pieces().is_empty() {
+                let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
+                outer.take_effects_on_pieces(self);
+                frame = outer;
+            }
+            frame.visible = self.visible;
+            frame.opacity = self.opacity;
+            frame.blend = self.blend;
+            frame.isolate = self.isolate;
+            frame.knockout_shape = self.knockout_shape;
+            frame.locked = self.locked;
+            frame.extras_mut().mask = self.extras().mask.clone();
+            // With no character artwork, this is the only surviving owner of the
+            // source identity, including after geometry baking gives pieces fresh ids.
+            if fill.is_none() && stroke.is_none() {
+                frame.name = self.name.clone();
+                frame.extras_mut().attrs = self.extras().attrs.clone();
+                frame.extras_mut().slice = self.slice_for_art();
+            }
+            frame
+        });
         ClipPaint { background, fill, stroke }
     }
 

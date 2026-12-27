@@ -136,12 +136,13 @@ fn image_marks_are_not_saved_or_read() {
     let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
     let saved = serde_json::to_value(&plain).unwrap();
     let mut marked = plain.clone();
-    let marks = crate::ImageMarks { draws: 7, images: 2, symbol_images: 1, moves_art: vec![0], items_stay: true };
+    let marks = crate::ImageMarks { draws: 7, images: 2, symbol_images: 1, moves_art: vec![0], items_stay: true, cuts_to_stroke: true };
     marked.extras_mut().image_marks = Some(Box::new(marks));
     assert_ne!(marked, plain);
     assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
     let mut file = saved;
-    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true});
+    file["image_marks"] =
+        serde_json::json!({"draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true, "cuts_to_stroke": true});
     let back: Node = serde_json::from_value(file).unwrap();
     assert!(back.extras().image_marks.is_none());
 }
@@ -2159,6 +2160,33 @@ fn an_object_paints_as_a_clipping_path_when_it_gives_a_fill_or_a_stroke() {
     }
 }
 
+/// Crop Marks draw around a type frame that nothing paints, so such a frame is drawn, behind
+/// clipping type too. Hidden Crop Marks and other effects draw nothing of an unpainted frame.
+#[test]
+fn crop_marks_alone_make_a_type_frame_drawn() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let marks = crate::marks::CROP_MARKS;
+    let cases = [
+        ("no effect", vec![], false),
+        ("hidden Crop Marks", vec![effect(marks, false)], false),
+        ("a drop shadow", vec![effect("stylize.dropShadow", true)], false),
+        ("Crop Marks", vec![effect(marks, true)], true),
+    ];
+    for (what, effects, drawn) in cases {
+        let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+        look.effects = effects;
+        let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+        t.type_path_paint = Some(Box::new(look));
+        assert!(t.type_path_appearance().is_none(), "{what}: point type has no frame");
+        t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+        assert_eq!(n.type_path_shape().is_some(), drawn, "{what}");
+        assert_eq!(n.clip_paint().background.is_some(), drawn, "{what}, behind clipping type");
+        n.visible = false;
+        assert!(n.clip_paint().background.is_none(), "{what}, behind hidden clipping type");
+    }
+}
+
 /// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
 /// Outline Stroke effect takes its settings from them.
 #[test]
@@ -2234,8 +2262,9 @@ fn clipping_type_parts_keep_only_their_own_source_paints() {
 }
 
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
-/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
-/// 3D faces.
+/// carry the type's effects but for its visible Pathfinder effects, which would combine the frame with
+/// the characters. The characters keep those, and no other effect, so that they are combined, except in
+/// type with 3D faces, whose effects are all on the group.
 #[test]
 fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -2247,7 +2276,10 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     n.appearance.effects = vec![add.clone(), hidden.clone(), shadow.clone()];
     let kept = [hidden, shadow];
     assert_eq!(n.appearance.effects_on_art(), kept);
+    let characters = |n: &Node| n.separate_type_path().unwrap().children().unwrap()[1].appearance.effects.clone();
+    assert!(n.combines_letters());
     assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
+    assert_eq!(characters(&n), std::slice::from_ref(&add));
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
 
     n.appearance.effects = vec![add.clone()];
@@ -2260,6 +2292,8 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let extrude = effect("threeD.extrude", true);
     for faces in [[extrude.clone(), add.clone()], [add.clone(), extrude.clone()]] {
         n.appearance.effects = faces.to_vec();
+        assert!(!n.combines_letters());
+        assert!(characters(&n).is_empty());
         for group in [n.separate_type_path().unwrap(), n.clip_paint().background.unwrap()] {
             assert_eq!(group.appearance.effects, faces);
             assert!(group.awaits_faces());

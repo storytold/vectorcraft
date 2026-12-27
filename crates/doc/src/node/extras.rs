@@ -76,8 +76,8 @@ pub struct ImageMarks {
     pub draws: usize,
     /// How many placed images the object is in.
     pub images: usize,
-    /// How many of [`Self::images`] are around the symbol instance that the object is in the art of
-    /// ([`crate::symbol_overrides::dynamic_art`]).
+    /// How many of [`Self::images`] are around the symbol instance, the placed document or the type with an
+    /// inline graphic that shows the art the object is in ([`crate::symbol_overrides::count_images_around`]).
     pub symbol_images: usize,
     /// The indices, in order, of the Transform effects of the object that move the art a later
     /// Rasterize effect makes its image of, not the image of an earlier one.
@@ -85,11 +85,14 @@ pub struct ImageMarks {
     /// No image that a fill's or stroke's own Rasterize effect makes is moved: the Transform effects
     /// after it move the art the image is made of.
     pub items_stay: bool,
+    /// The raster effects of the object are those of its one stroke: Feather, Inner Glow and Rasterize
+    /// with Create Clipping Mask cut to the outline of what the stroke paints, not to the path.
+    pub cuts_to_stroke: bool,
 }
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false }
+        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false }
     }
 }
 

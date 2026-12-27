@@ -821,7 +821,7 @@ impl Renderer {
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let normal = vectorcraft_color::BlendMode::Normal;
         let own = self.object_composite(f, a).1;
-        let inside = !a.isolate && self.blends_through(f.symbols, a);
+        let inside = !a.isolate && self.object_blends(f.symbols, a);
         // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
         // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
         // is an object that only blends as a whole, which saves the copy of its backdrop. An editor
@@ -1550,9 +1550,9 @@ impl Renderer {
         self.wide_layers_dropped += 1;
     }
 
-    /// Draw symbol art `art` as [`Self::placed_art`] placed it for an instance or an inline graphic
-    /// (`kept`: kept between frames, see [`Self::draw_kept_node`]).
-    pub(super) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
+    /// Draw symbol art `art` as [`Self::placed_art`] placed it for an instance or an inline graphic, or a
+    /// copy of the art of a placed file (`kept`: kept between frames, see [`Self::draw_kept_node`]).
+    pub(crate) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
         let outer = std::mem::replace(&mut self.made_again, !kept);
         if kept {
             self.draw_kept_node(ctx, f, art);
@@ -1570,11 +1570,14 @@ impl Renderer {
     }
 
     /// Run `draw`, which draws `art`, the art of a symbol, for an instance
-    /// ([`Self::is_in_symbol_art`]).
+    /// ([`Self::is_in_symbol_art`]). An instance in it is charged also when it has the id of the one
+    /// that shows it.
     pub(crate) fn in_symbol_art(&mut self, art: &Arc<Node>, draw: impl FnOnce(&mut Self)) {
+        let stage_instance = self.fx_stage_instance.take();
         self.open_symbols.push(Arc::as_ptr(art) as usize);
         draw(self);
         self.open_symbols.pop();
+        self.fx_stage_instance = stage_instance;
     }
 
     /// [`Self::draw_node`] of `a` (drawn whatever its visibility and bounds), whose `Arc` stays the
@@ -1758,35 +1761,27 @@ impl Renderer {
     /// [`Self::with_widened_strokes`] grows them. `None`, for the whole canvas, when they don't
     /// follow the art of a symbol that `a` shows ([`Self::shows_unmeasured_symbol`]).
     pub(crate) fn offscreen_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        if self.shows_unmeasured_symbol(f.symbols, a) {
+        if self.shows_unmeasured_symbol(f, a) {
             return None;
         }
         let bounds = self.frame_bounds_of(f, a)?;
         Some(self.with_widened_strokes(f.symbols, f.px, a, bounds))
     }
 
-    /// Whether `n` shows, as an instance or in type, a symbol that holds itself or nests too deep
-    /// ([`SymbolBoxes::depth`]). The bounds of `n` don't follow the art of that symbol, which can
-    /// paint outside them.
-    fn shows_unmeasured_symbol(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Whether `n`, drawn in `f`, shows a symbol that holds itself or nests too deep
+    /// ([`SymbolBoxes::depth`]), as an instance or in type ([`crate::node_checks::draws_symbol`]). The
+    /// bounds of `n` don't follow the art of that symbol, which can paint outside them.
+    fn shows_unmeasured_symbol(&mut self, f: &Frame, n: &Node) -> bool {
+        let symbols = f.symbols;
         if symbols.document().symbols.is_empty() || !self.doc_inputs(symbols.document()).has_unmeasured_symbols(symbols) {
             return false;
         }
-        let unmeasured = |name: &str| symbols.symbol(name).is_some() && symbols.depth(name).is_none();
-        let shows = n.try_walk(&mut |n| {
-            let shows = match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } => unmeasured(symbol),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| unmeasured(&g.symbol)),
-                _ => false,
-            };
-            if shows { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
-        });
-        shows.is_break()
+        crate::node_checks::draws_symbol(f.opts, f.doc, n, &|name: &str| symbols.symbol(name).is_some() && symbols.depth(name).is_none())
     }
 
     /// [`Self::offscreen_bounds_of`] of a node reached through the tree walk ([`Self::node_bounds`]).
     fn offscreen_node_bounds(&mut self, f: &Frame, n: &Node) -> Option<Rect> {
-        if self.shows_unmeasured_symbol(f.symbols, n) {
+        if self.shows_unmeasured_symbol(f, n) {
             return None;
         }
         let bounds = self.node_bounds(f.symbols, n)?;
@@ -1964,8 +1959,9 @@ impl Renderer {
             }
             // Each pass draws the element, and so every knockout group in it, again. Elements
             // drawing only plain leaves, type and effects included, cannot multiply the work of
-            // nested groups, and a piece of a mesh-warped image is erased by its outline.
-            let nests = !crate::node_checks::draws_only_leaves(c) && c.knockout_outline().is_none();
+            // nested groups, and neither can a piece of a mesh-warped image that is erased by its
+            // outline.
+            let nests = !crate::node_checks::draws_only_leaves(c) && c.knocked_out_outline().is_none();
             if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }

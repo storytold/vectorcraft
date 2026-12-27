@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim, or outlines lost the type's text wrap options because wrapping text around them would take too much work, joined by \"; \", warningDetails?: with lost options, the same warnings as separate strings}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of the letters of its runs, without its bars, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, without its bars; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim, or outlines lost the type's text wrap options because wrapping text around them would take too much work, joined by \"; \", warningDetails?: with lost options, the same warnings as separate strings}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -622,10 +622,13 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
 const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
+const INCOMPLETE_COMBINED_OUTLINES: &str =
+    "Create Outlines: the letters are too many or too complex for the Pathfinder effect; text was left editable. Hide or remove the effect first.";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    const REFUSALS: [&str; 5] =
+        [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS, INCOMPLETE_COMBINED_OUTLINES];
     matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
@@ -1035,10 +1038,10 @@ fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut sup
 }
 
 /// Replace clipping type `n`, which its own geometry effects do not reshape, by its run paths,
-/// letters, bars and separate stroke contours together, when geometry effects of a group around it
-/// or of the clipping group or layer reshape them. `preserved` holds those paths when they were
-/// taken before the type's paint was separated. Visible type whose paint became art (in `pieces`)
-/// clips by its letters alone. The group keeps the type's name, transparency, opacity mask and
+/// letters and separate stroke contours together, when geometry effects of a group around it or of
+/// the clipping group or layer reshape them. `preserved` holds those paths when they were taken
+/// before the type's paint was separated. Visible type whose paint became art (in `pieces`) clips
+/// by its letters alone. The group keeps the type's name, transparency, opacity mask and
 /// effects. The id of the group, or `None` when the type stays for the caller to outline.
 fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, preserved: Option<Node>) -> Result<Option<NodeId>> {
     let runs = preserved.or_else(|| {
@@ -1058,13 +1061,13 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
     Ok(Some(gid))
 }
 
-/// Replace clipping type `n`, which its own geometry effects reshape, by the paths of its runs,
-/// letters and bars together and painting nothing, the shapes those effects reshape on the canvas.
+/// Replace clipping type `n`, which its own geometry effects reshape, by the paths of its runs'
+/// letters, without its bars and painting nothing, the shapes those effects reshape on the canvas.
 /// The group takes `seed`, the id of the type its paint was separated from, which seeds random
 /// effects, when no other object has it, and otherwise `n`'s id. It keeps the type's name,
-/// visibility, lock, transparency, opacity mask and effects, live. Type without letters or bars
-/// becomes an empty path with them. The type's strokes stay as hidden strokes when an Outline Stroke
-/// effect takes their settings ([`Node::only_fills`]). The id of the replacement.
+/// visibility, lock, transparency, opacity mask and effects, live. Type without letters becomes an
+/// empty path with them. The type's strokes stay as hidden strokes when an Outline Stroke effect
+/// takes their settings ([`Node::only_fills`]). The id of the replacement.
 fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> Result<NodeId> {
     let runs = vectorcraft_render::effects::clipping_text_runs(&n.only_fills()).filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
     let mut g = match runs {
@@ -1092,6 +1095,38 @@ fn clear_fills(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         clear_fills(Arc::make_mut(c));
     }
+}
+
+/// [`outline_children`], or for type whose letters a Pathfinder effect combines
+/// ([`Node::combines_letters`]) the shapes that effect leaves, as the canvas draws them. Returns an
+/// error when the effect is past its limits.
+fn outline_shapes(
+    d: &mut Document,
+    n: &Node,
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    letters: bool,
+    clipping: bool,
+) -> Result<Vec<Arc<Node>>> {
+    use vectorcraft_render::effects;
+
+    let combined = if !clipping && n.combines_letters() {
+        let whole = effects::try_whole_effects(|| effects::outline_text_with_instances(d, n));
+        whole.map_err(|_| EngineError::Other(INCOMPLETE_COMBINED_OUTLINES.into()))?
+    } else {
+        None
+    };
+    let Some(mut g) = combined else { return Ok(outline_children(d, n, t, lay, letters, clipping)) };
+    // The frame of type on a perspective plane is not among its outlines.
+    if n.extras().perspective.is_some()
+        && let Some(frame) = n.type_path_shape()
+        && let Some(children) = g.children_mut()
+    {
+        children.insert(0, Arc::new(frame));
+    }
+    effects::fresh_ids(d, &mut g, &mut HashSet::from([n.id]));
+    d.adopt_pixels(&mut g);
+    Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
 }
 
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
@@ -1311,8 +1346,8 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             }
             // Read while the type is still in the document.
             let _marks = super::intertwine::marks_around(d, tid);
-            let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
-            let children = if on_plane { complete_plane_strokes(children)? } else { children() };
+            let mut children = || outline_shapes(d, &n, t, &lay, clipping && !reshaped, clipping);
+            let children = if on_plane { complete_plane_strokes(children)?? } else { children()? };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             let faces = on_plane && super::flatten::shows_faces(d, &n);
             d.remove(tid)?;

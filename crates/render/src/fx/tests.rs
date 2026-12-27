@@ -1871,6 +1871,27 @@ fn stroke_row_filters_build_only_the_outlines_their_effects_need() {
     assert_eq!(actual, expected);
 }
 
+/// The copies of a stroke's clipped image are cut to one outline of the stroke, made once.
+#[test]
+fn the_copies_of_a_strokes_clipped_image_share_its_outline() {
+    let outlines = |copies: u32| {
+        let mut doc = doc_with(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK, vec![]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let appearance = &mut doc.node_mut(id).unwrap().appearance;
+        *appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 7.0).into();
+        let raster = json!({"useDocumentResolution": true, "background": "transparent", "clippingMask": true});
+        for (id, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 8, "copies": copies}))] {
+            appearance.stroke_mut().unwrap().effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::pixels::stroke_row_outlines();
+        renderer.render(&doc, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+        super::pixels::stroke_row_outlines() - before
+    };
+    assert_eq!([1, 5].map(outlines), [1, 1]);
+}
+
 #[test]
 fn an_outer_glow_blurs_a_solid_silhouette_of_faint_art() {
     // GUARDS: the glow's strength comes from where the art is, not how opaque it is (a glow round a glow relies on it).
@@ -3615,6 +3636,7 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3669,6 +3691,7 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: Some(0),
             reach: rect,
             object: rect,
@@ -3731,6 +3754,7 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3773,6 +3797,7 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3829,6 +3854,7 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
         let content = Content {
             node: &art,
             owner: None,
+            instance: None,
             cache: Some(0),
             reach: rect,
             object: rect,
@@ -3875,6 +3901,7 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3921,6 +3948,7 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -4037,6 +4065,7 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -4258,6 +4287,7 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -4403,7 +4433,7 @@ fn a_rasterize_image_retries_bands_when_the_symbol_allowance_is_available() {
     assert!(retried.pixels == fresh.pixels, "the retried bands match a fresh renderer");
 }
 
-fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
+pub(super) fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
     use crate::{Frame, ink::Ink};
     use vectorcraft_effects::Rasterize;
 
@@ -4500,6 +4530,7 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,

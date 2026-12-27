@@ -55,7 +55,7 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
+pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
@@ -91,10 +91,6 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
-
-/// A layer whose evaluated art was measured ([`Renderer::pass_pieces`]), the bounds of the painted
-/// objects in that art, and the brush art the measure made.
-type PassPieces = (Arc<Node>, Arc<[Rect]>, fx::LiveBrushes);
 
 /// What pixels made from a document read from it ([`Renderer::doc_inputs`]), with the frame and the
 /// address of the document they were found for.
@@ -149,9 +145,14 @@ type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
-/// A container, its [`Node::blends_through_in`], the frame that last asked
-/// ([`Renderer::sweep_blends`]) and, for one that shows symbols, what the answer was found from.
-type KeptBlend = (Arc<Node>, bool, u64, Option<Arc<fx::DocInputs>>);
+/// An object, its [`Node::blends_through_in`], the frame that last asked
+/// ([`Renderer::sweep_blends`]) and, for one that shows art by name, what the answer was found from:
+/// the document's symbols and images, its brushes ([`Document::unknown`]), the files read
+/// ([`vectorcraft_doc::placed_document::reads_revision`]) and the overprints that count
+/// ([`vectorcraft_doc::SymbolBoxes::darkened_overprints`]).
+type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, (bool, bool));
+type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -330,8 +331,13 @@ pub struct Renderer {
     /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
     /// all of them.
     fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
-    /// The symbol instance already charged to the frame while its Rasterize stage is drawn.
+    /// The symbol instance already charged to the frame, while its Rasterize stage or the group its
+    /// image is placed in is drawn. `None` inside its symbol's art.
     fx_stage_instance: Option<NodeId>,
+    /// How many objects whose shadows, glows and own draw charge the symbols in them once are being
+    /// drawn, one in another or in the art of a symbol that another one shows: at most
+    /// `MAX_REPEAT_LEVELS`.
+    repeat_levels: usize,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,
@@ -416,10 +422,10 @@ pub struct Renderer {
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends. Each is kept with the brush art its measure made.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>, fx::LiveBrushes)>,
-    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends. Each is
-    /// kept with the brush art its measure made.
-    pub(crate) pass_pieces: PtrMap<usize, PassPieces>,
+    /// The painted boxes in a layer's evaluated Pathfinder and geometry art, grouped by piece.
+    /// The cache holds the source layer and its pieces for a pass over artboards until the frame ends.
+    /// Each is kept with the brush art its measure made.
+    pub(crate) pass_pieces: PtrMap<usize, frame::PiecesEntry>,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
     /// pass, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
@@ -506,6 +512,14 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
+    /// Objects of symbol art that shadows and glows draw again in this frame without charging
+    /// `symbol_nodes`, up to [`vectorcraft_doc::MAX_SYMBOL_NODES`]. A draw that starts below the limit
+    /// can pass it by the symbols it holds. Nested draws can each do so ([`Self::repeat_levels`]).
+    repeat_symbol_nodes: u64,
+    /// What the raster effects of the object being drawn charged the frame for the symbols in it.
+    repeat_charge: fx::RepeatCharge,
+    /// The content of raster effects is drawn to cast a shadow or glow around it, not as itself.
+    fx_casting: bool,
     /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
     /// shared draws included.
     band_pixels: fx::BandPixels,

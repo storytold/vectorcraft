@@ -490,6 +490,10 @@ const TINY_MASKS: &str = "SVG Tiny 1.2 has no masks: opacity masks are left out 
 /// What a knockout group too large to mask is written as.
 const KNOCKOUT_SIZE: &str = "knockout groups with too many overlapping elements to mask are written as plain groups";
 
+/// What a knockout clip group is written as when it is too large to mask with the fill of its
+/// clipping path.
+const KNOCKOUT_FILL: &str = "the fill of a clipping path shows through a knockout group with too many overlapping elements to mask";
+
 /// The most knockout shapes the masks of one knockout group's elements use between them: each
 /// mask uses the shapes of the elements above its own element that overlap it.
 const MAX_KNOCKOUT_MASK_SHAPES: usize = 1 << 16;
@@ -538,11 +542,25 @@ pub(super) struct BlendsInside {
 /// No blend modes.
 const NO_BLENDS: BlendsInside = BlendsInside { any: false, written: false, sole: None, knockout: false, masked: false };
 
-/// The art of a symbol as an instance shows it, as far as its blend modes go. An instance's stain, its
-/// stroke scale and the color of a sampled paint change none, so they are left out.
+/// What a [`ShownArt`] is the art of.
+#[derive(PartialEq, Eq, Hash)]
+enum ArtOf {
+    /// The symbol of that name.
+    Symbol,
+    /// The file placed under that name as its key ([`vectorcraft_doc::PlacedDocument::key`]).
+    File,
+    /// The brush of that name, of the file placed under the key when there is one
+    /// ([`StrokeLayer::brush_placement`]), and the numbers of the tiles being checked.
+    Brush(Option<Arc<str>>, Vec<usize>),
+}
+
+/// The art of a symbol as an instance shows it, as far as its blend modes go, or that of a placed file or
+/// a brush. An instance's stain, its stroke scale and the color of a sampled paint change none, so they
+/// are left out.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct ShownArt {
-    symbol: String,
+    of: ArtOf,
+    name: String,
     overrides: Vec<BlendOverride>,
     /// Whether the sampled paint of the instance paints, if it has one. That paint replaces those in the
     /// art and the sampled paints of the instances in it: with None, the art paints nothing.
@@ -554,10 +572,16 @@ impl ShownArt {
     fn new(name: &str, inst: Option<&Node>) -> Self {
         let extras = inst.map(Node::extras);
         ShownArt {
-            symbol: name.to_string(),
+            of: ArtOf::Symbol,
+            name: name.to_string(),
             overrides: extras.iter().flat_map(|e| &e.symbol_overrides).map(BlendOverride::of).collect(),
             sampled_paints: extras.and_then(|e| e.repeater_color.as_deref()).map(|p| !p.is_none()),
         }
+    }
+
+    /// The art of a placed file or a brush, `of`, with that name.
+    fn of(of: ArtOf, name: &str) -> Self {
+        ShownArt { of, name: name.to_string(), overrides: vec![], sampled_paints: None }
     }
 }
 
@@ -708,6 +732,21 @@ fn shows_symbols(n: &Node) -> bool {
     }
 }
 
+/// Whether `n` shows art that [`Writer::search_symbol_art`] searches: that of a symbol, a placed file or
+/// a brush.
+fn shows_searched_art(n: &Node) -> bool {
+    shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_)) || node_appearances(n).flat_map(open_brushed_strokes).next().is_some()
+}
+
+/// The strokes of `look` that draw brush art straight onto the art below. One that is translucent or
+/// has a blend mode draws its brush art in an isolated group.
+fn open_brushed_strokes(look: &vectorcraft_doc::Appearance) -> impl Iterator<Item = &StrokeLayer> {
+    look.items.iter().filter_map(|i| match i {
+        AppearanceItem::Stroke(s) if item_paints(i) && s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
+        _ => None,
+    })
+}
+
 /// An object to write in a group that SVG isolates, such as a `<g mask>` ([`Writer::lifted`]).
 struct Lifted {
     node: Node,
@@ -778,23 +817,46 @@ fn member_over_nothing(n: &Node, isolated: bool) -> bool {
     (isolated || n.isolate) && sole_member(n).is_some()
 }
 
-/// Takes the blend mode [`BlendsInside::sole`] out of `n`.
-fn take_sole_blend(n: &mut Node) {
+/// Takes the blend mode [`BlendsInside::sole`] out of `n`. Returns whether a stroke with a brush had it:
+/// its brush art is isolated in that stroke's own group, and does not blend with the art below `n`.
+fn take_sole_blend(n: &mut Node) -> bool {
     if let Some(i) = sole_member(n) {
-        let Some(c) = n.children_mut().and_then(|children| children.get_mut(i)) else { return };
+        let Some(c) = n.children_mut().and_then(|children| children.get_mut(i)) else { return false };
         let c = Arc::make_mut(c);
         if c.blend == BlendMode::Normal {
             return take_sole_blend(c);
         }
         c.blend = BlendMode::Normal;
-        return;
+        return false;
     }
+    let mut brushed = false;
     for i in n.appearance.items.iter_mut().filter(|i| item_paints(i)) {
         match i {
             AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
-            AppearanceItem::Stroke(s) => s.blend = BlendMode::Normal,
+            AppearanceItem::Stroke(s) => {
+                s.blend = BlendMode::Normal;
+                brushed |= s.brush.is_some();
+            }
         }
     }
+    brushed
+}
+
+/// `n` without the brush of the stroke that [`take_sole_blend`] took the blend mode of.
+fn without_sole_brush(n: &Node) -> Node {
+    let mut n = n.clone();
+    if let Some(i) = sole_member(&n) {
+        if let Some(c) = n.children_mut().and_then(|children| children.get_mut(i)) {
+            *c = Arc::new(without_sole_brush(c));
+        }
+        return n;
+    }
+    for i in n.appearance.items.iter_mut() {
+        if let AppearanceItem::Stroke(s) = i {
+            s.brush = None;
+        }
+    }
+    n
 }
 
 /// The steps of the table that maps a knockout shape's alpha to what its mask hides
@@ -823,6 +885,14 @@ struct BlendingKnockout {
     /// How each element that blends is written when SVG isolates it: in its own mask's group, or with
     /// the blend mode on the element itself when it is in none.
     lifted: Vec<Option<Lifted>>,
+}
+
+/// The fill of a clipping path that is written as the lowest element of the knockout group in the
+/// clip ([`Writer::knocks_out_fill`]).
+struct ClipFill<'a> {
+    node: &'a Node,
+    /// The opacity masks that it shares with the other parts of the clipping path.
+    shared: &'a mut SharedMasks,
 }
 
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -1409,14 +1479,15 @@ impl Writer<'_> {
     fn lifted(&self, n: &Node) -> Lifted {
         let mut node = n.clone();
         let mut blend = std::mem::replace(&mut node.blend, BlendMode::Normal);
+        let mut brushed = false;
         if blend == BlendMode::Normal
             && !n.isolate
             && let Some(sole) = self.blends_in(n).sole
         {
-            take_sole_blend(&mut node);
+            brushed = take_sole_blend(&mut node);
             blend = sole;
         }
-        let inside = self.blends_in(&node);
+        let inside = if brushed { self.blends_in(&without_sole_brush(&node)) } else { self.blends_in(&node) };
         let (lost, mixes) = (!n.isolate && inside.any, !n.isolate && inside.written);
         Lifted { node, blend, lost, mixes }
     }
@@ -1439,13 +1510,23 @@ impl Writer<'_> {
         }
         let children = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }));
         let Some(children) = children else {
-            // Its own paint, that of a type path and the symbol art it shows.
+            // Its own paint, that of a type path and the art it shows by name.
             let own = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
             let shown = self.blends_shown(n);
-            let sole = if own { self.sole_blend(n) } else { None };
+            let sole = if own && !shown.written { self.sole_blend(n) } else { None };
             return BlendsInside { any: own || shown.any, written: own || shown.written, sole, ..shown };
         };
-        let (clips, live) = (n.clips(), !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+        let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let changed = self.changed_paths.get() || live || !n.appearance.effects.is_empty() || n.extras().shaper.is_some();
+        let previous = self.changed_paths.replace(changed);
+        let found = self.blends_in_members(n, children, live);
+        self.changed_paths.set(previous);
+        found
+    }
+
+    /// The blend modes in the members of a container, with the brush tile rule for those members.
+    fn blends_in_members(&self, n: &Node, children: &[Arc<Node>], live: bool) -> BlendsInside {
+        let clips = n.clips();
         // The guides in it are not written. A clipping path can be one, and stays the first member.
         let in_file: Vec<Arc<Node>> =
             children.iter().enumerate().filter(|(i, c)| !c.is_guide() || (clips && *i == 0)).map(|(_, c)| c.clone()).collect();
@@ -1476,7 +1557,7 @@ impl Writer<'_> {
         found.sole = self.sole_blend(n);
         for c in members.iter().filter(|c| c.visible && !c.isolate) {
             let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-            if masked || c.is_container() || shows_symbols(c) {
+            if masked || c.is_container() || shows_searched_art(c) {
                 let (inner, blends) = (self.blends_of(c), blends(c));
                 found.knockout |= inner.knockout || (blends && written_as_knockout(c, false));
                 found.masked |= inner.masked || (blends && masked);
@@ -1485,26 +1566,35 @@ impl Writer<'_> {
         found
     }
 
-    /// The blend modes in the symbol art that `n` shows, as an instance or in the inline graphics of
-    /// its type, that reach the art below `n` ([`vectorcraft_doc::SymbolBoxes::shown_art_blends`]).
+    /// The blend modes in the art that `n` shows by name, as an instance, in the inline graphics of its
+    /// type, as a placed document or with the brushes of its strokes, that reach the art below `n`
+    /// ([`vectorcraft_doc::SymbolBoxes::shown_art_blends`]).
     fn blends_shown(&self, n: &Node) -> BlendsInside {
         let mut found = NO_BLENDS;
-        if !shows_symbols(n) || !self.symbol_lookup.shown_art_blends(n) {
-            return found;
-        }
-        // The overrides of an instance can take the symbol's blend modes away: the art as written says.
         let mut add = |inner: BlendsInside| {
             found.any |= inner.any;
             found.written |= inner.written;
             found.knockout |= inner.knockout;
             found.masked |= inner.masked;
         };
+        for (index, look) in node_appearances(n).enumerate() {
+            let mut strokes = open_brushed_strokes(look).peekable();
+            let path = if index > 0 && n.appearance.effects.is_empty() && strokes.peek().is_some() { n.type_path_shape() } else { None };
+            let owner = path.as_ref().unwrap_or(n);
+            strokes.for_each(|s| add(self.brush_blends(owner, s)));
+        }
+        let by_kind = shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_));
+        if !by_kind || !self.symbol_lookup.shown_art_blends(n) {
+            return found;
+        }
+        // The overrides of an instance can take the symbol's blend modes away: the art as written says.
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => add(self.symbol_blends(symbol, Some(n))),
             NodeKind::Text(t) => {
                 let drawn = self.drawn_inline_runs(n.id, t).into_iter().filter_map(|run| t.runs.get(run)?.inline.as_ref());
                 drawn.for_each(|g| add(self.symbol_blends(&g.symbol, None)));
             }
+            NodeKind::PlacedDocument(p) => add(self.file_blends(p)),
             _ => {}
         }
         found
@@ -1528,30 +1618,93 @@ impl Writer<'_> {
         runs
     }
 
+    /// The blend modes in the art of the file placed as `p`, which blends, that reach the art below it
+    /// ([`Self::art_blends`]). When this document does not hold that art, some do, and what is around
+    /// them is not known.
+    fn file_blends(&self, p: &vectorcraft_doc::PlacedDocument) -> BlendsInside {
+        if !self.doc.prepared_placement(&p.key) {
+            return BlendsInside { any: true, written: true, ..NO_BLENDS };
+        }
+        // Another placement of the same file can have a size: the answer for this one is not kept.
+        if p.width <= 0.0 || p.height <= 0.0 {
+            return NO_BLENDS;
+        }
+        // A file whose frame has no size draws nothing.
+        let art = || match p.mounted_art(self.doc) {
+            Some((art, ..)) => Arc::new(art),
+            None => Arc::new(Node::group(vectorcraft_doc::NodeId(u64::MAX), vec![])),
+        };
+        self.art_blends(ShownArt::of(ArtOf::File, &p.key), art)
+    }
+
+    /// The blend modes in the art of the brush that stroke `s` of `n` draws with, that of the tiles it
+    /// draws together, that reach the art below the stroke ([`Self::art_blends`]).
+    fn brush_blends(&self, n: &Node, s: &StrokeLayer) -> BlendsInside {
+        let Some(name) = &s.brush else { return NO_BLENDS };
+        let Some(brush) = self.brushes.stroke(self.doc, s) else { return NO_BLENDS };
+        let all = brush.numbered_art();
+        let found = self.brush_tiles_blend(name, s, &all);
+        if !found.written || self.all_brush_tiles_count() || !matches!(&brush.kind, vectorcraft_brush::BrushKind::Pattern(_)) {
+            return found;
+        }
+        let drawn = brush.drawn_art(n, s, || match &n.kind {
+            NodeKind::Compound { children, .. } => {
+                let paths: Vec<_> = visible_compound_paths(children).map(|(_, path)| path).collect();
+                Some(doc_path(&paths))
+            }
+            _ => n.stroke_path(),
+        });
+        if drawn.len() == all.len() { found } else { self.brush_tiles_blend(name, s, &drawn) }
+    }
+
+    /// The blend modes in the specified tiles that reach the art below the stroke.
+    fn brush_tiles_blend(&self, name: &str, s: &StrokeLayer, tiles: &[(usize, &Node)]) -> BlendsInside {
+        if tiles.is_empty() {
+            return NO_BLENDS;
+        }
+        let numbers = tiles.iter().map(|(i, _)| *i).collect();
+        // Each tile is drawn whatever its own visibility, its strokes without their own brushes, and
+        // without the instances whose art draws with a brush.
+        let art = || {
+            let tiles = tiles.iter().filter_map(|(_, tile)| {
+                let mut tile = vectorcraft_brush::drawn_tile(self.doc, tile)?;
+                tile.visible = true;
+                vectorcraft_brush::colorize(&mut tile, vectorcraft_brush::Colorization::None, &Paint::None);
+                Some(Arc::new(tile))
+            });
+            Arc::new(Node::group(vectorcraft_doc::NodeId(u64::MAX), tiles.collect()))
+        };
+        self.art_blends(ShownArt::of(ArtOf::Brush(s.brush_placement.clone(), numbers), name), art)
+    }
+
     /// The blend modes in the art of the symbol named `name`, as instance `inst` shows it or as an inline
-    /// graphic does, that reach the art below. During a search ([`Self::search_symbol_art`]) this is what
-    /// the search has found so far.
+    /// graphic does, that reach the art below ([`Self::art_blends`]).
     fn symbol_blends(&self, name: &str, inst: Option<&Node>) -> BlendsInside {
+        let Some(s) = self.symbol_lookup.symbol(name) else { return NO_BLENDS };
         let shown = ShownArt::new(name, inst);
+        let changed = inst.filter(|_| shown.sampled_paints.is_some() || !shown.overrides.is_empty());
+        self.art_blends(shown, || match changed {
+            Some(inst) => Arc::new(vectorcraft_brush::instance_art(&s.art, inst)),
+            None => vectorcraft_doc::symbol_overrides::root_shown(&s.art),
+        })
+    }
+
+    /// The blend modes in the art that is `shown`, which `art` makes, that reach the art below. During a
+    /// search ([`Self::search_symbol_art`]) this is what the search has found so far.
+    fn art_blends(&self, shown: ShownArt, art: impl FnOnce() -> Arc<Node>) -> BlendsInside {
         if let Some(known) = self.symbol_blends.borrow().get(&shown) {
             return *known;
         }
-        let Some(s) = self.symbol_lookup.symbol(name) else { return NO_BLENDS };
-        let changed = inst.filter(|_| shown.sampled_paints.is_some() || !shown.overrides.is_empty());
-        let art = || match changed {
-            Some(inst) => Arc::new(vectorcraft_brush::instance_art(&s.art, inst)),
-            None => vectorcraft_doc::symbol_overrides::root_shown(&s.art),
-        };
         if let Some(search) = self.blend_search.borrow_mut().as_mut() {
             return search.read(shown, art);
         }
         self.search_symbol_art(shown, art())
     }
 
-    /// Finds the blend modes in symbol art `art`, which is `shown`, that reach the art below an
-    /// instance: those of a group that holds it alone. The art of the symbols it shows, at any depth, is
-    /// searched with it ([`BlendSearch`]). The answer for each is complete, and kept for the rest of the
-    /// export.
+    /// Finds the blend modes in `art`, which is `shown`, that reach the art below an object that shows it:
+    /// those of a group that holds it alone. The art of the symbols, files and brushes it shows, at any
+    /// depth, is searched with it ([`BlendSearch`]). The answer for each is complete, and kept for the
+    /// rest of the export.
     fn search_symbol_art(&self, shown: ShownArt, art: Arc<Node>) -> BlendsInside {
         let mut search = BlendSearch::default();
         let start = search.add(shown, art);
@@ -1574,23 +1727,29 @@ impl Writer<'_> {
         self.blend_search.borrow_mut().as_mut()?.take_next()
     }
 
+    /// Whether blend detection counts every tile of a brush.
+    fn all_brush_tiles_count(&self) -> bool {
+        self.changed_paths.get() || self.blend_search.borrow().is_some()
+    }
+
     /// [`Self::blends_in`] of `a`, kept for a container. What rests on symbol art that a search is not
     /// done with can lack blend modes, so the search keeps that ([`BlendSearch::inside`]).
     fn blends_of(&self, a: &Arc<Node>) -> BlendsInside {
         if !a.is_container() {
             return self.blends_in(a);
         }
-        let key = Arc::as_ptr(a) as usize;
+        let address = Arc::as_ptr(a) as usize;
+        let key = (address, self.all_brush_tiles_count());
         if let Some((_, known)) = self.blends_inside.borrow().get(&key) {
             return *known;
         }
-        if let Some(known) = self.blend_search.borrow_mut().as_mut().and_then(|search| search.read_inside(key)) {
+        if let Some(known) = self.blend_search.borrow_mut().as_mut().and_then(|search| search.read_inside(address)) {
             return known;
         }
         let reads = self.blend_search.borrow().as_ref().map(|search| search.reads);
         let found = self.blends_in(a);
         if let Some(search) = self.blend_search.borrow_mut().as_mut().filter(|search| reads != Some(search.reads)) {
-            search.inside.insert(key, (a.clone(), found));
+            search.inside.insert(address, (a.clone(), found));
         } else {
             self.blends_inside.borrow_mut().insert(key, (a.clone(), found));
         }
@@ -2108,8 +2267,8 @@ impl Writer<'_> {
     }
 
     /// The children of group `n`, as the elements of a knockout group when it is one: as `blending`
-    /// says when they blend with the art below it.
-    fn group_children(&mut self, n: &Node, children: &[std::sync::Arc<Node>], blending: Option<&BlendingKnockout>) {
+    /// says when they blend with the art below it, else over `fill` ([`Self::children_over`]).
+    fn group_children(&mut self, n: &Node, children: &[Arc<Node>], blending: Option<&BlendingKnockout>, fill: Option<ClipFill>) {
         let knockout = n.knocks_out(self.knockout);
         // A filled clipping path paints first in the clipped group, where import would take its
         // fill for one more element.
@@ -2121,10 +2280,33 @@ impl Writer<'_> {
         let through = std::mem::replace(&mut self.knockout_through, blending.is_some());
         match blending {
             Some(plan) => self.blending_children(children, plan),
-            None => self.children(children),
+            None => self.children_over(children, fill),
         }
         self.knockout_through = through;
         (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = enclosing;
+    }
+
+    /// Writes `fill`, the fill of the clipping path of clip group `n`, below the clipped art `rest`.
+    /// One that the art knocks out ([`Self::knocks_out_fill`]) is returned instead, to be written as
+    /// the lowest element of the knockout group. `shared` holds the masks of the clipping path's parts.
+    fn clip_fill<'a>(&mut self, n: &Node, fill: Option<&'a Node>, rest: &[Arc<Node>], shared: &'a mut SharedMasks) -> Option<ClipFill<'a>> {
+        let node = fill?;
+        if self.knocks_out_fill(n, node, rest) {
+            return Some(ClipFill { node, shared });
+        }
+        self.clip_part(node, shared);
+        None
+    }
+
+    /// Whether members `rest` of clip group `n` knock out more of `fill`, the fill of its clipping
+    /// path, than they cover: one is drawn at less than the opacity of its knockout shape, or it can
+    /// blend with what is below it.
+    fn knocks_out_fill(&self, n: &Node, fill: &Node, rest: &[Arc<Node>]) -> bool {
+        if !fill.visible || !n.knocks_out(self.knockout) || self.tiny() {
+            return false;
+        }
+        let elements: Vec<&Node> = Node::knockout_elements(rest).into_iter().map(|c| &**c).collect();
+        self.knockout_opacities(&elements).iter().any(Option::is_some) || self.holds_blend(&elements)
     }
 
     /// How the `children` of group `n` are written when it is a knockout group that isn't isolated
@@ -2151,7 +2333,8 @@ impl Writer<'_> {
         let inside = |c: &Arc<Node>| !c.isolate && (self.blends_of(c).written || self.holds_blend(&[c]));
         let blends: Vec<bool> = elements.iter().map(|c| !c.is_guide() && (c.blend != BlendMode::Normal || inside(c))).collect();
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-        let plan = self.knockout_plan(&all, &blends)?;
+        let opacities = self.knockout_opacities(&all);
+        let plan = self.knockout_plan(&all, &blends, opacities)?;
         let enclosing = std::mem::replace(&mut self.knockout, true);
         let mut lifted: Vec<Option<Lifted>> = Vec::with_capacity(all.len());
         let mut fits = true;
@@ -2185,9 +2368,9 @@ impl Writer<'_> {
         self.knockout_restores &= masked || !self.knockout_unrestored || all.get(1..).is_some_and(|above| self.holds_blend(above));
         self.mark_knockout();
         if masked || plan.lifted.iter().any(Option::is_some) {
-            self.masked_elements(&all, hidden, &plan.plan, &plan.lifted, false);
+            self.masked_elements(&all, hidden, &plan.plan, &plan.lifted, false, None);
         } else {
-            self.plain_elements(&elements, hidden, false);
+            self.plain_elements(&elements, hidden, false, None);
         }
     }
 
@@ -2204,27 +2387,55 @@ impl Writer<'_> {
     /// hold more than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes is written as a plain group, with a
     /// warning. Hidden members that the options keep are written in their place and knock out
     /// nothing.
-    pub(super) fn children(&mut self, children: &[std::sync::Arc<Node>]) {
+    pub(super) fn children(&mut self, children: &[Arc<Node>]) {
+        self.children_over(children, None);
+    }
+
+    /// [`Self::children`] over `fill`, the fill of the clipping path they are in, as the lowest
+    /// element of the knockout group. When the masks that would hide it can't be written, the fill
+    /// shows through the elements, with a warning.
+    fn children_over(&mut self, children: &[Arc<Node>], fill: Option<ClipFill>) {
         if self.knockout && self.tiny() {
             self.warn(TINY_MASKS);
         }
         if !self.knockout || self.tiny() {
+            if let Some(fill) = fill {
+                self.clip_part(fill.node, fill.shared);
+            }
             for c in children {
                 self.node(c);
             }
             return;
         }
         let elements = Node::knockout_elements(children);
-        let hidden = self.kept_hidden(children);
+        let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             self.knockout_restores = false;
+            let over_fill = fill.is_some();
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-            if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
-                return self.warp_pieces(&elements, hidden);
+            let Some(unread) = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, self.opts.images == crate::ImageMode::Link) else {
+                if let Some(fill) = fill {
+                    self.fill_under_pieces(fill, &pieces);
+                }
+                return self.warp_pieces(&elements, hidden, over_fill);
+            };
+            if let Some(fill) = fill {
+                let blends = self.holds_blend(&pieces);
+                let masking_pieces: Vec<&Node> = pieces
+                    .into_iter()
+                    .zip(unread)
+                    .filter_map(|(piece, unread)| (unread || blends && self.blends_with_backdrop(piece)).then_some(piece))
+                    .collect();
+                self.fill_under_pieces(fill, &masking_pieces);
             }
-            return self.plain_elements(&elements, hidden, false);
+            for (i, c) in elements.iter().enumerate() {
+                self.hidden_up_to(&mut hidden, i);
+                self.knockout_element(c, (over_fill || i > 0) && c.knockout_shape);
+            }
+            self.hidden_up_to(&mut hidden, elements.len());
+            return;
         }
-        let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        let all: Vec<&Node> = fill.iter().map(|f| f.node).chain(elements.iter().map(|c| &***c)).collect();
         // Blending in an element doesn't reach the elements below it: one drawn over them without
         // a mask is a group of its own when something in it can blend.
         let blends = all.get(1..).is_some_and(|above| self.holds_blend(above));
@@ -2236,26 +2447,45 @@ impl Writer<'_> {
         let plain = (page_layers || self.knockout_unrestored) && !blends;
         // Drawing an element that paints as its knockout shape over those below knocks out as
         // much as the shape does.
-        if all.iter().skip(1).all(|c| knockout_opacity(c).is_none()) {
+        let opacities = self.knockout_opacities(&all);
+        if opacities.iter().skip(1).all(Option::is_none) {
             self.knockout_restores &= !plain;
             self.mark_knockout();
-            return self.plain_elements(&elements, hidden, blends);
+            return self.plain_elements(&elements, hidden, blends, fill);
         }
-        let Some(plan) = self.knockout_plan(&all, &[]) else {
-            self.warn(KNOCKOUT_SIZE);
+        let Some(plan) = self.knockout_plan(&all, &[], opacities) else {
             self.knockout_restores = false;
-            return self.plain_elements(&elements, hidden, false);
+            // The elements can still fit in masks of their own.
+            if let Some(fill) = fill {
+                self.warn(KNOCKOUT_FILL);
+                self.clip_part(fill.node, fill.shared);
+                return self.children(children);
+            }
+            self.warn(KNOCKOUT_SIZE);
+            return self.plain_elements(&elements, hidden, false, None);
         };
         self.knockout_restores &= !plain || !plan.below.is_empty() || plan.own.iter().any(Option::is_some);
         self.mark_knockout();
-        self.masked_elements(&all, hidden, &plan, &[], blends);
+        self.masked_elements(&all, hidden, &plan, &[], blends, fill);
     }
 
     /// The elements `all` of a knockout group and its `hidden` members, through the masks of `plan`.
     /// `lifted` holds, by element, what is written in its place ([`BlendingKnockout::lifted`]).
     /// `blends`: whether an element over another without a mask can blend and is to be written in an
-    /// isolated group ([`Self::knockout_element`]).
-    fn masked_elements(&mut self, all: &[&Node], mut hidden: VecDeque<(usize, &Node)>, plan: &KnockoutPlan, lifted: &[Option<Lifted>], blends: bool) {
+    /// isolated group ([`Self::knockout_element`]). `fill` is the lowest element when it is the fill
+    /// of a clipping path; the numbers in `hidden` don't count it.
+    fn masked_elements(
+        &mut self,
+        all: &[&Node],
+        mut hidden: VecDeque<(usize, &Node)>,
+        plan: &KnockoutPlan,
+        lifted: &[Option<Lifted>],
+        blends: bool,
+        mut fill: Option<ClipFill>,
+    ) {
+        if fill.is_some() {
+            hidden.iter_mut().for_each(|(below, _)| *below += 1);
+        }
         let lifted = |i: usize| lifted.get(i).and_then(Option::as_ref);
         // Is element `i` in a group of its own that isolates it?
         let wrapped = |i: usize| plan.own[i].is_some() && lifted(i).is_some();
@@ -2271,7 +2501,10 @@ impl Writer<'_> {
             let depth = self.depth + levels(i) + usize::from(own.is_some());
             let c = lifted(i).map_or(*c, |l| &l.node);
             self.wrapped = wrapped(i);
-            let body = self.detached(depth, |w| w.knockout_element(c, i > 0 && own.is_none() && blends));
+            let body = self.detached(depth, |w| match fill.take() {
+                Some(fill) => w.clip_part(fill.node, fill.shared),
+                None => w.knockout_element(c, i > 0 && own.is_none() && blends),
+            });
             written.push((before, body, masks..self.masks.written.len()));
         }
         self.knockout_levels = outer;
@@ -2368,12 +2601,16 @@ impl Writer<'_> {
         }
     }
 
-    /// The `elements` of a knockout group and its `hidden` members, in order and without masks.
-    /// `blends`: whether an element over another can blend ([`Self::knockout_element`]).
-    fn plain_elements(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>, blends: bool) {
+    /// The `elements` of a knockout group and its `hidden` members, in order and without masks,
+    /// over `fill`. `blends`: whether an element over another can blend ([`Self::knockout_element`]).
+    fn plain_elements(&mut self, elements: &[&Arc<Node>], mut hidden: VecDeque<(usize, &Node)>, blends: bool, fill: Option<ClipFill>) {
+        let over_fill = fill.is_some();
+        if let Some(fill) = fill {
+            self.clip_part(fill.node, fill.shared);
+        }
         for (i, c) in elements.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
-            self.knockout_element(c, i > 0 && blends);
+            self.knockout_element(c, (over_fill || i > 0) && blends);
         }
         self.hidden_up_to(&mut hidden, elements.len());
     }
@@ -2393,6 +2630,19 @@ impl Writer<'_> {
         self.line("</g>");
     }
 
+    /// The opacity of each knockout element. Mesh-warped image pieces that can show what is below
+    /// them keep their knockout opacity. Pieces that cover their whole knockout shape need no mask.
+    fn knockout_opacities(&self, elements: &[&Node]) -> Vec<Option<f32>> {
+        let pieces: Vec<&Node> = elements.iter().copied().filter(|c| c.knockout_outline().is_some()).collect();
+        let unread = if pieces.is_empty() {
+            None
+        } else {
+            vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, self.opts.images == crate::ImageMode::Link)
+        };
+        let mut unread = unread.into_iter().flatten();
+        elements.iter().map(|c| if c.knockout_outline().is_some() && unread.next() == Some(false) { None } else { knockout_opacity(c) }).collect()
+    }
+
     /// The masks of the elements of a knockout group. From the top down, the elements that paint
     /// as their knockout shapes are in no masks, and neighbors drawn at one opacity
     /// ([`knockout_opacity`]) form a run: each is masked by those above it in the run, and one
@@ -2410,8 +2660,9 @@ impl Writer<'_> {
     /// `blends` tells which elements blend with the art below the group, or is empty when none is
     /// written so. Such an element hides all the art under it, so its shape must be opaque where it
     /// overlaps lower elements, and it takes no mask around several elements, which would isolate it.
-    /// `None` when the group can't be written that way.
-    fn knockout_plan(&mut self, elements: &[&Node], blends: &[bool]) -> Option<KnockoutPlan> {
+    /// `None` when the group can't be written that way. `opacities` are those of the elements
+    /// ([`Self::knockout_opacities`]).
+    fn knockout_plan(&mut self, elements: &[&Node], blends: &[bool], mut opacities: Vec<Option<f32>>) -> Option<KnockoutPlan> {
         if elements.len() > MAX_MASKED_ELEMENTS {
             return None;
         }
@@ -2421,7 +2672,6 @@ impl Writer<'_> {
             (Some(Some(a)), Some(Some(b))) => a.x0 <= b.x1 + 2.0 && b.x0 <= a.x1 + 2.0 && a.y0 <= b.y1 + 2.0 && b.y0 <= a.y1 + 2.0,
             _ => true,
         };
-        let mut opacities: Vec<Option<f32>> = elements.iter().map(|c| knockout_opacity(c)).collect();
         for (i, o) in opacities.iter_mut().enumerate().filter(|(i, _)| blends.get(*i) == Some(&true)) {
             *o = (0..i).any(|j| overlap(i, j)).then_some(0.0);
         }
@@ -2569,9 +2819,11 @@ impl Writer<'_> {
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
-    /// without its own mask, unless those define its shape. `masks` are the ones `c` itself was
-    /// written with, which the shape uses again ([`MaskLog`]), and `wrapped` whether it was written
-    /// so ([`Writer::wrapped`]). Returns its id.
+    /// without its own mask, or the triangle of a piece of a mesh-warped image
+    /// ([`vectorcraft_effects::knockout_silhouette`]). When opacity and masking define the shape,
+    /// it uses the art as painted. `masks` are the ones `c` itself was written with, which the shape
+    /// uses again ([`MaskLog`]), and `wrapped` whether it was written so ([`Writer::wrapped`]).
+    /// Returns its id.
     fn knockout_shape(&mut self, c: &Node, wrapped: bool, mut masks: VecDeque<std::sync::Arc<WrittenMasks>>) -> String {
         if !c.knockout_shape && c.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
             // The object's own mask comes before those of the art in it and still counts toward the symbol budget.
@@ -2579,7 +2831,8 @@ impl Writer<'_> {
                 self.symbol_nodes = self.symbol_nodes.saturating_add(mask.nodes);
             }
         }
-        let shape = shape_art(c);
+        let silhouette = if c.knockout_shape { None } else { vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK) };
+        let shape = silhouette.unwrap_or_else(|| shape_art(c));
         // `c` may be a knockout group that its own opacity or mask isolates. Its shape, without them,
         // is written as if it had them, so that the art in it uses the same masks.
         let isolated = !c.knockout_shape && (c.opacity < 1.0 || c.extras().mask.as_deref().is_some_and(|m| !m.disabled));
@@ -2649,9 +2902,12 @@ impl Writer<'_> {
     /// (their triangles, [`vectorcraft_effects::knockout_silhouette`], black over white):
     /// only neighbors overlap, so each mask holds a few triangles and no mask nests in another.
     /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
-    /// is left out of its mask. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
+    /// is left out of its mask, and so is one that knocks out by its own alpha
+    /// ([`Node::knocked_out_outline`]). A piece that paints as its knockout shape is isolated from
+    /// the pieces below it, and from the fill when `over_fill` is true, by its mask or by
+    /// [`Self::knockout_element`]. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
     /// place.
-    fn warp_pieces(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
+    fn warp_pieces(&mut self, elements: &[&Arc<Node>], mut hidden: VecDeque<(usize, &Node)>, over_fill: bool) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
         let silhouette = |c: &Node| {
             let b = c.knockout_outline()?.geometric_bounds()?;
@@ -2669,24 +2925,16 @@ impl Writer<'_> {
                 .iter()
                 .enumerate()
                 .skip(i + 1)
+                .filter(|&(j, _)| pieces[j].knocked_out_outline().is_some())
                 .filter_map(|(j, s)| s.as_ref().filter(|(_, b)| overlaps(b) && seams.shows_through(i, j)))
                 .map(|(n, _)| n)
                 .collect();
             if above.is_empty() {
-                self.node(c);
+                self.knockout_element(c, (over_fill || i > 0) && c.knockout_shape);
                 continue;
             }
             let region = self.region_attrs(&[own]);
-            let anonymous = std::mem::replace(&mut self.anonymous, true);
-            let art: Vec<String> = above.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
-            self.anonymous = anonymous;
-            let mid = self.fresh_id("knockout");
-            self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
-            self.def(2, &format!("<rect {region} fill=\"white\"/>"));
-            for a in art {
-                self.defs.push_str(&a);
-            }
-            self.def(1, "</mask>");
+            let mid = self.silhouette_mask(&above, &region);
             self.line(&format!("<g mask=\"url(#{mid})\">"));
             self.depth += 1;
             self.node(c);
@@ -2694,6 +2942,57 @@ impl Writer<'_> {
             self.line("</g>");
         }
         self.hidden_up_to(&mut hidden, elements.len());
+    }
+
+    /// The mask over `region` ([`Self::region_attrs`]) that hides what is under the black
+    /// `silhouettes` of the pieces of a mesh-warped image. Returns its id.
+    fn silhouette_mask(&mut self, silhouettes: &[&Node], region: &str) -> String {
+        let anonymous = std::mem::replace(&mut self.anonymous, true);
+        let art: Vec<String> = silhouettes.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
+        self.anonymous = anonymous;
+        let mid = self.fresh_id("knockout");
+        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
+        self.def(2, &format!("<rect {region} fill=\"white\"/>"));
+        for a in art {
+            self.defs.push_str(&a);
+        }
+        self.def(1, "</mask>");
+        mid
+    }
+
+    /// The fill of a clipping path under the `pieces` of a mesh-warped image that is, or can be,
+    /// partly transparent. They knock out their whole triangles ([`Self::warp_pieces`]). One whose
+    /// opacity defines its knockout shape knocks out as much as it covers. The fill is written
+    /// without a mask, with a warning, when too many silhouettes can reach it.
+    fn fill_under_pieces(&mut self, fill: ClipFill, pieces: &[&Node]) {
+        let reach = self.paint_boxes(&[fill.node])[0].flatten().filter(|b| b.is_finite()).map(|b| b.inflate(2.0, 2.0));
+        let overlaps = |c: &Node| {
+            reach.is_none_or(|a| {
+                c.knockout_outline()
+                    .and_then(|outline| outline.geometric_bounds())
+                    .map(|b| self.xf.transform_rect_bbox(b))
+                    .filter(|b| b.is_finite())
+                    .is_none_or(|b| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1)
+            })
+        };
+        let candidates: Vec<&Node> = pieces.iter().copied().filter(|c| !c.knockout_shape && overlaps(c)).take(MAX_KNOCKOUT_MASK_SHAPES + 1).collect();
+        if candidates.len() > MAX_KNOCKOUT_MASK_SHAPES {
+            self.warn(KNOCKOUT_FILL);
+            return self.clip_part(fill.node, fill.shared);
+        }
+        let silhouettes: Vec<Node> =
+            candidates.into_iter().filter_map(|c| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK)).collect();
+        if silhouettes.is_empty() {
+            return self.clip_part(fill.node, fill.shared);
+        }
+        let region = self.region_attrs(&[fill.node]);
+        let mid = self.silhouette_mask(&silhouettes.iter().collect::<Vec<_>>(), &region);
+        self.line(&format!("<g mask=\"url(#{mid})\">"));
+        self.depth += 1;
+        self.spanning_rect(fill.node, &region);
+        self.clip_part(fill.node, fill.shared);
+        self.depth -= 1;
+        self.line("</g>");
     }
 
     /// An object, inside `<a>` when it links to a URL (Attributes panel).
@@ -2745,7 +3044,7 @@ impl Writer<'_> {
         self.wrapped = member_over_nothing(n, isolated);
         // The elements of a knockout group don't blend with each other.
         self.lowest &= blending.is_some() || sole_member(n).is_some();
-        self.group_children(n, children, blending.as_ref());
+        self.group_children(n, children, blending.as_ref(), None);
         self.wrapped = false;
         self.depth -= 1;
         self.line("</g>");
@@ -2768,7 +3067,9 @@ impl Writer<'_> {
         if has_raster(&n.appearance.effects) {
             return self.filtered(n, isolated);
         }
-        if shows_symbols(n) && svg_isolates(n) {
+        // A group gives its warnings as it is written, and so does a placed document, as a group.
+        let is_leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
+        if is_leaf && shows_searched_art(n) && svg_isolates(n) {
             self.warn_lost_blends(n, isolated);
         }
         // Brush art and inline graphics can be over the object's other paint.
@@ -2831,12 +3132,10 @@ impl Writer<'_> {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
                 }
                 self.depth += 1;
-                if let Some(fill) = &fill {
-                    self.clip_part(fill, &mut shared);
-                }
+                let element = self.clip_fill(n, fill.as_deref(), &rest, &mut shared);
                 let start = self.body.trim_end().len().saturating_sub(1);
                 self.wrapped = member_over_nothing(n, isolated);
-                self.group_children(n, &rest, None);
+                self.group_children(n, &rest, None, element);
                 self.wrapped = false;
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.
                 if let Some(at) = wrapper
@@ -2880,13 +3179,10 @@ impl Writer<'_> {
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
             NodeKind::Compound { children, rule } => {
-                let paths: Vec<&PathData> = children
-                    .iter()
-                    .filter(|c| c.visible)
-                    .filter_map(|c| {
-                        let path = c.path_data().filter(|p| !p.is_empty())?;
-                        stroke::note_baked_lobe_fallback(c);
-                        Some(path)
+                let paths: Vec<&PathData> = visible_compound_paths(children)
+                    .map(|(child, path)| {
+                        stroke::note_baked_lobe_fallback(child);
+                        path
                     })
                     .collect();
                 if paths.is_empty() {
@@ -3187,6 +3483,11 @@ impl Writer<'_> {
     }
 }
 
+/// The visible, nonempty member paths that SVG paints as a compound path.
+fn visible_compound_paths(children: &[Arc<Node>]) -> impl Iterator<Item = (&Node, &PathData)> {
+    children.iter().filter(|child| child.visible).filter_map(|child| Some((child.as_ref(), child.path_data().filter(|p| !p.is_empty())?)))
+}
+
 /// A shape's paths as one path (document space).
 pub(super) fn doc_path(paths: &[&PathData]) -> BezPath {
     let mut bp = BezPath::new();
@@ -3309,14 +3610,15 @@ fn shape_art(n: &Node) -> Node {
 }
 
 /// The opacity that a mask of `n`'s knockout shape allows for: `None` when `n` paints as its shape
-/// does and needs no mask, and 0 for mesh-warped image pieces and enabled opacity masks. Otherwise
-/// it is the object opacity, which fades `n` with its effects ([`Writer::filtered`]).
+/// does and needs no mask, including when its opacity and mask define the shape. Otherwise it is
+/// 0 for mesh-warped image pieces and enabled opacity masks, or the object opacity, which fades
+/// `n` with its effects ([`Writer::filtered`]).
 fn knockout_opacity(n: &Node) -> Option<f32> {
-    if n.knockout_outline().is_some() {
-        return Some(0.0);
-    }
     if n.knockout_shape {
         return None;
+    }
+    if n.knockout_outline().is_some() {
+        return Some(0.0);
     }
     if n.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
         return Some(0.0);
@@ -3543,12 +3845,41 @@ mod path_format_tests {
         Ok(())
     }
 
-    /// The objects that an export of `doc` looks at in its searches of symbol art. What it looks at while it
-    /// writes the art, copied for each instance with overrides, is left out.
+    /// The objects an export of `doc` looks at when searching named art for blend modes.
     fn symbol_blend_visits(doc: &Document) -> usize {
         SYMBOL_BLEND_VISITS.with(|count| count.set(0));
         crate::export(doc, &crate::ExportOptions::default());
         SYMBOL_BLEND_VISITS.with(std::cell::Cell::get)
+    }
+
+    /// Open and closed paths can share the search of a Pattern brush without blend modes.
+    #[test]
+    fn a_pattern_brush_without_blends_is_searched_once_for_different_paths() {
+        use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+
+        let visits = |second_closed| {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0));
+            let side = Node::path(doc.alloc_id(), tile.clone(), Appearance::default_art());
+            let start = Node::path(doc.alloc_id(), tile, Appearance::default_art());
+            let kind = BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() });
+            store(&mut doc, &[Brush { name: "Ink".into(), kind }]);
+            let layer = Some(doc.layers[0].id);
+            for (closed, x) in [(true, 10.0), (second_closed, 50.0)] {
+                let mut path = shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0));
+                path.subpaths[0].closed = closed;
+                let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Ink".into());
+                let stroke = Node::path(doc.alloc_id(), path, look);
+                let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                let stroke = stroke.with_mask(Some(Box::new(OpacityMask::new(mask, false))));
+                doc.insert(layer, usize::MAX, stroke).unwrap();
+            }
+            symbol_blend_visits(&doc)
+        };
+        let closed = visits(true);
+        assert!(closed > 0, "the brush art is searched");
+        assert_eq!(visits(false), closed, "the open path shares the brush search with the closed path");
     }
 
     /// The objects looked at for blend modes in an export of a translucent instance of the last of
@@ -3669,6 +4000,48 @@ mod path_format_tests {
             assert!(one >= 50, "nested {nested}: the members are looked at: {one}");
             assert_eq!(many, one, "nested {nested}: 50 more members take as many visits for 15 instances as for one");
         }
+        Ok(())
+    }
+
+    /// The objects looked at for blend modes in an export of `copies` half-opaque groups, each around the
+    /// same placed file, whose art is a Multiply square.
+    fn placed_file_visits(copies: usize) -> Result<usize, String> {
+        use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+
+        let mut doc = Document::new(100., 100.);
+        let layer = Some(doc.layers[0].id);
+        let page = Rect::new(0., 0., 100., 100.);
+        let mut square = Node::path(doc.alloc_id(), shapes::rectangle(page), Appearance::default_art());
+        square.blend = BlendMode::Multiply;
+        let art = Node::group(doc.alloc_id(), vec![square.into()]);
+        let p = PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: "svg-blend-visits".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.,
+            height: 100.,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", b"svg-blend-visits".to_vec());
+        placed_document::prime(&p, blob.bytes.clone(), (Document::new(100., 100.), art, page));
+        doc.images.insert(p.key.clone(), blob);
+        for _ in 0..copies {
+            let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p.clone())));
+            let mut group = Node::group(doc.alloc_id(), vec![placed.into()]);
+            group.opacity = 0.5;
+            doc.insert(layer, usize::MAX, group).map_err(|error| error.to_string())?;
+        }
+        Ok(symbol_blend_visits(&doc))
+    }
+
+    /// The art of a placed file is searched once, however many objects show it.
+    #[test]
+    fn a_file_placed_many_times_is_searched_for_blend_modes_once() -> Result<(), String> {
+        let (one, many) = (placed_file_visits(1)?, placed_file_visits(12)?);
+        assert!(one > 0, "the file's art is looked at");
+        assert_eq!(many, one, "12 copies take as many visits as one");
         Ok(())
     }
 }

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use vectorcraft_doc::SymbolBoxes;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
-use super::renderer::PlacedOutline;
+use super::renderer::{PlacedOutline, SymbolRepeats};
 use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, Document, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point,
@@ -20,6 +20,9 @@ pub(super) struct Content<'a> {
     pub(super) node: &'a Node,
     /// The `Arc` holding `node`, when known: cached rasters keep it and match it by identity.
     pub(super) owner: Option<&'a Arc<Node>>,
+    /// How the shadows and glows of the object charge the symbols they draw again. `None` when there
+    /// are no shadows or glows to charge.
+    pub(super) instance: Option<SymbolRepeats>,
     /// First shadow-cache slot of these effects (`None`: don't cache).
     pub(super) cache: Option<usize>,
     /// Document-space bounds of the painted content.
@@ -170,6 +173,9 @@ pub(crate) struct StagePlaces {
     /// The outline of the images in the group, and whether a trimmed stroke fell back to keeping its
     /// lobes in it.
     pub(super) outline: OnceCell<(PlacedOutline, bool)>,
+    /// The outline of the stage's plain stroke that its raster effects cut to
+    /// ([`Renderer::stroke_cut`]), with the pixel size of the place it was made for, in document units.
+    pub(super) stroke: RefCell<Option<(f64, Arc<BezPath>)>>,
     /// The places of the kept stages drawn inside these places.
     inside: RefCell<HashMap<StageKey, std::rc::Rc<Self>>>,
 }
@@ -188,6 +194,7 @@ impl StagePlaces {
             art: OnceCell::new(),
             reach: RefCell::default(),
             outline: OnceCell::new(),
+            stroke: RefCell::default(),
             inside: RefCell::default(),
         }
     }
@@ -382,7 +389,7 @@ pub(super) struct Shadow {
     /// rect it was made for, in this frame's device pixels ([`ViewCrop::served`]).
     pub(super) cropped: Option<Rect>,
     /// [`RasterCharge::left_out_at`] of its silhouette.
-    pub(super) left_out_at: Option<(u64, u64)>,
+    pub(super) left_out_at: Option<(u64, u64, u64)>,
 }
 
 impl ShadowEntry {
@@ -581,6 +588,12 @@ impl Reads {
         self.symbols || self.patterns
     }
 
+    /// Can drawing the content charge symbol art to the frame? A placed document can show symbols of
+    /// its own.
+    pub(super) fn can_draw_symbols(self) -> bool {
+        self.symbols || self.holds_placed_documents
+    }
+
     /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,
     /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
     /// the plug-ins as `self` reads them.
@@ -747,9 +760,10 @@ impl DocInputs {
         self.patterns == other.patterns
     }
 
-    /// Whether `self` and `other` were made from the same symbols: their names and art.
-    pub(crate) fn same_symbols(&self, other: &DocInputs) -> bool {
-        self.symbols == other.symbols
+    /// Whether `self` and `other` were made from the same symbols and images: their names and art,
+    /// and their keys, pixels and previews.
+    pub(crate) fn same_symbols_and_images(&self, other: &DocInputs) -> bool {
+        (self.symbols, self.images) == (other.symbols, other.images)
     }
 
     /// Whether a symbol of the document holds itself or nests too deep ([`SymbolBoxes::depth`]), from

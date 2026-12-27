@@ -80,6 +80,15 @@ pub fn takes_pathfinder_options(id: &str) -> bool {
     op_of(id).is_some()
 }
 
+/// The effect list without Trap overlays that no visible Pathfinder operation takes as operands.
+/// Returns `None` when there are no such Trap effects to remove.
+pub(crate) fn without_trailing_traps(effects: &[Effect]) -> Option<Vec<Effect>> {
+    let start = effects.iter().rposition(|e| e.visible && takes_pathfinder_options(&e.id)).map_or(0, |i| i + 1);
+    let (operated, trailing) = effects.split_at(start);
+    let trap = |e: &Effect| e.id == crate::trap::TRAP;
+    trailing.iter().any(trap).then(|| operated.iter().chain(trailing.iter().filter(|e| !trap(e))).cloned().collect())
+}
+
 /// The parameters holding a Pathfinder effect's Pathfinder Options.
 pub const PATHFINDER_OPTION_KEYS: [&str; 3] = ["precision", "removeRedundantPoints", "removeUnpainted"];
 
@@ -99,7 +108,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
+        " (type: live Pathfinder over its letters, underlines and strikethroughs; groups and layers: over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
     };
 }
 
@@ -977,6 +986,8 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
     match &n.kind {
         NodeKind::Path { guide: false, path, .. } => !path.is_empty(),
         NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty())),
+        // The letters before a Pathfinder effect of the type, which can leave nothing of them.
+        NodeKind::Text(t) if (hook.is_some() || outlined) && n.combines_letters() && crate::type_combine::has_letters(t) => true,
         NodeKind::Text(_) => {
             let art = match hook {
                 Some(h) => h(n),
@@ -1053,6 +1064,7 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
             // One that a limit leaves as it is has no operations to find.
             !matches!(art.kind, NodeKind::PlacedDocument(_)) && holds_operation(doc, &art, None, &own)
         }
+        NodeKind::Text(_) => n.combines_letters() && has_visible_geometry(doc, n, hook, nodes, false),
         _ => false,
     }
 }
@@ -1278,10 +1290,16 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     if !fx.is_empty() && n.extras().shaper.is_some() {
         drop_shaper_sources(shown.to_mut());
     }
+    let combines_letters = n.combines_letters();
+    if combines_letters && let Some(effects) = without_trailing_traps(&n.appearance.effects) {
+        shown.to_mut().appearance.effects = effects;
+    }
     let n: &Node = &shown;
     let marked = |m: &Node| hook.unwrap_or(&crate::outline_text)(m).map(|art| marked_art(art, m));
     let outline: OutlineHook = &marked;
     match &n.kind {
+        // The outline supplies the operand even when the effect removes every letter.
+        NodeKind::Text(_) if fx.is_empty() && combines_letters => hook?(n),
         // A path with a live-effect plug-in that paints its pieces: the group of its pieces, each
         // with its own paints, as the renderer draws it.
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } if !fx.is_empty() => {
@@ -2427,6 +2445,13 @@ impl Drop for Mixing {
     }
 }
 
+/// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
+/// past the budget of [`pathfinder_children`].
+pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
+    let _refused = RefusedScope::enter(None);
+    pathfinder_pieces(None, group, None, None).ok()
+}
+
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
 /// budget the shapes its members take part as ([`leaves`]), so that an operation around it does not
 /// work them out again. With `shared`, the symbol art is counted there instead of afresh for each
@@ -2951,11 +2976,12 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
                     None => members(doc, n, paint, out, live),
                 }
             }
-            NodeKind::Text(t) => {
-                let (each, all) = crate::reshape::glyph_outlines(t);
-                let paths = if paint.is_some() && !n.appearance.split_contents().1.iter().any(paints) { each } else { vec![all] };
-                for path in paths.iter().filter(|p| !p.elements().is_empty()) {
-                    out.push((PathData::from_bezpath(path).transformed(t.xf), FillRule::NonZero));
+            NodeKind::Text(_) => {
+                if paint.is_some() && !n.appearance.split_contents().1.iter().any(paints) {
+                    out.extend(crate::type_combine::letter_shapes(doc, n));
+                } else {
+                    let letters = crate::type_combine::letters_outline(doc, n).filter(|path| !path.is_empty());
+                    out.extend(letters.map(|path| (path, FillRule::NonZero)));
                 }
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } => members(doc, n, paint, out, live),
@@ -3578,6 +3604,21 @@ fn keep_closed_subpaths(n: &mut Node) -> bool {
     }
 }
 
+/// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
+/// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
+/// Each copy that a Transform effect makes with the raster effects before it gives its own.
+pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
+    let Some(members) = art.children().filter(|_| has_own_paint(n)) else { return };
+    if let Some(t) = crate::reshape::copied_container_raster_at(n) {
+        let mut before = n.clone();
+        before.appearance.effects.truncate(t);
+        return members.iter().for_each(|copy| each_own_paint_art(&before, copy, f));
+    }
+    // Inside the clip group of clipping type that paints strokes.
+    let members = crate::reshape::painted_clip_inner(art).and_then(Node::children).unwrap_or(members);
+    members.iter().filter(|c| c.id == n.id).enumerate().for_each(|(row, c)| f(row, c));
+}
+
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
 /// as plain art: its Pathfinder effects evaluated, the effects before the Transform effect at `t`
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
@@ -4015,7 +4056,7 @@ pub(crate) fn has_undrawn_mask(n: &Node) -> bool {
         || crate::has_revolve(n)
         || (!is_container(n)
             && !crate::reshape::has_own_effects_art(n)
-            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n)));
+            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n) || n.combines_letters()));
     !keeps && (holds_live(&mask.art) || is_undrawn_shown(&mask.art))
 }
 

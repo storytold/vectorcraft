@@ -8,6 +8,7 @@ use crate::paint;
 use crate::text_geom::{GlyphPlacement, RunItems};
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
+use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 
 impl PlacedEntry {
     /// Whether the placement still has the same source art, font inputs and retained stain.
@@ -20,11 +21,14 @@ impl PlacedEntry {
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
-    /// paint behind the characters.
+    /// paint behind the characters. One with effects that apply through its art, such as Crop Marks,
+    /// draws that art, as any path does ([`Self::draw_object_fx`]).
     pub(super) fn draw_type_path(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
-        if let Some(shape) = n.type_path_shape()
-            && let NodeKind::Path { path, rule, .. } = &shape.kind
-        {
+        let Some(shape) = n.type_path_shape() else { return };
+        if fx::has_object_fx(&shape) {
+            return self.draw_object_fx(ctx, f, &Arc::new(shape), false);
+        }
+        if let NodeKind::Path { path, rule, .. } = &shape.kind {
             self.draw_shape(ctx, f, &shape, &path.to_bezpath(), *rule);
         }
     }
@@ -54,8 +58,9 @@ impl Renderer {
 
     /// Draw the inline graphics of type `t` (laid out in `g`): each symbol's art through the
     /// normal node path, placed by the layout (inside the text's own transparency group, so its
-    /// opacity and blend mode apply). A missing symbol draws nothing.
-    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextGeom) {
+    /// opacity and blend mode apply). The images that the art places count those around the type `n`
+    /// ([`shared_art_in_images`]). A missing symbol draws nothing.
+    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &TextGeom) {
         if g.inlines.is_empty() && !t.runs.iter().any(|r| r.inline.is_some()) {
             return;
         }
@@ -72,7 +77,11 @@ impl Renderer {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
             let placement = f.doc.inline_placement(&art.symbol, t.xf * ig.xf);
-            let (node, kept) = self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None);
+            let (node, kept) = match shared_art_in_images(&sym.art, n) {
+                // The key of kept art does not tell the images around the type apart.
+                Some(counted) => (place(&counted, placement.xf, Some(placement.stroke_scale), None), false),
+                None => self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None),
+            };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
@@ -308,7 +317,7 @@ impl Renderer {
             for art in g.colours.iter() {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
-            self.draw_inlines(ctx, f, t, g);
+            self.draw_inlines(ctx, f, n, t, g);
             return;
         }
         let tb = t.xf.transform_rect_bbox(g.bounds);
@@ -425,7 +434,7 @@ impl Renderer {
             }
         }
         overprint(ctx, false);
-        self.draw_inlines(ctx, f, t, g);
+        self.draw_inlines(ctx, f, n, t, g);
         if let Some(all) = &all {
             self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }

@@ -1458,6 +1458,31 @@ fn on_screen_an_effect_shows_the_saved_preview_of_a_file_that_cannot_be_read() {
     assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "and shows again");
 }
 
+/// On screen, a file whose art can place images, shown in an image that a Transform effect places, is read
+/// again once its read is let go, since its bitmap is made without the image around it. While the read is
+/// kept, the file is drawn exactly and nothing is asked for.
+#[test]
+fn on_screen_a_file_in_a_placed_image_is_read_again_once_it_is_let_go() {
+    let _serial = serial();
+    let key = "images-around-let-go";
+    let d = remade(doc_with(key, b"nested-extent"), |d, placed| {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: placed });
+        let mut n = Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        let effects = [("rasterize", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 1}))];
+        n.appearance.effects = effects.map(|(id, params)| vectorcraft_doc::Effect { id: id.into(), params, visible: true }).to_vec();
+        n
+    });
+    let asked = || {
+        render(&d, true);
+        settle();
+        placed_document::scheduled(key)
+    };
+    assert_eq!([asked(), asked()], [1, 1], "the bitmap, then the file drawn exactly");
+    // An export that reads no files lets go of the read.
+    vectorcraft_doc::placed_document::with_previews(|| drop(d.with_placed_art()));
+    assert_eq!([asked(), asked()], [2, 2], "the file, read again once");
+}
+
 /// A file placed in a file that an effect shows is read in the background as well, also when the
 /// outer file was read when it was placed, and its read tells the screen to draw the outer file.
 #[test]

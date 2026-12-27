@@ -15,6 +15,9 @@ pub use layers::{
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
+/// The Rasterize effect ID.
+pub const RASTERIZE: &str = "rasterize";
+
 /// Source inks of a transient generated paint, retained only for export diagnostics.
 pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
 
@@ -396,6 +399,12 @@ impl Appearance {
     /// Does any effect (the object's or a fill's or stroke's) hold an SVG filter?
     pub fn has_svg_filter(&self) -> bool {
         self.effects.iter().chain(self.items.iter().flat_map(|i| i.effects().iter())).any(|e| e.id == Self::SVG_FILTER)
+    }
+
+    /// Does the object have a visible Crop Marks effect, which draws its marks around the object
+    /// even when no fill or stroke paints?
+    pub fn has_crop_marks(&self) -> bool {
+        self.effects.iter().any(|e| e.visible && e.id == crate::marks::CROP_MARKS)
     }
 
     /// Move the `origin` of every SVG filter effect (where its user space starts in the document)

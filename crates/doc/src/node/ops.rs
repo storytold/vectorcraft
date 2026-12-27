@@ -72,7 +72,8 @@ impl Node {
     /// frame or path in document space, with the type path's own fills and strokes
     /// ([`crate::TextObject::type_path_appearance`]) and this node's id. In the art of a symbol
     /// instance that images are placed of, it counts them as the type does ([`ImageMarks`]). None for
-    /// anything else, for type in perspective, and for a type path without stored paint.
+    /// anything else, for type in perspective, and for a type path without stored paint, visible Crop
+    /// Marks or another effect that draws without paint.
     pub fn type_path_shape(&self) -> Option<Node> {
         let NodeKind::Text(t) = &self.kind else { return None };
         if self.extras().perspective.is_some() {
@@ -93,8 +94,9 @@ impl Node {
 
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
-    /// Pathfinder effect with no 3D faces to combine, which does nothing on type
-    /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
+    /// Pathfinder effect with no 3D faces to combine ([`Self::take_effects_on_pieces`]). The
+    /// characters keep that one, which combines them and not the frame
+    /// ([`Self::combines_letters`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -104,7 +106,8 @@ impl Node {
         text.opacity = 1.0;
         text.blend = BlendMode::Normal;
         text.isolate = false;
-        text.appearance.effects.clear();
+        let combines = self.combines_letters();
+        text.appearance.effects.retain(|e| combines && !e.goes_on_art());
         text.extras_mut().mask = None;
         text.extras_mut().attrs = None;
         let mut group = self.clone();
@@ -172,9 +175,22 @@ impl Node {
         self.extras().object_pieces && three_d(&self.appearance.effects)
     }
 
-    /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
-    /// is no clip group it combines the members. A clip group gives it faces to combine only with a
-    /// visible 3D effect of its own, and any other object when it has 3D faces ([`Node::has_faces`]).
+    /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
+    /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
+    /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
+    pub fn combines_letters(&self) -> bool {
+        matches!(self.kind, NodeKind::Text(_))
+            && self.appearance.effects.iter().any(|e| !e.goes_on_art())
+            && !self.is_clipping_path()
+            && !self.has_faces()
+    }
+
+    /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
+    /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
+    /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
+    /// faces ([`Node::has_faces`]). The letters of type are combined before that group is made
+    /// ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self) -> bool {
         match self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
@@ -188,7 +204,7 @@ impl Node {
     /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
     /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
     /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
-    fn has_faces(&self) -> bool {
+    pub fn has_faces(&self) -> bool {
         let on_object = three_d(&self.appearance.effects);
         match self.kind {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
@@ -1507,6 +1523,13 @@ impl Node {
         }
     }
 
+    /// The outline ([`Self::knockout_outline`]) whose whole area this piece of a mesh-warped image knocks
+    /// out as an element of a knockout group. `None` when its opacity and mask define its knockout shape
+    /// ([`Self::knockout_shape`]): it then knocks out by its own alpha, as other objects do.
+    pub fn knocked_out_outline(&self) -> Option<&Arc<Node>> {
+        self.knockout_outline().filter(|_| !self.knockout_shape)
+    }
+
     /// The image a piece of a mesh-warped image draws ([`Self::knockout_outline`]): the piece itself
     /// when an opacity mask cuts it, else the image its clip group clips, below or above its
     /// clipping path ([`split_clipping_path`]). `None` for other objects.
@@ -1677,15 +1700,16 @@ impl Node {
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
     /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
-    /// a paint), directly or through children that don't isolate their own blending. The art of the
-    /// symbols that instances and inline graphics show is left out: [`Self::blends_through_in`]
-    /// counts it.
+    /// a paint), directly or through children that don't isolate their own blending. The art that
+    /// symbol instances, inline graphics, placed documents and brushed strokes show is left out
+    /// ([`Self::shows_named_art`]): [`Self::blends_through_in`] counts it.
     pub fn blends_through(&self) -> bool {
         self.blends_through_with(&mut |c| c.blends_through())
     }
 
     /// [`Self::blends_through`] in the document of `symbols`, where an instance and an inline graphic
-    /// blend as their symbols' art does ([`SymbolBoxes::shown_art_blends`]).
+    /// blend as their symbols' art does, a placed document as the art of its file and a brushed
+    /// stroke as its brush's art ([`SymbolBoxes::shown_art_blends`]).
     pub fn blends_through_in(&self, symbols: &SymbolBoxes) -> bool {
         self.blends_through_with(&mut |c| c.blends_through_in(symbols)) || symbols.shown_art_blends(self)
     }

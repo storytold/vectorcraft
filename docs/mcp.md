@@ -8658,7 +8658,9 @@ steps of a blend that fades, nest no masks in each other. Where partly transpare
 most eight masks nest; past those, the lowest elements hide too much of the art under their partly transparent parts, and
 the export reports a warning. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that has
 more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
-warning. An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
+warning. In a knockout clip group, the fill of the clipping path is the lowest element in SVG. When the masks have no room
+for it, the fill shows through the elements above it, and the export reports a warning.
+An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
 one that defines the element's knockout shape. With such an element, the limit of 2,048 elements applies even when no
 elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
 a group's masks draw count toward that group's 65,536 objects. In a knockout clip group, PDF writes the fill of the
@@ -13194,6 +13196,7 @@ where the layout puts it. The type's geometry effects and its perspective plane 
 on the canvas and in exports. Warp leaves an inline graphic containing an image with a linked opacity mask
 and its mask unchanged, and Expand Appearance keeps that type editable. The effects take their reference box from the letters and the type's painted frame,
 without the graphics, or from the graphics when the type has neither letters nor a painted frame.
+With visible Crop Marks and no painted fill or stroke on the frame, the effects use the bounds of the group containing the frame and the characters.
 
 ## Flatten Transparency
 
@@ -14168,9 +14171,18 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
-A Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
-its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
-Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
+On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
+run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
+stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
+fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
+type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder the letters stay as they are,
+and `type.createOutlines` returns an error and changes nothing.
+On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
+
+On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
+Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the
+limits of a live Pathfinder, its members take part with their own shapes instead, which count toward the limits of the
+effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
 part with their own shapes, unclipped. A clipping path that is a blend, envelope, mesh, repeat or Intertwine with
 geometry effects, on it or in its contents, takes part as the one region it clips to, with the fills, strokes, opacity
@@ -17651,7 +17663,16 @@ tool then has active becomes the active one.
 the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes and with the
 effects on paths, compound paths and symbol instances. The Pathfinder effect of a layer, and every effect of a clipping
 layer, is measured without the layer's template sublayers, as an export draws it. An object counts for every artboard
-its bounds overlap, also when it reaches past the artboard's edge, and a group or a clipping layer counts whole. An
+its bounds overlap, also when it reaches past the artboard's edge. A group counts whole, and so does a clipping layer
+without a Pathfinder effect. Each piece that a layer's Pathfinder effect makes counts on its own. When the layer also
+has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
+Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
+Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the
+effects listed after them can reach past the boxes. A gap between two pieces, or between a piece and its shadow, has no
+art where no effect reaches it, but where the effects give a piece more than 16 separate boxes, or a layer has very many, neighboring boxes count as one
+with the gap between them. The layer counts whole when it has Crop Marks, Radial Blur, an SVG filter with a filter to
+draw, or Rasterize on white without Create Clipping Mask. When a Transform effect after one of these copies the art, each
+copy counts whole on its own, and a gap between copies has no art. A clipping layer with a Pathfinder effect also counts whole with any other Rasterize or pixel filter. An
 artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.
@@ -17915,7 +17936,8 @@ clips them add no reach past its boundary, or past the shape a distorted boundar
 effects, such as a Drop Shadow, still do. An object that holds
 Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
 envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
-of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
+of their own, and the art of at most 4,096 symbol instances is measured. In an image that Transform effects after a
+Rasterize effect place several times, both count once for all the places. All the passes, with every place, together take at most
 2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated and for each object that one
 makes, and 32 for each symbol instance whose art is measured. Past any of these limits the others are measured without
 the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
@@ -20563,9 +20585,9 @@ raster effects listed before it (for example, Drop Shadow or an SVG filter, Tran
 Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
-frame, without its inline graphics. What a raster effect of the object's fills and strokes paints, such as a Drop
-Shadow, is part of the image and moves with its pixel grid, on the canvas and in PDF export, SVG export and Expand
-Appearance.
+frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
+fills and strokes paints, such as a Drop Shadow, is part of the image and moves with its pixel grid, on the canvas and
+in PDF export, SVG export and Expand Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
@@ -20574,12 +20596,17 @@ they move that image too, with the reference point they have on the object. The 
 one apply first, to the art the image is made of. A fill or stroke without a moved image takes the object's Transform
 effects before its own. Each image can have up to 1,001 places, and the fills and strokes of one object share the
 4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
-outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
+outline of the rest of the art, as one area. One past the limits keeps as many of its later images as fit in what the
+earlier fills and strokes leave. One with none that fits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
-has more than one fill or stroke that its own Transform effect copies. So is a stroke whose own effects include
-Feather, Inner Glow or Rasterize with `clippingMask`, which cut it to the outline of the stroke or of its brush art. A
-fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the moved
-art.
+has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
+`clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
+with that outline.
+After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
+When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
+an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
+effects apply to the moved art. A fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the
+moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 only visible raster effect in the object's own list and the image is within the size limits above.
 The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
@@ -20597,7 +20624,8 @@ eight placed images are nested in the last one. When the images would pass 4,004
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
 As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
 place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
-the instance. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+the instance, those in an inline graphic count with the images around its type, and those in the file of a placed
+document count with the images around the placed document. There too, as many of the later images as fit are placed. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
 does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
 the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
 Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the
@@ -23430,16 +23458,21 @@ becomes a pass-through group, and so do the sublayers and groups in it that hold
 pixel layer with its own blend mode and opacity, and each stretch of art between them is one pixel layer named after the
 layer or group. A layer whose blending meets nothing below it (the bottom layer, an isolated one) stays one pixel layer.
 A layer also stays one pixel layer when PSD layers can't hold the blending in it: a blend mode on a fill or stroke or in
-a symbol's art; one inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside
-an object with a blend mode of its own; or more blending objects, counting the groups that hold them, than are left of
-the 2000 that one file splits out of its layers. An inline graphic that its type doesn't draw, such as one past the end
-of an area type frame, doesn't count (in a symbol, one in type with Shrink Text or Dynamic Text does, because a larger
-instance may draw it). When the layers split this way would pass what a file holds (4 GB of layers, 32767 layer
-records), every layer with blending objects stays one pixel layer; when the whole layers pass it too, the export is an
-error. When that art overlaps the layers below it, `warnings` names the layer: a reader that shows the layers no longer
-blends the art with them, while the merged image is right. The art doesn't blend with the `background` color, so layers
-with blend modes over a `Background` layer are in one group in normal blending, `Artwork`. In `gray`, a reader
-blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
+the art of a symbol, of a placed document or of a brush, in the tiles that an opaque stroke in Normal mode draws; one
+inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside an object with a
+blend mode of its own; or more blending objects, counting the groups that hold them, than are left of the 2000 that one
+file splits out of its layers. A brush tile that the path is too short for counts too, and every tile of the brush counts
+for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
+path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
+symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
+A brush tile at no opacity and an instance in a tile whose symbol draws with a brush don't count, because a stroke draws
+neither. A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
+and brushes, every inline graphic and saved preview counts. When the layers split this
+way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
+pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,
+`warnings` names the layer: a reader that shows the layers no longer blends the art with them, while the merged image is
+right. The art doesn't blend with the `background` color, so layers with blend modes over a `Background` layer are in one
+group in normal blending, `Artwork`. In `gray`, a reader blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
 VectorCraft's own rules, for keeping the look described at
 <https://helpx.adobe.com/illustrator/using/exporting-artwork.html>.
 
@@ -24482,9 +24515,9 @@ ids are of objects of the document only, not of type in the art of symbols, patt
 documents.
 
 PDF, EPS and SVG exports also say once when type that they draw has too much ruby to lay out, so it is drawn without its
-readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths, opacity masks and placed
-documents, also when an effect turns the art into an image. The symbols, patterns and brushes that a placed document
-draws from its own file count too.
+readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths and of the frames and paths
+of type, opacity masks and placed documents, also when an effect turns the art into an image. The symbols, patterns and
+brushes that a placed document draws from its own file count too.
 
 With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
 pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of
@@ -24684,19 +24717,18 @@ and strikethrough bars, its strokes and its frame do not widen the clip. When su
 art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
 group, the fills inside it behind the clipped art, and the strokes over it. The frame is a path, grouped with the type's effects when present.
 `ids` then lists those pieces too. Non-projected clipping type with visible geometry effects of its own becomes
-paths of its runs, letters and bars together, that paint nothing and keep
+paths of the letters of its runs, without its bars, that paint nothing and keep
 the type's id and its effects, live. Type in perspective that is not outlined on its plane becomes one path of the
 region those effects make instead. Type in a group that is the clipping path of a group or layer gives its letters
 alone, or those run paths when it has geometry effects of its own. When geometry effects on a group around unpainted or hidden
 type in a clipping path, or on the clipping group or layer itself, reshape the type, its outlines are one path per run
-of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
+of characters, without its bars, and the effects stay live. The type's separated frame and strokes remain
 outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
 editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full,
 or when the live object makes too many objects, alone or together with the others the command outlines.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
-Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
-hidden.
+Clipping type without letters given a region by geometry effects becomes an empty path, so what it clips stays hidden.
 Clipping type without glyphs becomes an empty clipping path and goes on hiding the art. Outlines retain the type's hidden and locked states.
 Clipping type remains editable if Create Outlines cannot apply all the geometry effects needed for its painted outlines.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.

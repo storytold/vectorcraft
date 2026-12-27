@@ -741,13 +741,25 @@ impl TextObject {
     pub fn type_path_outline(&self) -> Option<PathData> {
         self.area_frame().or_else(|| self.type_path())
     }
-    /// The type path's stored appearance when it has paint or visible object effects.
-    /// None for point type and for a type path without either.
+    /// The type path's stored appearance ([`Self::type_path_paint`]) when one of its fills and strokes
+    /// has paint or the path has a visible object effect that draws without paint: Crop Marks, one that
+    /// makes pixels ([`crate::Effect::paints_without_input`]) or a plug-in, which can paint its own art.
+    /// None for point type, and for any other type path. Under a
+    /// [`MarkedFramesLeftOut`](crate::marks::MarkedFramesLeftOut), a path with visible Crop Marks counts
+    /// only when a fill, a stroke or another effect of it draws.
     pub fn type_path_appearance(&self) -> Option<&crate::Appearance> {
         if matches!(self.kind, TextKind::Point) {
             return None;
         }
-        self.type_path_paint.as_deref().filter(|a| a.items.iter().any(|i| !i.paint().is_none()) || a.effects.iter().any(|e| e.visible))
+        self.type_path_paint.as_deref().filter(|a| {
+            if a.effects.iter().any(|e| e.paints_without_input() || (e.visible && e.id.starts_with("plugin."))) {
+                true
+            } else if a.has_crop_marks() {
+                !crate::marks::MarkedFramesLeftOut::on() || a.has_visible_fill() || a.painted_strokes().any(|s| s.width > 0.0)
+            } else {
+                a.items.iter().any(|i| !i.paint().is_none())
+            }
+        })
     }
     /// How far the type path's strokes paint past it, in document space (0 without any).
     pub fn type_path_outset(&self) -> f64 {
