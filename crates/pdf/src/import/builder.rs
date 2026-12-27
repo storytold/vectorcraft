@@ -91,7 +91,7 @@ const POINTS_A_LOOK: usize = 64;
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
     use skrifa::raw::TableProvider;
-    let Ok(font) = skrifa::FontRef::new(face.file_data()) else {
+    let Ok(font) = skrifa::FontRef::from_index(face.metadata_data(), face.face_index()) else {
         return false;
     };
     font.colr().is_ok()

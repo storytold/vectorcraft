@@ -288,10 +288,15 @@ mod tests {
         }
     }
 
-    /// The faces the web compiles in, and those it serves to the interface as its build lists them.
-    fn web_build_faces() -> (Vec<EmbeddedFace>, Vec<ServedFace>) {
+    /// The stack of a web build: the face it compiles in (packed in a build that packs it, as the web's does), and those
+    /// it serves to the interface as its build lists them.
+    fn web_build(language: &str) -> craft::ui::fonts::Stack {
         let faces = &*vectorcraft_text::CRAFT_FONTS;
-        let compiled_in = faces.iter().filter(|f| f.family == "BIZ UDPGothic" && f.style == "Regular").map(with_bytes).collect();
+        let packed = vectorcraft_text::PACKED_FONTS.iter().find(|f| f.family == "BIZ UDPGothic" && f.style == "Regular");
+        let packed = packed.map(std::slice::from_ref).unwrap_or_default();
+        let in_folder: Vec<EmbeddedFace> =
+            vectorcraft_text::FOLDER_FONTS.iter().filter(|f| f.family == "BIZ UDPGothic" && f.style == "Regular").copied().collect();
+        assert_eq!(in_folder.len() + packed.len(), 1, "the build has the web's face once");
         let served = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).filter_map(|w| {
             let face = faces.iter().find(|f| f.family == w.family && f.style == w.style).map(with_bytes)?;
             Some(ServedFace {
@@ -305,7 +310,8 @@ mod tests {
                 coverage: craft_fonts_build::coverage::of_face(face.bytes, face.index)?.leak(),
             })
         });
-        (compiled_in, served.collect())
+        let served: Vec<ServedFace> = served.collect();
+        web_fonts(&in_folder, packed, &served).ui_language(language).stack()
     }
 
     /// The first served face that each character of `text` without an installed glyph asks for, with
@@ -324,8 +330,7 @@ mod tests {
             eprintln!("skipped: built without craft-fonts, or one without a Chinese or Korean face");
             return;
         }
-        let (compiled_in, served) = web_build_faces();
-        let stack = web_fonts(&compiled_in, &[], &served).ui_language("en").stack();
+        let stack = web_build("en");
         assert!(stack.ui_downloads().is_empty(), "an English interface fetches nothing at once");
         let names: String = Lang::for_picker().into_iter().map(LangExt::name).collect();
         assert!(names.contains("简体中文") && names.contains("한국어"), "{names}");
@@ -346,11 +351,10 @@ mod tests {
             eprintln!("skipped: built without craft-fonts, or one without a Chinese or Korean face");
             return;
         }
-        let (compiled_in, served) = web_build_faces();
         let [names_face] = vectorcraft_text::LANGUAGE_NAME_FACES else { panic!("the build cuts one face for the language names") };
-        let english = web_fonts(&compiled_in, &[], &served).ui_language("en").stack();
+        let english = web_build("en");
         for (code, face) in [("zh-hans", "Noto Sans CJK SC"), ("zh-hant", "Noto Sans CJK SC"), ("ko", "NanumGothic")] {
-            let stack = web_fonts(&compiled_in, &[], &served).ui_language(code).stack();
+            let stack = web_build(code);
             assert!(stack.ui_downloads().iter().any(|f| f.family == face), "{code}: {:?}", stack.ui_downloads());
             for stack in [&stack, &english] {
                 let chain = stack.chain(&FontRef::proportional());

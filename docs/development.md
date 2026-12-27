@@ -211,8 +211,10 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - `build.rs` stores the fonts it compiles into the program deflated: `vectorcraft_text::PACKED_FONTS`
   has the craft-fonts faces and `craft_fonts::BUNDLED_FONTS` the `assets/fonts` ones. Each font's names,
   metrics, axes and character map stay uncompressed, so listing fonts and finding the one that has a
-  character unpack nothing. The program unpacks a font in memory once, when text is first drawn in it
-  or a file embeds it, and keeps it until it quits. In `CRAFT_FONTS` the `bytes` of these faces are
+  character unpack nothing. The program unpacks a font in memory once and keeps it until it quits: for a
+  document, when text is first drawn in the font or a file embeds it; for the interface, at the start
+  for the faces that lead a font family and those of the interface language, and otherwise when the
+  interface first needs one of the font's characters. In `CRAFT_FONTS` the `bytes` of these faces are
   empty; `craft_fonts::with_bytes` unpacks them. The language-name face is stored as it is, and so
   are the files of the font folder.
 - The tests that CI's groups and shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The

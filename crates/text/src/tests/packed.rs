@@ -116,11 +116,16 @@ fn a_damaged_packed_font_draws_nothing_and_does_not_panic() {
     assert!(face.embed(&['a']).is_none());
 }
 
-/// The build stores `assets/fonts` files so that they unpack to the same bytes.
+/// The build stores `assets/fonts` files so that they unpack to the same bytes: Source Sans 3 Regular in every build,
+/// and the others where there is no font folder.
 #[test]
-#[cfg(feature = "bundled-fonts")]
-fn the_build_packs_source_sans_first() {
-    let face = crate::craft_fonts::BUNDLED_FONTS.first().expect("every build compiles in Source Sans 3 Regular");
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32")))]
+fn the_build_packs_the_bundled_fonts() {
+    let packed = crate::craft_fonts::BUNDLED_FONTS;
+    let others = if cfg!(embedded_fonts) { crate::font_folder::list::BUNDLED_FONTS.len() } else { 0 };
+    assert_eq!(packed.len(), 1 + others);
+    assert!(packed.iter().all(|face| face.font.bytes().is_ok_and(|file| skrifa::FontRef::new(file).is_ok())));
+    let face = packed.first().expect("every build compiles in Source Sans 3 Regular");
     assert_eq!((face.family, face.style), ("SourceSans3", "Regular"));
     assert_eq!(face.font.bytes(), Ok(include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").as_slice()));
     assert!(face.font.metadata().len() * 2 < face.font.size(), "the outlines and layout are in the deflated part");

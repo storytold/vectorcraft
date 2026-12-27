@@ -167,6 +167,7 @@ impl FontDb {
         self.faces.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The loaded faces to change, with the built-in ones already among them.
     pub(crate) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
         self.load_bundled();
         self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner)

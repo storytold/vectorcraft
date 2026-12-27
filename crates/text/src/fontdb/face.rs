@@ -237,6 +237,7 @@ impl FontBytes {
 
 /// What shapes text in a face, made from its whole font file.
 pub(crate) struct Shaping {
+    /// The shaper's data, read from the bytes [`FontFace::hb`] gives (`sorted_kern`'s when there is one).
     pub(crate) shaper: harfrust::ShaperData,
     /// [`FontFace::variations`] for the shaper (advances, kerning, feature variations).
     pub(crate) instance: Option<harfrust::ShaperInstance>,
