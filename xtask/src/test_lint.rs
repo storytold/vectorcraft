@@ -333,6 +333,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod inexact_turn;

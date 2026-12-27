@@ -1,0 +1,272 @@
+//! Finds a caption that is drawn as text of its own right before the control that it names, for the rows of
+//! [`shared_method`](super::shared_method).
+//!
+//! `Text::new(caption).show(ui);` is such a caption when the next statement that uses the same `ui` gives the
+//! same caption to a control: `TextField::new(caption, …)`, `Slider::new(…).label(caption)` or a function that
+//! shows one, `number_field(ui, caption, …)`. A colon at the end of one of the two captions makes no difference.
+//!
+//! A caption that is a cell of its own in a `Grid` is none, because the grid lines it up.
+//! The rule goes by the names `Text` and `Grid` and does not follow imports that rename them. It takes every
+//! control in the next statement that uses the `ui` to be on that `ui`.
+//!
+//! It does not find a caption whose `Text` goes into a local before it is shown or whose response does, one that
+//! is the last expression of a closure or a block, or a caption that the two places write in different ways.
+
+use super::flow::{arguments, path_start, receiver};
+use super::thread_spawn::ends_with_word;
+use super::{
+    block_statement_close, enclosing_block, enclosing_open, is_ident, matching, name_at, norm, norm_words, skip_turbofish, skip_ws, split_args,
+    statement_end, words,
+};
+
+/// The captions in the masked code `m` that a `widget` draws right before their control. `src` is the source of
+/// `m`, with the texts of the captions.
+pub(super) fn captions(m: &[u8], src: &[u8], widget: &str) -> Vec<usize> {
+    let is_caption = |at: usize| {
+        let starts_statement = matches!(without_attributes(&m[..path_start(m, at)]).last(), Some(b';' | b'{' | b'}'));
+        starts_statement && names_next_control(m, src, at + widget.len()).unwrap_or(false) && !is_grid_cell(m, at)
+    };
+    words(m, widget.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_caption(at)).collect()
+}
+
+/// Whether the innermost closure around the statement at `at` shows the cells of a `Grid`.
+fn is_grid_cell(m: &[u8], at: usize) -> bool {
+    let mut around = enclosing_open(m, at);
+    while let Some(block) = around.filter(|&open| m[open] == b'{') {
+        around = enclosing_open(m, block);
+        if !m[..block].trim_ascii_end().ends_with(b"|") {
+            continue;
+        }
+        let Some(call) = around.filter(|&open| m[open] == b'(') else { return false };
+        let name = m[..call].trim_ascii_end();
+        let shown = receiver(m, name.len() - name.iter().rev().take_while(|&&c| is_ident(c)).count());
+        return is_grid(m, shown, shown.0);
+    }
+    false
+}
+
+/// Whether the value `m[from..to]` is a `Grid`: `craft::ui::layout_components::Grid::new(&WIDTHS).fill_width()`,
+/// or a local that a `let` before `seen` gives one.
+fn is_grid(m: &[u8], (from, to): (usize, usize), seen: usize) -> bool {
+    let text = norm(&m[from..to]);
+    let head = text.split(['(', '.']).next().unwrap_or_default();
+    if head.is_empty() || head.contains("::") {
+        return head.rsplit("::").nth(1) == Some("Grid");
+    }
+    let bound = |&at: &usize| ["let", "mut"].iter().any(|word| ends_with_word(m[..at].trim_ascii_end(), word));
+    let Some(name) = words(m, head.as_bytes(), 0, seen).into_iter().rev().find(bound) else { return false };
+    let equals = skip_ws(m, name + head.len());
+    // The value of `let grid = grid.fill_width();` is made from the `grid` before it.
+    m.get(equals) == Some(&b'=') && is_grid(m, (equals + 1, statement_end(m, equals)), name)
+}
+
+/// `before`, up to the attributes at its end, such as the `#[cfg(windows)]` of a statement.
+fn without_attributes(before: &[u8]) -> &[u8] {
+    let mut before = before.trim_ascii_end();
+    while before.ends_with(b"]") {
+        let Some(rest) = enclosing_open(before, before.len() - 1).and_then(|open| before[..open].trim_ascii_end().strip_suffix(b"#")) else { break };
+        before = rest.trim_ascii_end();
+    }
+    before
+}
+
+/// Whether the widget whose type name ends at `end` is a caption, and the next statement on its `ui` shows the
+/// control with that caption.
+fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
+    let new = skip_ws(m, end) + "::".len();
+    if !m[..new.min(m.len())].ends_with(b"::") {
+        return None;
+    }
+    let (new, new_end) = name_at(m, new);
+    let &(from, to) = arguments(m, new).first().filter(|_| &m[new..new_end] == b"new")?;
+    let caption = caption_text(&m[from..to], &src[from..to])?;
+    let (ui, end) = shown_on(m, new)?;
+    let code = &m[..matching(m, enclosing_block(m, new)?.0)?];
+    let mut from = end + 1;
+    loop {
+        from = skip_ws(code, from);
+        if from >= code.len() {
+            return Some(false);
+        }
+        let to = block_statement_close(code, from).unwrap_or_else(|| statement_end(code, from));
+        if !words(code, ui.as_bytes(), from, to).is_empty() {
+            return Some((from..to).any(|open| code[open] == b'(' && gives_caption(code, src, open, &ui, &caption)));
+        }
+        from = to + 1;
+    }
+}
+
+/// The name of the `ui` that the widget made by the `new` at `new` is shown on, and the `;` that ends its
+/// statement. `None` when the statement goes on around the widget.
+fn shown_on(m: &[u8], new: usize) -> Option<(String, usize)> {
+    let mut ui = None;
+    let mut next = after_call(m, new)?;
+    loop {
+        match m.get(next)? {
+            b';' => return ui.map(|ui| (ui, next)),
+            b'?' => next = skip_ws(m, next + 1),
+            b'.' => {
+                let (name, end) = name_at(m, next + 1);
+                next = match after_call(m, name) {
+                    Some(after) => {
+                        if &m[name..end] == b"show" {
+                            ui = arguments(m, name).first().and_then(|&(from, to)| place_name(&m[from..to]));
+                        }
+                        after
+                    }
+                    None if end > name => skip_ws(m, end),
+                    None => return None,
+                };
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// What follows the call whose name starts at `name`; `None` when no `(` follows the name.
+fn after_call(m: &[u8], name: usize) -> Option<usize> {
+    let open = skip_turbofish(m, skip_ws(m, name_at(m, name).1));
+    (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten().map(|close| skip_ws(m, close + 1))
+}
+
+/// The local that an argument borrows from: `ui` for `ui`, `&mut *ui` and `&mut ui[0]`. `None` for the result of
+/// a call, such as `ui.ctx()`.
+fn place_name(argument: &[u8]) -> Option<String> {
+    let mut place = argument.trim_ascii();
+    if place.contains(&b'(') {
+        return None;
+    }
+    while let Some(rest) = [&b"&"[..], b"*", b"mut "].iter().find_map(|mark| place.strip_prefix(*mark)) {
+        place = rest.trim_ascii_start();
+    }
+    let (from, to) = name_at(place, 0);
+    (to > from).then(|| String::from_utf8_lossy(&place[from..to]).into_owned())
+}
+
+/// Whether the call with the `(` at `open` gives a control the `caption`: as the first argument of a
+/// constructor, as the argument of `.label(…)`, or after the `ui` of a function.
+fn gives_caption(m: &[u8], src: &[u8], open: usize, ui: &str, caption: &str) -> bool {
+    let head = m[..open].trim_ascii_end();
+    let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
+    if name.is_empty() {
+        return false;
+    }
+    let Some(close) = matching(m, open) else { return false };
+    let args = split_args(m, open + 1, close);
+    let Some((first, rest)) = args.split_first() else { return false };
+    let is_caption = |&(from, to): &(usize, usize)| caption_text(&m[from..to], &src[from..to]).as_deref() == Some(caption);
+    let before = head[..head.len() - name.len()].trim_ascii_end();
+    if before.ends_with(b".") {
+        return name == b"label" && is_caption(first);
+    }
+    if is_type(before.strip_suffix(b"::")) {
+        return name != b"from" && is_caption(first);
+    }
+    place_name(&m[first.0..first.1]).as_deref() == Some(ui) && rest.iter().any(is_caption)
+}
+
+/// Whether the code before a `::` ends with the name of a type that can be a control: `egui::Id` is none.
+fn is_type(owner: Option<&[u8]>) -> bool {
+    let Some(owner) = owner.map(<[u8]>::trim_ascii_end) else { return false };
+    let len = owner.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let name = &owner[owner.len() - len..];
+    name.first().is_some_and(u8::is_ascii_uppercase) && name != b"Id"
+}
+
+/// The caption that an argument holds, without what only borrows, copies or converts it and without the colon
+/// at its end; `None` for an empty one.
+fn caption_text(m: &[u8], src: &[u8]) -> Option<String> {
+    let text = caption_words(m, src);
+    let mut caption = text.as_str();
+    loop {
+        let shorter = caption.trim_start_matches(['&', '*']);
+        let shorter =
+            [".to_owned()", ".to_string()", ".clone()", ".into()", ".as_str()"].iter().fold(shorter, |text, end| text.trim_end_matches(end));
+        let shorter = ["Label::from(", "String::from("].iter().find_map(|from| shorter.strip_prefix(from)?.strip_suffix(')')).unwrap_or(shorter);
+        if shorter == caption {
+            break;
+        }
+        caption = shorter;
+    }
+    (!matches!(caption, "" | "\"\"")).then(|| caption.to_owned())
+}
+
+/// Normalized code with each string's original text, apart from a colon at the end of the string.
+fn caption_words(m: &[u8], src: &[u8]) -> String {
+    let quotes: Vec<_> = m.iter().enumerate().filter_map(|(at, &c)| (c == b'"').then_some(at)).collect();
+    let mut text = String::new();
+    let mut from = 0;
+    for &[open, close] in quotes.as_chunks::<2>().0 {
+        text.push_str(&norm_words(&m[from..=open]));
+        let literal = &src[open + 1..close];
+        text.push_str(&String::from_utf8_lossy(literal.strip_suffix(b":").unwrap_or(literal)));
+        text.push('"');
+        from = close + 1;
+    }
+    text.push_str(&norm_words(&m[from..]));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::File;
+    use super::captions;
+
+    /// The lines of the captions in the function body `body`.
+    fn lines(body: &str) -> Vec<usize> {
+        let src = format!("fn f(ui: &mut Ui) {{\n{body}\n}}\n");
+        let file = File::new("crates/x/src/lib.rs", &src);
+        captions(&file.m, file.src, "Text").into_iter().map(|at| file.lines.of(at) - 1).collect()
+    }
+
+    #[test]
+    fn a_caption_before_its_control_is_found() {
+        for body in [
+            "Text::new(tl!(\"Name:\")).show(ui);\nTextField::new(tl!(\"Name:\"), bind).show(ui);",
+            "Text::new(tl!(\"Name:\")).shade(Shade::Muted).show(ui);\nlet out = Select::new(tl!(\"Name\"), bind, &all).show(ui);",
+            "Text::new(caption.to_owned()).show(ui);\nnumber_field(ui, caption, value, range).1",
+            "craft::ui::Text::new(label.clone()).show(&mut *ui);\nif on { NumberField::length(&label, bind).show(ui); }",
+            "Text::new(label).show(ui);\nlet before = *value;\nif before > 1 { log(before); }\nSlider::new(bind, 0..=1).label(label).show(ui);",
+            "Text::new(Label::from(name.clone())).show(ui).response.id;\nsuper::select_row(ui, name, &all);",
+            "Text::new(names[0]).show(&mut cells[0]);\nTextField::new(names[0], bind).show(&mut cells[1]);",
+        ] {
+            assert_eq!(lines(body), [1], "{body}");
+        }
+        assert_eq!(lines("let on = true;\n#[cfg(windows)]\nText::new(a).show(ui);\n#[cfg(windows)]\nTextField::new(a, bind).show(ui);"), [3]);
+        assert_eq!(lines("show_in(ui, |ui| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});"), [2]);
+    }
+
+    #[test]
+    fn each_caption_of_a_block_is_found() {
+        let body = "Row::new().show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\nText::new(b).show(ui);\nTextField::new(b, bind).show(ui);\n});";
+        assert_eq!(lines(body), [2, 4]);
+        let in_grid = format!("Grid::new(&WIDTHS).show(ui, |ui, _| {{\n{body}\n}});");
+        assert_eq!(lines(&in_grid), [3, 5], "the row in the cell places the captions");
+    }
+
+    #[test]
+    fn other_text_is_not_found() {
+        for body in [
+            "Text::new(tl!(\"Enter a name.\")).show(ui);\nTextField::new(tl!(\"Name\"), bind).show(ui);",
+            "Text::new(title).show(ui);\nui.separator();\nTextField::new(title, bind).show(ui);",
+            "Text::new(title).show(ui);\nlog::info(title);",
+            "Text::new(title).show(ui);\nrows.push(String::from(title), ui);",
+            "Row::new().show(ui, |ui, _| {\nText::new(a).show(ui);\n});\nTextField::new(a, bind).show(ui);",
+            "Row::new().show(ui, |ui, _| Text::new(a).show(ui));\nTextField::new(a, bind).show(ui);",
+            "Text::new(\"\").show(ui);\nTextField::new(\"\", bind).show(ui);",
+            "Grid::new(&WIDTHS).fill_width().show(ui, |ui, _| {\nfor a in names {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n}\n});",
+            "let grid = Grid::new(&WIDTHS);\nlet grid = grid.fill_width();\nlet mut wide = grid;\nwide.show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
+            "let shown = Text::new(path).show(ui);\ncopy_shown(ui, &shown, path);",
+            "Text::new(title).show(ui);\nlet id = egui::Id::new(title).with(ui.id());",
+            "Text::new(message).show(ui);\nannounce(ui.ctx(), message, Politeness::Polite);",
+            "Text::new(tl!(\"A B\")).show(ui);\nTextField::new(tl!(\"AB\"), bind).show(ui);",
+            "Text::new(tl!(\"A / B\")).show(ui);\nTextField::new(tl!(\"A/B\"), bind).show(ui);",
+            "RichText::new(a).show(ui);\nTextField::new(a, bind).show(ui);",
+            "Text::plain(a).show(ui);\nTextField::new(a, bind).show(ui);",
+            "Field::new(a).show(ui, |ui, _| TextField::new(a, bind).show(ui));",
+            "// Text::new(a).show(ui);\nTextField::new(a, bind).show(ui);",
+        ] {
+            assert_eq!(lines(body), [0; 0], "{body}");
+        }
+    }
+}

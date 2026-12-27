@@ -304,7 +304,7 @@ fn impl_type(m: &[u8], start: usize, open: usize) -> String {
 }
 
 /// The type of the `impl` around `pos`, which `Self` stands for.
-fn type_around(m: &[u8], pos: usize) -> Option<String> {
+pub(super) fn type_around(m: &[u8], pos: usize) -> Option<String> {
     let mut at = pos;
     while let Some((open, start)) = enclosing_block(m, at) {
         if let Some((keyword, _)) = associated_item_header(&m[start..open]) {
