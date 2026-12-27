@@ -1741,15 +1741,21 @@ fn load_through(
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
-                    // name every page read it as the whole file).
+                    // name every page read it as the whole file). The notice's page still has the
+                    // document's bleed and CMYK profile.
                     Err(e) if is_placeholder(&e) => {
                         vectorcraft_doc::cancel::check()?;
                         opened
                             .as_ref()
                             .ok()
-                            .and_then(|o| from_editing_data_alone(o, opts, layers.as_ref()))
-                            .unwrap_or(Err(e))
-                            .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
+                            .and_then(|o| Some((o, from_editing_data_alone(o, opts, layers.as_ref())?)))
+                            .map_or(Err(e), |(o, read)| {
+                                let (mut doc, mut warnings) = read?;
+                                let bleed = if opts.explicit_crop_box { [0.0; 4] } else { o.trim_pages().bleed };
+                                with_page_setup(&mut doc, &mut warnings, o, bleed);
+                                vectorcraft_doc::cancel::check()?;
+                                Ok(outlined_if_asked(doc, warnings, opts))
+                            })
                             .inspect(|_| editing_data = true)
                     }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy

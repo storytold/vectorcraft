@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft::pdf::syntax::content::TypedIter;
+use craft::pdf::syntax::content::ops::TypedInstruction;
 use craft::pdf::syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, dict_or_stream};
 use craft::pdf::syntax::page::Page;
 use craft::pdf::syntax::xref::XRef;
@@ -363,8 +365,8 @@ impl Opened {
     }
 
     /// Does any page state where its art is, by an art, trim or bleed box? The notice that an `.ai`
-    /// saved without its PDF part shows in place of its art states none, and its fonts aren't the
-    /// art's.
+    /// saved without its PDF part shows in place of its art states no place of its own, and its fonts
+    /// aren't the art's.
     pub fn states_art(&self) -> bool {
         self.pdf.pages().iter().any(|p| states_art(p))
     }
@@ -861,10 +863,62 @@ pub(crate) fn has_private_data(page: &Page<'_>) -> bool {
 
 /// Does `page` state where its art is: an art, trim or bleed box (ISO 32000-1 §14.11.2, the
 /// extent of the page's meaningful content and of the finished page)? A page written from an
-/// artboard has them; the notice a file saved without its PDF part shows instead of its art is
-/// the same page whatever the document, with no art to state the place of.
+/// artboard has them. The notice a file saved without its PDF part shows instead of its art states
+/// no place of art: it has no box, or the boxes of the art it stands in for ([`repeats_a_notice`]).
 pub(crate) fn states_art(page: &Page<'_>) -> bool {
-    [&b"ArtBox"[..], b"TrimBox", b"BleedBox"].iter().any(|k| page.raw().get::<[f32; 4]>(*k).is_some())
+    [&b"ArtBox"[..], b"TrimBox", b"BleedBox"].iter().any(|k| page.raw().get::<[f32; 4]>(*k).is_some()) && !repeats_a_notice(page)
+}
+
+/// The number of times the notice of a file saved without its PDF part is drawn over a page with boxes.
+const NOTICE_DRAWS: usize = 8;
+
+/// The most content [`repeats_a_notice`] reads of a page: a notice's takes under 500 bytes.
+const NOTICE_CONTENT: usize = 4096;
+
+/// Does `page`, which holds an editor's private data, draw one form of type [`NOTICE_DRAWS`] times and
+/// nothing else, as the notice of a file saved without its PDF part does to cover its page? The form is
+/// the page's only resource, has no transparency group and has its box centered on its origin, and each
+/// time it is drawn upside down, in two columns of four. A page of art names more resources (the layers its
+/// art is on, its fonts or its colors), and copies of a label on it stand as the label does.
+fn repeats_a_notice(page: &Page<'_>) -> bool {
+    if !has_private_data(page) {
+        return false;
+    }
+    let Some(resources) = page.raw().get::<Dict<'_>>(b"Resources") else { return false };
+    if resources.keys().any(|k| !matches!(k.as_ref(), b"XObject" | b"ProcSet")) {
+        return false;
+    }
+    let Some(objects) = resources.get::<Dict<'_>>(b"XObject").filter(|d| d.len() == 1) else { return false };
+    let Some(form) = objects.keys().next().and_then(|name| objects.get::<Stream<'_>>(name.as_ref())) else { return false };
+    let dict = form.dict();
+    let is_form = dict.get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Form");
+    let sets_type = dict.get::<Dict<'_>>(b"Resources").is_some_and(|r| r.contains_key(b"Font") && !r.contains_key(b"XObject"));
+    let centered = dict.get::<[f32; 4]>(b"BBox").is_some_and(|[x0, y0, x1, y1]| (x0 + x1).abs() < 0.1 && (y0 + y1).abs() < 0.1);
+    let turned = dict.get::<[f64; 6]>(b"Matrix").is_some_and(|m| m != Affine::IDENTITY.as_coeffs());
+    if !is_form || !sets_type || !centered || turned || dict.contains_key(b"Group") || dict.contains_key(b"OC") {
+        return false;
+    }
+    let Some(content) = page.raw().get::<Stream<'_>>(b"Contents").and_then(|s| inflated(&s, NOTICE_CONTENT).ok()) else { return false };
+    let (mut draws, mut places) = (0, vec![]);
+    let mut ops = TypedIter::new(&content);
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::XObject(x) if objects.contains_key(x.0) => draws += 1,
+            TypedInstruction::Transform(t) => places.push(crate::import_scan::cm_matrix(&t).as_coeffs()),
+            TypedInstruction::SaveState(_)
+            | TypedInstruction::RestoreState(_)
+            | TypedInstruction::RectPath(_)
+            | TypedInstruction::ClipNonZero(_)
+            | TypedInstruction::EndPath(_)
+            | TypedInstruction::TextLeading(_) => {}
+            _ => return false,
+        }
+    }
+    let distinct = |i: usize| places.iter().map(|m| m[i].to_bits()).collect::<HashSet<_>>().len();
+    draws == NOTICE_DRAWS
+        && places.len() == NOTICE_DRAWS
+        && places.iter().all(|m| m[..4] == [1.0, 0.0, 0.0, -1.0])
+        && (distinct(4), distinct(5)) == (2, 4)
 }
 
 /// Does `page`'s `PieceInfo` hold a key starting with one of `prefixes`, up to four dictionaries in?

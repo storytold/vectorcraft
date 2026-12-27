@@ -1754,6 +1754,77 @@ fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
     assert!(e.contains("placeholder"), "{e}");
 }
 
+/// A 200 × 100 pt `.ai` with 10 pt of bleed whose page states its art, trim and bleed boxes and draws one form
+/// of type in two columns of four, each placed by `turn` (the first four numbers of its matrix). `resources` and
+/// `form` are more entries of the page's resources and the form.
+fn repeated_form_ai(data: &[u8], turn: &str, resources: &str, form: &str) -> Vec<u8> {
+    let first = first_extra(1);
+    let content: String = (0..8).map(|i| format!("q {turn} {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
+    let page = PdfPage {
+        media: [-10.0, -10.0, 210.0, 110.0],
+        bleed: Some([-10.0, -10.0, 210.0, 110.0]),
+        trim: Some([0.0, 0.0, 200.0, 100.0]),
+        art: Some([10.0, 10.0, 190.0, 90.0]),
+        resources: format!("/XObject << /Fm0 {} 0 R >> {resources}", first + 1),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {first} 0 R /NumBlock 1 >> >> >>"),
+        content: format!("q 0 0 200 100 re W n\n{content}Q"),
+        ..Default::default()
+    };
+    // The data can be binary: it takes the place of as many `#` once the file is written.
+    let room = "#".repeat(data.len());
+    let private = format!("<< /Length {} >>\nstream\n{room}\nendstream", data.len());
+    let text = "BT /F1 6 Tf 1 0 0 -1 -12 2 Tm (Notice) Tj ET";
+    let form = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [-30 8 30 -8] {form} /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 \
+         /BaseFont /Helvetica >> >> >> /Length {} >>\nstream\n{text}\nendstream",
+        text.len()
+    );
+    let mut file = pdf_with(&[page], &[&private, &form], None);
+    let at = file.windows(room.len()).position(|w| w == room.as_bytes()).unwrap();
+    file[at..at + data.len()].copy_from_slice(data);
+    file
+}
+
+/// The first four numbers of the matrix that places a notice's form ([`repeated_form_ai`]).
+const NOTICE_TURN: &str = "1 0 0 -1";
+
+/// The notice of a `.ai` saved without its PDF part can have the boxes of the art it stands in for: one form of
+/// type repeated over the page is the notice all the same, and is never opened as the art.
+#[test]
+fn a_notice_repeated_over_a_page_with_art_boxes_is_not_the_art() {
+    let mut s = Session::new();
+    let file = repeated_form_ai(&compressed(&ai::sample_data()), NOTICE_TURN, "", "");
+    for options in [json!({}), json!({"pages": "1"})] {
+        let r = open(&mut s, "art.ai", &file, options).unwrap();
+        check_sample(&s);
+        assert_eq!(s.doc().unwrap().doc.setup.bleed, [10.0; 4], "{r}");
+    }
+    let e = open(&mut s, "art.ai", &file, json!({"editingData": false})).unwrap_err().to_string();
+    assert!(e.contains("placeholder"), "{e}");
+    // Editing data that can't be read is an error that says why.
+    let damaged = b"%AI12_CompressedData not zlib";
+    let e = open(&mut s, "damaged.ai", &repeated_form_ai(damaged, NOTICE_TURN, "", ""), json!({})).unwrap_err().to_string();
+    assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
+}
+
+/// A page with art boxes whose form of type stands as it is drawn (a sheet of eight labels), is a transparency
+/// group, or comes with other resources is art: it opens when the editing data can't be read.
+#[test]
+fn a_form_of_type_that_is_no_notice_opens_as_the_page() {
+    let layers = "/Properties << /MC0 << /Type /OCG /Name (Art) >> >>";
+    for (turn, resources, form) in [
+        ("1 0 0 1", "", ""),
+        (NOTICE_TURN, "", "/Matrix [1 0 0 -1 0 0]"),
+        (NOTICE_TURN, layers, ""),
+        (NOTICE_TURN, "", "/Group << /S /Transparency >>"),
+    ] {
+        let file = repeated_form_ai(b"%AI12_CompressedData not zlib", turn, resources, form);
+        let mut s = Session::new();
+        let r = open(&mut s, "text.ai", &file, json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.art_bounds().is_some(), "{turn} {resources} {form}: {r}");
+    }
+}
+
 #[test]
 fn an_ai_file_saved_without_its_pdf_part_opens_with_pages_naming_every_page() {
     let file = ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER);
