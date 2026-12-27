@@ -625,11 +625,16 @@ fn lenses_and_transparency_are_named_in_the_warnings() {
     let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![synth::object(v, 1, &args, None)])]);
     let (doc, warnings) = super::cdr::import(&synth::riff(1200, &[chunk(b"vrsn", 1200u16.to_le_bytes().to_vec()), page])).unwrap();
     assert_eq!(paths(&doc).len(), 1);
-    assert_eq!(warnings, ["CDR lenses and object transparency were not applied, and the objects they are on show opaque"]);
+    assert_eq!(
+        warnings,
+        [
+            "CDR lenses, graded transparency of other kinds or versions or on text or bitmaps, and other object transparency were not applied, and the objects they are on show opaque"
+        ]
+    );
 }
 
 /// The start of the warning that names the fills left out.
-const FILLS_LEFT_OUT: &str = "CDR fountain, vector pattern and PostScript fills were left out";
+const FILLS_LEFT_OUT: &str = "CDR conical or square fountain fills";
 
 /// Magenta for the 0 bits of a two-color pattern and red for its 1 bits.
 fn magenta_and_red() -> Option<[[u8; 12]; 2]> {
@@ -782,6 +787,221 @@ fn vector_pattern_fills_are_named_in_the_warnings() {
     assert!(square.appearance.items.is_empty(), "{:?}", square.appearance);
     let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
     assert!(w.starts_with(FILLS_LEFT_OUT), "{w}");
+}
+
+/// A record of version 1300 holding `body`, as the file nests them: the version, the length, then
+/// the body.
+fn tagged(body: &[u8]) -> Vec<u8> {
+    [1300u32.to_le_bytes().as_slice(), (body.len() as u32).to_le_bytes().as_slice(), body].concat()
+}
+
+/// The fill record `id` of version 13 with a linear fountain fill from `from` to `to`.
+fn fountain(id: u32, from: [u8; 12], to: [u8; 12]) -> Vec<u8> {
+    fountain_of(id, 50, &[(0, from), (100, to)])
+}
+
+/// The fill record `id` of version 13 with a linear fountain fill of `stops`, positions in percent,
+/// and the midpoint `midpoint`, in percent.
+fn fountain_of(id: u32, midpoint: u8, stops: &[(u16, [u8; 12])]) -> Vec<u8> {
+    let mut body = vec![0; 42];
+    body[0] = 1;
+    body[38] = midpoint;
+    body[40..42].copy_from_slice(&(stops.len() as u16).to_le_bytes());
+    for &(offset, color) in stops {
+        body.push(1);
+        body.extend(12u32.to_le_bytes());
+        body.extend(color);
+        body.extend([0; 5]);
+        body.extend(offset.to_le_bytes());
+    }
+    body.extend([0; 8]);
+    let fill = [2u16.to_le_bytes().to_vec(), tagged(&body), vec![0; 8]].concat();
+    [id.to_le_bytes().to_vec(), tagged(&fill)].concat()
+}
+
+/// The argument of a graded transparency of version 13 from (10, 5) to (30, 25), made of the gray
+/// fountain fill `fill`.
+fn graded_transparency(fill: u32) -> (u32, Vec<u8>) {
+    graded_transparency_between(fill, [10.0, 5.0, 30.0, 25.0])
+}
+
+/// The argument of a graded transparency of version 13 between the points `ends`, x and y of each,
+/// made of the gray fountain fill `fill`.
+fn graded_transparency_between(fill: u32, ends: [f64; 4]) -> (u32, Vec<u8>) {
+    let v = V(1300);
+    let mut body = vec![0u8; 117];
+    body[0] = 5;
+    body[9..13].copy_from_slice(&1u32.to_le_bytes());
+    body[29..33].copy_from_slice(&1u32.to_le_bytes());
+    body[37..39].copy_from_slice(&1u16.to_le_bytes());
+    body[41..57].copy_from_slice(&ends.map(|c| v.coord(c)).concat());
+    body[57..61].copy_from_slice(&125u32.to_le_bytes());
+    body[69..77].copy_from_slice(&100f64.to_le_bytes());
+    body[81..85].copy_from_slice(&2u32.to_le_bytes());
+    body[105..109].copy_from_slice(&fill.to_le_bytes());
+    (8000, tagged(&body))
+}
+
+/// A fountain fill opens as a gradient and a graded transparency as an opacity mask, both without a
+/// warning.
+#[test]
+fn fountain_fills_and_graded_transparency_open_without_a_warning() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::appearance::AppearanceItem;
+    let (red, blue) = (synth::color(5, [0, 0, 255, 0]), synth::color(5, [255, 0, 0, 0]));
+    let (white, black) = (synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4]));
+    let fills = || vec![fountain(1, red, blue), fountain(2, white, black), V(1300).fill(3, &red)];
+    for (fill, extra) in [(1, vec![]), (3, vec![graded_transparency(2)])] {
+        let bytes = tiled_drawing(fills(), vec![], vec![filled_square(fill, None, extra)]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{fill}: {warnings:?}");
+        let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{fill}: {p:?}"));
+        let [AppearanceItem::Fill(paint)] = square.appearance.items.as_slice() else { panic!("{fill}: {:?}", square.appearance) };
+        assert_eq!((matches!(paint.paint, Paint::Gradient(_)), square.extras().mask.is_some()), (fill == 1, fill == 3), "{fill}");
+        assert_eq!(square.opacity, 1.0, "{fill}");
+    }
+}
+
+/// The gray inks of the opaque and the clear end of a graded transparency.
+fn white_and_black() -> [[u8; 12]; 2] {
+    [synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4])]
+}
+
+/// The outline table with outline 2, black, `width` points wide, of line type `line_type`.
+fn black_outline(line_type: u16, width: f64) -> synth::Node {
+    let black = synth::color(2, [0, 0, 0, 100]);
+    list(b"otlt", vec![chunk(b"outl", V(1300).outline(2, synth::Pen { line_type, width, cap: 0, join: 0 }, &black, &[]))])
+}
+
+/// A clipping path takes no graded transparency, so neither does its outline behind the fill: the
+/// container shows whole, with the warning.
+#[test]
+fn a_graded_container_with_its_outline_behind_the_fill_shows_whole() {
+    let [white, black] = white_and_black();
+    let fills = vec![V(1300).fill(1, &synth::color(5, [0, 0, 255, 0])), fountain(2, white, black)];
+    // Line type 0x12 puts the outline behind the fill.
+    let tables = vec![synth::clpt(vec![(5, vec![filled_square(1, None, vec![])])]), black_outline(0x12, 4.0)];
+    let extra = vec![synth::container(5), (10, 2u32.to_le_bytes().to_vec()), graded_transparency(2)];
+    let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, tables, vec![filled_square(1, None, extra)])).unwrap();
+    let art = paths(&doc);
+    let [outline, clip, inside] = art.as_slice() else { panic!("{art:?}") };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
+    assert_eq!([outline, clip, inside].map(|n| n.extras().mask.is_some()), [false; 3]);
+    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
+    assert_eq!(w, super::cdr::LENSES);
+}
+
+/// The mask of a graded transparency covers all that a hairline outline can paint, miter spikes
+/// included.
+#[test]
+fn a_graded_transparency_covers_a_hairline_outline() {
+    use vectorcraft_doc::appearance::AppearanceItem;
+    let [white, black] = white_and_black();
+    let fills = vec![V(1300).fill(1, &synth::color(5, [0, 0, 255, 0])), fountain(2, white, black)];
+    let extra = vec![(10, 2u32.to_le_bytes().to_vec()), graded_transparency(2)];
+    let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, vec![black_outline(2, 0.0)], vec![filled_square(1, None, extra)])).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let [AppearanceItem::Fill(_), AppearanceItem::Stroke(stroke)] = square.appearance.items.as_slice() else { panic!("{:?}", square.appearance) };
+    let painted = square.geometric_bounds().unwrap().inflate(stroke.reach(), stroke.reach());
+    let covered = square.extras().mask.as_ref().unwrap().art.geometric_bounds().unwrap();
+    assert_eq!(covered.union(painted), covered, "{painted:?}");
+}
+
+/// Graded transparencies left out for their far ends use none of the stops that a drawing's
+/// gradients share, and their midpoints are not named as approximated.
+#[test]
+fn graded_transparencies_left_out_leave_the_gradients_their_stops() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::appearance::AppearanceItem;
+    let (red, blue) = (synth::color(5, [0, 0, 255, 0]), synth::color(5, [255, 0, 0, 0]));
+    let [white, _] = white_and_black();
+    let fills = vec![fountain(1, red, blue), fountain_of(2, 70, &[(0, white); 256]), V(1300).fill(3, &red)];
+    // The matrix takes the far end 40,000,000 points away. The file lists objects front to back and
+    // they are read from the back, so the gradient comes after 1024 masks of 256 stops.
+    let far = filled_square(3, Some([100.0, 0.0, 0.0, 100.0, 0.0, 0.0]), vec![graded_transparency_between(2, [0.0, 0.0, 400_000.0, 0.0])]);
+    let mut objects = vec![filled_square(1, None, vec![])];
+    objects.extend(vec![far; 1024]);
+    let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, vec![], objects)).unwrap();
+    let art = paths(&doc);
+    assert_eq!(art.len(), 1025);
+    assert_eq!(art.iter().filter(|n| n.extras().mask.is_some()).count(), 0);
+    let items = &art[1024].appearance.items;
+    assert!(matches!(items.as_slice(), [AppearanceItem::Fill(f)] if matches!(f.paint, Paint::Gradient(_))), "{items:?}");
+    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
+    assert_eq!(w, super::cdr::LENSES);
+}
+
+/// A bitmap that the drawing crops keeps its pixels and is clipped to the crop, without a warning.
+#[test]
+fn cropped_bitmaps_open_clipped_without_a_warning() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let corner = [(6.0, 2.0, 0x00), (9.0, 2.0, 0x40), (9.0, 8.0, 0x40), (6.0, 8.0, 0x48)];
+    let object = synth::cropped_bitmap(v, 1, (0.0, 10.0), (30.0, 0.0), None, &corner);
+    let bytes = bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![object]);
+    assert!(craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap().warnings.is_empty());
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert_eq!(images(&doc).iter().map(|im| (im.width, im.height)).collect::<Vec<_>>(), [(3, 2)]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let art = paths(&doc);
+    let [clip, _] = art.as_slice() else { panic!("expected the clip and the image: {art:?}") };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
+}
+
+/// Text of versions 16 and later opens as type: text set along a curve as type on the curve where
+/// its object places it, 30 pt along and 6 pt to its right, above the curve's own path, and
+/// paragraph text in its frame at the size its transform gives the frame, its letters unscaled and
+/// its lines 1.5 line heights of the font apart.
+#[test]
+fn text_of_version_16_opens_on_its_path_and_in_its_frame() {
+    use synth::{Tx16Look, Tx16Para, Tx16Text};
+    use vectorcraft_doc::TextKind;
+    for version in [1600, 2400] {
+        let v = V(version);
+        let look = Tx16Look { size: Some(20.0), ..Tx16Look::default() };
+        let styled = |text: &str, artistic: bool, line_spacing: Option<u32>| {
+            let plain = Tx16Text::plain(text, artistic);
+            let paras = plain.paras.into_iter().map(|p| Tx16Para { base: look.clone(), line_spacing, ..p }).collect();
+            Tx16Text { paras, ..plain }
+        };
+        let along = Tx16Text { on_path: true, ..styled("along", true, None) };
+        let along = synth::named(synth::on_path(v, synth::text_object16(v, 4, &[], None, &along), 30.0, -6.0), 1);
+        let framed = styled("framed", false, Some(1_500_000));
+        let framed = synth::text_object16(v, 6, &[synth::frame_arg(v, 200.0, 100.0)], Some([2.0, 0.0, 0.0, 3.0, 0.0, 0.0]), &framed);
+        let points = v.points(&[(0.0, 0.0, 0x00), (50.0, 0.0, 0x40), (50.0, 80.0, 0x40)]);
+        let curve = synth::named(synth::object(v, 3, &[(30, points)], Some([2.0, 0.0, 0.0, 2.0, 5.0, -5.0])), 2);
+        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), synth::link_table(&[(0x40, 1, 2)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![along, curve, framed])]);
+        let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![doc, page])).unwrap();
+        assert!(warnings.is_empty(), "{version}: {warnings:?}");
+        // Bottom to top.
+        let art = paths(&doc);
+        let [framed, curve, along] = art.as_slice() else { panic!("{version}: {art:?}") };
+        let (NodeKind::Text(framed), NodeKind::Path { path: curve, .. }, NodeKind::Text(along)) = (&framed.kind, &curve.kind, &along.kind) else {
+            panic!("{version}: {art:?}")
+        };
+
+        assert_eq!(along.plain_text(), "along", "{version}");
+        let TextKind::OnPath { path, start, end: None } = &along.kind else { panic!("{version}: {:?}", along.kind) };
+        let (b, c) = (along.xf * path.bounds().unwrap().origin(), curve.bounds().unwrap().origin());
+        assert!((b - c).hypot() < 1e-6, "{version}: {b:?} {c:?}");
+        assert!((path.length() - 260.0).abs() < 0.01, "{version}: {}", path.length());
+        // The curve's corner lies past the start of the text, so the way there is as long on both.
+        assert!((start * path.length() - 30.0).abs() < 0.01, "{version}: {start}");
+        let style = &along.runs[0].style;
+        assert!((style.baseline_shift + 6.0).abs() < 0.01 && (style.size - 20.0).abs() < 0.01, "{version}: {style:?}");
+
+        let frame = framed.area_frame().and_then(|f| f.bounds()).unwrap_or_else(|| panic!("{version}: {:?}", framed.kind));
+        assert!((frame.width() - 400.0).abs() < 0.01 && (frame.height() - 300.0).abs() < 0.01, "{version}: {frame:?}");
+        assert!((framed.xf.determinant().abs() - 1.0).abs() < 1e-6, "{version}: {:?}", framed.xf);
+        let style = &framed.runs[0].style;
+        let face = vectorcraft_text::FontDb::global().style_face(style).unwrap();
+        let (ascent, descent) = face.vertical_metrics();
+        let line = style.size * (ascent + descent) / face.units_per_em();
+        let leading = style.leading.unwrap_or_else(|| panic!("{version}: automatic leading"));
+        assert!((style.size - 20.0).abs() < 0.01 && (leading - 1.5 * line).abs() < 1e-6, "{version}: {leading} for {line}");
+    }
 }
 
 /// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
