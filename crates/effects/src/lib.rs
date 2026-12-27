@@ -136,7 +136,7 @@ pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
-    clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster,
+    clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke,
     drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,
     has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art,

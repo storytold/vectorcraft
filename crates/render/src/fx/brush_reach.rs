@@ -74,6 +74,26 @@ pub(crate) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell
     (!estimated.get()).then_some(b)
 }
 
+/// The outline, to fill non-zero, of what the first stroke of path or compound path `n` paints along
+/// its geometry with the object's geometry effects: the area of its brush art ([`pieces_outline`]) or,
+/// without a brush or when the art paints nothing, the outline of its line and arrowheads. `None`
+/// without a stroke.
+pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
+    let doc = symbols.document();
+    let st = n.appearance.items.iter().find_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None })?;
+    let path = effected_path(doc, n, &node_bezpath(n)?);
+    let brushed = measured(symbols, |m| {
+        let brush = m.brushes.stroke(doc, st)?;
+        let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &path, st);
+        Some(pieces_outline(symbols, &pieces, pieces_bounds(symbols, &pieces)?, false).0)
+    });
+    let outline = brushed.unwrap_or_else(|| {
+        let width = effects::stroke::aligned_width(st, effects::stroke::is_closed(&path));
+        crate::stroke::painted_outline(&path, GeomContext::of(n).rule, st, width, effects::stroke::OUTLINE_TOL)
+    });
+    Some((outline, FillRule::NonZero))
+}
+
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
 fn measured<'d, R>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> R) -> R {
     measured_with(symbols, &Cell::new(PLACEMENTS), None, f)

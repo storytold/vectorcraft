@@ -1060,6 +1060,7 @@ pub(super) fn expand_envelope(
         mask_plane: None,
         member_mask_plane: None,
         baked: false,
+        stands_for_instance: false,
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
