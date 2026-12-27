@@ -4339,7 +4339,7 @@ mod tests {
 
         type Change = fn(&mut Node);
         // The type's own opacity, whether it is in a blend and not a group, and what changes that object.
-        let cases: [(&str, f32, bool, Change, bool); 8] = [
+        let cases: &[(&str, f32, bool, Change, bool)] = &[
             ("opaque", 1.0, false, |_| {}, true),
             ("at 0%", 0.0, false, |_| {}, false),
             ("in a group at 0%", 1.0, false, |n| n.opacity = 0.0, false),
@@ -4355,7 +4355,7 @@ mod tests {
             ("in a blend", 0.0, true, |_| {}, true),
             ("in a blend at 0%", 1.0, true, |n| n.opacity = 0.0, false),
         ];
-        for (what, own, blended, change, shows) in cases {
+        for &(what, own, blended, change, shows) in cases {
             let mut d = Document::new(100.0, 100.0);
             let words = [own, 1.0].map(|opacity| {
                 let text = TextObject::point(craft_geom::Point::new(10.0, 50.0), "A", CharStyle::default());
