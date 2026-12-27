@@ -2768,6 +2768,24 @@ impl Writer<'_> {
         self.line("</g>");
     }
 
+    /// The compound path `n` as one shape of the paths its visible `children` have.
+    fn compound_body(&mut self, n: &Node, children: &[Arc<Node>], rule: FillRule) {
+        let paths: Vec<&PathData> = children
+            .iter()
+            .filter(|c| c.visible)
+            .filter_map(|c| {
+                let path = c.path_data().filter(|p| !p.is_empty())?;
+                stroke::note_baked_lobe_fallback(c);
+                Some(path)
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let d: Vec<String> = paths.iter().map(|p| self.path_d(p, self.xf)).collect();
+        self.shape(n, &d.join(" "), None, &paths, rule, export_shape_bounds(n));
+    }
+
     pub(super) fn node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
@@ -2905,22 +2923,7 @@ impl Writer<'_> {
                 let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
-            NodeKind::Compound { children, rule } => {
-                let paths: Vec<&PathData> = children
-                    .iter()
-                    .filter(|c| c.visible)
-                    .filter_map(|c| {
-                        let path = c.path_data().filter(|p| !p.is_empty())?;
-                        stroke::note_baked_lobe_fallback(c);
-                        Some(path)
-                    })
-                    .collect();
-                if paths.is_empty() {
-                    return;
-                }
-                let d: Vec<String> = paths.iter().map(|p| self.path_d(p, self.xf)).collect();
-                self.shape(n, &d.join(" "), None, &paths, *rule, export_shape_bounds(n));
-            }
+            NodeKind::Compound { children, rule } => self.compound_body(n, children, *rule),
             NodeKind::Text(t) => self.text_node(n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 let shown = self.doc.shown_image(n, im);

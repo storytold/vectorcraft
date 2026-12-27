@@ -1355,17 +1355,13 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                 && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs)?
             {
                 out.push(gid);
-                if selected.contains(&tid) {
-                    new_sel.push(gid);
-                }
+                new_sel.extend(selected.contains(&tid).then_some(gid));
                 continue;
             }
             if clipping && reshaped && !on_plane && n.projection().is_none() {
                 let gid = outline_reshaped_clip_in_place(d, &n, seed)?;
                 out.push(gid);
-                if selected.contains(&tid) {
-                    new_sel.push(gid);
-                }
+                new_sel.extend(selected.contains(&tid).then_some(gid));
                 continue;
             }
             // Read while the type is still in the document.
@@ -1387,9 +1383,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                     note_dropped(empty.take_text_wrap(&n));
                     d.insert(par, idx, empty)?;
                     out.push(tid);
-                    if selected.contains(&tid) {
-                        new_sel.push(tid);
-                    }
+                    new_sel.extend(selected.contains(&tid).then_some(tid));
                 }
                 continue;
             }
@@ -1416,9 +1410,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             let gid = g.id;
             d.insert(par, idx, g)?;
             out.push(gid);
-            if selected.contains(&tid) {
-                new_sel.push(gid);
-            }
+            new_sel.extend(selected.contains(&tid).then_some(gid));
         }
         if let Some(before) = &before {
             super::dimension::restore_unchanged(before, d, ended);
