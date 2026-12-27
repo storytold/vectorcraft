@@ -362,7 +362,9 @@ pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> 
     let own = vectorcraft_brush::reach_inside(symbols, n, around);
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
     let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| {
-        let tip = symbols.placed_brush_tip(n, symbol, crate::fx::painted_brush_tip(symbols, symbol), *xf);
+        // A plug-in can give its pieces any corner, as the tip of the art's own brushed strokes says.
+        let tip = crate::fx::painted_brush_tip(symbols, symbol).max(symbols.instance_brush_tip(n, symbol));
+        let tip = symbols.placed_brush_tip(n, symbol, tip, *xf);
         room.inside(around).reach(width, around.tip(tip))
     });
     own.max(vectorcraft_brush::instance_reach(symbols, n, symbol, *xf, around)).max(pieces)
