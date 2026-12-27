@@ -34,6 +34,7 @@ vectorcraft-graph = { workspace = true, features = ["test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-zip = { workspace = true, features = ["lenient"] }

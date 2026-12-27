@@ -3,7 +3,7 @@
 //! (<https://ecma-international.org/publications-and-standards/standards/ecma-376/>), in its
 //! Transitional and Strict namespaces.
 //!
-//! - The package is a ZIP archive ([`fileio::zip`]). `_rels/.rels` names the main document part
+//! - The package is a ZIP archive ([`vectorcraft_zip`]). `_rels/.rels` names the main document part
 //!   (else `word/document.xml`), and that part's relationships name its styles, numbering and theme
 //!   parts (else `styles.xml`, `numbering.xml` and `theme/theme1.xml` next to it).
 //! - Text: each paragraph (`w:p`) is a paragraph, and so is each table row, whose cells are
@@ -77,11 +77,12 @@ use std::collections::HashMap;
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
+use vectorcraft_zip::{self as zip, Archive, ReadError};
 
 pub(super) use self::lists::{Changed, Format, Legal, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
+use super::pictures::Readers;
 use super::text::{self, Story};
-use super::{EngineError, Paint, Result, bad, fileio};
-use crate::cmd::fileio::zip::{self, Archive, ReadError};
+use super::{DOCX_EXTS, EngineError, Format as FileFormat, Paint, Result, bad, extension};
 
 mod background;
 mod fields;
@@ -95,10 +96,10 @@ mod shape_text;
 mod symbols;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
-pub(super) const FORMAT: fileio::Format = fileio::Format {
+pub const FORMAT: FileFormat = FileFormat {
     id: "docx",
     label: "Word",
-    extensions: fileio::DOCX_EXTS,
+    extensions: DOCX_EXTS,
     mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     read: true,
     write: false,
@@ -157,20 +158,19 @@ const DOCX_NS: Canonical<'static> = Canonical::new(&[
 
 /// Is the file `name` with `bytes` a Word document: a ZIP archive named `.docx`, or one that holds
 /// `word/document.xml`?
-pub(super) fn is_docx(name: &str, bytes: &[u8]) -> bool {
+pub fn is_docx(name: &str, bytes: &[u8]) -> bool {
     zip::is_zip(bytes)
-        && (fileio::DOCX_EXTS.contains(&fileio::extension(name).as_str())
-            || Archive::open(bytes, MAX_FILES).is_ok_and(|z| z.contains("word/document.xml")))
+        && (DOCX_EXTS.contains(&extension(name).as_str()) || Archive::open(bytes, MAX_FILES).is_ok_and(|z| z.contains("word/document.xml")))
 }
 
 /// The text of a Word document's `bytes` (a ZIP package) with its character and paragraph
 /// formatting and its pictures, and warnings about what it changed.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
-    import_within(bytes, pictures::Limits::default(), cmd)
+pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+    import_within(bytes, pictures::Limits::default(), readers, cmd)
 }
 
 /// [`import`], with its pictures within `limits`.
-fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(Story, Vec<String>)> {
+fn import_within(bytes: &[u8], limits: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let zip = Archive::open(bytes, MAX_FILES).map_err(|e| package_error(cmd, e))?;
     let main = relationship(&zip, "", "officeDocument", cmd)?.unwrap_or_else(|| "word/document.xml".into());
     let Some(xml) = part(&zip, &main, cmd)? else { return Err(bad(cmd, "not a Word document: its package has no main document part")) };
@@ -182,7 +182,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let (notes, headers);
     // The theme and the numbering part, whose drawings the reader refers to.
     let (mut theme_doc, mut numbering_doc) = (None, None);
-    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, readers, cmd)?, ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {

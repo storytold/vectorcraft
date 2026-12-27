@@ -500,7 +500,7 @@ impl Reader {
 mod tests {
     use super::super::{Justify, MAX_PARAGRAPHS, import};
     use super::*;
-    use crate::cmd::place::text::Story;
+    use crate::text::Story;
 
     fn read(body: &str) -> Story {
         import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap().0

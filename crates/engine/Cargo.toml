@@ -32,7 +32,6 @@ craft-objects = ["dep:craft-objects", "dep:md-5"]
 material-archives = ["dep:craft-zip"]
 
 [dependencies]
-craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
@@ -65,6 +64,8 @@ vectorcraft-render = { workspace = true }
 vectorcraft-engine-art = { workspace = true }
 vectorcraft-engine-base = { workspace = true }
 vectorcraft-graph = { workspace = true }
+# The readers of plain text, RTF and Word files, placed and opened as type.
+vectorcraft-text-import = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
@@ -91,15 +92,7 @@ craft-image-codecs = { workspace = true }
 tiff = { workspace = true }
 flate2 = { workspace = true }
 chrono = { workspace = true }
-# The XML parts of Word documents placed as type (place/docx.rs).
 craft-xml = { workspace = true }
-# The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
-craft-cfb = { workspace = true }
-# The code pages of an RTF file's 8-bit text (place/rtf.rs).
-craft-rtf = { workspace = true }
-# The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
-# Cargo.lock (vectorcraft-eps-read), so this adds no new crate.
-encoding_rs = { workspace = true }
 kurbo = { workspace = true }
 # The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
 # (vectorcraft-pdf).
@@ -192,6 +185,8 @@ vectorcraft-zip = { workspace = true, features = ["test-access"] }
 # The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
+# How many properties the reader of a Word 97-2003 document reads.
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks

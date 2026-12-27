@@ -396,9 +396,10 @@ impl Numbers {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_zip as zip;
+
     use super::super::{MAX_FILES, W, parse};
     use super::*;
-    use crate::cmd::fileio::zip;
 
     /// A main part with the body `body`.
     fn main_part(body: &str) -> El {

@@ -182,6 +182,7 @@ vectorcraft-import = { workspace = true, features = ["default", "test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 vectorcraft-ui-egui = { workspace = true, features = ["testing"] }

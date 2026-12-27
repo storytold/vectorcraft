@@ -9,6 +9,7 @@ use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, NodeId, NodeKind, TextObject, TextRun};
+pub use vectorcraft_engine_base::file_name;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
     png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata,
@@ -122,11 +123,6 @@ impl Loaded {
 
 /// The error of a `layerComp` that `document.open` can't apply.
 const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD or PSB file opened with its layers";
-
-/// The last component of a path or file name.
-pub fn file_name(name: &str) -> String {
-    std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string())
-}
 
 /// The readable format of a file: from its content (magic bytes) when that tells, else from the
 /// extension of `name`.
