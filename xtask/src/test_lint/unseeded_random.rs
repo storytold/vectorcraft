@@ -97,7 +97,8 @@ fn problems(texts: &[(&str, String)]) -> Vec<String> {
     }
     for (path, text) in texts.iter().filter(|(path, text)| is_workflow(path) && runs_on_changes(text)) {
         let writes_env = text.contains("GITHUB_ENV");
-        problems.extend(text.lines().enumerate().filter(|(_, line)| replaces_seed(workflow_code(line), writes_env)).map(|(i, _)| {
+        let lines: Vec<&str> = text.lines().map(workflow_code).collect();
+        problems.extend((0..lines.len()).filter(|&i| replaces_seed(&lines[..=i], writes_env)).map(|i| {
             format!(
                 "{path}:{}: sets {VAR} to something other than a number, in a workflow that a pull request or a push starts. Leave it out: {CONFIG} has the fixed seed, and `cargo xtask` gives a scheduled run a new one",
                 i + 1
@@ -119,18 +120,20 @@ fn runs_on_changes(workflow: &str) -> bool {
     })
 }
 
-/// Whether a line of a workflow sets the seed to something other than a number. A line that removes
-/// it (`unset`) leaves the one of `.cargo/config.toml`, and so does one that only prints text. With
-/// `writes_env`, the workflow names `GITHUB_ENV`, and a printed `NAME=value` can go there, also from
-/// a `{ …; } >> "$GITHUB_ENV"` over several lines.
-fn replaces_seed(line: &str, writes_env: bool) -> bool {
+/// Whether the last of these lines of a workflow sets the seed to something other than a number. A
+/// line that removes it (`unset`) leaves the one of `.cargo/config.toml`, and so does one that only
+/// prints text. With `writes_env`, the workflow names `GITHUB_ENV`, and a printed `NAME=value` can go
+/// there, also from a `{ …; } >> "$GITHUB_ENV"` over several lines. The seed itself, `$NAME`, is no
+/// number either: Cargo reads `.cargo/config.toml`, the shell does not, so there it is empty.
+fn replaces_seed(lines: &[&str], writes_env: bool) -> bool {
     let quotes = ['"', '\''];
+    let Some((line, before)) = lines.split_last() else { return false };
     line.match_indices(VAR).any(|(at, _)| {
         let rest = line[at + VAR.len()..].trim_start_matches(quotes).trim_start();
         let Some(value) = rest.strip_prefix([':', '=']) else { return false };
         let shell = rest.starts_with('=');
         // A command substitution, `$(echo …)`, can give the printed text to an `export`.
-        let substitutes = line[..at].contains(['(', '`']);
+        let substitutes = line[..at].contains(['(', '`']) || in_substitution(before, &line[..at]);
         let command = line[..at].rsplit([';', '&', '|']).next().unwrap_or_default();
         let program = command.split_whitespace().find(|word| !matches!(*word, "-" | "run:" | "{"));
         if matches!(program, Some("echo" | "printf")) && !substitutes && !(shell && writes_env) {
@@ -143,10 +146,30 @@ fn replaces_seed(line: &str, writes_env: bool) -> bool {
             None => value.split(|c: char| c.is_whitespace() || quotes.contains(&c) || matches!(c, ',' | ';')).next(),
         }
         .unwrap_or_default();
-        // The seed itself. Only a shell expands it: in the `env` of a workflow it stays this text.
-        let same = shell && value.strip_prefix('$').is_some_and(|name| name.trim_matches(['{', '}']) == VAR);
-        !same && value.trim_end_matches('}').parse::<u64>().is_err()
+        value.trim_end_matches('}').parse::<u64>().is_err()
     })
+}
+
+/// Whether a parenthesis or a backtick is still open after `start`, the beginning of a line. It can
+/// open on one of the lines `before`, back to the `run:` of the step.
+fn in_substitution(before: &[&str], start: &str) -> bool {
+    // `"run":` is the same key as `run:`.
+    let is_run = |line: &str| line.replace(['"', '\''], "").trim_start().trim_start_matches("- ").starts_with("run:");
+    let run = if is_run(start) { None } else { before.iter().rposition(|line| is_run(line)) };
+    let (mut open, mut backtick, mut prev) = (0_usize, false, ' ');
+    for c in before[run.unwrap_or(before.len())..].iter().flat_map(|line| line.chars()).chain(start.chars()) {
+        match c {
+            // Text, as in `grep '('`.
+            '(' if matches!(prev, '"' | '\'' | '\\') => {}
+            '(' => open += 1,
+            // The pattern of a `case` closes one that never opened.
+            ')' => open = open.saturating_sub(1),
+            '`' => backtick = !backtick,
+            _ => {}
+        }
+        prev = c;
+    }
+    open > 0 || backtick
 }
 
 #[cfg(test)]
@@ -273,6 +296,11 @@ mod tests {
             "- run: LABEL=\"an echo here\" PROPTEST_RNG_SEED=$RANDOM cargo test",
             "- run: export \"$(echo PROPTEST_RNG_SEED=$RANDOM)\"",
             "- run: echo $(PROPTEST_RNG_SEED=$RANDOM cargo test)",
+            "- run: |\n        export \"$(\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"\n        cargo test",
+            "- \"run\": |\n        export `\n          echo PROPTEST_RNG_SEED=$RANDOM\n        `\n        cargo test",
+            // The shell has no seed, so these set an empty one.
+            "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\" >> \"$GITHUB_ENV\"",
+            "- run: PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test",
             // No shell expands these.
             "PROPTEST_RNG_SEED: $PROPTEST_RNG_SEED",
             "env: { PROPTEST_RNG_SEED: \"${PROPTEST_RNG_SEED}\" }",
@@ -288,8 +316,11 @@ mod tests {
             "- run: PROPTEST_RNG_SEED=7 cargo test",
             "- run: cargo test # PROPTEST_RNG_SEED=$RANDOM",
             "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\"",
-            "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\" >> \"$GITHUB_ENV\"",
             "- run: echo \"PROPTEST_RNG_SEED=$RANDOM\"",
+            // The substitution ends before the print, or is in another step.
+            "- run: |\n        day=$(\n          date\n        )\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
+            "- run: test $((1 + 1)\n    - run: |\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
+            "- run: |\n        grep -F '(' a.txt\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
             "- run: printf 'PROPTEST_RNG_SEED: %s' \"$PROPTEST_RNG_SEED\"",
             "- run: env -u PROPTEST_RNG_SEED cargo test",
         ] {
