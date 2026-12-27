@@ -2768,7 +2768,7 @@ fn outline_text_art<E>(
         let Some(outline) = letters.run(i, &run.style) else {
             continue;
         };
-        let (piece, stroke) = outlined_run(n, outline, &run.style, (bounds, t.xf), &reserve)?;
+        let (piece, stroke) = outlined_run(n, outline, &run.style, (bounds, t.xf), rows, &reserve)?;
         push_run_piece(&mut children, piece, stroke, rows, print);
     }
     if let Some(combined) = &letters.combined {
@@ -2824,7 +2824,7 @@ fn outline_text_art<E>(
     {
         let mut extras = g.extras_mut();
         extras.type_outlines = true;
-        if row_raster {
+        if rows_as.is_some() {
             extras.type_rows_below = frame_count..frame_count + below_count;
         }
     }
@@ -2832,12 +2832,13 @@ fn outline_text_art<E>(
 }
 
 /// Outline a run with its original fill and, when needed, a separate stroke boundary. The fill then
-/// keeps the stroke as a [`hidden_stroke`] for an Outline Stroke effect on it.
+/// keeps the stroke as a [`hidden_stroke`] for an Outline Stroke effect on it, one of `rows` included.
 fn outlined_run<E>(
     n: &Node,
     (glyphs, boundary): (&kurbo::BezPath, Option<&kurbo::BezPath>),
     style: &vectorcraft_doc::CharStyle,
     (bounds, xf): (Rect, Affine),
+    rows: &InstanceRowEffects,
     reserve: &impl Fn(usize) -> Result<(), E>,
 ) -> Result<(Node, Option<Node>), E> {
     let mut piece = Node::path(n.id, PathData::from_bezpath(boundary.unwrap_or(glyphs)), Appearance::default());
@@ -2968,18 +2969,14 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
             return None;
         }
         let reserve = |_: usize| Ok::<_, Infallible>(());
-        let (_, all) = collect_glyph_outlines(&t, db, &layout, false, &reserve).ok()?;
-        let strokes = n
-            .appearance
-            .painted_strokes()
-            .next()
-            .map(|_| collect_glyph_outlines(&t, db, &layout, true, &reserve).unwrap_or_else(|never| match never {}).1);
-        let boundary = strokes.as_ref().filter(|path| **path != all);
+        // The fills and strokes paint what a Pathfinder effect of the type leaves of its letters.
+        let outlines = LetterOutlines::new(n, &t, (db, &layout), (true, true), &reserve).ok()?.whole(t.xf);
+        let bounds = t.xf.transform_rect_bbox(layout.bounds);
         let paths = |rows: &[AppearanceItem]| -> Option<Vec<Arc<Node>>> {
             let mut pieces = vec![];
             for row in rows.iter().filter(|i| crate::paints(i)) {
                 let row = std::slice::from_ref(row);
-                pieces.extend(outlined_type_rows(n.id, row, &all, boundary, (layout.bounds, t.xf), false, &reserve).ok()?);
+                pieces.extend(outlined_type_rows(n.id, row, outlines.clone(), bounds, false, &reserve).ok()?);
             }
             Some(pieces)
         };
@@ -5473,7 +5470,7 @@ pub(crate) fn marked_frame_art(doc: Option<&Document>, n: &Node, outline: bool) 
         return None;
     }
     let mut group = match doc {
-        Some(doc) => crate::bake::separate_type_path(doc, n, false)?,
+        Some(doc) => crate::bake::separate_type_path(doc, n)?,
         None => n.separate_type_path()?,
     };
     if outline && let Some(text) = group.children_mut().and_then(|children| children.get_mut(1)) {

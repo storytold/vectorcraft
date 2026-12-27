@@ -3391,7 +3391,7 @@ impl Document {
         }
         // Without a prefix, the art has those names already.
         if !prefix.is_empty() {
-            rename_resources(Arc::make_mut(&mut art), &prefix, Some(key));
+            rename_resources(Arc::make_mut(&mut art), &prefix, BrushNames::Placement(key));
         }
         Some(art)
     }
