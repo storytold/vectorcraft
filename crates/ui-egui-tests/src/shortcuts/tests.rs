@@ -912,7 +912,7 @@ fn a_key_on_new_symbol_makes_a_symbol_of_the_selection() {
 }
 
 /// Commands whose menu item opens a slider or a dialog before anything changes.
-const MENU_DIALOG_COMMANDS: [&str; 12] = [
+const MENU_DIALOG_COMMANDS: &[&str] = &[
     "object.path.smooth",
     "object.path.simplify",
     "object.path.offsetPath",
@@ -932,7 +932,7 @@ const MENU_DIALOG_COMMANDS: [&str; 12] = [
 fn a_single_key_shortcut_opens_the_dialog_its_menu_item_opens() {
     let chord = tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT);
     let mut failures = vec![];
-    for id in MENU_DIALOG_COMMANDS {
+    for &id in MENU_DIALOG_COMMANDS {
         let mut opened = |shortcut: &str, events: Vec<egui::Event>| {
             let mut app = app_with_shortcut(id, shortcut);
             let before = undo_len(&app);

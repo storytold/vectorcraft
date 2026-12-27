@@ -26,7 +26,7 @@ fn jpeg_frame(file: &[u8]) -> (u8, u8) {
 fn raster_option_rows_reach_the_export_params() {
     type Check = fn(&[u8]);
     type Set<'a> = &'a [(&'a str, serde_json::Value)];
-    let rows: [(&str, Set<'_>, Check); 8] = [
+    let rows: &[(&str, Set<'_>, Check)] = &[
         ("jpg", &[("method", json!("progressive")), ("scans", json!(4)), ("colorModel", json!("cmyk")), ("quality", json!(30))], |file| {
             assert_eq!(jpeg_frame(file), (0xC2, 4), "progressive CMYK");
             assert!(file.windows(12).any(|w| w == b"ICC_PROFILE\0"));
@@ -53,7 +53,7 @@ fn raster_option_rows_reach_the_export_params() {
             assert_eq!((u16::from_be_bytes([psd[12], psd[13]]), u16::from_be_bytes([psd[24], psd[25]])), (1, 1), "one grey channel");
         }),
     ];
-    for (format, sets, check) in rows {
+    for &(format, sets, check) in rows {
         let (mut app, written) = app(1);
         app.run("file.exportAs", json!({"format": format})).unwrap();
         confirm(&mut app);

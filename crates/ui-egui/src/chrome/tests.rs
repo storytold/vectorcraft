@@ -926,7 +926,7 @@ fn a_second_click_on_home_returns_to_the_document() {
 }
 
 /// The labels of the Control bar panel menu's groups of options, in the menu's order.
-const CONTROL_BAR_GROUP_LABELS: [&str; 15] = [
+const CONTROL_BAR_GROUP_LABELS: &[&str] = &[
     "Snapping",
     "Anchor Points",
     "Tool Options",
@@ -973,7 +973,7 @@ fn the_control_bar_keeps_its_label_and_menu_with_every_group_off() {
         assert!(!bar.shows(s), "{s} is off");
     }
     open_control_bar_menu(&mut bar);
-    for label in CONTROL_BAR_GROUP_LABELS {
+    for &label in CONTROL_BAR_GROUP_LABELS {
         let item = bar.find(label).unwrap_or_else(|| panic!("{label} is listed: {:?}", bar.names()));
         assert!(!bar.checked(&item), "{label} is listed, off");
     }
