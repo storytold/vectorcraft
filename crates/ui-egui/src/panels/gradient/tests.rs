@@ -143,14 +143,36 @@ fn a_swatch_color_on_a_stop_or_a_point_keeps_its_model_in_a_cmyk_document() {
     let orange = Color::rgb8(255, 128, 0);
     app.run("swatch.new", json!({"name": "Screen", "color": "#ff8000", "keepModel": true})).unwrap();
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    assert!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})));
+    assert_eq!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})), Ok(true));
     let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[1].color, orange);
     app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
     app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
-    assert!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})));
+    assert_eq!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})), Ok(true));
     let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
     assert_eq!(g.freeform.map(|f| f.points[1].color), Some(orange));
+}
+
+/// A swatch color applied to the selected stop or freeform point in the pass where a canvas press committed a
+/// field's preview is written, and the field's own release still finds that commit.
+#[test]
+fn a_swatch_color_is_written_beside_a_preview_the_canvas_press_committed() {
+    let red = Color::rgb8(255, 0, 0);
+    let blue = Color::rgb8(0, 0, 255);
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.canvas.committed_preview = true;
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[1].color, red);
+    assert!(std::mem::take(&mut app.canvas.committed_preview), "the field's release still finds the commit");
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+    app.canvas.committed_preview = true;
+    assert_eq!(recolor_selected(&mut app, blue, &json!({})), Ok(true));
+    let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
+    assert_eq!(g.freeform.map(|f| f.points[1].color), Some(blue));
+    assert!(app.canvas.committed_preview, "the field's release still finds the commit");
 }
 
 /// While the Shape Builder paints with a freeform fill, which lies on no object, the panel shows
@@ -168,7 +190,7 @@ fn the_shape_builders_freeform_fill_is_edited_by_its_stops() {
     assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 0, 0), "the stops edit keeps the supplied stops");
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let orange = Color::rgb8(255, 128, 0);
-    assert!(recolor_selected(&mut app, orange, &json!({})), "the selected stop takes the color");
+    assert_eq!(recolor_selected(&mut app, orange, &json!({})), Ok(true), "the selected stop takes the color");
     let Paint::Gradient(g) = active_paint(&app) else { panic!("the tool's fill is not a gradient") };
     assert_eq!(g.gradient.kind, GradientKind::Freeform);
     assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 0, 0));
@@ -1887,6 +1909,27 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
     assert_eq!(hexes(&rig.app())[0], "#0066cc");
 }
 
+/// While a plug-in run holds the documents, a swatch dropped on a stop or between two is refused: the stops stay and
+/// the refusal shows in the status line.
+#[test]
+fn a_refused_drop_on_the_slider_shows_its_error() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+        app.run("swatch.new", json!({"name": "Drop Red", "color": "#ff0000"})).unwrap();
+    });
+    let mut rig = Rig::with(app, with_swatches);
+    let (a, b) = (rig.at("Color stop 1 of 2"), rig.at("Color stop 2 of 2"));
+    for (place, to) in [("on a stop", b), ("between two stops", pos2((a.x + b.x) / 2.0, a.y))] {
+        rig.app().status("");
+        rig.drag(rig.swatch("Drop Red"), to);
+        let status = rig.app().ui.status.clone();
+        assert_eq!(status, busy, "{place}: the refusal shows");
+        assert_eq!(hexes(&rig.app()), ["#ffffff", "#000000"], "{place}: the stops stay");
+    }
+}
+
 /// A color linked to a spot swatch, dragged onto the slider in its own document, links the stop to that swatch. In
 /// another document it links no stop, even where a swatch there has the same name and another color.
 #[test]
@@ -1971,7 +2014,7 @@ fn a_cmyk_documents_freeform_point_shows_its_printable_color() {
     app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
     app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
     app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
-    assert!(recolor_selected(&mut app, blue, &json!({"swatch": "Vivid Blue"})));
+    assert_eq!(recolor_selected(&mut app, blue, &json!({"swatch": "Vivid Blue"})), Ok(true));
     let mut panel = Panel::new(app, show);
     assert_shown_printable(&mut panel, blue, 1);
     assert_eq!(fill(&panel.app()).freeform.map(|f| f.points[1].color), Some(blue), "the point keeps its color");
@@ -2112,7 +2155,7 @@ fn a_swatch_applied_during_a_location_gesture_recolors_the_moved_stop() {
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
-    assert!(recolor_selected(&mut app, Color::from_hex("#ff0000").unwrap(), &json!({})));
+    assert_eq!(recolor_selected(&mut app, Color::from_hex("#ff0000").unwrap(), &json!({})), Ok(true));
     assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the moved stop takes the color");
 }
 
@@ -2629,7 +2672,7 @@ fn a_swatch_only_recolors_one_stop_of_each_selected_run() {
         stops[0].opacity = 1.0;
     }
 
-    assert!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})));
+    assert_eq!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})), Ok(true));
 
     assert_eq!(stops(&app), expected);
 

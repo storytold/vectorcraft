@@ -827,34 +827,50 @@ fn drag_link(app: &VectorcraftApp, drag: &PanelDrag) -> Option<(String, f32)> {
 /// point of a freeform gradient; the stop or point stays selected and keeps the color's model.
 /// The stop is the one shown as selected ([`vectorcraft_engine::Session::shown_stop`]).
 /// Returns false, and changes nothing, when the active paint is not a gradient or no stop or point
-/// is selected.
-pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Value) -> bool {
-    let Paint::Gradient(g) = active_paint(app) else { return false };
+/// is selected; an edit that fails returns its error.
+pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Value) -> Result<bool, String> {
+    let Paint::Gradient(g) = active_paint(app) else { return Ok(false) };
     if edits_points(app, &g) {
-        let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_proxy_points(app, &g).points.len()) else { return false };
-        edit_point(app, "paint.freeform.setPoint", json!({ "index": i, "color": super::color_json(&c), "keepModel": true }));
-        return true;
+        let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_proxy_points(app, &g).points.len()) else { return Ok(false) };
+        let params = json!({ "index": i, "color": super::color_json(&c), "keepModel": true, "stroke": !app.session.fill_active });
+        return beside_committed_preview(app, |app| try_edit_point(app, "Gradient", params, Live::Released)).map(|()| true);
     }
-    let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return false };
+    let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return Ok(false) };
     let link = dropped_link(app, params);
-    recolor_stop(app, &g.gradient, i, c, link);
-    true
+    recolor_stop(app, &g.gradient, i, c, link).map(|()| true)
 }
 
-fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link: Option<(String, f32)>) {
+/// Recolor stop `i` of `g`, the gradient behind the active proxy, with `c` at full opacity, linked to `link`, and
+/// select it; an edit that fails returns its error.
+fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link: Option<(String, f32)>) -> Result<(), String> {
     if app.session.proxy_text_selection().is_some() && !app.session.tool_paints(!app.session.fill_active) {
         let mut patch = json!({ "color": super::color_json(&c), "opacity": 1.0 });
         if let Some((name, tint)) = link {
             patch["swatch"] = json!(name);
             patch["tint"] = json!(f64::from(tint) * 100.0);
         }
-        if let Err(e) = edit_stop(app, i, patch, true, Some(i), Live::Released) {
-            app.status(e);
-        }
+        beside_committed_preview(app, |app| edit_stop(app, i, patch, true, Some(i), Live::Released))
     } else {
         let (v, i) = drop_color(g, Some(i), 0.0, c, link);
-        set_stops_keeping_models(app, &v, Some(i), Live::Released);
+        write_dropped(app, &v, i)
     }
+}
+
+/// Write `stops`, which hold a dropped color at stop `i`, with their color models kept, and select that stop; an edit
+/// that fails returns its error.
+fn write_dropped(app: &mut VectorcraftApp, stops: &[GradientStop], i: usize) -> Result<(), String> {
+    beside_committed_preview(app, |app| try_set_stops(app, stops, true, Live::Released))?;
+    select_written_stop(app, Some(i), Live::Released);
+    Ok(())
+}
+
+/// Run `write`, the edit of a clicked or dropped paint. A canvas press in the same pass may have committed a field's
+/// preview; that mark is for the field's own release, so `write` neither uses it up nor is skipped for it.
+fn beside_committed_preview(app: &mut VectorcraftApp, write: impl FnOnce(&mut VectorcraftApp) -> Result<(), String>) -> Result<(), String> {
+    let committed = std::mem::take(&mut app.canvas.committed_preview);
+    let written = write(app);
+    app.canvas.committed_preview = committed;
+    written
 }
 
 /// Whether the Location gesture whose preview is open moves stop `index` of the gradient behind the active proxy.
@@ -2373,13 +2389,16 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         && let Some(c) = drag.color()
     {
         let link = drag_link(app, drag);
-        match *place {
+        let written = match *place {
             StopDrop::OnStop(i) => recolor_stop(app, &g.gradient, i, c, link),
             StopDrop::At(at) => {
                 let (v, i) = drop_color(&g.gradient, None, at, c, link);
-                set_stops_keeping_models(app, &v, Some(i), Live::Released);
+                write_dropped(app, &v, i)
             }
-            _ => {}
+            _ => Ok(()),
+        };
+        if let Err(e) = written {
+            app.status(e);
         }
     }
 }
