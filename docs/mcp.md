@@ -23769,8 +23769,8 @@ the nonzero rule; both are VectorCraft's own readings.
 
 Artistic text (version 7 and later) opens as point type and paragraph text as area type in its frame, with each
 paragraph's alignment and each run's font, size, weight, slant, fill and outline. The line spacing of version 16 and
-later becomes the leading: 100% is the ascent plus the descent of the run's font. Leading is set when the drawing opens
-and stays the same when fonts are loaded later with `text.useDocumentFonts`. Artistic text set along a path opens as
+later becomes the leading: 100% is the ascent plus the descent of the run's font, or 1.2 times the size when that font is not
+available. Leading is set when the drawing opens, with the fonts loaded from beside it, and stays the same when fonts are loaded later with `text.useDocumentFonts`. Artistic text set along a path opens as
 type on a copy of the path, and the path's own object stays as it is. The start bracket goes where the drawing puts
 the text, the baseline shift and the Spacing of Type on a Path Options take the text's distance from the path, and text
 round a closed path is centered on its place there. The place is approximate, with a warning, if a sharp inside bend
