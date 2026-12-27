@@ -13,11 +13,15 @@
 //! `StdRng::seed_from_u64(7)` or `TestRunner::deterministic()`, or the order of a `HashMap`.
 //!
 //! [`check`] reads the files that set the seed, on every run: `.cargo/config.toml` has to give a fixed
-//! number, and a workflow that a pull request or a push starts must not replace it with anything else.
+//! number, and a workflow that a pull request or a push starts must not name the variable at all, in a
+//! comment either, unless the line has a reason. So the check does not have to read shell code.
 
 use std::path::Path;
 
-use super::{File, Hit, MAX_FILE, Rule, cfg_requires_test, cfgs_at, in_regions, is_ident, matching, read_small, skip_ws, words, workflow_code};
+use super::{
+    ALLOW, File, Hit, MAX_FILE, Rule, calls_at, cfg_requires_test, cfgs_at, in_regions, in_use, is_ident, matching, read_small, skip_ws, words,
+    workflow_code,
+};
 use crate::test_seed::{VAR, fixed};
 
 /// Generators, and constructors of them, that take their seed from the system.
@@ -44,7 +48,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     });
     // With an import that only the tests have, `#[cfg(test)] use rand::rng;`.
     let in_tests = |at| in_regions(&file.regions, at) || cfgs_at(&file.cfgs, at).iter().any(|(pred, _, _)| cfg_requires_test(pred.as_bytes()));
-    let mut found: Vec<(usize, String)> = system.chain(members).filter(|&(at, _)| loaded_by_tests || in_tests(at)).collect();
+    let (mut found, ships): (Vec<_>, Vec<_>) = system.chain(members).partition(|&(at, _)| loaded_by_tests || in_tests(at));
+    for (at, name) in ships {
+        // The tests do not have an import under `#[cfg(not(test))]`.
+        if !cfgs_at(&file.cfgs, at).iter().any(|(pred, _, _)| !words(pred.as_bytes(), b"test", 0, pred.len()).is_empty()) {
+            found.extend(calls_of_import(m, at, &in_tests).into_iter().map(|call| (call, name.clone())));
+        }
+    }
     found.sort();
     // One hit for `getrandom::fill` and `OsRng` on the same line.
     found.dedup_by_key(|(at, _)| file.lines.of(*at));
@@ -52,6 +62,42 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .into_iter()
         .map(|(at, name)| file.hit(at, Rule::UnseededRandom, file.test_at(at), format!("uses `{name}`, so {VAR} does not set its random input")))
         .collect()
+}
+
+/// The calls in tests of the function whose name is at `at`, when that is in a `use` at the top level
+/// of the file: `os_seed()` for `use getrandom::u64 as os_seed;`. The code that ships may have the
+/// import, and its tests get it with `use super::*`.
+fn calls_of_import(m: &[u8], at: usize, in_tests: &dyn Fn(usize) -> bool) -> Vec<usize> {
+    // Where the `use` around a name starts. An attribute can come before it.
+    let import = |at: usize| words(m, b"use", 0, at).last().copied().filter(|&start| in_use(&m[start..], at - start));
+    let Some(start) = import(at) else { return vec![] };
+    let count = |brace: u8| m[..start].iter().filter(|&&c| c == brace).count();
+    if count(b'{') != count(b'}') {
+        return vec![];
+    }
+    let ident = |at: usize| &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
+    let mut local = ident(at);
+    let next = skip_ws(m, at + local.len());
+    if ident(next) == b"as" {
+        local = ident(skip_ws(m, next + "as".len()));
+    }
+    let follows = |at: usize, before: &str| m[..at].trim_ascii_end().ends_with(before.as_bytes());
+    // An import of the tests takes the name from elsewhere, unless it is `use super::os_seed`.
+    let imports_other = |at: usize| {
+        import(at).is_some_and(|start| {
+            let from_super = m[skip_ws(m, start + "use".len())..].starts_with(b"super::");
+            !from_super || follows(at, "as") || follows(at, "::") && !follows(at, "super::")
+        })
+    };
+    // The tests have a function, a closure or an import of their own with the name. A call with
+    // `super::` does not take that one.
+    let own = |at: usize| in_tests(at) && (follows(at, "fn") || follows(at, "let") || imports_other(at));
+    let shadowed = words(m, local, 0, m.len()).into_iter().any(own);
+    let calls = calls_at(m, 0, m.len()).into_iter().filter(|(at, name, method)| {
+        let reaches = follows(*at, "super::") || !shadowed && !follows(*at, "::");
+        name.as_bytes() == local && !method && reaches && in_tests(*at)
+    });
+    calls.map(|(at, _, _)| at).collect()
 }
 
 /// Those of `names` that the path going on at `from` names, with their places: `::rng`, or each one
@@ -96,16 +142,27 @@ fn problems(texts: &[(&str, String)]) -> Vec<String> {
         ));
     }
     for (path, text) in texts.iter().filter(|(path, text)| is_workflow(path) && runs_on_changes(text)) {
-        let writes_env = text.contains("GITHUB_ENV");
-        let lines: Vec<&str> = text.lines().map(workflow_code).collect();
-        problems.extend((0..lines.len()).filter(|&i| replaces_seed(&lines[..=i], writes_env)).map(|i| {
-            format!(
-                "{path}:{}: sets {VAR} to something other than a number, in a workflow that a pull request or a push starts. Leave it out: {CONFIG} has the fixed seed, and `cargo xtask` gives a scheduled run a new one",
-                i + 1
-            )
-        }));
+        let mut above = "";
+        for (i, line) in text.lines().enumerate() {
+            let named = !words(line.as_bytes(), VAR.as_bytes(), 0, line.len()).is_empty();
+            if named && !has_reason(line) && !(above.trim_start().starts_with('#') && has_reason(above)) {
+                problems.push(format!(
+                    "{path}:{}: names {VAR}, in a workflow that a pull request or a push starts. Leave it out: {CONFIG} has the fixed seed, and `cargo xtask` gives a scheduled run a new one. If the line has to name it, write `# {ALLOW}{} <reason>` on the line above",
+                    i + 1,
+                    Rule::UnseededRandom.id()
+                ));
+            }
+            above = line;
+        }
     }
     problems
+}
+
+/// Whether a line of a workflow has the comment that exempts from this rule, with a reason.
+fn has_reason(line: &str) -> bool {
+    let Some((_, rest)) = line.split_once(&format!("# {ALLOW}")) else { return false };
+    let mut words = rest.split_whitespace();
+    words.next() == Some(Rule::UnseededRandom.id()) && words.next().is_some()
 }
 
 /// Whether a pull request, a push or another workflow starts the workflow.
@@ -118,71 +175,6 @@ fn runs_on_changes(workflow: &str) -> bool {
             None => line.trim_start_matches("- ").split(':').next().is_some_and(|key| events.contains(&key.trim())),
         }
     })
-}
-
-/// Whether the last of these lines of a workflow sets the seed to something other than a number. A
-/// line that removes it (`unset`) leaves the one of `.cargo/config.toml`, and so does one that only
-/// prints text. With `writes_env`, the workflow names `GITHUB_ENV`, and a printed `NAME=value` can go
-/// there, also from a `{ …; } >> "$GITHUB_ENV"` over several lines. The seed itself, `$NAME`, is no
-/// number either: Cargo reads `.cargo/config.toml`, the shell does not, so there it is empty.
-fn replaces_seed(lines: &[&str], writes_env: bool) -> bool {
-    let quotes = ['"', '\''];
-    let Some((line, before)) = lines.split_last() else { return false };
-    line.match_indices(VAR).any(|(at, _)| {
-        let rest = line[at + VAR.len()..].trim_start_matches(quotes).trim_start();
-        let Some(value) = rest.strip_prefix([':', '=']) else { return false };
-        let shell = rest.starts_with('=');
-        // A command substitution, `$(echo …)`, can give the printed text to an `export`.
-        let substitutes = in_substitution(before, &line[..at]);
-        let command = line[..at].rsplit([';', '&', '|']).next().unwrap_or_default();
-        // The `(` of a subshell can touch the program.
-        let mut words = command.split_whitespace().map(|word| word.trim_start_matches('('));
-        let program = words.find(|word| !matches!(*word, "" | "-" | "run:" | "{"));
-        if matches!(program, Some("echo" | "printf")) && !substitutes && !(shell && writes_env) {
-            return false;
-        }
-        let value = value.trim_start();
-        let value = match value.strip_prefix(quotes) {
-            // A quoted value keeps its spaces, and proptest refuses a number with one.
-            Some(quoted) => quoted.split(quotes).next(),
-            None => value.split(|c: char| c.is_whitespace() || quotes.contains(&c) || matches!(c, ',' | ';')).next(),
-        }
-        .unwrap_or_default();
-        value.trim_end_matches('}').parse::<u64>().is_err()
-    })
-}
-
-/// Whether a `$(`, a `<(` or a backtick is still open after `start`, the beginning of a line. It can
-/// open on one of the lines `before`, back to the `run:` of the step. The `(` of a subshell gives its
-/// text to nothing, and a quoted parenthesis is text.
-fn in_substitution(before: &[&str], start: &str) -> bool {
-    // `"run":` is the same key as `run:`.
-    let is_run = |line: &str| line.replace(['"', '\''], "").trim_start().trim_start_matches("- ").starts_with("run:");
-    let run = if is_run(start) { None } else { before.iter().rposition(|line| is_run(line)) };
-    let text = [&before[run.unwrap_or(before.len())..], &[start]].concat().join("\n");
-    let script = text.split_once(':').map_or(text.as_str(), |(_, script)| script.trim_start());
-    // A quote right after `run:` is one of YAML, not of the shell.
-    let mut chars = script.strip_prefix(['"', '\'']).unwrap_or(script).chars();
-    // What is open, the innermost last: a quote, a backtick, `(` for a subshell, `$` for a `$(` or `<(`.
-    let (mut open, mut prev) = (vec![], ' ');
-    while let Some(c) = chars.next() {
-        let last = open.last().copied();
-        let quoted = last == Some('"');
-        match c {
-            '\'' if last == Some(c) => _ = open.pop(),
-            _ if last == Some('\'') => {}
-            '\\' => _ = chars.next(),
-            '"' | '`' if last == Some(c) => _ = open.pop(),
-            '"' | '`' => open.push(c),
-            '(' if prev == '$' || prev == '<' && !quoted => open.push('$'),
-            '(' | '\'' if !quoted => open.push(c),
-            // The pattern of a `case` closes one that never opened.
-            ')' if matches!(last, Some('(' | '$')) => _ = open.pop(),
-            _ => {}
-        }
-        prev = c;
-    }
-    open.contains(&'$') || open.contains(&'`')
 }
 
 #[cfg(test)]
@@ -260,6 +252,41 @@ mod tests {
     }
 
     #[test]
+    fn a_test_that_calls_a_function_imported_for_the_code_that_ships_is_reported() {
+        let found = |import: &str, body: &str| {
+            let src = format!("{import}\nfn key() -> u64 {{\n    os_seed()\n}}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    {body}\n}}\n");
+            hits_in("crates/x/src/key.rs", &src).into_iter().map(|h| (h.line, h.note)).collect::<Vec<_>>()
+        };
+        let test = "#[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }";
+        for (import, name) in [
+            ("use getrandom::u64 as os_seed;", "getrandom::u64"),
+            ("pub(crate) use getrandom::{fill, u64 as os_seed};", "getrandom::u64"),
+            ("use rand::thread_rng as os_seed;", "thread_rng"),
+        ] {
+            let note = format!("uses `{name}`, so PROPTEST_RNG_SEED does not set its random input");
+            assert_eq!(found(import, test), [(10, note)], "{import}");
+        }
+        let body = "#[test]\n    fn t() {\n        assert_eq!(f(super::random::<u8>()), 1);\n    }";
+        assert_eq!(found("use rand::random;", body).len(), 1, "the name of the import, with a path and a type");
+        let import = "use getrandom::u64 as os_seed;";
+        assert_eq!(found(&format!("#[cfg(unix)] {import}"), test).len(), 1, "an import with an attribute");
+        assert_eq!(found(import, &format!("use super::{{key, os_seed}};\n    {test}")).len(), 1, "the tests import it by name");
+        let own = "fn u() {\n        let os_seed = || 7;\n        assert_eq!(f(super::os_seed()), os_seed());\n    }";
+        assert_eq!(found(import, own).len(), 1, "a closure with the name does not hide the call with a path");
+        for (import, body) in [
+            (import, "use other::os_seed;\n    #[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }"),
+            (import, "use super::fake::os_seed;\n    #[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }"),
+            ("use getrandom::u64 as os_seed;", "#[test]\n    fn t() {\n        assert_eq!(key.os_seed() + other::os_seed(), 1);\n    }"),
+            ("use getrandom::u64 as os_seed;", "fn os_seed() -> u64 { 7 }\n    #[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }"),
+            ("#[cfg(not(test))]\nuse getrandom::u64 as os_seed;", test),
+            ("fn other() {\n    use getrandom::u64 as os_seed;\n}", test),
+            ("use seeds::u64 as os_seed;", test),
+        ] {
+            assert_eq!(found(import, body), [], "{import} {body}");
+        }
+    }
+
+    #[test]
     fn the_hit_is_on_the_line_of_the_source_and_takes_a_reason() {
         let src = "#[test]\nfn t() {\n    let a = 1;\n    let b: u8 = rand::random();\n    assert_eq!(f(b), a);\n}\n";
         let found = hits_in("crates/x/src/tests.rs", src);
@@ -293,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_of_a_pull_request_must_not_replace_the_seed() {
+    fn a_workflow_of_a_pull_request_must_not_name_the_seed() {
         let lines = |on: &str, line: &str| {
             let workflow = format!("{on}\njobs:\n  test:\n    {line}\n");
             problems(&[(CONFIG, "[env]\nPROPTEST_RNG_SEED = \"15\"\n".to_owned()), (".github/workflows/t.yml", workflow)])
@@ -301,28 +328,23 @@ mod tests {
         for line in [
             "PROPTEST_RNG_SEED: ${{ github.run_id }}",
             "PROPTEST_RNG_SEED: \"\"",
-            "PROPTEST_RNG_SEED: \"42 \"",
-            "- run: PROPTEST_RNG_SEED=$RANDOM cargo test",
-            "- run: echo \"PROPTEST_RNG_SEED=$GITHUB_RUN_ID\" >> \"$GITHUB_ENV\"",
-            "- run: |\n        {\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        } >> \"$GITHUB_ENV\"",
-            "- run: echo start; PROPTEST_RNG_SEED=$RANDOM cargo test",
-            "- run: LABEL=\"an echo here\" PROPTEST_RNG_SEED=$RANDOM cargo test",
-            "- run: export \"$(echo PROPTEST_RNG_SEED=$RANDOM)\"",
-            "- run: echo $(PROPTEST_RNG_SEED=$RANDOM cargo test)",
-            "- run: |\n        export \"$(\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"\n        cargo test",
-            "- \"run\": |\n        export `\n          echo PROPTEST_RNG_SEED=$RANDOM\n        `\n        cargo test",
-            // A quoted `)` does not end the substitution.
-            "- run: |\n        export \"$(\n          printf ')' >/dev/null\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"",
-            "- run: |\n        export \"$(\n          printf \"a)b\" >/dev/null\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\"",
-            "- run: 'export \"$(echo PROPTEST_RNG_SEED=$RANDOM)\"'",
-            "- run: source <(echo PROPTEST_RNG_SEED=$RANDOM)",
-            "- run: (PROPTEST_RNG_SEED=$RANDOM cargo test)",
-            // The shell has no seed, so these set an empty one.
-            "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\" >> \"$GITHUB_ENV\"",
-            "- run: PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test",
-            // No shell expands these.
-            "PROPTEST_RNG_SEED: $PROPTEST_RNG_SEED",
+            "PROPTEST_RNG_SEED: \"7}\"",
             "env: { PROPTEST_RNG_SEED: \"${PROPTEST_RNG_SEED}\" }",
+            "- run: PROPTEST_RNG_SEED=$RANDOM cargo test",
+            "- run: PROPTEST_RNG_SEED=\"7\"random cargo test",
+            "- run: $env:PROPTEST_RNG_SEED = Get-Random",
+            "- run: echo \"PROPTEST_RNG_SEED=42 invalid\" >> \"$GITHUB_ENV\"",
+            "- run: |\n        {\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        } >> \"$GITHUB_ENV\"",
+            "- run: |\n        export \"$(\n          case yes in\n            yes)\n              echo \"PROPTEST_RNG_SEED=random\";;\n          esac\n        )\"\n        cargo test",
+            // The lint does not read the shell, so a number, a printed seed and a comment count too.
+            "PROPTEST_RNG_SEED: \"7\"",
+            "- run: echo \"PROPTEST_RNG_SEED=$RANDOM\"",
+            "- run: cargo test # PROPTEST_RNG_SEED=$RANDOM",
+            // A comment that exempts needs the rule, a reason and the line right above.
+            "# test-lint: allow unseeded-random\n    PROPTEST_RNG_SEED: \"7\"",
+            "# test-lint: allow wall-clock the test needs it\n    PROPTEST_RNG_SEED: \"7\"",
+            "# test-lint: allow unseeded-random the test needs it\n    A: 1\n    PROPTEST_RNG_SEED: \"7\"",
+            "A: 1 # test-lint: allow unseeded-random the test needs it\n    PROPTEST_RNG_SEED: \"7\"",
         ] {
             for on in ["on:\n  pull_request:\n    paths: [a]", "on:\n  push:", "\"on\": [push, pull_request]", "on: pull_request"] {
                 let found = lines(on, line);
@@ -331,21 +353,11 @@ mod tests {
             assert_eq!(lines("on:\n  schedule:\n    - cron: \"1 2 * * *\"", line), [""; 0], "{line}");
         }
         for line in [
-            "PROPTEST_RNG_SEED: \"7\"",
-            "- run: PROPTEST_RNG_SEED=7 cargo test",
-            "- run: cargo test # PROPTEST_RNG_SEED=$RANDOM",
-            "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\"",
-            "- run: echo \"PROPTEST_RNG_SEED=$RANDOM\"",
-            // The substitution ends before the print, or is in another step.
-            "- run: |\n        day=$(\n          date\n        )\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
-            "- run: test $((1 + 1)\n    - run: |\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
-            "- run: |\n        grep -F '(' a.txt\n        echo \"PROPTEST_RNG_SEED=$RANDOM\"",
-            // A subshell prints its text.
-            "- run: |\n        (\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        )\n        cargo test",
-            "- run: (echo \"PROPTEST_RNG_SEED=$RANDOM\")",
-            "- run: echo \"$(date) PROPTEST_RNG_SEED=$RANDOM\"",
-            "- run: printf 'PROPTEST_RNG_SEED: %s' \"$PROPTEST_RNG_SEED\"",
-            "- run: env -u PROPTEST_RNG_SEED cargo test",
+            "- run: cargo test",
+            "- run: OTHER_PROPTEST_RNG_SEED=random cargo test",
+            "- run: PROPTEST_RNG_SEEDS=random cargo test",
+            "# test-lint: allow unseeded-random the log shows the seed\n    - run: echo \"$PROPTEST_RNG_SEED\"",
+            "- run: echo \"$PROPTEST_RNG_SEED\" # test-lint: allow unseeded-random the log shows the seed",
         ] {
             assert_eq!(lines("on: pull_request", line), [""; 0], "{line}");
         }

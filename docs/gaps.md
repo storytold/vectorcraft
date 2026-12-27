@@ -173,7 +173,7 @@ The documented features that are still missing are in each area's
 | G1, G12 | None: Locate Object scrolls the Layers panel to an offscreen selection. | [#13273](https://github.com/storytold/vectorcraft/issues/13273) closed; merged interaction regression [#13466](https://github.com/storytold/vectorcraft/pull/13466) with fixture correction [#13492](https://github.com/storytold/vectorcraft/pull/13492). |
 | G6 | Direct spreadsheet workbook input and dedicated print-merge layout remain. CSV/TSV data sets and Actions Batch data set sources already support bulk personalization. | [#6029](https://github.com/storytold/vectorcraft/issues/6029); existing shared workbook integration is queued. |
 | G3 | None: the Materials menu opens its panel, with base material controls and the material catalog. | [#13072](https://github.com/storytold/vectorcraft/pull/13072) merged. |
-| G4 | The remembered size of the font family dropdown is in review. Variable-font CFF2 export, sample text in font menus and the Retype favorites filter are done. | [#13443](https://github.com/storytold/vectorcraft/pull/13443) open; [#13020](https://github.com/storytold/vectorcraft/pull/13020), [#13449](https://github.com/storytold/vectorcraft/pull/13449), [#13462](https://github.com/storytold/vectorcraft/pull/13462) merged. |
+| G4 | None: font-family dropdown size, variable-font CFF2 export, sample text in font menus and the Retype favorites filter are done. | [#13443](https://github.com/storytold/vectorcraft/pull/13443), [#13020](https://github.com/storytold/vectorcraft/pull/13020), [#13449](https://github.com/storytold/vectorcraft/pull/13449), [#13462](https://github.com/storytold/vectorcraft/pull/13462) merged. |
 | G12 | Confirm the profile default Fill and Stroke colors with the reporter. | [#13389](https://github.com/storytold/vectorcraft/issues/13389) open; [#13498](https://github.com/storytold/vectorcraft/pull/13498) merged. |
 
 Individual follow-up work is tracked in the issue queue. The
@@ -204,7 +204,8 @@ may still require current-build or platform validation.
 
 ## Ranked
 
-The hours of G2, G3, G4 and G6 follow the [area table](target-app-parity.md#feature-areas) (estimated 2026-12-22).
+The hours of G2, G3, G4 and G6 follow the [area table](target-app-parity.md#feature-areas) (G2 estimated 2026-12-27,
+the others 2026-12-22).
 The other rows keep their earlier estimates. A feature listed as done can be one whose code is written but whose
 pull request is still open, so a build can lack it ([counting rule](target-app-parity.md#how-this-was-measured-2026-10-10)).
 
@@ -217,7 +218,7 @@ pull request is still open, so a build can lack it ([counting rule](target-app-p
 | 5 | [G11 Correctness bugs in core tools](#g11-correctness-bugs-in-core-tools) | 6–13 | yes | [target-app-parity.md](target-app-parity.md) |
 | 6 | [G4 Advanced type](#g4-advanced-type) | 20–35 | core part | [type-parity.md](type-parity.md) |
 | 7 | [G12 Preferences and panels that don't act yet](#g12-preferences-and-panels-that-dont-act-yet) | 13–20 | yes | [ui-parity.md](ui-parity.md) |
-| 8 | [G2 Photoshop-style raster effects and the Effect Gallery](#g2-photoshop-style-raster-effects-and-the-effect-gallery) | 25–30 | no | [effects-parity.md](effects-parity.md) |
+| 8 | [G2 Photoshop-style raster effects and the Effect Gallery](#g2-photoshop-style-raster-effects-and-the-effect-gallery) | 4–10 | no | [effects-parity.md](effects-parity.md) |
 | 9 | [G13 Illustrator 2026 (30.x) additions](#g13-illustrator-2026-30x-additions) | 13–23 | no | [target-app-parity.md](target-app-parity.md) |
 | 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | no | [hardware-parity.md](hardware-parity.md) |
 | 11 | [G5 Brushes, symbols and libraries](#g5-brushes-symbols-and-libraries) | 2–12 | no | [target-app-parity.md](target-app-parity.md) |
@@ -227,7 +228,7 @@ pull request is still open, so a build can lack it ([counting rule](target-app-p
 | 15 | [G15 Performance budgets and a GPU renderer](#g15-performance-budgets-and-a-gpu-renderer) | 15–25 | budgets only | [hardware-parity.md](hardware-parity.md) |
 | 16 | [G16 Localization: remaining language work](#g16-localization-remaining-language-work) | 50–85 | no | [localization-parity.md](localization-parity.md) |
 | 17 | [G17 Ecosystem: third-party plug-ins](#g17-ecosystem-third-party-plug-ins) | 20–45 | no | — |
-| 18 | [G18 Generative AI features](#g18-generative-ai-features) | 30–60 | no | — |
+| 18 | [G18 Generative AI features](#g18-generative-ai-features) | not estimated | no | [target-app-parity.md](target-app-parity.md) |
 | 19 | [G19 Accessibility](#g19-accessibility) | 15–25 | no | [ui-parity.md](ui-parity.md) |
 
 **Alpha blockers:** none. Every core workflow passes the [alpha gate](roadmap.md#alpha-gate); G9 is the only
@@ -374,7 +375,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
-  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; groups with their own fill or stroke come in live where that paint can be rebuilt over their members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type, and on other art with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), not in `main` yet, which opens them as their drawn look; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled) and on type and images that qualify, when the art-style writer supports their appearance and effects, other objects' effects other than geometry effects left out, and other live objects written as their art
@@ -614,20 +615,23 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   export, where the type's outlines used to leave them out; bitmap glyphs (emoji) too, as images that hold their
   own pixels until a document takes them in; estimate unchanged.
 - **Done:** spell check (#4936): engine (`text.spelling.check` and `text.spelling.suggest` on craft-proof); custom dictionary and Ignore All (`text.spelling.addWord`, `removeWord`, `changeWord`, `dictionary`, `ignoreAll`); Auto Spell Check (`edit.autoSpellCheck`) with red wavy underlines and canvas context menu suggestions, Ignore All and Add to Dictionary; Edit › Edit Custom Dictionary…; and modal Check Spelling dialog (Edit › Spelling › Check Spelling…, and Spelling › Check Spelling… in the canvas context menu of type, `ui.checkSpelling`) with sentence context, suggestions list, "Change to" edit, Ignore, Ignore All, Change, Change All, Add to Dictionary, Done, Cancel, and keyboard navigation; Language packs for languages other than English, read from the Craft apps' shared font store, with `proof.packs`, `proof.installPack` and `proof.removePack` ; Edit › Preferences › Language Packs lists them (size, what each provides, licence) with Install, Remove, progress and errors, and a dismissible bar over the canvas offers a pack when the downloaded list contains one for a document language without a dictionary (`proof.packs` `missing`); the person's own click turns downloading on, an injected one never does; the web build has no packs yet (craft-libs#745). Estimate unchanged.
-- **Missing, type core:** character settings chosen with nothing selected do not become the settings of new type (font,
-  leading, scale, baseline shift, OpenType; the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057) gives new type the font, style and size
-  last set on a selection, and `main` starts it from `[Normal Character Style]`);
-  automatic hyphenation without an installed Language pack with patterns in some languages (Catalan, Swedish, Norwegian,
+- **Done:** character settings chosen with no type selected apply to new type
+  ([#14132](https://github.com/storytold/vectorcraft/pull/14132)).
+- **Written, not in `main` yet:** new type takes the font, style and size last set on a selection, in the open pull request
+  [#2057](https://github.com/storytold/vectorcraft/pull/2057).
+- **Missing, type core:** automatic hyphenation without an installed Language pack with patterns in some languages (Catalan, Swedish, Norwegian,
   Czech, Croatian and Serbian among them); CPAL palette variables, some bitmap glyph types and color
   glyphs in ruby; the split caret on paths and at warichu boundaries, and the composer choice and diacritic positions in `.ai`, EPS and PDF files.
-- **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
-  Paragraph panel's menu) and import and export of `.mjk` files; the Retype
-  panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
+- **Missing, advanced type:** the Mojikumi Settings dialog (custom Mojikumi sets are defined through commands and
+  chosen in the Paragraph panel's menu) and import and export of `.mjk` files; and
+  the rest of Retype recognition. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart or just touch, dark on a
   light background or light on a dark one, or both in one image. Upright outlined letters united into one contour are read when
-  they overlap a little. United outlines that are turned, deeply overlapping letters,
+  they overlap a little. The scan mode on the canvas is done
+  ([#14184](https://github.com/storytold/vectorcraft/pull/14184)). United outlines that are turned, deeply overlapping letters,
+  Japanese glyphs whose parts are separate paths,
   compound outlined words in the panel's list, and near matches of outlines against
   installed fonts that are not loaded in the panel's list remain.
 - **Requested, not a documented feature:** optional preservation of font sizes during group scaling (#1034 enhancement).
@@ -737,7 +741,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the pixel-filter pipeline and all 57 Photoshop-style filters (Artistic, Blur, Brush Strokes, Distort, Pixelate,
   Sharpen, Sketch, Stylize, Texture, Video), with live preview and editable native settings. Smart Blur supports Edge Only and Overlay Edge
   modes. Per-filter detail: [effects-parity.md](effects-parity.md).
-- **Missing:** the filters are original approximations, and their look has not been compared with the documented effects.
+- **Done:** the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720).
+- **Missing:** another pass over the look of Ink Outlines, Crosshatch, Sumi-e, Plastic Wrap, Colored Pencil, Rough Pastels and Underpainting. All filters are original approximations.
 - **Estimate:** 4–10 h.
 
 ## G13 Illustrator 2026 (30.x) additions
@@ -913,7 +918,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, and renaming graphics.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, such as selecting a gradient stop; reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; and Place Linked in the Libraries panel.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -923,10 +928,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Extrude & Bevel, Inflate and Rotate with Position presets ([three-d.md](three-d.md), #1407). Colored Inflate has automatic smooth vector lighting from shared membrane normals. White-light Inflate keeps its polygon shading. Every 3D facet's seam has round joins ([three-d.md](three-d.md#seams)). All four take one to ten colored directional lights, with neutral ambient applied once, a light list and independent previewing controls. Standard, Diffuse, Top Left and Right select original rigs, shared with commands; manual settings show Custom. The first light casts a shadow ([three-d.md](three-d.md#shadows)), and graphics map onto 3D surfaces ([three-d.md](three-d.md#graphics)).
 - **Done:** base material properties, the document and local material libraries, the material catalog
   ([#13072](https://github.com/storytold/vectorcraft/pull/13072)), and shadows from every light in Render Settings › Rendered.
-- **Written, not in `main` yet:** Delete Graphic, which removes a graphic from the 3D and Materials panel, in the open pull
-  request [#14031](https://github.com/storytold/vectorcraft/pull/14031). On `main`, Remove Graphic takes a mapped graphic off the object.
-- **Missing:** Substance materials and a counterpart to the documented material library,
-  ray-traced rendering, exact visibility for intersecting and concave surfaces in the shaded view, Rendered mode for
+- **Done:** Delete Graphic, which removes a graphic from the 3D and Materials panel
+  ([#14031](https://github.com/storytold/vectorcraft/pull/14031)). Remove Graphic takes a mapped graphic off the object.
+- **Missing:** Substance materials, ray-traced rendering, exact visibility for intersecting and concave surfaces in the shaded view, Rendered mode for
   gradients, patterns, mapped graphics and group masks,
   and in 3D export some gradients and patterns (exported in one color: the list is under 3D assets in [mcp.md](mcp.md#3d-assets)).
   Graphics on planes, on Extrude & Bevel's caps and side and on Revolve's side, and the Map Art of the Classic effects,
@@ -962,8 +966,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** the members of the document object model that still report "not available yet" (the
   `loadAction` method and members of the page item, text and layer classes among them); AppleScript
   beyond documents and running scripts (making objects, setting properties, and the art inside a document), and
-  a VBScript host; the steps with values that no published source explains, of action sets loaded from `.aia` files;
-  and Batch's Place Object in Same Document and Log Errors To File. The
+  a VBScript host; and the steps with values that no published source explains, of action sets loaded from `.aia` files. The
   `export` and `import` statements between script engines are not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
@@ -1135,11 +1138,17 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   side by side and inserts the ticked ones beside it as one undo step (`conceptVector.*`). Providers plug in
   by id (`crates/engine/src/concept_vector.rs`), and a request to any provider makes up to 8 variations; the
   only provider is built in and makes five offline Image Trace styles.
-- **Missing:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
-  Concept to Vector's prompt-led generation and raster output, Prompt to Edit, Rewrite Text, Turntable views. In the reference
-  app these run on cloud models; ours would be a pluggable provider.
-- **Needs:** an owner decision on models and providers.
-- **Estimate:** 30–60 h after that decision.
+- **Done:** the ArtCraft account sign-in with the credit balance
+  ([#14801](https://github.com/storytold/vectorcraft/pull/14801)), and AI Enlarge in Image Trace, which uses no credits
+  ([#14928](https://github.com/storytold/vectorcraft/pull/14928)).
+- **Done:** Generate Image, which makes a picture from a description with ArtCraft credits and places or traces it
+  ([#15219](https://github.com/storytold/vectorcraft/pull/15219)), and the ArtCraft Library panel with the pictures of
+  the account ([#15243](https://github.com/storytold/vectorcraft/pull/15243)).
+- **Missing:** Turntable views ([#6319](https://github.com/storytold/vectorcraft/issues/6319)).
+- **Not counted as gaps:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
+  Concept to Vector's prompt-led generation and raster output, Prompt to Edit and Rewrite Text. VectorCraft does not
+  have them, by its own choice.
+- **Estimate:** none for Turntable views yet.
 
 ## G19 Accessibility
 
@@ -1178,7 +1187,7 @@ darker one (Reverse Traps: the other way, but not a rich black), with Thickness,
 Traps with Process Color, and in the effect Precision and Remove Redundant Points. The panel's Trap is one undo
 step and groups the traps above the topmost selected object, or inside the clip group or see-through group that holds
 the art they trap. Effect › Pathfinder is complete (13/13); the Live
-vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Gradient and pattern fills trap too, by
+vector effects missing list names only Trap's freeform and contour gradients. Gradient and pattern fills trap too, by
 VectorCraft's own rules (`docs/mcp.md`). Left: freeform and contour gradients don't trap, and
 the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
 `crates/engine-tests-files/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.
