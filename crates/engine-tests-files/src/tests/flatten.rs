@@ -1766,7 +1766,8 @@ fn files_show_the_paint_of_a_clipping_path_under_see_through_art_above() {
 }
 
 /// Flatten Transparency of all the art keeps the opaque paint of a clipping path under the flat art of
-/// a layer above: a clipping layer then flattens with its clipping path.
+/// a layer above: a clipping layer then flattens with its clipping path. The clip group whose path
+/// paints becomes part of the image.
 #[test]
 fn flattening_keeps_the_paint_of_a_clipping_path_under_see_through_art_above() {
     let _settings = settings_lock();
@@ -1775,7 +1776,7 @@ fn flattening_keeps_the_paint_of_a_clipping_path_under_see_through_art_above() {
         let before = picture(&s);
         run(&mut s, "select.all", json!({}));
         let (_, vector, rasterized) = flatten(&mut s, json!({}));
-        assert!(vector > 0 && rasterized == 0, "{kind}: {vector} regions and {rasterized} images");
+        assert!(vector > 0 && rasterized == 1, "{kind}: {vector} regions and {rasterized} images");
         let d = &s.doc().unwrap().doc;
         assert!(!d.node(holder).is_some_and(Node::clips), "{kind}: the clipping path was flattened");
         assert!(!d.layers.iter().any(|l| l.shows_transparency()), "{kind}");
@@ -2045,8 +2046,10 @@ fn hidden_objects_of_a_flattened_layer_keep_the_place_of_random_transforms() {
                 Ok((layer.id, group_id, hidden_id))
             })
             .unwrap();
-        let (_, vector, _) = flatten(&mut s, json!({"ids": [layer.0]}));
-        assert!(vector > 0 && !exists(&s, group.0), "clips {clips}: the shown art was flattened");
+        let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [layer.0]}));
+        // A clipping layer whose path paints becomes an image, and the other layer a region.
+        let expected = if clips { vector == 0 && rasterized == 1 } else { vector > 0 && rasterized == 0 };
+        assert!(expected && !exists(&s, group.0), "clips {clips}: {vector} regions and {rasterized} images");
         let d = &s.doc().unwrap().doc;
         let around = d.ancestry(hidden).unwrap();
         let effects = around.iter().filter_map(|id| d.node(*id)).flat_map(|n| n.appearance.effects.iter());
@@ -2118,7 +2121,8 @@ fn flattening_the_inner_clipping_layer_keeps_the_outer_clipping_layer() {
     let before = picture(&s);
     run(&mut s, "select.all", json!({}));
     let (mut ids, vector, rasterized) = flatten(&mut s, json!({}));
-    assert!(vector > 0 && rasterized == 0);
+    // The inner clip group stays in the image, because its path paints.
+    assert!(vector > 0 && rasterized == 1, "{vector} regions and {rasterized} images");
     let outer_after = node(&s, outer.0);
     assert!(outer_after.clips());
     assert_eq!(outer_after.children(), outer_before.children());
