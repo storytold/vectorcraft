@@ -244,18 +244,33 @@ impl SeparationLosses {
     }
 }
 
+/// Run `run`, which bakes effects of `doc` for a print job with `set`. In separations, the pieces
+/// that it cuts gradient meshes into keep the inks they mix ([`vectorcraft_doc::with_mesh_inks`]),
+/// for the plates to print.
+pub fn keeping_mesh_inks<T>(doc: &Document, set: &PrintSettings, run: impl FnOnce() -> T) -> T {
+    if set.output.mode == OutputMode::Separations { plates::with_mesh_plates(doc, set, run) } else { run() }
+}
+
 /// The printed document and what its separation art lost.
 fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
+    keeping_mesh_inks(doc, set, || prepare_art(doc, set))
+}
+
+fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
     let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
-    vectorcraft_brush::scope_placed_brushes(&mut kept);
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() };
-    let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
     let separations = set.output.mode == OutputMode::Separations;
-    let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
-    let mut d = baked.unwrap_or(kept);
+    let bake = || {
+        vectorcraft_brush::scope_placed_brushes(&mut kept);
+        let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
+        let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
+        baked.unwrap_or(kept)
+    };
+    // Keep the source inks of baked mesh pieces when the output device makes the plates.
+    let mut d = if set.output.mode == OutputMode::InRip { vectorcraft_doc::symbol_overrides::with_source_inks(bake) } else { bake() };
     composite_overprints(&mut d, set);
     let losses = separation_overprint_black(&mut d, set);
     (Cow::Owned(d), losses)
@@ -266,7 +281,8 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
 /// The caller must render raster effects first, as for [`printed_document`], and render the
 /// returned document with character overprints enabled.
 pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
-    let printed = vectorcraft_effects::keeping_spot_blends(|| printed_document(doc, set));
+    let print = || vectorcraft_effects::keeping_spot_blends(|| printed_document(doc, set));
+    let printed = plates::with_mesh_plates(doc, set, print);
     Separator::new(&printed, set, false).plate(ink)
 }
 
@@ -1327,7 +1343,8 @@ fn print_inner(
         // Draw overprinting characters with the same blend as their appearance rows.
         ex.darken_overprints =
             separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate);
-        // Composite output shows the RGB and Lab stops of a spot gradient as they are.
+        // Composite output shows the RGB and Lab stops of a spot gradient as they are. A file that the
+        // output device separates keeps the inks.
         ex.shown_colors = opts.settings.output.mode == OutputMode::Composite;
         ex.left_out = left_out.clone();
         if opts.settings.output.mode == OutputMode::InRip {

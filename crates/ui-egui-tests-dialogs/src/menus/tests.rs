@@ -586,6 +586,7 @@ fn last_effect_dialog_and_view_toggles() {
         ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator"),
         ("view.livePaintGaps", "Show Live Paint Gaps", "Hide Live Paint Gaps"),
         ("view.curvatureComb", "Show Curvature Comb", "Hide Curvature Comb"),
+        ("view.fontMetricGuides", "Show Font Metric Guides", "Hide Font Metric Guides"),
         ("type.hiddenCharacters", "Show Hidden Characters", "Hide Hidden Characters"),
         ("view.template", "Hide Template", "Show Template"),
     ] {
@@ -648,6 +649,25 @@ fn optical_margin_alignment_is_a_checked_type_menu_item() {
     app.run("type.orientation.vertical", json!({})).unwrap();
     assert_eq!(checked(&app, "type.orientation.vertical", &Value::Null), Some(true));
     assert_eq!(checked(&app, "type.orientation.horizontal", &Value::Null), Some(false));
+}
+
+/// #15623: Type › Area Type Options is off while only type on a path is selected and Type on a Path
+/// Options is on, and the other way around for area type.
+#[test]
+fn the_type_options_items_follow_the_kind_of_the_selected_type() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let menu = menu_nodes("Type");
+    let [area_options] = &ids_labelled(&menu, "Area Type Options…")[..] else { panic!("one Area Type Options item") };
+    let on_a_path = submenu_nodes(&menu, "Type on a Path").unwrap_or_default();
+    let [path_options] = &ids_labelled(on_a_path, "Type on a Path Options…")[..] else { panic!("one Type on a Path Options item") };
+    let path = app.run("path.create", json!({"d": "M60 150 L340 150"})).unwrap()["id"].clone();
+    let on_path = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [60, 150]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [on_path]})).unwrap();
+    assert_eq!((enabled(&app, area_options), enabled(&app, path_options)), (false, true), "type on a path");
+    let area = app.run("text.create", json!({"x": 10, "y": 400, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [area]})).unwrap();
+    assert_eq!((enabled(&app, area_options), enabled(&app, path_options)), (true, false), "area type");
 }
 
 /// Type › Dynamic Text runs `type.dynamicText`, is enabled for point type and for type on a path
@@ -1713,6 +1733,97 @@ fn grid_option_commands_flip_their_preference() {
     assert_eq!(app.run("view.grid.snapNudges", Value::Null).unwrap(), json!(!nudges));
     assert_eq!(app.session.prefs.snap_keyboard_nudges_to_grid, !nudges);
     assert_eq!(document(&app), before);
+}
+
+/// The Selection Options commands choose the selection box's rule or turn a switch the other way, return the new value
+/// and are checked by it. They make no undo step, refuse parameters, and leave the rule in use as it is.
+#[test]
+fn selection_options_commands_set_the_preferences() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let none = json!({});
+    for (id, value) in [("boxEnclosed", "enclosed"), ("boxDirectional", "directional"), ("boxTouching", "touching")] {
+        let id = format!("selectionOptions.{id}");
+        assert_eq!(checked(&app, &id, &none), Some(false), "{id}");
+        assert_eq!(app.run(&id, json!({})).unwrap(), json!(value), "{id}");
+        assert_eq!(checked(&app, &id, &none), Some(true), "{id}");
+        assert_eq!(app.run(&id, json!({})).unwrap(), json!(value), "{id} again keeps the rule");
+        assert_eq!(app.session.prefs.marquee_selection, value);
+    }
+    let click = "selectionOptions.objectByPathOnly";
+    assert_eq!(app.run(click, json!({})).unwrap(), json!(true));
+    assert_eq!(checked(&app, click, &none), Some(true));
+    assert_eq!(app.run(click, json!({})).unwrap(), json!(false), "a second run turns it off");
+    assert_eq!(checked(&app, click, &none), Some(false));
+    for id in ["selectionOptions.boxEnclosed", click] {
+        assert!(app.run(id, json!({"on": true})).is_err(), "{id} takes no parameters");
+    }
+    assert_eq!(app.session.prefs.marquee_selection, "touching", "a refused command changes nothing");
+    assert!(!app.session.prefs.object_selection_by_path_only);
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+}
+
+/// Settings that hold a selection box rule this version does not have show Touching, the rule the tool then follows,
+/// and choosing Touching saves it.
+#[test]
+fn an_unknown_selection_box_rule_shows_as_touching() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs.marquee_selection = "lasso".into();
+    let none = json!({});
+    assert_eq!(checked(&app, "selectionOptions.boxTouching", &none), Some(true));
+    assert_eq!(checked(&app, "selectionOptions.boxEnclosed", &none), Some(false));
+    assert_eq!(checked(&app, "selectionOptions.boxDirectional", &none), Some(false));
+    app.run("selectionOptions.boxTouching", json!({})).unwrap();
+    assert_eq!(app.session.prefs.marquee_selection, "touching");
+}
+
+/// Edit › Keyboard Shortcuts lists the Selection Options commands under Window › Control, with no key of their own.
+#[test]
+fn selection_options_commands_take_a_shortcut() {
+    use crate::shortcut_editor as ed;
+    const ID: &str = "selectionOptions.boxEnclosed";
+    let entry = ed::entry(ID).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Selection Box: Fully Enclosed", "Window › Control"));
+    assert_eq!(ed::default_of(ID), None, "no default key");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    crate::tests::synthetic::key_frame(&mut app, &crate::testing::ui_context(), vec![]);
+    app.run("shortcuts.set", json!({"id": ID, "shortcut": "Cmd+Alt+Shift+Q"})).unwrap();
+    let rows = app.run("shortcuts.list", json!({ "query": ID })).unwrap();
+    let row = rows.as_array().and_then(|rows| rows.iter().find(|row| row["id"] == ID)).expect("listed");
+    let typed = craft::keymap::Binding::parse("Cmd+Alt+Shift+Q").unwrap().trigger.to_string();
+    assert_eq!(row["shortcut"], json!(typed));
+}
+
+/// A New Type Options command turns its preference the other way, returns the new value and is checked by it. It makes no
+/// undo step and refuses parameters, which change nothing.
+#[test]
+fn new_type_options_commands_turn_the_preferences() {
+    const ID: &str = "newTypeOptions.autoSizeAreaType";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for on in [true, false] {
+        assert_eq!(app.run(ID, json!({})).unwrap(), json!(on));
+        assert_eq!(app.session.prefs.auto_size_area_type, on);
+        assert_eq!(app.ui.engine_prefs["autoSizeAreaType"], json!(on), "saved with the UI state");
+        assert_eq!(checked(&app, ID, &json!({})), Some(on));
+    }
+    for params in [json!({"on": true}), json!([true])] {
+        assert!(app.run(ID, params.clone()).is_err(), "{params}");
+    }
+    assert!(!app.session.prefs.auto_size_area_type, "a refused command changes nothing");
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+}
+
+/// Edit › Keyboard Shortcuts lists the New Type Options commands under Window › Control, with no key of their own.
+#[test]
+fn new_type_options_commands_are_listed_for_a_shortcut() {
+    use crate::shortcut_editor as ed;
+    const ID: &str = "newTypeOptions.typedLists";
+    let entry = ed::entry(ID).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Start Lists From Typed Markers", "Window › Control"));
+    assert_eq!(ed::default_of(ID), None, "no default key");
 }
 
 /// Selection & Anchor Display › Zoom to Selection (#394): Zoom In and Zoom Out bring the

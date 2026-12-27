@@ -402,7 +402,6 @@ impl Membrane {
                 if inside[k] {
                     continue;
                 }
-                let d_out = edges.distance(node(i, j));
                 let mut slopes = vec![];
                 for (di, dj) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
                     let (ni, nj) = (i as isize + di, j as isize + dj);
@@ -413,6 +412,9 @@ impl Membrane {
                     slopes.push(phi[idx(ni as usize, nj as usize)] / d_in);
                 }
                 if !slopes.is_empty() {
+                    // Measured for these nodes alone: finding the edge nearest to a node far from a
+                    // small shape searches all of the shape's buckets.
+                    let d_out = edges.distance(node(i, j));
                     ext[k] = -d_out * slopes.iter().sum::<f64>() / slopes.len() as f64;
                 }
             }

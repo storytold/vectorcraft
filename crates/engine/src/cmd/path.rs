@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
 use craft_pathops::addons::pathtools::COINCIDENCE;
+use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
@@ -91,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -700,15 +701,53 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
     Ok(on)
 }
 
-/// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
-/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
-/// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
-/// the preference existed.
-pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
-    let default = s.prefs.reshape_keeps_handle_angles && !s.replaying();
-    let on = switch_or(p, "keepAngles", default, cmd)?;
-    s.note_journal("keepAngles", json!(on));
-    Ok(on)
+/// How a segment reshape (`path.reshapeSegment`, `object.blend.spine.reshapeSegment`) moves the
+/// segment's handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentBend {
+    /// Both move alike.
+    Even,
+    /// The one nearer the grabbed point moves more.
+    NearPointer,
+    /// Both keep their directions and only change length.
+    KeepAngles,
+    /// Both stand at right angles to the line between the anchors (Shift).
+    Perpendicular,
+}
+
+impl SegmentBend {
+    /// The bend the params ask for: `perpendicular` wins over `keepAngles`, and that over
+    /// `nearPointer`. The last two default to their preferences in Selection & Anchor Display. They are
+    /// noted in the journal as [`interpolates_handles`] notes its param, and a saved step without
+    /// one bends as it did before its preference existed.
+    pub(crate) fn from_params(s: &mut Session, p: &Value, cmd: &str) -> Result<Self> {
+        let live = !s.replaying();
+        let perpendicular = switch_or(p, "perpendicular", false, cmd)?;
+        let keep_angles = switch_or(p, "keepAngles", live && s.prefs.reshape_keeps_handle_angles, cmd)?;
+        let near_pointer = switch_or(p, "nearPointer", live && s.prefs.reshape_bends_near_pointer, cmd)?;
+        s.note_journal("keepAngles", json!(keep_angles));
+        s.note_journal("nearPointer", json!(near_pointer));
+        Ok(if perpendicular {
+            Self::Perpendicular
+        } else if keep_angles {
+            Self::KeepAngles
+        } else if near_pointer {
+            Self::NearPointer
+        } else {
+            Self::Even
+        })
+    }
+
+    /// Bend segment `seg` of `sp` so its point at `t` moves by `dv`. False when it can't.
+    pub(crate) fn apply(self, sp: &mut SubPath, seg: usize, t: f64, dv: Vec2) -> bool {
+        match self {
+            Self::Perpendicular => sp.bend_segment_perpendicular(seg, t, dv),
+            Self::KeepAngles => sp.bend_segment_keeping_angles(seg, t, dv),
+            // A straight segment always bows evenly: handles pulled out of its anchors would curl its ends (#9225).
+            Self::NearPointer if !sp.segment_is_line(seg) => reshape_segment(sp, seg, t, dv, ReshapeMode::Free),
+            Self::NearPointer | Self::Even => sp.bend_segment(seg, t, dv),
+        }
+    }
 }
 
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. The selected
@@ -1408,12 +1447,84 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect::<Result<Vec<_>>>()?,
     );
+    if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return set_type_anchors(s, id, &data);
+    }
     s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         *path_mut(d, id)? = data;
         super::object::resnap(d, id);
         if let Some(path) = d.node(id).and_then(Node::path_data) {
             forget_lost_points(sel, id, &path.subpaths);
         }
+        Ok(())
+    })?;
+    ok()
+}
+
+/// Whether `a` and `b` have the same subpaths and anchors, with every point within 1e-9 pt: a type
+/// path is kept in the type's own space, so its document coordinates carry rounding.
+fn same_outline(a: &PathData, b: &PathData) -> bool {
+    a.subpaths.len() == b.subpaths.len()
+        && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
+            a.closed == b.closed
+                && a.anchors.len() == b.anchors.len()
+                && a.anchors
+                    .iter()
+                    .zip(&b.anchors)
+                    .all(|(a, b)| a.kind == b.kind && a.p.distance(b.p) < 1e-9 && a.h_in.distance(b.h_in) < 1e-9 && a.h_out.distance(b.h_out) < 1e-9)
+        })
+}
+
+/// `path.setAnchors` on type: replaces the type path of area type or type on a path outside
+/// perspective with `data`, in document space, and lays the type out again. The outline the type has
+/// already records no undo step. Type that is hidden or locked, or on a locked artboard, is refused.
+fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Value> {
+    const C: &str = "path.setAnchors";
+    let refused = |why: &str| bad(C, format!("the type path of object {id} {why}"));
+    let d = &s.doc()?.doc;
+    let limit = d.coord_limit();
+    let node = d.node(id).ok_or(EngineError::NoNode(id))?;
+    if !super::select::has_selectable_type_path(node) {
+        return Err(bad(C, format!("object {id} is not a path, area type or type on a path outside perspective")));
+    }
+    if !d.is_editable(id) {
+        return Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0)));
+    }
+    let NodeKind::Text(t) = &node.kind else { return Err(EngineError::NoNode(id)) };
+    if t.type_path_outline().is_some_and(|now| same_outline(&now, data)) {
+        return ok();
+    }
+    if data.subpaths.is_empty() || data.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
+        return Err(refused("needs at least two anchors in each subpath"));
+    }
+    if !data.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit)) {
+        return Err(refused("would reach past the canvas"));
+    }
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
+        let placed = if matches!(t.kind, TextKind::Area { .. }) {
+            super::typecmd::reshape_area_with(t, |t| {
+                let height = |t: &TextObject| match &t.kind {
+                    TextKind::Area { frame } => frame.bounds().map(|b| b.height()),
+                    _ => None,
+                };
+                let was = height(t);
+                if !t.set_type_path_outline(data) {
+                    return false;
+                }
+                // A frame that is not a rectangle keeps Auto Size waiting, so any new height ends it.
+                if t.area.fit == AreaFit::AutoHeight && was.zip(height(t)).is_some_and(|(a, b)| (a - b).abs() > 1e-6) {
+                    t.area.fit = AreaFit::None;
+                }
+                true
+            })
+        } else {
+            super::typecmd::replace_on_path(t, data)
+        };
+        if !placed {
+            return Err(refused("cannot take that geometry"));
+        }
+        forget_lost_points(sel, id, &data.subpaths);
         Ok(())
     })?;
     ok()

@@ -1,4 +1,4 @@
-use super::entries::{Drawn, Inputs, Made, raster_bytes};
+use super::entries::{Drawn, Inputs, LettersGrid, Made, raster_bytes};
 use super::work::RasterCharge;
 use super::{
     Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Node, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) use vectorcraft_doc::appearance::MAX_RASTERIZE;
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -53,10 +55,6 @@ pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
     px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
 }
 
-/// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
-/// draws the content again inside the one after it.
-pub(super) const MAX_RASTERIZE: usize = 16;
-
 /// The columns and rows of the image Rasterize `r` makes over `rect` (whole pixels of the image,
 /// `line` points wide at the document's raster effects resolution). `None` when the image would
 /// hold more than [`PIXEL_BUDGET`] pixels or be wider or taller than [`crate::MAX_RASTER_SIDE`].
@@ -65,6 +63,18 @@ pub(super) fn image_size(r: &effects::Rasterize, rect: Rect, line: f64) -> Optio
     let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
     let side = f64::from(crate::MAX_RASTER_SIDE);
     (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= rasterize_budget()).then_some((cols as u16, rows as u16))
+}
+
+/// The view and the edge smoothing that the image Rasterize `r` makes over `rect` draws its art with
+/// (`line` points a row at the document's raster effects resolution): the effect's own
+/// anti-aliasing, whatever the view or the export draws with.
+pub(super) fn image_grid(r: &effects::Rasterize, rect: Rect, line: f64) -> LettersGrid {
+    let anti_alias = match (r.anti_alias, r.hinted) {
+        (false, _) => crate::AntiAlias::None,
+        (true, true) => crate::AntiAlias::Type,
+        (true, false) => crate::AntiAlias::Art,
+    };
+    (r.to_pixels(rect, line), anti_alias)
 }
 
 #[cfg(test)]
@@ -1225,8 +1235,15 @@ pub(crate) struct PixelEntry {
     /// Whether the frame that made this raster was exact ([`Frame::exact_pans`]). Such a raster is
     /// drawn again after whole-pixel pans only, never resampled at a fractional offset.
     pub(super) exact_pans: bool,
-    /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
-    /// the view, sampling phase and rect they were made for, and their top-left against the
+    /// The part of a pixel that its type was put on whole pixels for ([`Frame::type_phase`]): the
+    /// raster is made again at another one. A raster with [`Self::pan`] draws resampled there
+    /// instead, and holds the part of the last frame that drew it, as its view copy does.
+    pub(super) phase: Option<[i64; 2]>,
+    /// The grid that its type was drawn on, when effects clip to that type
+    /// ([`super::entries::Letters::seen`]). It lies in the document, so a pan leaves it as it is.
+    pub(super) drawn: Option<LettersGrid>,
+    /// For a raster with [`Self::pan`], its pixels resampled to the device pixels of the last frame
+    /// that drew it, the view, sampling phase and rect they were made for, and their top-left against the
     /// anchor's view position: a frame they serve copies them ([`Renderer::draw_kept`]). Copies
     /// that alone exceed the cache budget are not made. When the cache exceeds its budget,
     /// [`Renderer::trim_fx_rasters`] goes through the frames least recently drawn first, and

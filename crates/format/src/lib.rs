@@ -70,8 +70,8 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked,
-    write_atomic_with, write_new_checked, write_new_with,
+    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic,
+    write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -335,11 +335,13 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     d.guides_to_saved();
     // Older apps don't know placed documents: they get the art the objects show, with its
     // resources. Otherwise resources only exporting adds are never saved. The images and placed
-    // documents in the stored brushes' art count as those in the layers do.
+    // documents in the stored brushes' art, and the designs its graphs name, count as those in the
+    // layers do.
+    if version < PLACED_SINCE {
+        placed_as_groups(&mut d);
+    }
     let linked = with_brush_art(&mut d, |d| {
-        if version < PLACED_SINCE {
-            placed_as_groups(d);
-        } else {
+        if version >= PLACED_SINCE {
             d.drop_placed_resources();
         }
         d.linked_only_images()
@@ -389,12 +391,12 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
 /// `f` run on `d` with the art of its stored brushes set on it with the ids it is stored with
 /// ([`StoredArt::mount_as_stored`]); the brushes whose art `f` changed are then written back into
 /// the library, and the art is taken off `d` again. `f` runs on `d` as it is when no stored brush's
-/// art holds an image or a placed document, or when art is set on `d` already.
+/// art holds an image, a placed document or a graph, or when art is set on `d` already.
 pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -> T {
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    let art = StoredArt::read(d);
+    let art = StoredArt::read_with_graphs(d);
     if art.is_empty() {
         return f(d);
     }
@@ -426,17 +428,41 @@ pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt)
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
 /// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
-/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
-/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). The brushes their
+/// strokes draw with join the document's ([`vectorcraft_brush::carry_placed_brushes`]). Without a
+/// placed document, the resources only exporting adds are dropped
+/// ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
-    with_brush_art(d, |d| {
-        if d.has_placed() {
-            *d = d.with_editable_placed_art().into_owned();
-            d.placed_as_groups();
-        } else {
+    fn as_groups(d: &mut Document) {
+        *d = d.with_editable_placed_art().into_owned();
+        d.placed_as_groups();
+    }
+    let joined = with_brush_art(d, |d| {
+        if !d.has_placed() {
             d.drop_placed_resources();
+            return false;
         }
+        let joined = match vectorcraft_brush::carry_placed_brushes(d, true) {
+            std::borrow::Cow::Owned(joined) => Some(joined),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let any = joined.is_some();
+        if let Some(joined) = joined {
+            *d = joined;
+        }
+        as_groups(d);
+        any
     });
+    if joined {
+        // The art of the brushes that joined can show placed documents too. The brushes of those
+        // files have joined with them.
+        with_brush_art(d, |d| {
+            if d.has_placed() {
+                as_groups(d);
+            }
+        });
+        d.clear_carried_brushes();
+    }
 }
 
 /// Serialize a document (pretty = human-diffable) in [`version_for`] it. Editing-mode working
@@ -483,6 +509,14 @@ const JSON_CHUNK: usize = 64 << 10;
 /// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
 /// written can't hold.
 pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
+    save_to_capped(doc, o, u64::MAX, w)
+}
+
+/// [`save_to`] for a reader that uses [`load_file_capped`] with the same `max`: a compressed save fails
+/// when the document's JSON, or the images and profiles after it, take more than `max` bytes unpacked
+/// (at most [`MAX_JSON`] and [`MAX_BLOBS`]).
+pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) -> Result<Limited, FormatError> {
+    let (max_json, max_blobs) = (max.min(MAX_JSON), max.min(MAX_BLOBS));
     o.check()?;
     let pretty = o.pretty && !o.compress;
     let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
@@ -542,14 +576,14 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
     if o.compress {
         let json = out.written().unwrap_or(0);
         let tail: Vec<u64> = out_blobs.parts().iter().map(|p| p.bytes.len() as u64).collect();
-        if json > MAX_JSON {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, MAX_JSON >> 20)));
+        if json > max_json {
+            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, max_json >> 20)));
         }
         if let Some(big) = tail.iter().find(|&&n| n > MAX_BLOB) {
             return Err(FormatError::TooBigToCompress(format!("an image of {} MB, at most {} MB", big >> 20, MAX_BLOB >> 20)));
         }
-        if out_blobs.len() > MAX_BLOBS {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, MAX_BLOBS >> 20)));
+        if out_blobs.len() > max_blobs {
+            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, max_blobs >> 20)));
         }
     }
     out_blobs.write_to_with(&mut out, |out, mime| out.packed(is_packed(mime))).map_err(encode_err)?;
