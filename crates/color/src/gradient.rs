@@ -9,7 +9,7 @@ use crate::freeform::Freeform;
 use crate::{Color, ContourGradient};
 
 mod image;
-pub use image::image_area;
+pub use image::{image_area, shown_area};
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod spot;

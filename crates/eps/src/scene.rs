@@ -21,6 +21,7 @@ use vectorcraft_doc::{
     AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
     TextRun,
 };
+use vectorcraft_effects::contour::ContourRaster;
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text};
 use vectorcraft_pdf::CmykImages;
@@ -1250,16 +1251,7 @@ impl<'a> Scene<'a> {
         if let Paint::Gradient(g) = p
             && g.contour().is_some()
         {
-            let (body, warnings) = (self.body.len(), self.warnings.len());
-            let (placed, codes, left_out) = (self.placements.len(), self.codes.len(), self.left_out);
-            let image = self.contour_image(g, bp, rule, overprint);
-            if image.is_none() || self.size() > self.max_body {
-                self.body.truncate(body);
-                self.warnings.truncate(warnings);
-                self.unplace(placed);
-                self.forget_codes(codes);
-                // One color stands in for the image that did not fit.
-                self.left_out = left_out;
+            if self.contour_image(g, bp, rule, overprint).is_none() {
                 self.contour_fallback(g, bp, rule, overprint);
             }
             return;
@@ -2373,8 +2365,9 @@ impl<'a> Scene<'a> {
         self.keep_below = keep;
     }
 
-    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`
-    /// ([`vectorcraft_color::Gradient::padded_over`]). The stops on the curves of its midpoints keep
+    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`, or over what the region
+    /// shows of an area that needs too many of them
+    /// ([`vectorcraft_color::Gradient::padded_on_page`]). The stops on the curves of its midpoints keep
     /// the amounts of ink of its CMYK and gray stops
     /// ([`vectorcraft_color::Gradient::padded_within`]). Where its spot inks can't be kept, the stops
     /// the canvas shows between two of them ([`vectorcraft_doc::inks::shown_gradient`]) are added
@@ -2387,15 +2380,12 @@ impl<'a> Scene<'a> {
         geom: &vectorcraft_color::GradientGeom,
         area: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
-        let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
-        let pad = |g: &vectorcraft_color::Gradient| if g.has_ink_colors() { g.padded_within(geom, area, most) } else { g.padded_over(geom, area) };
-        let own = pad(g)?;
+        let page = self.region;
+        let (own, _) = g.runs_on_page(geom, area, page, g.has_ink_colors())?;
         if g.links_two_inks()
             && self.ink_stops(&own.gradient).is_none()
-            && let Some(mut shown) = vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|shown| pad(&shown))
-            && shown.geom == own.geom
-            && shown.first == own.first
-            && shown.runs == own.runs
+            && let Some(mut shown) =
+                vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, mix.has_ink_colors()))
         {
             self.warn_registration(g);
             for stop in &mut shown.gradient.stops {
@@ -2795,14 +2785,17 @@ impl<'a> Scene<'a> {
 
     // ---------- images ----------
 
+    /// Paint the page image, or the whole contour at a coarser resolution if it fits the budget.
     fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, overprint: bool) -> Option<()> {
         if g.has_only_transparent_stops() {
             return Some(());
         }
         let scale = self.doc.raster_effects_ppi / 72.0 * max_stretch(self.placed);
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
-            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, channels).ok()
+        let even_odd = rule == FillRule::EvenOdd;
+        let sampled = |region, channels: &dyn Fn(&Color) -> [f32; 3]| match region {
+            Some(region) => ContourRaster::on_page(&shown, path, even_odd, scale, true, region, channels),
+            None => ContourRaster::new(&shown, path, even_odd, scale, true, channels),
         };
         // On a page that the output device separates, the samples are inks: cyan, magenta and
         // yellow here, black in a raster of its own.
@@ -2812,9 +2805,44 @@ impl<'a> Scene<'a> {
             let [c, m, y, _] = inks(c);
             [c, m, y]
         };
-        let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
-            return Some(());
-        };
+        let channels: &dyn Fn(&Color) -> [f32; 3] = if self.in_rip { &cmy } else { &Color::to_rgb };
+        let (body, warnings) = (self.body.len(), self.warnings.len());
+        let (placed, codes, left_out) = (self.placements.len(), self.codes.len(), self.left_out);
+        let mut previous = None;
+        for region in [Some(self.region), None] {
+            let Some(raster) = sampled(region, channels).ok()? else { return Some(()) };
+            let bounds = raster.bounds;
+            if previous == Some(bounds) {
+                break;
+            }
+            if self.write_contour_image(g, overprint, raster, || sampled(region, &|c| [inks(c)[3]; 3]).ok().flatten()).is_some()
+                && self.size() <= self.max_body
+            {
+                return Some(());
+            }
+            self.body.truncate(body);
+            self.warnings.truncate(warnings);
+            self.unplace(placed);
+            self.forget_codes(codes);
+            // The next image, or one color, stands in for the image that did not fit.
+            self.left_out = left_out;
+            if shown.contour().is_some_and(|contour| bounds == contour.bounds(path.bounding_box())) {
+                break;
+            }
+            previous = Some(bounds);
+        }
+        None
+    }
+
+    /// Write the samples of contour gradient `g`, with the black ink ones that `black` gives where the
+    /// output device separates the page. `None` when they can't be written.
+    fn write_contour_image(
+        &mut self,
+        g: &GradientPaint,
+        overprint: bool,
+        mut raster: ContourRaster,
+        black: impl FnOnce() -> Option<ContourRaster>,
+    ) -> Option<()> {
         if self.plate && overprint {
             for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
                 let alpha = u16::from(*a);
@@ -2835,7 +2863,7 @@ impl<'a> Scene<'a> {
         }
         let (width, height) = (raster.width.into(), raster.height.into());
         let image = if self.in_rip {
-            let black = sampled(&|c| [inks(c)[3]; 3])??;
+            let black = black()?;
             let cells = raster.rgba.as_chunks::<4>().0.iter().zip(black.rgba.as_chunks::<4>().0);
             let samples: Vec<u8> = cells.flat_map(|([c, m, y, a], [k, ..])| [*c, *m, *y, *k, *a]).collect();
             self.encode_inks(&samples, width, height)?

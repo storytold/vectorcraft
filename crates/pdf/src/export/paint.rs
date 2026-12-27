@@ -1300,8 +1300,9 @@ impl Exporter<'_> {
         }
     }
 
-    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`
-    /// ([`vectorcraft_color::Gradient::padded_over`]), in its inks where [`Self::repeats_in_inks`].
+    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`, or over what `page` shows
+    /// of an area that needs too many of them
+    /// ([`vectorcraft_color::Gradient::padded_on_page`]), in its inks where [`Self::repeats_in_inks`].
     /// Where the shading can't keep its spot inks, the
     /// stops the canvas shows between two of them ([`Self::shown_gradient`]) are added before that, so
     /// they are worked out once and count toward the limit on repeated stops. The mixed ramp keeps
@@ -1312,14 +1313,12 @@ impl Exporter<'_> {
         g: &vectorcraft_color::Gradient,
         geom: &vectorcraft_color::GradientGeom,
         area: Rect,
+        page: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
-        let own = self.padded_stops(g, geom, area)?;
+        let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in_inks(g))?;
         if g.links_two_inks()
             && self.spot_stops(&own.gradient).is_none()
-            && let Some(mut shown) = self.shown_gradient(g).and_then(|shown| self.padded_stops(&shown, geom, area))
-            && shown.geom == own.geom
-            && shown.first == own.first
-            && shown.runs == own.runs
+            && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in_inks(&mixed)))
         {
             for stop in &mut shown.gradient.stops {
                 stop.swatch = None;
@@ -1438,7 +1437,7 @@ impl Exporter<'_> {
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
                 if matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && g.gradient.is_spread() {
-                    let paint = match self.repeated(&g.gradient, &geom, bounds) {
+                    let paint = match self.repeated(&g.gradient, &geom, bounds, bounds) {
                         Some(padded) => {
                             self.warn_capped(padded.capped);
                             self.warn_straightened(padded.gradient.straightens(&g.gradient));
@@ -1876,19 +1875,6 @@ impl Exporter<'_> {
         self.image_left_out.is_none() && g.has_ink_colors()
     }
 
-    /// Gradient `g`, placed at `geom`, with its own stops repeated over `area`, for [`Self::repeated`].
-    fn padded_stops(
-        &self,
-        g: &vectorcraft_color::Gradient,
-        geom: &vectorcraft_color::GradientGeom,
-        area: Rect,
-    ) -> Option<vectorcraft_color::gradient::Padded> {
-        if self.repeats_in_inks(g) {
-            return g.padded_within(geom, area, vectorcraft_color::gradient::MAX_SPREAD_STOPS);
-        }
-        g.padded_over(geom, area)
-    }
-
     /// Draw diamond gradient `g`, placed on `bounds`, over `area` (inside the current clip) as four
     /// linear gradients, one for each quadrant of its frame, each equal to the diamond there (PDF
     /// has no diamond shading; [`vectorcraft_color::GradientGeom::diamond_quadrants`]). The
@@ -1896,14 +1882,14 @@ impl Exporter<'_> {
     /// (nothing drawn) for a diamond with translucent stops or without a frame, for one with a
     /// quadrant whose shading or outline PDF can't hold, and for a Perceptual one of spot inks
     /// whose ink curve has too many tints once its stops are repeated, which
-    /// [`Self::field_image`] draws instead.
-    pub(super) fn diamond(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect) -> bool {
+    /// [`Self::field_image`] draws instead. `page` is what shows of the drawing space.
+    pub(super) fn diamond(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, page: Rect) -> bool {
         if g.gradient.stops.iter().any(|st| st.opacity < 1.0) {
             return false;
         }
         // A diamond that repeats or reflects: its stops repeated over the levels the area reaches
         // from the center, then split into quadrants, each of which runs those levels.
-        let (diamond, geom, capped, simplified) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) {
+        let (diamond, geom, capped, simplified) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs(), page) {
             Some(padded) => (padded.gradient, padded.geom, padded.capped, padded.simplified),
             None => (g.gradient.clone(), g.resolve(bounds), false, false),
         };
@@ -1952,15 +1938,16 @@ impl Exporter<'_> {
 
     /// Draw linear or radial gradient `g`, placed on `bounds`, that repeats or reflects, over
     /// `area` (inside the current clip): PDF's axial and radial shadings pad past their ends, so
-    /// its stops are repeated as many times as the area needs
-    /// ([`vectorcraft_color::Gradient::padded_over`]). False (nothing drawn) for another gradient,
-    /// for one whose shading or area PDF can't hold, and for a Perceptual one of spot inks whose
-    /// ink curve has too many tints once repeated, which [`Self::field_image`] draws instead.
-    pub(super) fn padded(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect) -> bool {
+    /// its stops are repeated as many times as the area needs, or as `page`, what shows of the
+    /// drawing space, needs of an area too large for that ([`Self::repeated`]). False (nothing
+    /// drawn) for another gradient, for one whose shading or area PDF can't hold, and for a
+    /// Perceptual one of spot inks whose ink curve has too many tints once repeated, which
+    /// [`Self::field_image`] draws instead.
+    pub(super) fn padded(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, page: Rect) -> bool {
         if !matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) {
             return false;
         }
-        let Some(padded) = self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) else { return false };
+        let Some(padded) = self.repeated(&g.gradient, &g.resolve(bounds), area.abs(), page) else { return false };
         // A Perceptual gradient of spot inks whose ink curve no longer fits once its stops are
         // repeated is an image, as one with too many stops is.
         if !g.gradient.method.is_classic() && !padded.gradient.fits_ink_tints() {
@@ -2015,8 +2002,8 @@ impl Exporter<'_> {
         }
     }
 
-    /// Draw a contour in its path's space, using the first stop when the image cannot be written.
-    /// In an opacity mask, a failed image makes the mask art incomplete.
+    /// Draw a contour in its path's space, as a page image or a coarser whole image. If both fail, use
+    /// the first stop. In an opacity mask, a failed image makes the mask art incomplete.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn contour_image(
@@ -2041,20 +2028,36 @@ impl Exporter<'_> {
         });
         let shown = self.shown_gradient_paint(g);
         let shown = self.ink_gradient(&shown);
+        let even_odd = rule == krilla::paint::FillRule::EvenOdd;
         let mut rasters = Vec::new();
         for scale in (here < on_page).then_some(on_page).into_iter().chain([here]) {
-            let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
+            let raster = ContourRaster::on_page(&shown, geometry, even_odd, scale, fill, page, &Color::to_rgb);
             let Ok(raster) = raster else { continue };
             let Some(raster) = raster else { return };
-            rasters.push(raster);
+            rasters.push((scale, raster));
         }
-        // Prefer nonzero alpha bytes, then more pixels.
-        rasters.sort_by_cached_key(|raster| {
+        // Prefer nonzero alpha bytes, then more pixels in the same area: the images can cover
+        // different parts of the contour. The bits of positive numbers are in the numbers' order.
+        rasters.sort_by_cached_key(|(_, raster)| {
             let visible = raster.rgba.iter().skip(3).step_by(4).any(|&a| a > 0);
-            std::cmp::Reverse((visible, u32::from(raster.width) * u32::from(raster.height)))
+            let density = f64::from(raster.width) * f64::from(raster.height) / raster.bounds.area();
+            std::cmp::Reverse((visible, density.to_bits()))
         });
-        for raster in rasters {
+        let mut failed = Vec::new();
+        for (scale, raster) in rasters {
+            failed.push((scale, raster.bounds));
             if self.write_contour_image(s, paint, g, style, raster, page).is_some() {
+                return;
+            }
+        }
+        // The whole contour, coarser, where an image of the part that shows can't be written.
+        let whole_bounds = shown.contour().map(|contour| contour.bounds(geometry.bounding_box()));
+        for (scale, bounds) in failed {
+            if whole_bounds.is_some_and(|whole| whole != bounds)
+                && let Ok(Some(whole)) = ContourRaster::new(&shown, geometry, even_odd, scale, fill, &Color::to_rgb)
+                && whole.bounds != bounds
+                && self.write_contour_image(s, paint, g, style, whole, page).is_some()
+            {
                 return;
             }
         }
@@ -2611,9 +2614,9 @@ mod tests {
         assert!(own.runs > 1 && one_run > 2, "{} runs of {one_run} stops", own.runs);
 
         let settings = crate::PdfSettings::default();
-        assert_eq!(Exporter::new(&doc, &settings).repeated(&g, &geom, area), Some(own.clone()));
+        assert_eq!(Exporter::new(&doc, &settings).repeated(&g, &geom, area, area), Some(own.clone()));
         let settings = crate::PdfSettings { standard: crate::Standard::PdfA2b, ..Default::default() };
-        let shown = Exporter::new(&doc, &settings).repeated(&g, &geom, area).unwrap();
+        let shown = Exporter::new(&doc, &settings).repeated(&g, &geom, area, area).unwrap();
         assert_eq!((shown.runs, shown.gradient.stops.len()), (own.runs, own.runs * one_run));
         let linked: Vec<_> = shown.gradient.stops.iter().filter(|s| s.swatch.is_some()).collect();
         assert!(linked.is_empty(), "{linked:?}");

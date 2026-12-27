@@ -4135,6 +4135,7 @@ reflected past it. PDF, EPS and legacy `.ai` gradients pad past their ends, so a
 is written with its stops repeated as many times as the shape needs: at most 256 runs and 16,384 stops (256 stops in
 legacy `.ai`), and for a radial or diamond gradient no farther from its center than 65,536 runs, or than a million
 times the smallest gap between its stops (measured in runs) when that is less. Past those it pads, with a warning.
+Where a shape larger than the page needs more than that, PDF and EPS repeat the stops over the part that the page shows.
 The `.ai` editing data has no spread either: it holds the stops repeated across the shape, at most 256 of them, with
 a warning. When the runs need more stops than these limits allow, every run is still written, without the stops that
 change its colors least. Each run keeps its ends; sharp steps and swatch-linked stops are the last to be left out,
@@ -4252,7 +4253,7 @@ as images and report the conversion. PDF 1.3 clips opaque contour images at thei
 PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
 a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
 Editable `.ai` and metafile exports report their flat-color fallback.
-Resolution decreases for large or complex paths. When sampling exceeds its limits, the canvas
+Resolution decreases for large or complex paths. There, PDF and EPS sample only the part that the page shows, or the whole contour at a lower resolution if that image does not fit a PDF 1.3 clip or the EPS size limit. When sampling exceeds its limits, the canvas
 and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
 loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
 EPS reports the omission if the fallback exceeds the remaining page budget.

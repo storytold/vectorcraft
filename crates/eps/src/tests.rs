@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect, SubPath, Vec2, shapes};
-use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{
+    Color, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
+};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
 use crate::*;
@@ -599,6 +601,29 @@ fn many_repeats_keep_their_places_in_a_smooth_shading() {
     for b in bounds {
         assert!((b * runs - (b * runs).round()).abs() < 1e-3, "bound {b} is {} runs along", b * runs);
     }
+}
+
+/// A repeating gradient over a fill of 500 runs, more than are written, is written with the 20 runs
+/// the page shows, which lie past the first 256, each in its place and without a warning.
+#[test]
+fn a_fill_larger_than_the_page_repeats_the_stops_the_page_shows() {
+    use vectorcraft_color::{GradientGeom, GradientSpread};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let mut g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Linear, stops) });
+    g.geom = Some(GradientGeom { start: Point::new(-3900.0, 100.0), end: Point::new(-3890.0, 100.0), aspect: 1.0, focal: None });
+    let paint = Paint::Gradient(Box::new(g));
+    let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(-3900.0, -1900.0, 1100.0, 2100.0)), paint, Paint::None, 0.0)]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!out.warnings.iter().any(|w| w.contains("at most 256 runs")), "{:?}", out.warnings);
+    let page = checked_page(&text(&out));
+    let bounds = page.split("/Bounds [").nth(1).and_then(|s| s.split(']').next()).unwrap();
+    assert_eq!(bounds.split_whitespace().count(), 19, "20 runs: {bounds}");
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&d),
+        &vectorcraft_testkit::raster::render_artboard(&import(&out.bytes).unwrap().document),
+        12.0,
+        0.05,
+    );
 }
 
 /// Level 3 smooth shadings handle two-stop (`FunctionType 2`), hard-edge (duplicate offset),
@@ -3753,6 +3778,36 @@ fn a_freeform_fill_larger_than_the_page_keeps_the_images_resolution() {
     );
 }
 
+/// The image of a contour gradient in a fill twenty times as wide and high as the page covers what
+/// the page shows, with the samples a point of one the page's size. A fill within the limit on
+/// samples is covered whole.
+#[test]
+fn a_contour_fill_larger_than_the_page_keeps_the_images_resolution() {
+    let square = |x: f64, y: f64, side: f64| {
+        let mut d = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+            g.contour = Some(ContourGradient { distance: 80.0, ..ContourGradient::default() });
+            vec![path(d, shapes::rectangle(Rect::new(x, y, x + side, y + side)), Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+        });
+        d.raster_effects_ppi = 72.0;
+        d
+    };
+    let within = square(100.0, -400.0, 1000.0);
+    assert!(page_of(&within, &opts(&within)).contains("/Width 1000 /Height 1000"));
+    // Its left edge is in the middle of the page. The other sides are a sample past the page.
+    let large = square(100.0, -1900.0, 4000.0);
+    let out = export(&large, &opts(&large), None, None).unwrap();
+    let ps = text(&out);
+    assert!(checked_page(&ps).contains("/Width 101 /Height 202"), "{ps}");
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&large),
+        &vectorcraft_testkit::raster::render_artboard(&import(&out.bytes).unwrap().document),
+        6.0,
+        0.05,
+    );
+}
+
 /// A freeform gradient on a shape and on a moved copy of it is sampled the same for both: its
 /// image's samples are written once, at both levels, in RGB and in CMYK.
 #[test]
@@ -5209,6 +5264,29 @@ fn live_art_in_tiles_is_written_as_it_draws() {
         plain.patterns[0].art = vec![Arc::new(drawn)];
         assert_eq!(page_of(&live, &opts(&live)), page_of(&plain, &opts(&plain)), "{what}");
     }
+}
+
+#[test]
+fn eps_contour_retries_with_the_whole_image_when_the_page_image_exceeds_the_budget() {
+    let bounds = Rect::new(100.0, -100.0, 51_300.0, 300.0);
+    let mut d = doc_with(|d| {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        g.contour = Some(ContourGradient { distance: 80.0, ..ContourGradient::default() });
+        vec![path(d, shapes::rectangle(bounds), Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+    });
+    d.raster_effects_ppi = 72.0;
+    let o = EpsOptions { level: Level::Two, ..opts(&d) };
+    let full_region = EpsOptions { region: bounds, ..o.clone() };
+    let fine = crate::scene::Scene::new(&d, &o).run();
+    let coarse = crate::scene::Scene::new(&d, &full_region).run();
+    assert!(fine.body.contains("/Width 101 /Height 202"));
+    assert!(coarse.body.contains("/Width 1024 /Height 8"));
+    assert!(fine.body.len() > coarse.body.len());
+    let budget = coarse.body.len().midpoint(fine.body.len());
+    let retried = crate::scene::Scene::new(&d, &o).with_max_body(budget).run();
+    assert!(retried.body == coarse.body, "{:?}", retried.warnings);
+    assert_eq!(retried.warnings, coarse.warnings);
 }
 
 #[test]

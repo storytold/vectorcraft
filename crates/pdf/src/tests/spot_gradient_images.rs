@@ -9,7 +9,7 @@ use craft::pdf::syntax::object::{Array, Name, Object, Stream};
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_INK_IMAGE_STOPS;
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{Color, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeKind, OpacityMask, StrokeGradientMode};
 
 use crate::export::paint::registration_image_plates;
@@ -528,6 +528,54 @@ fn a_fill_larger_than_the_page_keeps_the_images_resolution() {
         let want = 255.0 * (1.0 - (449.0 + (x as f64 + 0.5) / 10.0) / 1000.0);
         assert!((f64::from(tint) - want).abs() <= 1.5 + 1e-3, "pixel {x}: {tint}, not {want}");
     }
+}
+
+/// The image of a contour gradient in a fill twenty times as wide and high as the page covers what
+/// the page shows and a sample around it, with the samples a point of one the page's size, each at
+/// its distance from the outline. A fill within the limit on samples is covered whole.
+#[test]
+fn a_contour_fill_larger_than_the_page_keeps_the_images_resolution() {
+    let doc = |square: Rect| {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 144.0;
+        let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        g.contour = Some(ContourGradient { distance: 40.0, ..ContourGradient::default() });
+        let fill = Paint::Gradient(Box::new(g));
+        let square = Node::path(d.alloc_id(), shapes::rectangle(square), Appearance::basic(fill, Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, square).unwrap();
+        d
+    };
+    let opened = |d: &Document| {
+        let back = import(&export(d, &PdfOptions::uncompressed()).unwrap()).unwrap();
+        let mut keys = vec![];
+        back.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+        let [key] = keys.as_slice() else { panic!("one image: {keys:?}") };
+        let pixels = image::load_from_memory(&back.images[key].bytes).unwrap().into_rgba8();
+        (back, pixels)
+    };
+    // Its left edge is in the middle of the page. Two samples a point, half a point past the page.
+    let large = doc(Rect::new(50.0, -950.0, 2050.0, 1050.0));
+    let (back, pixels) = opened(&large);
+    assert_eq!(pixels.dimensions(), (101, 202));
+    for x in 0..101 {
+        let want = 255.0 * ((f64::from(x) + 0.5) / 80.0).min(1.0);
+        let got = pixels.get_pixel(x, 100).0;
+        assert!((f64::from(got[0]) - want).abs() <= 2.0 && got[3] == 255, "sample {x}: {got:?}, not {want}");
+    }
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&large),
+        &vectorcraft_testkit::raster::render_artboard(&back),
+        6.0,
+        0.05,
+    );
+    let (_, whole) = opened(&doc(Rect::new(50.0, -200.0, 550.0, 300.0)));
+    assert_eq!(whole.dimensions(), (1000, 1000), "all of a fill within the limit");
 }
 
 /// The image opens again as an image in the spot ink, with the tints it was written with.
