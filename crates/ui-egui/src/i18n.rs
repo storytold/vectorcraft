@@ -933,6 +933,12 @@ pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
     remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
 }
 
+/// Translate a Create Font error for the status bar as the window does, on one line.
+pub(crate) fn msg_font_error(error: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[error], |lang| crate::font_studio::error_text(lang, error).replace('\n', " "))
+}
+
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as
 /// [`message`] translates a message and `kept` (such as text a script threw) shown as it is, even
 /// when it reads like a message that has a translation. When the translation does not hold the
