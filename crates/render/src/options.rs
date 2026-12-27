@@ -196,8 +196,8 @@ pub struct RenderOptions {
     /// of the page with the layers' image, which isn't marked; it turns this off to sample both
     /// representations consistently.
     pub hard_image_masks: bool,
-    /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
-    /// dimmed ([`ISOLATION_DIM`]).
+    /// Screen view in isolation mode: the isolated group, layer or single object. Everything around
+    /// it draws dimmed ([`ISOLATION_DIM`]), except while an opacity mask is edited.
     pub isolated: Option<NodeId>,
     /// Composite in floating point (exports): translucent art over opaque art comes out exactly
     /// opaque, where 8-bit compositing leaves alpha 254 on some anti-aliased edges (#787). Off,

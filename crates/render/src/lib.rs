@@ -591,7 +591,7 @@ pub struct Renderer {
     /// [`RenderOptions::isolated`]'s layers and groups, from the top layer down to it, for the
     /// frame (`stamp`) and document they were found in.
     isolation: Option<(u64, usize, NodeId, Vec<NodeId>)>,
-    /// Drawing inside the isolated container or a dimmed object: nothing further dims.
+    /// Drawing inside the isolated object or a dimmed one, or drawing mask art: nothing further dims.
     isolation_settled: bool,
     /// In Outline view, the ids of the live type in the objects whose effects' art or evaluated
     /// art is being drawn ([`Self::draw_object_fx`], [`Self::draw_live_body`]): the glyph outlines
