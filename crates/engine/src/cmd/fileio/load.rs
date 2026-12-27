@@ -3850,7 +3850,8 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
-/// losses of `target` when it is one of its files. Checks a write after the document may have closed.
+/// losses of `target` when it is one of its files or lies in a folder that is one of them. Checks a
+/// write after the document may have closed.
 pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
     source.losses(target)
 }
@@ -3865,9 +3866,9 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets:
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`
-/// or a list with that file. The UI asks before such a write and repeats it with `acknowledgeLoss`
-/// ([`check_not_lossy_overwrite`]).
+/// it left out when `target` is a file `st` was read from, or lies in a folder it was read from,
+/// unless `p` has `acknowledgeLoss: true` or a list with that file. The UI asks before such a write
+/// and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
@@ -3941,6 +3942,11 @@ impl<'a> ResolvedFile<'a> {
         }
     }
 
+    /// Does it lie in the folder `folder`? A UFO font is read from a folder.
+    pub(super) fn is_inside(&self, folder: &str) -> bool {
+        self.real().zip(real_file(folder.as_ref())).is_some_and(|(real, folder)| real != folder && real.starts_with(folder))
+    }
+
     /// Is `other` still a canonical name for this file?
     pub(super) fn is_canonical(&self, other: &str) -> bool {
         let other = std::path::Path::new(other);
@@ -3998,10 +4004,10 @@ impl KnownFiles {
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have
-    /// replaced them since at the same paths.
+    /// replaced them since at the same paths, or lies in a folder that is one of them.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         let Some(path) = real_file(path) else { return false };
-        if self.paths.contains(&path) {
+        if path.ancestors().any(|at| self.paths.contains(at)) {
             return true;
         }
         let Some((id, names)) = file_identity(&path) else { return false };
