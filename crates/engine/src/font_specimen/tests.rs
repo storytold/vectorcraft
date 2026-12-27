@@ -1,4 +1,5 @@
 use super::*;
+use crate::font_export::export;
 use craft_geom::shapes;
 
 /// A block glyph `width` units wide.

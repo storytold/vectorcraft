@@ -39,6 +39,9 @@ pub struct Features {
     pub palettes: Vec<BTreeMap<String, [u8; 3]>>,
     #[serde(skip_serializing_if = "is_zero")]
     pub preview_palette: usize,
+    /// Whether the font also has its color layers as SVG glyphs, for programs that do not draw COLR.
+    #[serde(skip_serializing_if = "is_false")]
+    pub svg_glyphs: bool,
     #[serde(skip_serializing_if = "FontMetadata::is_empty", deserialize_with = "FontMetadata::deserialize_object")]
     pub metadata: FontMetadata,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -252,6 +255,7 @@ impl Default for Features {
             true_type_bearings: None,
             palettes: Vec::new(),
             preview_palette: 0,
+            svg_glyphs: false,
             metadata: FontMetadata::default(),
             components: String::new(),
             base_anchors: String::new(),
@@ -303,6 +307,8 @@ pub struct Plan {
     pub(crate) vertical_writing: Option<VerticalWriting>,
     bearing_placements: BTreeMap<char, BearingPlacement>,
     pub(crate) palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
+    /// Whether the font has color layers and also takes them as SVG glyphs.
+    pub(crate) svg_glyphs: bool,
     replacements: BTreeMap<Tag, BTreeMap<char, char>>,
     fractions: BTreeMap<Vec<char>, char>,
     contextual: BTreeMap<(char, char, char), char>,
@@ -1565,6 +1571,10 @@ impl Features {
         plan.drop_unused_axes();
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
+        plan.svg_glyphs = self.svg_glyphs && !plan.layers.is_empty();
+        if plan.svg_glyphs && plan.is_variable() {
+            return Err("SVG color glyphs cannot change along an axis. Turn them off or remove the variable axes.".into());
+        }
         let mut add_replacements = |tag, text: &str| -> Result<(), String> {
             let mut substitutions = BTreeMap::new();
             for (input, output) in rules(text)? {

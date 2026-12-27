@@ -14,8 +14,8 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::ImportOptions;
 
-/// The most bytes a glyph's document may have, unpacked.
-const MAX_SVG_GLYPH_BYTES: u64 = 1 << 20;
+/// The most bytes a glyph's document may have, unpacked. [`glyph_art`] reads no larger one.
+pub const MAX_SVG_GLYPH_BYTES: u64 = 1 << 20;
 
 /// Elements left out of a glyph, as the `SVG ` table rules them out: text (type inside type),
 /// embedded content and scripts (and images of SVG documents, in [`glyph`]).

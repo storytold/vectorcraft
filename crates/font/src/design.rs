@@ -539,8 +539,14 @@ pub(crate) fn compile(letters: &Letters, family: &str, pairs: &str) -> Result<Ve
     sfnt(letters, family, pairs, Flavor::TrueType)
 }
 
+/// Compiles the TrueType font that proofs and previews are drawn from. It has no SVG glyphs.
+pub(crate) fn compile_proof(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
+    sfnt(letters, family, pairs, Flavor::Proof)
+}
+
 enum Flavor {
     TrueType,
+    Proof,
     Web,
     Cff,
 }
@@ -838,6 +844,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let mut font = FontBuilder::new();
     let gdef = crate::opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
+    if letters.plan.svg_glyphs && !matches!(flavor, Flavor::Proof) {
+        crate::svg_glyphs::add_table(&mut font, letters, &ids, cff)?;
+    }
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))

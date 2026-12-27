@@ -1851,7 +1851,7 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     crate::font_formats::export(letters, family, pairs, format)
 }
 
-pub use crate::font_formats::export_with_warnings;
+pub use crate::font_formats::{export_with_warnings, proof_font};
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     let result = output(session, p, "document.exportFont", false)?;
@@ -2076,7 +2076,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
             return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let ttf = proof_font(&letters, family, pairs).map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {

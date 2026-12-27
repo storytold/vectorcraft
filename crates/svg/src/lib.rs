@@ -700,7 +700,7 @@ pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Resu
     import::svg_filters(svg, room, taken)
 }
 
-pub use glyph::glyph_art;
+pub use glyph::{MAX_SVG_GLYPH_BYTES, glyph_art};
 pub use import::{
     DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
     MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,

@@ -27,7 +27,7 @@ use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_FONT_FEATURE_FILE_BYTES, MAX_IMPORT_GLYPHS, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set,
-    character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs,
+    character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, proof_font,
     require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
@@ -418,6 +418,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             let message = format!("{} {detail}", crate::i18n::tr(lang, key));
             Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
+        changed |= captioned_check(ui, tr("Add SVG color glyphs to the font"), true, &mut features.svg_glyphs);
         let count = features.palettes.len();
         let mut entries = vec![Entry::new(0, tr("Original colors"))];
         entries.extend((1..=count).map(|index| Entry::new(index, format!("{} {index}", tr("Palette")))));
@@ -809,7 +810,7 @@ impl Studio {
 
     /// The font of `letters` as TTF bytes and the picture of the sample set in it.
     fn proof_picture(&self, letters: &Letters) -> Result<(Vec<u8>, live_preview::Picture), String> {
-        let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+        let bytes = proof_font(letters, &self.family, &self.pairs)?;
         let art = vectorcraft_engine::font_sample::SampleArt::new(&bytes, self.sample_text(), letters, &self.features)?;
         Ok((bytes, live_preview::Picture::new(art, letters)))
     }
@@ -1111,7 +1112,7 @@ impl Studio {
         if app.files_host().files().browser_saves() {
             let mut specimen_sizes = None;
             let (bytes, warnings) = if ext == "png" {
-                let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+                let bytes = proof_font(letters, &self.family, &self.pairs)?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 (image.encode_png().map_err(|e| e.to_string())?, Vec::new())
@@ -5045,6 +5046,7 @@ mod tests {
                     "Preview size (pt)",
                     "Move A layer 1 up",
                     "Move A layer 1 down",
+                    "Add SVG color glyphs to the font",
                     "Preview palette",
                     "Add palette",
                     "Remove palette",
@@ -5155,6 +5157,37 @@ mod tests {
         let name = panel.rect_role_with_value(Role::TEXT_INPUT, "Semibold");
         // The caption beside a field can take a little of the width.
         assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
+    }
+
+    /// The check box of Color palettes turns the SVG glyphs on and off, and reports each change.
+    #[test]
+    fn color_palettes_set_the_svg_glyphs() {
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Add SVG color glyphs to the font";
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
+        let doc = app.session.active().unwrap().doc.clone();
+        let features = Features { layers: "A=B#FF0000".into(), ..Default::default() };
+        app.ui.font_studio = Some(Studio { sequence: "AB".into(), features, ..Default::default() });
+        let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reported = changed.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut()
+                && edit_palettes(ui, studio, &doc, crate::i18n::Lang::EN)
+            {
+                reported.set(true);
+            }
+        });
+        panel.room(egui::vec2(800., 1000.)).frame();
+        open_section(&mut panel, "Color palettes");
+        assert!(!changed.take(), "showing the section changes no setting");
+        for on in [true, false] {
+            panel.click(LABEL);
+            panel.frame();
+            assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().features.svg_glyphs, on);
+            assert!(changed.take(), "a click reports the change to {on}");
+        }
     }
 
     /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog, and the section shows their

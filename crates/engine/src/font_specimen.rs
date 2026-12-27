@@ -16,7 +16,7 @@ use vectorcraft_text::{
 };
 
 use crate::cmd::{bad, fileio};
-use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, export, proof_instance, shape_line};
+use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, proof_font, proof_instance, shape_line};
 
 /// The command.
 pub const COMMAND: &str = "document.exportFontSpecimen";
@@ -644,7 +644,7 @@ pub fn specimen_document(
     let sizes = sizes.unwrap_or(&DEFAULT_SIZES);
     check_sizes(sizes)?;
     let lines = sample_lines(sample, letters)?;
-    let bytes = export(letters, family, pairs, "ttf")?;
+    let bytes = proof_font(letters, family, pairs)?;
     let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
     let axes: Vec<_> = face.variation_axes().into_iter().collect();
