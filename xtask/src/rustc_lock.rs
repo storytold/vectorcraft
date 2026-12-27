@@ -65,6 +65,10 @@ enum Unit {
 /// 10.0, vectorcraft-eps 4.0, vectorcraft-engine-tests-files 3.9, -draw 3.3, -session 3.0, -paint 2.8
 /// and vectorcraft-doc 3.1, and the libraries of vectorcraft-ui-egui 6.7 and vectorcraft-engine 5.2. No
 /// other compile took more than 2.7. The one that needs more than [`LIMIT`] reserves all of it.
+///
+/// With 4,444 of the interface's tests in vectorcraft-ui-egui-tests, that harness took 4.3 GiB and
+/// vectorcraft-ui-egui's own 12.8, on a machine with more memory, where the same compile of the
+/// library of vectorcraft-engine took 6.7 and that of vectorcraft-ui-egui 7.7.
 const LARGE: &[(&str, Unit, usize)] = &[
     ("vectorcraft_doc", Unit::Tests, 4),
     ("vectorcraft_engine", Unit::Library, 6),
