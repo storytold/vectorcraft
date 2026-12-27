@@ -123,7 +123,8 @@ Tests: `pixel::tests_drawn::*` and `tests_rasterfilters`.
 Dry Brush, Fresco, Paint Daubs and Palette Knife (`artistic.dryBrush`, `artistic.fresco`,
 `artistic.paintDaubs`, `artistic.paletteKnife`) repaint the object in flat patches, with original
 algorithms and ranges and defaults chosen for VectorCraft. They keep coverage and read only pixels the object
-covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it.
+covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it;
+only the bristle marks and specks of Paint Daubs are drawn on it.
 The tone of a color is its largest channel, so Fresco and Watercolor draw no dark border between white and a
 pure color. Both spread the tones of the whole object, so a zoomed-in view draws them from a raster of all of
 it, as with Cutout. The transparent part of the object's bounds counts as white among those tones. In a CMYK

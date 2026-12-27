@@ -42,7 +42,7 @@ pub(super) struct Canvas {
     /// The pixels a window reads. The straight colour of a faint pixel, or of one an outline runs
     /// through, is rounded too much to read: it is repainted from the others.
     covered: Vec<bool>,
-    /// The mean alpha (1..255) of those pixels.
+    /// The mean alpha (1..255) of those pixels; 255 without any.
     alpha: f32,
     /// What the colours are: light, or some of a CMYK object's inks, which are painted apart.
     channels: Channels,
@@ -52,9 +52,10 @@ pub(super) struct Canvas {
 
 impl Canvas {
     /// `px`, `w` × `h`, opened for painting; `None` without a usable size or pixel grid, or with
-    /// nothing in it to read.
+    /// nothing in it to paint. Art that is faint all over opens too, with no pixel for a window to
+    /// read: solid art elsewhere, which a crop may leave out, must not decide whether it is painted.
     pub(super) fn new(px: &[[u8; 4]], w: usize, h: usize, space: &PixelSpace) -> Option<Self> {
-        if !(space.px.is_finite() && space.px > 0.0) || w == 0 || h == 0 || px.len() != w * h {
+        if !(space.px.is_finite() && space.px > 0.0) || w == 0 || h == 0 || px.len() != w * h || px.iter().all(|p| p[3] == 0) {
             return None;
         }
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
@@ -74,11 +75,10 @@ impl Canvas {
         art.covered =
             alpha.iter().zip(low.iter().zip(&high)).map(|(own, (low, high))| *own >= FAINT && (own == high || high - low < high / 4)).collect();
         let read = art.covered.iter().filter(|c| **c).count();
-        if read == 0 {
-            return None;
+        if read > 0 {
+            let sum: u64 = alpha.iter().zip(&art.covered).map(|(a, covered)| u64::from(*a) * u64::from(*covered)).sum();
+            art.alpha = sum as f32 / read as f32;
         }
-        let sum: u64 = alpha.iter().zip(&art.covered).map(|(a, covered)| u64::from(*a) * u64::from(*covered)).sum();
-        art.alpha = sum as f32 / read as f32;
         Some(art)
     }
 
@@ -464,16 +464,21 @@ impl Canvas {
 
     /// The tones that the shares `at` (0..1) of the object's tones `tone` are darker than. The paper
     /// that shows inside its bounds counts as white. Where the coloured inks of a CMYK object are
-    /// missing, which may be paper or black ink, they don't count.
-    fn shares(&self, tone: &[u8], at: [f64; 2]) -> [f32; 2] {
+    /// missing, which may be paper or black ink, they don't count. `None` when no pixel counts: then
+    /// nothing tells how dark the object is.
+    fn shares(&self, tone: &[u8], at: [f64; 2]) -> Option<[f32; 2]> {
         let mut counts = [0u64; 256];
         for ((v, covered), bare) in tone.iter().zip(&self.covered).zip(self.bare()) {
             counts[usize::from(*v)] += u64::from(*covered && !bare);
         }
+        let read: u64 = counts.iter().sum();
+        if read == 0 {
+            return None;
+        }
         counts[255] += self.paper;
-        let all: u64 = counts.iter().sum();
-        at.map(|share| {
-            let mut left = ((all as f64 * share.clamp(0.0, 1.0)) as u64).min(all.saturating_sub(1));
+        let all = read + self.paper;
+        Some(at.map(|share| {
+            let mut left = ((all as f64 * share.clamp(0.0, 1.0)) as u64).min(all - 1);
             counts
                 .iter()
                 .position(|n| {
@@ -482,7 +487,7 @@ impl Canvas {
                     here
                 })
                 .unwrap_or(255) as f32
-        })
+        }))
     }
 
     /// How much light (0..255) the tones `tone` gain at Highlight Area `area` (0..20): none in the
@@ -490,7 +495,8 @@ impl Canvas {
     /// and reaches white sooner. The object's black ink gains none.
     pub(super) fn highlights(&self, tone: &[u8], area: f64) -> impl Fn(f32) -> f32 + use<> {
         let area = area.clamp(0.0, 20.0);
-        let [lo, hi] = self.shares(tone, [0.60 - 0.028 * area, 0.98 - 0.033 * area]);
+        // Without a tone to measure, none gains any.
+        let [lo, hi] = self.shares(tone, [0.60 - 0.028 * area, 0.98 - 0.033 * area]).unwrap_or([255.0; 2]);
         // Opaque colours are exact; rounding in a translucent one must not light up as speckles.
         let lo = lo + (self.rounding() - 2.0).max(0.0);
         let (range, black_ink) = ((hi - lo).max(1.0), self.black_ink());
@@ -500,12 +506,13 @@ impl Canvas {
     /// A table that turns the darkest `dark` (0..1) of the object's tones black and the lightest
     /// `light` white, and spreads those between. A tone that fills all between is among the darkest,
     /// unless it is white or a pure hue such as red. One plate of a CMYK object doesn't tell whether
-    /// its tone is dark beside the rest, so there it stays (see [`Self::stretch`]).
+    /// its tone is dark beside the rest, so there it stays (see [`Self::stretch`]), and in the
+    /// object's screen colours too, which show what the plates print.
     pub(super) fn crush(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
-        if matches!(self.channels, Channels::CmyPlane | Channels::KPlane) {
+        if self.channels != Channels::Rgb {
             return self.stretch(tone, dark, light);
         }
-        let [lo, hi] = self.shares(tone, [dark, 1.0 - light]);
+        let Some([lo, hi]) = self.shares(tone, [dark, 1.0 - light]) else { return unchanged() };
         // Opaque colours are exact; a translucent one's rounding must not leave light speckles.
         let floor = lo + (self.rounding() - 2.0).max(0.0);
         std::array::from_fn(|v| {
@@ -516,15 +523,15 @@ impl Canvas {
 
     /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
     /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
-    /// no farther from it than rounding sets them.
+    /// no farther from it than rounding sets them. All stay when no pixel's tone can be measured.
     ///
     /// The inks of a CMYK object are painted apart, and one plate doesn't tell how light the object
     /// is: the black ink stays.
     pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
         if self.black_ink() {
-            return std::array::from_fn(|v| v as f32);
+            return unchanged();
         }
-        let [lo, hi] = self.shares(tone, [dark, 1.0 - light]);
+        let Some([lo, hi]) = self.shares(tone, [dark, 1.0 - light]) else { return unchanged() };
         let rounding = self.rounding();
         let strength = |range: f32| ((range - rounding) / 32.0).clamp(0.0, 1.0);
         let between = strength(hi - lo);
@@ -539,6 +546,11 @@ impl Canvas {
             }
         })
     }
+}
+
+/// The table of tones that leaves each as it is.
+fn unchanged() -> [f32; 256] {
+    std::array::from_fn(|v| v as f32)
 }
 
 /// Windows lower than this many pixels are counted pixel by pixel, higher ones column by column.

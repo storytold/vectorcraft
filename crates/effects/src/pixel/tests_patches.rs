@@ -100,6 +100,37 @@ fn solid_art_elsewhere_leaves_faint_art_filtered() {
 }
 
 #[test]
+fn solid_art_elsewhere_does_not_decide_whether_the_faintest_art_is_painted() {
+    // Stripes at 5% opacity, whose colors no window reads, alone and with a solid block far away.
+    let (w, h) = (120, 24);
+    let art = |block: bool| {
+        image(w, h, |x, _| match x {
+            0..50 => [if x % 4 < 2 { 12 } else { 3 }, 3, 3, 12],
+            100.. if block => grey(90),
+            _ => [0; 4],
+        })
+    };
+    let (alone, beside) = (art(false), art(true));
+    for (id, p, rounding) in [
+        ("artistic.filmGrain", json!({"intensity": 0}), 0),
+        ("artistic.smudgeStick", json!({"intensity": 0}), 0),
+        ("artistic.sponge", json!({}), 0),
+        ("artistic.paintDaubs", json!({"brushType": "lightRough"}), 0),
+        // Its running sums are floating point.
+        ("artistic.underpainting", json!({}), 1),
+    ] {
+        let (a, b) = (run(id, p.clone(), &alone, w, h), run(id, p, &beside, w, h));
+        assert_ne!(a, alone, "{id}: the stripes are painted over");
+        let off = (0..w * h * 4).filter(|i| i / 4 % w < 100).map(|i| a[i].abs_diff(b[i])).max().unwrap();
+        assert!(off <= rounding, "{id}: off by {off}");
+    }
+    // Those that only gather the colors around a pixel find none to repaint it with.
+    for id in ["artistic.dryBrush", "artistic.fresco", "artistic.paletteKnife", "artistic.watercolor"] {
+        assert_eq!(run(id, json!({}), &alone, w, h), alone, "{id}");
+    }
+}
+
+#[test]
 fn a_mostly_light_object_stays_light_in_watercolor() {
     // One light tone but for a dark bar over 5% of it: hardly any tones to spread.
     let (w, h) = (80, 40);

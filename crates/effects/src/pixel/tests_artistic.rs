@@ -84,6 +84,39 @@ fn fresco_turns_one_tone_black_unless_it_is_white() {
 }
 
 #[test]
+fn fresco_keeps_one_tone_in_the_screen_colors_of_a_cmyk_document() {
+    let (w, h) = (40, 30);
+    let screen = PixelSpace { channels: Channels::Cmyk, ..space(w, h) };
+    // Opaque and translucent.
+    for color in [[200, 90, 40, 255], [80, 36, 16, 100]] {
+        let flat = image(w, h, |_, _| color);
+        assert_eq!(applied("artistic.fresco", json!({}), &flat, w, h, &screen), flat, "{color:?}");
+    }
+    // Several tones are still spread from black to white.
+    let two = image(w, h, |x, _| grey(if x < 20 { 60 } else { 180 }));
+    let out = applied("artistic.fresco", json!({}), &two, w, h, &screen);
+    assert_eq!((tone(&out, w, 5), tone(&out, w, 35)), (0, 255));
+}
+
+#[test]
+fn faint_ink_keeps_its_tone_when_no_other_ink_can_be_measured() {
+    // The coloured inks of black type, which have none, and faint ink well away from it.
+    let (w, h) = (48, 24);
+    let src = image(w, h, |x, _| match x {
+        0..16 => grey(255),
+        16..32 => [0; 4],
+        _ => [4, 8, 8, 12],
+    });
+    // Bounds with clear parts that count as white, and without.
+    for size in [Vec2::new(w as f64, h as f64), Vec2::ZERO] {
+        let inks = PixelSpace { channels: Channels::CmyPlane, size, ..space(w, h) };
+        for id in ["artistic.fresco", "artistic.watercolor"] {
+            assert_eq!(applied(id, json!({}), &src, w, h, &inks), src, "{id} {size:?}");
+        }
+    }
+}
+
+#[test]
 fn smudge_stick_draws_dark_marks_out_along_falling_strokes() {
     // A small dark square on light paint, its middle at (30, 20), and a line one pixel wide.
     let (w, h) = (64, 40);
