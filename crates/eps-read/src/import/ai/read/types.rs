@@ -51,8 +51,8 @@ pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the ed
 /// that art (#1479).
 pub(super) const LARGE_IMAGES: &str = "very large images";
 
-/// Largest side of the document and its artboards (points).
-pub(super) const MAX_SIDE: f64 = 1e6;
+/// Largest side of the document and its artboards, and the limit on pattern tile coordinates (points).
+pub const MAX_SIDE: f64 = 1e6;
 
 /// Art space (y up) → a pattern's space in the document's terms (y down).
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
@@ -648,9 +648,11 @@ pub(super) struct SymbolHead {
 /// The colors a brush's art uses, counted as the page's are once a brush that is kept uses the art.
 #[derive(Debug, Default)]
 pub(super) struct BrushArtColors {
-    /// The named colors its color operators define.
+    /// The named colors defined by its color operators and image separation inks.
     pub(super) spots: Vec<Named>,
-    /// The named colors its gradient stops name.
+    /// The named colors used by its mesh corners.
+    pub(super) mesh_spots: Vec<Named>,
+    /// The colors its gradient stops name.
     pub(super) stop_spots: Vec<Named>,
     /// Its colors set in each model.
     pub(super) cmyk: usize,
@@ -660,12 +662,13 @@ pub(super) struct BrushArtColors {
 }
 
 impl BrushArtColors {
-    /// Keep each name's first definition only, its color operators' before its gradient stops',
-    /// and at most `limit` names in all. The process-color counts stay as they are.
+    /// Keep at most `limit` names, using the first definition in color operator and image ink,
+    /// mesh corner, then gradient stop order.
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut seen = std::collections::HashSet::new();
         let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
         self.spots.retain(|n| keep(n));
+        self.mesh_spots.retain(|n| keep(n));
         self.stop_spots.retain(|n| keep(n));
     }
 }
@@ -894,6 +897,9 @@ pub const NON_NATIVE_ART: &str = "Non-native art";
 /// The note for a file with a graph (`%_Gs` … `%_GS`) whose data and settings can't be kept: its
 /// drawn art comes in as plain art.
 pub const GRAPH_PLAIN: &str = "graphs come in as plain art, without their data or settings";
+
+/// The note for an editable graph that keeps its drawn paint where a pattern customization cannot be read.
+pub const GRAPH_PATTERN_UNREAD: &str = "graphs stay editable, but some pattern customizations could not be read";
 
 /// The note for a graph that starts inside another or doesn't end before its layer does: the art
 /// read so far is kept, and what follows the layer is read as usual.

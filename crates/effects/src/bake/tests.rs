@@ -1,8 +1,8 @@
 use super::*;
 use craft_geom::{Point, Rect, Shape, shapes};
 use serde_json::json;
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{CharStyle, Effect, NodeId, TextObject};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -38,6 +38,34 @@ fn doc_with(n: Node) -> Document {
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
+}
+
+#[test]
+fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
+    for (darkened, rasterize) in [(false, false), (true, false), (false, true)] {
+        let mut n = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        // Only a fill or stroke that is alone gives its transparency to the object.
+        n.appearance.items.truncate(1);
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend, fill.darkened) = (0.5, BlendMode::Multiply, darkened);
+        if rasterize {
+            fill.effects.push(fx(crate::RASTERIZE, json!({"background": "white"})));
+        }
+
+        let n = hoist_transparency(n);
+        let fill = n.appearance.fill().unwrap();
+        if darkened || rasterize {
+            assert!(n.has_default_transparency());
+            assert_eq!((fill.opacity, fill.blend), (0.5, BlendMode::Multiply));
+        } else {
+            assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply));
+            assert_eq!((fill.opacity, fill.blend), (1.0, BlendMode::Normal));
+        }
+    }
 }
 
 #[test]
@@ -947,6 +975,36 @@ fn type_in_a_clipping_group_with_a_fill_of_its_own_keeps_its_effect() {
 }
 
 #[test]
+fn export_keeps_the_image_slice_on_clipping_type_fills_and_strokes() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let style = CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        ..Default::default()
+    };
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))));
+    let slice = SliceOptions { kind: SliceKind::Image, alt: "A blue letter H".into(), ..Default::default() };
+    text.extras_mut().slice = Some(Box::new(slice.clone()));
+    let art =
+        Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
+    let mut group = Node::group(NodeId(6), vec![Arc::new(clip)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+
+    let d = bake_document(&doc_with(group)).unwrap();
+    let parts = d.node(NodeId(5)).unwrap().children().unwrap();
+    let [inner, stroke] = parts.as_slice() else { panic!("expected a clipping group and stroke art") };
+    assert!(inner.clips());
+    let fill = &inner.children().unwrap()[1];
+    assert_eq!(fill.extras().slice.as_deref(), Some(&slice));
+    assert_eq!(stroke.extras().slice.as_deref(), Some(&slice));
+}
+
+#[test]
 fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() {
     if skip_without_craft_fonts() {
         return;
@@ -996,8 +1054,28 @@ fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() 
     }
 }
 
+#[test]
+fn crop_marks_put_the_image_slice_on_the_baked_group_but_keep_it_on_the_expanded_object() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(20.0, 20.0, 100.0, 50.0)), Appearance::default_art());
+    n.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+    let slice = SliceOptions { kind: SliceKind::Image, alt: "A rectangle".into(), ..Default::default() };
+    n.extras_mut().slice = Some(Box::new(slice.clone()));
+
+    let baked = bake_document(&doc_with(n.clone())).unwrap();
+    let group = baked.node(n.id).unwrap();
+    assert_eq!(group.extras().slice.as_deref(), Some(&slice));
+    let mut slices = 0;
+    group.walk(&mut |node| slices += usize::from(node.extras().slice.is_some()));
+    assert_eq!(slices, 1);
+
+    let expanded = crop_marks_art(None, &n).unwrap();
+    let [object, _] = expanded.children().unwrap().as_slice() else { panic!("expected the object and its marks") };
+    assert_eq!(object.extras().slice.as_deref(), Some(&slice));
+    assert!(expanded.extras().slice.is_none());
+}
+
 /// The art of an image or a symbol instance that a geometry effect reshapes has the object's
-/// attributes, baked for export and expanded, and nothing in it repeats them.
+/// attributes and slice options, baked for export and expanded, and nothing in it repeats them.
 #[test]
 fn reshaped_images_and_instances_keep_their_attributes() {
     let image = vectorcraft_doc::ImageObject {
@@ -1021,19 +1099,25 @@ fn reshaped_images_and_instances_keep_their_attributes() {
                 a.url = "https://example.com/mark".into();
                 a.note = "keep".into();
             });
+            n.extras_mut().slice = Some(Box::new(vectorcraft_doc::SliceOptions { alt: "A mark".into(), ..Default::default() }));
             let mut d = doc_with(n.clone());
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art.clone()) });
             let baked = bake_document(&d).unwrap();
             let expanded = crate::expand_outlined(Some(&d), &n, Some(&art)).unwrap();
             for out in [baked.node(NodeId(50)).unwrap(), &expanded] {
                 assert_eq!(out.extras().attrs, n.extras().attrs, "{kind:?}");
-                let mut holders = 0;
-                out.walk(&mut |c| holders += usize::from(c.extras().attrs.is_some()));
-                assert_eq!(holders, 1, "{kind:?}");
+                assert_eq!(out.extras().slice, n.extras().slice, "{kind:?}");
+                let (mut holders, mut slices) = (0, 0);
+                out.walk(&mut |c| {
+                    holders += usize::from(c.extras().attrs.is_some());
+                    slices += usize::from(c.extras().slice.is_some());
+                });
+                assert_eq!((holders, slices), (1, 1), "{kind:?}");
             }
             // Baked for a writer, the pieces have ids of their own, and the symbol's art keeps its id.
             let written = bake_document_placing_symbols(&d, true, ALL).unwrap();
             assert_eq!(written.node(NodeId(50)).unwrap().extras().attrs, n.extras().attrs, "{kind:?}");
+            assert_eq!(written.node(NodeId(50)).unwrap().extras().slice, n.extras().slice, "{kind:?}");
             let (mut ids, mut symbol_art) = (std::collections::HashSet::new(), 0);
             written.walk(|c| {
                 if c.id == NodeId(60) {
@@ -1083,6 +1167,48 @@ fn a_groups_copies_leave_its_attributes_on_the_group() {
             slices += usize::from(c.extras().slice.is_some());
         });
         assert_eq!((attrs, slices), (1, 1), "clip {clip}");
+    }
+}
+
+/// Type, a path and an image in a group whose Transform effect copies each of them in its place leave
+/// their attributes and slice options on the group of their copies.
+#[test]
+fn members_copied_in_their_place_leave_their_attributes_on_the_group_of_copies() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut path = Node::path(NodeId(52), shapes::rectangle(Rect::new(0.0, 100.0, 20.0, 120.0)), Appearance::default_art());
+    // Two fills paint the copies apart, so each copy is an object.
+    let fill = path.appearance.items[0].clone();
+    path.appearance.items.push(fill);
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 150.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut members = [type_node(51), path, Node::new(NodeId(53), NodeKind::Image(Box::new(image)))];
+    for n in &mut members {
+        let id = n.id;
+        n.edit_attrs(|a| a.svg_id = Some(format!("member{}", id.0)));
+        n.extras_mut().slice = Some(Box::default());
+    }
+    let mut g = Node::group(NodeId(50), members.into_iter().map(Arc::new).collect());
+    g.appearance.effects = vec![fx("distort.transform", json!({"moveH": 200, "copies": 1}))];
+    let baked = bake_document(&doc_with(g)).unwrap();
+    for id in [51, 52, 53] {
+        let member = baked.node(NodeId(id)).unwrap();
+        assert!(matches!(member.kind, NodeKind::Group { .. }), "{id}: {member:?}");
+        assert_eq!(member.children().unwrap().len(), 2, "{id}: the original and its copy");
+        let (mut attrs, mut slices) = (vec![], vec![]);
+        member.walk(&mut |c| {
+            attrs.extend(c.extras().attrs.as_ref().and_then(|a| a.svg_id.clone()));
+            slices.extend(c.extras().slice.is_some().then_some(c.id));
+        });
+        assert_eq!((attrs, slices), (vec![format!("member{id}")], vec![NodeId(id)]));
     }
 }
 
@@ -4589,6 +4715,75 @@ fn distorted_repeaters_under_an_effect_share_the_allowance() {
     }
 }
 
+/// The groups and layers evaluated before the raster effects of an export have limits of their own on
+/// distorted Repeaters and nested symbol art, and leave the bake after them its own.
+#[test]
+fn groups_evaluated_before_raster_effects_have_limits_of_their_own() {
+    restore_nested((3, 4));
+    let inside = evaluating_before_raster(|| {
+        let limits = (nested_counts(), REPEATER_LEFT.get());
+        restore_nested((7, 8));
+        REPEATER_LEFT.set(Some(1));
+        limits
+    });
+    assert_eq!(inside, ((0, 0), Some(vectorcraft_doc::live::MAX_GENERATED)));
+    assert_eq!((nested_counts(), REPEATER_LEFT.get()), ((3, 4), None));
+    restore_nested((0, 0));
+}
+
+/// A group whose second distorted Repeater does not fit is not evaluated before the raster effects of
+/// an export, which warns of it, and what the first one took stays charged for the groups after it.
+#[test]
+fn a_group_refused_before_raster_effects_keeps_its_repeater_work_charged() {
+    let group = |repeaters: &[u64]| {
+        let mut g = Node::group(NodeId(900), repeaters.iter().map(|id| Arc::new(distorted_repeater(*id))).collect());
+        g.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+        g
+    };
+    let (one, two) = (group(&[901]), group(&[901, 911]));
+    let cost = repeater_cost(&doc_with(one.clone()), &one);
+    assert!(cost > 1);
+
+    let limit = cost + cost / 2;
+    let (d, lost) = (doc_with(two.clone()), group_effects_left_out());
+    let (art, left) = with_repeater_allowance(limit, || (drawn_container_before_raster(&d, &two), REPEATER_LEFT.get().unwrap()));
+    assert!(art.is_none(), "only one of the Repeaters fits");
+    assert!(left < limit, "{left} of {limit} left");
+    assert_eq!(group_effects_left_out() - lost, 1);
+}
+
+/// A group whose geometry effects draw its members is evaluated before the raster effects of an export,
+/// but not with a 3D effect or Vector Halftone.
+#[test]
+fn groups_with_solids_or_a_halftone_are_not_evaluated_before_raster_effects() {
+    let drawn = |ids: &[&str]| {
+        let mut g = Node::group(NodeId(900), vec![]);
+        g.appearance.effects = ids.iter().map(|id| fx(id, json!({}))).collect();
+        draws_members(&g)
+    };
+    assert!(drawn(&["path.offsetPath"]));
+    assert!(!drawn(&[]));
+    for id in [crate::solids::EXTRUDE, crate::revolve::REVOLVE, crate::addons::halftone::HALFTONE] {
+        assert!(!drawn(&["path.offsetPath", id]), "{id}");
+    }
+}
+
+/// A group with Crop Marks becomes a group of itself and the marks before the raster effects of an
+/// export, and keeps its other effects for its own evaluation.
+#[test]
+fn a_group_with_crop_marks_has_its_marks_beside_it_before_raster_effects() {
+    let member = Node::path(NodeId(901), shapes::rectangle(Rect::new(40.0, 40.0, 80.0, 60.0)), Appearance::default_art());
+    let mut g = Node::group(NodeId(900), vec![Arc::new(member)]);
+    g.appearance.effects = vec![fx("path.offsetPath", json!({"offset": 10.0})), fx("cropMarks", json!({}))];
+    let d = doc_with(g.clone());
+
+    let art = evaluating_before_raster(|| drawn_container_before_raster(&d, &g)).unwrap();
+    let [object, marks] = art.children().unwrap().as_slice() else { panic!("the group and its marks") };
+    assert_eq!(object.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["path.offsetPath"]);
+    assert_eq!(object.children().unwrap().len(), 1);
+    assert!(marks.children().is_some_and(|lines| !lines.is_empty()));
+}
+
 /// A group, layer or compound shape whose distorted Repeater does not fit still has its own fill
 /// written, as art under its members, and the Repeater stays live.
 #[test]
@@ -5399,17 +5594,31 @@ fn a_hidden_repeater_in_symbol_art_that_the_export_writes_is_charged() {
     }
 }
 
-/// An instance's effect leaves a distorted Repeater that is placed right in its symbol's art live
-/// until the art is baked, so the Repeater takes no more of the allowance than on its own.
+/// An instance's Offset Path reshapes the 10 pt copies of a distorted Repeater that is placed right in its
+/// symbol's art, by 1 pt on each side, and they are not charged again when the art is baked. With room for
+/// one object fewer, the Repeater stays live.
 #[test]
-fn a_repeater_that_an_instance_leaves_live_is_charged_once() {
+fn a_repeater_that_an_instance_reshapes_is_charged_once() {
     let mut d = doc_with(offset_instance(900, "Copies"));
     d.symbols.push(symbol("Copies", distorted_repeater(701)));
     let alone = repeater_cost(&d, &distorted_repeater(701));
     let cost = repeater_cost(&d, &offset_instance(900, "Copies"));
-    assert!(cost > 0 && cost <= alone, "{cost} in the instance, {alone} on its own");
-    let out = with_repeater_allowance(alone, || bake(&d, None)).unwrap();
-    assert!(!holds_live(out.node(NodeId(900)).unwrap()));
+    assert!(cost > 0 && cost < 2 * alone, "{cost} in the instance, {alone} on its own");
+    for (limit, live) in [(cost, false), (cost - 1, true)] {
+        let out = with_repeater_allowance(limit, || bake(&d, None)).unwrap();
+        let n = out.node(NodeId(900)).unwrap();
+        assert_eq!(holds_live(n), live, "room for {limit} of {cost}");
+        if !live {
+            let mut widths = vec![];
+            n.walk(&mut |c| {
+                if c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke() {
+                    widths.extend(c.path_data().and_then(|p| p.bounds()).map(|b| b.width()));
+                }
+            });
+            let count = |width: f64| widths.iter().filter(|w| (**w - width).abs() < 1e-6).count();
+            assert!(count(12.0) > 1 && count(10.0) == 0, "{widths:?}");
+        }
+    }
 }
 
 /// A Pathfinder group whose only distorted Repeater is in the art of an instance takes from the

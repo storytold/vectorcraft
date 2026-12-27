@@ -13,7 +13,6 @@
 //! - [`ps`]: numbers, strings, paths and the data encodings (ASCII85, run-length, Flate).
 //! - [`tiff`]: the TIFF preview.
 //! - [`latin`]: the character codes of legacy type.
-//! - [`ink_names`]: the shortened names PostScript pages give spot inks with long names.
 //! - [`ai_ops`]: the path and line style operators the two `.ai` writers write.
 //! - [`ai_graph`]: the records of a live graph those two write around its group, and what the reader
 //!   checks a graph's art against.
@@ -28,7 +27,6 @@ pub mod ai_ops;
 pub mod dcs;
 pub mod gradient_key;
 pub mod import;
-pub mod ink_names;
 pub mod latin;
 pub mod legacy_ai;
 pub mod ps;

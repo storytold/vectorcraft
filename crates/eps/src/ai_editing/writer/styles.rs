@@ -427,8 +427,9 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 /// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; an
 /// image that can't be compared takes none, as in the reader.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
+    let ppi = parsed.ppi;
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[]));
-    let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
+    let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi));
     if alike == Some(false) {
         *checks_left = checks_left.saturating_sub(1);
     }
@@ -1620,7 +1621,7 @@ impl Writer<'_> {
         let brushed = brushed(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig);
         // Type takes any style the reader reads ([`object_reads`]).
-        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(&orig.appearance) || warped_image(orig) || live_effects_image(orig);
+        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(orig) || warped_image(orig) || live_effects_image(orig);
         if !styled || !held {
             return None;
         }
@@ -2527,6 +2528,9 @@ impl Writer<'_> {
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         if !cut && !(copied && past) {
             self.image_shape_bytes += own_bytes * usize::from(shaped);
+            if self.brush_set.outline_effects.contains(&orig.id) {
+                self.warn(super::brushes::BRUSH_EFFECTS);
+            }
             return Styling::Written;
         }
         let lines = self.body.split_off(start);
@@ -2857,12 +2861,24 @@ fn filled_even_odd(n: &Node) -> bool {
     object_rule(n) == FillRule::EvenOdd && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && !i.paint().is_none())
 }
 
-/// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
+/// Can the appearance of `n` be written as a style of its own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
-/// [`live_effects_image`]).
-fn own_style_holds(ap: &Appearance) -> bool {
-    let panel_only = |e: &Effect| ["warp.", "distort.", "blur."].iter().any(|p| e.id.starts_with(p));
+/// [`live_effects_image`]) and Zig Zag, Pucker & Bloat, or Gaussian Blur with a brushed stroke.
+/// Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
+/// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
+/// option. [`object_reads`] checks that the style preserves the effect's settings, and
+/// [`Writer::brushed_style_reads`] checks the brushed stroke with its effects.
+fn own_style_holds(n: &Node) -> bool {
+    let ap = &n.appearance;
+    let brushed = brushed(n);
+    let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let panel_only = |e: &Effect| match e.id.as_str() {
+        "distort.zigZag" if brushed => false,
+        "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
+        "blur.gaussian" if brushed && path => e.params["linear"].as_bool() == Some(true),
+        id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
+    };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
 }
 
@@ -2970,21 +2986,29 @@ fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bo
     }
     let colors = in_document_colors(doc, &n.appearance);
     let mut expected = appearance_in_path_coords(&colors, node_closure(n));
-    if expected.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())) {
-        for item in &mut expected.to_mut().items {
-            if let AppearanceItem::Stroke(s) = item
-                && s.brush.is_some()
-            {
-                s.brush_options.clear();
-                // Without a profile that varies the width, the brush draws the same whether it would
-                // follow one and wherever that starts.
-                if varying_profile(s).is_none() {
-                    (s.profile, s.profile_start, s.brush_uses_width_profile) = (None, 0.0, false);
-                }
+    leave_out_brush_settings(&mut expected);
+    same_appearance(&read.appearance, &expected)
+}
+
+/// Take the settings of their own off the brushed strokes of `ap`, and a profile that doesn't vary the
+/// width: without one, the brush draws the same whether it would follow one and wherever that starts.
+/// What the pen recorded comes off too: a stroke whose brush draws differently with it isn't written with
+/// the brush ([`Writer::brush_filter`]).
+fn leave_out_brush_settings(ap: &mut Cow<'_, Appearance>) {
+    if !ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())) {
+        return;
+    }
+    for item in &mut ap.to_mut().items {
+        if let AppearanceItem::Stroke(s) = item
+            && s.brush.is_some()
+        {
+            s.brush_options.clear();
+            (s.pressure, s.tilt, s.bearing, s.rotation, s.wheel) = (None, None, None, None, None);
+            if varying_profile(s).is_none() {
+                (s.profile, s.profile_start, s.brush_uses_width_profile) = (None, 0.0, false);
             }
         }
     }
-    same_appearance(&read.appearance, &expected)
 }
 
 /// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
@@ -3203,6 +3227,38 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a written live brush style warns that its drawn look omits the fade.
+    #[test]
+    fn a_fade_warning_requires_a_written_live_style() {
+        use craft_geom::shapes;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_color::Color;
+        let mut doc = Document::new(300.0, 200.0);
+        let art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 8.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0),
+        );
+        let look = Node::group(doc.alloc_id(), std::iter::repeat_n(Arc::new(art.clone()), 4).collect());
+        let brush = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, ..ArtBrush::default() }) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let mut orig = Node::path(
+            doc.alloc_id(),
+            shapes::line((20.0, 50.0).into(), (180.0, 60.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        orig.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
+        orig.appearance.effects = vec![vectorcraft_effects::new_effect("stylize.feather", &serde_json::json!({"radius": 2.0})).unwrap()];
+        for (limit, expected) in [(0, Styling::NoRoom), (2, Styling::Cut), (usize::MAX, Styling::Written)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            let name = w.object_style(&look, &orig).unwrap();
+            w.max_objects = limit;
+            let copies = w.copies_left;
+            assert!(w.styled_object(&look, &orig, &name, None, copies, None) == expected);
+            assert_eq!(w.warnings.iter().any(|s| s == super::super::brushes::BRUSH_EFFECTS), expected == Styling::Written);
+        }
+    }
 
     /// At every raster effects resolution, the longest Gaussian Blur radius and a short one are written
     /// so that the reader's radius is no longer than the longest it takes, and within `1e-6` pt.

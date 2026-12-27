@@ -2,8 +2,8 @@ use craft_geom::Point;
 
 use super::entry::RgbInCmyk;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, Node, NormalizedF32, Path,
-    PathBuilder, PathEl, Rect, Shape, Standard, Surface, cmyk, krilla, luma, rgb,
+    Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
+    NormalizedF32, Path, PathBuilder, PathEl, Rect, Shape, ShortenedNames, Standard, Surface, cmyk, krilla, luma, rgb,
 };
 
 pub(super) use crate::surface::xf;
@@ -58,8 +58,9 @@ impl<'a> Exporter<'a> {
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: doc.symbol_boxes().quick().with_brush_art().with_brush_check(vectorcraft_brush::is_brush),
             warnings: vec![],
+            has_spot_plate: Default::default(),
             images: HashMap::new(),
             image_left_out: None,
             unseen_art: false,
@@ -80,6 +81,8 @@ impl<'a> Exporter<'a> {
             knockout: doc.page_knockout,
             lab_spots: vec![],
             rgb_spots: vec![],
+            shortened_inks: ShortenedNames::new(doc, NameLimit::PDF),
+            long_inks: BTreeSet::new(),
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
             flattened: false,
@@ -89,6 +92,12 @@ impl<'a> Exporter<'a> {
             shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
+            // A DeviceN space holds at most 8 inks in PDF 1.4 (PDF Reference, third edition, table C.1)
+            // and 32 from PDF 1.5 on.
+            most_colorants: match set.compatibility {
+                Compatibility::Pdf13 | Compatibility::Pdf14 => 8,
+                _ => krilla::color::device_n::DeviceNSpace::MAX_COLORANTS,
+            },
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
@@ -118,15 +127,23 @@ impl<'a> Exporter<'a> {
             mask_art_left_out: false,
             overprint: false,
             tiles_overprint: false,
+            overprint_blends: false,
+            inkless_covers: false,
+            gradients_in_group: false,
+            gradients_cover: false,
+            slice_inks: [false; 4],
+            mesh_plates: None,
             tiles_knock_out: false,
             tile_inks: HashMap::new(),
             blending_stand_ins: HashMap::new(),
+            blending_tiles: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
             invisible: false,
             tagging: crate::tags::Tagging::Off,
             tags: vec![],
+            linked: crate::tags::PageLinks::default(),
             inline_depth: 0,
             pattern_depth: 0,
             tile_work: Default::default(),
@@ -277,6 +294,11 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint: rgb::Color::new(level, level, level).into(), opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
     s.draw_path(&p);
+}
+
+/// Whether [`cover`] fills `page` on `s`: a sheared space can take its corners past [`MAX_COORD`].
+pub(super) fn covers(s: &Surface, page: Rect) -> bool {
+    writable(s, Affine::IDENTITY, page.intersect(Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD)))
 }
 
 /// An alpha mask of constant `alpha` over the page. A group drawn through it is a transparency

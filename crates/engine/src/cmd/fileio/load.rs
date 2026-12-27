@@ -350,8 +350,8 @@ fn through_editing_data(
         warnings.retain(|w| !vectorcraft_pdf::is_outlines_note(w));
     }
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
-    // to the page.
-    warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
+    // to the page, in the order the editor had.
+    warnings.retain(|w| !is_page_note(w) && !vectorcraft_pdf::is_layer_order_note(w));
     Ok((doc, warnings, true, false))
 }
 
@@ -3567,6 +3567,7 @@ fn is_loss(note: &str) -> bool {
         || note.starts_with(PSD_CLIP_LEFT_OUT)
         || note == psdread::PSD_UNKNOWN_CHANNELS
         || note == psdread::MULTICHANNEL_NOTE
+        || vectorcraft_pdf::is_layer_order_note(note)
         || vectorcraft_eps::is_loss(note)
 }
 

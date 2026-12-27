@@ -52,7 +52,7 @@ pub use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
-pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
+pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
@@ -70,12 +70,14 @@ pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub use image_look::image_draws_as;
-pub use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
-pub use obj::{NameEncoding, Names};
-pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
+pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
+pub(crate) use obj::SWATCH_NAMES_SHORTENED;
+pub use obj::{NameEncoding, Names, short_swatch_name};
+pub(crate) use paint::principal_axes;
 pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
+pub use read::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
 #[cfg(test)]
@@ -86,7 +88,7 @@ pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
     parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style,
-    read_style_list, symbol_art_member,
+    read_style_list, reshapes_whole, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,

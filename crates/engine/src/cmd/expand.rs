@@ -21,8 +21,12 @@ use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextObject};
 pub(super) use vectorcraft_flatten::expand::bake_seeded;
-use vectorcraft_flatten::expand::{drop_live, expand_patterns_where, expand_pieces, fill_effects, pattern_fill, unexpanded_copy};
+use vectorcraft_flatten::expand::{
+    drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, pattern_fill, placing_images,
+    unexpanded_copy,
+};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
+use vectorcraft_flatten::outline::stand_in;
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
 
@@ -39,6 +43,7 @@ use super::place::document::Passes;
 use super::textwrap_results::{WRAPS_DROPPED, append_warning, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
+use vectorcraft_render::effects::PlacedImage;
 pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
 
 const C: &str = "object.expand";
@@ -872,28 +877,38 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return None;
     }
+    if let Some(image) = PlacedImage::of(l) {
+        let placed = expanded_image(d, &image, usize::MAX, |d, art| expand_piece_fills(d, art, to))?;
+        return Some(stand_in(d, l, placed));
+    }
+    let images = item_images(l, |i| gradient_fill(i).is_some());
     let reshaped = reshaped(d, l);
+    let placing = reshaped.as_ref().and_then(|_| placing_images(d, l));
     let l = reshaped.as_ref().unwrap_or(l);
     let (path, _) = node_path(l)?;
     let bounds = path.bounds()?;
     let mut parts = vec![];
     let mut rest = vec![];
     let mut expanded = false;
-    for item in &l.appearance.items {
+    for (at, item) in l.appearance.items.iter().enumerate() {
         // Items that paint nothing go; a gradient that can't be expanded stays.
-        let art = gradient_fill(item).and_then(|_| {
-            let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
-            let (f, g) = gradient_fill(&moved)?;
-            gradient_art(d, &fl, &path, bounds, f, g, to)
-        });
+        let art = if let Some(image) = image_at(&images, at) {
+            expanded_image(d, image, usize::MAX, |d, art| expand_piece_fills(d, art, to))
+        } else {
+            gradient_fill(item).and_then(|_| {
+                let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
+                let (f, g) = gradient_fill(&moved)?;
+                gradient_art(d, &fl, &path, bounds, f, g, to)
+            })
+        };
         let Some(art) = art else {
             if item.visible() && !item.paint().is_none() {
-                rest.push(item.clone());
+                rest.push(at);
             }
             continue;
         };
         if !rest.is_empty() {
-            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
+            parts.push(unexpanded_copy(d, l, placing.as_ref(), &std::mem::take(&mut rest)));
         }
         parts.push(art);
         expanded = true;
@@ -902,7 +917,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
         return None;
     }
     if !rest.is_empty() {
-        parts.push(unexpanded_copy(d, l, rest));
+        parts.push(unexpanded_copy(d, l, placing.as_ref(), &rest));
     }
     assemble(d, l, parts)
 }

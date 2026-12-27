@@ -1723,7 +1723,9 @@ while a long call runs (#2165, #2171, #2172):
   In headless mode, `document.open`, `file.open` and `open_file` imports of several PDF pages as
   art or linked pages start at 0, report the number of pages read between pages, and finish at
   the number selected. The progress notifications use `"pdf page"` as the message and the number
-  selected as `total`. A one-page import reports no page steps.
+  selected as `total`. A PDF whose pages are read twice, to open type in its own fonts, goes on after
+  the last page with `"pdf page, second reading"`: after `i` of `n` pages, `progress` is
+  `n × (n − 1) + i` and `total` is `n × n`. A one-page import reports no page steps.
 - **A busy engine.** `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
   `prompts/list` and `prompts/get` need no engine and are answered at once, whatever is running.
   Anything else that arrives while a call has already run for two seconds is not queued behind it:
@@ -3455,10 +3457,20 @@ stroke), are written out of character order or in separate passes along a curved
 or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
 Arabic or Hebrew mark is painted apart from its letter,
 its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
-pattern tile or brush art isn't in the tree, nor are links. Type that a geometry effect turned into paths, or that a
+pattern tile or brush art isn't in the tree. Type that a geometry effect turned into paths, or that a
 raster effect such as Rasterize or a blur turned into an image, is an artifact, and no warning names it. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
 Type that crosses an artboard's edge has a paragraph on each page that shows part of it, and where `/ActualText` spells
 it out, each has all its characters.
+Each link of an object's URL has a paragraph with a `/Link` element that names the link annotation in an object
+reference (ISO 32000-1, 14.7.4.3 and 14.8.4.4.2), and the annotation's `/StructParent` leads back to it. The rest is
+VectorCraft's own rule. The type objects of the linked object are `/Span` elements in the `/Link` instead of paragraphs,
+each in the innermost link around it, and the link is read where the first of them is. The type in a symbol instance is
+in the instance's link. A link over no type is read where its object lies in the stack, and its alternate text (`/Alt`) is
+the description of the object's Image slice (Slice Options › Alt), or its address if the description is absent, blank,
+or longer than 16,382 UTF-16 code units. The annotation's `/Contents` is that text for every link. A PDF 1.4 file has at
+most 4,095 links in the tree. The other link annotations stay clickable but have no `/Link` element, so their type is
+written as plain paragraphs, and the export warns about them. Tagged or not, a page has at most 10,000 link annotations,
+or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is
@@ -3660,11 +3672,15 @@ conflict if a retained embedded font cannot draw the glyphs shown in that line. 
 the retained font can draw only as separate letters. The replacement of a span that covers several lines or styles is
 divided over them by VectorCraft's own rule: where the glyphs draw its characters, each line and style takes those its
 glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
-fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. Where
-other art, a clip or a transparency change comes between its glyphs, only the glyphs before that share the replacement.
-A stroke drawn after that over the first glyph of a part comes in as editable type of its own with the text of that
-part. One over only the other glyphs of the part comes in as an outline, and so does one in a retained embedded font
-that doesn't draw all of the part.
+fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. The
+glyphs before and after a clip or a transparency change are on different lines for this, except that a clip of a `.ai` page to its artboard box divides nothing:
+the glyphs before and after it can share a line and its part of the text. When the file clips twice to the same open path there,
+the line can still end where the inner clip ends. Where other art comes between
+its glyphs, only the glyphs before that share the replacement. A stroke that other art or a transparency change keeps
+apart from the first glyph of a part it goes over comes in as editable type of its own with the text of that part. One
+over only the other glyphs of the part comes in as an outline, and so does one over the first glyph that is drawn after
+such a stroke, and one in a retained embedded font that doesn't draw all of the part. See-through strokes at one opacity on glyphs of a span are one object where the boxes round them
+overlap, mitered corners included.
 A glyph with ink in a retained embedded font stays as outlines on a line that doesn't hold its characters. If the
 conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
 contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
@@ -3911,11 +3927,38 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
-hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
-around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
-that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
-paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
+(layers with no art come in empty). Where a page paints shown layers in turns and their art overlaps, they stack in an order that
+keeps how it looks, with sublayers between the art of their layer; when no order of the shown layers does that, or there are too many objects
+to compare, they stay as marked and the import warns with the names of the layers. Hidden layers alone cause no new order and no warning:
+their art keeps its order only where the shown layers and the limit on comparisons allow it, so it can be stacked in another order than in
+the file once such a layer is shown. Art that is off comes in as a hidden layer. Art that shows or prints while its group is
+listed under one that is off, or that doesn't print, comes in on a layer of that group outside the other one's layer.
+Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
+Where the file's layer order already lists that group under a visible layer that doesn't print, it comes in on the group's own sublayer there,
+which the layer round it keeps out of prints.
+Art of a form or image whose own group (or membership dictionary) doesn't print comes in the same way, also when nothing
+round it is marked; one whose own group has a view state that is off comes in on the hidden layer of that group. One whose own
+group leaves it as the art round it shows and prints stays on that art's layer, and so does one that a membership dictionary
+would hide by a view state alone.
+A clip around the art of several layers
+comes in as a clip group on each of them for each run of objects drawn on it, or as the clipping path of their parent layer when it goes round all the art of
+that layer and its sublayers and nothing else. For that, the clip has to start and end in that layer's own content, or outside
+all layers. Outside a clipping layer, a gradient
+that fills the whole clip comes in as one path in the clip's shape. In a transparency group that is see-through, blended, masked or
+a knockout group, the clipped art stays together on one layer. A rectangular clip that cuts nothing off is left out. When a file
+needs too many copies of its clips, or too long ones, the import warns: the art that shows can then share one clip group on one
+layer, or, when there is room for one more, have one for its art that prints and one for its art that doesn't, and other art, such as that of
+hidden layers, can come in without the clip.
+When the layers cannot keep that art
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or a transparency
+group holds both, the art that is off is left out and the import warns
+that the art of hidden layers was left out. A transparency group that
+comes in as a group stays one object. When some of its art prints it goes to the layer of that art, and visible art
+in it whose own layer doesn't print then prints too, with a warning; when none does, nothing in it prints. Its art that is
+off is a hidden object beside its visible art, with a warning of its own. The same goes for a clip inside such a group, and the first
+two hold for a clip read when too few of the import's objects or of the anchors
+for copies of clipping paths are left to split it. Art outside them goes to a layer per page (except the opaque white page a
+`.ai` paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/map.pdf","textAs":"outlines","layers":false}}}
@@ -4075,7 +4118,8 @@ selected, the bucket's gradient without `ids`, or a fill edit of a Live Paint gr
 function-based shading (type 1) whose calculator function turns the angle into the ramp, and PDF import reads a
 function-based shading whose color turns around the origin of its space back as a conic gradient, with its stops'
 opacity, also when the origin lies outside the painted area; in a PDF/A file, or with more than 97 stops on its
-curve, it is written as an image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
+curve (counting those that show two spot inks overlapping when the file can't keep the inks), it is written as an
+image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
 clipped to the shape, others as an image, and on type characters as a linear gradient. CSS (CSS Properties, a swatch
 library saved as CSS) writes `conic-gradient(from …)`, an elliptical sweep as a circular one. EPS and legacy `.ai`
 files get 360 solid wedges, and the `.ai` editing data a linear gradient along the vector with the same stops.
@@ -4134,6 +4178,7 @@ reflected past it. PDF, EPS and legacy `.ai` gradients pad past their ends, so a
 is written with its stops repeated as many times as the shape needs: at most 256 runs and 16,384 stops (256 stops in
 legacy `.ai`), and for a radial or diamond gradient no farther from its center than 65,536 runs, or than a million
 times the smallest gap between its stops (measured in runs) when that is less. Past those it pads, with a warning.
+Where a shape larger than the page needs more than that, PDF and EPS repeat the stops over the part that the page shows.
 The `.ai` editing data has no spread either: it holds the stops repeated across the shape, at most 256 of them, with
 a warning. When the runs need more stops than these limits allow, every run is still written, without the stops that
 change its colors least. Each run keeps its ends; sharp steps and swatch-linked stops are the last to be left out,
@@ -4168,7 +4213,8 @@ Method (the Gradient panel's menu): `classic` (the default) mixes the colours be
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
 freeform one. Vector art that SVG and CSS exports, Expand and transparency flattening write mixes the display colors
 evenly there. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
-write for the gradient itself, such as an SVG export's image of a dithered fill. A color image a raster effect makes
+write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF or EPS shading that can't keep
+the spot inks, as in PDF/A, in PostScript Level 2 or with more inks than the file's version allows, shows it too. A color image a raster effect makes
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
 `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
@@ -4178,16 +4224,22 @@ the numbered name.
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
 its noise). PDF exports write it the same way, except for a linear, radial, conic or diamond gradient with spot color
-stops that is not a dithered fill and has at most 4,096 stops on its curve. A diamond is four such shadings when its
-stops are opaque: with a translucent stop it is an image in process colors, without the spot plate. So is a conic
-gradient with more than 97 stops on its curve, and any conic gradient in a PDF/A file. PDF
+stops that is not a dithered fill and has at most 4,096 stops on its curve. PDF
 writes tints of one spot ink (and paper white) as a Separation shading in that ink, and spot inks mixed with each other
 or with other colors as a DeviceN shading of the spot and process inks, RGB and Lab stops in their CMYK amounts. A
-shading that needs more than 32 inks, process inks included, is written without the spot inks, with a warning. A PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
-other than paper white that the file writes in RGB or Lab in opacity mask art and in a composite print job. Along or
+spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or `Black` is the exception described under gradient stops below. A
+diamond is four such shadings when its stops are opaque. A Classic or Perceptual spot gradient that PDF writes as an
+image can keep its plates. This includes dithered fills, diamonds with translucent stops, conic gradients with more than
+97 stops on their curve, and Perceptual gradients with more than 4,096. These DeviceN images carry the spot and process
+ink tints, with dither's noise in each ink's own tint and the opacity of the stops as a soft mask. Curves with more
+than 65,536 stops and spot gradient images in PDF/A, opacity mask art, composite print jobs, or gradients along or
+across strokes use process colors with a warning. PDF/A also writes mixed-ink gradients in process colors because it
+forbids the calculator functions used by DeviceN. In opacity mask art and composite print jobs, a Perceptual gradient
+that mixes a spot color with a stop other than paper white that the file writes in RGB or Lab, or with a tint of a spot
+swatch of one of those four names, also uses a process-color image. Along or
 across a stroke, the gradient is written as slices of linear gradients, not as an image. The points a slice needs
 between the gradient's stops are process colors. A slice leaves the spot ink out when it has a color other than paper
-white that the file writes in RGB or Lab, and in a PDF/A export when it has any other color than the ink and paper
+white that the file writes in RGB or Lab, or mixes a tint of a spot swatch of one of those four names with another ink, and in a PDF/A export when it has any other color than the ink and paper
 white. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
 of their own, in process colors (at most 256, with a warning).
 `hue-clockwise` and `hue-counterclockwise` (VectorCraft's own methods) mix a linear, radial, conic or diamond
@@ -4244,7 +4296,7 @@ as images and report the conversion. PDF 1.3 clips opaque contour images at thei
 PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
 a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
 Editable `.ai` and metafile exports report their flat-color fallback.
-Resolution decreases for large or complex paths. When sampling exceeds its limits, the canvas
+Resolution decreases for large or complex paths. There, PDF and EPS sample only the part that the page shows, or the whole contour at a lower resolution if that image does not fit a PDF 1.3 clip or the EPS size limit. When sampling exceeds its limits, the canvas
 and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
 loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
 EPS reports the omission if the fallback exceeds the remaining page budget.
@@ -8615,10 +8667,15 @@ steps of a blend that fades, nest no masks in each other. Where partly transpare
 most eight masks nest; past those, the lowest elements hide too much of the art under their partly transparent parts, and
 the export reports a warning. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that has
 more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
-warning. An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
+warning. In a knockout clip group, the fill of the clipping path is the lowest element in SVG. When the masks have no room
+for it, the fill shows through the elements above it, and the export reports a warning.
+An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
 one that defines the element's knockout shape. With such an element, the limit of 2,048 elements applies even when no
 elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
-a group's masks draw count toward that group's 65,536 objects.
+a group's masks draw count toward that group's 65,536 objects. In a knockout clip group, PDF writes the fill of the
+clipping path as the lowest element when an element knocks out more of it than it covers. When the masks can't be written
+then, because of their limits or a brushed stroke in them, opaque or translucent, the fill is written below the group and
+shows through its translucent elements, and the export reports a warning.
 
 SVG export marks a knockout group that import can restore, and SVG import reads a marked group back as a knockout group
 without its masks. The group can hold paths, compound paths, placed raster images, and groups of them, without effects
@@ -10233,7 +10290,9 @@ already walks Image Trace. Short agent entry points:
   (counter-clockwise), `modes`,
   `rotation_relative_to_path`, `colorization`, `hue_jitter`, `saturation_jitter` and `brightness_jitter`; art `width`, `width_mode`, `width_max`, `flip_along`, `flip_across`,
   `overlap` and `colorization`; pattern `scale`, `scale_mode`, `scale_max`, `spacing`, `fit`, `flip_along`,
-  `flip_across` and `colorization`.
+  `flip_across` and `colorization`. A path opened from a `.ai` file can also have a scale or guides of its own for its
+  Art brush: the reply's `options` give it as `art_scale` (the form of the brush's `scale`), `params` does not take it,
+  and `reset` clears it.
   For Art, Pattern and Calligraphic brushes, editing width points or applying a profile makes the brush follow that profile.
   Its widths are factors of the brush's own size on each side of the path. A Calligraphic nib keeps its angle and
   roundness, pen-driven ones too, and takes its fixed or random size in place of a pen-driven one.
@@ -11523,14 +11582,31 @@ export, Overprint Preview, Separations Preview and printed separations, its fill
 keep overprinting in composite print with Overprints set to Simulate, and Print Ink Fixes' `removeWhiteOverprint`
 leaves it overprinting. EPS export (`overprints: "preserve"`, the default) turns overprinting on for a colorized image's
 color as it does for fills and strokes, except a paper white color with `discardWhiteOverprint` on, which knocks out;
-EPS export applies `discardWhiteOverprint` to nothing else. PDF export writes an overprinting
-colorized image in a gray or CMYK color in only the process inks the color puts down, and EPS export does too (one
-DeviceN image at Level 3, one Separation image per ink at Level 2). In a PDF/A file every image
-colored with a spot color or [Registration] is written in process colors without the spot inks, whether or not it
-overprints, and an overprinting spot, gray or CMYK color knocks out the art below it, each with a warning. The previews and printed separations show a
-colorized image knocking out when it has a visible effect of its own other than a warp or a geometry effect (a drop
-shadow, a glow, a raster effect or a color adjustment). PDF and EPS export leave raster effects out and still
-overprint such an image.
+EPS export applies `discardWhiteOverprint` to nothing else. PDF export writes an overprinting colorized image in a
+gray or CMYK color in only the process inks the color puts down, and EPS export does too (one DeviceN image at Level
+3, one Separation image per ink at Level 2). An overprinting gradient, or a gradient mesh in the art of an
+overprinting brush stroke, is written in PDF in only the inks its colors put down, process inks for process colors and
+spot inks for spot colors: a cyan to white gradient leaves the magenta below it, and an ink that is 0% at only some
+stops knocks out there. A mesh with see-through points is written as flat pieces, which all name the inks of the whole
+mesh, except those only in patches at 0% opacity: in a cyan mesh, such a yellow patch adds no yellow. Where its colors
+mix into other inks than those of its points (cyan and gray, for example), the pieces name those too, with a warning.
+A fill or stroke with a blend mode other than Normal blends and does not overprint. Gradients
+with colors that are written in RGB or Lab, gradients in grays alone in an RGB document, contour gradients, ones mixed
+around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that
+ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as
+images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of
+an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
+opacity. When one of them covers other art of the same stroke or tiles, every one there that is not set to overprint
+itself knocks out.
+A gradient with a spot color along a stroke is written in process colors where the stroke has no
+spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
+warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
+colors use all four process inks. These are VectorCraft's own rules.
+In a PDF/A file every image colored with a spot color or [Registration] is written in process
+colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
+art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has
+a visible effect of its own other than a warp or a geometry effect (a drop shadow, a glow, a raster effect or a color
+adjustment). PDF and EPS export leave raster effects out and still overprint such an image.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setOverprint","params":{"ids":[12],"stroke":true}}}
@@ -12479,9 +12555,11 @@ holds inline graphics, those effects are drawn and exported only when the type h
 of its own.
 A raster effect on one of type's own fills or strokes, such as Drop Shadow, is drawn around the whole outline that the
 fill or stroke paints, as on a path, and keeps the fill's or stroke's place above or below the characters. Expand
-Appearance keeps that place too. On a zero-width stroke of type, an effect that paints without input, such as
-Rasterize with a white background, does not have the type drawn as its outlines, so type that is drawn live leaves it
-out. On a zero-width stroke of a path it is drawn.
+Appearance keeps that place too. A stroke with a weight of 0 draws nothing itself. When it is visible and has a paint
+other than None, a Rasterize on it with a white background and without Create Clipping Mask still draws, and so does an
+SVG filter that can be read and that creates pixels without painted input, such as a flood or turbulence. A filter that
+only blurs what it is given shows nothing when no effect before it draws. This applies to a path, to type and to the
+frame of area type, also when that object is a clipping path.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
 effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
@@ -12870,8 +12948,8 @@ what the file has. A save writes the whole library file, so it overwrites anothe
 place, size or thumbnail, or to another item; the size and the thumbnail are made again from the art. A library file that is
 there but can't be read (larger than 512 MB, damaged, no permission) is an error too: the file, the library and the document
 stay as they are. A library whose file was deleted is written again. The graphic keeps the document's color mode. Layers come back
-as their contents; a hidden or clipping layer, or one with opacity, a mask or an appearance of its own, comes back as an
-unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides, template layers in
+as their contents, on one layer or, as `library.add` stores them, on several; a hidden or clipping layer, or one with
+opacity, a mask or an appearance of its own, comes back as an unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides, template layers in
 a symbol's art and instances of symbols that draw nothing are kept but do not count in the size, and a save with nothing else is an error. In
 a blend, envelope or repeat that draws something, a symbol counts with its guides and template layers, since the size of
 the whole symbol can place the copies. A stroke
@@ -12975,10 +13053,19 @@ path), its perspective, flow around wrap objects, text wrap, slice options and a
 kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
 add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
 removing the resolved wrap moves the lines, or moves words from one frame of a threaded text to another; to keep that flow, add the wrap objects the type flows around with the text as a graphic. Type flows only around wrap
-objects above it in its own top-level layer, and a placed graphic is in one layer, so a wrap object added from another
-top-level layer can change the flow. So can a clipping path added without its clip group, or one
-that clips a layer, since a graphic doesn't keep layers. A graphic stacks the objects it copies as the document does,
-whatever the order of `ids` (an object inside a group that is named too stays in the group).
+objects above it in its own top-level layer
+([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/wrap-or-unwrap-text-around-objects.html)).
+A graphic with area type and a wrap object from different top-level layers is stored on several layers. It is placed on
+one layer, and a wrap object that would change the lines of type from another layer is placed without its text wrap
+options. One that reaches a frame of threaded text from another layer always counts as changing its lines, also where
+the frame has no lines. The objects in a group that loses its options keep their own, unless they would then change
+lines too. When objects still change lines after four levels of such objects have lost theirs, or when there are too many to
+check, all objects in the group lose theirs. An object keeps them when it also changes the lines of type from its own layer, reaches a frame of threaded text
+there or holds area type, and the `warning` of `library.use` then tells that type can flow around it. When more than 8
+of the wrap objects checked for a frame reach it and together change its lines, each of them counts as changing them. A
+clipping path added without its clip group, or one that clips a layer, can change the flow, since a graphic doesn't keep
+those. A graphic stacks the objects it copies as the document does, whatever the order of `ids` (an object inside a
+group that is named too stays in the group).
 When a file ends a frame of a threaded text early and a wrap object moves words out of a later frame, the `warning` can leave out this flow until the text is edited,
 so its absence does not show that the item keeps the flow of such a text.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
@@ -13148,6 +13235,7 @@ where the layout puts it. The type's geometry effects and its perspective plane 
 on the canvas and in exports. Warp leaves an inline graphic containing an image with a linked opacity mask
 and its mask unchanged, and Expand Appearance keeps that type editable. The effects take their reference box from the letters and the type's painted frame,
 without the graphics, or from the graphics when the type has neither letters nor a painted frame.
+With visible Crop Marks and no painted fill or stroke on the frame, the effects use the bounds of the group containing the frame and the characters.
 
 ## Flatten Transparency
 
@@ -14122,9 +14210,18 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
-A Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
-its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
-Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
+On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
+run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
+stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
+fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
+type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder the letters stay as they are,
+and `type.createOutlines` returns an error and changes nothing.
+On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
+
+On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
+Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the
+limits of a live Pathfinder, its members take part with their own shapes instead, which count toward the limits of the
+effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
 part with their own shapes, unclipped. A clipping path that is a blend, envelope, mesh, repeat or Intertwine with
 geometry effects, on it or in its contents, takes part as the one region it clips to, with the fills, strokes, opacity
@@ -14544,7 +14641,14 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When the copies of a live object carry raster effects, listed before the
+glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or
+a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
+art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
+stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
+fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
+result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). When a Transform effect moves the image
+of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
+strokes, or a shadow or glow beside that image. When the copies of a live object carry raster effects, listed before the
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
@@ -14707,15 +14811,27 @@ give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
-colors exports as a DeviceN shading of the spot and process inks. A shading that needs more than 32 inks, process inks
-included, is written without the spot inks, with a warning. RGB and Lab stops of a DeviceN shading are written in
+colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
+`Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
+over the amount a stop has there already, and a gradient of that swatch alone is a DeviceN shading of the process ink,
+so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
+no ink: a gradient with it is written in the colors its stops store, without the other spot inks. A PDF/A export, opacity mask art and a
+composite print job write a gradient of that swatch alone as a Separation shading, in the swatch's own color, and so is
+each slice of one along or across a stroke that needs no points between the stops. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
+space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
+draws with more is written in process colors, with a warning. Each slice of a gradient along or across a stroke has a
+space of its own. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
-the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
+the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a
+spot swatch with one of those four names, at a tint above 0 % or with process `plates` above 0, with other inks, also when no stop is RGB or Lab: one from
+`Gold` to `Black` has no Gold ink there. So is each slice with such a color or mix of a
 gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
-a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Freeform gradients, dithered fills, diamond gradients with a translucent
-stop, and conic gradients with more than 97 stops on their curve or in a PDF/A file export to PDF as images in process
-colors, and Method above covers Perceptual gradients and gradients mixed around the hue wheel.
+a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Dithered fills, diamond gradients
+with a translucent stop, and conic gradients with more than 97 stops on their curve can export as images in the spot and
+process inks. Spot gradient images use process colors with a warning in PDF/A, opacity mask art, composite print jobs,
+and gradients along or across strokes. Freeform and contour gradients export as images in process colors, and Method
+above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stops":[{"offset":0,"swatch":"Ink"},{"offset":1,"swatch":"Ink","tint":20}]}}}
@@ -15033,7 +15149,9 @@ Colours can be CIE Lab (D50): give `{"l": 55, "a": 60, "b": 40}` (L 0–100, a a
 colour is taken; documents store them as `{"model": "lab", …}`. `swatch.new {color, spot: true}` or
 `swatch.edit {name, mode: "lab"}` defines a spot colour in Lab (Swatch Options' Lab mode). `swatch.spotOptions
 {useLab}` sets the document's Spot Colors options: with `true` (the default) Lab spot colours show and print from
-their Lab values and PDF export writes their Separation spaces with a Lab alternate; with `false` art linked to them
+their Lab values and PDF export writes their Separation spaces, and the DeviceN space of an image in one of them
+alone, with a Lab alternate (where an image or a gradient in a spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or
+`Black` is written in that process ink, its space gets no Lab alternate); with `false` art linked to them
 takes their working-CMYK equivalents and PDF uses a DeviceCMYK alternate. Without `useLab` it answers the current
 setting.
 
@@ -15046,7 +15164,7 @@ setting.
 alternate, and a CMYK one in a gradient or image that mixes it with process inks or with a spot color not defined in
 RGB. A CMYK document, a PDF/X file and an export that converts colors to a CMYK destination always use a CMYK alternate,
 and so does a spot color named Cyan, Magenta, Yellow or Black, which prints on that process plate. A gradient that PDF
-export writes as an image in process colors, such as a dithered fill, has no spot ink and no alternate space.
+export writes as an image in process colors, such as a freeform one, has no spot ink and no alternate space.
 
 ## Attributes, URLs and image maps
 
@@ -16402,7 +16520,12 @@ the canvas, a closed subpath, a locked or hidden path, and an `id` that is not a
 Every document has the built-in `[Registration]` swatch (listed after None by `swatch.list`): a colour that prints on
 every plate, process and spot. `paint.setStroke {swatch: "[Registration]"}` applies it; it can't be edited, moved,
 duplicated, merged or deleted. Separations Preview shows it on each plate and PDF export writes it as
-`/Separation /All`. `object.createTrimMarks {style?, allArtboards?}` draws trim marks in Registration around the
+`/Separation /All`. A gradient with a Registration stop is written in PDF, and in EPS at Level 3, in a DeviceN space
+of the four process inks and every spot ink of the document, and the stop's tint prints in each of them. The export
+warns when a spot plate goes without it: when those inks are too many for one space, in PDF/A and EPS Level 2, and for
+gradients along or across strokes, Freeform gradients from their stops, Contour gradients, and EPS gradients that are
+not Classic. EPS export writes the patches of a gradient mesh that mix Registration or a spot color with another color in
+process colors, with a warning. A composite print job writes it in process colors. `object.createTrimMarks {style?, allArtboards?}` draws trim marks in Registration around the
 selection, or around every artboard when nothing is selected; `effect.apply {effect: "cropMarks"}` adds live crop
 marks that follow the object. Both use Japanese marks (double lines at the trim and bleed edges, centre marks) when
 the preference `japaneseCropMarks` is on or `style: "japanese"` is given.
@@ -17605,7 +17728,16 @@ tool then has active becomes the active one.
 the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes and with the
 effects on paths, compound paths and symbol instances. The Pathfinder effect of a layer, and every effect of a clipping
 layer, is measured without the layer's template sublayers, as an export draws it. An object counts for every artboard
-its bounds overlap, also when it reaches past the artboard's edge, and a group or a clipping layer counts whole. An
+its bounds overlap, also when it reaches past the artboard's edge. A group counts whole, and so does a clipping layer
+without a Pathfinder effect. Each piece that a layer's Pathfinder effect makes counts on its own. When the layer also
+has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
+Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
+Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the
+effects listed after them can reach past the boxes. A gap between two pieces, or between a piece and its shadow, has no
+art where no effect reaches it, but where the effects give a piece more than 16 separate boxes, or a layer has very many, neighboring boxes count as one
+with the gap between them. The layer counts whole when it has Crop Marks, Radial Blur, an SVG filter with a filter to
+draw, or Rasterize on white without Create Clipping Mask. When a Transform effect after one of these copies the art, each
+copy counts whole on its own, and a gap between copies has no art. A clipping layer with a Pathfinder effect also counts whole with any other Rasterize or pixel filter. An
 artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.
@@ -17869,7 +18001,8 @@ clips them add no reach past its boundary, or past the shape a distorted boundar
 effects, such as a Drop Shadow, still do. An object that holds
 Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
 envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
-of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
+of their own, and the art of at most 4,096 symbol instances is measured. In an image that Transform effects after a
+Rasterize effect place several times, both count once for all the places. All the passes, with every place, together take at most
 2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated and for each object that one
 makes, and 32 for each symbol instance whose art is measured. Past any of these limits the others are measured without
 the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
@@ -20517,9 +20650,9 @@ raster effects listed before it (for example, Drop Shadow or an SVG filter, Tran
 Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
-frame, without its inline graphics. What a raster effect of the object's fills and strokes paints, such as a Drop
-Shadow, is part of the image and moves with its pixel grid, on the canvas and in PDF export, SVG export and Expand
-Appearance.
+frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
+fills and strokes paints, such as a Drop Shadow, is part of the image and moves with its pixel grid, on the canvas and
+in PDF export, SVG export and Expand Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
@@ -20528,12 +20661,17 @@ they move that image too, with the reference point they have on the object. The 
 one apply first, to the art the image is made of. A fill or stroke without a moved image takes the object's Transform
 effects before its own. Each image can have up to 1,001 places, and the fills and strokes of one object share the
 4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
-outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
+outline of the rest of the art, as one area. One past the limits keeps as many of its later images as fit in what the
+earlier fills and strokes leave. One with none that fits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
-has more than one fill or stroke that its own Transform effect copies. So is a stroke whose own effects include
-Feather, Inner Glow or Rasterize with `clippingMask`, which cut it to the outline of the stroke or of its brush art. A
-fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the moved
-art.
+has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
+`clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
+with that outline.
+After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
+When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
+an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
+effects apply to the moved art. A fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the
+moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 only visible raster effect in the object's own list and the image is within the size limits above.
 The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
@@ -20551,7 +20689,8 @@ eight placed images are nested in the last one. When the images would pass 4,004
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
 As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
 place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
-the instance. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+the instance, those in an inline graphic count with the images around its type, and those in the file of a placed
+document count with the images around the placed document. There too, as many of the later images as fit are placed. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
 does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
 the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
 Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the
@@ -21151,16 +21290,26 @@ type, the PNG goes before it. Type written as outlines and patterns written as t
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
 bar says so; its EMF is then offered whether or not it shows the art as it looks.
 The Craft apps' objects have no symbols, so an instance is copied as the art it shows. One copy holds at most 262,144
-objects of such art, VectorCraft's own limit. Past it an object is copied as a PNG, unless it is too large for one or
-the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose its art, its
-effects or a group's own fill or stroke, Copy leaves out the Craft apps' objects and keeps the other formats.
+objects of such art, VectorCraft's own limit. A path counts as one more object for each 32 anchor points, an image for
+each 65,536 bytes, and type for each byte of its text. Past the limit an object is copied as a PNG, unless it is too large for one or
+the PNGs of the copy already draw as much symbol art as they may. When an object without a PNG would lose part of its
+look, such as its effects, a blending mode or a group's own fill or stroke, Copy leaves out the Craft apps' objects and
+keeps the other formats.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default),
 `application/x-vectorcraft-legacy-paths` (eligible paths in the Windows app), `image/emf` (where the
 system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
 looks), `image/png` (whatever the preferences, up to the size above; PDF, EMF and PNG need objects with an area) and
-`text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds total at most
-1 MiB, so a paste never reads a photo back as text, #2213). When one of them fails to be made, Copy leaves it out and
+`text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds, those of
+effects drawn as pixels too, total at most 1 MiB, so a paste never reads a photo back as text, #2213). The SVG, PDF, EMF
+and PNG are made with the color settings and the Document Raster Effects Settings of the document the objects came from.
+They show colors through the profiles that document had at the copy, or through the working spaces of that moment. The PDF
+of a CMYK document's art is exported in CMYK, and the PNG is always RGB. A copy that another VectorCraft window reads
+brings the profiles that the document's own file carried, unless they would take it past the clipboard's size limit.
+A copy that is too large for a paste to read even without them has no `application/x-vectorcraft-clip-v1` data.
+Linked files that the clipboard holds only as previews
+are read again for the SVG, the PDF, the EMF and the PNG, when the caller that copied may read them; when that takes the SVG's images past 1 MiB, Copy leaves out the
+markup as text, and so does the list. When one of these formats fails to be made, Copy leaves it out and
 the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
@@ -21173,13 +21322,14 @@ the largest canvas, the PDF, the PNG and the EMF are the size of the objects' vi
 when art, such as brush art or effects, lies outside those bounds. The PNG that Copy offers is scaled
 down to at most 4096 pixels a side. Art too large for that at 0.01 pixels a point gets no PNG, and the notes say so.
 When only its brush art or effects make it that large, `clipboard.flavours` still lists `image/png`.
-As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
-(type written in the fallback font…; the PNG's also say when an image couldn't be decoded). After Copy or Cut the app
-shows the first note of the PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
+As in `document.export`, the SVG's, the PDF's and the PNG's replies list their notes in `warnings`
+(type that doesn't fit its frame; the PDF's and the PNG's also name type written in the fallback font, the SVG's say what
+SVG can't hold, such as conic gradients, and the PNG's say when an image couldn't be decoded). After Copy or Cut the app
+shows the first note of the SVG, PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
 lists them all, unless another message has replaced the Copy or Cut's while the formats were made. In the Windows app
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
-notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
-replies still list every note of their own format.
+notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
+`clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
 
 The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
 group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
@@ -22031,7 +22181,8 @@ documents every field:
   lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
   is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
   written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. A name longer than 127
-  bytes, the most a PostScript name holds, is shortened with a warning. Overprints are always
+  bytes, the most a PostScript name holds, or than a line of the header comments has room for (206 characters, where a
+  byte outside printable ASCII takes four) is shortened with a warning. Overprints are always
   kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
   ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
   color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
@@ -23384,16 +23535,21 @@ becomes a pass-through group, and so do the sublayers and groups in it that hold
 pixel layer with its own blend mode and opacity, and each stretch of art between them is one pixel layer named after the
 layer or group. A layer whose blending meets nothing below it (the bottom layer, an isolated one) stays one pixel layer.
 A layer also stays one pixel layer when PSD layers can't hold the blending in it: a blend mode on a fill or stroke or in
-a symbol's art; one inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside
-an object with a blend mode of its own; or more blending objects, counting the groups that hold them, than are left of
-the 2000 that one file splits out of its layers. An inline graphic that its type doesn't draw, such as one past the end
-of an area type frame, doesn't count (in a symbol, one in type with Shrink Text or Dynamic Text does, because a larger
-instance may draw it). When the layers split this way would pass what a file holds (4 GB of layers, 32767 layer
-records), every layer with blending objects stays one pixel layer; when the whole layers pass it too, the export is an
-error. When that art overlaps the layers below it, `warnings` names the layer: a reader that shows the layers no longer
-blends the art with them, while the merged image is right. The art doesn't blend with the `background` color, so layers
-with blend modes over a `Background` layer are in one group in normal blending, `Artwork`. In `gray`, a reader
-blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
+the art of a symbol, of a placed document or of a brush, in the tiles that an opaque stroke in Normal mode draws; one
+inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside an object with a
+blend mode of its own; or more blending objects, counting the groups that hold them, than are left of the 2000 that one
+file splits out of its layers. A brush tile that the path is too short for counts too, and every tile of the brush counts
+for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
+path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
+symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
+A brush tile at no opacity and an instance in a tile whose symbol draws with a brush don't count, because a stroke draws
+neither. A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
+and brushes, every inline graphic and saved preview counts. When the layers split this
+way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
+pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,
+`warnings` names the layer: a reader that shows the layers no longer blends the art with them, while the merged image is
+right. The art doesn't blend with the `background` color, so layers with blend modes over a `Background` layer are in one
+group in normal blending, `Artwork`. In `gray`, a reader blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
 VectorCraft's own rules, for keeping the look described at
 <https://helpx.adobe.com/illustrator/using/exporting-artwork.html>.
 
@@ -24219,6 +24375,10 @@ handles scale by one factor along their own lines, as in `path.setHandle`; it ca
 
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
+Area type inside such a group flows around the wrap objects above it in the group and above the group.
+When Auto Size changes the frame of that type, the type below the group is wrapped again. If that takes too much work
+for one edit, the type below keeps its shapes and the command's result has a `warning`, or a `previewWarning` beside
+the command's own `warning`.
 A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
 members there keep no text away. When a clip group clips to where the members of its clipping path overlap, as Make
 Clipping Mask does with a group on top, it is wrapped by that overlap: paths and compound paths count by their shapes,
@@ -24436,9 +24596,9 @@ ids are of objects of the document only, not of type in the art of symbols, patt
 documents.
 
 PDF, EPS and SVG exports also say once when type that they draw has too much ruby to lay out, so it is drawn without its
-readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths, opacity masks and placed
-documents, also when an effect turns the art into an image. The symbols, patterns and brushes that a placed document
-draws from its own file count too.
+readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths and of the frames and paths
+of type, opacity masks and placed documents, also when an effect turns the art into an image. The symbols, patterns and
+brushes that a placed document draws from its own file count too.
 
 With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
 pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of
@@ -24638,19 +24798,18 @@ and strikethrough bars, its strokes and its frame do not widen the clip. When su
 art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
 group, the fills inside it behind the clipped art, and the strokes over it. The frame is a path, grouped with the type's effects when present.
 `ids` then lists those pieces too. Non-projected clipping type with visible geometry effects of its own becomes
-paths of its runs, letters and bars together, that paint nothing and keep
+paths of the letters of its runs, without its bars, that paint nothing and keep
 the type's id and its effects, live. Type in perspective that is not outlined on its plane becomes one path of the
 region those effects make instead. Type in a group that is the clipping path of a group or layer gives its letters
 alone, or those run paths when it has geometry effects of its own. When geometry effects on a group around unpainted or hidden
 type in a clipping path, or on the clipping group or layer itself, reshape the type, its outlines are one path per run
-of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
+of characters, without its bars, and the effects stay live. The type's separated frame and strokes remain
 outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
 editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full,
 or when the live object makes too many objects, alone or together with the others the command outlines.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
-Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
-hidden.
+Clipping type without letters given a region by geometry effects becomes an empty path, so what it clips stays hidden.
 Clipping type without glyphs becomes an empty clipping path and goes on hiding the art. Outlines retain the type's hidden and locked states.
 Clipping type remains editable if Create Outlines cannot apply all the geometry effects needed for its painted outlines.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
@@ -24695,12 +24854,23 @@ outline and are fitted once. Each near-match lookup for a shape has a work budge
 near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
 per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
 element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
-out glyphs it has yet to rank or compare when a budget runs out.
+out glyphs it has yet to rank or compare when a budget runs out. The 256 outlines and the 50 million comparisons only
+bound how many of the closest glyphs one lookup tries, so reaching either does not set `truncated`.
+
+When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
+budget first. The letters take the other half and what the outlines leave, and the outlines that ran short are then
+compared again with the rest. When an image has letters in its other ink, those letters are read first, and the
+outlines are compared again with what they leave. When an index runs out of its budget and a shape stays unmatched,
+the reply sets `truncated`. Reaching the budget of one lookup does not set it.
 
 The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
 preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
 outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
-shape or an intervening unmatched shape prevents this lookup.
+shape, an intervening unmatched shape or another paint, group or image than the line's prevents this lookup. When the
+index with that font runs out of comparisons and no glyph found joins, the shape starts a line of its own and the
+reply sets `truncated`. A shape that no glyph of that font fits does not set it while comparisons are left. A shape
+does not set it either when that font has no indexed glyph close to it in proportion, when it reaches more than one and
+a half times the size above the baseline or one below it, or when it lies before the last glyph of the line.
 
 After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
 highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,
@@ -24710,7 +24880,7 @@ fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A
 and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
 reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
 The retry index has its own budget of 2 billion point comparisons, and each lookup in one font has a budget of 50
-million, counted the same way. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
+million, counted the same way. Outlines and image letters share it as they share the budget of a main index. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
 highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
 above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
 
@@ -24736,6 +24906,33 @@ found, and the limits start again for that match.
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
 ```
 
+Outlined letters united into one contour, with Pathfinder › Unite for example, are read too, unless `tolerance` is 0. An
+upright outline that matches nothing, neither whole nor split into its glyphs, is taken as its separate pieces of ink.
+Each piece is a glyph or is cut into letters, as letters that touch in an image are (below), in the loaded fonts. A letter
+may lie `tolerance` from its glyph, 0.02 when it is omitted, which is less than for an image's letters. The shape becomes
+type only when every piece reads, all of them in one font, and when at least one piece was cut. A piece that a glyph fits
+whole, turned or within 0.03 too, is never cut. The shape stays an outline when:
+
+- a piece reads about as well with other cuts;
+- no letter or digit in it is more than a plain bar, or it reads as one glyph repeated at one size, as a drawn chain does;
+- it has a stroke, which type would also draw between the letters;
+- it has an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill, and its letters would become
+  more than one object;
+- its letters overlap deeply or lean over each other, or it is turned.
+
+When a united shape needs to paint as one object, its letters start a line of their own so neighboring shapes can convert separately.
+When `tolerance` is omitted, united letters also have lines of their own, so their wider tolerance leaves the size and angle
+of neighboring exact matches intact. With a positive `tolerance`, united letters may share a line with neighboring outlines
+when their paint and placement allow it.
+The type replaces the whole shape, with its fill, opacity and blend mode, in one undo step. `type.retypeFonts` and
+`type.retypeScan` compare such letters whatever the shape's paint is. Letters that lie closer
+than the font sets them become one object each. The limits on letters that touch (64 parts to cut, 2,048 cuts and 2,048
+pieces) hold for the letters of images and of outlines together, the images first. In an outline, each separate piece of ink
+that needs cuts is one of the 64 parts, so 33 outlines with two such pieces each go past the limit. A command looks for united letters in
+outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all. `truncated` is set when a
+limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
+These rules are VectorCraft's own.
+
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
 255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
@@ -24751,12 +24948,24 @@ least a tenth of the image is transparent and no opaque pixel is darker. The dar
 - The image is colorized, and its white pixels are clear on the canvas with Overprint Preview off. The view in use does
   not change this: light text that only Overprint Preview shows stays in the image.
 
-One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
-a light image, or on a dark badge with a transparent margin; light text on a transparent background when less than a
-tenth of the image is transparent (a heavy letter cropped to its edges) or any opaque pixel is dark (a shadow); and in a
-dark image, one or two dark letters on each of several light labels, dark letters so heavy that they cover more than a
-quarter of their label or half of their page, one heavy light letter alone (a bold A), and heavy light characters with
-three or more holes (田). When the background and the lettering are both darker than `threshold`, a lower `threshold`
+The opaque pixels left over are the image's other ink, and the letters in them are read as well: light text on a dark
+banner in a light image or on a dark badge with a transparent margin, and dark text on a light label in a dark image
+with light text.
+
+- The other ink's parts inside one part of the first ink are a group, and so are those inside none. The parts inside none
+  are left out when one of them touches the edge of the image.
+- A part of the other ink with two or more shapes of the first ink directly inside it, each at least 6 pixels high and
+  more than a solid shape, is paper or a label and is left out.
+- A group becomes type when at least half of its letters match glyphs, one of them a letter or a digit that is more than
+  a solid shape. Otherwise it is left out whole and is not counted in the result.
+- One place is read in one ink. Inside a matched letter of the first ink nothing else is read. A solid shape inside a
+  matched letter of the other ink, such as the inside of an o, is part of that letter; a matched shape there that is not
+  solid is read instead of the letter around it. A solid shape is one outline that fills nine tenths of its convex hull.
+- The letters of each group are filled with the color of that group. They come after those of the first ink.
+
+These stay in the image: a word of solid shapes alone in the other ink, such as Ill in a sans serif font; lettering in the
+other ink that reaches the edge of the image; and all light lettering of a colorized image whose white pixels are clear on
+the canvas. When the background and the lettering are both darker than `threshold`, a lower `threshold`
 between the two tones reads the lettering. These rules are VectorCraft's own.
 
 The ink parts are then grouped into letters:
@@ -24786,14 +24995,39 @@ finds within the tolerance (within the limits above), even when one glyph fits e
 which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
 letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
 taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
-installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
-with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
+letters no loaded font matches are then looked for in the installed fonts that are not loaded yet (see Retype installed
+fonts). Families named in `fonts` can be loaded on demand and used for image letters.
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
 is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
 for white letters), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type. Letters that touch trace as one shape and stay in the image.
+when any of its text became type.
+
+Letters that touch trace as one shape. When that shape is no glyph itself, it is cut from top to bottom at the narrow
+places of its ink and read as letters. Every piece between two cuts must be a glyph within `tolerance`, all of one font,
+size, turn and baseline: those of up to three matched letters in its row that lie no farther from it than its height, when there are any.
+For an image with matched letters, each shape tries up to four fonts. Fonts that fit the letters beside the shape come
+first, ranked by how many of those letters they fit, then by the least summed leftover distance. The image's fonts fill
+any remaining slots in the same vote order across all its matched letters, with each font tried once. If no letter in
+the image matched, the loaded fonts are tried. A shape that fits a whole glyph in the fonts tried for it is read as one
+letter. Otherwise, the closest split reading is taken. A shape that fits only combining marks stays whole and does
+not count as a neighboring letter. A font only gets a vote for a shape if it fits a glyph other than a combining mark.
+A shape that needs cuts stays in the image when it reads about as well with other cuts, when every glyph it reads as
+is a plain bar, when the letters overlap deeply, and when they lean over each other. A command cuts at most 64 shapes,
+each at its 8 narrowest places, into at most 2,048 pieces in all. Each piece is one near-match lookup, with the limits of
+those lookups given above. The result sets `truncated` when a processing limit
+leaves shapes or cuts out, when the comparison budget that all lookups in an index share runs out, when a shape with more than
+8 narrow places yields no reading, or when an intersection fails while cutting a shape. In the last three cases, a shape that
+needs cuts stays in the image. Two limits do not set `truncated`: a lookup that reaches its own budget of 50 million
+comparisons keeps the glyphs it found, having compared the outlines closest in proportion first, and a shape with more than
+8 narrow places can become type when the cuts tried give a reading. These rules are VectorCraft's own.
+Conversion sets every split letter in the first font in the shape's priority order that reads all of them, or in the
+closest reading's font if the image had no matched letters. The font list and scan keep every font that reads all its letters.
+As with other letters traced from an image, a cut letter stays in the image if its type would draw differently from the image.
+The letters on either side can still become type.
+The search for similar fonts to download compares letters that touch as one shape.
+
 An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
@@ -24943,6 +25177,10 @@ disabled while no paragraph in scope uses a single-line composer. The UI command
 in remote mode `press_key {key: "H", mods: {cmd: true, alt: true, shift: true}}` or `invoke_menu`) does what the
 Hyphenate checkbox does: it turns `hyphenate` off when every paragraph of the selected type (or every paragraph the
 Type tool's selection touches) hyphenates, else on, and returns the new value.
+
+In a font without a hyphen, the hyphen at a line break comes from a fallback font, a loaded one before an installed
+one, and a font whose hyphen draws nothing is passed over. When no font has a hyphen, words are not hyphenated, and a
+line that ends at a soft hyphen shows none.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"hyphenate":true,"wordsLongerThan":8,"hyphenLimit":2}}}
@@ -26040,9 +26278,10 @@ an export at its resolution):
 - `strong` draws a pixel the type covers by a share c at `2c`, at most 1, so the type looks heavier.
 
 The opacity of the type's paints stays as it is inside the characters. Type is drawn as Sharp draws it when it holds
-inline graphics or color glyphs (bitmap or COLR), when its own fills or strokes in the Appearance panel include a brush
-stroke, a raster effect or a blend mode other than Normal, when it overprints while Overprint Preview is on, and on the
-canvas while it shows a substitution highlight.
+inline graphics or color glyphs (bitmap or COLR), when a visible fill or stroke of its own in the Appearance panel has a
+brush or a blend mode other than Normal, when one that draws has a visible raster effect (a stroke of no weight draws
+only through an effect that needs no painted input, such as Rasterize with a white background and Create Clipping Mask
+off), when it overprints while Overprint Preview is on, and on the canvas while it shows a substitution highlight.
 With Preferences › General › Anti-aliased Artwork off, the canvas draws all its art with hard edges, type included, and
 so does an export whose own Anti-aliasing option is None. SVG, PDF and EPS export draw the type unchanged. The native
 document such a file carries (an EPS VectorCraft wrote, or an SVG or PDF saved with Preserve Editing) keeps each frame's
@@ -26334,20 +26573,20 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
-matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
+matched whole at its default image tolerance. The original artwork stays unchanged.
 When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
 `{fonts: [{family, style, matched}], shapes, more, truncated, installed}`: `matched` is the number of shapes the
 font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`, and
-`truncated` is true when shapes past the limits of `type.retype` were left out. Shapes that `type.retype` would keep as
+`truncated` is true when shapes past the limits of `type.retype` were left out or near matching ran out of comparisons. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
 listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
-is an error. For outlines, `type.retypeFonts` also compares the installed fonts that are not
+is an error. `type.retypeFonts` also compares the outlines, exactly, and the traced letters with the installed fonts that are not
 loaded yet, as described under Retype installed fonts, and reads every installed file within those limits, so one
 search can read up to 2 GiB; the fonts that match are loaded and ranked with the others while the list holds fewer
-than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
+than 96 fonts. For traced letters it loads the 32 best fonts at most. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
 
@@ -26386,7 +26625,33 @@ already included, as the first 96 fonts are. A plain
 shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
 matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
-faces the limits left out. These limits are VectorCraft's own.
+faces the limits leave out or leave incompletely compared. When no shape matches a glyph, the error gives that count
+when it is nonzero. These limits are VectorCraft's own.
+
+The letters traced from a selected image that no loaded font matches start the search too, at the image tolerance.
+To choose fonts to load, the search samples up to 8 letters that are not plain shapes, with preference for fewer contours.
+For conversion, the sample reserves two places when it first includes an image with several letters and skips that image
+if fewer than two of its letters can be sampled. Its letters can still match the fonts the search finds.
+Every file within the limits is read before the fonts are chosen. The fonts that match the most letters come first, the
+closest of those ahead. For `type.retype`, a font's hits count in an image when the font matches at least two sampled
+letters there or matches the image's only letter. Retype loads fonts among the first 32 that cover a qualifying hit
+that no earlier font covers. `type.retypeFonts` takes a font that
+matches one letter, and loads the first 32 while its list has room. While the search reads, the best fonts found so far
+are kept in up to 256 MiB of files, and the ones after those are left out. Comparing the sampled letters takes
+8,000,000,000 comparisons of outline points at most. Fitting the remaining letters to the fonts that the sample finds
+has an allowance of its own, 2,000,000,000 comparisons. Fonts that only outlined shapes find are compared with the letters
+within the near-match limits of `type.retype`. A face with a sample cut short by the allowance counts in both `installed.read` and
+`installed.skipped`. Faces left out entirely count as skipped. Fitting the remaining letters skips completed sample
+comparisons, including misses. A face the sample finds counts only once in `installed.skipped` if letters remain
+unchecked after fitting. If fitting checks all its remaining letters, the face no longer counts as skipped. The face
+stays available for matching with the fits Retype has, and conversion can try the line's face to continue the line.
+A font compared with outlined shapes and with letters has its glyphs drawn for each, and both count toward the 500,000.
+When there are sampled letters and the remaining glyph or comparison budget prevents comparing a face with them, a face
+compared with shapes alone counts once in both `installed.read` and `installed.skipped`. `type.retype` does not search
+for the one letter left over of an image that holds several, which is more often two touching letters or a mark than a
+letter of another font. A letter that the loaded fonts match as a combining mark alone is searched for. With a
+`tolerance` of 0, no installed font is searched for a traced letter, and the letter matches only a loaded glyph that it
+fits exactly. These rules are VectorCraft's own.
 
 The fonts a search loads stay loaded for the rest of the session, also when Retype then finds nothing to set, and later
 searches in every open document compare them ahead of the other loaded fonts. A request that is canceled (an MCP
@@ -26394,10 +26659,14 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
-Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
-before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
-search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
+longer than 0.4 seconds. Selected images are traced on that thread too, and the shapes are matched and the letters
+that touch or are united are read there, also with `installed: false`. Only a search for plain shapes alone
+(rectangles, triangles) runs at once.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage, font search
+before its next file or letter fit, or the reading of letters before its next part, after which Retype changes nothing and the list stays as it was. The search
+fits the installed fonts it finds to the remaining traced letters within the matching limits, and Retype and the font list use those fits for the same trace. When the search is done, Retype runs, or the panel lists the fonts, with the fonts and letters the
+search found, without reading the installed fonts or the letters again. If fonts were added, or the installed fonts
+scanned again, while it ran, the search first runs again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
 
@@ -26423,11 +26692,13 @@ and the list stays as it is until then. Choosing another script stops a search F
 background. After a search in Japanese the panel lists no similar fonts to download, as the
 letter shapes they are found by are Latin.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, script, size, text, similar}`. `similar`
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, installedSkipped, script, size, text, similar}`. `similar`
 is described under [Similar fonts to download](#similar-fonts-to-download). `script` is what the Script menu shows. `searched` is
 false until a search runs and after a reset. `shapes` counts the shapes the fonts were compared with: those of every word in
 the group picked in the [scan mode](#retype-scan-mode), those of the marquee picked, or all of the selection's when no word was found. `truncated` is true when the last search left out shapes past the limits
-of `type.retype` (2,048 shapes, 16 nested groups); the panel then says that some shapes were not compared.
+of `type.retype` (2,048 shapes, 16 nested groups) or ran out of comparisons; the panel then says that some shapes or fonts were not compared.
+`installedSkipped` counts the installed fonts that the search this list comes from, of the selection or of the marquee, did not
+fully compare, being past its limits (`installed.skipped` of `type.retypeScan`); the panel shows the count when it is not 0.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
 changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the script, size
@@ -26448,29 +26719,35 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape compared has a number, from 0 in paint order.
+first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+image's other ink right after those in its first. Letters of an image
+that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
-`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area. The part
+`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
+Of letters that touch or are united, each counts only when its own middle lies in the area too, and none is read when the middle of the
+shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
-ground and lettering on a plate with transparent surroundings are read too. A part of more than 67,108,864 pixels is scaled
+ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
+light one in the same area, when each holds two or more letters of the other tone. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does
 around a small area in its middle, is left out: ink all around the area is taken for a frame or a background. On an
 opaque ground, the part of one tone that holds the most of the area's edge is the ground: an area inside a light label on
-a dark ground reads the dark letters on the label, and an area around the label takes the label for ink. When
+a dark ground reads the dark letters on the label, and an area around the label takes the label for ink and reads the
+letters on it as `type.retype` reads those in the other ink. When
 the art around the area holds more than is traced and no letter in the area is read with it, the area is traced alone.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
-Installed fonts that are not loaded yet are searched only for the outlined shapes, unless `installed` is false: the
-lettering of an image starts no such search, and is compared with the loaded fonts and those found for the outlined shapes. These
+Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
+`installed` is false, as `type.retypeFonts` searches them. These
 rules and the distances that make a word and an area are VectorCraft's own. The command does not change the document.
 
 `retype.find` and Find Matching Fonts run it, list the fonts of the first group, ranked by all of its words, and open the scan mode on
 the canvas ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)).
 A dashed border shows around each area, the words in the font picked are tinted, and a marquee surrounds the area picked. A click
 on another word picks it and lists its fonts. A drag draws a marquee, whose shapes are searched by themselves. The
-search of a marquee with outlined shapes in it reads the installed fonts for them in the background, as Find Matching
-Fonts does, unless the search that opened the mode had `installed` false. The lettering of an image does not start that search. The right and down arrow keys pick the next border, and the left and up ones the
+search of a marquee with outlined shapes or image lettering in it reads the installed fonts for them in the background, as Find Matching
+Fonts does, unless the search that opened the mode had `installed` false. The right and down arrow keys pick the next border, and the left and up ones the
 one before it (left and right change places in a right-to-left interface). Assistive technology gets the borders, the
 word area picked and its best font, and each pick is announced. The canvas has no handles and no other tool meanwhile;
 the pointer pans and zooms the view as before.
@@ -26479,7 +26756,7 @@ the pointer pans and zooms the view as before.
 match the group. `picked.group` is null for a marquee, and `picked` is null when no word was found.
 `retype.pick {at: [x, y]}` does what a click does, and `retype.pick {area: [x0, y0, x1, y1], installed?}` what a drag
 does; the control channel and scripts run the search at once. `retype.pick {area}` searches
-the installed fonts for the outlined shapes in the area, and not for the lettering of an image,
+the installed fonts for the outlined shapes and the image lettering in the area,
 unless `installed` is false, whatever the search that opened the mode had. `at` picks the smallest area around the point. Both or neither, a
 point outside every area, `installed` with `at`, and a pick outside the scan mode are errors that leave the list as it
 was. `retype.exitScan {}`, the panel's Exit button and Escape end the mode, and a search
@@ -26509,6 +26786,9 @@ document.
   several letters is split within the path limits, and an outlined dot or accent goes with the outlined letter under
   or over it. Letters traced from images are already grouped. Plain shapes, such as a rectangle or a triangle, and
   marks far smaller than the letters are left out.
+- The letters in an image's other ink, such as light text on a dark badge, are compared when `type.retypeScan` without the
+  installed fonts would read them. At least half of the letters in their group match glyphs of the loaded fonts, and one of
+  those is a letter or a digit that is more than a solid shape.
 - A family ranks by the average difference of its closest face. `likeness` is 1 when the letters look the same and 0 at
   the largest difference listed. Families past that difference are not listed.
 - `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,
@@ -29137,11 +29417,16 @@ way to colour or fade several points at once. `object.mesh.setPointColor` and `o
 by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch that does not exist, and a `tint` without
 `swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
-at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
-Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
-32 total colorants, including process inks, and writes RGB and Lab points in their CMYK amounts. A mesh that mixes a
+at their tint, separations print a spot ink's tints on its plate, also when a geometry effect cuts the mesh into pieces
+that mix it with other colors, and new lines between them take the tint between.
+Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading holds at most
+8 inks in PDF 1.3 and 1.4 files and 32 in later versions, process inks included, and writes RGB and Lab points in their
+CMYK amounts. A mesh that draws with more is written in process colors, with a warning. A mesh that mixes a
 spot ink with colors other than paper white is written in process colors in a PDF/A export, and so is one with a point
-other than paper white that the file writes in RGB or Lab in opacity mask art or a composite print job. PDF export warns when inks cannot share that space or when expansion of a
+other than paper white that the file writes in RGB or Lab in opacity mask art or a composite print job. A point linked to
+a spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or `Black` prints on that process plate and the other spot inks
+keep theirs, but in opacity mask art and a composite print job a mesh that mixes such a point with other inks is written
+in process colors as well. PDF export warns when inks cannot share that space or when expansion of a
 translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.

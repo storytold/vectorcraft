@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
+use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Gradient, GradientStop, Paint};
 use vectorcraft_doc::inks::shown_gradient;
 use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer, TextKind, TextObject};
@@ -160,7 +161,14 @@ pub fn in_mode(color: Color, mode: ColorMode) -> Color {
 /// The full color of the spot or global swatch `name`, which a color linked to it is written by, and
 /// whether it is a spot color; `None` for another swatch, whose colors are written as plain colors.
 pub fn full_color(doc: &Document, name: &str) -> Option<(Color, bool)> {
-    let sw = doc.swatch(name).filter(|s| s.global || s.spot)?;
+    swatch_full_color(doc.swatch(name)?)
+}
+
+/// The full color and spot flag of a global or spot swatch with a solid color of its own.
+pub fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
+    if !(sw.global || sw.spot) {
+        return None;
+    }
     let Paint::Solid { color, swatch: None, .. } = sw.paint else { return None };
     Some((color, sw.spot))
 }
@@ -362,6 +370,42 @@ pub fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
 /// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.
 pub fn dash_fits(st: &StrokeLayer) -> bool {
     st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
+}
+
+/// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
+pub fn matrix(m: Affine) -> String {
+    let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
+    format!("[{}]", n.join(" "))
+}
+
+/// `v` rounded to ten decimals, without trailing zeros (0 when not finite).
+pub fn precise(v: f64) -> String {
+    let r = (v * 1e10).round() / 1e10;
+    if !r.is_finite() {
+        return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
+    }
+    format!("{}", r + 0.0)
+}
+
+/// The operator that paints fills (with `stroke`, strokes) with the pattern defined as `name`, placed by `m` (the
+/// pattern's space, y up from the lower left corner of its tile → art space): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p`,
+/// `P` for strokes (§5.4).
+pub fn pattern_paint(name: &str, m: Affine, stroke: bool) -> String {
+    format!("{} 0 0 1 1 0 0 0 0 0 {} {}\n", ps::bytes(name.as_bytes()), matrix(m), if stroke { 'P' } else { 'p' })
+}
+
+/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
+/// space with y down from the tile's upper left corner, and back: it is its own inverse.
+pub fn tile_flip(height: f64) -> Affine {
+    Affine::translate((0.0, height)) * Affine::FLIP_Y
+}
+
+/// Does a pattern placed by `m` still place once `m` is written ([`matrix`]), as the
+/// reader takes it: are its numbers finite and can it be inverted?
+pub fn written_places(m: Affine) -> bool {
+    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+    let det = written.determinant();
+    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.

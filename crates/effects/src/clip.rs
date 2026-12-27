@@ -1,10 +1,12 @@
 //! The region a clip group clips to ([`Node::clip_outline`]) with text outlined by the font engine
 //! and several shapes united, so the renderer and the SVG and PDF writers clip alike.
 
+use std::collections::HashMap;
+
 use craft_geom::{BezPath, FillRule, PathData};
-use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::node::ClipHooks;
-use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
@@ -411,6 +413,7 @@ fn strip_clip_effects(n: &mut Node) {
 /// region alone then ([`clip_outline`]) and writes what the clipping path paints as art
 /// ([`crate::reshape::separate_clip`]).
 pub(crate) fn clip_draws_art(n: &Node) -> bool {
+    let _frames = vectorcraft_doc::marks::MarkedFramesLeftOut::for_members_of(n);
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if crate::has_crop_marks(n)
         || crate::has_vector_bevel(n)
@@ -484,10 +487,6 @@ fn members_cut(n: &Node) -> Option<Node> {
 pub(crate) fn glyph_runs(n: &Node) -> Option<Node> {
     let mut n = n.clone();
     clear_paint_beside_glyphs(&mut n);
-    let NodeKind::Text(t) = &mut n.kind else { return None };
-    for r in &mut t.runs {
-        (r.style.underline, r.style.strikethrough) = (false, false);
-    }
     let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut runs, &h, None);
@@ -1310,10 +1309,11 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
             return None;
         }
         let mut p = if fill { plain.only_fills() } else { plain.only_strokes() };
-        // The group has the name, the visibility and the attributes.
+        // The group has the name, the visibility, the attributes and the slice options.
         (p.name, p.visible, p.locked) = (None, true, false);
+        crate::reshape::drop_attributes(&mut p);
         let mut extras = p.extras_mut();
-        (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
+        (extras.trace, extras.wrap) = (None, None);
         drop(extras);
         // The effects below scale a hidden stroke as they do the path's own.
         crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);
@@ -1362,9 +1362,9 @@ fn keep_fill_pieces(n: &mut Node) -> bool {
 }
 
 /// The path or compound path that `n`'s own geometry effects make of it, with its fills and strokes
-/// as those effects leave them and its transparency, opacity mask and raster effects. `plain` is `n`
-/// without the mark of a clipping path. `None` when a fill or stroke has a geometry effect of its own
-/// and when the effects make several objects, as copies are.
+/// as those effects leave them and its transparency, opacity mask, attributes and raster effects.
+/// `plain` is `n` without the mark of a clipping path. `None` when a fill or stroke has a geometry
+/// effect of its own and when the effects make several objects, as copies are.
 fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     if n.appearance.items.iter().any(|i| crate::has_geometry(crate::bake::item_effects(i))) {
         return None;
@@ -1382,7 +1382,7 @@ fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     p.appearance.effects = art.appearance.effects.clone();
     p.set_clipping_path(n.is_clipping_path());
     let _ = p.take_text_wrap(n);
-    Some(p)
+    Some(crate::reshape::with_attributes(p, n))
 }
 
 /// Is what `n`, a path or compound path that clips, paints ([`Node::clip_paint`]) drawn from the
@@ -1407,8 +1407,17 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
     let (bp, rule) = clip_outline(outline)?;
     let paint = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
     if n.clips() && n.extras().mask.is_none() {
+        let clip = if outline.appearance == Appearance::default() {
+            outline.clone()
+        } else {
+            let mut clip = Node::path(outline.id, PathData::from_bezpath(&bp), Appearance::default());
+            if let NodeKind::Path { rule: r, clipping, .. } = &mut clip.kind {
+                (*r, *clipping) = (rule, true);
+            }
+            std::sync::Arc::new(clip)
+        };
         let cover = Node::path(n.id, craft_geom::shapes::rectangle(craft_geom::Shape::bounding_box(&bp).inflate(1.0, 1.0)), paint);
-        let children = vec![outline.clone(), std::sync::Arc::new(cover)];
+        let children = vec![clip, std::sync::Arc::new(cover)];
         return Some(Node::new(n.id, NodeKind::Group { children, clip: true }));
     }
     let mut p = Node::path(n.id, PathData::from_bezpath(&bp), paint);
@@ -1445,41 +1454,107 @@ impl PieceAlpha<'_> {
     }
 }
 
-/// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
-/// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
-/// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
-/// pixels of its image (looked up in `doc`) are. Each distinct
-/// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
-/// and PDF writers draw them one over another without masks.
+/// Whether any mesh-warped image piece can show what is below it because of its opacity, its
+/// image's opacity or pixels, a color mask, or a colorize paint. Each distinct image in `doc` is
+/// scanned once.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
     warp_pieces_translucent_under(doc, pieces, None)
 }
 
-/// [`warp_pieces_translucent`], with the pieces of image `under.key` drawn through alpha `under`:
-/// an alpha with a less than opaque pixel makes them translucent.
+/// [`warp_pieces_translucent`], also counting pieces of image `under.key` that can show what is
+/// below them through a less than opaque pixel in `under`.
 pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> bool {
+    warp_piece_reads(doc, pieces, under, false).any(|unread| unread.is_none())
+}
+
+/// Which warp pieces may show what is below them because their image alpha is unknown or their
+/// masks, effects, appearance items or clip group contents can leave their knockout outline
+/// partly uncovered. Pass `links` when the output references linked files, whose source alpha is
+/// unknown when only a preview is stored. `None` when any piece is translucent by
+/// [`warp_pieces_translucent`]'s criteria. JPEG bytes can establish opacity without decoding.
+pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node], links: bool) -> Option<Vec<bool>> {
+    warp_piece_reads(doc, pieces, None, true)
+        .zip(pieces)
+        .map(|(unread, piece)| unread.map(|unread| unread || (links && linked_warp_preview(doc, piece)) || !covers_warp_outline(piece)))
+        .collect()
+}
+
+/// Whether the piece's linked image shows a stand-in for its source pixels.
+fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
+    let Some(image) = piece.warp_piece_image() else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    im.link.is_some() && doc.image_blob(im).is_some_and(|blob| blob.is_proxy())
+}
+
+/// Whether the piece's masks, appearance and children let an opaque image cover its knockout outline.
+fn covers_warp_outline(piece: &Node) -> bool {
+    let plain_appearance = |n: &Node| {
+        !n.appearance.effects.iter().any(|e| e.visible)
+            && !n.appearance.items.iter().any(|i| !i.paint().is_none() || i.effects().iter().any(|e| e.visible))
+    };
+    if !plain_appearance(piece) || piece.extras().mask.as_deref().is_some_and(|mask| !mask.disabled && !opaque_warp_mask_art(&mask.art)) {
+        return false;
+    }
+    match &piece.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, clip: true } if children.len() == 2 => {
+            piece.warp_piece_image().is_some_and(|image| plain_appearance(image) && image.extras().mask.as_deref().is_none_or(|mask| mask.disabled))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the mask art is a plain triangle filled with opaque white.
+fn opaque_warp_mask_art(art: &Node) -> bool {
+    let NodeKind::Path { path, live: None, clipping: false, guide: false, .. } = &art.kind else { return false };
+    let [triangle] = path.subpaths.as_slice() else { return false };
+    let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = art.appearance.items.as_slice() else { return false };
+    triangle.closed
+        && triangle.anchors.len() == 3
+        && triangle.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)
+        && art.visible
+        && art.opacity == 1.0
+        && art.blend == BlendMode::Normal
+        && art.extras == Default::default()
+        && art.appearance.effects.is_empty()
+        && *fill == FillLayer::new(Paint::solid(Color::WHITE))
+        && *stroke == StrokeLayer::new(Paint::None, 0.0)
+}
+
+/// For each piece, `None` means translucent and `Some` says whether the image alpha is unknown.
+/// Each distinct image is read once. With `trust_jpeg`, a JPEG with bytes is opaque without being read.
+fn warp_piece_reads<'a>(
+    doc: &'a Document,
+    pieces: &'a [&'a Node],
+    under: Option<&'a PieceAlpha>,
+    trust_jpeg: bool,
+) -> impl Iterator<Item = Option<bool>> + 'a {
     let under = under.filter(|a| !a.opaque());
-    let mut scanned: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
-    for n in pieces {
-        let Some(image) = n.warp_piece_image() else { continue };
-        let NodeKind::Image(im) = &image.kind else { continue };
+    let mut scanned = HashMap::new();
+    pieces.iter().map(move |n| {
+        let Some(image) = n.warp_piece_image() else { return Some(true) };
+        let NodeKind::Image(im) = &image.kind else { return Some(true) };
         let e = image.extras();
         if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
-            return true;
+            return None;
         }
         if under.is_some_and(|a| a.over(doc, image, im)) {
-            return true;
+            return None;
         }
-        let Some(blob) = doc.image_blob(im) else { continue };
-        if scanned.contains(&std::ptr::from_ref(blob)) {
-            continue;
-        }
-        scanned.push(std::ptr::from_ref(blob));
-        if blob.has_transparency() {
-            return true;
-        }
-    }
-    false
+        let Some(blob) = doc.image_blob(im) else { return Some(true) };
+        *scanned.entry(std::ptr::from_ref(blob)).or_insert_with(|| {
+            let jpeg = trust_jpeg && blob.mime == "image/jpeg" && !blob.bytes.is_empty();
+            // Read recognized non-JPEG formats even if the blob is labeled JPEG.
+            if jpeg && craft_image_codecs::detect(&blob.bytes).is_none_or(|format| format == craft_image_codecs::Format::Jpeg) {
+                return Some(false);
+            }
+            match blob.known_transparency() {
+                Some(true) => None,
+                Some(false) => Some(false),
+                None => Some(true),
+            }
+        })
+    })
 }
 
 /// Which overlaps of the pieces of a mesh-warped image ([`Node::warp_piece_image`]) can show

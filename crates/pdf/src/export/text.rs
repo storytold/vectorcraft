@@ -105,7 +105,8 @@ impl Exporter<'_> {
             self.items_past_limits(s, below.iter().chain(above), bp, brushes, page);
         }
         if let Some(fl) = faded {
-            s.push_opacity(norm(fl.opacity));
+            let overprints = self.overprints_on(s, BlendMode::Normal);
+            self.push_paint_opacity(s, page, fl.opacity, overprints);
         }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
@@ -148,7 +149,7 @@ impl Exporter<'_> {
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
             let overprint = PaintOverprint::Character(run.style.overprint_fill);
-            overprint.draw_non_contour(self, s, fill, |ex, s| {
+            overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
@@ -283,10 +284,11 @@ impl Exporter<'_> {
         match self.tagging {
             Tagging::Off => return None,
             Tagging::On => {
-                if !u32::try_from(self.tags.len()).ok().is_some_and(|index| crate::tags::mark(s, false, index)) {
+                let Some(index) = u32::try_from(self.tags.len()).ok().filter(|index| crate::tags::mark(s, false, *index)) else {
                     self.warn("some text couldn't be tagged and is left out of the structure tree");
                     return None;
-                }
+                };
+                self.linked.add_text(index);
                 self.tags.push(Tag { node: n.id, actual: None });
             }
             Tagging::Again(index) => {
@@ -402,7 +404,7 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::Object(fl.overprint);
-                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         let style = (fl.opacity, fl.blend, overprint);
                         let rule = krilla::paint::FillRule::NonZero;
                         if ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page) {

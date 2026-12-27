@@ -37,6 +37,8 @@ pub(crate) struct Writer {
     /// [`Self::page`] adds each page it finds out about, and groups the ones already here
     /// ([`super::entry::grouping_masked_pages`]).
     pub masked_pages: HashSet<usize>,
+    /// The links with a place in the structure tree ([`Self::tag_links`]).
+    links: Vec<super::links::TaggedLink>,
 }
 
 /// What [`Writer::finish`] gives: the file, the warnings of its drawing, and the notes on the
@@ -165,6 +167,7 @@ impl Writer {
             images: vec![],
             pages: 0,
             masked_pages: HashSet::new(),
+            links: vec![],
         })
     }
 
@@ -194,6 +197,7 @@ impl Writer {
         ex.page_height = h;
         ex.shown = sheet.shown();
         let r = sheet.area;
+        let links = if fits && sheet.links { ex.start_links(r, sheet.view * sheet.place) } else { Default::default() };
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
         // at the top of a page is put in a group of its own, whose blending space `cmyk_blending`
@@ -295,13 +299,7 @@ impl Writer {
         }
         s.finish();
         if fits && sheet.links {
-            let (links, more) = ex.links(r, sheet.view * sheet.place);
-            for annotation in links.into_iter().filter_map(super::links::annotation) {
-                page.add_annotation(annotation);
-            }
-            if more {
-                ex.warn(super::links::TOO_MANY_LINKS);
-            }
+            ex.write_links(&mut page, links, self.version, &mut self.links);
         }
         page.finish();
         Ok(())
@@ -309,7 +307,8 @@ impl Writer {
 
     /// Take an exporter's warnings, Lab and RGB spot colors and images once its pages are drawn.
     pub(crate) fn absorb(&mut self, ex: Exporter) {
-        for w in ex.warnings {
+        let shortened = ex.shortened_inks.warnings(ex.long_inks.iter().map(String::as_str), "PDF");
+        for w in ex.warnings.into_iter().chain(shortened) {
             if !self.warnings.contains(&w) {
                 self.warnings.push(w);
             }
@@ -333,6 +332,17 @@ impl Writer {
                 self.images.push((key.to_string(), image));
             }
         }
+    }
+
+    /// Give the file the structure tree of its links, when it is tagged and has some. Returns where
+    /// they stand, in the tree's order, for [`crate::tags::finish`].
+    pub(super) fn tag_links(&mut self) -> Vec<crate::tags::LinkTag> {
+        if self.links.is_empty() {
+            return vec![];
+        }
+        let (tree, tags) = super::links::tree(std::mem::take(&mut self.links));
+        self.pdf.document_mut().set_tag_tree(tree);
+        tags
     }
 
     /// The finished file (with the output intent and Trapped entries, and checked against its

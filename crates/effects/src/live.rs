@@ -907,7 +907,7 @@ mod tests {
         let canvas = paths(&live::expand_deep(&enveloped(path.clone(), options), Some(&glyphs)).children().unwrap()[1]);
         assert_ne!(member(false), canvas, "the group's envelope draws more than it clips to");
         assert_eq!(member(true), canvas, "an envelope in a group");
-        // Type that clips in the mask, unpainted, keeps the underline in its region there.
+        // Type that clips in the mask, unpainted and underlined, clips by the same region there.
         let mut underlined = unpainted(painted_type());
         if let NodeKind::Text(t) = &mut underlined.kind {
             t.runs[0].style.underline = true;

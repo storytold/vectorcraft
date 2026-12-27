@@ -531,9 +531,14 @@ fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
 /// The boxes in text space of what glyph `g` draws: its outline, its image and its color art, those
 /// it has.
 fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    outline_ink(g).into_iter().chain(glyph_art_ink(g))
+}
+
+/// The boxes in text space of the image and the color art of glyph `g`, those it has.
+pub fn glyph_art_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
     let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
     let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-    [outline_ink(g), image, colour].into_iter().flatten()
+    [image, colour].into_iter().flatten()
 }
 
 impl TextLayout {
@@ -660,18 +665,20 @@ impl TextLayout {
     /// Snap type to the pixel grid (type-optimized anti-aliasing): move each glyph so its pen
     /// position on the baseline lands on a whole device pixel, given `to_device` (text space →
     /// device pixels). Whole baselines and glyph starts keep small type crisp and evenly spaced.
+    /// Round each coordinate to the nearest integer, with half pixels rounding toward positive
+    /// infinity on both sides of zero.
     /// Only text that is neither rotated nor skewed nor on a path is snapped; returns whether
     /// the layout changed.
     pub fn snap_to_pixels(&mut self, to_device: Affine) -> bool {
-        let [a, b, c, d, _, _] = to_device.as_coeffs();
-        if self.on_path || self.vertical || b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-12 || d.abs() < 1e-12 {
+        if self.on_path || self.vertical || !keeps_rows(to_device) {
             return false;
         }
+        let [a, _, _, d, _, _] = to_device.as_coeffs();
         let mut moved = false;
         let mut shifts = vec![];
         for (gi, g) in self.glyphs.iter_mut().enumerate().filter(|(_, g)| g.angle == 0.0) {
             let p = to_device * g.origin;
-            let shift = Vec2::new((p.x.round() - p.x) / a, (p.y.round() - p.y) / d);
+            let shift = Vec2::new(((p.x + 0.5).floor() - p.x) / a, ((p.y + 0.5).floor() - p.y) / d);
             if shift == Vec2::ZERO {
                 continue;
             }
@@ -692,6 +699,18 @@ impl TextLayout {
         }
         moved
     }
+}
+
+/// Can [`TextLayout::snap_to_pixels`] move the glyphs of `t`, given `to_device`? Not on a path, in
+/// vertical type, or in type that `to_device` turns or skews.
+pub fn snaps_to_pixels(t: &TextObject, to_device: Affine) -> bool {
+    !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }) && keeps_rows(to_device)
+}
+
+/// Does `xf` map rows to rows and columns to columns, without a turn or skew?
+fn keeps_rows(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    b.abs() <= 1e-9 && c.abs() <= 1e-9 && a.abs() >= 1e-12 && d.abs() >= 1e-12
 }
 
 fn dir(angle: f64) -> Vec2 {

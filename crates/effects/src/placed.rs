@@ -47,6 +47,18 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     }
 }
 
+/// Places `n`, art of the document, by `xf` with everything it draws: its strokes, pattern tiles and
+/// opacity masks, and its effects as those in the art of a placed document follow the placement
+/// ([`follow_effects`]). The distances of the effects that do not follow it take its mean scale.
+pub(crate) fn place_drawn(n: &mut Node, xf: Affine) {
+    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
+    vectorcraft_doc::pattern::place_art(n, xf, scaling);
+    let turn = xf.with_translation(Vec2::ZERO);
+    if turn != Affine::IDENTITY {
+        follow_placement(n, turn, Later::NONE);
+    }
+}
+
 /// The art of a placed document that live evaluation reshapes ([`crate::reshape`],
 /// [`crate::evaluate_container`]), placed: its members' own geometry effects applied
 /// ([`crate::group::members_as_drawn`]) before its symbol instances become the art they draw,
@@ -334,6 +346,7 @@ impl<'a> LiveInstances<'a> {
             art.appearance.effects = symbol_overrides::art_effects(n);
             art.extras_mut().shape_mode = n.extras().shape_mode;
             art.extras_mut().attrs = n.extras_mut().attrs.take();
+            art.extras_mut().slice = if n.slice_for_art().is_some() { n.extras_mut().slice.take() } else { None };
             *n = art;
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = n.clipping_path_index();

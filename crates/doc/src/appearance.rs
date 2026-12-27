@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 mod layers;
+mod mesh_inks;
 mod profile;
 mod stroke_style;
 
@@ -12,8 +13,16 @@ pub(crate) use layers::read_miter_limit;
 pub use layers::{
     Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
 };
+pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
+pub(crate) use mesh_inks::{kept_corners, kept_links};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
+
+/// The Rasterize effect ID.
+pub const RASTERIZE: &str = "rasterize";
+
+/// The renderer draws at most this many Rasterize effects in a stack, counting from the end.
+pub const MAX_RASTERIZE: usize = 16;
 
 /// Source inks of a transient generated paint, retained only for export diagnostics.
 pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
@@ -91,6 +100,37 @@ impl AppearanceItem {
             AppearanceItem::Fill(f) => &mut f.effects,
             AppearanceItem::Stroke(s) => &mut s.effects,
         }
+    }
+    /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
+    /// without painted input ([`Effect::paints_without_input`]), as those of a stroke of no weight have
+    /// to. A Rasterize with Create Clipping Mask clips to an outline without area then, which leaves
+    /// nothing, unless an earlier Rasterize on white drew an image for it to clip to. Only the last
+    /// [`MAX_RASTERIZE`] visible Rasterize effects count.
+    pub fn paints_without_input(&self) -> bool {
+        self.paints_without_input_with(|_| true)
+    }
+    /// [`Self::paints_without_input`], where an effect that `reads` refuses draws nothing, such as an
+    /// SVG filter that cannot be read.
+    pub fn paints_without_input_with(&self, reads: impl Fn(&Effect) -> bool) -> bool {
+        if !self.visible() || self.paint().is_none() {
+            return false;
+        }
+        let visible = self.effects().iter().filter(|e| e.visible);
+        let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
+        let (mut drawn, mut image) = (false, false);
+        for e in visible {
+            if e.id == "rasterize" && left_out > 0 {
+                left_out -= 1;
+                continue;
+            }
+            if e.clips_to_outline() {
+                drawn &= image;
+            } else if e.paints_without_input() && reads(e) {
+                drawn = true;
+                image |= e.id == "rasterize";
+            }
+        }
+        drawn
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -396,6 +436,12 @@ impl Appearance {
     /// Does any effect (the object's or a fill's or stroke's) hold an SVG filter?
     pub fn has_svg_filter(&self) -> bool {
         self.effects.iter().chain(self.items.iter().flat_map(|i| i.effects().iter())).any(|e| e.id == Self::SVG_FILTER)
+    }
+
+    /// Does the object have a visible Crop Marks effect, which draws its marks around the object
+    /// even when no fill or stroke paints?
+    pub fn has_crop_marks(&self) -> bool {
+        self.effects.iter().any(|e| e.visible && e.id == crate::marks::CROP_MARKS)
     }
 
     /// Move the `origin` of every SVG filter effect (where its user space starts in the document)

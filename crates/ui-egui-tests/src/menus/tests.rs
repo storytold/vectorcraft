@@ -650,6 +650,25 @@ fn optical_margin_alignment_is_a_checked_type_menu_item() {
     assert_eq!(checked(&app, "type.orientation.horizontal", &Value::Null), Some(false));
 }
 
+/// #15623: Type › Area Type Options is off while only type on a path is selected and Type on a Path
+/// Options is on, and the other way around for area type.
+#[test]
+fn the_type_options_items_follow_the_kind_of_the_selected_type() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let menu = menu_nodes("Type");
+    let [area_options] = &ids_labelled(&menu, "Area Type Options…")[..] else { panic!("one Area Type Options item") };
+    let on_a_path = submenu_nodes(&menu, "Type on a Path").unwrap_or_default();
+    let [path_options] = &ids_labelled(on_a_path, "Type on a Path Options…")[..] else { panic!("one Type on a Path Options item") };
+    let path = app.run("path.create", json!({"d": "M60 150 L340 150"})).unwrap()["id"].clone();
+    let on_path = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [60, 150]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [on_path]})).unwrap();
+    assert_eq!((enabled(&app, area_options), enabled(&app, path_options)), (false, true), "type on a path");
+    let area = app.run("text.create", json!({"x": 10, "y": 400, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [area]})).unwrap();
+    assert_eq!((enabled(&app, area_options), enabled(&app, path_options)), (true, false), "area type");
+}
+
 /// Type › Dynamic Text runs `type.dynamicText`, is enabled for point type and for type on a path
 /// and area type that are in no thread, and is checked while the selected type has it on.
 #[test]
