@@ -411,6 +411,27 @@ fn a_saved_preference_that_cannot_be_read_leaves_the_others_as_saved() {
     let (kept, status) = read(json!({"keyboardIncrement": 7, "lockGuidesByDefault": "yes"}));
     assert_eq!(kept, (7.0, default.lock_guides_by_default));
     assert!(status.contains(label), "{status}");
+    let (_, status) = read(json!({
+        "lockGuidesByDefault": "yes",
+        "toolSettingsVersion": "current",
+        "pluginsFolder": "",
+        "pluginsFolderConfined": "invalid",
+    }));
+    let folder_label = vectorcraft_engine::cmd::prefscmds::spec("pluginsFolder").unwrap().label;
+    for name in [label, "toolSettingsVersion", folder_label] {
+        assert!(status.contains(name), "missing {name} in {status}");
+    }
+    let warning_without_name = |key: &str, name: &str| {
+        let (_, status) = read(json!({(key): "invalid"}));
+        assert!(status.contains(name), "missing {name} in {status}");
+        status.replace(name, "")
+    };
+    let default_warning = warning_without_name("lockGuidesByDefault", label);
+    let version_warning = warning_without_name("toolSettingsVersion", "toolSettingsVersion");
+    let folder_warning = warning_without_name("pluginsFolderConfined", folder_label);
+    assert_ne!(default_warning, version_warning);
+    assert_ne!(default_warning, folder_warning);
+    assert_ne!(version_warning, folder_warning);
     let (none, status) = read(json!([7]));
     assert_eq!(none, (default.keyboard_increment, default.lock_guides_by_default));
     assert_ne!(status, "");

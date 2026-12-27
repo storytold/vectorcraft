@@ -334,8 +334,10 @@ fn a_folder_saved_with_another_folders_record_is_not_read() {
         restarted(saved)
     };
     for damaged in [json!("own"), json!({"folder": text, "real": 5})] {
-        with_record(damaged.clone());
+        let kept = with_record(damaged.clone());
         assert_eq!(read(), (false, false), "a record that can't be read: {damaged}");
+        assert_eq!(kept.prefs.fonts_folder, text, "{damaged}");
+        assert_eq!(kept.prefs.plugins_folder, text, "{damaged}");
     }
     let next = with_record(json!({"folder": dir.join("own"), "real": "", "lifted": true}));
     assert_eq!(read(), (false, false), "a record about another folder");

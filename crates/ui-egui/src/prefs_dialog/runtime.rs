@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{GPU_PREFERENCES, spec};
+use vectorcraft_engine::cmd::prefscmds::{CONFINED_FOLDERS, GPU_PREFERENCES, spec};
 
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
@@ -14,8 +14,7 @@ pub fn snapshot(app: &mut VectorcraftApp) {
     app.ui.engine_prefs = app.session.prefs.to_json();
 }
 
-/// The engine preferences saved in the UI state. A preference whose saved value can't be read gets its default, and
-/// the log and the status bar name it.
+/// Read the engine preferences saved in the UI state and report unreadable values in the log and status bar.
 fn read_saved(app: &mut VectorcraftApp) -> Prefs {
     let (prefs, unread) = match &app.ui.engine_prefs {
         Value::Object(saved) => Prefs::from_saved(saved),
@@ -28,12 +27,23 @@ fn read_saved(app: &mut VectorcraftApp) -> Prefs {
     };
     if !unread.is_empty() {
         log::warn!("saved preferences with a value that can't be read: {}", unread.join(", "));
-        let name = |key: &String| spec(key).map_or(key.clone(), |s| s.label.to_string());
-        let notes: Vec<String> =
-            unread.iter().map(|key| format!("The saved value of {} could not be read, so its default is used", name(key))).collect();
+        let notes: Vec<String> = unread.iter().map(|key| unread_preference_warning(key)).collect();
         app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
     }
     prefs
+}
+
+/// Describe the effect of an unreadable saved value on the preference it belongs to.
+fn unread_preference_warning(key: &str) -> String {
+    let (key, suffix) = match key {
+        "toolSettingsVersion" | "defaultsVersion" => (key, ""),
+        record if CONFINED_FOLDERS.contains(&record) => {
+            (record.trim_end_matches("Confined"), ", so the folder is not read until it is cleared and set again")
+        }
+        _ => (key, ", so its default is used"),
+    };
+    let name = spec(key).map_or(key, |s| s.label);
+    format!("The saved value of {name} could not be read{suffix}")
 }
 
 /// Restore engine prefs from `UiState` after the host loaded saved UI state, and hand its shortcut set to the key
