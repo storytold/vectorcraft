@@ -44,6 +44,7 @@ mod overlap;
 mod reshaped;
 mod state;
 mod stretched;
+mod turns;
 mod type3_size;
 
 pub(crate) use cid::replacement;
@@ -59,3 +60,6 @@ pub(crate) use entry::{TEST_MAX_OBJECTS, import_with_reader_options, read};
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};
+#[cfg(test)]
+pub(crate) use turns::TEST_MAX_COMPARISONS;
+pub use turns::is_layer_order_note;

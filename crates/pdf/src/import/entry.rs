@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
@@ -6,6 +7,7 @@ use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
 use super::state::{Builder, OutlinedLines, touches};
+use super::turns::{GroupArt, Turns, paint_turns};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
@@ -210,7 +212,7 @@ pub fn import(bytes: &[u8]) -> Result<Document, PdfError> {
 }
 
 /// A layer of the imported document, in paint order.
-enum Slot {
+pub(super) enum Slot {
     /// A page's art outside optional content groups.
     Page(Box<Node>),
     /// An optional content group (index into [`Ocgs::list`]).
@@ -218,8 +220,8 @@ enum Slot {
 }
 
 /// What each group's layer holds, in paint order: its sublayers (their groups) and, where its
-/// own group is listed, its art.
-type Nesting = HashMap<usize, Vec<usize>>;
+/// own group is listed, the next run of its art.
+pub(super) type Nesting = HashMap<usize, Vec<usize>>;
 
 /// Group `g` paints (its first art): note where its art goes in its layer, and where that layer
 /// goes when it is new: in its parent's layer (placed the same way) or, for a top-level group, in
@@ -272,21 +274,14 @@ fn merge_order(order: &mut Vec<usize>, known: &mut HashSet<usize>, page: &[usize
 }
 
 /// The layer of group `g`, in `color`: its art and sublayers. `None` for a group that isn't read.
-fn group_layer(
-    b: &mut Builder<'_>,
-    g: usize,
-    ocgs: &Ocgs,
-    nesting: &Nesting,
-    art: &mut HashMap<usize, Vec<Arc<Node>>>,
-    color: LayerColor,
-) -> Option<Node> {
+fn group_layer(b: &mut Builder<'_>, g: usize, ocgs: &Ocgs, nesting: &Nesting, art: &mut GroupArt, color: LayerColor) -> Option<Node> {
     let ocg = ocgs.list.get(g)?;
     let mut l = Node::layer(b.id(), &ocg.name, color);
     (l.visible, l.locked) = (ocg.on, ocg.locked);
     let mut children = vec![];
     for &c in nesting.get(&g).into_iter().flatten() {
         if c == g {
-            children.extend(art.remove(&g).unwrap_or_default());
+            children.extend(art.get_mut(&g).and_then(VecDeque::pop_front).unwrap_or_default());
         } else if let Some(sub) = group_layer(b, c, ocgs, nesting, art, color) {
             children.push(Arc::new(sub));
         }
@@ -576,6 +571,7 @@ fn read_opened(
     let mut slots: Vec<Slot> = vec![];
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
+    let mut turns = Turns::default();
     let mut bounding_source = None;
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
@@ -660,6 +656,7 @@ fn read_opened(
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
+        let page_turns = paint_turns(&b.drawn, &parts);
         // Viewers show a page through its crop box, so art reaching past it (a mock-up backdrop
         // around the page, say) never showed. A clip to the page box that the file states is
         // dropped as redundant (by hayro and by `push_clip_path`), so restore the box here:
@@ -717,15 +714,19 @@ fn read_opened(
             if let NodeKind::Layer { children: c, printable, .. } = &mut layer.kind {
                 (*c, *printable) = (art, shown);
             }
-            Slot::Page(Box::new(layer))
+            layer
         };
         if parts.is_empty() {
-            slots.push(page_layer(&mut b, vec![], true));
+            slots.push(Slot::Page(Box::new(page_layer(&mut b, vec![], true))));
         }
+        let mut page_layers = vec![];
         for (key, art) in parts {
             match key {
-                None => slots.push(page_layer(&mut b, art, true)),
-                Some(UNSORTED) => slots.push(page_layer(&mut b, art, false)),
+                None | Some(UNSORTED) => {
+                    let layer = page_layer(&mut b, art, key.is_none());
+                    page_layers.push((key, layer.id));
+                    slots.push(Slot::Page(Box::new(layer)));
+                }
                 Some(g) => {
                     let into = group_art.entry(g).or_insert_with(|| {
                         place_group(g, &ocgs, &mut slots, &mut nesting);
@@ -735,6 +736,7 @@ fn read_opened(
                 }
             }
         }
+        turns.add_page(i, page_turns, &page_layers);
     }
     report_page(picked.len(), picked.len())?;
     if only_text && !art_boxes {
@@ -747,8 +749,10 @@ fn read_opened(
         }
     }
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
-    // drawn): a group that first paints on a later page doesn't go on top of the others.
+    // drawn): a group that first paints on a later page doesn't go on top of the others. Art that
+    // overlaps keeps the order the pages paint it in, where some order of the layers does that.
     stack_groups(&mut slots, &order);
+    let mut group_art = turns.restack(&mut b, &ocgs, &mut slots, &mut nesting, group_art);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
     let kept = std::mem::take(&mut b.file_glyphs).keep(&mut b.images);
