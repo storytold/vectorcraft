@@ -1695,6 +1695,12 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         r.style.aki_right = 0.0;
         r.style.tsume = 0.0;
     }
+    // The Aki and Tsume taken off are part of what the source spacing is kept for: the letters `t`
+    // sets apart stay apart without them, and spacing that `t` no longer uses does not come back.
+    if set.source_spacing.is_some() && set.runs != t.runs {
+        let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
+        set.keep_source_spacing(None, separate);
+    }
     let relaid;
     let glyphs = if set == *t {
         &lay.glyphs

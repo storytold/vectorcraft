@@ -159,6 +159,42 @@ fn live_svg_preserves_custom_mojikumi_gaps_with_the_none_preset() {
     }
 }
 
+/// Letters the source layout sets apart are placed one by one where the canvas draws them, with
+/// Insert Aki and with Tsume. Once the source spacing is out of use, they are placed as a ligature.
+#[test]
+fn separate_letters_with_aki_or_tsume_are_placed_where_they_are_drawn() {
+    let clusters = |t: &TextObject, lay: &vectorcraft_text::TextLayout| {
+        let mut bytes: Vec<usize> = reader_advances(t, lay, true).into_keys().collect();
+        bytes.sort_unstable();
+        bytes
+    };
+    for (aki_left, tsume) in [(125.0, 0.0), (0.0, 50.0)] {
+        let mut t = point("fi");
+        t.runs[0].style.font_family = "Source Serif 4".into();
+        let mut edited = t.clone();
+        edited.keep_source_spacing(None, true);
+        for t in [&mut t, &mut edited] {
+            (t.runs[0].style.aki_left, t.runs[0].style.tsume) = (aki_left, tsume);
+        }
+        t.keep_source_spacing(None, true);
+
+        let lay = vectorcraft_text::layout(FontDb::global(), &t);
+        assert_eq!(lay.glyphs.iter().map(|g| g.byte).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(clusters(&t, &lay), [0, 1], "aki {aki_left}, tsume {tsume}");
+        let (svg, _) = export_layouts_again(vec![t]);
+        let end = svg.find(">i</tspan>").unwrap();
+        let tag = &svg[..end];
+        let tag = &tag[tag.rfind("<tspan").unwrap()..];
+        let x = tag.split_once("x=\"").unwrap().1.split('"').next().unwrap().parse::<f64>().unwrap();
+        let drawn = lay.glyphs[1].xf.translation().x;
+        assert!((x - drawn).abs() < 0.001, "aki {aki_left}, tsume {tsume}: {x} != {drawn}: {svg}");
+
+        let joined = vectorcraft_text::layout(FontDb::global(), &edited);
+        assert_eq!(joined.glyphs.len(), 1);
+        assert_eq!(clusters(&edited, &joined), [0], "aki {aki_left}, tsume {tsume}");
+    }
+}
+
 /// A middle dot is a character the Mojikumi sets space: type holding only middle dots is laid out
 /// again with each set that spaces them.
 #[test]

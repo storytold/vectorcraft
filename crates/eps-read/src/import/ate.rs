@@ -1867,7 +1867,6 @@ fn glyph_spacing(found: &[&Val], text: &str) -> Option<GlyphSpacing> {
     let chars: Vec<_> = text.chars().collect();
     let mut from = 0usize;
     for line in found.iter().filter_map(|line| line.get("6")) {
-        let line_start = from;
         for seg in line.list().iter().filter(|c| c.is_node("S")) {
             let mapping = seg.get("15")?;
             let held = mapping.get("0").and_then(Val::num).filter(|n| *n >= 1.0 && n.fract() == 0.0)? as usize;
@@ -1887,22 +1886,24 @@ fn glyph_spacing(found: &[&Val], text: &str) -> Option<GlyphSpacing> {
                 first = end;
             }
             from = end;
-        }
-        // The line's last character has no next glyph to kern against. Only key 7 tells
-        // its Optical kerning separately from any other spacing the line end carries.
-        if from > line_start && from < chars.len() {
-            let char = from - 1;
-            let unknown = LaidSpace { char, adjustment: SpacingAdjustment::Unknown };
-            if let Some(last) = out.spaces.last_mut().filter(|space| space.char == char) {
-                if !matches!(last.adjustment, SpacingAdjustment::Kerning(_)) {
-                    *last = unknown;
-                }
-            } else {
-                out.spaces.push(unknown);
+            if from < chars.len() {
+                end_segment_space(&mut out.spaces, from - 1);
             }
         }
     }
     (from == chars.len() && from > 0).then_some(out)
+}
+
+/// Make the kerning after `char`, the last character of a segment, unknown unless the layout gives
+/// it by itself. The next glyph is on another line, or past an object the line wraps round, so there
+/// is none to kern against. Only key 7 tells the kerning from other spacing the end carries.
+fn end_segment_space(spaces: &mut Vec<LaidSpace>, char: usize) {
+    let unknown = LaidSpace { char, adjustment: SpacingAdjustment::Unknown };
+    match spaces.last_mut().filter(|space| space.char == char) {
+        Some(LaidSpace { adjustment: SpacingAdjustment::Kerning(_), .. }) => {}
+        Some(last) => *last = unknown,
+        None => spaces.push(unknown),
+    }
 }
 
 /// Letters that fonts commonly join by default, each with the one before it. Type without any keeps
@@ -6547,11 +6548,29 @@ mod tests {
         s.runs[0].1.size = 20.0;
         let plain = text.strip_suffix('\r').unwrap();
         let optical = s.optical_spaces(&spacing.spaces, plain).unwrap();
-        assert_eq!(optical.unknown, [3, 5]);
-        assert_eq!([0, 2, 3, 4, 5, 6].map(|byte| optical.after(byte)), [Some(0.0), Some(0.0), None, Some(25.0), None, Some(0.0)]);
+        // The É ends a segment inside its line, which tells no more than the end of a line does.
+        assert_eq!(optical.unknown, [0, 3, 5]);
+        assert_eq!([0, 2, 3, 4, 5, 6].map(|byte| optical.after(byte)), [None, Some(0.0), None, Some(25.0), None, Some(0.0)]);
         // The penultimate line end also has manual kerning, as does the last printable letter.
         s.kerns = vec![(4, None), (2, Some(30.0)), (1, None)];
         assert_eq!(s.optical_spaces(&spacing.spaces, plain), Some(optical));
+    }
+
+    /// Where a line wraps round an object, each of its segments ends as a line does: only kerning
+    /// given by itself holds there.
+    #[test]
+    fn a_segment_end_inside_a_line_keeps_only_its_own_kerning() {
+        use SpacingAdjustment::{Fixed, Kerning, Unknown};
+        for (adjustment, expected) in [("", Unknown), ("/3 2", Unknown), ("/3 2 /6 true", Unknown), ("/3 2 /7 0.5", Kerning(0.5))] {
+            let line = format!(
+                "/99 /L /6 [ << /99 /S /15 << /0 2 >> /6 [ << /99 /G /5 [ 9 9 ] /6 << /0 [ << /3 1 >> << {adjustment} >> ] /1 [ 1 1 ] >> >> ] >> \
+                 << /99 /S /15 << /0 2 >> /6 [ << /99 /G /5 [ 9 3 ] >> ] >> ]"
+            );
+            let line = read(line.as_bytes()).unwrap();
+            let spaces = glyph_spacing(&[&line], "AVA\r").unwrap().spaces;
+            let expected = [LaidSpace { char: 0, adjustment: Fixed(1.0) }, LaidSpace { char: 1, adjustment: expected }];
+            assert_eq!(spaces, expected, "{adjustment}");
+        }
     }
 
     #[test]
