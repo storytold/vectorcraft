@@ -384,7 +384,7 @@ fn ends_of_other_open_paths_continue_or_join() {
     assert_eq!(t.cursor(&cx, Point::new(100.0, 300.0), NO), Cursor::PenJoin);
     assert_eq!(
         t.pointer(&cx, &ev(PointerKind::Down, 100.0, 300.0, NO)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!t.drawing);
 }
