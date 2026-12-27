@@ -38,6 +38,27 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// A style's gradient that names no swatch is the one of an object whose fitted gradient names one;
+/// not when the object's is placed, the style's names another or their angles differ.
+#[test]
+fn a_style_is_the_one_of_an_object_that_names_a_swatch() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let filled = |swatch: Option<&str>, edit: &dyn Fn(&mut GradientPaint)| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.swatch = swatch.map(Into::into);
+        edit(&mut g);
+        Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0)
+    };
+    let (plain, named) = (filled(None, &|_| {}), filled(Some("Sky"), &|_| {}));
+    assert!(plain.is_style_of(&plain) && plain.is_style_of(&named));
+    assert!(!named.is_style_of(&plain) && !filled(Some("Sun"), &|_| {}).is_style_of(&named));
+    assert!(!plain.is_style_of(&filled(Some("Sky"), &|g| g.angle = 30.0)));
+    let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let placed = filled(Some("Sky"), &|g| g.geom = Some(geom));
+    assert!(!plain.is_style_of(&placed) && !filled(None, &|g| g.geom = Some(geom)).is_style_of(&placed));
+}
+
 /// The gradients kept for a print plate follow a move between boxes and a warp of the linear
 /// gradients, when the fill and stroke themselves have no gradient.
 #[test]

@@ -678,6 +678,12 @@ pub(super) fn plain(n: &Node) -> bool {
         && !n.appearance.effects.iter().any(|e| e.visible)
 }
 
+/// Has text object `n` a hidden fill or stroke of its own with a paint? The text document doesn't hold
+/// it, so without an art style only the type's outlines, with their warning, say that it is lost.
+pub(super) fn hides_paint(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| !i.visible() && !i.paint().is_none())
+}
+
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they
 /// are ([`vectorcraft_doc::text::resolve_wrap`], which the reader runs on what it reads): the
 /// shapes are the ones the wrap objects above it give it now, and each of those objects is written
@@ -2430,8 +2436,8 @@ impl TextDoc {
     /// Write the story of `thread` (its frames in order: `members`, `None` when the document lacks
     /// one), each frame its own frame of that one story ([`Self::threaded`]). False, writing
     /// nothing, when the thread can't be written as one story of area type: every frame must be type
-    /// the document holds, without fills, strokes or effects of its own unless an art style holds
-    /// them (`styled`, the style of each such frame); `writable` says which frames are written where
+    /// the document holds, without fills, strokes or effects of its own, hidden paint too, unless an
+    /// art style holds them (`styled`, the style of each such frame); `writable` says which frames are written where
     /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
     /// Every frame of a thread of only white space must draw nothing ([`blank_frame`]).
@@ -2439,11 +2445,11 @@ impl TextDoc {
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
     /// it keeps ([`Self::keep_options`]).
-    pub(in crate::ai_editing) fn thread(
+    pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
         members: Option<Vec<&Node>>,
-        styled: &HashMap<NodeId, String>,
+        styled: &HashMap<NodeId, S>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
@@ -2464,7 +2470,7 @@ impl TextDoc {
                     && writable(n.id)
                     // The text document doesn't hold wrap shapes (see `holds`).
                     && (t.wrap.is_empty() || wraps_held.contains(&n.id))
-                    && (plain(n) || styled.contains_key(&n.id))
+                    && ((plain(n) && !hides_paint(n)) || styled.contains_key(&n.id))
                     && t.ruby.is_empty()
                     && !t.stacks_warichu()
                     && runs_held(t)
@@ -2940,7 +2946,7 @@ mod tests {
     /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
     fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
         let members = ids.iter().map(|id| doc.node(*id)).collect();
-        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+        w.thread(ids, members, &HashMap::<NodeId, ()>::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
     }
 
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
@@ -2948,6 +2954,43 @@ mod tests {
         assert!(add_thread(w, doc, ids), "written as a story");
         assert_eq!(w.threaded(ids[0]), Some((0, 0)), "the first story, its first frame");
         w.take_lost()
+    }
+
+    /// Writes the thread `ids` of `doc`, its frames in `styled` with an art style; the story and frame
+    /// of its first frame, `None` when it isn't written as one story.
+    fn place_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId], styled: &HashMap<NodeId, String>) -> Option<(usize, usize)> {
+        let members = ids.iter().map(|id| doc.node(*id)).collect();
+        let written = w.thread(ids, members, styled, Affine::IDENTITY, &|_| true, &HashSet::new());
+        assert_eq!(w.threaded(ids[0]).is_some(), written);
+        w.threaded(ids[0])
+    }
+
+    /// A thread with a frame that has a stroke of its own is written only with all the attributes of
+    /// its story, which the frame's drawn look shows, and keeps them when a later story takes the
+    /// room; without room for them nothing of it is left behind.
+    #[test]
+    fn a_thread_with_a_styled_frame_keeps_its_options_or_isnt_written() {
+        let run = |text: &str| vec![TextRun::new(text, CharStyle { kerning: Some(-40.0), ..CharStyle::default() })];
+        let (mut doc, ids) = threaded(vec![area(0.0, run("One "), ParaStyle::default()), area(100.0, run("two"), ParaStyle::default())]);
+        let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        doc.node_mut(ids[1]).unwrap().appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)];
+        let styled = HashMap::from([(ids[1], "Style".to_owned())]);
+        assert_eq!(place_thread(&mut TextDoc::default(), &doc, &ids, &HashMap::new()), None, "no style holds the stroke");
+
+        let mut whole = TextDoc::default();
+        assert_eq!(place_thread(&mut whole, &doc, &ids, &styled), Some((0, 0)));
+        assert!(!whole.take_lost());
+        assert!(story_text(&whole, 0).contains(" /8 <<"));
+        // The room its options take isn't there for a story after it.
+        assert_eq!(whole.options, (0, 0));
+        assert!(whole.kept.contains(&0));
+
+        let room = crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - whole.doc_values;
+        let mut full = TextDoc { doc_values: room + 1, ..TextDoc::default() };
+        assert_eq!(place_thread(&mut full, &doc, &ids, &styled), None, "no room for its kerning");
+        assert_eq!((full.doc_values, full.stories.len(), full.frames.len(), full.text_bytes, full.take_lost()), (room + 1, 0, 0, 0, false));
+        let mut exact = TextDoc { doc_values: room, ..TextDoc::default() };
+        assert_eq!(place_thread(&mut exact, &doc, &ids, &styled), Some((0, 0)));
     }
 
     /// Type with more runs of manual kerning than the reader reads of a story is written as a story

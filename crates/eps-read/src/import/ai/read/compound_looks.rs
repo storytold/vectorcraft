@@ -154,7 +154,7 @@ impl Reader<'_> {
             return false;
         }
         let layer = self.doc.alloc_id();
-        let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+        let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
         // Its copies on `%_` lines are out of the look already.
         let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
         look_alike(n, &n.appearance, look, varied.as_ref(), ids, states, true, layer, &shared, &[], &mut Spent::default())
