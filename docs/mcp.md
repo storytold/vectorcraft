@@ -24310,11 +24310,14 @@ The arrowheads of outlines (version 3 and later) open as custom arrowheads of th
 the size the drawing gives them in outline widths, with the line stopping under them where the drawing says, or half the stroke's width from its end where a round or
 square cap needs more room. The closed
 parts of an arrowhead are filled together with the even-odd rule, and its open parts are drawn as lines one outline
-width wide with butt caps and miter joins; the rule, the caps and the joins are VectorCraft's own readings. On a path
-with several open parts, the start arrowhead goes on the first of them and the end arrowhead on the last, and the
-arrowheads of the ends between are left out with a warning. An arrowhead that reaches more than 64 outline widths from
-the end of its line or has more than 4,096 anchors is left out with a warning, and so are arrowheads after those of the
-strokes before them have 4,194,304 anchors together (524,288 in the browser). Arrowheads on a stroke thinner than 0.25 pt are drawn as large as
+width wide with butt caps and miter joins. The rule, caps and joins are VectorCraft's own readings. Open parts without
+a length take no arrowhead. A path with no open part with a length gets a warning when it asks for an arrowhead.
+On a path with several open parts with a length, the start arrowhead goes on the first and the end arrowhead on the
+last. The arrowheads of the ends between are left out with a warning. An arrowhead with an anchor or handle more than
+64 outline widths from the end of its line along the line or across it, or with more than 4,096 anchors, is left out
+with a warning. The first arrowhead that would take the arrowheads of all strokes past 4,194,304 anchors together
+(524,288 in the browser) is left out with a warning, and so is every arrowhead after it.
+Arrowheads on a stroke thinner than 0.25 pt are drawn as large as
 on one of 0.25 pt, with a warning.
 
 Artistic text (version 7 and later) opens as point type and paragraph text as area type in its frame, with each

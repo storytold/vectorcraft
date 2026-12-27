@@ -29,6 +29,7 @@ pub(super) struct Made {
 }
 
 impl Made {
+    /// No arrowheads have been made yet, and the whole anchor limit is left.
     pub(super) fn new() -> Self {
         Made { heads: HashMap::new(), anchors_left: MAX_HEAD_ANCHORS }
     }
@@ -141,7 +142,9 @@ fn custom_head(name: String, head: &cd::Arrowhead, end: bool) -> Option<CustomAr
 #[cfg(test)]
 mod tests {
     use craft_cdr::model::{Geometry, Matrix, Path, Pt, Segment};
-    use kurbo::Shape as _;
+    use craft_geom::bez::subpaths;
+    use kurbo::{BezPath, Point, Rect, Shape as _};
+    use vectorcraft_doc::appearance::AppearanceItem;
     use vectorcraft_doc::arrow::stroke_pieces;
 
     use super::*;
@@ -182,6 +185,14 @@ mod tests {
         sub(&[(0.0, y), (100.0, y)], false)
     }
 
+    fn square() -> cd::SubPath {
+        sub(&[(0.0, -30.0), (10.0, -30.0), (10.0, -40.0), (0.0, -40.0)], true)
+    }
+
+    fn far_head() -> Arc<cd::Arrowhead> {
+        head(vec![sub(&[(0.0, 0.0), (-100.0, 2.0), (-100.0, -2.0)], true)], 50.0)
+    }
+
     /// Two closed subpaths that wind the same way are a hollow head, and an open one is a line one
     /// outline width wide.
     #[test]
@@ -219,7 +230,6 @@ mod tests {
     /// Arrowheads go on the first and last open subpaths with length.
     #[test]
     fn arrowheads_find_the_open_subpaths_with_length() {
-        let square = || sub(&[(0.0, -30.0), (10.0, -30.0), (10.0, -40.0), (0.0, -40.0)], true);
         let one = vec![square(), line(0.0), square()];
         let two = vec![square(), line(0.0), square(), line(50.0), square()];
         let three = vec![line(0.0), line(25.0), line(50.0)];
@@ -239,18 +249,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn arrowheads_need_an_open_subpath_with_length() {
+        let subpaths = vec![square(), sub(&[(20.0, 10.0), (20.0, 10.0)], false)];
+        let original = PathData::from_bezpath(&bez(&Path { subpaths: subpaths.clone() }));
+        let mut b = Builder::new();
+        let (path, l) = stroked(&mut b, &shape(subpaths, Some(triangle()), Some(triangle())));
+        assert_eq!(path, original);
+        assert_eq!((l.start_arrow, l.end_arrow), (None, None));
+        assert_eq!(b.notes, [Warning::Arrowheads]);
+    }
+
+    #[test]
+    fn only_the_valid_arrowhead_trims_its_end_of_the_open_subpath() {
+        for (start, end, tip, bounds) in [
+            (triangle(), far_head(), Point::new(0.0, 0.0), Rect::new(2.0, 0.0, 16.0, 0.0)),
+            (far_head(), triangle(), Point::new(16.0, 0.0), Rect::new(0.0, 0.0, 14.0, 0.0)),
+        ] {
+            let mut b = Builder::new();
+            let s = shape(vec![square(), sub(&[(0.0, 0.0), (16.0, 0.0)], false)], Some(start), Some(end));
+            let (path, l) = stroked(&mut b, &s);
+            let rejected = if tip.x == 0.0 { &l.end_arrow } else { &l.start_arrow };
+            assert_eq!(rejected, &None);
+            let path = path.to_bezpath();
+            let pieces = stroke_pieces(&path, &l);
+            let [drawn] = pieces.heads.as_slice() else { panic!("{:?}", pieces.heads) };
+            assert_eq!(drawn.tip, tip);
+            let open: Vec<_> = subpaths(&pieces.line)
+                .into_iter()
+                .filter(|(_, closed)| !closed)
+                .map(|(range, _)| pieces.line.elements()[range].iter().copied().collect::<BezPath>().bounding_box())
+                .collect();
+            assert_eq!(open, [bounds]);
+            assert_eq!(b.notes, [Warning::Arrowheads]);
+        }
+    }
+
     /// An arrowhead past the reach of a custom one, and one past the import's limit, are left out
     /// with a warning, and the line keeps its whole length.
     #[test]
     fn arrowheads_past_the_limits_are_left_out_with_a_warning() {
-        let far = head(vec![sub(&[(0.0, 0.0), (-100.0, 2.0), (-100.0, -2.0)], true)], 50.0);
-        for (end, anchors, warning) in [(far, MAX_HEAD_ANCHORS, Warning::Arrowheads), (triangle(), 2, Warning::TooDeep)] {
+        // The anchors fit, but the line's outline reaches half a unit farther across.
+        let wide = head(vec![sub(&[(-1.0, -64.0), (-64.0, -64.0)], false)], 0.0);
+        assert!(CustomArrowhead::fits(&PathData::from_bezpath(&bez(&wide.path))));
+        for (end, anchors, warning) in
+            [(far_head(), MAX_HEAD_ANCHORS, Warning::Arrowheads), (wide, MAX_HEAD_ANCHORS, Warning::Arrowheads), (triangle(), 2, Warning::TooDeep)]
+        {
             let mut b = Builder::new();
             b.arrows.anchors_left = anchors;
             let (path, l) = stroked(&mut b, &shape(vec![line(0.0)], None, Some(end)));
             assert_eq!((l.end_arrow.clone(), b.notes.as_slice()), (None, [warning].as_slice()));
             assert_eq!(stroke_pieces(&path.to_bezpath(), &l).line.bounding_box().width(), 100.0);
         }
+    }
+
+    #[test]
+    fn an_outline_behind_the_fill_keeps_its_arrowhead() {
+        let s = cd::Shape {
+            fill: Some(cd::Color::Gray(0.5)),
+            outline: Some(cd::Outline { behind_fill: true, ..outline(1.0) }),
+            ..shape(vec![sub(&[(0.0, 0.0), (20.0, 10.0), (100.0, 0.0)], false)], None, Some(triangle()))
+        };
+        let mut b = Builder::new();
+        let nodes = b.objects(&[cd::Object::Shape(Box::new(s))], Affine::IDENTITY);
+        let [node] = nodes.as_slice() else { panic!("{nodes:?}") };
+        let [AppearanceItem::Stroke(stroke), AppearanceItem::Fill(_)] = node.appearance.items.as_slice() else {
+            panic!("{:?}", node.appearance.items);
+        };
+        assert_eq!(stroke.start_arrow, None);
+        let Some(Arrowhead::Custom(end)) = &stroke.end_arrow else { panic!("{:?}", stroke.end_arrow) };
+        assert_eq!(end.name, "Arrowhead 1");
+        assert_eq!(end.stop, Some(2.0));
+        assert_eq!(b.notes, []);
     }
 
     /// The first arrowhead past the import's limit ends the making of arrowheads, and is not kept.

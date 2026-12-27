@@ -61,7 +61,7 @@ const TEXT_STRAIGHT: &str = concat!(
 /// Shown for `.cdr` and `.cmx` files alike.
 const SPOTS_CUT: &str = "spot colors past the import limits were opened as process colors";
 /// Shown for `.cdr` and `.cmx` files alike.
-const THIN_HEADS: &str = "arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt";
+pub(crate) const THIN_HEADS: &str = "arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
     "CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out";
