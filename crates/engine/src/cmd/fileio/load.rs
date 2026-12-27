@@ -2103,16 +2103,16 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
-    let file = read_with_prefs(s, name, FileBytes::Borrowed(bytes), path, p)?;
+    let file = read_with_prefs(s, name, FileBytes::Borrowed(bytes), ReadFrom::now(path), p)?;
     open_read(s, file)
 }
 
 /// The first half of [`open_bytes_with`], and of `document.open` with a shared file: `input` read as
 /// [`read_for_open`] reads it, with the preferences of `s`.
-fn read_with_prefs(s: &Session, name: &str, input: FileBytes<'_>, path: Option<String>, p: &Value) -> Result<ReadFile> {
+fn read_with_prefs(s: &Session, name: &str, input: FileBytes<'_>, from: ReadFrom, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    read_file_for_open(name, input, path, &p, update_links, s.prefs.low_res_proxy_eps, false)
+    read_stamped_for_open(name, input, from, &p, update_links, s.prefs.low_res_proxy_eps, false)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -2603,14 +2603,21 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
     loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
-impl ReadFile {
-    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read:
-    /// a file replaced since then, also before it was decoded, counts as changed.
-    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
-        if let Some(source) = &mut self.source_file {
-            source.stamp = stamp;
-        }
-        self
+/// Where the bytes of a file being opened were read from ([`read_stamped_for_open`]).
+#[derive(Clone, Debug, Default)]
+pub struct ReadFrom {
+    pub path: Option<String>,
+    /// The file's stamp ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read: a file
+    /// replaced since then, also before it was decoded, counts as changed, and so it does for pages
+    /// opened linked to it. `None` when it isn't known.
+    pub stamp: Option<crate::SourceStamp>,
+}
+
+impl ReadFrom {
+    /// The file at `path`, whose bytes were read just now.
+    fn now(path: Option<String>) -> Self {
+        let stamp = path.as_deref().and_then(source_stamp);
+        Self { path, stamp }
     }
 }
 
@@ -2752,14 +2759,27 @@ pub fn read_file_for_open(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
+    read_stamped_for_open(name, input, ReadFrom::now(path), p, update_links, low_res_proxy_eps, ask)
+}
+
+/// [`read_file_for_open`] of a file read earlier, with its stamp from then.
+pub fn read_stamped_for_open(
+    name: &str,
+    input: FileBytes<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let ReadFrom { path, stamp } = from;
     let bytes = input.bytes();
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
-    // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
-    // stamp from before that ([`ReadFile::read_when`]). A file of another size than what was read has
-    // other contents by now, so the document doesn't stand for it.
-    let stamp = path.as_deref().and_then(source_stamp);
-    let replaced = stamp.is_some_and(|now| now.size != bytes.len() as u64);
+    // Looked at before the file is decoded, which takes a while. A file of another size than what was
+    // read has other contents by now, so the document doesn't stand for it.
+    let now = path.as_deref().and_then(source_stamp);
+    let replaced = now.is_some_and(|now| now.size != bytes.len() as u64);
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -2774,7 +2794,10 @@ pub fn read_file_for_open(
     let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
-        waiting().run(|| linked_pages(name, input, path.as_deref(), &opts))?
+        let mut loaded = waiting().run(|| linked_pages(name, input, path.as_deref(), &opts))?;
+        // Before the linked files are looked for, which reports or updates a changed one.
+        crate::cmd::links::keep_page_times_read(&mut loaded.doc, stamp);
+        loaded
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
@@ -3783,9 +3806,10 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
     let bytes = share_file(src.bytes);
-    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), FileBytes::Shared(&bytes), path.clone(), p)?;
+    let from = ReadFrom { path: path.clone(), stamp };
+    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), FileBytes::Shared(&bytes), from, p)?;
     drop(bytes);
-    open_read(s, file.read_when(stamp))
+    open_read(s, file)
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {

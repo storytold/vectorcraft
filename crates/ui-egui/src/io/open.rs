@@ -221,10 +221,8 @@ pub(crate) fn open_document_then(
     let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let mut read = fileio::read_file_for_open(name, file, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
-    if let Some(stamp) = path.as_deref().and_then(|path| app.opening.read_stamps.get(path)) {
-        read = read.read_when(*stamp);
-    }
+    let from = crate::opening::read_from(app, path.clone());
+    let read = fileio::read_stamped_for_open(name, file, from, p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
     dialogs::profile_mismatch::open_or_ask_then(app, read, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
@@ -325,10 +323,10 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let bytes = fileio::share_file(bytes);
-    let file =
-        fileio::read_shared_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps, false).map_err(|e| e.to_string())?;
+    let from = fileio::ReadFrom { path: Some(path.to_string()), stamp };
+    let file = fileio::read_stamped_for_open(path, (&bytes).into(), from, &p, update_links, low_res_proxy_eps, false).map_err(|e| e.to_string())?;
     drop(bytes);
-    let r = fileio::open_read(&mut app.session, file.read_when(stamp)).map_err(|e| e.to_string())?;
+    let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
     follow_opened(app, &r);
     note_recent(app, path);
     let notes = open_notes(app, &r);

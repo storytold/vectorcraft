@@ -36,7 +36,7 @@ use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, other_place_params, place_source, preview_scale, render_preview, with_file};
+use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -724,7 +724,7 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
     if !vectorcraft_cad::dwg::DECODES || p.get("dxf").is_some() || !named.as_deref().is_some_and(is_dwg_ext) {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, is_dwg_ext) else { return false };
+    let Some(PlaceSource { name, bytes, path, .. }) = place_source(app, p, is_dwg_ext) else { return false };
     if !vectorcraft_cad::is_dwg(&bytes) {
         return false;
     }
@@ -808,7 +808,7 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, is_drawing_ext) else { return false };
+    let Some(PlaceSource { name, bytes, path, .. }) = place_source(app, p, is_drawing_ext) else { return false };
     offer(app, &name, (&bytes).into(), path, Some(p))
 }
 
@@ -902,15 +902,9 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                     _references: xref_held,
                 }));
             }
-            // The drawing placed is the one the dialog showed, not the file as it is on disk now;
-            // its link and the journal keep the path.
-            if let Some(path) = &source.path {
-                app.placing.bytes_next = Some((path.clone(), Arc::clone(&source.file.bytes)));
-            }
             app.placing.select_on_failure = user_selection.clone();
-            let r = crate::place::run_for_user(app, &p).map(|_| ());
+            let r = crate::place::run_from_dialog(app, &p, source.path.as_deref(), &source.file);
             app.placing.keep_next = None;
-            app.placing.bytes_next = None;
             app.placing.select_on_failure = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
