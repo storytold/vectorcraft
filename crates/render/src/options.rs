@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use vectorcraft_doc::{Node, NodeKind, TraceView};
+
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
 
@@ -296,6 +298,35 @@ impl RenderOptions {
     /// Whether an image drawn with `m` (image pixels → device pixels) is sampled smoothly.
     pub(crate) fn smooths_image(&self, m: craft_geom::Affine) -> bool {
         self.smooth_images || (self.smooth_shrunk_images && !crate::images::magnified(m))
+    }
+
+    /// The Image Trace view this render uses for a group.
+    pub(crate) fn trace_view(&self, n: &Node) -> TraceView {
+        if !self.trace_views || self.outline || !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+            return TraceView::Result;
+        }
+        match &self.trace_source {
+            Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
+            _ => n.trace_view(),
+        }
+    }
+
+    /// The source image the trace view draws, including a hidden source.
+    pub fn trace_view_source<'a>(&self, n: &'a Node) -> Option<&'a Arc<Node>> {
+        let view = self.trace_view(n);
+        if !view.shows_source() {
+            return None;
+        }
+        let source = n.children()?.first()?;
+        let NodeKind::Image(im) = &source.kind else { return None };
+        if view == TraceView::Split {
+            let at = f64::from(im.width) * n.trace_split();
+            let det = im.xf.determinant();
+            if at <= 0.0 || im.height == 0 || !det.is_finite() || det.abs() < 1e-12 {
+                return None;
+            }
+        }
+        Some(source)
     }
 
     /// Whether Rasterize bands are planned as for a coverage draw.

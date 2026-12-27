@@ -11,7 +11,7 @@ use craft::ui::primitives::{CachedTexture, ContentPainterCx, FacePaint};
 use craft_geom::kurbo::{Point, Rect as Bounds};
 use egui::emath::GuiRounding;
 use egui::{Color32, Mesh, Rect, Shape, Stroke, pos2};
-use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{Color, ContourCorners, ContourDirection, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
 use crate::panels::color::printable_paint;
 
@@ -293,10 +293,14 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
         return (0..n)
             .map(|k| {
                 let p = at(k);
-                let from_edge = p.x.min(b.width() - p.x).min(p.y).min(b.height() - p.y);
-                let depth = (from_edge / reach).clamp(0.0, 1.0) as f32;
-                let t = if contour.direction == vectorcraft_color::ContourDirection::Inward { depth } else { 1.0 - depth };
-                rgba(sample(t))
+                let from_sides = (p.x.min(b.width() - p.x), p.y.min(b.height() - p.y));
+                if contour.direction == ContourDirection::Inward {
+                    return rgba(sample((from_sides.0.min(from_sides.1) / reach).clamp(0.0, 1.0) as f32));
+                }
+                // Out from a shape whose sides are `reach` inside the chip's.
+                let (across, down) = ((reach - from_sides.0).max(0.0), (reach - from_sides.1).max(0.0));
+                let out = if contour.corners == ContourCorners::Sharp { across.max(down) } else { across.hypot(down) };
+                rgba(sample((out / reach).clamp(0.0, 1.0) as f32))
             })
             .collect();
     }
@@ -327,14 +331,22 @@ fn rgba((c, a): (Color, f32)) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// The smallest aspect a chip shows.
+const CHIP_ASPECT_MIN: f64 = 0.25;
+
 /// The geometry `gp` has on a chip of `bounds`.
 fn chip_geom(gp: &GradientPaint, bounds: Bounds) -> GradientGeom {
     // A placed gradient keeps its direction; a fresh one is fitted to the chip at its angle.
     let angle = gp.geom.map_or(gp.angle, |g| g.angle_deg());
     let mut geom = GradientGeom::fit(gp.gradient.kind, bounds, if angle.is_finite() { angle } else { 0.0 });
-    // A mirrored conic's chip turns the way the gradient does on its object.
-    if gp.gradient.kind == GradientKind::Conic && gp.geom.is_some_and(|g| g.is_mirrored()) {
-        geom.aspect = -1.0;
+    // The chip shows the shape the gradient has on its object: its aspect, with a mirrored conic turning the same way,
+    // and its focal point at the same place in the ellipse.
+    if gp.gradient.kind.is_centered()
+        && let Some(placed) = gp.geom.filter(|g| g.aspect.is_finite())
+    {
+        // A thinner ellipse would fall between the points a chip is sampled at.
+        geom.aspect = placed.aspect.abs().clamp(CHIP_ASPECT_MIN, 1.0 / CHIP_ASPECT_MIN).copysign(placed.aspect);
+        geom.keep_focal_from(&placed);
     }
     geom
 }

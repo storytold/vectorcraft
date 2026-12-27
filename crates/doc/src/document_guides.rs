@@ -929,6 +929,11 @@ impl Document {
             // A copy of a label is type like any other: its connector keeps the one label it has.
             e.connector_label = None;
         }
+        // Text copied without the path it follows follows none. With its group, the copy of the group
+        // points it at the copy of the path.
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.fitted = None;
+        }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.
         if let NodeKind::Text(t) = &mut n.kind
@@ -953,6 +958,7 @@ impl Document {
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
+            crate::fitted_text::relink(&old, ch);
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
             }

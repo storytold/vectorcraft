@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Selection};
+use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 
 use super::maskedit::{begin, finish, mask_group, mask_parts, show_editing};
 use super::pathops::{Beside, separate};
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask; one target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
+            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; a path of a compound path among several `ids` stands for the compound path; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask; one target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
             can_make,
             make
         ),
@@ -215,9 +215,18 @@ fn can_make(s: &Session) -> std::result::Result<(), String> {
     let one = st.selection.target.is_some() || {
         #[cfg(test)]
         OUTERMOST_FOUND.set(OUTERMOST_FOUND.get() + 1);
-        super::edit::outermost(&st.doc, st.selection.in_paint_order(&st.doc)).len() <= 1
+        named_objects(&st.doc, &st.selection.objects).len() <= 1
     };
     if one { super::maskedit::can_edit_mask(s) } else { Ok(()) }
+}
+
+/// The outermost objects that `ids` name for [`make`], in paint order. Among several ids, a path of a
+/// compound path stands for the compound path, as a selected one does. A path named alone is itself.
+fn named_objects(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    match ids {
+        [first, rest @ ..] if rest.iter().all(|id| id == first) => vec![*first],
+        _ => super::edit::outermost_in_paint_order(d, ids),
+    }
 }
 
 #[cfg(test)]
@@ -238,7 +247,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     // editable in the same way.
     let editable = d.editable();
     let check = |ids: &[NodeId]| match ids.iter().find(|id| d.node(**id).is_some_and(|n| !n.is_layer()) && !editable(**id)) {
-        Some(id) => Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0))),
+        Some(id) => Err(super::edit::not_editable(C, *id)),
         None => Ok(()),
     };
     let mut ids = match ids_param(p, "ids", C)? {
@@ -247,7 +256,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::NoNode(*id));
             }
             check(&ids)?;
-            super::edit::outermost(d, Selection { objects: ids, ..Default::default() }.in_paint_order(d))
+            named_objects(d, &ids)
         }
         None => super::appearance::subject_roots(s)?,
     };
