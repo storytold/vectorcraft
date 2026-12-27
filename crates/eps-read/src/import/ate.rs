@@ -6521,7 +6521,7 @@ mod tests {
         assert!(!ligature.separate);
         assert_eq!(ligature.spaces, [space(0, Fixed(1.0)), space(2, Fixed(1.0))]);
         // Lines that hold part of the story, more than it, or other glyphs than they count.
-        assert_eq!(spacing(&[first.clone()], "A\tVAV\r"), None);
+        assert_eq!(spacing(std::slice::from_ref(&first), "A\tVAV\r"), None);
         assert_eq!(spacing(&[first, second], "A\tVAV"), None);
         assert_eq!(spacing(&[laid_line("/0 3", "/5 [ 9 9 ]")], "AVA"), None);
         assert_eq!(spacing(&[laid_line("/0 2 /1 [ << /0 2 /1 0 /2 1000000000 >> ]", "/5 [ 9 9 ]")], "AV"), None);
