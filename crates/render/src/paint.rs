@@ -1140,6 +1140,10 @@ mod tests {
         assert!(crate::blobs::lookup(&key, false).is_none());
         assert!(draw(&deep, 100 * 12).is_some());
         assert!(draw(&eight, 100 * 8).is_some());
+        // Its inks are read again for its plates.
+        let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&deep), (100, 1)));
+        assert!(again(100 * 12 - 1).is_err());
+        assert!(again(100 * 12).unwrap().is_some());
     }
 
     /// An image is refused during the draw of a raster, and there is room again before the draw is

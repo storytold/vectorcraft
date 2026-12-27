@@ -1436,27 +1436,25 @@ fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
         let limits = craft_image_codecs::Limits { max_pixels: pixels, max_alloc, ..craft_image_codecs::Limits::default() };
         craft_image_codecs::TiffBands::open(bytes, Some(page), &limits).ok()
     };
-    // The limit holds a group of rows, and each strip or tile as the file stores it: compressing one
-    // can make it larger. A 32-bit build holds the whole image to the limit too.
-    let most = if cfg!(target_pointer_width = "32") { samples } else { inks };
+    // The unlimited read finds the extra samples on 32-bit builds too.
+    let (scratch, extras) = open(u64::MAX).map_or((0, 0), |bands| (bands.decode_scratch_bytes(), bands.extra_samples() as u64));
+    // A group of rows and the decoder's scratch space take no more than the inks. The limit also
+    // holds each strip or tile as the file stores it: compressing one can make it larger. A 32-bit
+    // build holds the whole image to the limit too.
+    let most = if cfg!(target_pointer_width = "32") { samples } else { inks.saturating_sub(scratch) };
     // A file with planes that a group leaves out is read whole, so that one cut short in them is
     // refused.
     let stored = tiff_decoder(bytes).filter(|_| !has_extra_planes(bytes)).and_then(|mut d| tiff_chunk_bytes(&mut d, bytes.len() as u64));
     let bands = stored.filter(|(_, largest)| *largest <= most).and_then(|_| open(most));
-    let group =
-        |bands: &craft_image_codecs::TiffBands<'_>| Some(bands.decode_scratch_bytes().saturating_add(u64::try_from(bands.group_bytes().ok()?).ok()?));
-    if let Some(bands) = bands.filter(|bands| group(bands).is_some_and(|bytes| bytes <= inks)) {
+    if let Some(bands) = bands.filter(|bands| bands.group_bytes().is_ok_and(|group| scratch.saturating_add(group as u64) <= inks)) {
         return DeepRead { bands: Some(bands), held: inks.saturating_mul(2) };
     }
     // Decoding holds scratch space and one copy of the extra samples.
     // Splitting the extra samples holds two copies after the scratch space is freed.
-    // The unlimited read finds the extra samples on 32-bit builds too.
-    let beside = open(u64::MAX).map_or(0, |bands| {
-        let extra = pixels.saturating_mul(2).saturating_mul(bands.extra_samples() as u64);
-        // The whole-image decoder keeps extras if both copies fit beside the decoded CMYK samples.
-        let extra = if extra != 0 && samples.saturating_add(extra.saturating_mul(2)) <= ink_limits(bytes).max_alloc { extra } else { 0 };
-        bands.decode_scratch_bytes().saturating_add(extra).max(extra.saturating_mul(2))
-    });
+    // The whole-image decoder keeps extras if both copies fit beside the decoded CMYK samples.
+    let extra = pixels.saturating_mul(2).saturating_mul(extras);
+    let extra = if samples.saturating_add(extra.saturating_mul(2)) <= ink_limits(bytes).max_alloc { extra } else { 0 };
+    let beside = scratch.saturating_add(extra).max(extra.saturating_mul(2));
     DeepRead { bands: None, held: samples.saturating_add(inks.max(beside)) }
 }
 
@@ -2675,6 +2673,28 @@ mod tests {
             assert_eq!(with_image_room(8 * 4 - 1, || blob.try_cmyk()), Err(TooLarge), "{rows} rows a strip");
         }
         assert_eq!(ImageBlob::cmyk_tiff(&inks).unwrap().inks_memory(), Some(8 * 4), "8-bit inks");
+    }
+
+    /// Compressed strips are decoded beside the group of rows they fill: the groups are made small
+    /// enough that both take no more than the 8-bit inks.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn compressed_sixteen_bit_strips_are_read_in_smaller_groups() {
+        let rows = 4096u32;
+        let samples = [257u16, 514, 771, 1028].repeat(rows as usize);
+        let mut file = Cursor::new(Vec::new());
+        let mut enc = tiff::encoder::TiffEncoder::new(&mut file)
+            .unwrap()
+            .with_compression(tiff::encoder::Compression::Deflate(tiff::encoder::DeflateLevel::Best));
+        let mut image = enc.new_image::<tiff::encoder::colortype::CMYK16>(1, rows).unwrap();
+        image.rows_per_strip(4).unwrap();
+        image.write_data(&samples).unwrap();
+        let file = file.into_inner();
+        let page = cmyk_page(&file).unwrap();
+        let read = deep_read(&file, page.index, page.deep_size().unwrap());
+        assert!(read.bands.is_some_and(|bands| bands.decode_scratch_bytes() > 0));
+        assert_eq!(read.held, u64::from(rows) * 8);
+        assert_eq!(page_inks(&file), Some(Ok(Inks::new(1, rows, [1, 2, 3, 4].repeat(rows as usize)).unwrap())));
     }
 
     /// Two Deflate strips of samples that don't compress take more bytes than the 8-bit inks each:

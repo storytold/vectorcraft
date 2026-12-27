@@ -43,6 +43,14 @@ pub(crate) fn inks_fit(w: u32, h: u32) -> bool {
     w.max(h) <= u32::from(u16::MAX) && paint::within_allowance(w, h, 2)
 }
 
+/// Whether the inks of `blob` can be read beside the images paints hold. Reading those of a deeper
+/// TIFF can hold more than the two buffers [`inks_fit`] counts; the others always pass.
+pub(crate) fn deep_inks_fit(blob: &vectorcraft_doc::ImageBlob) -> bool {
+    let counted = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) * 8;
+    let held = blob.inks_memory().filter(|held| blob.header_size().is_some_and(|size| *held > counted(size)));
+    held.is_none_or(paint::fits_beside_pinned)
+}
+
 /// The decoded pixels of `blob` (a CMYK image's inks shown through the working CMYK profile, again
 /// when the colour settings change), from the shared store, and their key there. An image whose
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
@@ -76,11 +84,7 @@ pub(crate) fn blob_pixmap_with(
                 && let Some((w, h)) = blob.header_size()
                 && inks_fit(w, h)
             {
-                // Reading the inks of a deeper TIFF can hold more than the two buffers.
-                if let Some(held) = blob.inks_memory()
-                    && held > u64::from(w) * u64::from(h) * 8
-                    && !paint::fits_beside_pinned(held)
-                {
+                if !deep_inks_fit(blob) {
                     paint::refuse_inks(&key.content);
                     return None;
                 }
