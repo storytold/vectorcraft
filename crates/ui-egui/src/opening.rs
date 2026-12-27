@@ -28,6 +28,7 @@ use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::export_progress::Shown;
+use crate::placing::ReadOrigin;
 
 /// A file being read.
 pub struct Pending {
@@ -110,6 +111,8 @@ pub struct Converting {
     pub label: String,
     /// Where it is, when it was read from a file.
     pub path: Option<String>,
+    /// What that file was when it was read, for a drawing being placed.
+    origin: ReadOrigin,
     /// Its name (or path).
     name: String,
     /// The `file.place` params when it is being placed, else `None` (it opens).
@@ -405,12 +408,18 @@ pub(crate) fn continue_read(
     track(app, path, reading, scope, template, hidden, then)
 }
 
-/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
-/// layouts and units on a job of its own. Its DXF Import Options open once that is done
-/// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
-/// `place` in the document active now, where new art goes now and, with `replace`, in place of the
-/// object selected now, or else to open it.
-pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Arc<Vec<u8>>, path: Option<String>, place: Option<Value>) {
+/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file, with what it was when
+/// it was read), to DXF and read its layouts and units on a job of its own. Its DXF Import Options
+/// open once that is done ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the
+/// `file.place` params `place` in the document active now, where new art goes now and, with
+/// `replace`, in place of the object selected now, or else to open it.
+pub(crate) fn convert_drawing(
+    app: &mut VectorcraftApp,
+    name: &str,
+    bytes: Arc<Vec<u8>>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<Value>,
+) {
     let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
     let placed_in = match place {
         Some(_) => app.session.doc().ok().map(|st| Placement {
@@ -448,7 +457,7 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Arc<V
     let label = format!("Converting {name}", name = fileio::file_name(name));
     app.status(format!("{label}…"));
     let started = crate::export_progress::now(app);
-    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
+    app.opening.converting.push(Converting { label, path, origin, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
 }
 
 /// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
@@ -552,7 +561,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 continue;
             }
         }
-        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref(), c.placed_in));
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in));
         if !may_switch(app) {
             return;
         }
