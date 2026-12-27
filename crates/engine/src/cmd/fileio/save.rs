@@ -712,45 +712,84 @@ pub struct SaveJob {
 /// ([`SaveJob::write_streamed`]).
 pub type StreamWrite<'a> = &'a mut dyn FnMut(&str, &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()>;
 
-/// Bytes gathered before a streamed save writes them to the file.
+/// Bytes gathered before writing to an output stream.
 const STREAM_BUFFER: usize = 256 << 10;
+
+enum StreamError {
+    Encode(crate::EngineError),
+    Write(std::io::Error),
+}
+
+/// Encodes into a buffered writer, flushes it, and returns the result and byte count.
+/// A write failure takes precedence over an encoder error, and cancellation takes precedence over both.
+fn encode_buffered<T>(
+    w: &mut dyn std::io::Write,
+    encode: impl FnOnce(&mut dyn std::io::Write) -> Result<T>,
+) -> std::result::Result<(T, u64), StreamError> {
+    let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0, failed: None };
+    let made = encode(&mut out);
+    let result = match (made, out.failed) {
+        (_, Some(e)) => Err(StreamError::Write(e)),
+        (Ok(made), None) => out.inner.flush().map(|()| (made, out.n)).map_err(StreamError::Write),
+        (Err(e), None) => Err(StreamError::Encode(e)),
+    };
+    // Discard any buffered bytes left by a failure.
+    let _ = out.inner.into_parts();
+    if crate::cancel::is_cancelled() {
+        return Err(StreamError::Encode(crate::EngineError::Cancelled));
+    }
+    result
+}
+
+/// Encodes into a caller's writer and returns the result and byte count.
+pub(super) fn stream_to<T>(w: &mut dyn std::io::Write, encode: impl FnOnce(&mut dyn std::io::Write) -> Result<T>) -> Result<(T, u64)> {
+    encode_buffered(w, encode).map_err(|e| match e {
+        StreamError::Encode(e) => e,
+        StreamError::Write(e) => crate::EngineError::Other(e.to_string()),
+    })
+}
 
 /// Writes the file at `path` through `stream` with what `encode` writes, as it writes it → what
 /// `encode` gives, and the file's size. When `encode` fails, its error comes back and the filler
 /// fails, so `stream` keeps the file as it was. A write that fails while `encode` runs fails the
 /// filler with that error, which `stream` reports. Work canceled ([`crate::cancel`]) before the
-/// filler returns gives [`crate::EngineError::Cancelled`].
+/// filler returns gives [`crate::EngineError::Cancelled`]. A panic in `encode` fails the filler too,
+/// so `stream` cleans up, and goes on once `stream` has returned.
 pub(super) fn stream_file<T>(path: &str, stream: StreamWrite, mut encode: impl FnMut(&mut dyn std::io::Write) -> Result<T>) -> Result<(T, u64)> {
     // The encoder's result, kept apart from the writer's (which `stream` reports).
     let mut encoded = None;
-    let mut written = 0;
+    let mut panicked = None;
     let mut fill = |w: &mut dyn std::io::Write| {
-        let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0, failed: None };
-        let made = encode(&mut out);
-        written = out.n;
-        let flushed = match (made, out.failed.take()) {
-            // The encoder's own error only says that it couldn't write.
-            (_, Some(e)) => Err(e),
-            (Ok(made), None) => {
-                encoded = Some(Ok(made));
-                out.inner.flush()
-            }
-            (Err(e), None) => {
-                encoded = Some(Err(e));
-                Err(std::io::Error::other("the file couldn't be encoded"))
-            }
-        };
-        // The last check before the file is replaced: canceled work leaves it as it was.
-        if crate::cancel::is_cancelled() {
-            encoded = Some(Err(crate::EngineError::Cancelled));
-            return Err(std::io::Error::other(crate::cancel::Cancelled));
+        let not_encoded = || std::io::Error::other("the file couldn't be encoded");
+        if panicked.is_some() {
+            return Err(not_encoded());
         }
-        flushed
+        encoded = None;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffered(w, &mut encode))) {
+            Ok(Ok(made)) => {
+                encoded = Some(Ok(made));
+                Ok(())
+            }
+            Ok(Err(StreamError::Write(e))) => Err(e),
+            Ok(Err(StreamError::Encode(e))) => {
+                let failure =
+                    if matches!(e, crate::EngineError::Cancelled) { std::io::Error::other(crate::cancel::Cancelled) } else { not_encoded() };
+                encoded = Some(Err(e));
+                Err(failure)
+            }
+            Err(panic) => {
+                panicked = Some(panic);
+                Err(not_encoded())
+            }
+        }
     };
     let streamed = stream(path, &mut fill);
+    if let Some(panic) = panicked {
+        std::panic::resume_unwind(panic);
+    }
     match (encoded, streamed) {
         (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-        (Some(Ok(made)), Ok(())) => Ok((made, written)),
+        (Some(Ok(made)), Ok(())) => Ok(made),
         (None, Ok(())) => Err(crate::EngineError::Other(format!("{path}: nothing was written"))),
     }
 }

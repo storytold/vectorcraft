@@ -130,9 +130,11 @@ pub struct Services {
     pub write_shared: Option<background::SharedWriteFn>,
     /// Exclusive creation for exports: never replace a destination without consent.
     pub write_new: Option<WriteNewFn>,
-    /// Write a file from any thread with what a filler writes into it (desktop): native saves
-    /// stream into the file as they are encoded instead of being held whole in memory first.
-    /// Without it they are encoded, then written with `write` / `write_shared`.
+    /// Writes a file from any thread with what a filler writes into it on desktop. Native saves and
+    /// Export As encode directly into the writer, and so does Export Selection to a known path. A file
+    /// encoded before its path is known, or before a question about replacing it, is copied into the
+    /// writer from a temporary file.
+    /// Without this service, output is encoded in memory and written with `write` or `write_shared`.
     pub stream_shared: Option<background::SharedStreamFn>,
     /// Typed writers for document saves only. Without them the existing string writers are used
     /// and failures keep their normal dialog. Downloads never use these callbacks.

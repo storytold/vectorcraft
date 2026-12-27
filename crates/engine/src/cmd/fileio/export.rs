@@ -141,26 +141,47 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// file of `lossy` (as in [`super::access::write_export_file`]) as the writing starts or once the
 /// document is encoded.
 fn write_native(path: &str, doc: &Document, f: &Format, p: &Value, lossy: Option<(&super::LossySource, &str)>) -> Result<(Encoded, u64)> {
-    write_native_with(path, &mut |path, fill| super::write_file_with(path, fill), doc, f, p, lossy)
+    let check = || lossy.map_or(Ok(()), |(source, cmd)| super::check_files_not_lossy_overwrite(source, [path], cmd));
+    write_native_with(path, &mut |path, fill| super::write_file_with(path, fill), doc, f, p, &check)
 }
 
-/// [`write_native`] through `stream`.
-fn write_native_with(
+/// Writes `doc` through `stream` into the file at `path` in the native format `f`
+/// ([`writes_native`]), with the options [`super::encode_all`] takes, as it is encoded, so the file is
+/// never held whole in memory → the notes, without the file, and its size. `check` runs as the
+/// writing starts and once the document is encoded. When it fails, when the encoder fails and when
+/// the work is canceled, the filler fails, so `stream` keeps the file at `path` as it was.
+/// The first refusal from `check` keeps its error type, and retries give [`crate::EngineError::Other`] with the same text.
+pub fn write_native_with(
     path: &str,
     stream: super::StreamWrite,
     doc: &Document,
     f: &Format,
     p: &Value,
-    lossy: Option<(&super::LossySource, &str)>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<(Encoded, u64)> {
-    let check = || lossy.map_or(Ok(()), |(source, cmd)| super::check_files_not_lossy_overwrite(source, [path], cmd));
+    let mut refusal: Option<String> = None;
+    let mut check = || {
+        if let Some(message) = &refusal {
+            return Err(crate::EngineError::Other(message.clone()));
+        }
+        check().inspect_err(|e| refusal = Some(e.to_string()))
+    };
     super::save::stream_file(path, stream, |w| {
         // The writer has just followed the links of `path`: it replaces the file they lead to now.
         check()?;
         let enc = encode_native_to(doc, f, p, w)?;
+        // Checked with every byte written, the buffered ones too.
+        w.flush().map_err(|e| crate::EngineError::Other(e.to_string()))?;
         check()?;
         Ok(enc)
     })
+}
+
+/// Writes `doc` into `w` in the native format `f` ([`writes_native`]), with the options
+/// [`super::encode_all`] takes, as it is encoded → the notes, without the file, and its size.
+/// Unsupported formats are refused before writing. Other errors can leave part of a file in `w`.
+pub fn encode_native_into(w: &mut dyn std::io::Write, doc: &Document, f: &Format, p: &Value) -> Result<(Encoded, u64)> {
+    super::save::stream_to(w, |w| encode_native_to(doc, f, p, w))
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -1405,12 +1426,67 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
 /// bounds of the art the options ask for ([`selection_page_params`]). Objects on template layers
 /// are guides, not artwork, and are left out.
 pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "document.exportSelection";
+    const C: &str = EXPORT_SELECTION;
     let path = text_param(p, "path", C)?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
     let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
+    let selected = selected(s, p, path)?;
+    let Selected { f, params, doc, .. } = &selected;
+    // A native file goes into the file at `path` as it is encoded.
+    if let Some(path) = path.filter(|_| writes_native(f)) {
+        let (enc, size) = write_native(path, doc, f, params, lossy.as_ref().map(|source| (source, C)))?;
+        return Ok(merge(json!({ "path": path, "bytes": size }), selected.reply(enc.notes())));
+    }
+    // The encoder's warnings (options accepted but not applied, features approximated or left
+    // out), as document.export reports them.
+    let (bytes, warnings) = encode_with_warnings(doc, f.id, params)?;
+    if path.is_none() && f.raster {
+        check_reply(bytes.len() as u64, 0)?;
+    }
+    write_or_return(path, &bytes, selected.reply(warnings))
+}
+
+/// The command that writes the selection alone ([`export_selection`]).
+const EXPORT_SELECTION: &str = "document.exportSelection";
+
+/// What `document.exportSelection` encodes.
+struct Selected {
+    f: &'static Format,
+    /// The options of the command as the encoder takes them.
+    params: Value,
+    /// The selected objects alone, on one artboard of their own.
+    doc: Document,
+    bounds: craft_geom::Rect,
+    /// Whether measuring the selection used an outline that kept its inner lobes.
+    lobe_fallback: bool,
+    /// The notes on options that the format doesn't read.
+    unused: Vec<String>,
+}
+
+impl Selected {
+    /// `warnings`, the encoder's, with the notes from before it ran.
+    fn notes(&self, mut warnings: Vec<String>) -> Vec<String> {
+        for note in self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.unused.iter().map(String::as_str)) {
+            if !warnings.iter().any(|w| w == note) {
+                warnings.push(note.to_owned());
+            }
+        }
+        warnings
+    }
+
+    /// The command's reply without the file: the format, the notes ([`Self::notes`]) and the bounds.
+    fn reply(&self, warnings: Vec<String>) -> Value {
+        let b = self.bounds;
+        json!({ "format": self.f.id, "warnings": self.notes(warnings), "bounds": [b.x0, b.y0, b.width(), b.height()] })
+    }
+}
+
+/// The selection as `document.exportSelection` with params `p` encodes it, for a file at `path` when
+/// there is one, with the params checked.
+fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
+    const C: &str = EXPORT_SELECTION;
     let f = writable(C, text_param(p, "format", C)?, path)?;
     if f.id == "eps" {
         super::eps::check_scoped_export(p, C)?;
@@ -1423,40 +1499,92 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let p = selection_page_params(C, f, &p)?;
     check_linked_scripts(C, f.id, s.doc()?, &p)?;
     let st = s.doc()?;
-    let (selection, fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
+    let (selection, lobe_fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &p)?;
-    // The encoder's warnings (options accepted but not applied, features approximated or left
-    // out), as document.export reports them.
-    let d = for_format(C, f, &p, &d).unwrap_or(d);
-    // A native file goes into the file at `path` as it is encoded: `bytes` holds any other one.
-    let (bytes, size, mut warnings) = match path.filter(|_| writes_native(f)) {
-        Some(path) => {
-            let (enc, size) = write_native(path, &d, f, &p, lossy.as_ref().map(|source| (source, C)))?;
-            (None, size, enc.notes())
-        }
-        None => {
-            let (bytes, warnings) = encode_with_warnings(&d, f.id, &p)?;
-            let size = bytes.len() as u64;
-            (Some(bytes), size, warnings)
-        }
-    };
-    if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
-        warnings.push(STROKE_OUTLINE_LOBES.into());
+    let doc = for_format(C, f, &p, &d).unwrap_or(d);
+    Ok(Selected { f, params: p, doc, bounds, lobe_fallback, unused })
+}
+
+impl Session {
+    /// Runs `document.exportSelection`. For a native format with no `path`, calls `open` after
+    /// preparing the selection and encodes into the resulting writer. Returns the writer and the
+    /// reply with the byte count and warnings, omitting `dataBase64`. Other requests run as in
+    /// [`Self::execute`] and return `None` for the writer.
+    pub fn export_native_selection<W: std::io::Write>(
+        &mut self,
+        params: &Value,
+        open: impl FnOnce() -> std::io::Result<W>,
+    ) -> Result<(Value, Option<W>)> {
+        let mut writer = None;
+        let reply = self.execute_with(EXPORT_SELECTION, params, |s, spec, p| {
+            if !returns_native(p)? {
+                return crate::cmd::run_spec(s, spec, p);
+            }
+            let selected = selected(s, p, None)?;
+            let Selected { f, params, doc, .. } = &selected;
+            let mut out = open().map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            let (enc, size) = encode_native_into(&mut out, doc, f, params)?;
+            writer = Some(out);
+            Ok(merge(json!({ "bytes": size }), selected.reply(enc.notes())))
+        })?;
+        Ok((reply, writer))
     }
-    for note in unused {
-        if !warnings.contains(&note) {
-            warnings.push(note);
+
+    /// Runs `document.exportSelection` up to its encoder. For a native format with no `path`, returns
+    /// the format and the selection to write with [`NativeSelection::write_with`]: nothing is encoded
+    /// yet, and the command's journal entry is taken back ([`NativeSelection::step`]). Other requests
+    /// run as in [`Self::execute`] and return `None` for the selection.
+    pub fn prepare_native_selection(&mut self, params: &Value) -> Result<(Value, Option<NativeSelection>)> {
+        // Wait until the provisional entry is taken back before trimming entries or take-back info.
+        let at = self.journal.len();
+        self.journal.defer_trim(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut prepared = None;
+            let reply = self.execute_with(EXPORT_SELECTION, params, |s, spec, p| {
+                if !returns_native(p)? {
+                    return crate::cmd::run_spec(s, spec, p);
+                }
+                let selected = selected(s, p, None)?;
+                let reply = json!({ "format": selected.f.id });
+                prepared = Some(NativeSelection { selected, step: None });
+                Ok(reply)
+            })?;
+            if let Some(prepared) = &mut prepared {
+                prepared.step = self.take_back_journaled(at, EXPORT_SELECTION);
+            }
+            Ok((reply, prepared))
+        }));
+        self.journal.defer_trim(false);
+        match result {
+            Ok(reply) => reply,
+            Err(panic) => std::panic::resume_unwind(panic),
         }
     }
-    if path.is_none() && f.raster {
-        check_reply(size, 0)?;
-    }
-    let extra = json!({ "format": f.id, "warnings": warnings, "bounds": [bounds.x0, bounds.y0, bounds.width(), bounds.height()] });
-    match bytes {
-        Some(bytes) => write_or_return(path, &bytes, extra),
-        None => Ok(merge(json!({ "path": path, "bytes": size }), extra)),
+}
+
+/// Whether `document.exportSelection` with params `p` makes a native file for its caller to write.
+fn returns_native(p: &Value) -> Result<bool> {
+    let path = text_param(p, "path", EXPORT_SELECTION)?;
+    Ok(path.is_none() && writes_native(writable(EXPORT_SELECTION, text_param(p, "format", EXPORT_SELECTION)?, None)?))
+}
+
+/// A selection ready to be written in a native format ([`Session::prepare_native_selection`]).
+pub struct NativeSelection {
+    selected: Selected,
+    /// The params the command was journaled with, to journal with the file once it is written
+    /// ([`Session::journal_written`]); `None` when it was not journaled.
+    pub step: Option<Value>,
+}
+
+impl NativeSelection {
+    /// Writes the selection through `stream` into the file at `path` as it is encoded, with `check`
+    /// as in [`write_native_with`] → the command's reply with the byte count and the warnings.
+    pub fn write_with(&self, path: &str, stream: super::StreamWrite, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+        let Selected { f, params, doc, .. } = &self.selected;
+        let (enc, size) = write_native_with(path, stream, doc, f, params, check)?;
+        Ok(merge(json!({ "bytes": size }), self.selected.reply(enc.notes())))
     }
 }
 
@@ -1491,6 +1619,119 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn svg_selection_export_does_not_open_a_writer() {
+        let mut s = Session::new();
+        s.add_document(Document::new(100.0, 100.0), None);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let (reply, writer) = s
+            .export_native_selection(&json!({"format": "svg"}), || -> std::io::Result<Vec<u8>> {
+                Err(std::io::Error::other("could not open writer"))
+            })
+            .unwrap();
+        assert!(writer.is_none());
+        assert_eq!(reply["format"], "svg");
+        assert!(reply["dataBase64"].as_str().is_some_and(|data| !data.is_empty()));
+    }
+
+    /// A prepared selection may not be written after all, so preparing it lets no earlier journal
+    /// entry go, however full the journal is, and leaves no entry of its own.
+    #[test]
+    fn preparing_a_native_selection_keeps_the_journal() {
+        use crate::journal::{Journal, LiveTakeBack};
+
+        let mut s = Session::new();
+        s.add_document(Document::new(100.0, 100.0), None);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        while s.journal.len() < Journal::MAX_ENTRIES + Journal::MAX_ENTRIES / 4 {
+            s.journal.push(("select.all".into(), json!({})));
+        }
+        let at = s.journal.len() - Journal::MIN_ENTRIES;
+        let live = LiveTakeBack { doc_uid: 0, reverts: 0, recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() } };
+        s.journal.set_live(at, Some(live.clone()));
+        let before = (s.journal.first_kept(), s.journal.len(), s.journal.held());
+        let (reply, selection) = s.prepare_native_selection(&json!({"format": "vectorcraft"})).unwrap();
+        assert_eq!(reply["format"], "vectorcraft");
+        assert_eq!(selection.unwrap().step.unwrap()["format"], "vectorcraft");
+        assert_eq!((s.journal.first_kept(), s.journal.len(), s.journal.held()), before);
+        assert_eq!(s.journal.take_live(at), Some(live));
+    }
+
+    /// An encoder that panics part way leaves the file as it was and no temporary file behind, and
+    /// its panic goes on.
+    #[test]
+    fn a_panic_while_a_file_is_streamed_leaves_no_temporary_file() {
+        let dir = vectorcraft_testkit::TempDir::new("native-export-panic");
+        let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
+        std::fs::write(&path, b"before").unwrap();
+        let caught = crate::guard::catch_panic(|| {
+            super::super::save::stream_file(&path, &mut |p, fill| super::super::write_file_with(p, fill), |w| -> Result<()> {
+                w.write_all(b"half").unwrap();
+                panic!("boom")
+            })
+        });
+        assert_eq!(caught.err().as_deref(), Some("boom"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1, "a temporary file was left behind");
+    }
+
+    #[test]
+    fn a_second_fill_after_a_panic_does_not_run_the_encoder_again() {
+        let mut calls = 0;
+        let caught = crate::guard::catch_panic(|| {
+            super::super::save::stream_file(
+                "a.vectorcraft",
+                &mut |_, fill| {
+                    let _ = fill(&mut std::io::sink());
+                    let _ = fill(&mut std::io::sink());
+                    Ok(())
+                },
+                |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        panic!("boom");
+                    }
+                    Ok(())
+                },
+            )
+        });
+        assert_eq!(caught.err().as_deref(), Some("boom"));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_second_fill_keeps_the_first_check_refusal() {
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { Err(crate::EngineError::Cancelled) } else { Ok(()) }
+        };
+        let doc = Document::new(100.0, 100.0);
+        let format = super::super::format("vectorcraft").unwrap();
+        let written = write_native_with(
+            "a.vectorcraft",
+            &mut |_, fill| {
+                let _ = fill(&mut std::io::sink());
+                fill(&mut std::io::sink()).map_err(|e| crate::EngineError::Other(e.to_string()))
+            },
+            &doc,
+            format,
+            &json!({"preview": false}),
+            &check,
+        );
+        assert!(matches!(written, Err(crate::EngineError::Other(message)) if message == crate::EngineError::Cancelled.to_string()));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn encode_native_into_refuses_png_without_writing() {
+        let doc = Document::new(100.0, 100.0);
+        let format = super::super::format("png").unwrap();
+        let mut out = Vec::new();
+        assert!(encode_native_into(&mut out, &doc, format, &json!({})).is_err());
+        assert!(out.is_empty());
+    }
+
     /// Moves `link` to lead to `to` with each write.
     struct MovesLink<'a> {
         inner: &'a mut dyn std::io::Write,
@@ -1519,23 +1760,25 @@ mod tests {
         std::fs::write(&source, b"source").unwrap();
         std::fs::write(&other, b"other").unwrap();
         let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+        s.add_document(Document::new(100.0, 100.0), None);
         let st = s.doc_mut().unwrap();
         st.imported_from = Some(source.to_string_lossy().into_owned());
         st.import_losses = vec!["hidden layers".to_owned()];
         let lossy = super::super::lossy_source(st, &json!({})).unwrap();
         let doc = Document::new(100.0, 100.0);
         let format = super::super::format("vectorcraft").unwrap();
+        let path = link.to_string_lossy();
+        let check = || super::super::check_files_not_lossy_overwrite(&lossy, [&*path], "document.export");
         for (from, to) in [(&source, &other), (&other, &source)] {
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(from, &link).unwrap();
             let written = write_native_with(
-                &link.to_string_lossy(),
+                &path,
                 &mut |path, fill| super::super::write_file_with(path, &mut |w| fill(&mut MovesLink { inner: w, link: &link, to })),
                 &doc,
                 format,
                 &json!({"preview": false}),
-                Some((&lossy, "document.export")),
+                &check,
             );
             assert!(written.is_err_and(|e| e.to_string().contains("acknowledgeLoss")), "{from:?} to {to:?}");
             assert_eq!(std::fs::read(&source).unwrap(), b"source");
