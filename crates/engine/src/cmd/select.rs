@@ -115,7 +115,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             key
         ),
-        cmd!("select.anchors", "Select Anchors", [], None, "{id, anchors: [[subpath, anchor]…], mode: \"set\"|\"add\"|\"toggle\"}", has_doc, anchors),
+        cmd!(
+            "select.anchors",
+            "Select Anchors",
+            [],
+            None,
+            "{id, anchors: [[subpath, anchor]…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} add and toggle deselect the path's picked segments and their ends first, then change the listed anchors and keep its other selected anchors",
+            has_doc,
+            anchors
+        ),
         cmd!(
             "select.typePath",
             "Select Type Path",
@@ -1273,11 +1281,12 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
         let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        if sel.segments.remove(&id).is_some() {
-            sel.anchors.remove(&id);
-        }
+        // The ends of the picked segments aren't selected anchors: start from the others.
+        let ends = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, C).ok());
         let e = sel.anchors.entry(id).or_default();
+        if let Some(ends) = ends {
+            e.retain(|r| !ends.contains(r));
+        }
         if whole && let Some(path) = d.node(id).and_then(|n| n.path_data()) {
             e.extend(path.anchors().map(|(s, i, _)| (s, i)));
         }
