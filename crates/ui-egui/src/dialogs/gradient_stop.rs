@@ -1684,7 +1684,7 @@ mod tests {
         for name in ["First teal", "Second teal"] {
             app.run("swatch.new", json!({"name": name, "color": "#008080"})).unwrap();
         }
-        crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#008080").unwrap(), &json!({}));
+        assert_eq!(crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#008080").unwrap(), &json!({})), Ok(true));
         let mut panel = swatches_view(app);
         assert_eq!(shown_swatch(&mut panel).as_deref(), Some("First teal"), "the first matching process swatch is the fallback");
         let undo = panel.app().session.active().unwrap().history.undo.len();
@@ -1894,7 +1894,8 @@ mod tests {
 
         let mut app = self::app();
         app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
-        crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#00ff00").unwrap(), &json!({"swatch": "Green ink", "tint": 40}));
+        let link = json!({"swatch": "Green ink", "tint": 40});
+        assert_eq!(crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#00ff00").unwrap(), &link), Ok(true));
         assert_eq!((stops(&app)[1].tint * 100.0).round(), 40.0);
         let mut panel = swatches_view(app);
         assert_eq!(shown_swatch(&mut panel), None, "a 40% tint is not the ink at 100%");
