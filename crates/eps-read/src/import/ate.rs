@@ -1435,7 +1435,7 @@ impl Texts {
             p
         };
         let para_runs = entries("5")?;
-        let mut paras: Vec<(usize, Para)> = para_runs.iter().map(|(n, run)| (*n, bounded(self.para(*run)))).collect();
+        let paras: Vec<(usize, Para)> = para_runs.iter().map(|(n, run)| (*n, bounded(self.para(*run)))).collect();
         let runs = self.char_runs(&entries("6")?, &para_runs, text.chars().count());
         let kerns = manual_kerning(s.get("0")?.get("8"));
         Some(Story { text, anchor, lines, laid_out, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })

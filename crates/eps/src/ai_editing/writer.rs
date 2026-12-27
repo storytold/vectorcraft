@@ -63,9 +63,7 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{
-    LARGE_CANVAS_STYLES, StyledMap, UnbakedType, applied_groups, style_links, styled_definitions, styled_objects, unbaked_type,
-};
+pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, UnbakedType, applied_groups, style_links, styled_definitions, styled_objects, unbaked_type};
 #[cfg(test)]
 pub(super) use styles::{
     OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,

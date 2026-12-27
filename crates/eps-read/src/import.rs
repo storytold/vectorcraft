@@ -130,11 +130,11 @@ pub use ai::{
     read_panel_style, read_parsed_style, read_style_list, same_steps_scaled, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
     type_as_read, type_paint_limit, warp_number, wrapped_around,
 };
-pub use ai::{blurs_follow, image_checks};
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
+pub use ai::{blurs_follow, image_checks};
 pub use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
     MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,

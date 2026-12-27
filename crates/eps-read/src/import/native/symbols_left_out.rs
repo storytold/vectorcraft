@@ -759,8 +759,7 @@ impl Unfilled {
     /// Compares the boxes of the targets in `doc`, whose slots are filled, as [`LeftOut::settle`] does the
     /// others. It has counted their pairs.
     pub(super) fn check(&self, doc: &Document) -> Result<(), &'static str> {
-        let by_target: HashMap<NodeId, Rect> =
-            self.targets.iter().filter_map(|id| Some((*id, doc.node(*id)?.visual_bounds()?))).collect();
+        let by_target: HashMap<NodeId, Rect> = self.targets.iter().filter_map(|id| Some((*id, doc.node(*id)?.visual_bounds()?))).collect();
         let boxes: Vec<Rect> = by_target.values().copied().collect();
         let outside = |(target, other): &(NodeId, Rect)| by_target.get(target).is_some_and(|b| !inside(*other, *b));
         if meets(&boxes, &self.page, &self.live) || self.elsewhere.iter().any(outside) { Err(why(self.outlined)) } else { Ok(()) }

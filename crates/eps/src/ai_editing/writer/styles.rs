@@ -2954,7 +2954,6 @@ impl Writer<'_> {
         let shaped = shaped_image(orig);
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
-        let mut own_bytes = 0;
         let (images, shortfalls) = (self.image_left_out, self.shortfalls);
         self.copies_left = copies_left;
         let start = self.body.len();
@@ -3031,43 +3030,7 @@ impl Writer<'_> {
         let of_document = self.layered == Some(n.id) || self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
         // Another object being written so may hold this one, in a member's opacity mask.
         let outer_level = std::mem::replace(&mut self.own_level, of_document.then_some((self.hidden, self.nest)));
-        match &orig.kind {
-            NodeKind::Path { path, rule, .. } => self.styled_outline(orig, path, *rule, fit, xy),
-            NodeKind::Compound { rule, .. } => self.styled_outline(orig, &compound_path(orig), *rule, fit, xy),
-            // The reader checks the object only when it is an image with a Warp or Transforms, not
-            // its gray outline.
-            NodeKind::Image(im) => {
-                let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                let before = self.payload_bytes;
-                if self.image(orig, &self.doc.shown_image(orig, im), xy) && (shaped || warped_image(orig)) {
-                    self.checks_left = self.checks_left.saturating_sub(checks_of(orig));
-                }
-                own_bytes = self.payload_bytes.saturating_sub(before);
-                self.styled_copy = was;
-            }
-            NodeKind::Group { children, clip } => {
-                if orig.extras().objects_on_path.is_some() {
-                    self.warn(super::on_path::ON_PATH);
-                }
-                let at_q = self.state;
-                self.line(if *clip { "q" } else { "u" });
-                if *clip {
-                    self.clipped(children);
-                    self.state = at_q;
-                } else {
-                    for c in children {
-                        self.node(c);
-                    }
-                }
-                self.line(if *clip { "Q" } else { "U" });
-            }
-            NodeKind::SymbolInstance { symbol, xf } => self.instance_record(orig, symbol, *xf),
-            _ => {
-                if let Some(typed) = typed {
-                    self.styled_stub(typed, xy);
-                }
-            }
-        }
+        let own_bytes = self.styled_itself(orig, typed, on_layers, fit, xy);
         self.images_fit = images_fit;
         let lost = live.is_some_and(|live| !self.styled_live(live, xy));
         // Taken before the dictionary, whose opacity mask art may hold envelopes of its own.
@@ -3142,6 +3105,50 @@ impl Writer<'_> {
         self.warn(super::images::IMAGE_DATA);
         self.image_left_out = true;
         Styling::NoRoom
+    }
+
+    /// Write the object itself on its `%_` lines, for [`Self::styled_object`]: `orig` in the state and
+    /// transparency already written for it. `fit`: the bounds its gradient fill is placed on. `on_layers`:
+    /// it isn't in an opacity mask's art. The bytes of image data it took, of an image.
+    fn styled_itself(&mut self, orig: &Node, typed: Option<&StyledType>, on_layers: bool, fit: Option<Rect>, xy: Xy) -> usize {
+        let before = self.payload_bytes;
+        match &orig.kind {
+            NodeKind::Path { path, rule, .. } => self.styled_outline(orig, path, *rule, fit, xy),
+            NodeKind::Compound { rule, .. } => self.styled_outline(orig, &compound_path(orig), *rule, fit, xy),
+            // The reader checks the object only when it is an image with a Warp or Transforms, not
+            // its gray outline.
+            NodeKind::Image(im) => {
+                let was = std::mem::replace(&mut self.styled_copy, on_layers);
+                if self.image(orig, &self.doc.shown_image(orig, im), xy) && (shaped_image(orig) || warped_image(orig)) {
+                    self.checks_left = self.checks_left.saturating_sub(checks_of(orig));
+                }
+                self.styled_copy = was;
+                return self.payload_bytes.saturating_sub(before);
+            }
+            NodeKind::Group { children, clip } => {
+                if orig.extras().objects_on_path.is_some() {
+                    self.warn(super::on_path::ON_PATH);
+                }
+                let at_q = self.state;
+                self.line(if *clip { "q" } else { "u" });
+                if *clip {
+                    self.clipped(children);
+                    self.state = at_q;
+                } else {
+                    for c in children {
+                        self.node(c);
+                    }
+                }
+                self.line(if *clip { "Q" } else { "U" });
+            }
+            NodeKind::SymbolInstance { symbol, xf } => self.instance_record(orig, symbol, *xf),
+            _ => {
+                if let Some(typed) = typed {
+                    self.styled_stub(typed, xy);
+                }
+            }
+        }
+        0
     }
 
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
@@ -4036,7 +4043,7 @@ mod tests {
         w.max_objects = 5;
         let start = w.charges();
         let copies = w.copies_left;
-        assert!(w.styled_object(&look, &parent, "parent", None, copies) == Styling::Written);
+        assert!(w.styled_object(&look, &parent, "parent", None, copies, None) == Styling::Written);
         assert_eq!(w.image_effects_crowded, 1);
         assert_eq!(w.image_effects_crowd(), Some(ImageEffects::Raster));
         assert_eq!(w.image_shapes.objects, 2);
@@ -4052,7 +4059,7 @@ mod tests {
         discarded.styled.insert(shadowed.id, Arc::new(shadowed));
         discarded.max_objects = 3;
         let copies = discarded.copies_left;
-        assert!(discarded.styled_object(&look, &parent, "parent", None, copies) == Styling::Cut);
+        assert!(discarded.styled_object(&look, &parent, "parent", None, copies, None) == Styling::Cut);
         assert_eq!(discarded.image_shapes, ImageRoom::default());
         assert_eq!(discarded.shaped_effects_written, 0);
         assert_eq!((discarded.objects, discarded.payload_bytes), (0, 0));

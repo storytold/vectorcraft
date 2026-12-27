@@ -382,16 +382,16 @@ impl Writer<'_> {
         let id = self.bound_id(n);
         let in_group = id != n.id;
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
+        // An object written as it was before baking, with an art style, has members that baking may
+        // have taken out of `doc` (a Pathfinder effect's).
+        let styled = self.own_level == Some((self.hidden, self.nest));
         // Type with an art style is on `%_` lines of its own, one level deeper than the contents it is in.
-        let hidden = if self.bound_type == Some(n.id) { self.hidden.saturating_sub(1) } else { self.hidden };
+        let hidden = if styled && matches!(n.kind, NodeKind::Text(_)) { self.hidden.saturating_sub(1) } else { self.hidden };
         let contents = self.contents_level.filter(|contents| contents.level == (hidden, self.nest));
         let in_contents = contents.is_some();
         let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
         let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
         let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && (in_doc || layered);
-        // An object with an art style is written as it was before baking, with members that baking may
-        // have taken out of `doc` (a Pathfinder effect's).
-        let styled = self.own_level == Some((self.hidden, self.nest));
         if self.in_look || !(own || styled) {
             return vec![];
         }

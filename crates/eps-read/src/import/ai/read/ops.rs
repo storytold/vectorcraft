@@ -1100,7 +1100,7 @@ impl<'a> Reader<'a> {
         let unread = self.unread.any_in(look);
         let own_size = self.symbols_own_size;
         let (look_comparisons, outlines) = (&mut self.look_comparisons, &mut self.outlines);
-        let mut painted =|object: &Node| {
+        let mut painted = |object: &Node| {
             let st = read?;
             let appearance =
                 styled(object, look, st, &paints, outlines).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, look_comparisons));

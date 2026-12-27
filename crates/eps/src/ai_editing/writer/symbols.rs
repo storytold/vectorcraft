@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
@@ -551,8 +552,7 @@ impl Writer<'_> {
         let (inner, fixed) = self.scale_held(symbol, 0, &mut HashMap::new());
         self.scale_kept(symbol, xf, inner, fixed)
             && (overrides.is_empty()
-                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some()
-                    && self.changes_moved(sym, overrides, to_held).is_some()))
+                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some() && self.changes_moved(sym, overrides, to_held).is_some()))
     }
 
     /// The art of symbol `sym` as it is before baking makes outlines of its type
