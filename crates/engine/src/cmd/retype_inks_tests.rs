@@ -284,7 +284,7 @@ fn a_similar_search_of_an_area_takes_the_letters_its_scan_numbered() {
     assert_eq!(light, 4, "the letters of the light word: {r}");
     let compared = |numbers: &[usize]| -> Vec<BezPath> {
         let search = super::super::similar::SimilarSearch::prepare_in(&s, Some(b), numbers).unwrap();
-        search.pieces().unwrap().0.into_iter().map(|pc| pc.path).collect()
+        search.pieces(FontDb::global()).unwrap().0.into_iter().map(|pc| pc.path).collect()
     };
     let scanned: Vec<BezPath> = members.iter().map(|i| pieces[*i].path.clone()).collect();
     assert_eq!(compared(&members), scanned);

@@ -1661,7 +1661,7 @@ fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
         assert_eq!(read.is_some(), change == "none", "{change}");
         assert!(super::installed::read(&mut s, db, &roots, None, &ask, installed).is_none(), "consumed once");
         // A command that searches the installed fonts takes nothing from a search without them.
-        let fonts = super::installed::handed(&mut s, None).is_some();
+        let fonts = super::installed::handed(&mut s, "type.retype", None).is_some();
         assert_eq!(fonts, matches!(change, "threshold" | "selection" | "content"), "{change}: the fonts of the search");
     }
 }

@@ -2868,8 +2868,9 @@ fn match_shapes(
     // fill, a glyph is kept only when it paints the area the shape paints under the shape's
     // fill rule. Each shape's parts (one, unless it holds several glyphs), each with its
     // candidates. `spent` is set once near matching runs out of comparisons.
-    let without_fits =
-        |index: &RetypeIndex, installed: &installed::Installed| without_letter_fits(db, index, installed, image_tolerance, &image_wanted, &near_wanted);
+    let without_fits = |index: &RetypeIndex, installed: &installed::Installed| {
+        without_letter_fits(db, index, installed, image_tolerance, &image_wanted, &near_wanted)
+    };
     let raster = handed.as_ref().and_then(|found| without_fits(&index, found));
     let raster = raster.as_ref().map(|ix| [ix]);
     let raster = raster.as_ref().map(|ix| ix.as_slice());

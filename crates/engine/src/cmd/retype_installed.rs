@@ -994,7 +994,7 @@ pub(super) fn handed(s: &mut Session, command: &str, script: Option<Script>) -> 
 /// font database. The caller checks [`RetypeFound::fonts_current`] before handing in the result.
 /// If an input differs, the command matches and reads for itself with the fonts from [`handed`]. The fits
 /// for traced letters belong to one trace and tolerance, so a command with another content, selection,
-/// trace or image tolerance than a search that traced images discards the fonts too.
+/// trace or image tolerance than a search of the installed fonts that traced images discards the fonts too.
 /// With another `installed` (whether to search the installed fonts), it doesn't take those fonts either.
 pub(super) fn read(s: &mut Session, db: &FontDb, roots: &[NodeId], script: Option<Script>, ask: &Ask, installed: bool) -> Option<Matches> {
     let handed = s.retype_hand_off.as_mut()?;
@@ -1008,7 +1008,8 @@ pub(super) fn read(s: &mut Session, db: &FontDb, roots: &[NodeId], script: Optio
     let same_shapes = st.uid == doc && Arc::ptr_eq(&st.doc, &read.work.content) && roots == read.work.roots;
     let fits = same_shapes && script == searched && *ask == read.work.ask && read.fonts.0 == db.id();
     if !fits {
-        if read.work.images && !(same_shapes && ask.same_letters(&read.work.ask)) {
+        // Without the installed fonts, a search has no fits that depend on its trace.
+        if installed && read.work.images && !(same_shapes && ask.same_letters(&read.work.ask)) {
             s.retype_hand_off = None;
         }
         return None;
