@@ -434,14 +434,17 @@ impl VectorcraftApp {
         self
     }
 
-    /// Has the host's file services check every path against the roots in force ([`file_access`]).
+    /// Has the host's file services check every path against the roots in force ([`file_access`]), and
+    /// `open_reader` the real path of the file it opened too.
     fn check_file_services(&mut self) {
         let s = &mut self.services;
         if let Some(read) = s.read.take() {
             s.read = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| read(p))));
         }
         if let Some(open) = s.open_reader.take() {
-            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
+            // A link put in the file's place after its path was checked is checked where it leads.
+            let checked = |file: crate::OpenedFile| file_access::check_read_opened(file.real.as_deref()).map(|()| file);
+            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p)).and_then(checked)));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));

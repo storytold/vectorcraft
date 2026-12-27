@@ -947,6 +947,39 @@ fn ok_shows_the_converted_pdf_tab_for_its_new_path() {
     crate::opening::poll(&mut app);
     assert_eq!(app.session.documents().len(), documents);
     assert_eq!(app.session.active().unwrap().uid, uid);
+
+    // That tab holds the art itself: with links set, the file opens again with its page linked.
+    io::open_path(&mut app, &read).unwrap();
+    set(&mut app, "linkPages", json!(true));
+    set(&mut app, "path", json!(other));
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), documents + 1);
+    assert_eq!(link_statuses(&mut app).len(), 1);
+}
+
+/// Links set for a file whose pages can't be linked leave the tab converted from it as the one to show.
+#[test]
+fn ok_shows_the_converted_tab_of_a_file_that_opens_without_the_links_set() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-unlinked-tab");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    // It opens as the art of its editing data, which holds every page.
+    write_dated(&other, &two_pages(true, None), 1_700_000_000);
+    let mut app = app_with_files();
+    io::open_path(&mut app, &other).unwrap();
+    let converted = app.session.active().unwrap();
+    assert_eq!(converted.converted_from().unwrap().path, other);
+    let uid = converted.uid;
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let documents = app.session.documents().len();
+    io::open_path(&mut app, &read).unwrap();
+    set(&mut app, "linkPages", json!(true));
+    set(&mut app, "path", json!(other));
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), documents);
+    assert_eq!(app.session.active().unwrap().uid, uid);
 }
 
 /// The password given with a new `path` is the new file's: the locked file the dialog read need not take
@@ -1257,6 +1290,134 @@ fn ok_uses_the_text_preference_for_a_plain_replacement_pdf() {
     for check_links in [false, true] {
         open(false, check_links);
         crate::opening::tests::with_threads(|| open(true, check_links));
+    }
+}
+
+/// `linkPages` and `textAs` as set apply to the file `path` was set to, also when the file the dialog read
+/// starts on Outlines and so shows no links, or shows the Text choice that was set already.
+#[test]
+fn ok_opens_a_replacement_with_the_links_and_the_text_choice_that_were_set() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-choices");
+    let [plain, copy] = ["plain.pdf", "copy.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&plain, text_pages(2)).unwrap();
+    std::fs::write(&copy, text_pdf(2, true, None)).unwrap();
+    let open = |background: bool, read: &str, set_first: (&str, serde_json::Value), other: &str| {
+        let mut app = app_with_files();
+        set_pdf_text(&mut app, "outlines");
+        io::open_file(&mut app, read, background).unwrap();
+        // Without links the pages hold the text.
+        set(&mut app, "linkPages", json!(false));
+        set(&mut app, set_first.0, set_first.1);
+        set(&mut app, "path", json!(other));
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        app
+    };
+    for background in [false, true] {
+        let check = || {
+            let mut app = open(background, &plain, ("linkPages", json!(true)), &copy);
+            assert_eq!(link_statuses(&mut app).len(), 2, "background {background}: both pages are linked");
+            let app = open(background, &copy, ("textAs", json!("text")), &plain);
+            assert_eq!(type_objects(&app), 2, "background {background}: the text stays editable");
+        };
+        if background { crate::opening::tests::with_threads(check) } else { check() }
+    }
+}
+
+/// OK keeps a Text choice picked in the dialog when the file it opened is a PDF the preference applies to,
+/// whatever the file the dialog read was.
+#[test]
+fn ok_keeps_the_text_choice_by_the_replacement_it_opened() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-keeps-text");
+    let [plain, copy] = ["plain.pdf", "copy.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&plain, text_pages(2)).unwrap();
+    std::fs::write(&copy, text_pdf(2, true, None)).unwrap();
+    let open = |background: bool| {
+        for (read, other, kept) in [(&plain, &copy, "text"), (&copy, &plain, "outlines")] {
+            let mut app = app_with_files();
+            io::open_file(&mut app, read, background).unwrap();
+            set(&mut app, "textAs", json!("outlines"));
+            set(&mut app, "path", json!(other));
+            confirm(&mut app).unwrap();
+            crate::opening::tests::open_ready(&mut app);
+            opened(&mut app);
+            assert_eq!(app.session.documents().len(), 2, "background {background}: {other}");
+            assert_eq!(app.session.prefs.pdf_text_as, kept, "background {background}: {other}");
+        }
+    };
+    open(false);
+    crate::opening::tests::with_threads(|| open(true));
+}
+
+/// A locked PDF starts on the Text preference. Unlocked and found to carry an editor's copy of its art, it
+/// goes back to Editable, unless the choice was set, also to the one shown.
+#[test]
+fn a_text_choice_set_before_unlocking_stays() {
+    for (set_first, text_as) in [(false, "text"), (true, "outlines")] {
+        let mut app = app();
+        set_pdf_text(&mut app, "outlines");
+        io::open_bytes(&mut app, "locked.pdf", &text_pdf(2, true, Some("pw")), None).unwrap();
+        assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(true), json!("outlines")));
+        if set_first {
+            set(&mut app, "textAs", json!("outlines"));
+        }
+        set(&mut app, "password", json!("pw"));
+        confirm(&mut app).unwrap();
+        assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(false), json!(text_as)));
+        confirm(&mut app).unwrap();
+        opened(&mut app);
+        assert_eq!(type_objects(&app), if set_first { 0 } else { 2 });
+    }
+}
+
+/// A file `path` was set to by a request with a read root is read inside that root when a person chooses OK:
+/// a link that leads outside it by then is refused, to open the file and to place it.
+#[cfg(unix)]
+#[test]
+fn a_persons_ok_reads_a_path_a_request_set_inside_its_root() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-path-scope");
+    let [read, link] = ["read.pdf", "in/linked.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    for name in ["in/a.pdf", "outside.pdf"] {
+        std::fs::write(dir.join(name), pages_to_width(700.0)).unwrap();
+    }
+    let lead_to = |name: &str| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.join(name), &link).unwrap();
+    };
+    let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap().unwrap();
+    for (place, by_request, leads_to, taken) in [
+        (false, true, "outside.pdf", false),
+        (false, true, "in/a.pdf", true),
+        (false, false, "outside.pdf", true),
+        (true, true, "outside.pdf", false),
+        (true, true, "in/a.pdf", true),
+    ] {
+        let case = format!("place: {place}, set by a request: {by_request}, leads to {leads_to}");
+        lead_to("in/a.pdf");
+        let mut app = app_with_files();
+        if place {
+            crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+        } else {
+            io::open_path(&mut app, &read).unwrap();
+        }
+        if by_request {
+            confine(Some(&roots), || set(&mut app, "path", json!(link)));
+        } else {
+            set(&mut app, "path", json!(link));
+        }
+        lead_to(leads_to);
+        let r = confirm(&mut app);
+        assert_eq!(is_open(&app), !taken, "{case}: {r:?}");
+        match r {
+            Ok(()) => assert!(taken, "{case}"),
+            Err(e) => assert!(!taken && e.contains("outside the read root"), "{case}: {e}"),
+        }
+        let placed = !app.session.doc().unwrap().selection.objects.is_empty();
+        assert_eq!((app.session.documents().len(), placed), (if taken && !place { 2 } else { 1 }, taken && place), "{case}");
     }
 }
 
