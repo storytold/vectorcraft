@@ -52,7 +52,7 @@ impl Page {
         matches!(self, Page::Art | Page::ExportedArt | Page::Program)
     }
 
-    fn includes_non_printing(self) -> bool {
+    pub(super) fn includes_non_printing(self) -> bool {
         matches!(self, Page::ExportedArt)
     }
 }

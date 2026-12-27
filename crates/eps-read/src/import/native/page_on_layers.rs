@@ -1,9 +1,10 @@
-//! The art of a `.ai`'s PDF part put on the layers of its editing data, for a file whose layers can
-//! be read but aren't used.
+//! The art of a file's page (a `.ai`'s PDF part, or what the program of an EPS or of a `.ai` in the
+//! legacy format draws) put on the layers of its editing data, for a file whose layers can be read but
+//! aren't used.
 //!
 //! The PDF part of a file saved for version 11 or earlier doesn't mark which layer its art is on, so it
-//! comes in on one layer named for the page. The page paints the objects of the layers in their
-//! order. Each object of the page is matched with an object of the layers by its box, or by its text, in
+//! comes in on one layer named for the page, and a PostScript page always comes in on one layer. The page
+//! paints the objects of the layers in their order. Each object of the page is matched with an object of the layers by its box, or by its text, in
 //! that order, and goes to that object's layer. The order of the page's art stays as it is, so it looks
 //! the same.
 
@@ -68,24 +69,52 @@ enum Entry {
 
 /// Put the art of `visible`, the PDF part of a `.ai` read as one page on one layer named for the page, on
 /// the layers of `data`, its editing data as read. `texts`: the text document of that data. `unit`: the
-/// size in points of a unit of the page's user space. Consecutive pieces that fit the same non-text
-/// object form a group when there is more than one. Each run keeps the object's name and lock, and
-/// unmatched pieces stay as they are, in painting order. Returns whether a
-/// layer that the page doesn't draw had art, which is left out of it, or `None` with `visible` as it was
-/// when the data has only one layer, its artboard isn't the page, over a quarter of the page's art
-/// doesn't lie on an object of the layers, or the art would nest too deep on them.
+/// size in points of a unit of the page's user space. Returns what [`put_art_on_layers`] does, and `None`
+/// too when the data has only one layer or its artboard isn't the page.
 pub(super) fn put_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, unit: f64) -> Option<bool> {
     let [page_layer] = visible.layers.as_slice() else { return None };
     if !is_page_layer(page_layer) || layer_count(&data.doc.layers) < 2 {
         return None;
     }
     let to_page = to_page(visible, &data.doc, unit)?;
+    put_art_on_layers(visible, data, texts, to_page, false)
+}
+
+/// Put the art of `visible`, an EPS or a `.ai` in the legacy format read as its page, on the layers of
+/// `data`, its editing data as read. `texts`: the text document of that data. `non_printing`: the page
+/// draws the layers whose Print option is off too. Returns what [`put_art_on_layers`] does, and `None` too
+/// when the box of the data's art isn't the page. The page's art goes on an only layer as well: that
+/// layer has the file's name and options, which the page's layer lacks.
+pub(super) fn put_eps_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, non_printing: bool) -> Option<bool> {
+    let to_page = eps_to_page(visible, data)?;
+    put_art_on_layers(visible, data, texts, to_page, non_printing)
+}
+
+/// The document of the editing data `data` → the page of `visible`, an EPS read as its page, when the box
+/// of the data's art has the page's size.
+pub(super) fn eps_to_page(visible: &Document, data: &Structure) -> Option<Affine> {
+    let [page] = visible.artboards.as_slice() else { return None };
+    let [x0, y0, x1, y1] = data.bbox?;
+    let (page, art) = (page.rect, data.to_doc.transform_rect_bbox(Rect::new(x0, y0, x1, y1)));
+    let fits = (art.width() - page.width()).abs() <= 0.5 && (art.height() - page.height()).abs() <= 0.5;
+    fits.then(|| Affine::translate(page.origin() - art.origin()))
+}
+
+/// Put the art of the only layer of `visible` on the layers of `data`, whose document `to_page` moves to
+/// the page. `texts`: the text document of that data. `non_printing` as in [`undrawn`]. Consecutive pieces
+/// that fit the same non-text object form a group when there is more than one. Each run keeps the
+/// object's name and lock, and unmatched pieces stay as they are, in painting order. Returns whether a
+/// layer that the page doesn't draw had art, which is left out of it, or `None` with the layers of
+/// `visible` as they were when it has more than one, over a quarter of the page's art doesn't lie on an
+/// object of the layers of `data`, or the art would nest too deep on them.
+fn put_art_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, to_page: Affine, non_printing: bool) -> Option<bool> {
+    let [page_layer] = visible.layers.as_slice() else { return None };
     let art = page_layer.children()?.clone();
     let symbols = data.doc.symbol_boxes();
     let bounds = |n: &Node| n.visual_bounds_with(&symbols).map(|r| to_page.transform_rect_bbox(r));
     let type_of = SlotType { data, texts, to_page, sizes: HashMap::new(), read: HashMap::new(), left: MAX_TEXT };
     let mut read = Read { bounds: &bounds, type_of, objects: vec![], left_empty: false };
-    let entries = read.entries(&data.doc.layers, true, false);
+    let entries = read.entries(&data.doc.layers, true, non_printing);
     let (objects, left_empty) = (read.objects, read.left_empty);
     let drawn: Vec<Object> = art.iter().map(|n| object_of(n, &|n| n.visual_bounds(), &mut |_| None, false)).collect();
     let matched = in_order(&drawn, &objects)?;

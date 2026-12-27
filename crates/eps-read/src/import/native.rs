@@ -71,7 +71,7 @@ pub use layers::{
     decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch, put_back_on_layers,
 };
 #[cfg(test)]
-pub(crate) use layers::{FROM_PDF_PART, HOLD_PAGE_ART};
+pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART};
 pub(super) use layers::{layered, program_alone};
 #[cfg(test)]
 pub(crate) use page_pictures::PICTURE_PIXELS;

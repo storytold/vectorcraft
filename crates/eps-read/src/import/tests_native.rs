@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
-use crate::import::native::{FROM_PDF_PART, HOLD_PAGE_ART, LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
+use crate::import::native::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
 
 /// `data` as ASCII85, up to the `~>`.
 pub(super) fn ascii85(data: &[u8]) -> String {
@@ -8121,7 +8121,9 @@ fn more_text_objects_than_are_matched_leave_the_page() {
     let doc = last_frame_unread(&text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]));
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &many)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-    assert_eq!(names(&r.document), ["Back", "Spare", "Layer 1"], "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["path"], "the page's square is on its layer");
+    assert!(r.document.layers[1].children().unwrap().is_empty());
     assert!(r.warnings.iter().any(|w| w.contains("too many text objects") && crate::is_loss(w)), "{:?}", r.warnings);
 }
 
@@ -8268,8 +8270,88 @@ fn an_object_the_page_doesnt_draw_makes_the_file_come_in_as_its_page() {
     let extra = "0 0 1 0 k\n50 50 m\n70 50 L\n70 70 L\n50 70 L\nf";
     let art = native(&layer("Back", true, &(square(10, 10) + "\n" + extra)));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-    assert_eq!(names(&r.document), ["Back", "Layer 1"], "{:?}", r.warnings);
+    // The page's square goes on the file's only layer, not on a layer above it.
+    assert_eq!(names(&r.document), ["Back"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["path"], "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("differs from the page's")), "{:?}", r.warnings);
+}
+
+/// A 20-point square that no page of these files draws, so that they come in as their page.
+const UNDRAWN: &str = "0 0 1 0 k\n50 50 m\n70 50 L\n70 70 L\n50 70 L\nf";
+
+/// An EPS that comes in as its page has the page's art on its own layers and sublayers, drawn as before:
+/// the squares of a group that the page draws one by one are a group again, a locked object is locked,
+/// and layers without art of the page come in empty.
+#[test]
+fn the_page_art_of_an_eps_goes_on_the_layers_of_its_editing_data() {
+    let group = format!("u\n{}\n{}\nU", square(20, 20), square(26, 20));
+    let outer = format!("1 A\n{}\n0 A\n{}", square(10, 10), layer("Inner", true, &group));
+    let layers = [layer("Outer", true, &outer), layer("Extra", true, UNDRAWN), layer("Spare", false, &square(80, 80))].concat();
+    let page = [(10, 10), (20, 20), (26, 20)].map(|(x, y)| page_square(x, y)).join("\n");
+    let file = eps(&page, &native(&layers));
+    let r = import(&file).unwrap();
+    let doc = &r.document;
+    assert_eq!(names(doc), ["Outer", "Extra", "Spare"], "{:?}", r.warnings);
+    let [locked, inner] = doc.layers[0].children().unwrap().as_slice() else { panic!("a square and a sublayer: {:?}", r.warnings) };
+    assert!(locked.locked && matches!(locked.kind, NodeKind::Path { .. }), "the object keeps its lock");
+    assert_eq!((inner.name.as_deref(), inner.is_layer()), (Some("Inner"), true));
+    assert_eq!(kinds(inner), ["group[2]"], "{:?}", r.warnings);
+    assert!(doc.layers[1].visible && doc.layers[1].children().unwrap().is_empty());
+    assert!(!doc.layers[2].visible && doc.layers[2].children().unwrap().is_empty());
+    let note = |w: &String| w.starts_with(LAYERS_UNREAD) && w.ends_with(&format!("{HOLD_EPS_ART}{EPS_LEFT_EMPTY}")) && crate::is_loss(w);
+    assert_eq!(r.warnings.iter().filter(|w| note(w)).count(), 1, "{:?}", r.warnings);
+    let mut ids = std::collections::BTreeSet::new();
+    doc.walk(|n| assert!(ids.insert(n.id), "{:?} twice", n.id));
+    let plain = crate::import::import_with(&file, false).unwrap().document;
+    let drawn = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, d.artboards[0].rect, 2.0, false).pixels;
+    assert!(drawn(doc) == drawn(&plain), "the page looks the same");
+}
+
+/// The page's type goes on the layer with the text object that has its characters.
+#[test]
+fn the_page_type_of_an_eps_goes_on_the_layer_with_its_text() {
+    let layers = [layer("Words", true, &legacy_text(10, 50, "Hi")), layer("Art", true, &format!("{}\n{UNDRAWN}", square(10, 10)))].concat();
+    let page = format!("0 0 0 1 setcmykcolor /Helvetica findfont 12 scalefont setfont 10 50 moveto (Hi) show\n{}", page_square(10, 10));
+    let r = import(&eps(&page, &native(&layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Words", "Art"], "{:?}", r.warnings);
+    let kinds: Vec<_> = r.document.layers.iter().map(|l| kinds(l)).collect();
+    assert_eq!(kinds, [["text"], ["path"]], "{:?}", r.warnings);
+}
+
+/// Page art that lies on no object of the layers stays on a layer above them.
+#[test]
+fn page_art_of_an_eps_that_its_layers_dont_have_stays_above_them() {
+    let r = import(&eps(&page_square(30, 80), &native(&layer("Back", true, &square(10, 10))))).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Layer 1"], "{:?}", r.warnings);
+    assert!(r.document.layers[0].children().unwrap().is_empty());
+    assert_eq!(kinds(&r.document.layers[1]), ["path"]);
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.contains("on a layer above its layers")), "{:?}", r.warnings);
+}
+
+/// The art of a large canvas editing copy is matched at the page's size.
+#[test]
+fn the_page_art_of_a_large_canvas_eps_goes_on_its_layers() {
+    let small = |x: f64, y: f64, side: f64| {
+        let (x1, y1) = (x + side, y + side);
+        format!("0 0 1 0 k\n{x} {y} m\n{x1} {y} L\n{x1} {y1} L\n{x} {y1} L\nf")
+    };
+    let layers = [layer("Art", true, &small(5.0, 5.0, 0.4)), layer("Extra", true, &small(1.0, 1.0, 2.0))].concat();
+    let r = import(&eps(&page_square(50, 50), &native_large_canvas(10.0, 10.0, &layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Art", "Extra"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["path"], "{:?}", r.warnings);
+    assert!(r.document.layers[1].children().unwrap().is_empty());
+}
+
+/// The layers that hold the page's art are named in the encoding picked, with one note on each name.
+#[test]
+fn layers_that_hold_the_page_art_of_an_eps_note_their_legacy_names() {
+    let art = native(&layer("Outer", true, &format!("{}\n{UNDRAWN}", square(10, 10)))).replace("(Outer) Ln", r"(\261\327\266\363) Ln");
+    let r = crate::import::import_names(&eps(&page_square(10, 10), &art), true, false, crate::NameEncoding::Korean).unwrap();
+    assert_eq!(names(&r.document), ["그라"], "{:?}", r.warnings);
+    let named = r.warnings.iter().filter(|w| w.starts_with("the name `그라` isn't UTF-8") && w.contains("windows-949"));
+    assert_eq!(named.count(), 1, "{:?}", r.warnings);
 }
 
 /// An RGB file saved with its page in CMYK opens from its layers, in RGB, when they draw as the page
@@ -8343,7 +8425,9 @@ fn art_the_layers_print_outside_an_eps_page_of_its_art_makes_it_come_in_as_its_p
     let file = |far: &str| eps_of_art([10, 10, 14, 14], &page_square(10, 10), &(layer("Art", true, &square(10, 10)) + far));
     // A square the layers print far from it: the page would have it.
     let r = import(&file(&layer("Far", true, &square(80, 80)))).unwrap();
-    assert_eq!(names(&r.document), ["Art", "Far", "Layer 1"], "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Art", "Far"], "{:?}", r.warnings);
+    let art: Vec<usize> = r.document.layers.iter().map(|l| l.children().unwrap().len()).collect();
+    assert_eq!(art, [1, 0], "the page's square is on its layer: {:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
     // Hidden, or on a layer that doesn't print, the page doesn't have it.
     let r = import(&file(&layer("Far", false, &square(80, 80)))).unwrap();

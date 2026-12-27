@@ -415,9 +415,20 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
 /// it checks no object against its drawn look, so each one the import would check keeps that look,
 /// the art the page draws too, and spends no checks a second time.
 pub(crate) fn read_locks(data: &[u8], names: NameEncoding) -> Result<Box<Structure>, String> {
+    read_locks_with(data, false, false, names)
+}
+
+/// [`read_locks`] for the editing copy of an EPS or of a `.ai` in the legacy format, at the page's size
+/// when it declares a large canvas scale. `legacy_ai`: read as [`read_program`] does.
+pub(crate) fn read_eps_locks(data: &[u8], legacy_ai: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+    read_locks_with(data, true, legacy_ai, names)
+}
+
+fn read_locks_with(data: &[u8], large_canvas: bool, legacy_ai: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| {
-        Reader::read_as(false, true, || {
+        Reader::read_as(large_canvas, true, || {
             let mut r = Reader::boxed(data, names, &[], mode);
+            r.legacy_ai = legacy_ai;
             r.make_no_checks();
             r
         })
