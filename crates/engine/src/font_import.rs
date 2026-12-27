@@ -862,8 +862,8 @@ mod tests {
         let folder = crate::tests_links::Folder::new("font-import-several");
         let mut session = crate::Session::new();
         let mut sources = Vec::new();
-        for (name, characters) in [("First.ttf", "A"), ("Second.ttf", "B")] {
-            let path = folder.file(name);
+        for (name, characters) in [("First", "A"), ("Second", "B")] {
+            let path = folder.file(&format!("{name}.ttf"));
             std::fs::write(&path, boxes(name, characters, [0., 100., 500.], "ttf")?).map_err(|error| error.to_string())?;
             sources.push(json!({"path": path, "characters": characters}));
         }

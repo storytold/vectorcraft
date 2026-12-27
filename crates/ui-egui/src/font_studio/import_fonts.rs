@@ -1037,8 +1037,8 @@ impl Import {
             TileGrid::<Key>::new(tr("Glyphs to import")).select(SelectMode::Single).activate(ActivateOn::Click).space(SpaceAction::ActivateLead);
         let grid =
             grid.caption(CaptionPlace::None).column_rule(ColumnRule::FillRow).thumb_size(ThumbSize::Custom(ThumbPoints::new(side.round() as u16)));
-        let out = grid.max_rows(self.heights.rows()).groups(groups).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |_, item| {
-            let cell = found.get(item.at).map(|at| &cells[*at]);
+        let out = grid.max_rows(self.heights.rows()).groups(groups).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
+            let cell = if let Key::Glyph(glyph) = key { cell(&cells, glyph) } else { None };
             cell.map_or_else(|| Tile::new(String::new()), |cell| self.tile(lang, side, cell))
         });
         if let Some(Key::Glyph(glyph)) = selection.lead {
@@ -1469,6 +1469,7 @@ mod tests {
         picker.answer(&[path]);
         read_all(&mut panel);
         assert!(panel.shows("Glyphs without a character"));
+        assert!(panel.shows("A, U+0041") && panel.rect("A, U+0041").bottom() <= panel.rect("Glyphs without a character").top());
         panel.type_into("Find characters", "alt");
         panel.frame();
         assert!(!panel.shows("A, U+0041"));

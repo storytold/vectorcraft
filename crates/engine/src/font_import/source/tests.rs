@@ -459,7 +459,7 @@ fn only_glyphs_that_can_be_imported_are_offered() -> Result<(), String> {
     let mut wide = source.clone();
     wide.glyphs.get_mut("A").ok_or("Missing A")?.width = 1e6;
     assert_eq!(offered(source)?, (vec!['A'], vec!["A.alt".to_owned()]));
-    assert_eq!(offered(wide)?.0, [], "a drawing cannot hold the advance of A");
+    assert_eq!(offered(wide)?.0, Vec::<char>::new(), "a drawing cannot hold the advance of A");
     Ok(())
 }
 

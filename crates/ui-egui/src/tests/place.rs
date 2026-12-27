@@ -258,7 +258,6 @@ fn pass(app: &mut VectorcraftApp, ctx: &egui::Context, raw: egui::RawInput) {
 #[test]
 fn fonts_dropped_on_create_font_join_its_import() {
     let mut app = app();
-    app.run("file.new", json!({})).unwrap();
     app.run("type.createFont", json!({})).unwrap();
     let ctx = window(&app);
     for _ in 0..3 {
