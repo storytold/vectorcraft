@@ -11736,6 +11736,23 @@ fn masks_lost_in_the_art_of_a_disabled_mask_are_not_noted() {
     }
 }
 
+/// A drawn compound path in another one that has its paint from a path on `%_` lines alone still counts as drawn: written
+/// last, it sets the paint and the fill rule. On such lines itself, it sets neither beside a drawn path.
+#[test]
+fn a_drawn_compound_path_painted_by_a_hidden_path_sets_the_paint_of_the_one_around_it() {
+    let plain = |ink: &str, x: f64| filled_clip(ink, x).replace("W\nf\n", "f\n");
+    let (red, copy) = (plain("1 0 0", 5.0), on_hidden_lines(&format!("1 XR\n{}", plain("0 1 0", 25.0))));
+    for (inner, expected) in [
+        (format!("*u\n{copy}*U\n"), ("green", craft_geom::FillRule::EvenOdd)),
+        (format!("%_*u\n{copy}%_*U\n"), ("red", craft_geom::FillRule::NonZero)),
+    ] {
+        let doc = legacy_read(&format!("*u\n0 XR\n{red}{inner}*U\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Compound { rule, .. } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        assert_eq!((text_or_fill(&a[0]).as_str(), *rule), expected, "{inner}");
+    }
+}
+
 /// A compound clipping path that is a drawn look clips with the paths of a compound path in it.
 #[test]
 fn a_look_in_a_compound_path_clips_with_a_nested_compound_path() {

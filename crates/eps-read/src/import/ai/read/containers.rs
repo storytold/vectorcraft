@@ -1397,8 +1397,11 @@ impl<'a> Reader<'a> {
                 give_look(&mut c, look_of(&k));
                 c.visible &= k.visible;
                 c.locked |= k.locked;
+                // Its paths paint as the compound path does, so whether that is drawn counts, not whether they are.
                 if on_hidden_lines {
                     self.hidden_ids.insert(c.id);
+                } else {
+                    self.hidden_ids.remove(&c.id);
                 }
                 out.push(c);
             }
