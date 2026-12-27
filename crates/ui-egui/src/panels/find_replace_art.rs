@@ -576,9 +576,8 @@ fn apply_selection_ids(app: &mut VectorcraftApp, mode: SelectModeChoice, ids: Ve
             existing.into_iter().filter(|id| keep.contains(id)).collect()
         }
     };
-    let count = next.len();
-    app.run("select.set", json!({ "ids": next }))?;
-    Ok(count)
+    let r = app.run("select.set", json!({ "ids": next }))?;
+    Ok(r["count"].as_u64().map_or(0, |c| c as usize))
 }
 
 /// Populates the panel's filter criteria from the first selected object.
@@ -611,17 +610,19 @@ fn load_from_selection(app: &mut VectorcraftApp) {
         ui.stroke_min = None;
         ui.stroke_max = None;
     }
-    let opacity_pct = (node.opacity as f64 * 100.0).round();
+    let opacity_pct = node.opacity as f64 * 100.0;
     ui.opacity_min = Some(opacity_pct);
     ui.opacity_max = Some(opacity_pct);
     ui.blend_mode = node.blend.label().to_string();
     if let NodeKind::Text(t) = &node.kind
         && let Some(r) = t.runs.first()
     {
+        let scale = t.style_scale().map_or(1.0, |sc| sc.points);
+        let displayed = r.style.size * scale;
         ui.font_family = r.style.font_family.clone();
         ui.font_style = r.style.font_style.clone();
-        ui.font_size_min = Some(r.style.size);
-        ui.font_size_max = Some(r.style.size);
+        ui.font_size_min = Some(displayed);
+        ui.font_size_max = Some(displayed);
     } else {
         ui.font_family.clear();
         ui.font_style.clear();
