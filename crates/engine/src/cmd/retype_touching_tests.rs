@@ -158,7 +158,9 @@ fn a_whole_latin_glyph_gives_way_to_a_closer_one_of_another_script() {
         [(part(0), whole), (part(1), split)].map(|(part, best)| (part, PartReading { best: Some(best), incomplete: false }))
     };
     let mut read = latin();
+    read[0].1.incomplete = true;
     assert!(prefer_whole_glyphs(&search, &mut read, &bundled().loaded_faces(), None).unwrap().is_empty());
+    assert!(read[0].1.incomplete, "a limit that the Latin characters reached stays known");
     let chars: Vec<char> = read[0].1.best.as_ref().unwrap().whole.iter().map(|m| m.ch).collect();
     assert_eq!((chars.first(), chars.last()), (Some(&'ж'), Some(&'n')), "the closest one comes first");
     // Without a comparison left, the whole glyph stays, and the letters of the other part are unsure.

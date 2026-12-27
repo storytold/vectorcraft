@@ -398,7 +398,7 @@ fn prefer_whole_glyphs(s: &Search, read: &mut [ReadPart], faces: &[Arc<FontFace>
         whole.sort_by(|a, b| a.residual.total_cmp(&b.residual));
         let (Some(closest), Some(last)) = (whole.first(), part.borders.len().checked_sub(1)) else { continue };
         // A whole glyph found is kept also when a limit ends the comparison after it.
-        let incomplete = unknown.remove(&part.piece);
+        let incomplete = unknown.remove(&part.piece) || reading.incomplete;
         let best = Reading { spans: vec![(0, last)], worst: closest.residual, lines: vec![], lines_omitted: false, whole };
         *reading = PartReading { best: Some(best), incomplete };
     }
