@@ -46,8 +46,8 @@ use self::paints::{FileInks, PaintStyle, SeriesStyles};
 use super::directives::holds_text_slot;
 use super::legacy_object::only_kept;
 use super::ops::FilePatterns;
-use super::types::{GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
-use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
+use super::types::{APPEARANCE_LEFT_OUT, GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
+use super::{Affine, AppearanceItem, BlendMode, Global, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, Plot, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows,
     axis_stroke, band_outline, cmyk_default, columns_per_series, copies_in_own_paint, default_strokes, design_of, drawn_line_style, drawn_styles,
@@ -1353,6 +1353,10 @@ impl<'a> Reader<'a> {
                     self.warn(GRAPH_PATTERN_UNREAD);
                 }
                 for (file_name, d, objects) in designs {
+                    // The design keeps this definition's art when a later one replaces the pattern.
+                    if self.pattern_appearance_left_out.contains(self.global_names.get(Global::Pattern, &file_name)) {
+                        self.warn(APPEARANCE_LEFT_OUT);
+                    }
                     self.graph_designs.insert(file_name, (d.name.clone(), objects));
                     self.doc.graph_designs.push(d);
                 }

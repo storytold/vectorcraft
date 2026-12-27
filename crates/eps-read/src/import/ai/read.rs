@@ -1066,7 +1066,8 @@ struct Reader<'a> {
     /// The objects read as their drawn look in the art of the patterns kept, by the name the document
     /// has the pattern by: a pattern defined again counts only its last definition.
     pattern_looks: HashMap<String, usize>,
-    /// The pattern names whose tiles lost appearance.
+    /// The patterns kept whose tiles lost appearance, by the name the document has the pattern by: a
+    /// pattern defined again counts only its last definition.
     pattern_appearance_left_out: HashSet<String>,
     /// Nodes read from `%_` lines, but for the objects that came in in place of their drawn look and
     /// what those hold, apart from its text slots ([`Self::kept_type`]).

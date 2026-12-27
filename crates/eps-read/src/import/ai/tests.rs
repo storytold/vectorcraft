@@ -13672,6 +13672,20 @@ fn a_recovered_pattern_notes_incomplete_appearance_where_it_is_kept() {
     }
 }
 
+/// Only the last definition of a pattern is kept, so only its tile's incomplete appearance is noted.
+#[test]
+fn a_pattern_defined_again_notes_only_its_last_tile() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let tile = |more: &str| format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 10 10\n0 A\n0 Xw\n{RED}{square}f\n{more}E\n%AI3_EndPattern\n");
+    let (part, whole) = (tile(&format!("{square}n\n0 (Missing) XW\n")), tile(""));
+    let painted = layer(&format!("(Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{square}f\n"));
+    for (defs, notes) in [(part.clone(), 1), (format!("{part}{whole}"), 0), (format!("{whole}{part}"), 1)] {
+        let r = read_ok(&format!("{defs}{painted}"));
+        assert_eq!(r.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile"]);
+        assert_eq!(r.warnings.iter().filter(|w| *w == APPEARANCE_LEFT_OUT).count(), notes, "{defs}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn cmyk_documents() {
     let doc = read_ok(&format!("%AI9_ColorModel: 2\n{}", layer(""))).doc;
@@ -14187,8 +14201,11 @@ fn a_path_without_a_drawn_look_takes_paints_that_a_look_would_place() {
     };
     let (n, noted) = read(stacked_style(&[fill_filter("(P) 0 0 1 1 0 0 0 0 0 [1 0 0 1 3 0] p")]), None, &[]);
     assert!(matches!(fill(&n), Paint::Pattern { pattern, .. } if pattern == "P") && !noted, "{n:#?}");
+    // The tile's top left, (0, 10) in the pattern's space, 3 to the right on a page 100 high.
+    assert_eq!(pattern_xf(&n), [1.0, 0.0, 0.0, 1.0, 3.0, 90.0]);
     let (n, noted) = read(stacked_style(&[fill_filter("1 (G) 0 0 90 1 1 0 0 1 0 0 Bg")]), None, &[]);
     assert!(matches!(fill(&n), Paint::Gradient(g) if g.swatch.as_deref() == Some("G") && g.angle == 90.0) && !noted, "{n:#?}");
+    assert_gradient_runs_up(&n, &fill(&n));
     let cases: [(_, _, &[_]); 3] = [
         (one, None, &[]),
         (stacked_style(&[stroke_filter(3.0), fill_filter(blue)]), Some(3.0), &[]),
@@ -14200,6 +14217,14 @@ fn a_path_without_a_drawn_look_takes_paints_that_a_look_would_place() {
     }
     let (n, noted) = read(with_effect("/BasicFilter :\n(Odd Effect) 1 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n"), None, &[]);
     assert!(noted && fill(&n).is_none(), "{n:#?}");
+}
+
+/// Checks that `paint` is a gradient from the middle of the bottom of `n` to the middle of its top, where
+/// `n` is the 10-point square in the lower left corner of a page 100 high.
+fn assert_gradient_runs_up(n: &Node, paint: &Paint) {
+    let Paint::Gradient(g) = paint else { panic!("{paint:?}") };
+    let at = g.resolve(n.geometric_bounds().expect("the square's bounds"));
+    assert!(at.start.distance(Point::new(5.0, 100.0)) < 1e-9 && at.end.distance(Point::new(5.0, 90.0)) < 1e-9, "{at:?}");
 }
 
 #[test]
@@ -14215,8 +14240,14 @@ fn a_path_without_a_drawn_look_takes_its_pattern_or_gradient_stroke() {
         let [path] = a.as_slice() else { panic!("{a:#?}") };
         let stroke = path.appearance.stroke().expect("the style's stroke");
         match (name, &stroke.paint) {
-            ("Dots", Paint::Pattern { pattern, .. }) => assert_eq!(pattern.as_str(), name),
-            ("G", Paint::Gradient(g)) => assert_eq!((g.swatch.as_deref(), g.angle), (Some(name), 90.0)),
+            ("Dots", Paint::Pattern { pattern, .. }) => {
+                // The tile is 8 high.
+                assert_eq!((pattern.as_str(), pattern_xf(path)), (name, [1.0, 0.0, 0.0, 1.0, 3.0, 92.0]));
+            }
+            ("G", Paint::Gradient(g)) => {
+                assert_eq!((g.swatch.as_deref(), g.angle), (Some(name), 90.0));
+                assert_gradient_runs_up(path, &stroke.paint);
+            }
             other => panic!("{name}: {other:?}"),
         }
         assert!(!r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
@@ -14238,6 +14269,31 @@ fn an_unread_pattern_or_brush_leaves_a_path_without_a_drawn_look_unpainted() {
         let [path] = a.as_slice() else { panic!("{a:#?}") };
         assert!(path.appearance.items.is_empty(), "{styles}");
         assert!(r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{styles}: {:?}", r.warnings);
+    }
+}
+
+/// A pattern matrix with something other than numbers among its six numbers isn't read, for a fill and a
+/// stroke, in a style with filters and in one that is one paint.
+#[test]
+fn a_style_pattern_whose_matrix_has_another_value_is_unread() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let one = |paint: &str, painted: &str| {
+        format!("%AI9_BeginArtStyles\n/KnownStyle :\n(Stacked) /Name ,\n/SimpleStyle :\n{paint}\n{painted} Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n")
+    };
+    for (matrix, painted) in [("[1 0 0 1 0 0]", true), ("[1 0 0 1 (bad) 0 0]", false), ("[1 0 0 1 /Bad 0 0]", false), ("[1 0 0 1 <00> 0 0]", false)] {
+        let pattern = |op: &str| format!("(Dots) 0 0 1 1 0 0 0 0 0 {matrix} {op}");
+        for styles in [
+            stacked_style(&[fill_filter(&pattern("p"))]),
+            stacked_style(&[stroke_filter(2.0).replace("0 0 0 1 0 0 0 XA", &pattern("P"))]),
+            one(&pattern("p"), "0 1"),
+            one(&pattern("P"), "1 0"),
+        ] {
+            let r = read_ok(&format!("{DOTS}{styles}{}", layer(&format!("{square}n\n0 (Stacked) XW\n"))));
+            let a = art(&r.doc);
+            let [path] = a.as_slice() else { panic!("{a:#?}") };
+            let noted = r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT);
+            assert_eq!((path.appearance.items.len(), noted), (usize::from(painted), !painted), "{styles}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -28090,6 +28146,21 @@ fn graphs_share_their_designs_and_a_painted_pattern_stays_one() {
     assert_eq!(used, ["Bars", "Bars 2", "Bars"]);
     assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars", "Bars 2"]);
     assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars"]);
+}
+
+/// A graph's design keeps the art of the definition it was made from, so its incomplete appearance is noted
+/// also when the pattern is defined again after the graph.
+#[test]
+fn a_graph_design_notes_the_incomplete_tile_it_was_made_from() {
+    let square = rect_path(0.0, 0.0, 20.0, 20.0);
+    let part = format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{square}f\n{square}n\n0 (Missing) XW\nE\n%AI3_EndPattern\n");
+    let whole = pattern7("Bars", DESIGN_LAYERS);
+    let graph = layer7("Graph", &designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    for (setup, after, notes) in [(part.clone(), "", 1), (part.clone(), whole.as_str(), 1), (format!("{part}{whole}"), "", 0)] {
+        let s = pattern_read7(&setup, &format!("{graph}{after}{}", layer7("Top", "")));
+        let noted = s.warnings.iter().filter(|w| *w == APPEARANCE_LEFT_OUT).count();
+        assert_eq!((live_graphs(&s.doc).0.len(), s.doc.graph_designs.len(), noted), (1, 1, notes), "{:?}", s.warnings);
+    }
 }
 
 /// The copies of all graphs of a file count together: graphs whose copies are each within the limit

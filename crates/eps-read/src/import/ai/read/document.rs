@@ -2737,6 +2737,9 @@ impl<'a> Reader<'a> {
         // with such an ink. The plates of inks that aren't kept take no other color's name.
         let keys = parts.name_plates(&new_names.renamed, &swatch_names(&doc), &mut doc.images);
         self.follow_names(&new_names, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
+        if !self.pattern_appearance_left_out.is_empty() {
+            self.warn(APPEARANCE_LEFT_OUT);
+        }
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);

@@ -726,8 +726,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
     let mut fill_color: Option<Color> = None;
     let mut lex = Lexer::new(data);
     while let Some(t) = lex.next_token() {
-        if let (Some(a), Tok::Num(v)) = (array.as_mut(), &t.tok) {
-            a.push(V::Num(*v));
+        if array.as_mut().is_some_and(|items| takes_number(items, &t.tok)) {
             continue;
         }
         let after_binary = binary;
@@ -879,6 +878,25 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
     }
     finish(name, &mut filters, simple.take().unwrap_or_default(), one_paint.take());
     styles
+}
+
+/// Whether `tok`, inside an open array of `items`, is a number, which is then its next item. Any other
+/// values and words leave one [`V::Mark`] for each run of them, so that a matrix with one isn't six
+/// numbers, and are read on as outside an array.
+fn takes_number(items: &mut Vec<V>, tok: &Tok) -> bool {
+    match tok {
+        Tok::Num(v) => {
+            items.push(V::Num(*v));
+            return true;
+        }
+        Tok::Word(b"]") | Tok::Comment(_) | Tok::Data(_) | Tok::Preview(_) | Tok::Document(_) => {}
+        Tok::Str(_) | Tok::Hex(_) | Tok::Name(_) | Tok::Word(_) => {
+            if items.last() != Some(&V::Mark) {
+                items.push(V::Mark);
+            }
+        }
+    }
+    false
 }
 
 /// Reads the freeform gradient whose `/SmoothShadingStyle` `lex` has just read ([`freeform::read`])

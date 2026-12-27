@@ -733,7 +733,7 @@ impl<'a> Reader<'a> {
             }
             // Why the swatch is missing.
             if without_foreign {
-                for w in &sub.warnings {
+                for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
                     self.warn(w);
                 }
             }
@@ -786,7 +786,8 @@ impl<'a> Reader<'a> {
             self.v7_patterns.remove(&head.name);
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
-        if self.defs_only && sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+        // Noted at the end of the reading, when no later definition has replaced this one.
+        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
             self.pattern_appearance_left_out.insert(def.name.clone());
         } else {
             self.pattern_appearance_left_out.remove(&def.name);
@@ -802,7 +803,7 @@ impl<'a> Reader<'a> {
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
-        for w in &sub.warnings {
+        for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
             self.warn(w);
         }
     }
