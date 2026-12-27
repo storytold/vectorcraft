@@ -16,14 +16,15 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::double_borrow::has_left;
 use super::flow::{Callable, KEYWORDS, callables};
 use super::loops::shipped;
 use super::reach::param_spans;
 use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
 use super::{
-    CfgSpan, File, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides, enclosing_block, inline_module_name, inline_modules,
-    is_assignment, is_ident, matching, module_cfgs, norm, parallel, pattern_binds, read_small, shadow_binding, skip_turbofish, skip_ws,
-    with_root_routes, words,
+    CfgSpan, File, angle_end, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides, enclosing_block, enclosing_open,
+    inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs, norm, opens_angle, parallel, pattern_binds, read_small,
+    shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
 };
 
 /// Where the rows are, for the messages.
@@ -281,8 +282,7 @@ fn path_to(m: &[u8], name: &str, at: usize) -> (Vec<String>, bool) {
         let owner = before.trim_ascii_end();
         let len = owner.iter().rev().take_while(|&&c| is_ident(c)).count();
         let part = norm(&owner[owner.len() - len..]);
-        let qualified = owner.ends_with(b">") && !owner.ends_with(b"=>") && !owner.ends_with(b"->");
-        if KEYWORDS.contains(&part.as_str()) || len == 0 && !qualified {
+        if KEYWORDS.contains(&part.as_str()) || len == 0 && !ends_in_angles(m, owner.len()) {
             return (path, true);
         }
         path.insert(0, part);
@@ -292,6 +292,19 @@ fn path_to(m: &[u8], name: &str, at: usize) -> (Vec<String>, bool) {
         end = owner.len() - len;
     }
     (path, false)
+}
+
+/// Whether the `>` before `end` closes an angle group at the same delimiter depth.
+fn ends_in_angles(m: &[u8], end: usize) -> bool {
+    let code = &m[..end];
+    if !code.ends_with(b">") || code.ends_with(b"=>") || code.ends_with(b"->") {
+        return false;
+    }
+    let scope = enclosing_open(code, end - 1);
+    let start = scope.map_or(0, |open| open + 1);
+    (start..end - 1)
+        .rev()
+        .any(|open| code[open] == b'<' && opens_angle(&code[..open]) && angle_end(m, open) == end && enclosing_open(code, open) == scope)
 }
 
 /// The code before `at` up to the dot of a field or a method; `None` when no dot is before `at`.
@@ -321,7 +334,19 @@ fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
             if owner.is_empty() {
                 return before_dot(m, own).is_some();
             }
-            let Some(before) = before_dot(m, own).map(<[u8]>::trim_ascii_end).filter(|before| ends_with_word(before, owner)) else { return false };
+            let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
+            while before.ends_with(b")") {
+                let close = before.len() - 1;
+                let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
+                let head = m[..open].trim_ascii_end();
+                if has_left(m, open) || head.ends_with(b"!") || ends_in_angles(m, head.len()) {
+                    return false;
+                }
+                before = m[..close].trim_ascii_end();
+            }
+            if !ends_with_word(before, owner) {
+                return false;
+            }
             own = before.len() - owner.len();
             true
         })
@@ -558,6 +583,7 @@ mod tests {
             "fn f() {\n    return ::craft_doc::layer(1);\n}\n",
             "fn f(n: u8) {\n    match n { _ => ::craft_doc::layer(n) }\n}\n",
             "fn f()\n    -> ::craft_doc::layer { todo!() }\n",
+            "fn f(n: u8) {\n    n > ::craft_doc::layer(1);\n}\n",
             "fn f() {\n    craft_doc /* the crate */ :: layer(1);\n}\n",
             "use craft_doc::layer;\nfn f() {\n    layer(1);\n}\n",
             "use craft_doc::{Limits, layer as one};\nfn f() {\n    one::<u8>(1);\n}\n",
@@ -568,7 +594,7 @@ mod tests {
             "use craft_doc::layer as a;\nuse self::a as b;\nfn f() {\n    b(1);\n}\n",
             "use craft_doc::layer;\nmod a {\n    use super::*;\n    fn f() {\n        super::layer(1);\n    }\n}\n",
         ];
-        for (src, line) in cases.iter().zip([2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 4, 5]) {
+        for (src, line) in cases.iter().zip([2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 4, 5]) {
             assert_eq!(lines("crates/engine/src/cmd.rs", src), [line], "{src}");
         }
     }
@@ -583,8 +609,8 @@ mod tests {
 
     #[test]
     fn an_assignment_to_the_field_is_found() {
-        let src = "fn f(app: &mut App) {\n    app.ui.status = a();\n    app.ui\n        .status = b();\n    app.ui.status += c();\n    (app.ui.status) = d();\n    ui.status = None;\n}\n";
-        assert_eq!(lines("crates/ui-egui/src/a.rs", src), [2, 4, 5, 6], "the last one is a field of a local");
+        let src = "fn f(app: &mut App) {\n    app.ui.status = a();\n    app.ui\n        .status = b();\n    app.ui.status += c();\n    (app.ui.status) = d();\n    (app.ui).status = text;\n    ui.status = None;\n    f(app.ui).status = 1;\n    app.ui().status = 1;\n}\n";
+        assert_eq!(lines("crates/ui-egui/src/a.rs", src), [2, 4, 5, 6, 7]);
         let owned = "fn f(r: Reader) {\n    r.limit = 1;\n    self.r.limit <<= 1;\n    r.limit < 1;\n}\n";
         assert_eq!(lines("crates/doc/src/a.rs", owned), [2, 3], "a call without a dot at the start takes a local too");
         let reads = "fn f(app: &App) -> bool {\n    let status = &app.ui.status;\n    app.job.status = 1;\n    app.gui.status = 1;\n    // app.ui.status = 1;\n    app.ui.status == \"ui.status = \" || app.ui.status <= a\n}\n";
@@ -613,6 +639,7 @@ mod tests {
             "use craft_doc::layer;\nfn f() {\n    use other::layer;\n    layer(1);\n}\n",
             "#[cfg(windows)]\nuse craft_doc::layer as one;\n#[cfg(not(windows))]\nuse other::one;\n#[cfg(unix)]\nfn f() {\n    one(1);\n}\n",
             "fn f() {\n    <craft_doc>::layer(1);\n}\n",
+            "fn f() {\n    <T as Trait<A>>::craft_doc::layer(1);\n}\n",
             "// craft_doc::layer(1)\nfn f() -> &'static str {\n    \"craft_doc::layer(1)\"\n}\n",
             "mod a {\n    use craft_doc::layer;\n}\nfn f() {\n    layer(1);\n}\n",
         ];
@@ -686,6 +713,8 @@ mod tests {
         let base = git(root, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", &tree, "-m", "base"]).unwrap();
         if add_sleep {
             write(TEST_FILE, "#[test]\nfn waits() {\n    std::thread::sleep(WAIT);\n    assert_eq!(read(), 1);\n}\n");
+        } else {
+            assert_eq!(run(root, &["--all"]), Ok(()));
         }
         run(root, &["--base", &base]).unwrap_err()
     }

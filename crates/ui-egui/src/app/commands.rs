@@ -284,6 +284,14 @@ fn a_repeated_tool_error_counts_as_a_new_message() {
     app.select_tool("pen");
     assert_eq!(app.ui.status, "no switch");
     assert!(!crate::background::status_unchanged(&app, started, ""), "the second error is a message of its own");
+
+    let back = app.session.tool_id().to_owned();
+    app.activate_tool("eyedropper", false).unwrap();
+    let started = app.ui.status_sets;
+    app.fail_next_tool_choice = Some("no switch".into());
+    app.return_to_tool(&back);
+    assert_eq!(app.ui.status, "no switch");
+    assert!(!crate::background::status_unchanged(&app, started, ""), "a failed return is a message of its own");
 }
 
 #[cfg(test)]
