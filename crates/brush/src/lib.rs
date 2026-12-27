@@ -775,6 +775,14 @@ impl Brush {
         }
     }
 
+    /// The brush that `v` holds, its values as they are ([`Brush::from_json`] keeps them within their
+    /// ranges). Outside this crate, use this instead of `serde_json::from_value`, for the reason
+    /// [`Node::from_value`] gives.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<Brush, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+
     /// A brush definition from JSON (a stored library entry or a command's params), its values
     /// kept within their ranges ([`Brush::sanitize`]). A Hue Shift colorization without a `key`
     /// takes the color the art's fills and strokes use most (the first of [`art_colors`]), or
@@ -790,13 +798,13 @@ impl Brush {
             if let Some(o) = plain.as_object_mut() {
                 o.remove("colorization");
             }
-            let b: Brush = serde_json::from_value(plain)?;
+            let b = Brush::from_value(plain)?;
             let key = art_colors(b.art()).first().copied().unwrap_or(vectorcraft_color::Color::BLACK);
             if let Some(c) = v.get_mut("colorization").and_then(serde_json::Value::as_object_mut) {
                 c.insert("key".into(), serde_json::to_value(key)?);
             }
         }
-        let mut b: Brush = serde_json::from_value(v)?;
+        let mut b = Brush::from_value(v)?;
         b.sanitize();
         b.art_mut().into_iter().for_each(Node::tidy_clipping_marks);
         Ok(b)

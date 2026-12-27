@@ -11,6 +11,15 @@ fn write_field<S: serde::ser::SerializeStruct, T: Serialize + ?Sized>(st: &mut S
     if skip { st.skip_field(name) } else { st.serialize_field(name, v) }
 }
 
+impl Node {
+    /// The node that `v` holds. Outside this crate, use this instead of `serde_json::from_value`,
+    /// which compiles the reader of every object kind again in each crate that calls it.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<Node, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+}
+
 /// How a [`Node`] is written: the flat field list of the file format, in its order, borrowed from
 /// the node and its extras (nothing is copied). The node reads back through `NodeWire`.
 impl Serialize for Node {
