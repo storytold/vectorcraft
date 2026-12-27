@@ -537,7 +537,7 @@ pub(crate) struct BatchStash {
     pub(crate) noted: bool,
     pub(crate) chosen: Option<Option<crate::cmd::newart::NewArtSource>>,
     /// The documents open when it started ([`crate::DocState::uid`]).
-    open: Vec<u64>,
+    pub(crate) open: Vec<u64>,
     /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.

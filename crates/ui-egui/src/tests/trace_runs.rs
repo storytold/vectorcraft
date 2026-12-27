@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{EngineError, Session};
 
 use crate::export_progress::{self, DELAY};
 use crate::{VectorcraftApp, trace_runs};

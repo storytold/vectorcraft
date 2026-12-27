@@ -1008,7 +1008,7 @@ fn a_new_sign_in_of_the_same_account_counts() {
     };
     let mut rig = Rig::new();
     rig.kept.sign_in_as("user_1", "mira");
-    rig.service.then(CREDITS, Some((401, json!({"success": false, "error_code": 401}).to_string())));
+    rig.service.then(CREDITS, Some((401, json!({"success": false, "error_code": 401}).to_string().into_bytes())));
     rig.open_page();
     assert!(rig.says("You were signed out of ArtCraft."));
     assert!(!signed_in(&rig));

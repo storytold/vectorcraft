@@ -12,7 +12,7 @@ fn app() -> VectorcraftApp {
 }
 
 fn place_half_image(app: &mut VectorcraftApp) {
-    let img =image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba(if x < 20 && y < 30 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let img = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba(if x < 20 && y < 30 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
     let mut png = vec![];
     {
         let __dyn: image::DynamicImage = img.into();

@@ -522,7 +522,7 @@ fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
     let unread = Left { unread: true, ..Left::default() };
     runtime.start(ctx, "", News::AtStart(String::new(), unread), move |_| {
         let (id, name) = match host.store.listed() {
-            Ok(Some(listed)) => listed,
+            Ok(Some(listed)) => (listed.id, listed.name),
             Ok(None) => return News::AtStart(String::new(), Left::default()),
             Err(_) => return News::AtStart(String::new(), unread),
         };
