@@ -869,6 +869,16 @@ impl Default for TypeState {
 }
 
 impl TypeState {
+    /// Older files VectorCraft wrote hold no vertical type. In those files, `Tv` marks whether
+    /// Roman characters stand upright.
+    fn set_direction(&mut self, on: bool) {
+        if self.own_file {
+            self.upright_roman = Some(on);
+        } else {
+            self.vertical = on;
+        }
+    }
+
     /// `%AI3_BeginEncoding: _new old` (`line` the comment).
     pub(super) fn encoding_comment(&mut self, line: &str) {
         let Some((_, names)) = line.split_once(':') else { return };
@@ -1423,15 +1433,10 @@ impl Reader<'_> {
             }
             // `Tv`: 0 horizontal writing, 1 vertical. The specification (§15.3.4) gives this meaning to
             // `TV`; the files use the two operators the other way round, and so do the procedures that
-            // version 8 files define for them. Files VectorCraft wrote hold no vertical type: a `Tv`
-            // in one is the mark that Roman characters stand upright.
+            // version 8 files define for them.
             "Tv" => {
                 if let Some(on) = n0.and_then(flag) {
-                    if st.own_file {
-                        st.upright_roman = Some(on);
-                    } else {
-                        st.vertical = on;
-                    }
+                    st.set_direction(on);
                 }
             }
             // `TV`: in vertical writing, 1 rotates Roman characters 90 degrees clockwise and 0 keeps

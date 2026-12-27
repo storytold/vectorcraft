@@ -3,11 +3,12 @@
 //! PDF-compatible `.ai` without Illustrator's undocumented editing data opens in them as one
 //! clipped group per page).
 //!
-//! The format is the one the published specification documents, and only that: Adobe Illustrator
-//! File Format Specification, version 7.0 (23 February 1998), listed by PRONOM at
+//! The writer follows the published Adobe Illustrator File Format Specification, version 7.0
+//! (23 February 1998), listed by PRONOM at
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423 (its specification link:
-//! http://mercator.elte.hu/~saman/hu/okt/AI7FileFormat.pdf). Section numbers below are its. This
-//! writer emits:
+//! http://mercator.elte.hu/~saman/hu/okt/AI7FileFormat.pdf). The specification swaps the meanings
+//! of `TV` and `Tv` compared with the files. The writer uses the operators as the files do.
+//! Section numbers below are from the specification. This writer emits:
 //!
 //! - Header comments (§2.1): `%%BoundingBox` (the one it requires), `%%CreationDate: (date)
 //!   (time)`, custom (spot) colours, `%AI5_FileFormat 3` (version 7.0, Table 2), the artboard as

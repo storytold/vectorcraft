@@ -2963,7 +2963,7 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     let marks = [(s("A"), false, false), (s("12"), true, false), (s("b"), false, true), (s("c"), true, true), (s("34"), true, false)];
     assert_eq!(flags(&read[0].1), marks);
     assert_eq!(flags(&read[1].1), [(s("D"), false, false)]);
-    let before = text.replace("0 TV\n", "1 Tv\n").replace("1 TV\n", "0 Tv\n");
+    let before = text.replacen("1 TV\n", "", 1).replace("0 TV\n", "1 Tv\n").replace("1 TV\n", "0 Tv\n").replace("/TV {pop} bd", "/Tv {pop} bd");
     // The procedure set's name in the header is enough to know such a file by.
     let no_creator = before.replace("%%Creator: VectorCraft ", "%%Creator: other ");
     assert_ne!(no_creator, before);

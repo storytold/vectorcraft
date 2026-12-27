@@ -9403,9 +9403,8 @@ fn legacy_vertical_type_set_character_by_character_opens_vertical() {
     assert_eq!(read, [("。".to_string(), true), ("日".to_string(), false), ("日".to_string(), true)]);
     // `Tp`'s (60, 90) is the document's (60, 10) on the 100 pt tall artboard.
     let first = texts.iter().find(|t| t.vertical && t.plain_text() == "日").unwrap();
-    let bounds = first.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), first).bounds);
-    assert!(bounds.x0 < 60.0 && bounds.x1 > 60.0, "{bounds:?}");
-    assert!((bounds.y0 - 10.0).abs() < 1.0 && bounds.y1 > 15.0, "{bounds:?}");
+    let origin = first.xf * Point::ZERO;
+    assert!(origin.distance(Point::new(60.0, 10.0)) < 0.01, "{origin:?}");
 }
 
 /// A legacy attribute whose operands are missing, are not numbers, or are flags other than 0 and
