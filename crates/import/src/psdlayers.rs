@@ -1477,7 +1477,7 @@ enum Inks {
     /// The layer's ink amounts as a CMYK image, at its place on the canvas.
     Kept(i64, i64, Box<craft_image_codecs::Image>),
     /// A layer read as RGBA instead, with its transparency plane when it was decoded to see whether
-    /// it is opaque. The flag says the pixel or memory limit prevented keeping opaque inks.
+    /// it is opaque. The flag says the memory limit prevented keeping opaque inks.
     Rgb(Option<Vec<u8>>, bool),
 }
 

@@ -122,7 +122,7 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
 /// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
 /// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
-/// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
+/// allocation limit ([`psdread::decode_cmyk`]); other CMYK composites use the RGBA decoder's allocation
 /// limit and convert as those TIFFs do. 8- and 16-bit gray and RGB ones keep the gray or RGB ICC
 /// profile their file embeds, 32-bit RGB ones can carry one made from it, and 32-bit gray ones carry
 /// none ([`psdread::decode_tagged`]).
