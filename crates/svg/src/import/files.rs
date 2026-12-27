@@ -1255,12 +1255,12 @@ fn png_takes_icc(img: &image::DynamicImage, icc: &[u8]) -> bool {
 type Pixels = (image::DynamicImage, Option<Vec<u8>>);
 
 /// The pixels of encoded image `bytes` (`format` when their bytes don't say), as stored, decoded
-/// within [`vectorcraft_doc::MAX_RASTER_ALLOC`], counted as decoded and as RGBA, as Open and Place
+/// within [`vectorcraft_doc::raster_allowance`], counted as decoded and as RGBA, as Open and Place
 /// decode them, with the ICC profile their samples are in when the file carries one the decoder
 /// can read (a TIFF's read by [`vectorcraft_doc::cmyk::tiff_icc_profile`]); `None` when they
 /// can't be.
 fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
-    let max = vectorcraft_doc::MAX_RASTER_ALLOC;
+    let max = vectorcraft_doc::raster_allowance(bytes);
     let kind = craft_image_codecs::detect(bytes).or_else(|| format.extensions_str().iter().find_map(|e| craft_image_codecs::from_extension(e)))?;
     let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, kind)?;
     let pixels = u64::from(w) * u64::from(h);

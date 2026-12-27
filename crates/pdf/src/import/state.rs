@@ -1215,7 +1215,7 @@ pub(super) fn resize_alpha(a: &LumaData, w: u32, h: u32) -> Vec<u8> {
     }
     match image::GrayImage::from_raw(a.width, a.height, a.data.clone()) {
         Some(g) => image::imageops::resize(&g, w, h, image::imageops::FilterType::Triangle).into_raw(),
-        None => vec![255; (w * h) as usize],
+        None => vec![255; w as usize * h as usize],
     }
 }
 

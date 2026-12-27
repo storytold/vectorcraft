@@ -252,6 +252,7 @@ fn main() -> ExitCode {
     }
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();

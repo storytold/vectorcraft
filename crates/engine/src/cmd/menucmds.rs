@@ -1640,13 +1640,14 @@ fn resize_premultiplied(img: &image::RgbaImage, w: u32, h: u32) -> Result<image:
     Ok(res)
 }
 
-/// Whether resampling a `sw` × `sh` image to `w` × `h` fits in [`MAX_RASTER_ALLOC`]: the source and
+/// Whether resampling a `sw` × `sh` image to `w` × `h` fits in the memory one image may take
+/// ([`vectorcraft_doc::max_raster_alloc`]): the source and
 /// its weighted 16-bit copy (12 bytes a pixel), the resampler's float rows between its two passes
 /// (16 bytes a pixel, `sw` × `h`) and the 16-bit and 8-bit results (12 bytes a pixel of `w` × `h`).
 pub(crate) fn check_resample_size(sw: u32, sh: u32, w: u32, h: u32) -> Result<()> {
     let (sw, sh, w, h) = (u64::from(sw), u64::from(sh), u64::from(w), u64::from(h));
     let bytes = (sw * sh).saturating_mul(12).saturating_add((sw * h).saturating_mul(16)).saturating_add((w * h).saturating_mul(12));
-    if bytes > crate::cmd::fileio::MAX_RASTER_ALLOC {
+    if bytes > vectorcraft_doc::max_raster_alloc() {
         return Err(bad("object.cropImage", format!("an image of {sw} × {sh} pixels is too large to resample")));
     }
     Ok(())
@@ -1839,12 +1840,13 @@ fn decode_stored(c: &str, blob: &vectorcraft_doc::ImageBlob) -> Result<vectorcra
     // Print rasters run to gigabytes decoded: the same allowance opening them has.
     // The image's size as RGBA, read from its header, is held to that allowance before anything
     // is decoded (#1717).
+    let allowance = vectorcraft_doc::raster_allowance(&blob.bytes);
     if let Some((w, h)) = vectorcraft_doc::header_size(&blob.bytes)
-        && u64::from(w) * u64::from(h) > fileio::MAX_RASTER_ALLOC / 4
+        && u64::from(w) * u64::from(h) > allowance / 4
     {
-        return Err(bad(c, format!("an image of {w} × {h} pixels is too large to draw")));
+        return Err(bad(c, vectorcraft_doc::too_large_to_draw(w, h, 4, allowance)));
     }
-    match vectorcraft_doc::decode::decode_within(&blob.bytes, fileio::MAX_RASTER_ALLOC) {
+    match vectorcraft_doc::decode::decode_within(&blob.bytes, allowance) {
         Ok(Some(decoded)) => Ok(decoded),
         Ok(None) => Err(bad(c, "the image is too large to draw")),
         Err(e) => Err(bad(c, format!("the image's pixels can't be read: {e}"))),

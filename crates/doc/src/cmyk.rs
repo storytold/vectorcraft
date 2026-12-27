@@ -647,6 +647,11 @@ fn extra_samples(d: &mut ShownDecoder<'_>) -> Vec<u16> {
     d.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples).ok().flatten().unwrap_or_default()
 }
 
+/// Whether TIFF `bytes` names the first sample after its color as alpha. Reads only its header.
+pub(crate) fn tiff_first_extra_is_alpha(bytes: &[u8]) -> bool {
+    tiff_decoder(bytes).is_some_and(|mut d| matches!(extra_samples(&mut d).first(), Some(1 | 2)))
+}
+
 /// The first extra sample named as alpha: its offset after the colorants and whether it is associated.
 fn named_extra_alpha(extras: &[u16]) -> Option<(usize, bool)> {
     extras.iter().enumerate().find(|&(_, &sample)| matches!(sample, 1 | 2)).map(|(i, &sample)| (i, sample == 1))

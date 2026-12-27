@@ -237,7 +237,7 @@ pub(crate) fn decoded_size(bytes: usize) -> String {
 /// predictors before interpretation ([`hostile`], [`crate::streams`]), retaining its stricter
 /// refusal policy alongside the shared backend's bounded decoding and construction.
 pub(crate) fn open(bytes: &[u8], password: Option<&str>) -> Result<Pdf, PdfError> {
-    open_with_options(bytes, password, &open_options())
+    open_with_options(bytes, password, &open_options(bytes.len()))
 }
 
 /// A PDF read and checked once ([`open_pdf`]), for reading several things from one file: the
@@ -410,10 +410,10 @@ pub struct TrimPages {
 }
 
 /// The shared reader's options: files of any size are accepted. Ordinary stream decoding uses the shared reader's immutable per-document limits, and its input
-/// copy is fallible. One image may decode to the bytes and pixels of
-/// [`crate::streams::image_limits`] for this build, past the shared reader's defaults.
-pub(crate) fn open_options() -> craft::pdf::OpenOptions {
-    let (bytes, pixels) = crate::streams::image_limits(crate::streams::LARGE_IMAGES);
+/// copy is fallible. One image of a file of `len` bytes may decode to the bytes and pixels of
+/// [`crate::streams::image_limits_for`], past the shared reader's defaults.
+pub(crate) fn open_options(len: usize) -> craft::pdf::OpenOptions {
+    let (bytes, pixels) = crate::streams::image_limits_for(len);
     let decode_limits = craft::pdf::syntax::DecodeLimits::default().with_max_decoded_image(bytes).with_max_image_pixels(pixels);
     craft::pdf::OpenOptions { max_input_bytes: usize::MAX, decode_limits }
 }
@@ -625,7 +625,7 @@ pub fn illustrator_data_without_pdf_part(bytes: &[u8], password: Option<&str>) -
 /// when the file can't be opened or has no private data, `Err` (for a note, such as "it is larger
 /// than 256 MB") when it has private data that can't be read.
 pub fn read_illustrator_data_without_pdf_part(bytes: &[u8], password: Option<&str>) -> Result<Option<IllustratorData>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options(bytes.len())) else { return Ok(None) };
     let Some(data) = read_private_data(&pdf)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }
@@ -639,7 +639,7 @@ pub fn read_illustrator_data_without_pdf_part_with<T>(
     password: Option<&str>,
     read: impl FnOnce(&mut dyn std::io::Read) -> T,
 ) -> Result<Option<IllustratorData<T>>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options(bytes.len())) else { return Ok(None) };
     let Some(data) = streamed_private_data(&pdf, read)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }
@@ -855,11 +855,11 @@ mod tests {
     fn reads_since_a_mark_leave_out_earlier_reads_at_the_same_address() {
         let bytes = b"not a pdf".to_vec();
         let start = super::read_mark();
-        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options(bytes.len()));
         let mark = super::read_mark();
         assert_eq!(super::reads_of_since(&bytes, start), 1, "the read from the start");
         assert_eq!(super::reads_of_since(&bytes, mark), 0, "the read before the mark");
-        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options(bytes.len()));
         assert_eq!(super::reads_of_since(&bytes, mark), 1, "the read after the mark");
     }
 }
