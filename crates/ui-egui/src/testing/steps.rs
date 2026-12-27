@@ -1,5 +1,5 @@
-//! The interface's private steps, for its tests in `vectorcraft-ui-egui-tests`. Each item here has the path and the name of
-//! the private item it stands for, and only calls it. The tests in this crate use the items themselves.
+//! The interface's private steps, for its tests in the `vectorcraft-ui-egui-tests` crates. Each item here has the path and the
+//! name of the private item it stands for, and only calls it. The tests in this crate use the items themselves.
 
 use craft::color_ui::ui::SwatchesState;
 use craft::menu::MenuBar;
@@ -716,12 +716,6 @@ pub mod shortcuts {
         pub fn release(app: &mut crate::VectorcraftApp, ctx: &egui::Context, fired: &craft::ui::runtime::commands::Fired) {
             crate::shortcuts::held_tool::release(app, ctx, fired);
         }
-    }
-}
-
-pub mod sysclip {
-    pub fn engine_flavour(f: craft::platform::clipboard::Flavor) -> Option<vectorcraft_engine::cmd::clipboard::Flavour> {
-        crate::sysclip::engine_flavour(f)
     }
 }
 

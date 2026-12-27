@@ -95,9 +95,12 @@ impl Split {
     }
 }
 
-/// The interface's tests, on two shards. They pin no test: a pull request that changes only one of the
-/// two crates leaves the other out of the archive, and a part fails when a test it pins is not there.
-pub static UI_EGUI: Split = Split { crates: &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests"], pinned: &[&[], &[]] };
+/// The interface's tests, on two shards. They pin no test: a pull request that changes only some of the
+/// crates leaves the others out of the archive, and a part fails when a test it pins is not there.
+pub static UI_EGUI: Split = Split {
+    crates: &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"],
+    pinned: &[&[], &[]],
+};
 
 /// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
 /// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
