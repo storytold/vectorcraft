@@ -73,11 +73,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 
 /// Whether the `cfg` predicate `pred` holds only in builds with `test` or a feature for tests.
 fn for_tests(pred: &str) -> bool {
-    let test = |atom: &str| {
-        let feature = atom.strip_prefix("feature=\"").and_then(|name| name.strip_suffix('"'));
-        atom == "test" || feature.is_some_and(|name| name.split(['-', '_']).any(|word| matches!(word, "test" | "testing")))
-    };
-    cfg_expr_value(pred, &|atom| test(atom).then_some(false)) == Some(false)
+    cfg_expr_value(pred, &|atom| is_test_atom(atom).then_some(false)) == Some(false)
+}
+
+/// Whether `atom` of a `cfg` predicate is `test` or a feature for tests, whose name can be any string literal.
+fn is_test_atom(atom: &str) -> bool {
+    let (key, value) = cfg_key_value(atom);
+    atom == "test" || (key == "feature" && value.split(['-', '_']).any(|word| matches!(word, "test" | "testing")))
 }
 
 /// A name that a `use` brings in.
@@ -87,6 +89,8 @@ struct Import {
     /// `*` for every name of the path.
     name: String,
     path: Vec<String>,
+    /// Whether the path starts with `::`, so that its first name is always a crate.
+    absolute: bool,
     /// The `use` statement.
     span: Span,
     /// See [`builds_at`].
@@ -102,13 +106,17 @@ fn builds_at(cfgs: &[CfgSpan], at: usize) -> Vec<bool> {
     targets.map(|target| !preds.iter().any(|(pred, ..)| cfg_in_build(pred, target) == Some(false))).collect()
 }
 
-/// The shared evaluator assumes 64-bit targets. The web build uses 32-bit pointers.
+/// The value of `pred` in a build for `target` that ships, which has no feature for tests. The shared
+/// evaluator assumes 64-bit targets, and the web build uses 32-bit pointers.
 fn cfg_in_build(pred: &str, target: &Target) -> Option<bool> {
-    if target.arch != "wasm32" {
-        return cfg_value_in_build(pred, target, false);
-    }
     cfg_expr_value(pred, &|atom| {
-        if atom.starts_with("target_pointer_width=") { Some(cfg_key_value(atom).1 == "32") } else { cfg_value_in_build(atom, target, false) }
+        if is_test_atom(atom) {
+            Some(false)
+        } else if target.arch == "wasm32" && atom.starts_with("target_pointer_width=") {
+            Some(cfg_key_value(atom).1 == "32")
+        } else {
+            cfg_value_in_build(atom, target, false)
+        }
     })
 }
 
@@ -123,13 +131,13 @@ fn imports(m: &[u8], cfgs: &[CfgSpan]) -> Vec<Import> {
         let (block, builds) = (around(m, at), builds_at(cfgs, at));
         for leaf in use_leaves(&norm_words(&m[from..end])) {
             let (source, alias) = leaf.split_once(" as ").map_or((leaf.as_str(), None), |(source, alias)| (source, Some(alias)));
-            let source = source.strip_prefix("::").unwrap_or(source);
+            let (source, absolute) = source.strip_prefix("::").map_or((source, false), |path| (path, true));
             let mut path: Vec<String> = source.strip_suffix("::self").unwrap_or(source).split("::").map(str::to_owned).collect();
             let name = alias.map(str::to_owned).or_else(|| path.last().cloned()).unwrap_or_default();
             if name == "*" {
                 path.pop();
             }
-            out.push(Import { block, name, path, span: (at, end), builds: builds.clone() });
+            out.push(Import { block, name, path, absolute, span: (at, end), builds: builds.clone() });
         }
     }
     out
@@ -229,8 +237,12 @@ impl Names<'_> {
             if named.peek().is_some() {
                 return named.any(|i| {
                     let full = [&i.path, rest].concat();
-                    // The path in `use std;` starts at the crate.
-                    if i.path.first() == Some(first) { full.join("::") == target } else { self.leads(&full, block, target, build, steps, false) }
+                    // The path in `use std;` starts at the crate, and so does the one in `use ::std::thread;`.
+                    if i.absolute || i.path.first() == Some(first) {
+                        full.join("::") == target
+                    } else {
+                        self.leads(&full, block, target, build, steps, false)
+                    }
                 });
             }
             if let Some(at) = self.declaration(first, block, build) {
@@ -241,6 +253,9 @@ impl Names<'_> {
             }
             let mut every = self.imports.iter().filter(here).filter(|i| i.name == "*");
             let gives = |i: &Import| {
+                if i.absolute {
+                    return module == Some(i.path.join("::").as_str());
+                }
                 // `use workers::*;` of a module in this file gives what that module imports.
                 if i.path.first().is_some_and(|first| self.declaration(first, block, build).is_some()) {
                     return self.leads(&[&i.path, path].concat(), block, target, build, steps, false);
@@ -418,6 +433,15 @@ mod tests {
             // Every name of a module that has another name here.
             ("use std::thread as workers;\nuse workers::*;\nfn f() {\n    spawn(read);\n}\n", vec![4]),
             ("mod workers {\n    pub use std::thread::spawn;\n}\nuse workers::*;\nfn f() {\n    spawn(read);\n}\n", vec![6]),
+            // `::std` is the crate, also beside a module with the name `std`.
+            ("mod std {}\nuse ::std::thread::spawn;\nfn f() {\n    spawn(read);\n}\n", vec![4]),
+            ("mod std {}\nuse ::std::thread as workers;\nfn f() {\n    workers::spawn(read);\n}\n", vec![4]),
+            ("mod std {}\nuse ::std::thread::*;\nfn f() {\n    spawn(read);\n}\n", vec![4]),
+            // The import in the function is one for tests and for Windows.
+            (
+                "use std::thread::spawn;\nfn f() {\n    #[cfg(any(feature = \"test-access\", windows))]\n    use pool::spawn;\n    #[cfg(not(windows))]\n    spawn(read);\n}\n",
+                vec![6],
+            ),
             // Outside a function.
             (
                 "static DONE: LazyLock<()> = LazyLock::new(|| {\n    std::thread::scope(|s| {\n        let same = s;\n        same.spawn(read);\n    });\n});\n",
@@ -496,6 +520,9 @@ mod tests {
             "use std::thread as workers;\nmod a {\n    mod workers {\n        pub fn spawn(work: fn()) {}\n    }\n    fn f() {\n        workers::spawn(read);\n    }\n}\n",
             // A module does not see the imports of the one around it.
             "use std::thread::spawn;\nmod a {\n    use pool::*;\n    fn f() {\n        spawn(read);\n    }\n}\n",
+            // A crate with the name of a module of the file.
+            "mod workers {\n    pub use std::thread::spawn;\n}\nuse ::workers::spawn;\nfn f() {\n    spawn(read);\n}\n",
+            "mod workers {\n    pub use std::thread::spawn;\n}\nuse ::workers::*;\nfn f() {\n    spawn(read);\n}\n",
             // The import of another system.
             "#[cfg(unix)]\nuse pool::spawn;\n#[cfg(windows)]\nuse std::thread::spawn;\n#[cfg(unix)]\nfn f() {\n    spawn(read);\n}\n",
             // The scope of another library outside a function.
@@ -521,6 +548,10 @@ mod tests {
             ("test", 0),
             ("any(test, feature = \"test-access\")", 0),
             ("all(feature = \"testing\", any(test, unix))", 0),
+            ("feature = r\"test-access\"", 0),
+            ("feature = r#\"testing\"#", 0),
+            ("feature = \"\\x74est-access\"", 0),
+            ("feature = r\"latest\"", 1),
             ("any(test, windows)", 1),
             ("not(test)", 1),
             ("not(feature = \"testing\")", 1),

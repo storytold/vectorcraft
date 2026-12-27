@@ -869,7 +869,8 @@ fn route_gate_changed(
 /// module, an allow comment left it out, or an import gave the name of the start to other code. The file
 /// at `base` is read under `base_ctx`. A hit is known by its line, which the diff follows to the base, so
 /// a module that gets another name keeps its hits, and equal code elsewhere in the file does not stand in
-/// for one.
+/// for one. A thread start is also known by its note, which names the function, and each one at the base
+/// stands for one now, since a line can start several threads.
 fn newly_shipped(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let ships = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::ThreadSpawn);
     if !hits.iter().any(ships) {
@@ -877,10 +878,25 @@ fn newly_shipped(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &C
     }
     // With the blank lines at its start, which the lines of the diff count.
     let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
-    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| ships(h)).map(|h| (h.rule, h.line)).collect();
+    let key = |h: &Hit, line: usize| (h.rule, line, if h.rule == Rule::ThreadSpawn { h.note.clone() } else { String::new() });
+    let mut known: HashMap<_, usize> = HashMap::new();
+    for h in lint_file(path, &base_src, base_ctx).iter().filter(|h| ships(h)) {
+        *known.entry(key(h, h.line)).or_default() += 1;
+    }
     let diff = line_diff(root, base, &format!(":(literal){path}"))?;
-    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
+    let mut is_known = |h: &Hit| {
+        let Some(line) = base_line(&diff, h.line) else { return false };
+        let Some(left) = known.get_mut(&key(h, line)).filter(|left| **left > 0) else { return false };
+        *left -= usize::from(h.rule == Rule::ThreadSpawn);
+        true
+    };
     Ok(hits.iter().filter(|h| ships(h) && !is_known(h)).cloned().collect())
+}
+
+/// Takes one hit that equals `hit` out of `hits`; `false` when there is none. Two thread starts on one
+/// line can be equal hits, of which one is new.
+fn take_equal(hits: &mut Vec<Hit>, hit: &Hit) -> bool {
+    hits.iter().position(|h| h == hit).map(|at| hits.swap_remove(at)).is_some()
 }
 
 /// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
@@ -1004,9 +1020,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let shipped = newly_shipped(root, &base, &path, &untouched, &base_ctx)?;
+        let mut shipped = newly_shipped(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || shipped.contains(&hit) {
+            let off = hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit);
+            if touches(&hit, lines) || off || take_equal(&mut shipped, &hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -22171,6 +22188,25 @@ mod tests {
             assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(4, Rule::ThreadSpawn)]);
             let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx()).unwrap();
             assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+        // Line 5 starts two threads.
+        let two = "use std::thread::spawn as launch;\nuse std::thread::Scope;\n\nfn f(s: &Scope<'_, '_>) {\n    std::thread::spawn(read); launch(read);\n}\n";
+        let mixed = two.replace("launch(read)", "s.spawn(read)").replace("std::thread::spawn(read)", "launch(read)");
+        let other_spawn = |text: &str| text.replace("use std::thread::spawn", "use pool::spawn");
+        for (src, base, count, case) in [
+            (two.to_owned(), two.to_owned(), 0, "both starts were there"),
+            (two.to_owned(), other_spawn(two), 1, "one import named other code"),
+            (two.to_owned(), two.replace("\n\n", "\n#[cfg(test)]\n"), 2, "only test builds had them"),
+            (other_spawn(&mixed), mixed.replace("use std::thread::Scope", "use pool::Scope"), 1, "the line had only the other start"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), &src).unwrap();
+            let hits = lint_file(path, &src, &ctx());
+            let mut shipped = newly_shipped(&repo, &tree, path, &hits, &ctx()).unwrap();
+            assert_eq!(shipped.len(), count, "{case}");
+            assert_eq!(hits.iter().filter(|h| take_equal(&mut shipped, h)).count(), count, "{case}: counted once each");
         }
     }
 
