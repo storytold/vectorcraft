@@ -24493,7 +24493,7 @@ becomes a clipping group whose clipping path keeps the container's fill and outl
 included) become paths, and rectangles and ellipses become live shapes; a rectangle keeps each corner's radius. Uniform
 fills and outlines keep their colors, widths, caps, joins and dashes (an outline of width 0 becomes a 0.25 pt stroke),
 an outline behind the fill becomes a stroke below the fill, and an object without a fill or outline of its own
-takes its style's. A library color that the drawing stores with its
+takes its style's. Linear and radial fountain fills of version 13 and later on shapes become editable gradient fills with their stop colors, opacity and midpoint, and a linear fill keeps the endpoints of its first and last colors. Linear graded transparency of versions 13 to 15 on shapes becomes an editable linear opacity mask; a clipping container's own graded transparency is not applied to its fill or its outline, and the warnings say so. From version 9 a bitmap's outline crop becomes a clipped group with an editable clip path. A library color that the drawing stores with its
 name and values (version 13 and later, in a fill or an outline) becomes a spot swatch with its tint, and one stored
 only by its number opens as a black spot color. A two-color pattern, bitmap or texture fill (version 6 and later) opens
 as a pattern swatch whose first tile starts at the bottom left corner of the object's box. A small two-color picture
@@ -24509,10 +24509,23 @@ merge and only some of them are hidden or locked, their art is hidden or locked 
 on a hidden layer named Hidden guides, and the other guides go on the top shown layer. A uniform
 transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
-the nonzero rule; both are VectorCraft's own readings. Text, bitmaps, blends, contours, brush strokes, other objects the
-reader doesn't read yet, fountain, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
+the nonzero rule; both are VectorCraft's own readings.
+
+Artistic text (version 7 and later) opens as point type and paragraph text as area type in its frame, with each
+paragraph's alignment and each run's font, size, weight, slant, fill and outline. The line spacing of version 16 and
+later becomes the leading: 100% is the ascent plus the descent of the run's font, or 1.2 times the size when that font is not
+available. Leading is set when the drawing opens, with the fonts loaded from beside it, and stays the same when fonts are loaded later with `text.useDocumentFonts`. Artistic text set along a path opens as
+type on a copy of the path, and the path's own object stays as it is. The start bracket goes where the drawing puts
+the text, the baseline shift and the Spacing of Type on a Path Options take the text's distance from the path, and text
+round a closed path is centered on its place there. The place is approximate, with a warning, if a sharp inside bend
+cuts the line along the baseline short or the offset lands on an outside corner. Characters past the end of an open
+path are overset. Text that has
+several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
+text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
+
+Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
 without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
-changes with their object open as plain tiles, and lenses, other transparency and merge modes without a VectorCraft
+changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
 damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
 encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
