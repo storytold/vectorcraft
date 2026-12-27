@@ -1747,6 +1747,26 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
+/// outside the outline take some of the color and those just inside lose some.
+#[test]
+fn a_blur_of_one_point_shows_at_actual_size() {
+    let r = Rect::new(30.0, 30.0, 60.0, 60.0);
+    let shadow = |blur: f64| json!({"x": 20, "y": 0, "blur": blur, "opacity": 100, "mode": "normal", "color": "#000000"});
+    for (hard, soft, edge) in [
+        (vec![], vec![("blur.gaussian", json!({"radius": 1}))], 60),
+        (vec![("stylize.dropShadow", shadow(0.0))], vec![("stylize.dropShadow", shadow(1.0))], 80),
+    ] {
+        let what = soft[0].0;
+        let (hard, soft) = (render(&doc_with(r, Color::BLACK, hard)), render(&doc_with(r, Color::BLACK, soft)));
+        let beside = |img: &Rendered| (lum(img.pixel(edge - 1, 45)), lum(img.pixel(edge, 45)));
+        let (black, white) = beside(&hard);
+        assert!(black < 30 && white == WHITE, "{what}: a hard edge, {black} beside {white}");
+        let (inside, outside) = beside(&soft);
+        assert!(inside > black + 30 && outside < white - 30 && inside < outside, "{what}: {inside} inside and {outside} outside");
+    }
+}
+
 /// Feather fades the object out to nothing at its outline, with no hard edge left there, and in to
 /// the full object a radius inside it, darkening all the way in (#9761).
 #[test]
@@ -9520,6 +9540,40 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     assert!((window(&edges, 3.0).x1 - view.x1 - far).abs() < 1e-9, "{:?}", window(&edges, 3.0));
 }
 
+#[test]
+fn the_window_before_a_narrow_step_reaches_the_adjacent_pixel() {
+    let view = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let whole = view.inflate(100.0, 100.0);
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
+    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, 1.0, px);
+    for (id, params) in [
+        ("blur.gaussian", json!({"radius": 0.5})),
+        ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0.5})),
+        ("sharpen.unsharpMask", json!({"radius": 0.1})),
+        // Mosaic Tiles blurs nothing, but lights each pixel by the ones above and below it.
+        ("texture.mosaicTiles", json!({})),
+    ] {
+        let after = fx(id, params);
+        for px in [1.0, 4.0] {
+            let needed = view.inflate(px, px);
+            let drawn = window(&after, px);
+            assert_eq!(drawn.intersect(needed), needed, "{id} with {px} pt pixels: {drawn:?}");
+        }
+    }
+    let wide = fx("blur.gaussian", json!({"radius": 10.0}));
+    assert_eq!(window(&wide, 1.0), window(&wide, 4.0));
+    // Diffuse Glow blurs tones that the coverage around each pixel decides: past its 30 pt reach, the
+    // adjacent pixel, and the pixels around that one.
+    let glow = fx("distort.diffuseGlow", json!({"glowAmount": 10}));
+    let around = glow[0].pixels_around();
+    assert!(around > 0.0);
+    let past = window(&glow, 40.0).x1 - view.x1;
+    assert!((past - 40.0 * (1.0 + around)).abs() < 1e-9, "{past} pt around the view, for {around} pixels 40 pt wide");
+    // Craquelure softens tones that it has softened, and reads its surface a pixel farther.
+    let past = window(&fx("texture.craquelure", json!({"crackSpacing": 5})), 12.0).x1 - view.x1;
+    assert!(past >= 3.0 * 12.0 - 1e-9, "{past} pt around the view, for pixels 12 pt wide");
+}
+
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
 /// of part of an object too large to draw whole is drawn from more of it than the strokes are long.
 /// The step in tone lies 6 pixels right of the last one in view.
@@ -9601,6 +9655,172 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
     }
     let many = vectorcraft_effects::raster_effects(&vec![crosshatch; 110]);
     assert_eq!(view_margin(&many, 1.0, 8.0, (w, h), crop_budget(false)), None, "their pixels alone take up the budget");
+}
+
+#[test]
+fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_step() {
+    use super::pixels::crop_budget;
+    use super::raster::{split_window, view_margin, widest_pixel};
+
+    let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.5, linear: false };
+    let budget = crop_budget(true);
+    let side = 4.0 * budget.sqrt();
+    // The width of the pixels of a raster `margin` around the view.
+    let drawn = |side: f64, margin: f64, budget: f64| widest_pixel((side + 2.0 * margin, side + 2.0 * margin), 0.0, budget).unwrap();
+    let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
+    let wide = drawn(side, margin, budget);
+    assert!(wide > 4.0 && margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+    assert!((widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
+    // The content kept before a split holds that pixel too.
+    let (view, whole) = (Rect::new(0.0, 0.0, side, side), Rect::new(-1e6, -1e6, 1e6, 1e6));
+    let past = split_window(view, whole, std::slice::from_ref(&blur), 1.0, 1.0, (side, side), budget).x1 - view.x1;
+    assert!(past >= wide - 1e-6, "{past} px kept around the view for a pixel {wide} px wide");
+
+    // Craquelure blurs what it has blurred, and reads its surface a pixel farther.
+    let cracks = Effect { id: "texture.craquelure".into(), params: json!({"crackSpacing": 2}), visible: true };
+    let (margin, _) = view_margin(&vectorcraft_effects::raster_effects(&[cracks]), 1.0, 1.0, (side, side), budget).unwrap();
+    let wide = drawn(side, margin, budget);
+    assert!(wide > 4.0 && margin >= 3.0 * wide, "{margin} px around the view for pixels {wide} px wide");
+
+    // Mosaic Tiles lights each pixel by the ones above and below it, without a blur.
+    let tiles = Effect { id: "texture.mosaicTiles".into(), params: json!({}), visible: true };
+    let tiles = vectorcraft_effects::raster_effects(&vec![tiles; 3]);
+    let (margin, _) = view_margin(&tiles[..1], 1.0, 1.0, (2.0 * side, 2.0 * side), budget).unwrap();
+    let wide = drawn(2.0 * side, margin, budget);
+    assert!(wide > 8.0 && margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+
+    // The pixels that Crosshatch looks across make the raster's wider than the reach of the blur.
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let mut chain = vectorcraft_effects::raster_effects(&vec![crosshatch; 7]);
+    let (hatching, _) = view_margin(&chain, 1.0, 1.0, (4000.0, 4000.0), 500_000.0).unwrap();
+    chain.push(vectorcraft_effects::RasterFx::GaussianBlur { radius: 3.0, linear: false });
+    let (margin, widest) = view_margin(&chain, 1.0, 1.0, (4000.0, 4000.0), 500_000.0).unwrap();
+    let wide = drawn(4000.0, margin, 500_000.0);
+    assert!(wide > 4.5 && (widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
+    assert!(margin - hatching >= wide - 1e-6, "{margin} px with the blur and {hatching} px without, for a pixel {wide} px wide");
+
+    let side = budget.sqrt() / 2.0;
+    // At full size too, a whole pixel for each step narrower than one, past the two spare ones.
+    let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
+    assert_eq!((margin, widest), (3.0, 1.0));
+    let (margin, widest) = view_margin(&tiles, 1.0, 12.0, (side, side), budget).unwrap();
+    assert!((margin - 5.0).abs() < 1e-9 && widest == 1.0, "{margin} px around the view for three effects");
+    // Steps wider than a pixel add nothing.
+    let wide_blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 10.0, linear: false };
+    assert_eq!(view_margin([&wide_blur], 1.0, 1.0, (side, side), budget), Some((17.0, 1.0)));
+    // Shadows and glows blur what lies around the view too. An Outer Glow first grows its silhouette by
+    // a quarter of a grid pixel.
+    for (id, margin) in [("stylize.dropShadow", 17.0), ("stylize.innerGlow", 17.0), ("stylize.outerGlow", 17.25)] {
+        let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"blur": 10}), visible: true }]);
+        assert_eq!(view_margin(&fx, 1.0, 1.0, (side, side), budget), Some((margin, 1.0)), "{id}");
+    }
+
+    // At one raster pixel to the device pixel, each blur in a row reads one pixel farther too.
+    let faint = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.1, linear: false };
+    let (margin, widest) = view_margin(&vec![faint; 10], 1.0, 1.0, (100.0, 100.0), 500_000.0).unwrap();
+    assert!((margin - 12.0).abs() < 1e-6 && widest == 1.0, "{margin} px around the view for ten blurs, in pixels {widest} px wide");
+    let cracks = Effect { id: "texture.craquelure".into(), params: json!({"crackSpacing": 2}), visible: true };
+    let chain = vectorcraft_effects::raster_effects(&vec![cracks; 2]);
+    let steps: usize = chain.iter().map(|fx| fx.neighbor_steps(12.0).len()).sum();
+    let (margin, _) = view_margin(&chain, 1.0, 12.0, (100.0, 100.0), 500_000.0).unwrap();
+    assert!(steps >= 4 && margin >= 2.0 + steps as f64 - 1e-6, "{margin} px around the view for {steps} steps");
+
+    // A blur that reaches past the pixel beside it keeps its own reach.
+    let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 2.0, linear: false };
+    assert_eq!(view_margin([&blur], 1.0, 1.0, (100.0, 100.0), 500_000.0), Some((5.0, 1.0)));
+}
+
+/// A Rasterize image over the limits is drawn only as far around the view as the effects after it
+/// need. Shadows and glows of it look the same in a view of part of the object as in the whole: also
+/// where the edge that casts them lies outside the view, and without an edge at the view's own border.
+#[test]
+fn shadows_and_glows_of_a_cropped_rasterize_image_match_the_whole_object() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::RASTERIZE_BUDGET;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    // The left third of the image is transparent.
+    let rgba: Vec<u8> = (0..120 * 120).flat_map(|i| if i % 120 < 40 { [0, 0, 0, 0] } else { [0, 0, 0, 255] }).collect();
+    let png = crate::encode::png::encode(&rgba, 120, 120, &Default::default()).unwrap();
+    let opts = RenderOptions { background: Some([128, 128, 128, 255]), ..Default::default() };
+    for (id, params, at) in [
+        // The view starts 4 px inside the visible pixels, or ends 4 px before them.
+        ("stylize.innerGlow", json!({"color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 64),
+        ("stylize.outerGlow", json!({"color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 26),
+        ("stylize.dropShadow", json!({"x": -20, "y": 0, "color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 10),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("part".into(), ImageBlob::new("image/png", png.clone()));
+        let im = ImageObject {
+            key: "part".into(),
+            width: 120,
+            height: 120,
+            xf: Affine::translate((20.0, 20.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let rasterize = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        n.appearance.effects = [("rasterize", rasterize), (id, params)].map(|(id, params)| Effect { id: id.into(), params, visible: true }).to_vec();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        for threads in [0, 3] {
+            let draw = |w: u32, h: u32, view: Affine| {
+                let mut r = Renderer::new();
+                r.threads = threads;
+                let img = r.render(&d, w as _, h as _, view, &opts);
+                (img, r.stats.view_sized)
+            };
+            let (whole, _) = draw(200, 200, Affine::IDENTITY);
+            let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+            let (part, view_sized) = draw(30, 30, Affine::translate((-f64::from(at), -70.0)));
+            RASTERIZE_BUDGET.set(budgets.0);
+            PIXEL_CONTENT_BUDGET.set(budgets.1);
+            assert!(view_sized > 0, "{id}, threads {threads}: the view draws part of the object");
+            let shown: Vec<_> = (0..30).map(|x| lum(whole.pixel(x + at, 85))).collect();
+            assert!(shown.iter().max().unwrap() - shown.iter().min().unwrap() > 20, "{id}, threads {threads}: it shows in the view: {shown:?}");
+            for (x, y) in (0..30).flat_map(|x| (0..30).map(move |y| (x, y))) {
+                let (a, b) = (lum(part.pixel(x, y)), lum(whole.pixel(x + at, y + 70)));
+                assert!(a.abs_diff(b) <= 6, "{id}, threads {threads}, at {x}, {y}: {a} in the view and {b} in the whole object");
+            }
+        }
+    }
+}
+
+/// The outline of a path casts its Inner Glow, and a shadow or glow at zero opacity does not show. A
+/// wide one takes no room around the view from a Rasterize image over the limits, which stays sharp
+/// where the view alone fits the budget.
+#[test]
+fn a_wide_glow_that_shows_no_pixels_keeps_a_cropped_rasterize_image_sharp() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, shows_pixels};
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (id, opacity) in [("stylize.innerGlow", 5), ("stylize.dropShadow", 0), ("stylize.outerGlow", 0)] {
+        let rasterize = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        let glow = json!({"x": 0, "y": 0, "color": "#ffffff", "mode": "normal", "opacity": opacity, "blur": 60});
+        let d = doc_with(Rect::new(20.0, 20.0, 140.0, 140.0), Color::BLACK, vec![("rasterize", rasterize), (id, glow)]);
+        let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+        let mut r = Renderer::new();
+        // The right edge of the path lies in the middle of the view.
+        let part = r.render(&d, 30, 30, Affine::translate((-125.0, -70.0)), &opts);
+        RASTERIZE_BUDGET.set(budgets.0);
+        PIXEL_CONTENT_BUDGET.set(budgets.1);
+        assert!(r.stats.view_sized > 0, "{id}: the view draws part of the object");
+        let (inside, outside) = (lum(part.pixel(14, 15)), lum(part.pixel(15, 15)));
+        assert!(inside < 60 && outside == WHITE, "{id}: {inside} inside the edge and {outside} outside");
+    }
+    // The pixels of an image cast its Inner Glow, when that shows.
+    for (id, opacity, pixels, outline) in [
+        ("stylize.innerGlow", 5, true, false),
+        ("stylize.innerGlow", 0, false, false),
+        ("stylize.dropShadow", 5, true, true),
+        ("stylize.dropShadow", 0, false, false),
+        ("stylize.outerGlow", 5, true, true),
+        ("stylize.outerGlow", 0, false, false),
+    ] {
+        let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"opacity": opacity}), visible: true }]);
+        assert_eq!(fx.len(), 1, "{id}");
+        assert_eq!((shows_pixels(&fx[0], false), shows_pixels(&fx[0], true)), (pixels, outline), "{id} at {opacity}%");
+    }
 }
 
 /// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the

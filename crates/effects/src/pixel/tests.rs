@@ -533,8 +533,9 @@ fn outsets_follow_the_object() {
     let zoom = |center: f64| fx("blur.radial", json!({"method": "zoom", "amount": 100, "centerX": center, "centerY": center})).outset(b);
     assert!((zoom(1.0) - 2.0 * zoom(0.5)).abs() < 1e-9, "a zoom about a corner reaches twice as far");
     assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 4.0);
-    assert_eq!(fx("blur.smart", json!({"radius": 4})).reach(1.0), Some(4.0));
-    // The edge modes also read the copy blurred over a wide radius's samples.
+    // Every mode also reads the copy blurred over a wide radius's samples, and takes colors from it.
+    let low = fx("blur.smart", json!({"radius": 4, "quality": "low"}));
+    assert_eq!((low.reach(1.0), low.carries(b)), (Some(5.0), 5.0));
     assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(1.0), Some(5.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
     assert_eq!(spin.reach(1.0), None);
@@ -1027,7 +1028,7 @@ fn lengths_are_document_units() {
 fn gaussian_alternating_buffers_match_copy_after_each_pass() {
     let pixels: Vec<Px16> = (0..20u16).map(|i| [i * 103, i * 307, i * 503, i * 1000]).collect();
     for w in [1, 3, 4, 7, 20, 21] {
-        for sigma in [0.2, 0.8, 2.5, f64::NAN] {
+        for sigma in [0.9, 2.5] {
             let mut expected = pixels.clone();
             let mut tmp = vec![[0u16; 4]; expected.len()];
             for r in gauss_boxes(sigma) {
@@ -1057,6 +1058,217 @@ fn gaussian_and_plane_blurs_keep_their_mass() {
     let mut plane: Vec<f32> = (0..w * h).map(|i| if i == 15 * w + 15 { 100.0 } else { 0.0 }).collect();
     blur_plane(&mut plane, w, h, 2.0);
     assert!((plane.iter().sum::<f32>() - 100.0).abs() < 0.5 && plane[15 * w + 13] > 0.0 && plane[13 * w + 15] > 0.0);
+}
+
+/// The variance along rows and along columns of what a dot in the middle of a `side` × `side` plane
+/// became, and the sum of its values.
+fn spread_of(plane: &[f32], side: usize) -> (f64, f64, f64) {
+    let (mut across, mut down, mut sum) = (0.0, 0.0, 0.0);
+    for (i, v) in plane.iter().enumerate() {
+        let (x, y) = ((i % side) as f64 - (side / 2) as f64, (i / side) as f64 - (side / 2) as f64);
+        across += x * x * f64::from(*v);
+        down += y * y * f64::from(*v);
+        sum += f64::from(*v);
+    }
+    (across / sum, down / sum, sum)
+}
+
+/// A dot blurred by less than a box of three pixels spreads by the blur's own width, in planes that
+/// end in zeros and in ones whose end values go on, and in the pixels of a raster.
+#[test]
+fn a_blur_narrower_than_a_pixel_spreads_by_its_width() {
+    const SIDE: usize = 9;
+    let middle = SIDE * SIDE / 2;
+    let mut dot = vec![0.0f32; SIDE * SIDE];
+    dot[middle] = 1000.0;
+    for sigma in [0.1, 0.35, 0.5, 0.7, 0.8] {
+        let mut plane = dot.clone();
+        blur_plane(&mut plane, SIDE, SIDE, sigma);
+        let mut wide = vec![[0u16; 4]; SIDE * SIDE];
+        wide[middle] = [0, 20_000, 40_000, 60_000];
+        gaussian(&mut wide, SIDE, sigma);
+        let raster: Vec<f32> = wide.iter().map(|p| f32::from(p[3])).collect();
+        for (what, values, total) in
+            [("plane", plane, 1000.0), ("held plane", drawn::softened(&dot, SIDE, SIDE, sigma), 1000.0), ("raster", raster, 60_000.0)]
+        {
+            let (across, down, sum) = spread_of(&values, SIDE);
+            assert!((across - sigma * sigma).abs() < 1e-3 && (down - sigma * sigma).abs() < 1e-3, "{what}, sigma {sigma}: {across} and {down}");
+            assert!((sum / total - 1.0).abs() < 1e-3, "{what}, sigma {sigma}: {sum} of {total}");
+        }
+    }
+}
+
+/// The narrowest blur changes a raster by a level at most, so that a blur sets in without a jump.
+#[test]
+fn the_narrowest_blur_changes_a_raster_by_a_level_at_most() {
+    assert!(matches!(Gauss::of(1.0 / 128.0), Some(Gauss::Near(side)) if side > 0.0), "a blur of 1/128 of a pixel is drawn");
+    assert_eq!(Gauss::of(1.0 / 128.0 - 1e-6), None, "a narrower one is not");
+    let src = image(12, 6, |x, y| grey(if x < 6 || (x, y) == (9, 3) { 0 } else { 255 }));
+    for blur in [gaussian_rgba, gaussian_rgba_linear] {
+        let (mut narrower, mut least) = (src.clone(), src.clone());
+        blur(&mut narrower, 12, 6, Gauss::NARROWEST - 1e-6);
+        blur(&mut least, 12, 6, Gauss::NARROWEST);
+        assert_eq!(narrower, src);
+        assert_eq!(least.len(), src.len());
+        assert!(least.iter().zip(&src).all(|(a, b)| a.abs_diff(*b) <= 1), "{least:?}");
+    }
+}
+
+/// The narrow pass and the box passes meet: the blur does not jump where one takes over.
+#[test]
+fn a_blur_does_not_jump_where_the_box_passes_begin() {
+    let step: Vec<f32> = (0..81).map(|i| if i % 9 < 4 { 0.0 } else { 255.0 }).collect();
+    let limit = (2.0f64 / 3.0).sqrt();
+    let (below, above) = (limit - 1e-4, limit + 1e-4);
+    assert!(matches!((Gauss::of(below), Gauss::of(above)), (Some(Gauss::Near(_)), Some(Gauss::Boxes(_)))));
+    let blurred = |sigma: f64| {
+        let mut plane = step.clone();
+        blur_plane(&mut plane, 9, 9, sigma);
+        plane
+    };
+    for (a, b) in blurred(below).iter().zip(&blurred(above)) {
+        assert!((a - b).abs() < 0.5, "{a} and {b}");
+    }
+}
+
+/// Flat art keeps its value under a narrow blur whose end values go on, and fades at the edges of a
+/// raster, past which there is nothing. Rows of one pixel, and values past the last whole row, are
+/// blurred without reading outside the raster.
+#[test]
+fn a_narrow_blur_handles_the_edges_of_its_raster() {
+    let flat = vec![77.0f32; 12];
+    assert_eq!(drawn::softened(&flat, 4, 3, 0.5), flat);
+    let mut faded = flat.clone();
+    blur_plane(&mut faded, 4, 3, 0.5);
+    assert_eq!(faded[5], 77.0, "the inside keeps its value");
+    assert!(faded[0] < faded[1] && faded[1] < faded[5], "the corner loses more than the side: {faded:?}");
+    let mut column = vec![[60_000u16; 4]; 3];
+    gaussian(&mut column, 1, 0.5);
+    assert!(column[0] == column[2] && column[0] < column[1] && column[1] < [60_000; 4], "{column:?}");
+    let (mut whole, mut partial) = (vec![[60_000u16; 4]; 8], vec![[60_000u16; 4]; 10]);
+    gaussian(&mut whole, 4, 0.5);
+    gaussian(&mut partial, 4, 0.5);
+    assert_eq!((&partial[..8], &partial[8..]), (&whole[..], &[[0u16; 4]; 2][..]));
+}
+
+/// In a wide radius's blurred copy, Smart Blur's Normal mode reads content past the radius, and none
+/// past its reach.
+#[test]
+fn smart_blur_reads_past_its_radius_and_no_farther_than_its_reach() {
+    let (w, h) = (60, 24);
+    let effect = fx("blur.smart", json!({"radius": 8, "threshold": 100, "quality": "low"}));
+    let reach = effect.reach(1.0).unwrap().ceil() as usize;
+    // The gray of the pixel at column 20 when the art is lighter from column `from` on.
+    let middle = |from: usize| {
+        let mut d = image(w, h, |x, _| grey(if x < from { 100 } else { 200 }));
+        effect.apply(&mut d, w, h, &space(w, h));
+        at(&d, w, 20, 12)[0]
+    };
+    assert!(middle(20 + 8 + 1) > 100, "art 9 pixels away counts");
+    assert_eq!(middle(20 + reach + 1), 100, "art past {reach} pixels does not");
+}
+
+/// In pixels wider than its steps, an effect that reads the pixels around each one, once or several
+/// times over, reads a pixel for each step, and no farther than it says.
+#[test]
+fn effects_with_narrow_steps_read_a_pixel_for_each() {
+    let (side, px) = (41, 12.0);
+    let coarse = PixelSpace { to_doc: Affine::scale(px), px, ..space(side, side) };
+    let grid = crate::PixelGrid { px, line: 1.0 };
+    let bounds = Rect::new(0.0, 0.0, side as f64 * px, side as f64 * px);
+    for (id, params, steps) in [
+        ("texture.craquelure", json!({"crackSpacing": 5}), 3.0),
+        ("artistic.roughPastels", json!({}), 2.0),
+        ("artistic.underpainting", json!({}), 2.0),
+        ("artistic.coloredPencil", json!({}), 2.0),
+        // The slope of the surface.
+        ("texture.mosaicTiles", json!({}), 1.0),
+        // The nearest pixels, whatever the radius, and a radius of 1.5 pixels rounded to 2.
+        ("blur.smart", json!({"radius": 0.1, "blurMode": "edgeOnly"}), 1.0),
+        ("blur.smart", json!({"radius": 18}), 2.0),
+        // The softened tones, and their slope.
+        ("sketch.stamp", json!({}), 2.0),
+        // The samples of a stroke.
+        ("artistic.smudgeStick", json!({}), 1.0),
+        // The neighbors that sharpen the dabs, and those that tell where an outline runs.
+        ("artistic.paintDaubs", json!({}), 2.0),
+        // The softened tones, the colors taken where there is no art, and those that faint art takes.
+        ("artistic.neonGlow", json!({"glowSize": 0}), 3.0),
+        ("artistic.posterEdges", json!({}), 3.0),
+        // The pixel that holds a crystal's point.
+        ("pixelate.crystallize", json!({"cellSize": 6}), 1.0),
+    ] {
+        let effect = fx(id, params);
+        let reads = RasterFx::Pixel(effect.clone()).reads_on(bounds, grid);
+        assert!(reads >= steps * px - 1e-9, "{id} reads {reads} pt around a pixel {px} pt wide");
+        let far = (reads / px + 1e-9).floor() as usize;
+        let middle = side / 2;
+        assert!(far < middle, "{id} reads {far} pixels");
+        let near = |v: usize| v.abs_diff(middle) <= far;
+        let art = |x: usize, y: usize| grey(if (x / 2 + y / 3) % 2 == 0 { 40 } else { 210 });
+        let (mut one, mut other) = (image(side, side, art), image(side, side, |x, y| if near(x) && near(y) { art(x, y) } else { grey(120) }));
+        effect.apply(&mut one, side, side, &coarse);
+        effect.apply(&mut other, side, side, &coarse);
+        let (a, b) = (at(&one, side, middle, middle), at(&other, side, middle, middle));
+        let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(apart <= 1, "{id}: {a:?} with the art around it, {b:?} without");
+    }
+}
+
+/// A single step narrower than a pixel reads one pixel; the pixels of a fine raster add nothing.
+#[test]
+fn a_narrow_step_reads_one_pixel_and_a_wide_one_its_reach() {
+    let on = |id: &str, params: serde_json::Value, grid: crate::PixelGrid| RasterFx::Pixel(fx(id, params)).narrow_step_extra(grid);
+    let extra = |id: &str, params: serde_json::Value, px: f64| on(id, params, crate::PixelGrid { px, line: 1.0 });
+    assert_eq!(extra("sharpen.unsharpMask", json!({"radius": 1}), 12.0), 9.0);
+    // De-Interlace reads as far as the lines of the document's raster grid are apart.
+    let lines = |line: f64| on("video.deinterlace", json!({}), crate::PixelGrid { px: 12.0, line });
+    assert_eq!((lines(1.0), lines(6.0)), (10.0, 0.0));
+    // Mezzotint decides each pixel by itself.
+    assert_eq!(extra("pixelate.mezzotint", json!({}), 12.0), 0.0);
+    for id in [
+        "texture.craquelure",
+        "texture.mosaicTiles",
+        "artistic.roughPastels",
+        "artistic.underpainting",
+        "artistic.coloredPencil",
+        "artistic.neonGlow",
+        "artistic.posterEdges",
+        "artistic.paintDaubs",
+        "sketch.stamp",
+        "pixelate.pointillize",
+        "texture.stainedGlass",
+    ] {
+        assert_eq!(extra(id, json!({}), 1.0), 0.0, "{id}");
+        let effect = fx(id, json!({}));
+        assert!(effect.steps().iter().sum::<f64>() <= effect.reach(1.0).unwrap() + 1e-9, "{id}");
+    }
+    // The dots and panes read blurred colors some way off.
+    assert_eq!(extra("pixelate.pointillize", json!({"cellSize": 10}), 4.0), 2.5);
+    assert_eq!(extra("texture.stainedGlass", json!({"cellSize": 4}), 5.0), 2.0);
+}
+
+/// A blur too narrow to show, or of no finite width, leaves the values as they are.
+#[test]
+fn a_blur_of_no_width_changes_nothing() {
+    let plane: Vec<f32> = (0..9).map(|i| (i * i) as f32).collect();
+    let pixels: Vec<Px16> = (0..9u16).map(|i| [i, 2 * i, 3 * i, 4 * i]).collect();
+    for sigma in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.005] {
+        let (mut a, mut b) = (plane.clone(), pixels.clone());
+        blur_plane(&mut a, 3, 3, sigma);
+        gaussian(&mut b, 3, sigma);
+        assert_eq!((a, b, drawn::softened(&plane, 3, 3, sigma)), (plane.clone(), pixels.clone(), plane.clone()), "sigma {sigma}");
+    }
+}
+
+/// Unsharp Mask with a radius under a pixel sharpens an edge.
+#[test]
+fn unsharp_mask_sharpens_at_a_radius_under_a_pixel() {
+    let (w, h) = (20, 5);
+    let mut d = image(w, h, |x, _| grey(if x < 10 { 100 } else { 150 }));
+    fx("sharpen.unsharpMask", json!({"amount": 200, "radius": 0.5})).apply(&mut d, w, h, &space(w, h));
+    assert!(at(&d, w, 9, 2)[0] < 100 && at(&d, w, 10, 2)[0] > 150, "{:?} beside {:?}", at(&d, w, 9, 2), at(&d, w, 10, 2));
+    assert_eq!((at(&d, w, 5, 2), at(&d, w, 14, 2)), (grey(100), grey(150)));
 }
 
 /// Blurred in linear light, black beside white meets at about 188/255 (half the light, encoded),

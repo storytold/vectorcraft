@@ -744,7 +744,8 @@ impl PixelFx {
     /// How far (document units) the effect carries the colors of content that covers `bounds`:
     /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Neon Glow,
     /// Plastic Wrap, Poster Edges, Rough Pastels, Underpainting, the Sketch filters that smear or
-    /// soften, Diffuse Glow, Glass, Ocean Ripple and Glowing Edges, within the object's shape.
+    /// soften, Diffuse Glow, Glass, Ocean Ripple, Glowing Edges, Smart Blur, Unsharp Mask, Pointillize,
+    /// Patchwork, Stained Glass and Craquelure, within the object's shape.
     pub fn carries(&self, bounds: Rect) -> f64 {
         match *self {
             PixelFx::ChalkCharcoal { .. } => sketch::chalk_carry(),
@@ -759,6 +760,8 @@ impl PixelFx {
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
             PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
+            // Without depth there are neither cracks nor relief.
+            PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
             | PixelFx::ColoredPencil { .. }
@@ -772,7 +775,13 @@ impl PixelFx {
             | PixelFx::DiffuseGlow { .. }
             | PixelFx::Glass { .. }
             | PixelFx::OceanRipple { .. }
-            | PixelFx::GlowingEdges { .. } => self.reach(1.0).unwrap_or(0.0),
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::SmartBlur { .. }
+            | PixelFx::UnsharpMask { .. }
+            | PixelFx::Pointillize { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::StainedGlass { .. }
+            | PixelFx::Craquelure { .. } => self.reach(1.0).unwrap_or(0.0),
             _ => self.outset(bounds),
         }
     }
@@ -781,12 +790,12 @@ impl PixelFx {
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
     /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
     /// that measure where the object ends). It holds for pixels up to a point in size: larger ones
-    /// reach farther, as the filters read whole pixels.
+    /// reach farther, as the filters read whole pixels. A step narrower than a pixel reads the
+    /// adjacent pixel beyond this distance ([`super::RasterFx::narrow_step_extra`]).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
-            PixelFx::SmartBlur { radius, mode: SmartBlurMode::Normal, .. } => Some(radius),
-            PixelFx::SmartBlur { radius, samples, .. } => Some(blur::edge_reach(radius, samples)),
+            PixelFx::SmartBlur { radius, samples, .. } => Some(blur::smart_reach(radius, samples)),
             PixelFx::SmudgeStick { stroke, .. } => Some(paint::smudge_reach(stroke)),
             PixelFx::Sponge { brush, smoothness, .. } => Some(paint::sponge_reach(brush, smoothness)),
             PixelFx::AccentedEdges { width, smoothness, .. } => Some(brushstrokes::accent_reach(width, smoothness)),
@@ -861,14 +870,44 @@ impl PixelFx {
         }
     }
 
+    /// How far (document units) each step looks where the effect reads around a pixel what an earlier
+    /// step made, or reads its blurred colors some way off. [`Self::reach`] holds them all, for pixels
+    /// narrower than each. Empty for the effects with one step or none.
+    pub(crate) fn steps(&self) -> Vec<f64> {
+        match *self {
+            PixelFx::Craquelure { spacing, .. } => plaster::craquelure_steps(spacing).to_vec(),
+            // The pixels that tell where an outline runs, and the rounding of up to four windows to
+            // whole pixels, a quarter of a pixel each.
+            PixelFx::DryBrush { .. } | PixelFx::PaletteKnife { .. } | PixelFx::Sponge { .. } => vec![brushstrokes::MARGIN; 2],
+            // The neighbors that sharpen the dabs too.
+            PixelFx::PaintDaubs { .. } => vec![brushstrokes::MARGIN; 3],
+            // The pixels a sample of a stroke lies between, or the softened tones around the pixel.
+            PixelFx::SmudgeStick { .. } => vec![brushstrokes::MARGIN],
+            PixelFx::Stamp { smoothness, .. } => sketch_ink::stamp_steps(smoothness).to_vec(),
+            PixelFx::NeonGlow { size, .. } => drawn::neon_glow_steps(size).to_vec(),
+            PixelFx::PosterEdges { .. } => drawn::poster_edges_steps().to_vec(),
+            PixelFx::ColoredPencil { width, .. } => drawn::colored_pencil_steps(width).to_vec(),
+            PixelFx::RoughPastels { length, .. } => drawn::rough_pastels_steps(length).to_vec(),
+            PixelFx::Underpainting { brush_size, .. } => drawn::underpainting_steps(brush_size).to_vec(),
+            PixelFx::Pointillize { .. } => vec![pixelate::POINTILLIZE_SOFT],
+            PixelFx::StainedGlass { cell, .. } => vec![0.75 * cell],
+            _ => vec![],
+        }
+    }
+
     /// How many pixels, on top of [`Self::reach`] or [`Self::carries`], the effect looks across
     /// whatever their size: the neighboring cells of the Brush Strokes filters and the finest marks
     /// of the Sketch filters are pixels where a pixel is wider than a point, as in a view zoomed out.
-    /// Glowing Edges' lines read a further pixel in part, and Glass and Ocean Ripple take the pixel
-    /// that holds a point, whose center lies up to half a pixel farther each way. Glowing Edges and
+    /// Glowing Edges' lines read a further pixel in part, and Glass, Ocean Ripple, Crystallize,
+    /// Pointillize, Stained Glass and Patchwork take the pixel that holds a point, whose center lies up
+    /// to half a pixel farther each way. Smart Blur rounds its radius to whole pixels. Glowing Edges and
     /// Diffuse Glow work on tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]).
     pub fn pixels_around(&self) -> f64 {
         match *self {
+            PixelFx::SmartBlur { .. } => 0.5,
+            PixelFx::Crystallize { .. } | PixelFx::Pointillize { .. } | PixelFx::StainedGlass { .. } | PixelFx::Patchwork { .. } => {
+                std::f64::consts::FRAC_1_SQRT_2
+            }
             PixelFx::GlowingEdges { .. } => 1.0 + paper::TONE_PIXELS,
             PixelFx::DiffuseGlow { glow, .. } if glow > 0.0 => paper::TONE_PIXELS,
             PixelFx::Glass { distortion, .. } if distortion > 0.0 => std::f64::consts::FRAC_1_SQRT_2,
@@ -1289,8 +1328,37 @@ fn pixels(data: &mut [u8], w: usize, h: usize) -> Option<&mut [[u8; 4]]> {
 /// The largest box radius the blurs use: wider boxes look the same on any raster we make.
 const MAX_BOX: usize = 1 << 17;
 
-/// Radii of three box blurs approximating a Gaussian of `sigma` pixels.
-pub fn gauss_boxes(sigma: f64) -> [usize; 3] {
+/// The passes along each axis that approximate a Gaussian.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gauss {
+    /// One pass that takes this share of each of the two pixels beside a pixel and the rest of the
+    /// pixel itself.
+    Near(f64),
+    /// Three box passes of these radii.
+    Boxes([usize; 3]),
+}
+
+impl Gauss {
+    /// The narrowest Gaussian (σ in pixels) that is drawn. A black pixel with white pixels on all
+    /// four sides gains less than half an 8-bit level when blurred in linear light, where a small
+    /// share of white shows most.
+    const NARROWEST: f64 = 1.0 / 128.0;
+
+    /// The passes for a Gaussian of `sigma` pixels; `None` when it is narrower than
+    /// [`Self::NARROWEST`] or isn't a finite number. Up to the width of a box of three pixels, the
+    /// narrowest that whole radii make, the shares of the pixels give the blur its variance.
+    fn of(sigma: f64) -> Option<Self> {
+        if !sigma.is_finite() || sigma < Self::NARROWEST {
+            return None;
+        }
+        let variance = sigma * sigma;
+        Some(if variance < 2.0 / 3.0 { Self::Near(variance / 2.0) } else { Self::Boxes(gauss_boxes(sigma)) })
+    }
+}
+
+/// Radii of three box blurs approximating a Gaussian of `sigma` pixels. The radii are all zero up
+/// to a sigma of about 0.58 pixels. [`Gauss::of`] gives the passes for any width.
+fn gauss_boxes(sigma: f64) -> [usize; 3] {
     let sigma = if sigma.is_finite() { sigma.clamp(0.0, MAX_BOX as f64 / 2.0) } else { 0.0 };
     let n = 3.0;
     let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
@@ -1327,6 +1395,20 @@ fn box_plane(src: &[f32], dst: &mut [f32], w: usize, r: usize) {
     }
 }
 
+/// The pass of [`Gauss::Near`] over the rows of `w` values of a plane, `side` the share of each
+/// neighbor. Past its ends a row goes on in its end values when `held`, else in zeros.
+fn near_plane(src: &[f32], dst: &mut [f32], w: usize, side: f64, held: bool) {
+    let side = side as f32;
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        for (x, (&v, o)) in row.iter().zip(out).enumerate() {
+            let past = if held { v } else { 0.0 };
+            let before = x.checked_sub(1).and_then(|i| row.get(i)).copied().unwrap_or(past);
+            let after = row.get(x + 1).copied().unwrap_or(past);
+            *o = v + side * (before + after - 2.0 * v);
+        }
+    }
+}
+
 fn transpose<T: Copy>(src: &[T], dst: &mut [T], w: usize, h: usize) {
     for (y, row) in src.chunks_exact(w).enumerate().take(h) {
         for (x, v) in row.iter().enumerate() {
@@ -1337,18 +1419,27 @@ fn transpose<T: Copy>(src: &[T], dst: &mut [T], w: usize, h: usize) {
     }
 }
 
-/// Gaussian-blur a `w` × `h` plane of values in place (three box passes per axis, zero past the
-/// edges). Does nothing when the sizes don't match.
+/// Gaussian-blur a `w` × `h` plane of values in place, using zero past the edges. On each axis, a
+/// narrow blur mixes each value with its two neighbors in one pass. A wider blur uses three box
+/// passes. Does nothing when the sizes don't match.
 pub fn blur_plane(a: &mut Vec<f32>, w: usize, h: usize, sigma: f64) {
-    if sigma < 0.2 || w == 0 || h == 0 || w.checked_mul(h) != Some(a.len()) {
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(a.len()) {
         return;
     }
-    let boxes = gauss_boxes(sigma);
+    let Some(gauss) = Gauss::of(sigma) else { return };
     let mut tmp = vec![0.0; a.len()];
     for (len, other) in [(w, h), (h, w)] {
-        for r in boxes {
-            box_plane(a, &mut tmp, len, r);
-            std::mem::swap(a, &mut tmp);
+        match gauss {
+            Gauss::Near(side) => {
+                near_plane(a, &mut tmp, len, side, false);
+                std::mem::swap(a, &mut tmp);
+            }
+            Gauss::Boxes(boxes) => {
+                for r in boxes {
+                    box_plane(a, &mut tmp, len, r);
+                    std::mem::swap(a, &mut tmp);
+                }
+            }
         }
         transpose(a, &mut tmp, len, other);
         std::mem::swap(a, &mut tmp);
@@ -1489,21 +1580,57 @@ pub(super) fn box_blur(px: &mut [Px16], w: usize, r: usize) {
     box_cols(&tmp, px, w, r);
 }
 
-/// Gaussian-blur `w`-wide rows of premultiplied pixels in place (σ = `sigma` pixels, three box
-/// passes per axis, transparent past the edges).
+/// `p` with the share `side` (in 65536ths) of each of its neighbors `before` and `after`,
+/// transparent where there is none.
+fn near(p: &Px16, before: Option<&Px16>, after: Option<&Px16>, side: u64) -> Px16 {
+    let [before, after] = [before, after].map(|q| q.copied().unwrap_or_default());
+    std::array::from_fn(|c| {
+        let sum = u64::from(p[c]) * (65536 - 2 * side) + side * (u64::from(before[c]) + u64::from(after[c]));
+        ((sum + 32768) >> 16) as u16
+    })
+}
+
+/// The pass of [`Gauss::Near`] along the rows of `w` pixels ([`near`]).
+fn near_rows(src: &[Px16], dst: &mut [Px16], w: usize, side: u64) {
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        for (x, (p, o)) in row.iter().zip(out).enumerate() {
+            *o = near(p, x.checked_sub(1).and_then(|i| row.get(i)), row.get(x + 1), side);
+        }
+    }
+}
+
+/// The pass of [`Gauss::Near`] down the columns of `w`-wide rows ([`near`]).
+fn near_cols(src: &[Px16], dst: &mut [Px16], w: usize, side: u64) {
+    let src = &src[..src.len() - src.len() % w];
+    for (i, (p, o)) in src.iter().zip(dst).enumerate() {
+        *o = near(p, i.checked_sub(w).and_then(|i| src.get(i)), src.get(i + w), side);
+    }
+}
+
+/// Gaussian-blur `w`-wide rows of premultiplied pixels in place (σ = `sigma` pixels, [`Gauss`],
+/// transparent past the edges).
 pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
-    if sigma < 0.2 || w == 0 {
+    if w == 0 {
         return;
     }
+    let Some(gauss) = Gauss::of(sigma) else { return };
     let mut tmp = vec![[0u16; 4]; px.len()];
-    let [a, b, c] = gauss_boxes(sigma);
-    // Three horizontal then three vertical passes, alternating the two buffers.
-    box_rows(px, &mut tmp, w, a);
-    box_rows(&tmp, px, w, b);
-    box_rows(px, &mut tmp, w, c);
-    box_cols(&tmp, px, w, a);
-    box_cols(px, &mut tmp, w, b);
-    box_cols(&tmp, px, w, c);
+    match gauss {
+        Gauss::Near(side) => {
+            let side = (side * 65536.0).round() as u64;
+            near_rows(px, &mut tmp, w, side);
+            near_cols(&tmp, px, w, side);
+        }
+        Gauss::Boxes([a, b, c]) => {
+            // Three horizontal then three vertical passes, alternating the two buffers.
+            box_rows(px, &mut tmp, w, a);
+            box_rows(&tmp, px, w, b);
+            box_rows(px, &mut tmp, w, c);
+            box_cols(&tmp, px, w, a);
+            box_cols(px, &mut tmp, w, b);
+            box_cols(&tmp, px, w, c);
+        }
+    }
     // The passes visit only whole rows. The old scratch copies zeroed any partial tail.
     let end = px.len() - px.len() % w;
     px[end..].fill([0; 4]);
@@ -1542,7 +1669,7 @@ pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<
 /// nothing when the sizes don't match.
 pub fn gaussian_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
     if let Some(px) = pixels(data, w, h)
-        && sigma >= 0.2
+        && Gauss::of(sigma).is_some()
     {
         let mut wide = to16(px);
         gaussian(&mut wide, w, sigma);
@@ -1559,7 +1686,7 @@ pub fn gaussian_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
     use vectorcraft_doc::color::cms::lab::{linear_to_srgb, srgb_to_linear};
     if let Some(px) = pixels(data, w, h)
-        && sigma >= 0.2
+        && Gauss::of(sigma).is_some()
     {
         // Each colour is unpremultiplied, decoded (by table) and premultiplied again.
         let decode: Vec<f32> = (0..=255u8).map(|v| srgb_to_linear(f32::from(v) / 255.0)).collect();

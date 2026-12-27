@@ -300,11 +300,13 @@ const DOT_JITTER: f64 = 1.0;
 const DOT_STRAY: f64 = 64.0 / 255.0;
 /// How far (points) the colour a dot takes is softened.
 const DOT_SOFT: f64 = 0.5;
+/// How far (points) from a dot's centre that colour comes from.
+pub(super) const POINTILLIZE_SOFT: f64 = 3.0 * DOT_SOFT;
 
 /// How far (points) from a pixel the content that decides Pointillize's lies: its two nearest dots
 /// and the softened colour at their centres.
 pub(super) fn pointillize_reach(cell_size: f64) -> f64 {
-    2.0 * std::f64::consts::SQRT_2 * DOT_PITCH * cell_size + 3.0 * DOT_SOFT
+    2.0 * std::f64::consts::SQRT_2 * DOT_PITCH * cell_size + POINTILLIZE_SOFT
 }
 
 /// Pointillize: the object as round dots `cell` across, packed closely at random on a white canvas,
