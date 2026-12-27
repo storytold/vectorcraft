@@ -12,8 +12,8 @@ pub const LOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60
 
 /// The time that the plug-in effects of a first view or a refresh share in a test build, in
 /// milliseconds, instead of [`crate::deferred::OPENING_BUDGET_MS`]. A [`crate::deferred::Deferrals`]
-/// with a clock of its own keeps the app's budget on that clock, and the real time of each of its
-/// runs is longer by the difference.
+/// with a clock of its own keeps the app's budget on that clock, and the real time of each run that
+/// shares the budget is longer by the difference.
 pub const OPENING_BUDGET_MS: u64 = 60_000;
 
 /// The wall-clock budget of one live-effect run in a test build, in milliseconds, instead of

@@ -32,7 +32,8 @@ use crate::{Error, Result};
 /// passed [`LOAD_DEADLINE`].
 pub const MAX_WORKERS: usize = 4;
 
-/// How long one job may take; one that takes longer fails as not finished.
+/// How long one job may take; one that takes longer fails as not finished. A test build gives it
+/// `steady::LOAD_DEADLINE`.
 pub const LOAD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How often a wait looks at the deadlines while no job finishes.
