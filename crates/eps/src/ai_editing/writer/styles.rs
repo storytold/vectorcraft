@@ -630,6 +630,16 @@ pub(super) fn bakes_members(n: &Node) -> bool {
     vectorcraft_effects::needs_bake(&own)
 }
 
+/// Is `item` a fill with a solid color that `doc`'s editing data holds in another color model: an RGB or
+/// Lab color in a CMYK document ([`ai_ops::linked_in_mode`]), or a Lab color that names no spot or global
+/// swatch in an RGB one, which is written as RGB?
+fn changes_model(doc: &Document, item: &AppearanceItem) -> bool {
+    let AppearanceItem::Fill(FillLayer { paint: Paint::Solid { color, swatch, tint }, .. }) = item else { return false };
+    let link = swatch.as_deref().map(|name| (name, *tint));
+    let unlinked_lab = matches!(color, Color::Lab { .. }) && !link.is_some_and(|(name, _)| ai_ops::full_color(doc, name).is_some());
+    unlinked_lab || std::mem::discriminant(color) != std::mem::discriminant(&ai_ops::linked_in_mode(doc, *color, link))
+}
+
 /// Would the first shown Pathfinder effect of group `n` take other paint from the group's `members` as
 /// they are written than it takes from them here ([`vectorcraft_effects::pathfinder_children`]), or draw
 /// here and not there, where they have more paths than it takes in
@@ -640,9 +650,10 @@ pub(super) fn bakes_members(n: &Node) -> bool {
 /// Exclude and Minus Back that of the front member: of the front path in it when it is a group. The
 /// other members give only their outlines, which stay the same. Every other effect takes the paint of
 /// each path, and Hard Mix and Soft Mix leave out the opacity and blending mode of a fill but take
-/// the object's, which hold a single fill's in the data. Any other later effect takes what the first one
-/// leaves.
-fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
+/// the object's, which hold a single fill's in the data. The two mix in the color model of the fills, so a
+/// fill that `doc`'s data holds in another model changes the mix ([`changes_model`]). Any other later
+/// effect takes what the first one leaves.
+fn pathfinder_changes(doc: &Document, n: &Node, members: &[Arc<Node>]) -> bool {
     /// The shown paths and compound paths in `m`, bottom first, each with whether it clips a group
     /// (`clips`: `m` does).
     fn leaves<'a>(m: &'a Node, clips: bool, out: &mut Vec<(&'a Node, bool)>) {
@@ -688,7 +699,7 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
     }
     // After another effect too, which gives its results the members' fills with their transparency.
     let mixes = n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "pathfinder.hardMix" | "pathfinder.softMix"));
-    if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i))) {
+    if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i) || changes_model(doc, i))) {
         return true;
     }
     // After the group's paint, Subtract and Minus Back leave each path its own.
@@ -2362,7 +2373,7 @@ impl Writer<'_> {
             // [`pathfinder_changes`] doesn't weigh the paths of an instance's art.
             let instances = || members.iter().any(|c| holds(c, is_instance));
             let pathfinder = orig.appearance.effects.iter().any(|e| e.visible && vectorcraft_effects::is_pathfinder(&e.id));
-            if cuts_members(orig) || !members.iter().all(keeps) || pathfinder_changes(orig, members) || (pathfinder && instances()) {
+            if cuts_members(orig) || !members.iter().all(keeps) || pathfinder_changes(self.doc, orig, members) || (pathfinder && instances()) {
                 return None;
             }
         }

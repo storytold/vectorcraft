@@ -202,12 +202,14 @@ impl PathfinderEffectOptions {
 /// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
 /// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
 /// art it clips. Nor do those of one object's flat pieces, which wait for the faces its 3D effect
-/// builds ([`Node::awaits_faces`]).
+/// builds ([`Node::awaits_faces`]). A clipping layer keeps clipping under an effect that leaves its
+/// members as they are ([`Effect::leaves_members`]), so that one does not count there.
 pub fn has_pathfinder(n: &Node) -> bool {
+    let runs = |e: &Effect| e.visible && is_pathfinder(&e.id) && !(n.clips() && e.leaves_members());
     n.is_compound_shape()
         || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
             && !n.awaits_faces()
-            && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
+            && n.appearance.effects.iter().any(runs))
 }
 
 /// Is `n` a compound shape, or a group or layer with a Pathfinder effect, shown or hidden? The copies

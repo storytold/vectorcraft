@@ -14440,8 +14440,8 @@ Hard Mix and Soft Mix mix the top fill that paints of each member that covers a 
 as gray, when they are RGB or gray they mix as RGB, and otherwise they mix as CMYK. Hard Mix takes the highest amount of
 each ink, which in RGB is the lowest value of each of red, green and blue. Soft Mix averages the fills: the front one
 counts in full, and each one behind it counts `mixingRate` percent as much as the one in front of it. A face that one
-fill covers keeps that fill, and one with a gradient or pattern in front keeps the front fill. Outline draws its edges as
-hairlines of 0.25 pt.
+fill covers keeps that fill, and one with a gradient or pattern in front keeps the front fill. A gradient or pattern
+behind a solid fill takes no part in the mix. Outline draws its edges as hairlines of 0.25 pt.
 
 `afterPaint` (true or false, false when it is missing) applies a Pathfinder effect after the group's fills and strokes, as
 a `.ai` file can hold it. Add, Intersect and Exclude then draw nothing. Subtract and Minus Back leave the members as they
