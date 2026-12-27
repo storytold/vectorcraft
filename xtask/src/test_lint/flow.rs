@@ -549,8 +549,10 @@ pub(super) fn receiver(m: &[u8], at: usize) -> Span {
                 Some(open) => open,
                 None => break,
             },
-            b'.' | b':' | b'?' => from - 1,
-            _ if is_ident(c) => from - 1,
+            b'.' | b'?' => from - 1,
+            b':' if m[..from].ends_with(b"::") => from - 2,
+            // A name can have letters outside ASCII or be raw (`r#type`).
+            _ if is_ident(c) || c >= 0x80 || m[..from].ends_with(b"r#") => from - 1,
             // A chain over several lines.
             _ if c.is_ascii_whitespace() && (before.ends_with(b".") || m[from..end].starts_with(b".")) => before.len(),
             _ => break,
@@ -932,9 +934,11 @@ mod tests {
         for (text, from) in [
             ("assert!(!one.contains()", "one"),
             ("return a::b(c, d)[0]?.contains()", "a::b(c, d)[0]?"),
+            ("EmbeddedFile { data:native.to_vec().contains() }", "native.to_vec()"),
             ("= app\n    .panel(1)\n    .contains()", "app\n    .panel(1)"),
             ("!vec![a].contains()", "vec![a]"),
             ("!(a).contains()", "(a)"),
+            ("= r#type.größe.contains()", "r#type.größe"),
         ] {
             let (start, end) = receiver(text.as_bytes(), text.find("contains").unwrap());
             assert_eq!(&text[start..end], from, "{text}");

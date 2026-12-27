@@ -700,7 +700,9 @@ Neither rule reads code that only test builds have, and neither follows a search
 
 `copied-file` also reads the code that ships. It reports a function that gets bytes as a `&[u8]` and copies all of them to keep them, such as `app.file = Arc::new(bytes.to_vec())` or `DialogFile::new(bytes.to_vec())`. The caller still holds the bytes, so a large file is in memory twice. Take the file as an `&Arc<Vec<u8>>` and share it with `Arc::clone`. A type that holds the bytes itself, such as `DialogFile`, needs to store an `Arc<Vec<u8>>` to share them this way.
 
-The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. When the bytes are few, or no caller holds an `Arc`, write `// test-lint: allow copied-file <reason>` on the line above the copy.
+The rule also reports a copy that `.into()` turns into a type that shares its bytes, such as `data: native.to_vec().into()`. It reads the `bytes` field of another value in the same way as a parameter, for example `blob.bytes.to_vec().into()`, also through a local such as `let bytes = blob.bytes.as_slice();`. An image holds its file in an `Arc`, so write `blob.bytes.clone().into()`.
+
+The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
 
 ## Tests
 

@@ -244,8 +244,8 @@
 //!   result ([`paired_search`]).
 //!
 //! One more rule reads code that ships, for memory:
-//! - `copied-file`: a function that gets bytes as a `&[u8]` and copies all of them into a new `Arc` or a
-//!   dialog's file ([`copied_file`]).
+//! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
+//!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -257,7 +257,8 @@
 //!
 //! `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it; for the
 //! rules about a whole test it can be on any line from the line above the test attribute to the
-//! `fn` line. An allow without a reason exempts nothing.
+//! `fn` line, and for `copied-file` on any line from the line above the copy to the reported line. An
+//! allow without a reason exempts nothing.
 //!
 //! `cargo xtask test-lint` fails on a hit of any rule in the lines and tests changed since a base,
 //! except a `never-run` test that builds on macOS or Windows, which it lists without failing. The
@@ -798,7 +799,7 @@ pub struct Hit {
     /// `self-compare` and `mirror`, through the compared operand or condition for `exact-pixel`,
     /// through the variable's name for `env-gate-unset`, through the attribute's
     /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, from the `new`
-    /// through `line` for `copied-file`, else `line`. This span
+    /// or the start of the copy through its end or the `into` for `copied-file`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
@@ -870,7 +871,7 @@ fn route_gate_changed(
 /// module, an allow comment left it out, or a parameter that is copied had another type. The file at
 /// `base` is read under `base_ctx`. A loop is known by the line of its hit, which the diff follows to the
 /// base, so a module that gets another name keeps its loops, and an equal loop elsewhere in the file does
-/// not stand in for one. A copied file is also known by its note, which names the parameter, since a line
+/// not stand in for one. A copied file is also known by its note, which names what is copied, since a line
 /// can copy two of them.
 fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::CopiedFile);
