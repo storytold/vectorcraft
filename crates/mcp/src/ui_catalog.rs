@@ -242,6 +242,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{id: command id or tool:<id>, shortcut?: \"Cmd+Shift+K\" | \"\" (none) | null (default), hold?: a character key alone or with Alt, Shift or both (\"X\", \"Shift+X\", \"Alt+X\", \".\") | \"\" | null (none), force?} → {id, shortcut, hold, removedFrom}; `hold` alone leaves the shortcut as it is; a command listed only with a shortcut takes a hold only with one and loses it with the shortcut; a hold shortcut acts while the holdShortcuts preference is on",
     ),
+    (
+        "ui.preferences.toggle",
+        "Toggle Preference",
+        "",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+    ),
+    (
+        "ui.whileHeld",
+        "Invert While Held",
+        "",
+        "{command: a view command | preference: an on/off preference} invert a setting until the shortcut key is released. Requires a key press",
+    ),
     ("shortcuts.list", "List Keyboard Shortcuts", "", "{query?} → [{id, label, group, shortcut, hold, default, overridden}]"),
     ("shortcuts.conflicts", "Keyboard Shortcut Conflicts", "", "{} → [{shortcut, ids}]"),
     ("shortcuts.reset", "Reset Keyboard Shortcuts", "", "{}"),

@@ -27,6 +27,7 @@ use crate::i18n::LangExt as _;
 use crate::keymap::{command_of, entry_key, read_entries, stored, stored_key, usable_bindings};
 use crate::menus::Node;
 use crate::shortcut_sheet::PageSize;
+use crate::shortcuts::switches;
 use crate::type_editing::{TypeEditorCommand, copied_command};
 use crate::{VectorcraftApp, menus};
 
@@ -306,6 +307,15 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
         v.extend(item_rows().rows.iter().map(|row| Entry {
             key: row.command.key(),
             label: row.label.clone(),
+            group: row.group.clone(),
+            is_tool: false,
+            shows_key: false,
+            english: None,
+        }));
+        // The settings that a key turns on or off, or inverts while it is held.
+        v.extend(switches::rows().iter().map(|row| Entry {
+            key: row.command.key(),
+            label: row.label.to_string(),
             group: row.group.clone(),
             is_tool: false,
             shows_key: false,
@@ -1579,11 +1589,15 @@ fn is_app_tool(def: &CommandDef) -> bool {
 }
 
 /// The app's rule for the keys a command takes: a tool's shortcut is one key, alone or with Shift,
-/// or the tool's own default (the Quick Pen's Alt+P).
+/// or the tool's own default (the Quick Pen's Alt+P). A row of the While Held tab takes a shortcut that acts when its key
+/// goes down.
 fn accept(def: &CommandDef, binding: &Binding) -> Result<(), String> {
     let t = binding.trigger;
     if t.is_click() {
         return Err(tl!("a shortcut can't be a mouse button").to_string());
+    }
+    if is_held_row(def) {
+        accept_held_trigger(t)?;
     }
     let one_key = t.single_chord().is_some_and(|chord| !(chord.mods.cmd || chord.mods.ctrl || chord.mods.alt));
     let own_default = def.defaults.iter().any(|d| d.trigger == t);
@@ -1594,8 +1608,26 @@ fn accept(def: &CommandDef, binding: &Binding) -> Result<(), String> {
     }
 }
 
-/// How the dialog behaves: Tools and Menu Commands as tabs, the tools' rule ([`accept`]), the sets
-/// another app saves as text, and Export Text's formats.
+/// Checks that the trigger of a While Held row acts on a single press.
+fn accept_held_trigger(trigger: Trigger) -> Result<(), String> {
+    if trigger.is_hold() || trigger.is_double() {
+        return Err(tl!("this row already acts while its key is held: give it an ordinary shortcut").to_string());
+    }
+    Ok(())
+}
+
+/// A row of the Preferences tab: a key that turns a preference on or off.
+fn is_preference_row(def: &CommandDef) -> bool {
+    def.command.id == switches::TOGGLE
+}
+
+/// A row of the While Held tab: a key that inverts a setting while it is held.
+fn is_held_row(def: &CommandDef) -> bool {
+    def.command.id == switches::WHILE_HELD
+}
+
+/// How the dialog behaves: Tools, Menu Commands, Preferences and While Held as tabs, the rules for the keys a command
+/// takes ([`accept`]), the sets another app saves as text, and Export Text's formats.
 fn options() -> Options {
     Options::default().with(|o| {
         o.area_tabs = true;
@@ -1603,7 +1635,11 @@ fn options() -> Options {
         o.areas = vec![
             Area::new("tools", "Tools", is_app_tool),
             // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
-            Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
+            Area::new("menu", MENU_COMMANDS, |def| {
+                !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_") && !is_preference_row(def) && !is_held_row(def)
+            }),
+            Area::new("preferences", switches::PREFERENCES_LABEL, is_preference_row),
+            Area::new("held", switches::WHILE_HELD_LABEL, is_held_row),
         ];
         o.visible = Some(in_table);
         // Keep room for the set actions and the three editable binding rows when the dialog first opens.
@@ -1809,7 +1845,7 @@ fn import_into_dialog(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Res
     }
     let v = shortcut_json(bytes)?;
     let text = keymap_json(&v)?;
-    refuse_clicks(&text)?;
+    validate_import_bindings(&text)?;
     if let Some(open) = app.shortcuts_dialog.as_mut() {
         open.pending_import = Some(text);
     }
@@ -2443,22 +2479,28 @@ fn import_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<Va
     import_set(app, &v)
 }
 
-/// An error naming the first entry of the craft-keymap set `text` with a binding on a mouse
-/// button, which no VectorCraft shortcut runs from. A set that does not read is left to its import.
-fn refuse_clicks(text: &str) -> Result<(), String> {
+/// Refuses mouse buttons and checks While Held triggers in the normalized set, including converted legacy holds.
+/// A set that does not read is left to its import.
+fn validate_import_bindings(text: &str) -> Result<(), String> {
     let Ok(doc) = serde_json::from_str::<Value>(text) else { return Ok(()) };
     let Some(overrides) = doc.get("overrides").and_then(|v| Overrides::deserialize(v).ok()) else { return Ok(()) };
-    let clicked = |texts: &[String]| texts.iter().any(|t| Binding::parse(t).is_ok_and(|b| b.trigger.is_click()));
-    match overrides.iter().find(|(_, texts)| clicked(texts)) {
-        Some((key, _)) => Err(format!("{}: `{key}`", tl!("a shortcut can't be a mouse button"))),
-        None => Ok(()),
+    if let Some((key, _)) = overrides.iter().find(|(_, texts)| texts.iter().any(|text| is_click_text(text))) {
+        return Err(format!("{}: `{key}`", tl!("a shortcut can't be a mouse button")));
     }
+    for (key, texts) in overrides.iter() {
+        if CommandRef::parse_key(key).is_some_and(|command| command.id == switches::WHILE_HELD) {
+            for binding in texts.iter().filter_map(|text| Binding::parse(text).ok()) {
+                accept_held_trigger(binding.trigger)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`import`] of the set `v`.
 fn import_set(app: &mut VectorcraftApp, v: &Value) -> Result<Value, String> {
     let text = keymap_json(v)?;
-    refuse_clicks(&text)?;
+    validate_import_bindings(&text)?;
     let name = app.ui.shortcut_sets.import(&text, &BUILTINS).map_err(|e| e.to_string())?;
     clean_saved_sets(&mut app.ui.shortcut_sets);
     let full = use_active_set(app);
@@ -2635,6 +2677,29 @@ mod tests {
         let bytes = serde_json::to_vec(&file).unwrap();
         assert!(import_into_dialog(&mut app, "Mouse.json", &bytes).is_err(), "the dialog's Import… refuses it too");
         assert_eq!(app.shortcuts_dialog.as_ref().map(|open| open.pending_import.is_none()), Some(true));
+    }
+
+    #[test]
+    fn import_refuses_hold_and_double_press_bindings_for_while_held_rows() {
+        let row = CommandRef::with_params(switches::WHILE_HELD, json!({"command": "view.smartGuides"})).key();
+        let row = row.as_str();
+        let files = [
+            json!({"format": JSON_FORMAT, "version": 1, "name": "Held", "overrides": {(row): "Hold F"}}),
+            json!({"format": JSON_FORMAT, "version": 1, "name": "Held", "overrides": {(row): "F F"}}),
+            json!({"format": "vectorcraft-shortcuts", "version": 1, "set": "Held", "overrides": {}, "holds": {(row): "F"}}),
+        ];
+        let message = "this row already acts while its key is held: give it an ordinary shortcut";
+        for file in files {
+            let (mut app, _ctx) = app();
+            let sets = app.ui.shortcut_sets.clone();
+            assert_eq!(app.run("shortcuts.import", json!({"data": file})).unwrap_err(), message);
+            assert_eq!(app.ui.shortcut_sets, sets);
+
+            app.run("edit.keyboardShortcuts", json!({})).unwrap();
+            let bytes = serde_json::to_vec(&file).unwrap();
+            assert_eq!(import_into_dialog(&mut app, "Held.json", &bytes).unwrap_err(), message);
+            assert_eq!(app.shortcuts_dialog.as_ref().map(|open| open.pending_import.is_none()), Some(true));
+        }
     }
 
     /// A saved set that already binds a mouse button loses that binding when it is used: an entry
@@ -3334,7 +3399,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_opens_with_only_tools_and_menu_commands() {
+    fn the_dialog_opens_with_a_tab_for_each_kind_of_row() {
         use egui::accesskit::Role;
 
         let output = shortcut_dialog_frame(|_| {});
@@ -3348,7 +3413,7 @@ mod tests {
             .iter()
             .filter_map(|child| nodes.iter().find(|(id, n)| id == child && n.role() == Role::Tab).and_then(|(_, n)| n.label()))
             .collect();
-        assert_eq!(labels, ["Tools", "Menu Commands"]);
+        assert_eq!(labels, ["Tools", "Menu Commands", "Preferences", "While Held"]);
     }
 
     #[test]
@@ -3443,6 +3508,28 @@ mod tests {
         for (def, percent) in opacity.into_iter().zip((10..=100).step_by(10)) {
             assert_eq!(def.command.params, json!({"opacity": percent}));
             assert!(keymap.default_bindings(&def.command).is_empty(), "{} is opt-in", def.label);
+        }
+    }
+
+    /// A setting's rows are on the Preferences and While Held tabs, and Menu Commands leaves them out.
+    #[test]
+    fn a_setting_has_a_row_on_the_tab_of_its_kind() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        dialog_pass(&mut app, &ctx);
+        dialog_pass(&mut app, &ctx);
+        let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+        let options = options();
+        let preference = |id: &str, field: &str| craft::keymap::CommandRef::with_params(id, json!({ field: "selectInsideUnfilledShapes" }));
+        for (command, tab) in [
+            (preference(switches::TOGGLE, "key"), "preferences"),
+            (preference(switches::WHILE_HELD, "preference"), "held"),
+            (craft::keymap::CommandRef::with_params(switches::WHILE_HELD, json!({"command": "view.smartGuides"})), "held"),
+            (craft::keymap::CommandRef::new("view.smartGuides"), "menu"),
+        ] {
+            let def = keymap.catalog().iter().find(|def| def.command == command).unwrap_or_else(|| panic!("{} has a row", command.key()));
+            let tabs: Vec<_> = options.areas.iter().filter(|area| (area.rows)(def)).map(|area| area.id).collect();
+            assert_eq!(tabs, [tab], "{}", command.key());
         }
     }
 

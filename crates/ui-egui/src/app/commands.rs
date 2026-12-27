@@ -615,6 +615,7 @@ impl VectorcraftApp {
             }
             return Err(e);
         }
+        crate::shortcuts::switches::before_command(self, id, &params);
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
@@ -764,6 +765,8 @@ impl VectorcraftApp {
                     self.status("");
                     // New Document's Pixel preview mode (Overprint Preview is the engine's).
                     if v["previewMode"] == "pixel" {
+                        // A preset can supply Pixel Preview without an explicit mode in the request.
+                        crate::shortcuts::switches::end_views(self, &["view.pixelPreview"]);
                         self.ui.view.pixel_preview = true;
                     }
                 }

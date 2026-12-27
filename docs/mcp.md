@@ -17795,8 +17795,30 @@ set that binds one and change nothing. When the settings load, a saved set that 
 binding, so `shortcuts.export` does not write it. An entry left with no binding gets its default shortcuts back, except
 those the set gives to another entry.
 
+Edit › Keyboard Shortcuts › Preferences has a row for each on/off preference that has an effect in the app on the
+current platform, grouped by its page and section in Preferences. The row's id is
+`ui.preferences.toggle {"key":"usePreciseCursors"}`, and its key turns the preference on or off for good, as
+`ui.preferences.toggle {key}` does; the command returns whether the preference is on, and rejects a key that has no
+row on the tab.
+
+Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: the on/off
+commands of the View menu that change how the canvas shows or snaps (`ui.whileHeld {"command":"view.smartGuides"}`) and
+the on/off preferences about selecting, drawing, type, guides, slices and the clipboard
+(`ui.whileHeld {"preference":"selectInsideUnfilledShapes"}`). The setting changes when the key goes down, also during a
+drag, and gets its own value back when the key is let go. It also goes back when the window loses the keyboard, a dialog
+opens, or, for Outline, another view becomes active. Key repeats do nothing, and when two keys hold one setting it
+goes back with the last of them. A setting that a command, a menu or a dialog changes while its key is down keeps that
+change. The inverted value is not saved, adds no undo step and is not recorded in an action. While type is edited, a
+letter types its character. A While Held row takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.
+`shortcuts.import` and Import Shortcut Set refuse any set that gives a While Held row a hold or double-press shortcut.
+When another row has a hold shortcut on the same key, the key waits as for any command, so give a While Held row a key
+without one. `ui.whileHeld` run without a key press is an error.
+
+No row of the two tabs has a default shortcut. A key that another row has is refused or taken from it as for any command.
+
 ```json
 {"name":"run_command","arguments":{"command":"shortcuts.set","params":{"id":"paint.swap","hold":"X"}}}
+{"name":"run_command","arguments":{"command":"shortcuts.set","params":{"id":"ui.whileHeld {\"command\":\"view.smartGuides\"}","shortcut":"Alt+J"}}}
 ```
 
 The desktop app adds its active artboard, the one the Artboards panel highlights, to the `object.align`,

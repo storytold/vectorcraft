@@ -408,6 +408,7 @@ impl VectorcraftApp {
             #[cfg(any(test, feature = "testing"))]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
+            held_switches: Default::default(),
         }
     }
 

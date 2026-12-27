@@ -14,7 +14,7 @@ use craft::ui::patterns::preferences::{PreferencesDraft as _, PreferencesState, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -326,7 +326,6 @@ impl PrefsWindow {
 
     /// Reads the draft's text and choice values again, after any write to the draft.
     fn sync_strings(&mut self) {
-        use vectorcraft_engine::cmd::prefscmds::{PREF_SPECS, PrefKind};
         self.strings = PREF_SPECS
             .iter()
             .filter(|s| matches!(s.kind, PrefKind::Text | PrefKind::Choice(_)))
@@ -393,10 +392,27 @@ fn is_known(key: &str) -> bool {
     UI_FIELDS.iter().any(|f| f.0 == key) || spec(key).is_some() || PREF_GROUPS.contains(&key)
 }
 
+/// The on/off preferences that have an effect in the app on this platform, each with its place in the Preferences
+/// window: the page, or for one with a control elsewhere its category, and the section's title ("" for none).
+pub(crate) fn switches() -> impl Iterator<Item = (&'static PrefSpec, &'static str, &'static str)> {
+    let shown = |spec: &PrefSpec| {
+        matches!(spec.kind, PrefKind::Bool)
+            && !matches!(spec.control, PrefControl::Always(_))
+            && model::on_this_platform(spec.key)
+            // Only a page that hosts the web version hands files over.
+            && (spec.key != "hostSaveInPlace" || cfg!(target_arch = "wasm32"))
+    };
+    PREF_SPECS.iter().filter(move |spec| shown(spec)).map(|spec| match placement::place(spec.key) {
+        Some((page, section)) => (spec, page.id, section.title),
+        None => (spec, spec.category, ""),
+    })
+}
+
 /// Opens the window on `category` (matched ignoring case; General when it names none). OK writes only the rows
 /// changed in the window: a setting changed some other way while it is open (a command, a panel menu, a script)
-/// keeps its new value.
+/// keeps its new value. A setting that a held key inverts goes back first, so the window shows its own value.
 pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
+    crate::shortcuts::end_held_switches(app);
     crate::original_editor::open(app);
     let mut draft = SettingsDraft::default();
     // One key per preference or group (the flattener presets have commands of their own).

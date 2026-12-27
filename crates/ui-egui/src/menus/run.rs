@@ -174,6 +174,7 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         return Some(r);
     }
     if let Some(r) = crate::shortcut_editor::run_command(app, id, p)
+        .or_else(|| crate::shortcuts::switches::run_command(app, id, p))
         .or_else(|| crate::workspaces::run_command(app, id, p))
         .or_else(|| crate::edit_toolbar::command(app, id, p))
         .or_else(|| crate::custom_toolbars::command(app, id, p))
@@ -201,18 +202,22 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
 /// Why Show/Hide Guides and Show/Hide Grid refuse to run while Trim View is on.
 pub(crate) const TRIM_VIEW_HIDES: &str = "Trim View hides the guides and the grid; turn it off first";
 
-/// Drops the selection when it holds ruler guides or guide paths that no longer draw (Hide Guides,
-/// Trim View): their selection overlay would otherwise reveal the geometry just hidden.
-fn deselect_hidden_guides(app: &mut VectorcraftApp) {
-    let hidden_selection = !app.ui.view.guides_shown()
+/// Whether the selection holds ruler guides or guide paths that do not draw (Hide Guides, Trim View).
+pub(crate) fn hidden_guides_selected(app: &VectorcraftApp) -> bool {
+    !app.ui.view.guides_shown()
         && app.session.active().is_some_and(|d| {
             !d.selection.guides.is_empty()
                 || d.selection
                     .objects
                     .iter()
                     .any(|id| matches!(d.doc.node(*id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Path { guide: true, .. })))
-        });
-    if hidden_selection {
+        })
+}
+
+/// Drops the selection when it holds guides that no longer draw ([`hidden_guides_selected`]): their selection overlay
+/// would otherwise reveal the geometry just hidden.
+fn deselect_hidden_guides(app: &mut VectorcraftApp) {
+    if hidden_guides_selected(app) {
         // Deselecting a document that is open cannot fail.
         let _ = app.run("select.none", json!({}));
     }
