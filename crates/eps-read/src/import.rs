@@ -367,9 +367,10 @@ pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEn
 }
 
 /// [`import_names`] for a `.ai` (or `.ait`) in PostScript form: a program in the legacy format
-/// that comes in through its layers keeps the artboard its header gives, with its art outside it,
-/// where an EPS comes in on its page, its art's box. A `.ai` of versions 3 and 4, which doesn't
-/// give its artboard's size, has a US Letter artboard around its template box's center.
+/// keeps the artboard its header gives, with its art outside it, whether it comes in through its
+/// layers or as its page, where an EPS comes in on its page, its art's box. A `.ai` of versions 3
+/// and 4, which doesn't give its artboard's size, has a US Letter artboard around its template
+/// box's center.
 pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
     read_checked(bytes, editing_data, trust, names, true).map(|read| *read)
 }
@@ -425,7 +426,12 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
         None => why,
     };
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-    preview_or_drawn(bytes, ps, frame, ran, &why)
+    let mut read = preview_or_drawn(bytes, ps, frame, ran, &why)?;
+    // What a legacy `.ai` drew before the error keeps the file's artboard, as its whole page does.
+    if ai_file && editing_data && !read.preview {
+        native::on_header_artboard(&mut read, ps, page);
+    }
+    Ok(read)
 }
 
 /// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).

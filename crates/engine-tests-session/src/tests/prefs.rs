@@ -4026,6 +4026,7 @@ fn the_document_fonts_preference_reaches_the_open_options() {
     let mut s = Session::new();
     let loads = |s: &Session, p: &Value| LoadOptions::from_params("x", &s.prefs.with_open_import_choices(p)).unwrap().load_document_fonts;
     assert!(!loads(&s, &json!({})), "off by default");
+    // test-lint: allow shared-state the test opens no document, so it loads no font
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     assert!(loads(&s, &json!({"page": 2})) && loads(&s, &Value::Null));
     assert!(!loads(&s, &json!({"loadDocumentFonts": false})), "the call's own choice wins");

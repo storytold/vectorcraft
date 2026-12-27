@@ -754,6 +754,10 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data names the file for its page to include (`%%IncludeFile:`).
+    pub(super) named: bool,
+    /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
+    pub(super) raster: bool,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
@@ -779,6 +783,8 @@ pub(super) struct PlacedTail {
     pub(super) id: NodeId,
     /// Its image's key in the document's images.
     pub(super) key: String,
+    /// The key before the page suffix, when the stored key already has one.
+    pub(super) preview_key: Option<String>,
     /// The size of its box.
     pub(super) size: (f64, f64),
     /// Its image's blob was stored for it, not shared with an earlier image.

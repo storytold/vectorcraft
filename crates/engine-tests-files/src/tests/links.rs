@@ -2168,6 +2168,53 @@ fn the_notes_on_missing_links_follow_what_each_still_shows() {
     }
 }
 
+/// A linked EPS file that an older `.ai` only names shows a placeholder, and the note on it, while the
+/// file is missing. The file's art takes the placeholder's place, in the same box, when it is there.
+#[test]
+fn a_linked_eps_that_an_older_ai_only_names_shows_its_file_once_it_is_there() {
+    use vectorcraft_eps::LINKED_PLACEHOLDERS;
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 20\n%%EndComments\n1 0 0 setrgbcolor 0 0 40 20 rectfill\nshowpage\n%%EOF\n";
+    for there in [false, true] {
+        let dir = Folder::new("legacy-linked-eps");
+        let linked = dir.file("art.eps");
+        if there {
+            write(&linked, eps);
+        }
+        let named = linked.replace('\\', "/");
+        let program = format!(
+            "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 90 50\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
+             %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
+             1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 40 20 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
+             %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
+        );
+        let doc_path = dir.file("poster.ai");
+        write(&doc_path, program.as_bytes());
+        let mut s = session();
+        let r = open(&mut s, &doc_path);
+        assert_eq!(r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == LINKED_PLACEHOLDERS)), !there, "{r}");
+        assert_eq!(r["missingLinks"].as_array().unwrap().len(), usize::from(!there), "{r}");
+        for cmd in ["links.check", "links.list"] {
+            let r = s.execute(cmd, &json!({})).unwrap();
+            assert_eq!(r["links"][0]["preview"], if there { Value::Null } else { json!(true) }, "{r}");
+        }
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let NodeKind::PlacedDocument(p) = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!(doc.images[&p.key].is_proxy(), !there);
+        let (got, want) = (node.geometric_bounds().unwrap(), Rect::new(10.0, 50.0, 90.0, 90.0));
+        assert!((got.origin() - want.origin()).hypot() < 1e-6 && (got.size() - want.size()).to_vec2().hypot() < 1e-6, "{got:?}");
+        if !there {
+            let id = node.id;
+            write(&linked, eps);
+            let r = s.execute("links.update", &json!({})).unwrap();
+            assert_eq!(r["updated"], json!([id.0]), "{r}");
+            let doc = &s.doc().unwrap().doc;
+            let NodeKind::PlacedDocument(p) = &doc.node(id).unwrap().kind else { panic!("expected a placed document") };
+            assert!(!doc.images[&p.key].is_proxy());
+        }
+    }
+}
+
 /// Two placements of one stored path that are kept in different folders beside the document are
 /// each found in their own, also when the PDF part has the same picture for both.
 #[test]

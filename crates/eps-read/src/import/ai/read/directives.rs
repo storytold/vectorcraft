@@ -206,6 +206,7 @@ impl<'a> Reader<'a> {
         if line.starts_with("AI5_BeginLayer") {
             return self.begin_layer();
         }
+        self.placed_file_comment(line);
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
@@ -240,7 +241,8 @@ impl<'a> Reader<'a> {
             }
         } else if line.starts_with("AI5_EndPlace") {
             // One that `~` didn't end isn't read.
-            if self.place.is_some() {
+            if let Some(p) = self.place.as_mut() {
+                p.named = false;
                 self.end_place(hidden)?;
             }
         } else if m == "BeginPlacedRelativePath" {
@@ -302,6 +304,15 @@ impl<'a> Reader<'a> {
             self.cmyk_header = model == Some(true);
         }
         Ok(())
+    }
+
+    /// `%%FileType:` and `%%IncludeFile:` in a placed file: its kind, and that it is only named.
+    fn placed_file_comment(&mut self, line: &str) {
+        let Some(p) = self.place.as_mut() else { return };
+        if let Some(kind) = line.strip_prefix("%FileType:") {
+            p.raster = kind.trim() == "1";
+        }
+        p.named |= line.starts_with("%IncludeFile:");
     }
 
     /// `%AI24_LargeCanvasScale:` with its value `v`.
