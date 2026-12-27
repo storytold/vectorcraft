@@ -238,6 +238,7 @@ impl Renderer {
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
             dim_images: None,
+            template_dim: None,
             host_outline_images: None,
             in_warp_piece: false,
             inline_depth: 0,

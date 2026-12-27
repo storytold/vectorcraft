@@ -975,9 +975,10 @@ impl Renderer {
         } else if !n.is_container() {
             return;
         }
-        // Layer Options on screen: a layer whose Preview is off draws in outline, and Dim Images
-        // fades its images, a template's too (exports and thumbnails, which leave templates out,
-        // ignore both).
+        // Layer Options on screen: a layer whose Preview is off draws in outline; Dim Images
+        // fades the images of any layer, and all the art of a template layer (#11321, as the
+        // reference application draws it). Exports and thumbnails, which leave templates out,
+        // ignore both.
         if let NodeKind::Layer { dim_images, .. } = &n.kind
             && f.opts.dim_templates
             && !f.opts.skip_templates
@@ -990,6 +991,21 @@ impl Renderer {
                 return self.draw_node(ctx, &Frame { opts: &opts, ..*f }, n, force);
             }
             if let Some(p) = *dim_images {
+                if n.is_template() {
+                    // The whole layer draws at its Dim Images percentage, in an isolated group so
+                    // the percentage fades vectors, type and effects as well as images (whose own
+                    // white fade stays off inside, so they dim once). Nested templates dim to the
+                    // smallest percentage, as images do.
+                    let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
+                    let outer = self.template_dim;
+                    let base = outer.unwrap_or(1.0);
+                    let eff = base.min(dim);
+                    self.template_dim = Some(eff);
+                    let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, ..Default::default() };
+                    self.group(ctx, f, comp, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
+                    self.template_dim = outer;
+                    return;
+                }
                 let outer = self.dim_images;
                 let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
                 self.dim_images = Some(outer.map_or(dim, |o| o.min(dim)));

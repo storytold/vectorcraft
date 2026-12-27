@@ -167,8 +167,8 @@ impl LayerOptionsValue {
         self.mark(key);
     }
 
-    /// Turns Template on or off. A template is locked and dims its images, and turning Template off
-    /// unlocks it and turns Dim Images off; a Dim Images that was set in the dialog keeps its value.
+    /// Turns Template on or off. A template is locked and dims all its art, and turning Template
+    /// off unlocks it and turns Dim Images off; a Dim Images that was set in the dialog keeps its value.
     /// For several rows, OK sends Lock and Dim Images only when they are set in the dialog. `layer.setProps` then locks each row that
     /// becomes a template and dims it to 50%, unless a percentage is set in the dialog, so the dialog shows 50%; it unlocks
     /// each row that stops being a template and stops dimming it.

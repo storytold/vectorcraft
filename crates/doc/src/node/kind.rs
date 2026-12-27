@@ -45,8 +45,8 @@ pub enum NodeKind {
         /// (Ctrl-click its eye in the Layers panel).
         #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
         preview: bool,
-        /// Layer Options → Dim Images to: on screen, images on the layer show faded to this
-        /// percentage (0–100); `None`: not dimmed.
+        /// Layer Options → Dim Images to: on screen, all the art of a template layer shows faded
+        /// to this percentage (0–100), and the images of any other layer do; `None`: not dimmed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dim_images: Option<u8>,
     },

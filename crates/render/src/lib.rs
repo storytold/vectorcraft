@@ -517,6 +517,10 @@ pub struct Renderer {
     /// Layer Options → Dim Images to, of the layer being drawn (screen views only): images show
     /// faded to this opacity over white.
     dim_images: Option<f32>,
+    /// The effective dim of the template layers around the art being drawn (screen views only):
+    /// nested templates dim to the smallest percentage, and each layer's group fades by its share
+    /// of it, so the whole layer dims once.
+    template_dim: Option<f32>,
     /// Document Setup → Show Images in Outline Mode of the document whose placed documents are
     /// being drawn ([`Self::shows_outline_images`]): the art inside them follows it, not the
     /// placed files' own setup.

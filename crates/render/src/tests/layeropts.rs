@@ -1,5 +1,6 @@
-//! Layer Options on screen: Preview off draws a layer in outline, Dim Images fades its images;
-//! exports (which leave templates out) draw both as they are.
+//! Layer Options on screen: Preview off draws a layer in outline, Dim Images fades the images
+//! of a layer and all the art of a template layer (#11321); exports (which leave templates out)
+//! draw both as they are.
 
 use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
@@ -102,10 +103,11 @@ fn dim_images_fades_only_the_images() {
     assert_eq!(render(&d, true).pixel(65, 25), [255, 0, 0, 255], "exports are not dimmed");
 }
 
-/// #1683: a template layer dims its images by its Dim Images percentage and nothing else: with
-/// the option off they show at full strength, and the layer's paths are never faded.
+/// #11321: a template layer dims all its art by its Dim Images percentage, as the reference
+/// application draws it (other layers dim their images only): with the option off everything
+/// shows at full strength.
 #[test]
-fn a_template_layer_dims_its_images_by_dim_images() {
+fn a_template_layer_dims_all_its_art_by_dim_images() {
     let template = |dim: Option<u8>| {
         let d = doc(|k| {
             if let NodeKind::Layer { template, dim_images, .. } = k {
@@ -119,10 +121,38 @@ fn a_template_layer_dims_its_images_by_dim_images() {
     assert_eq!(template(None), (red, red), "Dim Images off: as it is");
     let (image, path) = template(Some(50));
     assert!(image[0] == 255 && (120..=135).contains(&image[1]) && image[1] == image[2], "half way to white: {image:?}");
-    assert_eq!(path, red, "vector art stays");
-    let (image, _) = template(Some(20));
+    assert!(path[0] == 255 && (120..=135).contains(&path[1]) && path[1] == path[2], "vectors dim too: {path:?}");
+    let (image, path) = template(Some(20));
     assert!((198..=210).contains(&image[1]) && image[1] == image[2], "a fifth of its strength: {image:?}");
+    assert!((198..=210).contains(&path[1]) && path[1] == path[2], "vectors dim too: {path:?}");
     assert_eq!(template(Some(100)), (red, red));
+}
+
+/// Nested template layers dim to the smallest Dim Images percentage, as images do: the inner
+/// layer's group fades by its share of the outer dim, so the art dims once.
+#[test]
+fn nested_template_layers_dim_to_the_smallest_percentage() {
+    let nested = |outer_dim: u8, inner_dim: u8| {
+        let mut d = doc(|k| {
+            if let NodeKind::Layer { template, dim_images, .. } = k {
+                (*template, *dim_images) = (true, Some(outer_dim));
+            }
+        });
+        let l = d.layers[0].id;
+        let sub = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(0));
+        let sub_id = d.insert(Some(l), 0, sub).unwrap();
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 60.0, 40.0, 90.0)), red);
+        d.insert(Some(sub_id), 0, sq).unwrap();
+        if let NodeKind::Layer { template, dim_images, .. } = &mut d.node_mut(sub_id).unwrap().kind {
+            (*template, *dim_images) = (true, Some(inner_dim));
+        }
+        render(&d, false).pixel(25, 75)
+    };
+    for (outer, inner) in [(50, 30), (30, 50)] {
+        let [r, g, b, _] = nested(outer, inner);
+        assert!(r == 255 && (170..=186).contains(&g) && g == b, "outer {outer}, inner {inner}: {r} {g} {b}");
+    }
 }
 
 /// In Outline view a template layer still draws in Preview, dimmed, so its picture can be traced;
