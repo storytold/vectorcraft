@@ -483,6 +483,11 @@ fn a_cropped_bitmap_does_not_cover_art_in_a_neighboring_page() {
 /// A v15 CDR with one red rectangle carrying a linear grayscale transparency (R93): the opaque
 /// endpoint is 25 pt across the object, the clear endpoint 75 pt across it.
 fn graded_transparency_fixture() -> Vec<u8> {
+    graded_transparency_fixture_with(None)
+}
+
+/// The same fixture with a shape matrix.
+fn graded_transparency_fixture_with(matrix: Option<[f64; 6]>) -> Vec<u8> {
     fn tagged(out: &mut Vec<u8>, tag: u32, body: &[u8]) {
         out.extend(tag.to_le_bytes());
         out.extend((body.len() as u32).to_le_bytes());
@@ -523,7 +528,7 @@ fn graded_transparency_fixture() -> Vec<u8> {
     let mut arg = Vec::new();
     tagged(&mut arg, 1300, &body);
     let args = vec![(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(100.0, 60.0, 0.0)), (8000, arg)];
-    let object = synth::object(v, 1, &args, None);
+    let object = synth::object(v, 1, &args, matrix);
     let doc = list(b"doc ", vec![list(b"filt", vec![chunk(b"fild", v.fill(1, &synth::color(5, [255, 0, 0, 0]))), chunk(b"fild", mask_fill_record)])]);
     let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![object])]);
     synth::file_of(1500, vec![doc, page])
@@ -663,4 +668,22 @@ fn a_version_13_graded_transparency_keeps_an_editable_opacity_mask_through_open_
     let rgba = render.to_straight();
     let alpha = |x: usize| rgba[(30 * render.width as usize + x) * 4 + 3];
     assert!(alpha(10) > 235 && (95..=160).contains(&alpha(50)) && alpha(90) < 20, "{} {} {}", alpha(10), alpha(50), alpha(90));
+}
+
+#[test]
+fn a_sheared_cdr_opacity_mask_keeps_its_bands() {
+    use kurbo::{Affine, Point};
+    use vectorcraft_color::GradientKind;
+    let matrix = [1.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+    let file = graded_transparency_fixture_with(Some(matrix));
+    let (doc, warnings) = super::cdr::import(&file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let shape = masked_node(&doc);
+    let mask = shape.extras().mask.as_ref().expect("a graded object opacity mask");
+    let geom = fountain_paint(&mask.art).geom.expect("mask placement");
+    let page = Affine::translate(doc.artboards[0].rect.center().to_vec2()) * Affine::FLIP_Y * Affine::new(matrix);
+    // Both points had x = 50 in the object's space; the shear keeps the same band parameter.
+    for p in [Point::new(50.0, 0.0), Point::new(50.0, 60.0)] {
+        assert!((geom.param_at(GradientKind::Linear, page * p) - 0.5).abs() < 1e-4, "{geom:?}");
+    }
 }
