@@ -2824,8 +2824,12 @@ fn replace_objects(
 }
 
 /// Most objects of the layers that come in as the page's art where they draw differently from it, or
-/// that stay shown though the page leaves them out, and most weighed to find those.
+/// that stay shown though the page leaves them out, and most weighed at a time to find those.
 const MAX_DIFFERING: usize = 64;
+
+/// Most times that objects of the same bounds are weighed one by one to find the one that the page
+/// leaves out. Each time draws the layers once or twice.
+const MAX_TIED_ROUNDS: usize = 8;
 
 /// Most pairs of a patch where the layers and the page differ and a top-level object that may hold
 /// it, weighed to find the objects that come in as the page's art or that the page leaves out.
@@ -2967,6 +2971,92 @@ fn keep_differing(
     Some((kept, notes))
 }
 
+/// The smallest of `objects` that holds `region`, those in `hidden` left out.
+fn smallest_holder<'a>(objects: &'a [(String, NodeId, Rect)], region: Rect, hidden: &BTreeSet<NodeId>) -> Option<&'a (String, NodeId, Rect)> {
+    objects.iter().filter(|(_, id, b)| !hidden.contains(id) && inside(region, *b)).min_by(|a, b| a.2.area().total_cmp(&b.2.area()))
+}
+
+/// Whether two boxes have the same bounds to [`ART_MARGIN`].
+fn same_bounds(a: Rect, b: Rect) -> bool {
+    inside(a, b) && inside(b, a)
+}
+
+/// The smallest of `objects` that holds `region` and the holders that share its bounds to
+/// [`ART_MARGIN`], smallest first, those in `hidden` left out.
+fn tied_holders(objects: &[(String, NodeId, Rect)], region: Rect, hidden: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    let Some((_, _, smallest)) = smallest_holder(objects, region, hidden) else { return vec![] };
+    let mut tied: Vec<(NodeId, f64)> = objects
+        .iter()
+        .filter(|(_, id, b)| !hidden.contains(id) && inside(region, *b) && same_bounds(*b, *smallest))
+        .map(|(_, id, b)| (*id, b.area()))
+        .collect();
+    tied.sort_by(|a, b| a.1.total_cmp(&b.1));
+    tied.into_iter().map(|(id, _)| id).collect()
+}
+
+/// The objects that may be left out of the page where it differs in `regions`: those mostly in a
+/// patch and smaller than its smallest holder, or else its holders ([`tied_holders`]). The smallest
+/// holder of each patch alone when those are more than [`MAX_DIFFERING`]; `None` when the holders
+/// are too.
+fn first_candidates(objects: &[(String, NodeId, Rect)], regions: &[Rect]) -> Option<BTreeSet<NodeId>> {
+    let hidden = BTreeSet::new();
+    let mut candidates = BTreeSet::new();
+    let mut holders = BTreeSet::new();
+    for &region in regions {
+        let outer = smallest_holder(objects, region, &hidden);
+        holders.extend(outer.map(|(_, id, _)| *id));
+        // Touching omitted objects can share a patch inside an unchanged background, and a solid
+        // patch can lose several points at its edges on a large page.
+        let mut inner = objects
+            .iter()
+            .filter(|(_, _, b)| region.intersect(*b).area() >= b.area() / 2.0 && outer.is_none_or(|(_, _, bounds)| b.area() < bounds.area()))
+            .map(|(_, id, _)| *id)
+            .peekable();
+        if inner.peek().is_some() {
+            candidates.extend(inner);
+        } else {
+            candidates.extend(tied_holders(objects, region, &hidden));
+        }
+    }
+    if candidates.len() > MAX_DIFFERING {
+        candidates = holders;
+    }
+    (candidates.len() <= MAX_DIFFERING).then_some(candidates)
+}
+
+/// The holders of `regions` to test next, those in `hidden` left out: with `together` every one of
+/// them ([`tied_holders`]), else one for each patch, the first that isn't in `tried` (or its
+/// smallest, so that its patch counts against no other object). Empty when no patch has one left to
+/// try. Adds to `tried` those that are tested without another of the same bounds.
+fn next_candidates(
+    objects: &[(String, NodeId, Rect)],
+    regions: &[Rect],
+    hidden: &BTreeSet<NodeId>,
+    tried: &mut BTreeSet<NodeId>,
+    together: bool,
+) -> BTreeSet<NodeId> {
+    let mut candidates = BTreeSet::new();
+    let mut fresh: BTreeSet<NodeId> = BTreeSet::new();
+    for &region in regions {
+        let tied = tied_holders(objects, region, hidden);
+        if together {
+            if let [only] = tied.as_slice() {
+                tried.insert(*only);
+            }
+            candidates.extend(tied);
+            continue;
+        }
+        let untried = tied.iter().find(|id| !tried.contains(id));
+        fresh.extend(untried);
+        candidates.extend(untried.or(tied.first()));
+    }
+    if !together && fresh.is_empty() {
+        return BTreeSet::new();
+    }
+    tried.extend(fresh);
+    candidates
+}
+
 /// Finds omitted objects and assigns each remaining difference patch to its smallest holder.
 /// Returns the replacement targets and the objects to hide for comparison.
 fn differing_objects(
@@ -2977,18 +3067,16 @@ fn differing_objects(
     regions: &[Rect],
     reflow: bool,
 ) -> Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)> {
-    if regions.is_empty() || regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
+    let too_many_pairs = |regions: &[Rect]| regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS;
+    if regions.is_empty() || too_many_pairs(regions) {
         return None;
     }
     let most = MAX_DIFFERING.min(objects.len() / 2);
-    let holder = |region, hidden: &BTreeSet<NodeId>| {
-        objects.iter().filter(|(_, id, b)| !hidden.contains(id) && inside(region, *b)).min_by(|a, b| a.2.area().total_cmp(&b.2.area()))
-    };
     let mut targets = BTreeSet::new();
     let mut left_out = BTreeSet::new();
     if frame.says_hidden {
         for &region in regions {
-            targets.insert(holder(region, &left_out)?.1);
+            targets.insert(smallest_holder(objects, region, &left_out)?.1);
             if targets.len() > most {
                 return None;
             }
@@ -2996,57 +3084,35 @@ fn differing_objects(
         return Some((targets, left_out));
     }
 
-    // Touching omitted objects can share a patch inside an unchanged background.
-    let mut considered = BTreeSet::new();
-    for &region in regions {
-        let outer = holder(region, &left_out);
-        let mut has_inner = false;
-        // A solid patch can lose several points at its edges on a large page.
-        for (_, id, b) in objects {
-            if region.intersect(*b).area() < b.area() / 2.0 || outer.is_some_and(|(_, _, bounds)| b.area() >= bounds.area()) {
-                continue;
-            }
-            has_inner = true;
-            considered.insert(*id);
-            if considered.len() > MAX_DIFFERING {
-                return None;
-            }
-        }
-        if !has_inner && let Some((_, id, _)) = outer {
-            considered.insert(*id);
-            if considered.len() > MAX_DIFFERING {
-                return None;
-            }
-        }
-    }
-
-    left_out = left_out_of_page(doc, view, objects, &considered, reflow);
+    left_out = left_out_of_page(doc, view, objects, &first_candidates(objects, regions)?, reflow);
     if left_out.len() > most {
         return None;
     }
     let mut without = doc.clone();
     set_shown(&mut without, &left_out, false);
     let (mut diff, mut regions) = view.solid_regions_on_every_page(&without, reflow)?;
-    if !diff.refused(reflow) {
-        return Some((targets, left_out));
-    }
-    if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
-        return None;
-    }
 
-    // Test the holders of the remaining patches with the first omissions hidden.
-    let mut holders = BTreeSet::new();
-    for &region in &regions {
-        if let Some((_, id, _)) = holder(region, &left_out) {
-            holders.insert(*id);
-            considered.insert(*id);
-            if considered.len() > MAX_DIFFERING {
-                return None;
-            }
+    // Test the holders of the remaining patches with the first omissions hidden: all of them at
+    // once, then those that share their bounds one at a time.
+    let mut tried = BTreeSet::new();
+    for round in 0..=MAX_TIED_ROUNDS {
+        if !diff.refused(reflow) {
+            break;
         }
-    }
-    let more = left_out_of_page(&without, view, objects, &holders, reflow);
-    if !more.is_empty() {
+        if too_many_pairs(&regions) {
+            return None;
+        }
+        let candidates = next_candidates(objects, &regions, &left_out, &mut tried, round == 0);
+        if candidates.is_empty() {
+            break;
+        }
+        if candidates.len() > MAX_DIFFERING {
+            continue;
+        }
+        let more = left_out_of_page(&without, view, objects, &candidates, reflow);
+        if more.is_empty() {
+            continue;
+        }
         if left_out.len() + more.len() > most {
             return None;
         }
@@ -3055,14 +3121,12 @@ fn differing_objects(
         (diff, regions) = view.solid_regions_on_every_page(&without, reflow)?;
     }
     if diff.refused(reflow) {
-        if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
+        if too_many_pairs(&regions) {
             return None;
         }
         for region in regions {
-            let id = holder(region, &left_out)?.1;
-            considered.insert(id);
-            targets.insert(id);
-            if considered.len() > MAX_DIFFERING || targets.len() + left_out.len() > most {
+            targets.insert(smallest_holder(objects, region, &left_out)?.1);
+            if targets.len() + left_out.len() > most {
                 return None;
             }
         }
@@ -3081,7 +3145,8 @@ fn set_shown(doc: &mut Document, ids: &BTreeSet<NodeId>, shown: bool) {
 
 /// Finds candidates that can be hidden without a remaining difference in their bounds.
 /// A difference contained by a smaller candidate counts only against that smaller object and others
-/// its size or smaller. Objects with text wrap or descendants with text wrap stay visible.
+/// its size (to [`ART_MARGIN`]) or smaller. Objects with text wrap or descendants with text wrap
+/// stay visible.
 fn left_out_of_page(
     doc: &Document,
     view: &mut PageView,
@@ -3106,13 +3171,20 @@ fn left_out_of_page(
     if regions.len().saturating_mul(bounds.len()) > MAX_PATCH_PAIRS {
         return BTreeSet::new();
     }
-    // Record the area of the smallest candidate that holds each difference.
-    let regions: Vec<(Rect, f64)> = regions
+    // Record the smallest candidate that holds each difference.
+    let regions: Vec<(Rect, Option<Rect>)> = regions
         .into_iter()
-        .map(|region| (region, bounds.iter().filter(|(_, b)| inside(region, *b)).map(|(_, b)| b.area()).fold(f64::INFINITY, f64::min)))
+        .map(|region| (region, bounds.iter().map(|(_, b)| *b).filter(|b| inside(region, *b)).min_by(|a, b| a.area().total_cmp(&b.area()))))
         .collect();
-    let differs = |b: Rect| regions.iter().any(|(region, holder)| *holder >= b.area() && !region.intersect(b).is_zero_area());
+    let differs = |b: Rect| regions.iter().any(|(region, holder)| counts_against(b, *holder) && !region.intersect(b).is_zero_area());
     bounds.iter().filter(|(id, b)| !differs(*b) && !wraps(*id)).map(|(id, _)| *id).collect()
+}
+
+/// Whether a difference whose smallest candidate is `holder` also counts against an object of
+/// `bounds`: one no larger than the holder, or of the same bounds. One that no candidate holds
+/// counts against every object.
+fn counts_against(bounds: Rect, holder: Option<Rect>) -> bool {
+    holder.is_none_or(|holder| holder.area() >= bounds.area() || same_bounds(bounds, holder))
 }
 
 /// The places (among the envelopes of type, as read) of the live envelopes of type in `places`
@@ -8099,6 +8171,84 @@ mod candidate_tests {
         let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
         assert!(omitted.iter().all(|id| kept.node(*id) == doc.node(*id)));
         assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
+    }
+
+    /// A background of another color comes in as the page's art though more objects than are weighed
+    /// at a time reach out of it, and those stay as they are.
+    #[test]
+    fn a_changed_background_is_replaced_under_many_unchanged_tabs() {
+        let gray = |level| vectorcraft_color::Color::rgb(level, level, level);
+        let background = Rect::new(8.0, 20.0, 92.0, 80.0);
+        for count in [MAX_DIFFERING, MAX_DIFFERING + 1] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.layers[0].id;
+            let n = filled_rect(&mut doc, background, gray(0.9));
+            let background_id = doc.insert(Some(layer), 0, n).unwrap();
+            let mut tabs = vec![];
+            for i in 0..count {
+                let (x, y) = (10.0 + 2.4 * (i / 2) as f64, if i % 2 == 0 { 14.0 } else { 68.0 });
+                let n = filled_rect(&mut doc, Rect::new(x, y, x + 1.2, y + 18.0), vectorcraft_color::Color::BLACK);
+                tabs.push(doc.insert(Some(layer), i + 1, n).unwrap());
+            }
+            let mut page = doc.clone();
+            let n = filled_rect(&mut page, background, gray(0.5));
+            page.node_mut(background_id).unwrap().appearance = n.appearance;
+            let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+            let mut view = PageView::new(&frame);
+            let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false)
+                .unwrap_or_else(|| panic!("{count} tabs: the background comes in as the page's art"));
+            assert_ne!(kept.node(background_id), doc.node(background_id), "{count} tabs");
+            assert_eq!(tabs.iter().filter(|id| kept.node(**id) == doc.node(**id)).count(), count);
+            assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && n.ends_with("(1)")), "{notes:?}");
+            assert!(!notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE)), "{notes:?}");
+        }
+    }
+
+    /// A difference counts against its smallest holder and objects of the same bounds or smaller, not
+    /// against a larger object around the holder or over a part of a thin one.
+    #[test]
+    fn a_difference_counts_against_objects_no_larger_than_its_holder() {
+        let square = Rect::new(40.0, 40.0, 60.0, 60.0);
+        let line = Rect::new(0.0, 0.0, 100.0, 0.5);
+        for (bounds, holder, counts) in [
+            (square, None, true),
+            (square, Some(square), true),
+            (square.inflate(0.4, 0.4), Some(square), true),
+            (square.inflate(-5.0, -5.0), Some(square), true),
+            (Rect::new(0.0, 0.0, 100.0, 100.0), Some(square), false),
+            (Rect::new(10.0, -0.9, 60.0, 1.4), Some(line), false),
+        ] {
+            assert_eq!(counts_against(bounds, holder), counts, "{bounds:?} with {holder:?}");
+        }
+    }
+
+    /// Of objects with the same bounds (or a fraction of a point larger or smaller), those that the
+    /// page leaves out stay live and shown, whether the page draws the others or none.
+    #[test]
+    fn an_omitted_object_over_others_of_its_bounds_stays_live() {
+        let gray = |level| vectorcraft_color::Color::rgb(level, level, level);
+        for (drawn, omitted, larger) in [(1, 1, 0.0), (2, 1, 0.0), (0, 2, 0.0), (1, 1, 0.4), (1, 1, -0.4), (0, 2, 0.4)] {
+            let mut doc = black_page(&FOUR[1..]);
+            let layer = doc.layers[0].id;
+            for i in 0..drawn {
+                let n = filled_rect(&mut doc, FOUR[0], gray(0.5 + 0.2 * i as f32));
+                doc.insert(Some(layer), 3 + i, n).unwrap();
+            }
+            let page = doc.clone();
+            for i in 0..omitted {
+                let by = larger * (i + 1) as f64;
+                let n = filled_rect(&mut doc, FOUR[0].inflate(by, by), vectorcraft_color::Color::BLACK);
+                doc.insert(Some(layer), 3 + drawn + i, n).unwrap();
+            }
+            let what = format!("{drawn} drawn, {omitted} left out, {larger} larger");
+            let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+            let mut view = PageView::new(&frame);
+            let (kept, notes) =
+                keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap_or_else(|| panic!("{what}: the layers stay live"));
+            assert_eq!(kept.layers, doc.layers, "{what}");
+            let count = format!("({omitted})");
+            assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with(&count)), "{what}: {notes:?}");
+        }
     }
 
     /// Live art is measured by the art it draws, a symbol instance's by its symbol's.
