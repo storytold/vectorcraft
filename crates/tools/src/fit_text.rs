@@ -155,6 +155,15 @@ fn letters(t: &TextObject) -> BezPath {
     out
 }
 
+/// Is `p` within `tol` of the box of one of `t`'s letters in the document?
+fn on_letters(t: &TextObject, p: Point, tol: f64) -> bool {
+    layout(FontDb::global(), t).glyphs.iter().filter(|g| !g.outline.elements().is_empty()).any(|g| {
+        let mut letter = g.outline.clone();
+        letter.apply_affine(t.xf);
+        craft_geom::Shape::bounding_box(&letter).inflate(tol, tol).contains(p)
+    })
+}
+
 /// 1 for text whose letters rise to the left of a path that runs as its type path does, -1 for
 /// reflected text.
 fn side(t: &TextObject) -> f64 {
@@ -293,6 +302,10 @@ impl DistanceDrag {
         let (text, record) = fitted(cx.doc.node(id)?)?;
         let group = cx.doc.parent_of(id)?;
         if !cx.selection.guides.is_empty() || (selected != id && selected != group) || !cx.doc.is_editable(id) {
+            return None;
+        }
+        // Type on a path is hit anywhere in the box around its path, which the path it follows is in too.
+        if !on_letters(text, p, cx.point_tol()) {
             return None;
         }
         let source = cx.doc.node(group)?.children()?.iter().find(|n| n.id == record.path)?;
@@ -839,7 +852,8 @@ mod tests {
         let (two, apart) = measured(&d);
         // One glyph takes 1.1 pt of tracking, and two take 2.24 pt.
         assert!((one, two) == (1, 2) && (apart - joined - 1.14).abs() > 0.2, "{joined} {apart}");
-        for (from, longer, glyphs) in [(50.0, 3.1, 2), (50.0, -4.1, 2), (100.0, -3.9, 1)] {
+        // From 100, the letters apart are at most 1.76 pt shorter and the ligature at least 4.4 pt.
+        for (from, longer, glyphs) in [(50.0, 3.1, 2), (50.0, -4.1, 2), (100.0, -4.9, 1)] {
             track_fi(&mut d, text, from);
             let before = measured(&d).1;
             let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();

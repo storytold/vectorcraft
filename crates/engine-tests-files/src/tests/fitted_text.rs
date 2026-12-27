@@ -467,9 +467,19 @@ fn contour_numbers_stay_current_when_an_edit_also_rebuilds_art() {
 fn drag(s: &mut Session, from: Point, to: Point) {
     let v = ViewInfo::default();
     for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
-        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(Mods::default()), v).unwrap();
+        let asked = s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(Mods::default()), v).unwrap();
+        switch(s, asked);
     }
     assert!(!s.in_interaction());
+}
+
+/// Loads the tool that `asked` names, as the window does.
+fn switch(s: &mut Session, asked: Vec<UiRequest>) {
+    for request in asked {
+        if let UiRequest::SwitchTool(tool) = request {
+            s.select_tool(&tool, ViewInfo::default()).unwrap();
+        }
+    }
 }
 
 /// The menu item loads the tool, a click on a path places the text and the tool before is back. A
@@ -523,7 +533,8 @@ fn escape_places_nothing() {
     s.execute(FIT, &json!({})).unwrap();
     let before = steps(&s);
     s.pointer(&PointerEvent::new(PointerKind::Move, 400.0, 200.0), v).unwrap();
-    s.tool_key(vectorcraft_tools::ToolKey::Escape, Mods::default(), v).unwrap();
+    let asked = s.tool_key(vectorcraft_tools::ToolKey::Escape, Mods::default(), v).unwrap();
+    switch(&mut s, asked);
     assert_eq!((s.tool_id(), steps(&s)), ("pen", before));
     assert!(matches!(text(&s, id).kind, TextKind::Point));
 }
