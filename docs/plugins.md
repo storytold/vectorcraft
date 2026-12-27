@@ -497,9 +497,9 @@ A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can'
   permission, so installing a tool always asks the user, as a [panel](#panels) does.
 
 **In the app.** The tool joins the end of its group in the toolbar, the All Tools drawer and Edit › Keyboard Shortcuts
-when the plug-in is installed, and leaves them when it is removed. Its name is followed by `(Plug-in)`. A toolbar
-without the group (Basic leaves some out) does not show it, and the All Tools drawer does. A toolbar the user edited is
-left as it is: the tool is dragged into it from the drawer, and keeps its place there while the plug-in is not
+when the plug-in is installed, and leaves them when it is removed. It shows the plug-in's name, followed by
+`(Plug-in)` only when a built-in tool has the same name. A toolbar without the group (Basic leaves some out) does not show it, and the
+All Tools drawer does. A toolbar the user edited is left as it is: the tool is dragged into it from the drawer, and keeps its place there while the plug-in is not
 installed. In Safe Mode no tool is listed. Double-clicking the tool opens a dialog with its `params`; the values stay
 its options, also after a restart. When another version of the plug-in is installed while the dialog is open, OK keeps
 the values of the parameters the new manifest still declares, brought into its ranges, and a parameter whose value it no

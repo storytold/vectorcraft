@@ -83,7 +83,7 @@ impl Owner {
             Owner::Tools => Some(tl!("Tools").to_string()),
             Owner::Toolbar(id) => toolbar(*id),
             Owner::Strip(parent, first) => match tool_info(first) {
-                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", &crate::i18n::tool_name(crate::i18n::current(), tool))])),
                 None => parent.name(toolbar),
             },
         }
@@ -237,9 +237,10 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
 
 /// A tool's name with the key that picks it in the window of `ctx`, as its button's tip shows it.
 pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
+    let name = crate::i18n::tool_name(crate::i18n::current(), t);
     match commands::chord(ctx, &CommandRef::new(format!("tool:{}", t.id))) {
-        Some(chord) => format!("{} ({})", tl!(t.label), chord.display(crate::keymap::platform())),
-        None => tl!(t.label).to_string(),
+        Some(chord) => format!("{name} ({})", chord.display(crate::keymap::platform())),
+        None => name.into_owned(),
     }
 }
 

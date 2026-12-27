@@ -1303,18 +1303,23 @@ const TOOL_NAMES: &[(&str, &str)] = &[
     ("Page Tool", "printTiling"),
 ];
 
-/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
-/// list [`TOOL_NAME_PREFIX`] cites.
+/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), a name of the list
+/// [`TOOL_NAME_PREFIX`] cites, or a plug-in's name with or without "(Plug-in)" after it. A plug-in's
+/// name never hides an id or a name of a built-in tool.
 fn tool_named(name: &str) -> Option<&'static str> {
-    let tools = || vectorcraft_tools::catalog::tools();
-    if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
-        return Some(t.id);
-    }
-    let rest = name.strip_prefix(TOOL_NAME_PREFIX)?;
-    if let Some((_, id)) = TOOL_NAMES.iter().find(|(n, _)| *n == rest) {
-        return vectorcraft_tools::tool_info(id).map(|t| t.id);
-    }
-    tools().find(|t| t.label == rest).map(|t| t.id)
+    use vectorcraft_tools::catalog::{all_tools, plugin_tools};
+    use vectorcraft_tools::plugin_tool::named_with_suffix;
+    let built_in = |label: &str| all_tools().find(|t| t.label == label);
+    let plug_in = |label: &str| named_with_suffix(label).or_else(|| plugin_tools().into_iter().find(|t| t.label == label));
+    let rest = name.strip_prefix(TOOL_NAME_PREFIX);
+    let cited = rest.and_then(|rest| TOOL_NAMES.iter().find(|(n, _)| *n == rest)).map(|(_, id)| *id);
+    vectorcraft_tools::tool_info(name)
+        .or_else(|| built_in(name))
+        .or_else(|| vectorcraft_tools::tool_info(cited?))
+        .or_else(|| built_in(rest?))
+        .or_else(|| plug_in(name))
+        .or_else(|| plug_in(rest?))
+        .map(|t| t.id)
 }
 
 /// `app.selectTool(name)`: chooses the tool `name` names ([`tool_named`]) and gives `true`. The
