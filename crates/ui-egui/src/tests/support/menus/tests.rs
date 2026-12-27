@@ -95,3 +95,8 @@ fn words_of(app: &VectorcraftApp, id: u64) -> Vec<(usize, String)> {
     let text = case_text(app, id).plain_text();
     text.split_whitespace().map(|w| (text.find(w).unwrap(), w.to_owned())).collect()
 }
+
+/// The positions of the separators among `nodes`.
+fn separators(nodes: &[Node]) -> Vec<usize> {
+    nodes.iter().enumerate().filter(|(_, n)| matches!(n, Node::Separator)).map(|(i, _)| i).collect()
+}

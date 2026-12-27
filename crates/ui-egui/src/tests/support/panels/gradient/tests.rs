@@ -17,6 +17,11 @@ struct Rig {
 }
 
 impl Rig {
+    /// Whether the control named `label` is disabled.
+    fn disabled(&self, label: &str) -> bool {
+        self.fixture.tree().is_disabled_key(self.target(label).node)
+    }
+
     /// The panel alone.
     fn new(app: VectorcraftApp) -> Self {
         Self::with(app, show)

@@ -1,0 +1,1 @@
+After ArtCraft ended a session, a new sign-in of the same account in another Craft app counts as signed in, also for AI Enlarge. Preferences > ArtCraft Account reads it when the window comes back to the front. When the shared list of accounts cannot be read as a sign-out ends, the account that is still on the list does not count as signed in later.

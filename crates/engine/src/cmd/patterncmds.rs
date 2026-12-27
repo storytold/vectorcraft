@@ -27,6 +27,7 @@ use super::clipboard::resources::SwatchChoices;
 use super::edit::{outermost, outermost_once, selected_roots};
 use super::object::transform_character_tiles;
 use super::pathops::Beside;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
     matrix_param, ok, patternlib, switch_or, targets, text_param, u64_req,
@@ -49,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Pattern Art",
             [],
             None,
-            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch and options; an unpainted rectangle at the back of the art (or at the back of one selected group, as pattern.placeArt places it) becomes the tile and is left out of the tile art, otherwise the tile keeps its size and moves as far as the art's bounds moved from the old tile art's (with Size Tile to Art on, the tile fits the new art); every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art and tile match the pattern's already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
+            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch and options; an unpainted rectangle at the back of the art (or at the back of one selected group, as pattern.placeArt places it) becomes the tile and is left out of the tile art, otherwise the tile keeps its size and moves as far as the art's bounds moved from the old tile art's, and a pattern as pattern.new makes it takes the art's bounds as its tile unless they have no width or no height (with Size Tile to Art on, the tile fits the new art); every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art and tile match the pattern's already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
             can_replace_pattern_art,
             pattern_replace_art
         ),
@@ -121,11 +122,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Pattern",
             [],
             None,
-            "{name} delete a pattern and its swatches; every paint of it, new art's fill and stroke included, becomes none → {unpainted: the number of document paints cleared}",
+            "{name|names: [names]} delete a pattern, or several in one undo step, and their swatches; every paint of them, new art's fill and stroke included, becomes none; a name that is no pattern and a pattern that is being edited are refused with nothing deleted → {unpainted: the number of document paints cleared}",
             has_doc,
             pattern_delete
         ),
         cmd!(query "pattern.list", "List Patterns", [], None, "{} → {patterns: [{name, tileType, width, height, ...}], editing?}", has_doc, pattern_list),
+        cmd!(
+            "pattern.new",
+            "New Empty Pattern",
+            [],
+            None,
+            "{name? (trimmed; blank: New Pattern N; a taken name gets a number)} make a pattern with no art, a 10 × 10 pt grid tile and a swatch; it draws nothing until object.pattern.replaceArt or object.pattern.edit gives it art → {name}",
+            has_doc,
+            pattern_new
+        ),
         cmd!(
             "pattern.transform",
             "Transform Patterns",
@@ -168,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout (except that Knockout Group is off with a visible 3D effect) and opacity mask (on a single object, or on a group around several), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
+            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation and opacity mask (on a single object, or on a group around several, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the art knock itself out), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
             has_repeat,
             repeat_release
         ),
@@ -186,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency (except that Knockout Group is off with a visible 3D effect) and object attributes; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, or in a clipping path (where a symbol instance adds nothing to the region) kept linked → {ids, linkedSampledSymbols?, warning?}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, or in a clipping path (where a symbol instance adds nothing to the region) kept linked → {ids, linkedSampledSymbols?, warning?: copies stayed linked, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
             has_repeat,
             repeat_expand
         ),
@@ -293,14 +303,24 @@ pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
 }
 
 fn unique_pattern_name(d: &Document, base: &str) -> String {
-    if d.pattern(base).is_none() && !d.swatch_name_taken(base) {
+    let taken = taken_pattern_names(d);
+    if !taken.contains(base) {
         return base.to_string();
     }
-    (2..).map(|i| format!("{base} {i}")).find(|n| d.pattern(n).is_none() && !d.swatch_name_taken(n)).unwrap_or_else(|| base.to_string())
+    (2..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| base.to_string())
 }
 
 fn next_pattern_name(d: &Document) -> String {
-    (1..).map(|i| format!("New Pattern {i}")).find(|n| d.pattern(n).is_none() && !d.swatch_name_taken(n)).unwrap_or_else(|| "New Pattern".to_string())
+    let taken = taken_pattern_names(d);
+    (1..).map(|i| format!("New Pattern {i}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| "New Pattern".to_string())
+}
+
+/// The names a new pattern cannot have: those of the patterns, the swatches (`[Registration]` too)
+/// and the color groups.
+fn taken_pattern_names(d: &Document) -> HashSet<&str> {
+    let patterns = d.patterns.iter().map(|p| p.name.as_str());
+    let swatches = d.swatches_iter().map(|w| w.name.as_str()).chain([vectorcraft_color::swatch::REGISTRATION]);
+    patterns.chain(swatches).chain(d.swatch_groups.iter().map(|g| g.name.as_str())).collect()
 }
 
 /// The options of a pattern that a caller gives with its art (`document.patch`), as the document
@@ -499,6 +519,20 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// `pattern.new`: a pattern with no art and its swatch, as one undo step.
+fn pattern_new(s: &mut Session, p: &Value) -> Result<Value> {
+    let wanted = text_param(p, "name", "pattern.new")?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let name = s.edit("New Pattern", |d, _| {
+        let name = match &wanted {
+            Some(n) => unique_pattern_name(d, n),
+            None => next_pattern_name(d),
+        };
+        add_pattern(d, PatternDef::new(&name, vec![]));
+        Ok(name)
+    })?;
+    Ok(json!({ "name": name }))
+}
+
 fn pattern_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.edit";
     let name = match text_param(p, "name", C)? {
@@ -563,7 +597,8 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
 /// undo step (`object.pattern.replaceArt`). The pattern keeps its name, swatch and options. An
 /// unpainted rectangle at the back of the art becomes the tile ([`tile_and_art`]); without one the
 /// tile keeps its size and moves as far as the art's bounds moved from the old tile art's, so art
-/// drawn anywhere stays in its tile. With Size Tile to Art on, the tile fits the new art. Paints
+/// drawn anywhere stays in its tile. The tile of a pattern with no art that still has the tile
+/// `pattern.new` gives becomes the art's bounds. With Size Tile to Art on, the tile fits the new art. Paints
 /// refer to a pattern by name, so every fill and stroke of it draws the new tile. The art stays
 /// where it is, selected as before. Art and a tile that match the pattern's already record nothing.
 fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
@@ -583,6 +618,8 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     next.tile = match (marked, nodes_bounds_alike([&def.art, &src], d)) {
         (Some(tile), _) => tile,
         (None, [Some(was), Some(now)]) => def.tile + (now.origin() - was.origin()),
+        // A pattern as `pattern.new` makes it, whose tile was never set.
+        (None, [None, Some(now)]) if def.tile == PatternDef::new(&name, vec![]).tile && now.area() > 0.0 => now,
         (None, _) => def.tile,
     };
     next.art = src.clone();
@@ -821,7 +858,7 @@ pub(crate) fn check_edited_tile(before: &Document, d: &Document) -> Result<()> {
 /// pattern gets its definition back, its name included when Pattern Options renamed it while it was
 /// edited and no other pattern, swatch or color group has taken that name since. A new pattern is
 /// removed with its swatches, and every paint of it left in the document and in the fill, stroke
-/// and appearance new art takes becomes no paint ([`forget_pattern`]).
+/// and appearance new art takes becomes no paint ([`forget_patterns`]).
 fn pattern_cancel(s: &mut Session, _: &Value) -> Result<Value> {
     let changed = s.edit("Cancel Pattern Editing", |d, sel| {
         let (pe, _) = leave_edit(d, sel)?;
@@ -840,7 +877,7 @@ fn pattern_cancel(s: &mut Session, _: &Value) -> Result<Value> {
                 Ok(back.map(|old| (pe.pattern, Some(old))))
             }
             None => {
-                forget_pattern(d, &pe.pattern);
+                forget_patterns(d, std::slice::from_ref(&pe.pattern));
                 Ok(Some((pe.pattern, None)))
             }
         }
@@ -864,18 +901,24 @@ fn pattern_paints<'a>(name: &'a str, to: Option<&'a str>) -> impl FnMut(&Paint) 
     }
 }
 
-/// Remove pattern `name` from `d`: its definition and every swatch, grouped or not, whose paint is
-/// the pattern. Every paint of the pattern left anywhere in the document (the art, opacity masks,
+/// A [`PaintFn`] that puts no paint in place of each paint of the patterns `names`.
+fn no_pattern_paints(names: &HashSet<&str>) -> impl FnMut(&Paint) -> Option<Paint> {
+    move |p| matches!(p, Paint::Pattern { pattern, .. } if names.contains(pattern.as_str())).then_some(Paint::None)
+}
+
+/// Remove the patterns `names` from `d`: their definitions and every swatch, grouped or not, whose
+/// paint is one of them. Every paint of them left anywhere in the document (the art, opacity masks,
 /// type, symbol definitions, graph designs, graphs' stored series and label paints, other patterns'
 /// tiles, graphic and character styles and the art of brushes) becomes no paint. Returns the number of such paints.
-fn forget_pattern(d: &mut Document, name: &str) -> usize {
-    d.patterns.retain(|p| p.name != name);
-    let is_it = |sw: &vectorcraft_color::Swatch| matches!(&sw.paint, Paint::Pattern { pattern, .. } if pattern == name);
-    d.swatches.retain(|sw| !is_it(sw));
+fn forget_patterns(d: &mut Document, names: &[String]) -> usize {
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    d.patterns.retain(|p| !names.contains(p.name.as_str()));
+    let is_one = |sw: &vectorcraft_color::Swatch| matches!(&sw.paint, Paint::Pattern { pattern, .. } if names.contains(pattern.as_str()));
+    d.swatches.retain(|sw| !is_one(sw));
     for g in &mut d.swatch_groups {
-        g.swatches.retain(|sw| !is_it(sw));
+        g.swatches.retain(|sw| !is_one(sw));
     }
-    super::swatch::map_all_paints(d, &mut pattern_paints(name, None))
+    super::swatch::map_all_paints(d, &mut no_pattern_paints(&names))
 }
 
 /// Apply `f` to the fill and stroke new art takes and to the paints of its template appearance. A
@@ -1109,7 +1152,7 @@ fn swatch_name_clash(d: &Document, old: &str, new: &str) -> bool {
 }
 
 /// Rename a pattern in swatches, paints and the edit record. Of the swatches named `old`, only the
-/// pattern's own take the new name. The paints are renamed wherever [`forget_pattern`] clears them.
+/// pattern's own take the new name. The paints are renamed wherever [`forget_patterns`] clears them.
 pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
     for sw in d.swatches_iter_mut() {
         if sw.name == old && pattern_name(&sw.paint).is_some_and(|p| p == old) {
@@ -1126,15 +1169,17 @@ pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
 
 fn pattern_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pattern.delete";
-    let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
-    if s.doc()?.doc.pattern(&name).is_none() {
+    let names = super::swatch::names_param(p, C)?;
+    let d = &s.doc()?.doc;
+    let held: HashSet<&str> = d.patterns.iter().map(|x| x.name.as_str()).collect();
+    if let Some(name) = names.iter().find(|n| !held.contains(n.as_str())) {
         return Err(bad(C, format!("no pattern `{name}`")));
     }
-    if editing(s).is_some_and(|e| e.pattern == name) {
+    if editing(s).is_some_and(|e| names.contains(&e.pattern)) {
         return Err(bad(C, "finish editing the pattern first"));
     }
-    let n = s.edit("Delete Pattern", |d, _| Ok(forget_pattern(d, &name)))?;
-    map_new_art_paints(s, &mut pattern_paints(&name, None))?;
+    let n = s.edit("Delete Pattern", |d, _| Ok(forget_patterns(d, &names)))?;
+    map_new_art_paints(s, &mut no_pattern_paints(&names.iter().map(String::as_str).collect()))?;
     Ok(json!({ "unpainted": n }))
 }
 
@@ -1243,7 +1288,11 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
     check_repeat_parent(&s.doc()?.doc, &roots, cmd)?;
     let id = s.edit(label, |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |nodes| Node::new(id, NodeKind::Repeat(make(nodes))))?;
+        super::textwrap::wrap_objects(d, &roots, |nodes| {
+            let mut repeat = Node::new(id, NodeKind::Repeat(make(nodes)));
+            repeat.gather_text_wrap();
+            repeat
+        })?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -1305,7 +1354,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     let reps = repeat_targets(s, p, "object.repeat.release")?;
     // The last Repeater released, with its settings as they are before the edit takes it apart.
     let remembered = super::repeater::last::of(s, &reps);
-    let ids = s.edit("Release Repeat", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Repeat", &reps, |d, sel| {
         let mut out = vec![];
         let mut selected = vec![];
         let mut released = Beside::replacing(d, &reps);
@@ -1361,11 +1410,12 @@ fn past_expansion_limit(label: &str) -> EngineError {
     EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit"))
 }
 
-/// Live object `n` as the group that `expanded` holds, with `n`'s own look. Each copy in it gets its
-/// own ids, and what the copy records by id (the objects on a path, a connector's ends) names them.
+/// Live object `n`, its knockout settled ([`super::live::settle_knockouts`]), as the group that
+/// `expanded` holds, with `n`'s own look. Each copy in it gets its own ids, and what the copy records
+/// by id (the objects on a path, a connector's ends) names them.
 fn nested_group(d: &mut Document, n: &Node, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-    super::live::keep_own_look(n, &mut group);
+    super::live::keep_own_look(n, &mut group, false);
     for copy in group.children_mut().into_iter().flatten() {
         *copy = Arc::new(d.reid_with_connectors(copy));
     }
@@ -1409,23 +1459,27 @@ pub(super) fn editable_repeats(s: &Session, mut ids: Vec<NodeId>, command: &str)
 
 fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let reps = repeat_targets(s, p, "object.repeat.expand")?;
-    let linked = s.edit_with_placed_backdrops("Expand Repeat", |d, sel, placed| {
+    let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Vec<NodeId>> {
         let mut work = RepeatExpansion::new(placed);
         for r in &reps {
             work.replace(d, *r, false)?;
         }
         sel.set(reps.iter().copied());
         Ok(work.linked_sampled_symbols)
-    })?;
+    };
+    let (linked, wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Expand Repeat", expand))?;
     let mut reply = ids_json(&reps);
     report_linked_sampled_symbols(&mut reply, &linked);
+    warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
 pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     if !ids.is_empty() {
+        let warning = "Sampled symbol copies in perspective, in a clipping path, or with visible fill or stroke effects remain linked.";
         reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
-        reply["warning"] = json!("Sampled symbol copies in perspective, in a clipping path, or with visible fill or stroke effects remain linked.");
+        reply["warning"] = json!(warning);
+        reply["warningDetails"] = json!([warning]);
     }
 }
 
@@ -1454,7 +1508,12 @@ impl<'a> RepeatExpansion<'a> {
     /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
     /// Flattening a selected descendant uses one placement for all selected source roots.
     pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
-        let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let Some(mut n) = d.node(id).cloned() else { return Ok(()) };
+        // The Repeats in it that become copies too, with `nested`, need their own settings before
+        // they are laid out in it.
+        let enclosing = super::live::in_knockout_group(d, id);
+        super::live::settle_knockouts(&mut n, enclosing, &|r| pattern::is_repeat(r) && (nested || r.id == id));
+        let _marks = super::intertwine::marks_around(d, id);
         let mut art = self.copies(d, &n, tracked)?;
         let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
         let clip = InstanceClip::of(d, id);
@@ -1473,8 +1532,9 @@ impl<'a> RepeatExpansion<'a> {
         self.linked_sampled_symbols
     }
 
-    /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
-    /// attributes ([`super::live::keep_own_look`]), for the caller to settle
+    /// Repeat `n`, its knockout settled ([`super::live::settle_knockouts`]), as a group of its
+    /// copies that draws as `n` did, with `n`'s object effects and attributes
+    /// ([`super::live::keep_own_look`]), for the caller to settle
     /// ([`vectorcraft_render::effects::settle_object_pieces`]).
     fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
         let expanded = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left);
@@ -1497,7 +1557,7 @@ impl<'a> RepeatExpansion<'a> {
         tracked: &mut HashMap<NodeId, Vec<NodeId>>,
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-        super::live::keep_own_look(n, &mut group);
+        super::live::keep_own_look(n, &mut group, false);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
@@ -1509,7 +1569,10 @@ impl<'a> RepeatExpansion<'a> {
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
     /// the art it draws. The Pathfinder effects of each of these objects stay on its group only for the
-    /// faces that its 3D effect builds. `label` starts the error of an expansion past the limit.
+    /// faces that its 3D effect builds. The parts that Intertwine groups raise stay marked in a compound
+    /// shape or a group with a Pathfinder effect in `art`; the caller holds
+    /// [`super::intertwine::marks_around`] for one around it. `label` starts the error of an expansion
+    /// past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         let solid = holds_repeat(art) && vectorcraft_render::effects::in_faces(d, art.id);
         self.expand_nested_at(d, art, (false, solid), label)?;
@@ -1521,6 +1584,21 @@ impl<'a> RepeatExpansion<'a> {
     /// a 3D effect around it builds faces from with `solid`. The copies have new ids, so the document
     /// does not tell their place.
     fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, (clipping, solid): (bool, bool), label: &str) -> Result<()> {
+        if !holds_repeat(art) {
+            return Ok(());
+        }
+        // The Repeats and the envelopes that become their art below. Other live objects stay as they
+        // are, also those with a Repeat in their opacity mask only.
+        super::live::settle_knockouts(art, false, &|n| match &n.kind {
+            NodeKind::Repeat(_) => true,
+            NodeKind::Envelope { content, .. } => content.iter().any(|member| holds_repeat(member)),
+            _ => false,
+        });
+        self.expand_settled(d, art, (clipping, solid), label)
+    }
+
+    /// [`Self::expand_nested_at`] once the knockout of what becomes copies is settled.
+    fn expand_settled(&mut self, d: &mut Document, art: &mut Node, (clipping, solid): (bool, bool), label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
@@ -1541,7 +1619,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, (clipping, solid), |d, n| {
+                *art = super::live::envelope_art(d, art, false, (clipping, solid), |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -1551,11 +1629,13 @@ impl<'a> RepeatExpansion<'a> {
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
             self.expand_nested_at(d, Arc::make_mut(&mut mask.art), (false, false), label)?;
         }
+        // `art` need not be in `d`, so what is around its members is known only here.
+        let _marks = vectorcraft_render::effects::holds_pathfinder(art).then(vectorcraft_doc::intertwine::MarkRaised::enter);
         // The art that a clip group clips is in no clipping path, as in `settle_object_pieces`.
         let clips = art.clips();
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
             let clipping = if clips { index == 0 } else { clipping };
-            self.expand_nested_at(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
+            self.expand_settled(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
         }
         Ok(())
     }
@@ -1583,6 +1663,11 @@ impl<'a> RepeatExpansion<'a> {
             mark_materialized_samples(art, self.placed);
             if let Some(id) = final_ids.get_mut(&original_id) {
                 *id = art.id;
+            }
+            // The Repeats in the symbol's art become copies too. Nothing here tells what is around
+            // the instance, so they get the setting they need in a knockout group.
+            if nested {
+                super::live::settle_knockouts(art, true, &pattern::is_repeat);
             }
         }
         if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
@@ -1746,6 +1831,49 @@ mod expansion_tests {
     use vectorcraft_doc::{Appearance, Symbol};
 
     include!("../tests/support/cmd/patterncmds/expansion_tests.rs");
+
+    /// An envelope with a Repeat and an Intertwine becomes its art. The copy of the raised member stays
+    /// marked in a compound shape, although the art is not in the document yet.
+    #[test]
+    fn a_nested_envelope_in_a_compound_shape_keeps_the_marks_on_raised_copies() {
+        use vectorcraft_doc::live::{EnvelopeKind, WARP_NET};
+
+        let square = |id: u64, x: f64| {
+            Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            )
+        };
+        for (compound, marks) in [(true, 1), (false, 0)] {
+            let mut back = square(1, 0.0);
+            back.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, -5.0, 10.0, 15.0))));
+            let woven = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(square(2, 5.0))] });
+            let repeat = Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(square(4, 30.0))], 90.0, 5.0)));
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(woven), Arc::new(repeat)],
+                kind: Box::new(warp),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let mut art = Node::group(NodeId(7), vec![Arc::new(Node::new(NodeId(6), envelope))]);
+            art.extras_mut().compound_shape = compound;
+            let mut doc = Document::new(100.0, 100.0);
+            doc.raise_next_id(100);
+            let mut placed = HashSet::new();
+            RepeatExpansion::new(&mut placed).expand_nested(&mut doc, &mut art, "Expand").unwrap();
+            let (mut live, mut clips, mut marked) = (0, 0, 0);
+            art.walk(&mut |n| {
+                live += usize::from(vectorcraft_doc::live::is_live(n));
+                clips += usize::from(n.clips());
+                marked += usize::from(n.extras().raised_copy);
+            });
+            assert_eq!((live, clips, marked), (0, 1, marks), "compound {compound}");
+        }
+    }
 
     #[test]
     fn a_tracked_sampled_instance_follows_its_materialized_root() {
@@ -1934,6 +2062,38 @@ mod expansion_tests {
             });
             assert!(own > 1, "group: {on_group}, repeat: {on_repeat}, {own} copies");
             assert_eq!(characters, if on_group || on_repeat { 0 } else { own }, "group: {on_group}, repeat: {on_repeat}");
+        }
+    }
+
+    /// An envelope around a nested Repeat becomes a group with Knockout Group Off, as its parts never
+    /// knock each other out. One with a Repeat in its opacity mask only stays live and keeps On.
+    #[test]
+    fn a_nested_repeat_leaves_the_knockout_of_an_envelope_that_stays_live() {
+        use vectorcraft_doc::Knockout;
+        for in_mask in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let square = |doc: &mut Document| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look.clone()));
+            let source = square(&mut doc);
+            let grid = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![source], 2.0, 2.0)));
+            let (content, mask) = if in_mask { (square(&mut doc), Some(grid)) } else { (Arc::new(grid), None) };
+            let envelope = NodeKind::Envelope {
+                content: vec![content],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let mut art = Node::new(doc.alloc_id(), envelope);
+            art.knockout = Knockout::On;
+            if let Some(mask) = mask {
+                art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            }
+            RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+            assert!(!holds_repeat(&art), "in the mask: {in_mask}");
+            assert_eq!(matches!(art.kind, NodeKind::Envelope { .. }), in_mask);
+            assert_eq!(art.knockout, if in_mask { Knockout::On } else { Knockout::Off }, "in the mask: {in_mask}");
         }
     }
 

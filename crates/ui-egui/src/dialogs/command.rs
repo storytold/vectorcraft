@@ -179,8 +179,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let history_restores = guarded_doc.map(|st| st.history_restores);
     let rollbacks = guarded_doc.filter(|_| guard_rollbacks).map(|st| st.rollbacks);
     params.retain(|k, _| !k.starts_with("__"));
-    let radial_mirror = app.session.prefs.repeat_preview_radial_mirror;
-    let previews = if repeat_targets.is_some() { first_selected_previews(app, radial_mirror) } else { previews(command) };
+    let previews = if repeat_targets.is_some() { first_selected_previews(app) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
@@ -953,15 +952,14 @@ fn previews(command: &str) -> bool {
 }
 
 /// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
-/// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid repeat does: the public page
-/// for the grid options lists a Preview checkbox, and the radial and mirror pages do not. A Radial or Mirror repeat
-/// does while `radial_mirror` (Preferences › General › Repeat › Preview in Radial and Mirror Repeat Options) is on.
-fn first_selected_previews(app: &VectorcraftApp, radial_mirror: bool) -> bool {
+/// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid, Radial or Mirror repeat
+/// does. The public page for the grid options lists a Preview checkbox; the one for radial and mirror repeats is
+/// VectorCraft's own. A Repeater does not: its options are in Repeater Style.
+fn first_selected_previews(app: &VectorcraftApp) -> bool {
     let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
     let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };
     match spec.kind {
-        RepeatKind::Grid { .. } => true,
-        RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => radial_mirror,
+        RepeatKind::Grid { .. } | RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => true,
         RepeatKind::Repeater(_) => false,
     }
 }
@@ -1091,6 +1089,7 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("object.rasterize", "background") => Some(RASTERIZE_BACKGROUNDS),
         ("object.mesh.create", "appearance") => Some(MESH_APPEARANCES),
         ("object.repeat.options", "gridType") => Some(REPEAT_GRID_TYPES),
+        (crate::menus::smart_guides::ANGLES, "angles") => Some(crate::menus::smart_guides::ANGLE_SETS),
         (crate::menus::snapping_presets::COMMAND, "preset") => Some(crate::menus::snapping_presets::CHOICES),
         _ => None,
     }
@@ -1217,47 +1216,39 @@ mod tests {
         assert!(app.command_dialog.open.is_none());
     }
 
-    /// Repeat Options opened with only some of its fields previews by its target's kind: Grid always, Radial and
-    /// Mirror only with Preview in Radial and Mirror Repeat Options on.
+    /// Repeat Options opened with only some of its fields still previews.
     #[test]
-    fn repeat_options_with_some_fields_preview_by_the_target_kind() {
-        for (make, key, value, needs_pref) in [
-            ("object.repeat.grid", "cols", json!(4), false),
-            ("object.repeat.radial", "radius", json!(40.0), true),
-            ("object.repeat.mirror", "angle", json!(30.0), true),
+    fn repeat_options_with_some_fields_preview() {
+        for (make, key, value) in [
+            ("object.repeat.grid", "cols", json!(4)),
+            ("object.repeat.radial", "radius", json!(40.0)),
+            ("object.repeat.mirror", "angle", json!(30.0)),
         ] {
-            for on in [false, true] {
-                let mut app = windowed();
-                app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-                app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": on})).unwrap();
-                let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-                app.run(make, json!({"ids": [id]})).unwrap();
-                app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {key: value}})).unwrap();
-                let previews = app.command_dialog.open.as_ref().unwrap().previews;
-                assert_eq!(previews, on || !needs_pref, "{make} with the preference {on}");
-            }
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            app.run(make, json!({"ids": [id]})).unwrap();
+            app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {key: value}})).unwrap();
+            assert!(app.command_dialog.open.as_ref().unwrap().previews, "{make}");
         }
     }
 
     /// With a Radial repeat selected before an older Grid repeat, Repeat Options shows the Radial repeat's fields
-    /// and previews as Radial Repeat Options does.
+    /// and previews.
     #[test]
-    fn repeat_options_preview_follows_the_first_selected_repeat() {
-        for on in [false, true] {
-            let mut app = windowed();
-            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-            app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": on})).unwrap();
-            let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-            let grid = app.run("object.repeat.grid", json!({"ids": [a]})).unwrap()["id"].clone();
-            let b = app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].clone();
-            let radial = app.run("object.repeat.radial", json!({"ids": [b]})).unwrap()["id"].clone();
-            assert!(grid.as_u64() < radial.as_u64(), "the Grid repeat is the older one");
-            app.run("select.set", json!({"ids": [radial, grid]})).unwrap();
-            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-            let open = app.command_dialog.open.as_ref().unwrap();
-            assert!(open.opening.contains_key("radius") && !open.opening.contains_key("cols"), "the Radial repeat fills the fields");
-            assert_eq!(open.previews, on, "Radial first with the preference {on}");
-        }
+    fn repeat_options_follow_the_first_selected_repeat() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let grid = app.run("object.repeat.grid", json!({"ids": [a]})).unwrap()["id"].clone();
+        let b = app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let radial = app.run("object.repeat.radial", json!({"ids": [b]})).unwrap()["id"].clone();
+        assert!(grid.as_u64() < radial.as_u64(), "the Grid repeat is the older one");
+        app.run("select.set", json!({"ids": [radial, grid]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let open = app.command_dialog.open.as_ref().unwrap();
+        assert!(open.opening.contains_key("radius") && !open.opening.contains_key("cols"), "the Radial repeat fills the fields");
+        assert!(open.previews, "the Radial repeat previews");
     }
 
     #[test]
@@ -1290,7 +1281,6 @@ mod tests {
     fn radial_repeat_options_refuse_a_different_repeat_selection() {
         let mut app = windowed();
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
         let mut make = |x, instances| {
             let source = app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 20, "height": 20})).unwrap();
             let repeat = app.run("object.repeat.radial", json!({"ids": [source["id"]], "instances": instances})).unwrap();
@@ -1318,7 +1308,6 @@ mod tests {
     fn repeat_options_refuse_a_repeat_converted_in_place() {
         let mut app = windowed();
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
         let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
         let radial = app.run("object.repeat.radial", json!({"ids": [source["id"]]})).unwrap();
         crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
@@ -1370,7 +1359,6 @@ mod tests {
         ] {
             let mut app = windowed();
             app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-            app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
             let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
             app.run(make, json!({"ids": [source["id"]], key: own})).unwrap();
             let before = repeat_value(&app, key).unwrap();

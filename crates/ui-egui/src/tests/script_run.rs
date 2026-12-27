@@ -447,6 +447,8 @@ fn a_stop_names_the_files_the_run_left_written() {
 /// frame.
 #[test]
 fn a_run_waiting_at_its_file_dialog_lets_the_app_idle() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     app.session.prefs.show_external_script_warning = false;
     menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "Folder.selectDialog('Folder');" })).unwrap().unwrap();

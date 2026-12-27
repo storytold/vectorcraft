@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
-use vectorcraft_render::effects::stroke;
+use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -36,13 +36,17 @@ impl Session {
         vectorcraft_doc::placed_document::set_loader(cmd::place::document::read_document);
         vectorcraft_doc::placed_document::set_file_reader(cmd::place::document::read_file_again);
         vectorcraft_doc::placed_document::set_read_check(|path| file_access::check_read(path).is_ok());
+        // Callers that may read different files get reads of their own of a placed document.
+        vectorcraft_doc::placed_document::set_read_scope(|| std::sync::Arc::new(file_access::ScopeHandle::capture_now()));
         // The background workers of placed documents read files in the scope that asked.
         vectorcraft_render::placed_document::set_scope_capture(|| {
             let scope = file_access::ScopeHandle::capture();
             Box::new(move |f: &mut dyn FnMut()| scope.run(f))
         });
+        // The document crate keeps what the hooks for clicks and bounds give it, so they evaluate
+        // effects in full also while the geometry of a plug-in's output is limited.
         // Clicks find an image's own fills and strokes where their effects draw them.
-        vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        vectorcraft_doc::hit::set_image_paint(|doc, n| whole_geometry_work(|| vectorcraft_render::effects::image_paint(doc, n)));
         // Clicks and marquees find the letters that stand out of a type area or off a type path.
         vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
         // An image that a renderer found it can't decode covers nothing.
@@ -67,10 +71,10 @@ impl Session {
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
-        vectorcraft_doc::hit::set_clip_region(vectorcraft_render::effects::reshaped_clip_outline);
+        vectorcraft_doc::hit::set_clip_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::reshaped_clip_outline(clip)));
         // Clicks and marquees find paths, compound paths, groups, layers and live objects where their
         // geometry effects draw them.
-        vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_drawn_art(|symbols, n| whole_geometry_work(|| vectorcraft_render::effects::preview::drawn_art(symbols, n)));
         vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_render::effects::has_geometry(&n.appearance.effects));
         vectorcraft_doc::hit::set_trimmed_stroke_hit(
             stroke::trimmed_stroke_hit,
@@ -80,11 +84,17 @@ impl Session {
         );
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
         // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
-        vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {
-            let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()), &mut h);
-            std::hash::Hasher::finish(&h)
-        });
+        vectorcraft_doc::hit::set_live_art(
+            |doc, n| whole_geometry_work(|| vectorcraft_render::effects::expand_live(doc, n)),
+            || {
+                let mut h = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(
+                    &(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()),
+                    &mut h,
+                );
+                std::hash::Hasher::finish(&h)
+            },
+        );
         // Envelopes map type from the bounds of its glyph outlines, underlines and strikethroughs.
         vectorcraft_text::register_envelope_ink();
         // Exports bake Vector Halftone into the dots the renderer samples.
@@ -336,24 +346,33 @@ impl Session {
         self.active
     }
 
-    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
-    /// active document when it is one of them, else the first.
-    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
-        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
-        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts. When
+    /// there is none and `converted` is set, a document without a file of its own that was
+    /// converted from such a file counts ([`DocState::converted_from`]), unless the file has
+    /// changed on disk since. Of several, the active document when it is one of them, else the
+    /// first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool, converted: bool) -> Option<usize> {
+        let find = |from_file: &dyn Fn(&DocState) -> bool| {
+            self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+        };
+        let own = find(&|st| st.path.as_deref().is_some_and(&is_file));
+        if own.is_some() || !converted {
+            return own;
+        }
+        find(&|st| st.converted_from().is_some_and(|source| is_file(&source.path) && !source.changed()))
     }
 
     /// What opening a file answers when it brings the open document `index` to the front instead
     /// of reading the file: `activated: true` with the keys of `document.open`'s result that
-    /// describe the document. `restored` and the link reports belong to a read, so they are left
-    /// out. `None`: no such document.
+    /// describe the document; `format` is the file's for a document converted from it. `restored`
+    /// and the link reports belong to a read, so they are left out. `None`: no such document.
     pub fn activated_reply(&self, index: usize) -> Option<Value> {
         let st = self.docs.get(index)?;
         Some(json!({
             "index": index,
             "title": st.title(),
             "fileInfoTitle": st.doc.info_title(),
-            "format": st.format,
+            "format": st.converted_from().map_or(st.format, |source| source.format.as_str()),
             "warnings": [],
             "activated": true,
         }))
@@ -1092,6 +1111,7 @@ impl Session {
         st.converted = old.converted;
         st.imported_from = old.imported_from.clone();
         st.import_losses = old.import_losses.clone();
+        st.source_file = old.source_file.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
@@ -1255,15 +1275,16 @@ fn measured_before_packs(doc: &Document) -> bool {
 }
 
 /// The threads of `doc` that may break between their frames elsewhere since the Language packs
-/// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
-/// the document was measured before that change or measuring it since then failed (`threads_wait`:
-/// [`DocState::threads_wait_for_packs`]). A word that moves to another frame can leave every frame
-/// measuring as before.
+/// changed, as a frame of each: those with type in a language whose breaks a pack changes, by its
+/// patterns or its exception words, when the document was measured before that change or measuring
+/// it since then failed (`threads_wait`: [`DocState::threads_wait_for_packs`]). A word that moves
+/// to another frame can leave every frame measuring as before.
 fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId> {
+    use vectorcraft_text::hyphen::language_breaks_change_with_a_pack;
     if !threads_wait && !measured_before_packs(doc) {
         return vec![];
     }
-    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
+    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| language_breaks_change_with_a_pack(r.style.language.as_deref()));
     let frame = |thread: &Vec<NodeId>| thread.iter().copied().find(|id| cmd::threads::text_of(doc, *id).is_some_and(reads_a_pack));
     doc.text_threads.iter().filter_map(frame).collect()
 }
@@ -1404,13 +1425,15 @@ impl<'a> NamedFonts<'a> {
         self.0.get(run.style.font_family.as_str())?.get(run.style.font_style.as_str())
     }
 
-    /// Give the `runs` that have one of the names its family and style.
+    /// Give the `runs` that have one of the names its family and style. Shapes in them stay on the
+    /// baseline of the text.
     fn resolve(&self, runs: &mut [TextRun]) {
         for run in runs {
             if let Some(font) = self.of_run(run) {
                 let (family, style) = font.get_or_init(|| cmd::fileio::freehand_font(&run.style.font_family, &run.style.font_style));
                 run.style.font_family.clone_from(family);
                 run.style.font_style.clone_from(style);
+                cmd::fileio::seat_shape(run);
             }
         }
     }
@@ -1491,6 +1514,8 @@ fn write_font_changes(raw: &mut Value, before: &Value, after: Value) {
 /// ([`Document::unresolved_fonts`]) the family and style reading the file now would give it.
 fn resolve_fonts(doc: &mut Document) {
     let names = std::mem::take(&mut doc.unresolved_fonts);
+    // Seating shapes in the text reads their bounds, which a recovered document does not have yet.
+    doc.resolve_inline_art();
     NamedFonts::of(&names).resolve_in(doc);
 }
 
@@ -1613,7 +1638,7 @@ fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
 }
 
 /// [`text_trees`], to change.
-fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
+pub(crate) fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
     let trees = doc.layers.iter_mut().chain(doc.symbols.iter_mut().map(|s| &mut s.art));
     let trees = trees.chain(doc.graph_designs.iter_mut().map(|g| &mut g.art));
     trees.chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))

@@ -536,11 +536,6 @@ fn a_flyout_at_the_foot_of_the_dock_paints_nothing_over_the_help_bar() {
 }
 
 impl Harness {
-    /// The first node named `label` in the last frame.
-    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
-        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
-    }
-
     /// Whether key focus is on the tab strip of a panel group: the strip or one of its tabs.
     fn strip_has_focus(&self) -> bool {
         use egui::accesskit::Role;

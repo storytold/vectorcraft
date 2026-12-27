@@ -27,3 +27,18 @@ fn host_frame(app: &mut VectorcraftApp, ctx: &egui::Context, mut raw: egui::RawI
 fn next_input(app: &mut VectorcraftApp, ctx: &egui::Context) {
     craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
 }
+
+fn start_shape_builder_merge(app: &mut VectorcraftApp) {
+    app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
+    for k in 0..40 {
+        app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+    let view = app.view_info();
+    let at = |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
+    crate::canvas::dispatch(app, &at(PointerKind::Move), view);
+    app.session.tool_poll(view, true).unwrap();
+    crate::canvas::dispatch(app, &at(PointerKind::Down), view);
+    crate::canvas::dispatch(app, &at(PointerKind::Up), view);
+}

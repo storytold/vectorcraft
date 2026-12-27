@@ -194,9 +194,7 @@ impl Writer<'_> {
         // Track the node itself: combined documents can reuse a numeric id for a layer.
         let mut unpainted_clips = HashSet::new();
         self.doc.walk(|n| {
-            if n.clips()
-                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
-            {
+            if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some()) {
                 let paint = clip.clip_paint();
                 if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
                     unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
@@ -422,13 +420,25 @@ impl Writer<'_> {
                 // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
                 // the CSS values of a hard-pixel request, which viewers ignore as attributes.
                 let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|p| {
-                    matches!(p.0, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
-                        || css::hard_pixels_in_style(props, p)
+                    matches!(
+                        p.0,
+                        "mix-blend-mode"
+                            | "isolation"
+                            | "font-feature-settings"
+                            | "font-variation-settings"
+                            | "font-kerning"
+                            | "font-optical-sizing"
+                            | "text-decoration-skip-ink"
+                            | "text-decoration-thickness"
+                            | "text-underline-offset"
+                    ) || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
                     if self.tiny() {
-                        self.warn("SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features and font variation settings are left out");
+                        self.warn(
+                            "SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features, font variation settings, optical sizes and the thickness and place of underlines and strikethroughs are left out",
+                        );
                     } else {
                         s.push_str(&format!(" style=\"{}\"", xml_escape(&css::declarations(style))));
                     }

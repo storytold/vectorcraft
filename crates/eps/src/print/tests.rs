@@ -5,7 +5,8 @@ use craft_geom::{Affine, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch,
 };
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, StrokeGradientMode, TextObject};
+use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::{Appearance, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeGradientMode, TextObject};
 use vectorcraft_testkit::raster::{Image, render_region};
 
 use super::*;
@@ -519,6 +520,40 @@ fn copies_on_a_sheet_draw_the_art_and_marks_once_each() {
     let one = [kurbo::Vec2::ZERO];
     let single = text(&print(&[PrintPage { copies: &one, ..page(&d, Some(&mark)) }], &[0], &PrintJob::default()).unwrap());
     assert_eq!(single, text(&print(&[page(&d, Some(&mark))], &[0], &PrintJob::default()).unwrap()));
+}
+
+/// The sheets of one document share its prepared copy, which is dropped before the next document is
+/// prepared, and the pages keep the order of the job.
+#[test]
+fn documents_are_prepared_one_at_a_time() {
+    let [cyan, black, unprinted] = [doc(), doc(), doc()];
+    let wide = |d| PrintPage { size: (792.0, 612.0), ..page(d, None) };
+    let pages = [page(&cyan, None), page(&black, None), wide(&cyan), page(&unprinted, None), wide(&black)];
+    let order = [0, 1, 2, 4, 0];
+    let prepared = |first: usize| {
+        let mut d = doc();
+        let look = Appearance::basic(Paint::solid(Color::gray(if first == 0 { 0.25 } else { 0.75 })), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        d
+    };
+    let job = PrintJob::default();
+    let (mut firsts, mut last) = (vec![], std::sync::Weak::new());
+    let out = print_preparing(&pages, &order, &job, |first| {
+        assert!(last.upgrade().is_none(), "the document prepared before sheet {first} is still held");
+        firsts.push(first);
+        let d = prepared(first);
+        last = std::sync::Arc::downgrade(&d.layers[0]);
+        Ok(Some(d))
+    })
+    .unwrap();
+    assert_eq!(firsts, [0, 1]);
+    let [cyan, black] = [prepared(0), prepared(1)];
+    let whole = print(&[page(&cyan, None), page(&black, None), wide(&cyan), page(&unprinted, None), wide(&black)], &order, &job).unwrap();
+    assert_eq!(text(&out), text(&whole));
+    let failed = print_preparing(&pages, &order, &job, |_| Err("no room".into()));
+    assert_eq!(failed.err().as_deref(), Some("no room"));
 }
 
 #[test]
@@ -1263,6 +1298,54 @@ fn a_spot_ink_named_all_has_a_name_of_its_own_in_an_in_rip_request() {
     assert!(ps.contains("/SeparationColorNames [(All Spot) cvn]") && ps.contains("\n(All Spot) cvn << /HalftoneType 1"), "{ps}");
 }
 
+/// Spot inks whose names share their first 127 bytes have the same shortened names in an in-RIP
+/// page's request, halftone dictionary, art and header.
+#[test]
+fn spot_inks_with_long_names_have_one_shortened_name_each_on_an_in_rip_page() {
+    let stem = "v".repeat(127);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let long = [format!("{stem}A"), format!("{stem}B")];
+    let fill = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some(long[1].clone()), tint: 1.0 };
+    let mut d = over(Some(fill), &[]);
+    d.swatches.clear();
+    d.swatches.extend(long.each_ref().map(|name| Swatch { name: name.clone(), paint: paint.clone(), global: true, spot: true }));
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    let numbered = format!("{} 2", "v".repeat(115));
+    let inks = format!("({stem}) cvn\n({numbered}) cvn]\n");
+    assert!(ps.contains(&format!("/SeparationColorNames [{inks}")) && ps.contains(&format!("/Black\n{inks}")), "{ps}");
+    for name in [&stem, &numbered] {
+        assert!(ps.contains(&format!("\n({name}) cvn << /HalftoneType 1 ")), "{ps}");
+    }
+    assert!(ps.contains(&format!("[/Separation ({numbered}) cvn")), "the art is in the ink the request names: {ps}");
+    assert!(ps.contains(&format!("%%DocumentCustomColors: ({numbered})\n")), "{ps}");
+    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("127 bytes")).collect();
+    assert_eq!(shortened.len(), 2, "one warning an ink: {shortened:?}");
+    assert!(shortened[0].contains(&format!("`{stem}`")) && shortened[1].contains(&format!("`{numbered}`")), "{shortened:?}");
+}
+
+/// A sheet's art and marks share one list of shortened ink names: an ink of both has one warning,
+/// and the inks past the listed ones are counted together.
+#[test]
+fn the_art_and_marks_of_a_sheet_list_their_shortened_ink_names_together() {
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let long: Vec<String> = (0..21).map(|i| format!("{i:02}{}", "v".repeat(126))).collect();
+    let filled = |name: &String| {
+        let fill = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some(name.clone()), tint: 1.0 };
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let mut d = over(None, &[filled(&long[20])]);
+    d.swatches.clear();
+    d.swatches.extend(long.iter().map(|name| Swatch { name: name.clone(), paint: paint.clone(), global: true, spot: true }));
+    let bars = Node::group(NodeId(9999), long.iter().map(|name| filled(name).into()).collect());
+    let out = print(&[page(&d, Some(&bars))], &[0], &PrintJob::default()).unwrap();
+    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("127 bytes")).collect();
+    assert_eq!(shortened.len(), 21, "20 inks and a count: {shortened:?}");
+    let of = |name: &String| shortened.iter().filter(|w| w.contains(&format!("`{}`", &name[..127]))).count();
+    assert_eq!(long.iter().map(of).collect::<Vec<_>>(), [vec![1; 19], vec![0, 1]].concat(), "the art's ink first, then the marks'");
+    assert!(shortened[20].starts_with("1 more spot inks"), "{shortened:?}");
+}
+
 #[test]
 fn spot_inks_named_like_halftone_keys_keep_their_screens_on_an_in_rip_page() {
     let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
@@ -1473,16 +1556,13 @@ fn a_contour_gradient_between_two_spot_inks_on_an_in_rip_page_prints_them_over_e
 }
 
 /// Ink `name`'s plate of a placed DCS file of two pixels, with its CMYK equivalent.
-fn dcs_plate(name: &str, cmyk: [f32; 4], data: [u8; 2]) -> vectorcraft_doc::separated::InkPlate {
-    vectorcraft_doc::separated::InkPlate { name: name.into(), cmyk, data: data.to_vec() }
+fn dcs_plate(name: &str, cmyk: [f32; 4], data: [u8; 2]) -> InkPlate {
+    InkPlate { name: name.into(), cmyk, data: data.to_vec() }
 }
 
-/// A page with the placed DCS file of `plates`, each two pixels, and a spot swatch in 100% yellow of
-/// each of `spots`.
-fn placed_dcs(plates: Vec<vectorcraft_doc::separated::InkPlate>, spots: &[&str]) -> Document {
-    use vectorcraft_doc::separated::Separated;
-    use vectorcraft_doc::{ImageBlob, ImageObject};
-
+/// A page with the placed DCS file of `plates`, each two pixels, the spot swatch Ink, and a spot
+/// swatch in 100% yellow of each of `spots`.
+fn placed_dcs(plates: Vec<InkPlate>, spots: &[&str]) -> Document {
     let mut d = over(None, &[]);
     for name in spots {
         let paint = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
@@ -1516,6 +1596,52 @@ fn image_samples(out: &EpsOutput) -> (String, Vec<u8>) {
     (name.to_string(), ps::inflate(&crate::tests::image_data(&ps), 1 << 28).unwrap())
 }
 
+/// The color of an image's plates on a device without its spot ink is the image's composite: the
+/// inks print over one another. The stops of a gradient add up.
+#[test]
+fn the_process_colors_of_image_plates_print_over_one_another() {
+    let plate = |name: &str| InkPlate { name: name.into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![128, 128] };
+    let composite = |d: &Document| text(&print(&[page(d, None)], &[0], &PrintJob::default()).unwrap());
+    let ps = composite(&placed_dcs(vec![plate("Black"), plate("Ink")], &[]));
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ] /DeviceCMYK {5 array astore"), "{ps}");
+    assert!(ps.contains(" 1 4 index 3 get 1 mul 1 exch sub mul 4 index 4 get 1 mul 1 exch sub mul 1 exch sub 5 -1 roll pop}]"), "{ps}");
+
+    let stop = |offset, color, swatch: Option<&str>| GradientStop { swatch: swatch.map(Into::into), ..GradientStop::new(offset, color) };
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let stops = vec![stop(0.0, Color::cmyk(0.0, 0.0, 0.0, 0.5), None), stop(1.0, black, Some("Ink"))];
+    let ps = composite(&over(Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))), &[]));
+    assert!(ps.contains(" 0 4 index 0 get 1 mul add 4 index 1 get 1 mul add 5 -1 roll pop}]"), "{ps}");
+}
+
+/// A composite page keeps the spot plates of an image that share a color space, and warns of spot
+/// swatches that lose theirs. A plate without a swatch has none to lose.
+#[test]
+fn a_composite_page_warns_of_image_plates_in_process_colors() {
+    let plate = |name: String| InkPlate { name, cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
+    let written = |d: &Document, level| {
+        let out = print(&[page(d, None)], &[0], &PrintJob { level, ..PrintJob::default() }).unwrap();
+        let kept = text(&out).lines().find(|line| line.contains("[/DeviceN [")).map_or(0, |line| line.matches(") cvn").count());
+        (kept, out.warnings.iter().any(|w| w.contains("spot plates of images print in process colors")))
+    };
+    for (count, blank, kept) in [(28, false, 28), (29, false, 0), (29, true, 28)] {
+        let name = |i: usize| format!("Ink {i}");
+        let mut plates: Vec<_> = (0..count).map(|i| plate(name(i))).collect();
+        if blank {
+            plates.last_mut().unwrap().data.fill(0);
+        }
+        let mut d = placed_dcs(plates, &[]);
+        let ink = d.swatch("Ink").unwrap().clone();
+        d.swatches.extend((0..count).map(|i| Swatch { name: name(i), ..ink.clone() }));
+        assert_eq!(written(&d, Level::Three), (kept, kept == 0), "{count} spot plates, blank last plate: {blank}");
+    }
+    let mut d = placed_dcs(vec![plate("Ink".into())], &[]);
+    assert_eq!(written(&d, Level::Three), (1, false));
+    assert_eq!(written(&d, Level::Two), (0, true));
+    d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+    assert_eq!(written(&d, Level::Three), (0, true), "RGB output");
+    assert_eq!(written(&placed_dcs(vec![plate("Gold".into())], &[]), Level::Three), (0, false), "no spot swatch");
+}
+
 #[test]
 fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
     let black = dcs_plate("Black", [0.0, 0.0, 0.0, 1.0], [64, 192]);
@@ -1526,9 +1652,21 @@ fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
     };
     assert_eq!(written(vec![black.clone()]), (vec![[0, 0, 0, 64], [0, 0, 0, 192]], false));
     // The document has no ink for a spot plate without a swatch: it prints in process colors over them.
-    assert_eq!(written(vec![black.clone(), gold]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], false));
+    assert_eq!(written(vec![black.clone(), gold.clone()]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], false));
+    // One with a spot swatch beside it keeps its own ink in Level 3 PostScript.
+    let ink = dcs_plate("Ink", [0.0, 0.0, 0.0, 1.0], [0, 255]);
+    let d = placed_dcs(vec![black.clone(), gold, ink.clone()], &[]);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ]"), "{ps}");
+    assert!(ps.contains("VCdn0 setcolorspace"), "{ps}");
+    let samples = ps::inflate(&crate::tests::image_data(&ps), 1 << 28).unwrap();
+    assert_eq!(samples, [[0, 0, 0, 64, 0], [0, 51, 255, 192, 255]].concat());
+    assert!(!warns_of_dcs_spots(&out), "the document has no ink for Gold: {:?}", out.warnings);
+    let two = in_rip(&d, serde_json::json!({}), Level::Two);
+    assert!(!text(&two).contains("/DeviceN") && warns_of_dcs_spots(&two), "{:?}", two.warnings);
     // One with a process swatch prints in the color the document's conversion gives the swatch.
-    let mut d = placed_dcs(vec![black, dcs_plate("Ink", [0.0, 0.0, 0.0, 1.0], [0, 255])], &[]);
+    let mut d = placed_dcs(vec![black, ink], &[]);
     d.swatches.iter_mut().find(|s| s.name == "Ink").unwrap().spot = false;
     let cyan = |n: &mut Node| n.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
     d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(cyan, None));
@@ -1696,6 +1834,62 @@ fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
     assert_eq!((pixels.len(), pixels[0].len()), (2, 4));
     // The image is converted through a table.
     assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
+}
+
+/// A page that no output device separates writes a CMYK image's ink amounts too, whatever the job
+/// says of separating CMYK images again. An RGB document's page writes it in RGB.
+#[test]
+fn a_cmyk_image_on_a_composite_page_keeps_its_ink_amounts() {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let samples = [[200, 30, 90, 40], [0, 0, 0, 255]];
+    let mut d = over(None, &[]);
+    d.images.insert("photo".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, samples.concat()).unwrap()).unwrap());
+    let xf = Affine::translate((10.0, 10.0)) * Affine::scale(10.0);
+    let im = ImageObject { key: "photo".into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    for separate_cmyk_images in [false, true] {
+        let out = print(&[page(&d, None)], &[0], &PrintJob { separate_cmyk_images, ..PrintJob::default() }).unwrap();
+        assert_eq!(cmyk_pixels(&out), samples, "separate again: {separate_cmyk_images}");
+    }
+    d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+    let ps = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
+    assert!(ps.contains("/DeviceRGB setcolorspace") && !ps.contains("/DeviceCMYK setcolorspace"), "{ps}");
+}
+
+/// An in-RIP page isn't printed without an image there isn't enough memory for the inks of: the job
+/// is refused with the reason, for a CMYK image and for one that holds the plates of its file.
+#[test]
+fn an_in_rip_page_without_the_memory_for_an_images_inks_is_refused() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let photo = ImageBlob::cmyk_tiff(&Inks::new(2, 1, [[200, 30, 90, 40], [0, 0, 0, 255]].concat()).unwrap()).unwrap();
+    let plate = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![70, 180] };
+    let plates = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+    for (what, image) in [("photo", photo), ("plates", plates)] {
+        let mut d = over(None, &[]);
+        d.images.insert("pic".into(), image);
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+        let job = PrintJob { device_inks: vec![black], ..PrintJob::default() };
+        let printed = |room| with_image_room(room, || print(&[page(&d, None)], &[0], &job));
+        assert_eq!(printed(1).err().as_deref(), Some("there isn't enough memory for the ink plates of an image"), "{what}");
+        assert_eq!(cmyk_pixels(&printed(usize::MAX).unwrap()).len(), 2, "{what}");
+    }
 }
 
 #[test]

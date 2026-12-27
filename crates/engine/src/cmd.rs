@@ -59,7 +59,7 @@ pub mod importmatches;
 mod info;
 pub(crate) mod inline;
 mod interactivity;
-mod intertwine;
+pub(crate) mod intertwine;
 #[cfg(test)]
 pub(crate) use intertwine::expand_intertwines;
 pub mod kinsokusets;
@@ -162,8 +162,11 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
+pub(crate) use vectorcraft_color::value::hex_with_alpha;
+pub use vectorcraft_color::value::{color_is_finite, color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+pub(crate) use vectorcraft_engine_base::bad;
 
 use crate::{EngineError, Result, Session};
 
@@ -616,9 +619,6 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
-pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
-    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
-}
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
@@ -826,60 +826,6 @@ pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
         c[i] = v.as_f64()?;
     }
     Some(Affine::new(c))
-}
-/// A colour from `"#rrggbb"`, a colour key (`"cmyk 0 100 100 0"`, `"lab 55 60 40"`), `[r,g,b]` (0..1),
-/// `{"c":..,"m":..,"y":..,"k":..}` (percent when any component is above 1, else 0..1), `{"gray":..}` or `{"l":..,"a":..,"b":..}` (CIE Lab: L 0..100, a and b about
-/// −128..127). `None` for a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without the `#`),
-/// and for a color with a component too large to store ([`color_is_finite`]).
-pub fn color_value(v: &Value) -> Option<Color> {
-    given_color(v).filter(color_is_finite)
-}
-
-/// Is every component of `c` finite? A number past `f32::MAX`, such as `{"c": 1e300}`, is stored
-/// as an infinity.
-pub fn color_is_finite(c: &Color) -> bool {
-    match *c {
-        Color::Rgb { r, g, b } | Color::Lab { l: r, a: g, b } => [r, g, b].iter().all(|x| x.is_finite()),
-        Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().all(|x| x.is_finite()),
-        Color::Gray { k } => k.is_finite(),
-    }
-}
-
-/// The color `v` gives, as [`color_value`] reads it, with its components unchecked.
-fn given_color(v: &Value) -> Option<Color> {
-    match v {
-        Value::String(s) if hex_with_alpha(s) => None,
-        // A hex, or a colour key ("cmyk 0 100 100 0", as Recolor Artwork lists colours).
-        Value::String(s) => Color::from_hex(s).or_else(|| vectorcraft_color::recolor::ColorKey::parse(s).map(|k| k.color())),
-        Value::Array(a) if a.len() >= 3 => Some(Color::rgb(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32)),
-        Value::Object(o) => {
-            if let (Some(c), Some(m), Some(y), Some(k)) = (o.get("c"), o.get("m"), o.get("y"), o.get("k")) {
-                // One scale for the whole colour: percent when any component is above 1, else 0..1.
-                // Deciding per component read {c: 18, k: 0.79} as K 79 %.
-                let v = [c.as_f64()?, m.as_f64()?, y.as_f64()?, k.as_f64()?];
-                let scale = if v.iter().any(|x| *x > 1.0) { 100.0 } else { 1.0 };
-                let f = |x: f64| (x / scale) as f32;
-                return Some(Color::cmyk(f(v[0]), f(v[1]), f(v[2]), f(v[3])));
-            }
-            if let Some(g) = o.get("gray") {
-                let g = g.as_f64()?;
-                return Some(Color::gray(if g > 1.0 { g / 100.0 } else { g } as f32));
-            }
-            if let (Some(l), Some(a), Some(b), None) = (o.get("l"), o.get("a"), o.get("b"), o.get("model")) {
-                return Some(Color::lab(l.as_f64()? as f32, a.as_f64()? as f32, b.as_f64()? as f32));
-            }
-            serde_json::from_value(v.clone()).ok()
-        }
-        _ => None,
-    }
-}
-
-/// Is `s` a hex color with an alpha part: eight or four hex digits, with or without the `#`?
-/// [`Color::from_hex`] reads `#rrggbbaa` as `#rrggbb`, without the alpha.
-pub(crate) fn hex_with_alpha(s: &str) -> bool {
-    let s = s.trim();
-    let h = s.strip_prefix('#').unwrap_or(s);
-    matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out. Any other

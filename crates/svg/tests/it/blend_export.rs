@@ -32,6 +32,34 @@ fn within(a: [u8; 3], b: [u8; 3], tol: i32) -> bool {
     a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= tol)
 }
 
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which covers its red member in the file as on the canvas.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let mut d = Document::new(200.0, 40.0);
+    let left = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let mut clip = rect(&mut d, left, [0, 0, 0]);
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let member = rect(&mut d, left, [200, 0, 0]);
+    let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+    window.set_clips(true);
+    let last = rect(&mut d, Rect::new(150.0, 10.0, 170.0, 30.0), [0, 0, 200]);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec });
+    add(&mut d, blend);
+    let svg = export(&d, &ExportOptions::default());
+    let (file, canvas) = (resvg_render(&svg, 200, 40), render_artboard(&d));
+    let (red, blue) = ([200, 0, 0], [0, 0, 200]);
+    for (x, want) in [(20, red), (38, [255; 3]), (55, blue), (90, blue), (125, blue), (160, blue)] {
+        for (what, image) in [("file", &file), ("canvas", &canvas)] {
+            let got = image.over_white(x, 20);
+            assert!(within(got, want, 1), "{what} at {x}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
 #[test]
 fn every_blend_mode_follows_the_reference_formulas() {
     // (backdrop, source, whether a non-separable result leaves the gamut). resvg's rasteriser
@@ -93,6 +121,31 @@ fn clip_and_invert_masks_match_the_canvas() {
         let lum: f32 = if invert { 1.0 - 0.7152 } else { 0.7152 };
         let g = (255.0 * (1.0 - lum)).round() as u8;
         assert!(within(canvas.over_white(10, 10), [255, g, g], 2), "{:?}", canvas.over_white(10, 10));
+    }
+}
+
+/// The step next to a compound shape that blends to a group of squares is a copy of the compound shape
+/// in its own fill, with its hole, in the file as on the canvas.
+#[test]
+fn a_blend_from_a_compound_shape_to_a_group_is_written_as_the_canvas_draws_it() {
+    let mut d = Document::new(300.0, 40.0);
+    let outer = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), [0, 255, 0]);
+    let mut inner = rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), [0, 255, 0]);
+    inner.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(d.alloc_id(), vec![outer.into(), inner.into()]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0).into();
+    let squares = [200.0, 260.0].map(|x| rect(&mut d, Rect::new(x, 0.0, x + 40.0, 40.0), [255, 0, 0]).into());
+    let group = Node::group(d.alloc_id(), squares.to_vec());
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![shape.into(), group.into()], spec: Box::new(spec) });
+    add(&mut d, blend);
+    let canvas = render_artboard(&d);
+    let written = resvg_render(&export(&d, &ExportOptions::default()), 300, 40);
+    // The first step goes from 50 to 105 across, and its hole from 63.75 to 91.25.
+    for (x, want) in [(20, [255; 3]), (56, [0, 0, 255]), (77, [255; 3]), (110, [255, 0, 0]), (280, [255, 0, 0])] {
+        let (c, w) = (canvas.over_white(x, 20), written.over_white(x, 20));
+        assert!(within(c, want, 2) && within(w, want, 2), "x {x}: canvas {c:?}, svg {w:?}, want {want:?}");
     }
 }
 
@@ -2406,6 +2459,81 @@ fn assert_squares_show_through(d: &Document, y: u32) {
             file.over_white(x, y),
             canvas.over_white(x, y)
         );
+    }
+}
+
+/// The art of an envelope or a repeat never knocks itself out: with Knockout Group On, or neutral in
+/// a knockout group, translucent squares that overlap in it show through each other in the SVG, as
+/// on the canvas.
+#[test]
+fn an_envelope_or_a_repeat_with_a_knockout_group_shows_its_overlaps() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, grid_points};
+    use vectorcraft_doc::{Knockout, RepeatSpec};
+
+    for what in ["envelope", "repeat"] {
+        for grouped in [false, true] {
+            let mut d = Document::new(60.0, 60.0);
+            let squares: Vec<Arc<Node>> = [([5.0, 5.0], [230, 30, 30]), ([15.0, 15.0], [30, 30, 230])]
+                .into_iter()
+                .map(|([x, y], rgb)| {
+                    let mut square = rect(&mut d, Rect::new(x, y, x + 20.0, y + 20.0), rgb);
+                    square.opacity = 0.5;
+                    Arc::new(square)
+                })
+                .collect();
+            let kind = if what == "repeat" {
+                NodeKind::Repeat(RepeatSpec::grid(squares, 40.0, 40.0))
+            } else {
+                let points = grid_points(Rect::new(5.0, 5.0, 35.0, 35.0), 1, 1);
+                NodeKind::Envelope {
+                    content: squares,
+                    kind: Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+                    frame: Box::new(craft_geom::Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                }
+            };
+            let mut n = Node::new(d.alloc_id(), kind);
+            if grouped {
+                n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            }
+            n.knockout = Knockout::On;
+            add(&mut d, n);
+
+            let svg = export(&d, &ExportOptions::default());
+            let (file, canvas) = (resvg_render(&svg, 60, 60), render_artboard(&d));
+            assert!(!within(canvas.over_white(20, 20), canvas.over_white(30, 30), 40), "{what}, grouped {grouped}: the canvas shows the overlap");
+            for at in [10, 20, 30] {
+                let (got, want) = (file.over_white(at, at), canvas.over_white(at, at));
+                assert!(within(got, want, 3), "{what}, grouped {grouped}, at {at}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// The art of a repeat with Knockout Group On is not written as a knockout group, so a blend mode in
+/// it gives no warning about one, also in a group that SVG isolates. A group with the setting does.
+#[test]
+fn a_repeat_with_a_knockout_group_is_not_reported_as_one() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for repeat in [false, true] {
+        let mut d = Document::new(60.0, 60.0);
+        let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+        top.blend = BlendMode::Multiply;
+        let members = vec![red.into(), top.into()];
+        let id = d.alloc_id();
+        let mut n =
+            if repeat { Node::new(id, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(members, 40.0, 40.0))) } else { Node::group(id, members) };
+        n.knockout = vectorcraft_doc::Knockout::On;
+        let mut around = Node::group(d.alloc_id(), vec![n.into()]);
+        around.opacity = 0.5;
+        add(&mut d, yellow);
+        add(&mut d, around);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings.iter().any(|w| w == warning), !repeat, "repeat {repeat}: {warnings:?}\n{svg}");
     }
 }
 

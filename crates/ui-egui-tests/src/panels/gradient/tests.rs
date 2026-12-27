@@ -532,11 +532,6 @@ fn the_seeded_gradient_stop_keeps_the_solid_fills_spot_ink_and_tint() {
 }
 
 impl Rig {
-    /// Whether the control named `label` is disabled.
-    fn disabled(&self, label: &str) -> bool {
-        self.fixture.tree().is_disabled_key(self.target(label).node)
-    }
-
     /// Cmd/Ctrl-click the control named `label`.
     fn cmd_click(&mut self, label: &str) {
         let target = self.target(label);
@@ -2609,6 +2604,7 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
         "Diamond Gradient",
         "Edit Gradient",
         "Method",
+        "Midpoints",
         "Spread",
         "Repeats",
         "Opacity",
@@ -2630,8 +2626,12 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
 /// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
 #[test]
 fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 3] =
-        [&["Method:", "Method"], &["Spread:", "Spread", "Repeats"], &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"]];
+    let rows: [&[&str]; 4] = [
+        &["Method:", "Method"],
+        &["Midpoints:", "Midpoints"],
+        &["Spread:", "Spread", "Repeats"],
+        &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"],
+    ];
     let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {

@@ -214,11 +214,22 @@ mod tests {
         super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
         assert_eq!(open_fields(&app, "ellipse").number("anchors"), Some(6.0));
 
-        // With Keep Ellipses with Other Anchor Counts Live on, OK draws a live ellipse of the 6.
-        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": true})).unwrap();
+        // Keep Ellipses with Other Anchor Counts Live: OK draws a live ellipse of the 6 and stores the preference.
+        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(false));
+        set(&app, &fx, "ellipse", "live", json!(true)).unwrap();
         press_ok(&mut app, &mut fx, "ellipse");
         let n = last(&app);
         assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", n.live_shape());
         assert_eq!(n.path_data().unwrap().anchor_count(), 6);
+        assert!(app.session.prefs.keep_ellipse_anchors_live);
+
+        // The next dialog opens on it. Turned off, it is stored too, and an ellipse of 4 anchors stays live.
+        super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
+        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(true));
+        set(&app, &fx, "ellipse", "live", json!(false)).unwrap();
+        set(&app, &fx, "ellipse", "anchors", json!(4)).unwrap();
+        press_ok(&mut app, &mut fx, "ellipse");
+        assert!(last(&app).live_shape().is_some());
+        assert!(!app.session.prefs.keep_ellipse_anchors_live);
     }
 }

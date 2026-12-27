@@ -136,11 +136,12 @@ fn image_marks_are_not_saved_or_read() {
     let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
     let saved = serde_json::to_value(&plain).unwrap();
     let mut marked = plain.clone();
-    marked.extras_mut().image_marks = Some(Box::new(crate::ImageMarks { draws: 7, images: 2, moves_art: vec![0], items_stay: true }));
+    let marks = crate::ImageMarks { draws: 7, images: 2, symbol_images: 1, moves_art: vec![0], items_stay: true };
+    marked.extras_mut().image_marks = Some(Box::new(marks));
     assert_ne!(marked, plain);
     assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
     let mut file = saved;
-    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "moves_art": [0], "items_stay": true});
+    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true});
     let back: Node = serde_json::from_value(file).unwrap();
     assert!(back.extras().image_marks.is_none());
 }
@@ -1065,6 +1066,9 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     let (mx, my) = (side(projected.x0 - reach.x0, reach.x1 - projected.x1), side(projected.y0 - reach.y0, reach.y1 - projected.y1));
     assert!(mx > margins.x, "the projection widens the left side of the stroke");
     assert_eq!(n.visual_bounds(), Some(projected.inflate(mx, my)));
+    // An envelope bends the type as its plane draws it, so its content reaches as far.
+    let outset = crate::live::max_outset_enveloped(&[Arc::new(n)], None);
+    assert!((outset - mx.max(my)).abs() < 1e-9, "{outset}, not {mx} or {my}");
 }
 
 /// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
@@ -1498,6 +1502,78 @@ fn try_walk_ends_at_the_break() {
     assert_eq!(seen, [NodeId(1), NodeId(2), NodeId(3)]);
 }
 
+/// A clip group's clipping path is its marked member, wherever it is, else its first member. A
+/// path keeps the mark in its kind; other objects keep it in their extras, which files don't write.
+#[test]
+fn a_clipping_path_is_the_marked_member_else_the_first() {
+    let rect = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art()));
+    // A path keeps it in its kind, with no extras.
+    let mut p = (*rect(1, 0.0)).clone();
+    p.set_clipping_path(true);
+    assert!(p.is_clipping_path() && matches!(p.kind, NodeKind::Path { clipping: true, .. }) && p.extras_box().is_none());
+    p.set_clipping_path(false);
+    assert!(!p.is_clipping_path());
+    // A compound path keeps it in its extras, which go when it comes off; files don't write it.
+    let mut c = Node::new(NodeId(2), NodeKind::Compound { children: vec![rect(3, 0.0)], rule: FillRule::NonZero });
+    c.set_clipping_path(true);
+    assert!(c.is_clipping_path() && c.extras().clipping);
+    let back: Node = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    assert!(!back.is_clipping_path());
+    c.set_clipping_path(false);
+    assert!(!c.is_clipping_path() && c.extras_box().is_none());
+    // A path that carries the mark in its extras (made from another object) is marked, and taking
+    // it off clears it there too.
+    let mut q = (*rect(4, 0.0)).clone();
+    q.extras_mut().clipping = true;
+    assert!(q.is_clipping_path());
+    let back: Node = serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+    assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
+    q.set_clipping_path(false);
+    assert!(!q.is_clipping_path() && q.extras_box().is_none());
+    // Which member clips.
+    let mut g = Node::group(NodeId(10), vec![rect(11, 0.0), rect(12, 5.0), rect(13, 10.0)]);
+    assert_eq!(g.clipping_path_index(), None, "a plain group doesn't clip");
+    g.set_clips(true);
+    assert_eq!(g.clipping_path_index(), Some(0), "no mark: the first member");
+    if let Some(ch) = g.children_mut() {
+        Arc::make_mut(&mut ch[2]).set_clipping_path(true);
+    }
+    assert_eq!(g.clipping_path_index(), Some(2), "the marked member, though it is on top");
+    assert_eq!(g.clipping_path().map(|c| c.id), Some(NodeId(13)));
+    let mut empty = Node::group(NodeId(20), vec![]);
+    empty.set_clips(true);
+    assert!(empty.clipping_path().is_none());
+    // A clipping layer whose first member is a ruler guide holds no art to clip by.
+    let mut l = Node::layer(NodeId(30), "Layer 1", LayerColor::Preset(0));
+    if let Some(ch) = l.children_mut() {
+        ch.push(Arc::new(Node::new(NodeId(31), NodeKind::RulerGuide { vertical: true, pos: 0.0, artboard: None, angle: 0.0 })));
+    }
+    l.set_clips(true);
+    assert_eq!(l.clipping_path_index(), None);
+}
+
+/// Measured without its guides (while Lock Guides or Hide Guides leaves them out), a clip group
+/// keeps its clipping path though it is a guide, wherever it sits among the members: here on top.
+/// The other guides go.
+#[test]
+fn measured_without_guides_a_clip_keeps_its_clipping_path_on_top() {
+    let path = |id: u64, x: f64, guide: bool| {
+        let mut p = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art());
+        if let NodeKind::Path { guide: g, .. } = &mut p.kind {
+            *g = guide;
+        }
+        p
+    };
+    let mut clip = path(103, 10.0, true);
+    clip.set_clipping_path(true);
+    let mut g = Node::group(NodeId(100), vec![Arc::new(path(101, 0.0, true)), Arc::new(path(102, 5.0, false)), Arc::new(clip)]);
+    g.set_clips(true);
+    let out = g.without_guides().expect("a guide is left out");
+    let ids: Vec<NodeId> = out.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(ids, [NodeId(102), NodeId(103)], "the guide below the art goes, the clipping path on top stays");
+    assert_eq!(out.clipping_path().map(|c| c.id), Some(NodeId(103)));
+}
+
 /// After an edit of one node in a list of 1,000, `changed_nodes` gives that node and a new one
 /// with their counterparts, and looks a counterpart up for those two only: the 999 nodes that are
 /// the same nodes in the same places are passed over by their pointers.
@@ -1597,8 +1673,9 @@ fn clipping_marks_read_only_for_their_container_kind() {
 }
 
 /// A node whose kind changed in place keeps only the marks its new kind holds: the overlap mark
-/// on a plain group, the Release mark on a clip group, the symbol art mark on either, and the
-/// corners and embedded profile on an image. A native file reads back the same marks.
+/// on a plain group, the Release and raised copy marks on a clip group, the symbol art mark on
+/// either, and the corners and embedded profile on an image. A native file reads back the same
+/// marks.
 #[test]
 fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
     let image = ImageObject { key: "k".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
@@ -1618,13 +1695,14 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         {
             let mut e = n.extras_mut();
             (e.clip_intersect, e.clip_wrapper, e.embedded_profile, e.image_quad) = (true, true, true, Some(quad.clone()));
+            e.raised_copy = true;
             e.instance_art = true;
         }
         let saved = serde_json::to_value(&n).unwrap();
         n.drop_marks_of_other_kinds();
         let e = n.extras();
         let what = format!("{:?}", n.kind);
-        assert_eq!((e.clip_intersect, e.clip_wrapper), (overlap, wrapper), "{what}");
+        assert_eq!((e.clip_intersect, e.clip_wrapper, e.raised_copy), (overlap, wrapper, wrapper), "{what}");
         assert_eq!(e.instance_art, overlap || wrapper, "{what}: groups keep the symbol art mark");
         assert_eq!(e.embedded_profile, image_marks, "{what}");
         assert_eq!(e.image_quad, image_marks.then(|| quad.clone()), "{what}");
@@ -1633,6 +1711,7 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         let read: Node = serde_json::from_value(saved).unwrap();
         let r = read.extras();
         assert_eq!((r.clip_intersect, r.clip_wrapper, r.embedded_profile), (overlap, wrapper, image_marks), "{what}: read");
+        assert_eq!(r.raised_copy, wrapper, "{what}: read");
         assert_eq!(r.instance_art, overlap || wrapper, "{what}: read, groups keep the symbol art mark");
         if !image_marks {
             assert!(r.image_quad.is_none(), "{what}: read");
@@ -1711,17 +1790,17 @@ fn a_replacement_takes_the_text_wrap_of_its_source() {
     let mut path = square(10);
     let mut group = Node::group(NodeId(11), vec![]);
     let mut plain = art();
-    plain.take_text_wrap(&path);
+    assert!(!plain.take_text_wrap(&path));
     assert_eq!(text_wraps(&plain), [(3, own)], "the path has no text wrap");
 
     for n in [&mut path, &mut group] {
         n.extras_mut().wrap = Some(wrap);
     }
     let mut parts = art();
-    parts.take_text_wrap(&path);
+    assert!(!parts.take_text_wrap(&path));
     assert_eq!(text_wraps(&parts), [(1, wrap)]);
     let mut members = art();
-    members.take_text_wrap(&group);
+    assert!(!members.take_text_wrap(&group));
     assert_eq!(text_wraps(&members), [(1, wrap), (3, own)]);
 }
 
@@ -1746,7 +1825,7 @@ fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
     for (part, wrap, expected) in cases {
         let mut art = Node::group(NodeId(1), vec![Arc::new(part)]);
         art.extras_mut().wrap = wrap;
-        art.take_text_wrap(&instance);
+        assert!(!art.take_text_wrap(&instance), "the art has {wrap:?}");
         assert_eq!(text_wraps(&art), expected, "the art has {wrap:?}");
     }
 }
@@ -1766,7 +1845,7 @@ fn art_with_a_large_outline_takes_no_text_wrap() {
     large.extras_mut().wrap = Some(crate::TextWrap::default());
     for (count, from, taken) in [(most, &source, 1), (most + 1, &source, 0), (most + 1, &large, 1)] {
         let mut n = art(count);
-        n.take_text_wrap(from);
+        assert_eq!(n.take_text_wrap(from), taken == 0);
         assert_eq!(text_wraps(&n).len(), taken, "{count} squares");
     }
     // Art copied from its source with the options, whose first and last parts are copies too.
@@ -1781,13 +1860,162 @@ fn art_with_a_large_outline_takes_no_text_wrap() {
         let parts = n.children_mut().unwrap();
         parts[0] = copy.clone();
         parts[count - 1] = copy.clone();
-        n.take_text_wrap(from);
+        assert_eq!(n.take_text_wrap(from), count > most);
         text_wraps(&n).into_iter().map(|(id, _)| id).collect::<Vec<_>>()
     };
     assert_eq!(wrapped(most, &source), [1]);
     assert!(wrapped(most + 1, &source).is_empty());
     assert_eq!(wrapped(most, &group), [1, 3, 3]);
     assert_eq!(wrapped(most + 1, &group), [3, 3]);
+}
+
+/// `count` squares with ids from `first`, each with text wrap options `wrap`.
+fn wrap_squares(first: u64, count: usize, wrap: Option<crate::TextWrap>) -> Vec<Arc<Node>> {
+    let square = |id| {
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+        n.extras_mut().wrap = wrap;
+        Arc::new(n)
+    };
+    (first..).take(count).map(square).collect()
+}
+
+/// A live object takes the text wrap options its shown objects all have, and gives them back to the
+/// shown ones. Hidden objects do not count and keep theirs, and an object with options of its own
+/// takes none.
+#[test]
+fn a_live_object_gathers_and_gives_the_text_wrap_of_its_shown_objects() {
+    let (wrap, own) = (crate::TextWrap { offset: 9.0, invert: true }, crate::TextWrap::default());
+    let mut hidden = (*wrap_squares(5, 1, Some(own))[0]).clone();
+    hidden.visible = false;
+    let children: Vec<_> = wrap_squares(2, 2, Some(wrap)).into_iter().chain([Arc::new(hidden)]).collect();
+    let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children });
+    let mut given = live.clone();
+    live.gather_text_wrap();
+    assert_eq!(text_wraps(&live), [(1, wrap), (5, own)]);
+
+    let mut objects: Vec<Node> = live.children().unwrap().iter().map(|c| (**c).clone()).collect();
+    live.give_text_wrap(&mut objects);
+    let options: Vec<_> = objects.iter().flat_map(text_wraps).collect();
+    assert_eq!(options, [(2, wrap), (3, wrap), (5, own)]);
+
+    given.extras_mut().wrap = Some(own);
+    given.gather_text_wrap();
+    assert_eq!(text_wraps(&given), [(1, own), (2, wrap), (3, wrap), (5, own)]);
+}
+
+/// The clipping path of a clip group does not count for the options that an object made of the group
+/// takes, and keeps its own when the clipped art gets others, also when it is not marked as one.
+#[test]
+fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let new = crate::TextWrap { offset: 3.0, invert: false };
+    for marked in [false, true] {
+        let mut clip = (*wrap_squares(2, 1, Some(own))[0]).clone();
+        clip.set_clipping_path(marked);
+        let mut group = Node::group(NodeId(1), std::iter::once(Arc::new(clip)).chain(wrap_squares(3, 2, Some(wrap))).collect());
+        group.set_clips(true);
+
+        let mut image = (*wrap_squares(8, 1, None)[0]).clone();
+        image.take_shared_text_wrap(&[&group]);
+        assert_eq!(image.extras().wrap, Some(wrap), "marked {marked}");
+
+        assert!(group.replace_shared_text_wrap(&wrap_squares(9, 1, Some(new))[0]), "marked {marked}");
+        assert_eq!(text_wraps(&group), [(2, own), (3, new), (4, new)], "marked {marked}");
+    }
+}
+
+/// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
+/// options in it, and it gives them none when it has options of its own. An object combined from
+/// others goes without theirs when its outline is past the limit and larger than theirs together.
+#[test]
+fn text_wrap_stays_where_it_is_past_the_outline_limit() {
+    let wrap = crate::TextWrap::default();
+    // Each square has 4 anchors and 1 subpath.
+    let most = crate::text::MAX_TAKEN_WRAP / 5;
+    for (count, moved) in [(most, true), (most + 1, false)] {
+        let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children: wrap_squares(10, count, Some(wrap)) });
+        live.gather_text_wrap();
+        let first = text_wraps(&live)[0].0;
+        assert_eq!((first, text_wraps(&live).len()), if moved { (1, 1) } else { (10, count) }, "{count} squares");
+
+        let mut objects: Vec<Node> = wrap_squares(10, count, None).into_iter().map(Arc::unwrap_or_clone).collect();
+        live.extras_mut().wrap = Some(wrap);
+        live.give_text_wrap(&mut objects);
+        assert_eq!(objects.iter().filter(|n| n.extras().wrap.is_some()).count(), if moved { count } else { 0 }, "{count} squares");
+
+        let source = wrap_squares(9, 1, Some(wrap)).remove(0);
+        let mut large = Node::group(NodeId(8), objects.into_iter().map(Arc::new).collect());
+        large.extras_mut().wrap = Some(wrap);
+        for (from, taken) in [(source.as_ref(), moved), (&large, true)] {
+            let mut combined = Node::group(NodeId(7), wrap_squares(10, count, None));
+            combined.take_shared_text_wrap(&[from]);
+            assert_eq!(combined.extras().wrap.is_some(), taken, "{count} squares from object {}", from.id.0);
+        }
+    }
+}
+
+/// The shown members of a group have its text wrap options when they take its place, and its hidden
+/// ones keep theirs. Of a clip group only the clipping path has them, and the shown art it clipped has
+/// none at any depth.
+#[test]
+fn the_members_of_a_group_take_its_text_wrap() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: true };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let found = |group: &Node| group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect::<Vec<_>>();
+
+    let mut members = wrap_squares(10, 2, Some(own));
+    members.push(Arc::new(Node::group(NodeId(20), wrap_squares(21, 1, Some(own)))));
+    Arc::make_mut(&mut members[1]).visible = false;
+    let mut group = Node::group(NodeId(1), members);
+    assert_eq!(found(&group), [(10, own), (11, own), (21, own)], "no options to give");
+    group.extras_mut().wrap = Some(wrap);
+    assert_eq!(found(&group), [(10, wrap), (11, own), (20, wrap), (21, own)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    assert_eq!(found(&group), [(10, wrap), (11, own)], "a clip group");
+    Arc::make_mut(&mut group.children_mut().unwrap()[0]).visible = false;
+    assert_eq!(found(&group), [(10, own), (11, own), (21, own)], "a hidden clipping path");
+}
+
+/// The clipping path of a clip group is the marked member, wherever it lies: it takes the group's text
+/// wrap options, and the options of the group are found in the other members.
+#[test]
+fn a_marked_clipping_path_takes_the_text_wrap() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: true };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let mut members = wrap_squares(10, 2, Some(own));
+    let path = Arc::make_mut(&mut members[1]);
+    path.set_clipping_path(true);
+    path.extras_mut().wrap = None;
+    let mut group = Node::group(NodeId(1), members);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    assert_eq!(group.found_text_wrap(), Some(own));
+    group.extras_mut().wrap = Some(wrap);
+    let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
+    assert_eq!(found, [(11, wrap)]);
+}
+
+/// A clipping path that clips to where its members overlap has the text wrap options of the clip group
+/// taken apart, unless its members are past the outline limit together and larger than the overlap.
+/// The members of the clip group are then as they were.
+#[test]
+fn a_clipping_path_past_the_outline_limit_goes_without_the_text_wrap() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: false };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let most = crate::text::MAX_TAKEN_WRAP / 5;
+    for (count, expected) in [(most, (1, wrap)), (most + 1, (2, own))] {
+        let mut path = Node::group(NodeId(1), wrap_squares(10, count, None));
+        path.extras_mut().clip_intersect = true;
+        let mut children = vec![Arc::new(path)];
+        children.extend(wrap_squares(2, 1, Some(own)));
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
+        group.extras_mut().wrap = Some(wrap);
+        let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
+        assert_eq!(found, [expected], "{count} squares");
+    }
 }
 
 /// The fills and strokes that a clipping path paints have none of its text wrap options, whether
@@ -1863,6 +2091,13 @@ fn review6_clip_frame_paint_splits_once() {
         let NodeKind::Text(t) = &part.kind else { panic!("expected text") };
         assert!(t.type_path_paint.is_none());
     }
+    // Each part has the type's knockout shape setting, its frame included.
+    for shape in [true, false] {
+        n.knockout_shape = shape;
+        let painted = n.clip_paint();
+        let parts = [painted.background, painted.fill, painted.stroke].map(|part| part.unwrap().knockout_shape);
+        assert_eq!(parts, [shape; 3]);
+    }
     let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
     for run in &mut t.runs {
         run.style.stroke = Paint::None;
@@ -1883,6 +2118,45 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().background.is_none());
     assert!(n.clip_paint().fill.is_none());
     assert!(n.clip_paint().stroke.is_none());
+}
+
+/// An object paints as a clipping path when it gives a fill or a stroke that paints: a path or type
+/// by its own, and a group of a clipping path's pieces by those at any depth in it.
+#[test]
+fn an_object_paints_as_a_clipping_path_when_it_gives_a_fill_or_a_stroke() {
+    let black = || Paint::solid(Color::BLACK);
+    let square =
+        |fill, stroke, width| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::basic(fill, stroke, width));
+    let grouped = |n: Node, clip_pieces| {
+        let mut group = Node::group(NodeId(2), vec![Arc::new(Node::group(NodeId(3), vec![Arc::new(n)]))]);
+        group.extras_mut().clip_pieces = clip_pieces;
+        group
+    };
+    let mut hidden = square(black(), Paint::None, 0.0);
+    hidden.appearance.fill_mut().unwrap().visible = false;
+    let letters = |fill, stroke| {
+        let style = crate::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        let t = crate::TextObject::point(Point::ZERO, "H", style);
+        Node::new(NodeId(4), NodeKind::Text(Box::new(t)))
+    };
+    let cases = [
+        ("filled", square(black(), Paint::None, 0.0), (true, false)),
+        ("stroked", square(Paint::None, black(), 1.0), (false, true)),
+        ("a stroke without a width", square(Paint::None, black(), 0.0), (false, false)),
+        ("a hidden fill", hidden, (false, false)),
+        ("filled letters", letters(black(), Paint::None), (true, false)),
+        ("stroked letters", letters(Paint::None, black()), (false, true)),
+        ("bare letters", letters(Paint::None, Paint::None), (false, false)),
+        ("filled pieces", grouped(square(black(), Paint::None, 0.0), true), (true, false)),
+        ("stroked pieces", grouped(square(Paint::None, black(), 1.0), true), (false, true)),
+        ("bare pieces", grouped(square(Paint::None, Paint::None, 0.0), true), (false, false)),
+        ("another group", grouped(square(black(), black(), 1.0), false), (false, false)),
+    ];
+    for (name, n, gives) in cases {
+        let paint = n.clip_paint();
+        assert_eq!((paint.fill.is_some(), paint.stroke.is_some()), gives, "{name}");
+        assert_eq!(n.paints_as_clip(), gives.0 || gives.1, "{name}");
+    }
 }
 
 /// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
@@ -1925,6 +2199,38 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
     let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
     t.xf = Affine::scale_non_uniform(1.0, 2.0);
     assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
+}
+
+#[test]
+fn clipping_type_parts_keep_only_their_own_source_paints() {
+    let fill = Paint::solid(Color::WHITE);
+    let stroke = Paint::solid(Color::BLACK);
+    let style = crate::CharStyle {
+        fill: fill.clone(),
+        stroke: stroke.clone(),
+        stroke_width: 4.0,
+        fill_plate_source: Some(Box::new(fill.clone())),
+        stroke_plate_source: Some(Box::new(stroke.clone())),
+        ..Default::default()
+    };
+    let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "H", style))));
+    node.appearance = Appearance::basic(fill.clone(), stroke.clone(), 4.0).into();
+    node.appearance.stroke_mut().unwrap().plate_source = Some(Box::new(stroke.clone()));
+    node.appearance.effects.push(crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true });
+
+    let parts = node.clip_paint();
+    let fills = parts.fill.unwrap();
+    let strokes = parts.stroke.unwrap();
+    assert!(fills.appearance.stroke().unwrap().plate_source.is_none());
+    assert_eq!(strokes.appearance.stroke().unwrap().plate_source.as_deref(), Some(&stroke));
+    let NodeKind::Text(fills) = &fills.kind else { panic!("expected text") };
+    let NodeKind::Text(strokes) = &strokes.kind else { panic!("expected text") };
+    let filled = &fills.runs[0].style;
+    let stroked = &strokes.runs[0].style;
+    assert!(filled.stroke.is_none() && filled.stroke_plate_source.is_none());
+    assert!(stroked.fill.is_none() && stroked.fill_plate_source.is_none());
+    assert_eq!(filled.fill_plate_source.as_deref(), Some(&fill));
+    assert_eq!(stroked.stroke_plate_source.as_deref(), Some(&stroke));
 }
 
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
@@ -2444,4 +2750,34 @@ fn automatic_layer_names_read_the_previous_wire_key() {
     let saved = serde_json::to_value(read).unwrap();
     assert_eq!(saved["auto_layer_name"], 1);
     assert!(saved.get("eps_page_layer").is_none());
+}
+
+/// Frame effects remain background artwork while character pieces omit the frame.
+#[test]
+fn clipping_type_keeps_an_effect_only_frame_as_background() {
+    let mut text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    text.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    let appearance = Appearance {
+        effects: vec![crate::Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true }],
+        ..Default::default()
+    };
+    text.type_path_paint = Some(Box::new(appearance.clone()));
+    let mut node = Node::new(NodeId(9), NodeKind::Text(Box::new(text)));
+    node.set_clipping_path(true);
+    let paint = node.clip_paint();
+    let background = paint.background.unwrap();
+    assert_eq!(*background.appearance, appearance);
+    assert!(!background.is_clipping_path());
+    let fill = paint.fill.unwrap();
+    let NodeKind::Text(text) = &fill.kind else { panic!("expected text") };
+    assert!(text.type_path_paint.is_none(), "the character piece excludes the frame");
+    assert!(paint.stroke.is_none());
+    let NodeKind::Text(text) = &mut node.kind else { panic!("expected text") };
+    text.type_path_paint.as_mut().unwrap().effects[0] =
+        crate::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 5.0}), visible: true };
+    assert!(node.clip_paint().background.is_none(), "blur without painted input supplies no background");
+    let NodeKind::Text(text) = &mut node.kind else { panic!("expected text") };
+    text.type_path_paint.as_mut().unwrap().effects = appearance.effects;
+    node.visible = false;
+    assert!(node.clip_paint().background.is_none());
 }

@@ -86,6 +86,31 @@ fn transparency_grid_preferences_preview_uses_the_draft_colors() {
     assert_eq!(prefs["transparencyGridColor2"], json!("#1e1e1e"));
 }
 
+/// Reset Preferences with the grid already at its default leaves an open document the grid it was saved with. A new
+/// size typed in the window replaces it.
+#[test]
+fn a_reset_that_keeps_the_grid_size_keeps_a_documents_own_grid() {
+    let mut a = app();
+    let default = a.session.prefs.grid();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    a.run("prefs.set", json!({"values": {"gridlineEvery": 18, "gridSubdivisions": 3}})).unwrap();
+    let native = vectorcraft_format::save(&a.session.active().unwrap().doc, false);
+    a.run("prefs.set", json!({"values": {"gridlineEvery": default.spacing, "gridSubdivisions": default.subdivisions}})).unwrap();
+    a.run("document.open", json!({"name": "own.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&native)})).unwrap();
+    let grid = |a: &VectorcraftApp| {
+        let grid = &a.session.active().unwrap().doc.grid;
+        (grid.spacing, grid.subdivisions)
+    };
+    open(&mut a, Some("Guides & Grid"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    confirm(&mut a).unwrap();
+    assert_eq!(grid(&a), (18.0, 3));
+    open(&mut a, Some("Guides & Grid"));
+    set_field(&mut a, "gridlineEvery", json!(50)).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(grid(&a), (50.0, default.subdivisions));
+}
+
 #[test]
 fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     use craft::ui::patterns::preferences::PreferencesDraft as _;
@@ -101,6 +126,38 @@ fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     set_field(&mut a, "unitsGeneral", json!("points")).unwrap();
     confirm(&mut a).unwrap();
     assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Points);
+}
+
+/// A switch outside the window that sets a preference: the open window shows the value and does not write it back, and a
+/// row changed in the window keeps its change.
+#[test]
+fn an_open_window_shows_a_switch_set_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    save_switch(&mut a, "interpolateControlPoints", true).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(a.ui.engine_prefs["interpolateControlPoints"], json!(true), "with the preferences it saves");
+    assert_eq!(field(&a, "interpolateControlPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("interpolateControlPoints"), "OK has nothing to write");
+
+    set_field(&mut a, "interpolateControlPoints", json!(false)).unwrap();
+    save_switch(&mut a, "interpolateControlPoints", true).unwrap();
+    assert_eq!(field(&a, "interpolateControlPoints"), json!(false), "the row changed in the window stays");
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.interpolate_control_points);
+}
+
+/// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
+/// it back.
+#[test]
+fn an_open_window_shows_a_point_option_turned_on_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    a.take_prefs_changed();
+    a.run("pointOptions.doubleClickAddsAnchors", json!({})).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(field(&a, "doubleClickAddsAnchorPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("doubleClickAddsAnchorPoints"), "OK has nothing to write");
 }
 
 #[test]
@@ -1238,6 +1295,55 @@ fn another_page_opens_scrolled_to_the_top() {
     assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown after the search opens with no scroll");
 }
 
+/// A search lists a preference whose control is on a panel or in a dialog. Its button applies the changes made in the
+/// window, closes it and opens the panel or dialog. Without a search the window has no such row.
+#[test]
+fn a_search_leads_to_a_control_outside_the_window() {
+    for (key, button) in [
+        ("wireframesTraceStrokesAsLines", "Open 3D and Materials"),
+        ("swatchGroupFolders", "Open Swatches"),
+        ("exportForScreensExtended", "Open Export for Screens"),
+    ] {
+        let mut panel = searching_for(key, json!(7.0));
+        assert!(panel.shows(button), "{key}");
+        set_field(&mut panel.app(), "__search", json!("")).unwrap();
+        panel.frame();
+        assert!(!panel.shows(button), "{key}: no row without a search");
+
+        let mut panel = searching_for(key, json!(7.0));
+        panel.click(button);
+        let a = panel.app();
+        assert!(!is_open(&a), "{key}: Preferences closes");
+        assert_eq!(a.session.prefs.to_json()["keyboardIncrement"], json!(7.0), "{key}: the change is applied");
+        match moved::of(key).expect("a moved preference").target.strip_prefix("panel:") {
+            Some(id) => assert!(crate::panel_docking::showing(&a.ui, id), "{key}: {}", a.ui.status),
+            None => assert!(a.any_dialog_open(), "{key}: {}", a.ui.status),
+        }
+    }
+}
+
+/// The 3D and Materials panel left on Lighting, which has no Expand as Wireframes, opens on the page that shows the box
+/// the search result names.
+#[test]
+fn a_search_result_opens_the_3d_panel_where_its_box_shows() {
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(7.0));
+    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    panel.app().three_d.page = "lighting".into();
+    panel.click("Open 3D and Materials");
+    let app = std::mem::replace(&mut *panel.app(), app());
+    let shown = crate::tests::panel_harness::Panel::new(app, crate::panels::three_d::show);
+    assert!(shown.shows("Trace Strokes as Single Lines"));
+}
+
+/// The button of a search result has the icon of the panel or dialog it opens.
+#[test]
+fn a_search_result_shows_the_icon_of_what_it_opens() {
+    let icon = |key| moved::icon(moved::of(key).expect("a moved preference"));
+    assert_eq!(icon("swatchGroupFolders"), crate::state::rail_panel("swatches").map(|(_, _, icon)| icon));
+    assert_eq!(icon("exportForScreensExtended"), Some("dc-export-for-screens"));
+}
+
 /// A change that Preferences cannot apply keeps the window open, and the panel does not open.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_to_a_panel() {
@@ -2318,6 +2424,17 @@ fn reset_section_resets_the_settings_its_page_shows() {
     }
 }
 
+/// Smart Guides Preferences… opens the window at Smart Guides, and refuses parameters.
+#[test]
+fn smart_guides_preferences_opens_its_page() {
+    let mut a = app();
+    let err = a.run("view.smartGuides.preferences", json!({"category": "Type"})).unwrap_err();
+    assert!(!err.is_empty() && a.prefs.is_none(), "{err}");
+    a.run("view.smartGuides.preferences", json!({})).unwrap();
+    assert_eq!(page(&a), Some("Smart Guides"));
+    cancel(&mut a);
+}
+
 /// Opening the window on any page, as Edit › Preferences, a Settings menu item or a saved toolbar button does with
 /// `edit.preferences {category}`, or choosing a page with `__category` while a search has text, shows that page, and
 /// the page holds the rows placed on it.
@@ -2695,6 +2812,14 @@ fn open_options_dialog(a: &mut VectorcraftApp, key: &str) {
     frame(a, &ctx);
 }
 
+/// Sets `field` of the open options dialog as automation does.
+fn set_in_options_dialog(a: &mut VectorcraftApp, field: &str, value: Value) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let id = options_id(a).expect("an options dialog is open");
+    let w = a.prefs.as_mut().expect("Preferences is open");
+    w.nested.set_json_fields(&ctx, id, &[(field.to_string(), value)]).expect("the dialog takes the value");
+}
+
 /// Answers the open options dialog: OK with `values` set in its fields, or Cancel without them.
 fn answer_options_dialog(a: &mut VectorcraftApp, values: Option<(&str, Value)>) {
     let ctx = a.ui_ctx.clone().expect("a window context");
@@ -2751,6 +2876,190 @@ fn option_rows_open_their_dialogs_and_keep_the_window_edits() {
         assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{key}: OK in Preferences applies its edit");
         assert_eq!(a.session.prefs.to_json()[group][field_key], want, "{key}: and keeps the option the dialog set");
     }
+}
+
+/// A search lists the settings kept in the tools' own dialogs on General with where to change them; without a search
+/// General does not show them.
+#[test]
+fn a_search_lists_the_settings_kept_in_the_tools_dialogs() {
+    let mut a = app();
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    open(&mut a, Some("General"));
+    // Each is found by its name and by a word of what it does, which only the dialog's tool tip says.
+    for (key, words, does, place) in [
+        ("easeArcEnds", "ease arc", "thick stroke", "Arc Segment Tool Options"),
+        ("keepEllipseAnchorsLive", "ellipses with other anchor", "pie", "Ellipse Tool Options"),
+        ("paintbrushClickDrawsDot", "draws a dot", "named brush", "Paintbrush Tool Options"),
+    ] {
+        set_field(&mut a, "__search", json!("")).unwrap();
+        frame(&mut a, &ctx);
+        assert_eq!(row_state(&mut a, key), None, "{key}: no row without a search");
+        set_field(&mut a, "__search", json!(words)).unwrap();
+        frame(&mut a, &ctx);
+        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("{key}: a row during a search"));
+        assert!(enabled && help.as_ref().is_some_and(|help| help.contains(place)), "{key}: {help:?}");
+        let matcher = craft::i18n::matcher::Matcher::new(&craft::i18n::Folder::new("en"), words);
+        with_pages(&mut a, |pages| {
+            let listed = craft::ui::patterns::preferences::list_pages(pages, &matcher);
+            assert!(listed.iter().any(|page| pages[page.index].id == "General"), "{key}: the search lists General");
+            let row = pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows).find(|row| row.key == key).unwrap();
+            let does_matcher = craft::i18n::matcher::Matcher::new(&craft::i18n::Folder::new("en"), does);
+            assert!(craft::ui::patterns::preferences::matches(&does_matcher, "", row.keywords, ""), "{key}: {}", row.keywords);
+        });
+    }
+}
+
+/// The button a search shows for a setting kept in a tool's options opens them over the window and keeps the tool in
+/// use.
+#[test]
+fn a_moved_settings_button_opens_the_tools_options() {
+    use egui::accesskit::{Action, Role};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut a = app();
+    open(&mut a, Some("General"));
+    settled_tree(&mut a);
+    set_field(&mut a, "__search", json!("ellipses with other anchor")).unwrap();
+    let (button, _) = the_control(&mut a, "Ellipse Tool Options…", Role::Button);
+    let tool = a.session.tool_id().to_string();
+    act(&mut a, button, Action::Click);
+    app_tree(&mut a, vec![]);
+    assert!(options_id(&a).is_some(), "the options are open");
+    assert!(is_open(&a), "over the window");
+    assert_eq!(a.session.tool_id(), tool);
+}
+
+/// The options a search's row opens are the tool's own: OK sets the preference beside them and keeps the options, and
+/// the window keeps its unapplied edit.
+#[test]
+fn a_moved_settings_row_opens_the_tools_options() {
+    for (key, field_key, tool, option, kept) in [
+        ("easeArcEnds", "easeEnds", "arc", "slope", json!(-30.0)),
+        ("keepEllipseAnchorsLive", "live", "ellipse", "anchors", json!(6)),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(7.0)),
+    ] {
+        let mut a = app();
+        a.run("tool.setOption", json!({"tool": tool, "values": {option: kept}})).unwrap();
+        a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+        open(&mut a, Some("General"));
+        set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, None);
+        assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: Cancel changes nothing");
+
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, Some((field_key, json!(true))));
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: OK sets it at once");
+        assert_eq!(a.session.tool_options_of(tool)[option], kept, "{key}: the tool keeps its options");
+        assert_eq!(a.session.prefs.keyboard_increment, 5.0, "{key}: the window's edit waits for OK in Preferences");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{key}: OK in Preferences applies its edit");
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: and keeps the setting");
+    }
+}
+
+/// OK in a tool's options over a pending Reset All Preferences: the setting changed there wins, also when a command then
+/// set the same value while the dialog was open. With only another option of the tool changed, the reset still applies.
+#[test]
+fn a_moved_setting_wins_over_a_pending_reset_only_when_changed() {
+    for (key, switch, tool, option, value) in [
+        ("easeArcEnds", "easeEnds", "arc", "slope", json!(20.0)),
+        ("keepEllipseAnchorsLive", "live", "ellipse", "anchors", json!(6)),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(9.0)),
+    ] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        reset_preferences(&mut a, PromptChoice::Proceed);
+        open_options_dialog(&mut a, key);
+        set_in_options_dialog(&mut a, switch, json!(true));
+        a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+        answer_options_dialog(&mut a, Some((switch, json!(true))));
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: the accepted setting survives the reset");
+
+        open(&mut a, Some("General"));
+        reset_preferences(&mut a, PromptChoice::Proceed);
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, Some((option, value.clone())));
+        assert_eq!(a.session.tool_options_of(tool)[option].as_f64(), value.as_f64(), "{key}: OK sets the tool's option");
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: the reset waits for OK in Preferences");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: the reset still applies");
+    }
+}
+
+/// OK in a tool's options opened from a search sends only what changed there: an option set some other way while the
+/// dialog was open stays.
+#[test]
+fn a_moved_setting_leaves_the_tools_other_options_alone() {
+    for (key, switch, tool, option, value) in [
+        ("easeArcEnds", "easeEnds", "arc", "slope", json!(-30.0)),
+        ("keepEllipseAnchorsLive", "live", "ellipse", "anchors", json!(6)),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(7.0)),
+    ] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        open_options_dialog(&mut a, key);
+        a.run("tool.setOption", json!({"tool": tool, "values": {option: value}})).unwrap();
+        answer_options_dialog(&mut a, Some((switch, json!(true))));
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}");
+        assert_eq!(a.session.tool_options_of(tool)[option], value, "{key}: the later option stays");
+    }
+}
+
+/// A setting left alone in a tool's options over the window follows its preference. Set back there to the value the
+/// options opened on, it is a change: OK stores it.
+#[test]
+fn a_moved_setting_left_alone_follows_its_preference() {
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for (key, switch, message) in [
+        ("easeArcEnds", "easeEnds", "Ease Arc Ends Toward the Chord is now on."),
+        ("keepEllipseAnchorsLive", "live", "Keep Ellipses with Other Anchor Counts Live is now on."),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "Paintbrush Click Draws a Dot is now on."),
+    ] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        open_options_dialog(&mut a, key);
+        a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+        let announced = (0..3).any(|_| {
+            app_tree(&mut a, vec![]).nodes.iter().any(|(_, node)| node.role() == Role::Status && node.label().is_some_and(|l| l.contains(message)))
+        });
+        assert!(announced, "{key}: the changed preference is announced over Preferences");
+        let id = options_id(&a).expect("the options are open");
+        let shown = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.nested.get_by_id::<HostedParamDialog>(id)?.fields().bool(switch));
+        assert_eq!(shown(&a), Some(true), "{key}: the options show the changed preference");
+        set_in_options_dialog(&mut a, switch, json!(false));
+        crate::dialogs::host::reset_top(&mut a).unwrap();
+        assert_eq!(shown(&a), Some(true), "{key}: Reset acts on the options over Preferences");
+        answer_options_dialog(&mut a, Some((switch, json!(false))));
+        assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: OK stores the change");
+    }
+}
+
+/// The picture in Arc Segment Tool Options follows General › Constrain Angle while the dialog is open over Preferences,
+/// and the change is announced.
+#[test]
+fn the_arc_picture_over_preferences_follows_the_constrain_angle() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut a = app();
+    open(&mut a, Some("General"));
+    settled_tree(&mut a);
+    let announced = |a: &mut VectorcraftApp| {
+        (0..3).any(|_| {
+            let message = "The arc preview now follows the changed General preferences.";
+            app_tree(a, vec![]).nodes.iter().any(|(_, node)| node.role() == Role::Status && node.label().is_some_and(|l| l.contains(message)))
+        })
+    };
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut a, w: &mut w }.open_options("easeArcEnds");
+    a.prefs = Some(w);
+    assert!(!announced(&mut a), "opening the dialog announces nothing");
+    a.run("prefs.set", json!({"key": "constrainAngle", "value": 30})).unwrap();
+    assert!(announced(&mut a), "the changed picture is announced");
+    assert!(options_id(&a).is_some(), "the dialog is still open");
 }
 
 /// Reset Section of the page that shows an options row leaves the dialog's options as they are.
@@ -3026,6 +3335,77 @@ fn an_options_dialog_clears_a_pending_reset_for_a_field_already_set() {
     assert_eq!(prefs["pixelSnap"]["moving"], Prefs::default().to_json()["pixelSnap"]["moving"], "the other field still resets");
 }
 
+/// The start arrow's switch is in the Control bar. A search of the window finds it there: the button of its row selects
+/// the Width tool, shows the bar and closes the window. While the window holds a change to apply, the button is disabled
+/// and its help says what to do first; Apply enables it.
+#[test]
+fn a_search_leads_to_the_start_arrow_switch_in_the_control_bar() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for changed in [false, true] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        a.ui.control_bar = false;
+        a.ui.control_bar_hidden_groups = ["toolOptions".to_string()].into();
+        let tool = a.session.tool_id().to_string();
+        let other = !a.session.prefs.select_newly_drawn_objects;
+        open(&mut a, Some("Selection & Anchor Display"));
+        if changed {
+            set_field(&mut a, "selectNewlyDrawnObjects", json!(other)).unwrap();
+        }
+        assert!(named(&settled_tree(&mut a), "Show in the Control Bar", Role::Button).is_empty(), "the page has no row for it before a search");
+        set_field(&mut a, "__search", json!("start arrow")).unwrap();
+        let (button, _) = the_control(&mut a, "Show in the Control Bar", Role::Button);
+        let state = |a: &mut VectorcraftApp| {
+            let tree = settled_tree(a);
+            let disabled = tree.nodes.iter().any(|(id, node)| *id == button && node.is_disabled());
+            let says = |node: &egui::accesskit::Node| {
+                [node.label(), node.value(), node.description()].into_iter().flatten().any(|t| t.contains("choose Apply"))
+            };
+            (disabled, tree.nodes.iter().any(|(_, node)| says(node)))
+        };
+        assert_eq!(state(&mut a), (changed, changed), "the button is disabled, with the next step in its help, only while a change waits");
+        if changed {
+            act(&mut a, button, egui::accesskit::Action::Click);
+            app_tree(&mut a, vec![]);
+            assert_eq!((a.session.tool_id(), a.ui.control_bar, is_open(&a)), (tool.as_str(), false, true), "nothing changes behind the window");
+            let (apply, _) = the_control(&mut a, "Apply", Role::Button);
+            act(&mut a, apply, egui::accesskit::Action::Click);
+            assert_eq!(state(&mut a), (false, false), "Apply leaves nothing to apply");
+            assert_eq!(a.session.prefs.select_newly_drawn_objects, other);
+        }
+        act(&mut a, button, egui::accesskit::Action::Click);
+        app_tree(&mut a, vec![]);
+        assert_eq!(a.session.tool_id(), "width", "{}", a.ui.status);
+        assert!(a.ui.control_bar);
+        assert!(!is_open(&a), "the window closes on the way there");
+        assert!(names(&settled_tree(&mut a)).iter().any(|name| name == "Start Arrow"), "the bar shows the switch");
+    }
+}
+
+/// Translators get the help of a setting that is in the Control bar from the scan of the sources.
+#[test]
+fn the_help_of_a_setting_elsewhere_is_listed_for_translation() {
+    let literals = crate::i18n::tests::tl_literals();
+    let help = model::ELSEWHERE.iter().flat_map(|elsewhere| [elsewhere.place, elsewhere.off, elsewhere.unapplied]);
+    let missing: Vec<&str> = help.filter(|text| !literals.contains(*text)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// With no document, the Control bar can't show the switch: the search still finds it, and its button is disabled.
+#[test]
+fn the_start_arrow_button_is_disabled_with_no_document() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    settled_tree(&mut a);
+    set_field(&mut a, "__search", json!("start arrow")).unwrap();
+    let (button, _) = the_control(&mut a, "Show in the Control Bar", Role::Button);
+    let tree = settled_tree(&mut a);
+    assert!(tree.nodes.iter().any(|(id, node)| *id == button && node.is_disabled()));
+}
+
 /// OK in an options dialog with the values it opened with runs nothing; OK with a changed value runs its command once.
 #[test]
 fn an_options_dialog_runs_nothing_when_its_values_are_unchanged() {
@@ -3066,4 +3446,53 @@ fn warn_type_over_artboard_edge_turns_the_export_warning_on_and_off() {
         assert_eq!(a.session.prefs.warn_type_over_artboard_edge, on);
         assert_eq!(warns(&mut a), on, "on: {on}");
     }
+}
+
+/// A change that Preferences cannot apply keeps the window open, and a panel that is not in view stays closed.
+#[test]
+fn a_refused_change_keeps_the_window_open_when_a_result_leads_elsewhere() {
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(-5.0));
+    let before = crate::panel_docking::showing(&panel.app().ui, "threeD");
+    panel.click("Open 3D and Materials");
+    let a = panel.app();
+    assert!(is_open(&a));
+    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
+    assert_eq!(crate::panel_docking::showing(&a.ui, "threeD"), before);
+}
+
+/// Presentation Mode hides every panel, so the button that opens one is dimmed there.
+#[test]
+fn a_result_that_opens_a_panel_is_dimmed_in_presentation_mode() {
+    let row = |screen_mode| {
+        let mut a = app();
+        a.ui.screen_mode = screen_mode;
+        open(&mut a, Some("User Interface"));
+        a.prefs.as_mut().expect("open").searching = true;
+        row_state(&mut a, "swatchGroupFolders").expect("a row during a search").0
+    };
+    assert!(row(0));
+    assert!(!row(3));
+}
+
+/// Export for Screens needs a document, so its button is dimmed without one.
+#[test]
+fn a_result_whose_dialog_needs_a_document_is_dimmed_without_one() {
+    let row = |with_document: bool| {
+        let mut a = app();
+        if with_document {
+            a.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        }
+        open(&mut a, Some("File Handling"));
+        a.prefs.as_mut().expect("open").searching = true;
+        row_state(&mut a, "exportForScreensExtended").expect("a row during a search").0
+    };
+    assert!(row(true));
+    assert!(!row(false));
+}
+
+/// Preferences open with a changed Keyboard Increment, searching for the name of preference `key`.
+fn searching_for(key: &str, increment: Value) -> crate::tests::panel_harness::Panel {
+    let mut panel = opened_for(key, increment);
+    search_for_the_name(&mut panel, key);
+    panel
 }

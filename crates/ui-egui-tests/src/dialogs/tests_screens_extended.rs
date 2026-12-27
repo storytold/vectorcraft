@@ -13,13 +13,6 @@ use crate::tests::panel_harness::Panel;
 
 include!("../../../ui-egui/src/tests/support/dialogs/tests_screens_extended.rs");
 
-/// The controls only the extended options show.
-const EXTENDED: [&str; 7] = ["Export Preset:", "Save Preset…", "Delete Preset", "Folders:", "Insert", "Start at:", "Preset:"];
-
-fn fields(panel: &Panel) -> Value {
-    tests_export::fields(&panel.app())
-}
-
 /// Picks `entry` from the list named `list`.
 fn choose(panel: &mut Panel, list: &str, entry: &str) {
     panel.click_role(list, Role::COMBO_BOX);
@@ -71,6 +64,42 @@ fn the_preference_applies_to_an_open_dialog() {
     panel.frame();
     panel.frame();
     assert!(panel.shows("Folders:"));
+}
+
+/// Item folders and a counter start stay in use when More Options closes their controls, and the dialog says so. A
+/// counter start is not in use without a counter in the filename pattern.
+#[test]
+fn a_closed_more_options_names_the_choices_still_in_use() {
+    let mut panel = panel(true);
+    let line = |panel: &Panel| panel.texts().into_iter().map(|(text, _)| text).find(|text| text.starts_with("In use from More Options"));
+    set(&panel, "folders", json!("item"));
+    set(&panel, "counterStart", json!(50));
+    set(&panel, "name", json!("<name>-##"));
+    panel.frame();
+    assert_eq!(line(&panel), None, "the controls show the choices");
+    panel.click("More Options");
+    panel.frame();
+    let shown = line(&panel).expect("a line for the closed controls");
+    assert!(shown.contains("By Artboard or Item") && shown.contains("50"), "{shown}");
+    assert!(panel.take_said().iter().any(|said| said.contains(&shown)), "the choices are announced as the controls close");
+    set(&panel, "name", json!("<name>"));
+    panel.frame();
+    let shown = line(&panel).expect("a line for the folders");
+    assert!(shown.contains("By Artboard or Item") && !shown.contains("50"), "{shown}");
+    set(&panel, "folders", json!("format"));
+    panel.frame();
+    assert_eq!(line(&panel), None, "the standard controls show every choice");
+}
+
+/// Format Settings show in place of the options that More Options opens, so the button is dimmed there.
+#[test]
+fn more_options_is_dimmed_while_format_settings_show() {
+    let mut panel = panel(false);
+    for (settings, enabled) in [("", true), ("png", false), ("", true)] {
+        set(&panel, "__settings", json!(settings));
+        panel.frame();
+        assert_eq!(panel.enabled("More Options"), enabled, "{settings:?}");
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
+use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
@@ -1100,4 +1101,189 @@ fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
     assert_eq!(membership.group_of(ItemKind::CharStyle, "Accent"), Some(1));
     assert_eq!(membership.group_of(ItemKind::ParaStyle, "Accent"), None);
     assert_eq!(membership.group_of(ItemKind::Color, "Other"), None);
+}
+
+/// Copy To and Move To in an item's menu list the other libraries, and copy or move the item to
+/// the one picked. The status bar says so.
+#[test]
+fn an_items_menu_copies_or_moves_it_to_another_library() {
+    let (mut panel, client) = beside_client();
+    pick_from_menu(&mut panel, "B", "Copy To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["A", "B", "C", "D"], "the original stays");
+    assert_eq!(styles_in(&panel, &client), ["B"]);
+    assert_eq!(panel.app().ui.status, "Copied 1 item to Client & Co");
+    pick_from_menu(&mut panel, "D", "Move To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["A", "B", "C"]);
+    assert_eq!(group_names(&mut panel.app()), [("Warm".to_string(), vec![]), ("Cool".into(), vec![])]);
+    assert_eq!(styles_in(&panel, &client), ["B", "D"]);
+    assert_eq!(panel.app().ui.status, "Moved 1 item to Client & Co");
+}
+
+/// The menu of a selected item acts on every selected one, whichever group it is in; the menu of
+/// another item acts on that one.
+#[test]
+fn the_menu_of_a_selected_item_acts_on_the_selection() {
+    let (mut panel, client) = beside_client();
+    for name in ["C", "A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Copy To", "Client & Co");
+    assert_eq!(styles_in(&panel, &client), ["A", "C", "D"]);
+    assert_eq!(panel.app().ui.status, "Copied 3 items to Client & Co");
+    pick_from_menu(&mut panel, "D", "Move to Group", "Cool");
+    let grouped = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(group_names(&mut panel.app()), [("Warm".to_string(), vec![]), ("Cool".into(), grouped(&["A", "C", "D"]))]);
+    pick_from_menu(&mut panel, "C", "Move To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["B"]);
+    assert_eq!(styles_in(&panel, &client), ["A", "C", "D"], "the same styles are there already");
+
+    let (mut panel, _) = beside_client();
+    for name in ["A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    panel.secondary_click("B");
+    panel.click_menu_item("Delete");
+    assert_eq!(style_order(&mut panel.app()), ["A", "C", "D"], "`B` was not selected");
+    for name in ["A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    panel.secondary_click("D");
+    panel.click_menu_item("Delete");
+    assert_eq!(style_order(&mut panel.app()), ["C"], "`B`'s menu had selected it alone");
+}
+
+/// Dragging a selected item takes the selected ones of its list along, in their order: beside
+/// another item, and into a group.
+#[test]
+fn dragging_a_selected_item_moves_the_selected_ones() {
+    let mut panel = ordered();
+    for name in ["A", "B"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    let to = bottom(&panel, "C");
+    panel.drag_to("A", to, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(style_order(&mut panel.app()), ["C", "A", "B", "D"]);
+    panel.drag("B", "Cool", Modifiers::NONE);
+    panel.frame();
+    assert_eq!(group_names(&mut panel.app()), [("Warm".into(), vec!["D".to_string()]), ("Cool".into(), vec!["A".into(), "B".into()])]);
+}
+
+/// The panel over library Order's styles A to D, D in Warm and Cool empty, with a library "Client & Co"
+/// beside it → the panel and Client's id.
+fn beside_client() -> (Harness, String) {
+    let mut app = app();
+    let client = app.run("library.create", json!({"name": "Client & Co"})).unwrap()["id"].as_str().unwrap().to_string();
+    styled(&mut app, &["A", "B", "C", "D"], &[("Warm", &["D"]), ("Cool", &[])]);
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    (panel, client)
+}
+
+/// Two libraries of one name show the names of their files in the menus, and the row picked is the
+/// library the item goes to.
+#[test]
+fn libraries_of_one_name_are_told_apart_in_the_menus() {
+    let mut app = app();
+    let ids: Vec<String> =
+        (0..2).map(|_| app.run("library.create", json!({"name": "Client"})).unwrap()["id"].as_str().unwrap().to_string()).collect();
+    styled(&mut app, &["A"], &[]);
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Copy To", &format!("Client ({})", ids[1]));
+    assert_eq!((styles_in(&panel, &ids[0]), styles_in(&panel, &ids[1])), (vec![], vec!["A".to_string()]));
+}
+
+/// With one library there is nowhere to copy or move an item to: both rows are disabled.
+#[test]
+fn copy_to_and_move_to_need_another_library() {
+    let mut panel = ordered();
+    panel.secondary_click("A");
+    assert!(!panel.menu_item_enabled("Copy To") && !panel.menu_item_enabled("Move To"));
+    assert!(panel.menu_item_enabled("Move to Group"));
+}
+
+/// A Ctrl/Cmd or Shift click selects without using the item, also across the groups; a plain click
+/// uses the item and selects it alone.
+#[test]
+fn modified_clicks_select_items_without_using_them() {
+    let mut panel = ordered();
+    let t = panel.app().run("text.create", json!({"x": 10, "y": 80, "text": "Type"})).unwrap()["id"].clone();
+    panel.app().run("select.set", json!({"ids": [t]})).unwrap();
+    panel.frame();
+    let used = |panel: &Harness| panel.app().session.active().unwrap().doc.char_styles.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let selected = |panel: &Harness| ["A", "B", "C", "D"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    panel.click_with("A", Modifiers::COMMAND);
+    panel.click_with("C", Modifiers::SHIFT);
+    panel.click_with("D", Modifiers::COMMAND);
+    panel.frame();
+    assert_eq!(selected(&panel), ["A", "B", "C", "D"]);
+    panel.click_with("B", Modifiers::COMMAND);
+    panel.frame();
+    assert_eq!(selected(&panel), ["A", "C", "D"], "a second Ctrl/Cmd click takes an item out");
+    assert!(used(&panel).is_empty(), "none is used: {:?}", used(&panel));
+    panel.click("D");
+    panel.frame();
+    assert_eq!(selected(&panel), ["D"], "the picks in the other lists go too");
+    assert_eq!(used(&panel), ["D"]);
+}
+
+/// Shift with an arrow key extends the picks of a list and keeps those of the others.
+#[test]
+fn a_range_from_the_keyboard_keeps_the_other_picks() {
+    let mut panel = ordered();
+    panel.click_with("D", Modifiers::COMMAND);
+    panel.click_with("A", Modifiers::COMMAND);
+    panel.key(Key::ArrowDown, Modifiers::SHIFT);
+    panel.frame();
+    let selected: Vec<&str> = ["A", "B", "C", "D"].into_iter().filter(|name| panel.selected(name)).collect();
+    assert_eq!(selected, ["A", "B", "D"]);
+}
+
+/// A selected item that a search hides is no longer selected: the menu acts on what shows.
+#[test]
+fn hidden_items_are_not_acted_on() {
+    let (mut panel, client) = beside_client();
+    for name in ["A", "D"] {
+        panel.click_with(name, Modifiers::COMMAND);
+    }
+    panel.frame();
+    panel.type_into("Search", "a");
+    panel.frame();
+    pick_from_menu(&mut panel, "A", "Move To", "Client & Co");
+    assert_eq!(style_order(&mut panel.app()), ["B", "C", "D"]);
+    assert_eq!(styles_in(&panel, &client), ["A"]);
+}
+
+/// `row` of the submenu `head` of `item`'s context menu picked.
+fn pick_from_menu(panel: &mut Harness, item: &str, head: &str, row: &str) {
+    panel.secondary_click(item);
+    panel.click_menu_item(head);
+    panel.frame();
+    panel.click_menu_item(row);
+    panel.frame();
+}
+
+/// The character styles of library `id`.
+fn styles_in(panel: &Harness, id: &str) -> Vec<String> {
+    panel.app().session.libraries.get(id).unwrap().char_styles.iter().map(|t| t.def.name.clone()).collect()
+}
+
+/// Another library shown starts with nothing selected, whatever the names of its items.
+#[test]
+fn a_selection_ends_with_its_library() {
+    let (mut panel, client) = beside_client();
+    panel.app().run("library.copyItems", json!({"items": [{"kind": "charStyle", "item": "A"}], "to": client})).unwrap();
+    panel.frame();
+    panel.click_with("A", Modifiers::COMMAND);
+    panel.frame();
+    assert!(panel.selected("A"));
+    panel.app().run("library.setCurrent", json!({"library": client})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("A") && !panel.selected("A"));
 }

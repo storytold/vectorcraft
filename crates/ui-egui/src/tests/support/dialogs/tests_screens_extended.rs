@@ -5,11 +5,15 @@ fn panel(extended: bool) -> Panel {
 }
 
 fn panel_with(extended: bool, artboards: usize, services: crate::Services) -> Panel {
+    panel_drawn(extended, artboards, services, crate::tests::picks::dialogs)
+}
+
+fn panel_drawn(extended: bool, artboards: usize, services: crate::Services, draw: fn(&mut VectorcraftApp, &mut egui::Ui)) -> Panel {
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
     app.run("file.new", json!({"width": 60, "height": 40, "artboards": artboards})).unwrap();
     app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
     app.run("prefs.set", json!({"values": {"backgroundExport": false, "exportForScreensExtended": extended}})).unwrap();
-    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    let mut panel = Panel::new(app, draw);
     panel.room(egui::vec2(1400.0, 1100.0));
     panel.app().run("file.exportForScreens", json!({})).unwrap();
     // An export the test does not mean to run stays in a folder of its own.
@@ -30,4 +34,11 @@ fn example(panel: &Panel) -> Option<String> {
 /// Whether the latest frame's status text has `text`, alone or joined to the other announcements it still holds.
 fn announced(panel: &Panel, text: &str) -> bool {
     panel.statuses().iter().any(|status| status.contains(text))
+}
+
+/// The controls only the extended options show.
+const EXTENDED: [&str; 7] = ["Export Preset:", "Save Preset…", "Delete Preset", "Folders:", "Insert", "Start at:", "Preset:"];
+
+fn fields(panel: &Panel) -> Value {
+    tests_export::fields(&panel.app())
 }
