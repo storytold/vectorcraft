@@ -3738,8 +3738,9 @@ fn rotated_point_and_area_text_keep_the_editor_keys() {
 /// The blank corner of a rotated frame's bounding box cannot take the editor from another frame.
 #[test]
 fn area_type_click_edits_the_frame_under_the_pointer() {
-    for angle in [0.0, 30.0] {
+    for angle in [0.0_f64, 30.0] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui.task_bar = false;
         app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
         let mut add_frame = |y, text| {
             let made = app
@@ -3751,7 +3752,8 @@ fn area_type_click_edits_the_frame_under_the_pointer() {
         let lower = add_frame(205, "Lower");
         let upper = add_frame(265, "Upper");
         app.session.execute("select.set", &json!({"ids": [upper]})).unwrap();
-        app.session.execute("object.rotate", &json!({"angle": angle, "origin": [320.0, 300.0]})).unwrap();
+        let origin = Point::new(320.0, 300.0);
+        app.session.execute("object.rotate", &json!({"angle": angle, "origin": [origin.x, origin.y]})).unwrap();
         app.select_tool("type");
 
         let ctx = crate::testing::ui_context();
@@ -3770,9 +3772,10 @@ fn area_type_click_edits_the_frame_under_the_pointer() {
         frame(&mut app, vec![]);
         // This point is inside the lower frame. At 30° it is also in the upper frame's page bounds, outside its path.
         let at = app.canvas_view().unwrap().to_screen(Point::new(224.0, 225.0));
-        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        frame(&mut app, vec![egui::Event::PointerMoved(at), press(true)]);
-        frame(&mut app, vec![press(false)]);
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
         frame(&mut app, vec![]);
         let out = frame(&mut app, tap(egui::Key::End).to_vec());
         assert_eq!(app.session.tool_options()["editing"], json!(lower), "upper frame at {angle}°");
@@ -3782,6 +3785,19 @@ fn area_type_click_edits_the_frame_under_the_pointer() {
         frame(&mut app, vec![egui::Event::Text("X".into())]);
         assert_eq!(plain(&app, lower), "LowerX");
         assert_eq!(plain(&app, upper), "Upper");
+
+        frame(&mut app, tap(egui::Key::Escape).to_vec());
+        frame(&mut app, vec![]);
+        assert!(!app.session.tool_wants_text());
+        app.select_tool("type");
+        frame(&mut app, vec![]);
+        // Click well below and to the right of the upper frame's only line, away from its edges.
+        let empty_interior = origin + (Affine::rotate(-angle.to_radians()) * Point::new(45.0, 15.0)).to_vec2();
+        let at = app.canvas_view().unwrap().to_screen(empty_interior);
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_options()["editing"], json!(upper), "empty interior at {angle}°");
     }
 }
 
