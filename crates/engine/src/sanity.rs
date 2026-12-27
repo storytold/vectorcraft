@@ -1,4 +1,5 @@
-use vectorcraft_doc::canvas::coord_limit;
+pub(crate) use vectorcraft_engine_art::limits::rect_in_range;
+use vectorcraft_engine_art::limits::rect_within;
 pub use vectorcraft_flatten::art::TOO_DEEP;
 
 use super::{Document, NodeId, NodeKind, Selection, cmd};
@@ -52,16 +53,6 @@ pub(crate) fn doc_sane(d: &Document, sel: &Selection) -> bool {
         && d.artboards.iter().all(|a| rect_within(a.rect, limit))
         && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= limit && g.angle.is_finite())
         && objects_in_range(d, &sel.objects)
-}
-
-/// Is every edge of `r` finite and within [`coord_limit`] of the origin?
-pub(crate) fn rect_in_range(r: craft_geom::Rect) -> bool {
-    rect_within(r, coord_limit())
-}
-
-/// Is every edge of `r` finite and within `limit` of the origin?
-fn rect_within(r: craft_geom::Rect, limit: f64) -> bool {
-    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
 }
 
 /// Do the objects `ids` have finite geometry within [`Document::coord_limit`] (the ones not there

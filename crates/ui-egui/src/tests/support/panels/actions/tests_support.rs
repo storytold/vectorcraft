@@ -12,25 +12,7 @@ pub(crate) fn new_app_in(ctx: &egui::Context) -> VectorcraftApp {
     app
 }
 
-/// An action named `name` with `steps`, each a command and its params, in no set yet.
-pub(crate) fn action(name: &str, steps: &[(&str, Value)]) -> Action {
-    Action::new(name, steps.iter().map(|(command, params)| ActionStep::new(*command, params.clone())).collect())
-}
-
-/// Adds the set `name` to `list` after the others, with `actions` in order.
-fn push_into(list: &mut ActionList, name: &str, actions: Vec<Action>) {
-    list.new_set(name).unwrap_or_else(|e| panic!("the set {name}: {e:?}"));
-    for action in actions {
-        let action = Action { set: Some(name.to_string()), ..action };
-        let label = action.name.clone();
-        list.push(action).unwrap_or_else(|e| panic!("the action {label}: {e:?}"));
-    }
-}
-
-/// Adds the set `name` after the others, with `actions` in order.
-pub(crate) fn push_set(app: &mut VectorcraftApp, name: &str, actions: Vec<Action>) {
-    push_into(&mut app.ui.actions, name, actions);
-}
+pub(crate) use crate::testing::actions::*;
 
 /// Copies of the actions of the set `name` of `list`, in order.
 fn members_of(list: &ActionList, name: &str) -> Vec<Action> {

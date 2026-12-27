@@ -208,7 +208,7 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
-- The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
+- The tests that CI's groups and shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
@@ -287,8 +287,8 @@ context. It replaces the context's font definitions, so an embedder's own faces 
   `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
   `vectorcraft-testkit` turns the fonts back on. In CI the `font-tests` job runs the test and the
   `font-folder-tests` step (`cargo xtask ci font-tests`) beside the gate. It skips both on a pull
-  request that selects no tests, or that selects only some and touches no fonts code. The gate's
-  `lint` leg runs the `no-bundled-fonts` step (`cargo xtask ci checks`).
+  request that selects no tests, or that selects only some and touches no fonts code. CI's
+  `lint` job runs the `no-bundled-fonts` step (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 
@@ -704,6 +704,19 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   [cargo-nextest](https://nexte.st) when it is installed (`cargo install cargo-nextest --locked`),
   otherwise with `cargo test`, and then the doctests (`cargo test --workspace --doc`), which nextest
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps.
+- On a pull request and on main, CI builds the tests in one job for each group of crates in
+  `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui` and `-tests`), `engine`
+  (`vectorcraft-engine` and its test crates) and `rest`, which has every crate that no other group
+  names. The job of `rest` is called `gate / build (ubuntu-24.04)`. Each job runs its tests as soon as
+  its own build ends. On a pull request a job tests the crates of its group that the changes reach,
+  and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all three
+  passed.
+- `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists
+  the groups and fails when `.github/workflows/ci.yml` does not match them. A new crate needs no change
+  there: it is in `rest` until a group names it. A group that does not test the desktop app also
+  selects the package `vectorcraft`, for its features, and builds none of the app's targets. So no
+  other crate's binary or integration test may have the name of one of the app's (`vectorcraft`,
+  `app_it`).
 - The test build leaves out the examples (`--lib --bins --tests`); clippy (`--all-targets`) still
   checks them.
 - PDF open consumers compose the embedded-font preference before Text As without cloning the
@@ -732,6 +745,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   no session goes beside its reader there. The engine's own tests that open or place such a file stay
   in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
   `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
+- The part of the built-in add-ons that needs no session (cutting, packaging, print marks, cleanup,
+  color masks and path tools) is in `crates/addons`, and a test that needs no session goes beside its
+  module there. The `addon.*` commands and their tests stay in `crates/engine/src/cmd/addons` and
+  reach the crate's counters and private items through the `test-access` feature of
+  `vectorcraft-addons`, which only dev-dependencies turn on. After a change to a command, run the
+  engine's tests; after a change to `crates/addons`, run both.
 - The readers of plain text, RTF and Word files are in `crates/text-import`, and a test that needs no
   session goes beside its reader there. The engine places their text and pictures
   (`crates/engine/src/cmd/place.rs`, `crates/engine/src/cmd/place/pictures.rs`) and gives them its
@@ -740,8 +759,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `crates/engine-tests-files/src/tests/textimport/` and
   `crates/engine-tests-files/src/tests/docx_pictures.rs`.
 - The library tests of `vectorcraft-ui-egui` that use only its public items and its test harness are in
-  `crates/ui-egui-tests`, in files with the same paths. The harness that both crates use (the app in a
-  window of its own, the panel harness, scripted file pickers, key frames and painted text) is in
+  three crates, in files with the same paths: `crates/ui-egui-tests-panels` has those of the panels,
+  their docks and the workspaces; `crates/ui-egui-tests-dialogs` has those of the dialogs, Preferences,
+  the menus, shortcut editing, saving, exporting, printing and scripts; and
+  `crates/ui-egui-tests-canvas` has the rest (the canvas, tools, toolbars, Control bar, shortcuts,
+  add-ons, clipboard and document windows). The harness that all of them use (the app in a window of
+  its own, the panel harness, scripted file pickers, key frames and painted text) is in
   `crates/ui-egui/src/testing.rs` and `crates/ui-egui/src/testing/`, behind the feature `testing`,
   which only dev-dependencies turn on, so no shipped app has it; `cargo xtask layers` fails when
   anything else does.
@@ -749,17 +772,19 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   only calls the private function whose path and name it has (`testing::steps::doc_windows::show`
   calls `crate::doc_windows::show`), and its methods on `VectorcraftApp` and `UiState` only return a private field
   or set it.
-  Add a new test to the test crate when it needs only public items and the harness. Add a function to
+  Add a new test to the test crate of its area when it needs only public items and the harness. Add a function to
   `steps.rs` when about ten tests or more need the same private function. A test that names another
   private item or field, or something that exists only in the interface's own test build, stays in
-  `crates/ui-egui`; do not make an item public for a test. Helpers that tests of both crates use are in
-  `crates/ui-egui/src/tests/support`. Inside the interface, code that runs otherwise in a test asks
+  `crates/ui-egui`; do not make an item public for a test. A helper that the interface's own tests and
+  one test crate use is in `crates/ui-egui/src/tests/support`; one that several test crates use, or that
+  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. Inside the interface, code that runs otherwise in a test asks
   `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
-  has the test crate. After a change to the interface, run both:
-  `cargo nextest run -p vectorcraft-ui-egui -p vectorcraft-ui-egui-tests`.
+  has a test crate. After a change to the interface, run them all:
+  `cargo nextest run -p vectorcraft-ui-egui -p 'vectorcraft-ui-egui-tests-*'`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
-  with the same arguments). A new test file gets a `mod` line in `main.rs`.
+  with the same arguments; the desktop app's is `--test app_it`). A new test file gets a `mod` line in
+  `main.rs`.
 - A test file stays a binary of its own (`tests/<name>.rs`) when it changes process-wide state that
   other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
   runs each test in its own process). In `crates/engine/tests`: the Color Settings
