@@ -12,7 +12,7 @@ use vectorcraft_three_d::spend_geometry_work;
 
 use super::{Profile, placing_work, union_bounds};
 use crate::distort::{TransformOptions, drop_empty_subpaths, transform_affine, transform_map, within_reach};
-use crate::geometry::{ANCHOR_WORK, Budget, apply_counted, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects};
+use crate::geometry::{ANCHOR_WORK, Budget, apply_counted, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects, stroked_box};
 use crate::reshape::is_similarity;
 use crate::{Carry, GeomContext, is_geometry};
 
@@ -332,6 +332,7 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
         crate::distort::pin_reference(&e.id, &mut p, ctx.seed, |back| {
             shapes.iter().filter_map(|s| s.path.transformed(back).bounds()).reduce(|a, c| a.union(c))
         });
+        let b = shapes.iter().fold(b, |out, s| out.union(stroked_box(&e.id, &p, &s.path, b, ctx)));
         let step = Move::of(&e.id, &p, b, ctx.seed);
         if let Some(apart) = step.and_then(|step| copies_apart(shapes, step, room)) {
             *shapes = apart;

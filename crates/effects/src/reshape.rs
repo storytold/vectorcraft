@@ -7700,7 +7700,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             room,
             offset_later,
         };
-        let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);
+        let ran = step.run(art, max, &mut used, copy_whole, None, None, 0);
         if !ran.complete() && strict {
             crate::note_incomplete_effect();
         }
@@ -8210,7 +8210,7 @@ fn reshape_linked_leaves(
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
         let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
-        let ran = step.run(art, max, &mut used, copy_whole, Some(&mut warped), false, 0);
+        let ran = step.run(art, max, &mut used, copy_whole, Some(&mut warped), None, 0);
         if !ran.complete()
             && let Some(complete) = complete.as_deref_mut()
         {
@@ -8361,9 +8361,9 @@ impl Step<'_> {
     /// Run the effect over `art`, whose paths and those of the linked opacity masks in it keep to
     /// `max` together with what they cost so far (`used`). `copy_whole` is [`copies_whole`] of the
     /// art, or of a mask's art, before the first effect. `warped` lists the images Warp effects
-    /// bend in the art ([`WarpedImages`]); a mask's art has none. With `own`, `art` is the art of a
-    /// mask, and its own linked mask takes the effect too. `depth` counts the masks `art` is in. A
-    /// live-effect plug-in that paints its pieces leaves images as they are, with their linked masks,
+    /// bend in the art ([`WarpedImages`]); a mask's art has none. `mask_bounds` supplies the source
+    /// reference box when `art` is a mask. Its own linked mask takes the effect too. `depth` counts
+    /// the masks `art` is in. A live-effect plug-in that paints its pieces leaves images as they are, with their linked masks,
     /// frames and the shapes their fills and strokes paint ([`is_drawn_image`]), and the art of a
     /// symbol instance with a linked mask in it ([`stays_unpainted`]). It also leaves a
     /// mask's art, and art that holds other objects with linked masks, as they are and reports the
@@ -8382,10 +8382,11 @@ impl Step<'_> {
         used: &mut Budget,
         copy_whole: bool,
         mut warped: Option<&mut WarpedImages>,
-        own: bool,
+        mask_bounds: Option<Rect>,
         depth: usize,
     ) -> Ran {
         let (e, params, bounds, seed) = (self.e, self.params, self.bounds, self.seed);
+        let own = mask_bounds.is_some();
         let stayed = Ran { kept: false, took: false, masks: true, short: false, whole: None };
         if let Some(plugin) = painted_plugin(e) {
             if own || has_linked_mask_past_images(art) {
@@ -8436,7 +8437,7 @@ impl Step<'_> {
             put_back_inlines(art, held_inlines);
             return stayed;
         }
-        let mut ran = self.run_effect(art, max, used, copy_whole, warped, own, depth, warp);
+        let mut ran = self.run_effect(art, max, used, copy_whole, warped, mask_bounds, depth, warp);
         if !held_inlines.is_empty() {
             put_back_inlines(art, held_inlines);
             ran.kept = true;
@@ -8460,6 +8461,24 @@ impl Step<'_> {
         groups
     }
 
+    /// The reference box of an effect measured with the strokes ([`crate::STROKE_BOUNDS`]) on `art`: a
+    /// path or compound path, or the group that holds one while its own effects reshape it, which has
+    /// its id ([`one_piece`]). It is [`Self::bounds`] for a group of other objects.
+    fn stroked_bounds(&self, art: &Node) -> Rect {
+        let mut bounds = self.bounds;
+        let mut waiting = vec![art];
+        while let Some(n) = waiting.pop() {
+            if let Some((path, _)) = leaf_geometry(n) {
+                bounds = bounds.union(crate::geometry::stroked_box(&self.e.id, self.params, &path, self.bounds, &GeomContext::of(n)));
+            } else if let NodeKind::Group { children, .. } = &n.kind
+                && children.iter().any(|c| c.id == art.id)
+            {
+                waiting.extend(children.iter().map(|c| &**c));
+            }
+        }
+        bounds
+    }
+
     /// [`Step::run`] of an effect other than a painted plug-in, with `warp` the style of a Warp
     /// effect that bends the art.
     #[allow(clippy::too_many_arguments)]
@@ -8470,11 +8489,14 @@ impl Step<'_> {
         used: &mut Budget,
         copy_whole: bool,
         mut warped: Option<&mut WarpedImages>,
-        own: bool,
+        mask_bounds: Option<Rect>,
         depth: usize,
         warp: Option<crate::warp::WarpStyle>,
     ) -> Ran {
-        let (e, params, bounds, seed) = (self.e, self.params, self.bounds, self.seed);
+        let (e, params, seed) = (self.e, self.params, self.seed);
+        let own = mask_bounds.is_some();
+        let bounds =
+            mask_bounds.unwrap_or_else(|| if crate::geometry::measures_strokes(&e.id, params) { self.stroked_bounds(art) } else { self.bounds });
         // Placed gradients follow a Transform effect, Free Distort and the Warp effects
         // ([`crate::Carry`]): under Free Distort and Warp (`boxes`) each path's move and scale from
         // its bounds before the effect to its bounds after it. Under those and the other effects,
@@ -8547,7 +8569,7 @@ impl Step<'_> {
             *used = rest.plus(made);
             let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
             let none = HashSet::new();
-            let masks = self.reshape_own_mask(art, &Skip { moved: &none, kept: false, objects: false }, max, used, depth);
+            let masks = self.reshape_own_mask(art, &MaskStep { bounds, moved: &none, kept: false, objects: false }, max, used, depth);
             return Ran { kept: false, took: true, masks, short, whole: None };
         }
         // A shortfall in the copies matters for the objects a linked mask above them covers, which
@@ -8780,7 +8802,7 @@ impl Step<'_> {
         }
         // Under Transform copies, a mask takes the copies as the paths it masks do; the copies of a
         // path with a mask of its own each carry it ([`copy_leaf`], [`copy_object`]).
-        let masks = self.reshape_masks(art, own, &Skip { moved: &moved_ids, kept, objects }, max, used, depth);
+        let masks = self.reshape_masks(art, own, &MaskStep { bounds, moved: &moved_ids, kept, objects }, max, used, depth);
         // What paints the art as a whole, and the own fills and strokes of the groups inside it,
         // follow their bounds under Free Distort and Warp (they stay when no path changed them).
         // Each stays when a path under it that its bounds measure kept its shape (past the budget).
@@ -8804,7 +8826,7 @@ impl Step<'_> {
     /// as an object moves with it and needs no separate reshape. A mask stays as it was
     /// past [`vectorcraft_doc::depth::MAX_DEPTH`] masks inside masks, and for the reasons
     /// [`Step::reshape_own_mask`] gives. Returns whether a mask stayed for one of those reasons.
-    fn reshape_masks(&self, n: &mut Node, own: bool, skip: &Skip, max: Budget, used: &mut Budget, depth: usize) -> bool {
+    fn reshape_masks(&self, n: &mut Node, own: bool, step: &MaskStep, max: Budget, used: &mut Budget, depth: usize) -> bool {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_linked_mask(n, own) {
             return false;
         }
@@ -8812,11 +8834,11 @@ impl Step<'_> {
         if n.extras().kept_shape {
             return true;
         }
-        let mut stayed = own && self.reshape_own_mask(n, skip, max, used, depth);
+        let mut stayed = own && self.reshape_own_mask(n, step, max, used, depth);
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
             for c in children.iter_mut() {
-                if has_linked_mask(c, true) && !(skip.objects && is_whole_object(c)) {
-                    stayed |= self.reshape_masks(Arc::make_mut(c), true, skip, max, used, depth);
+                if has_linked_mask(c, true) && !(step.objects && is_whole_object(c)) {
+                    stayed |= self.reshape_masks(Arc::make_mut(c), true, step, max, used, depth);
                 }
             }
         }
@@ -8829,17 +8851,17 @@ impl Step<'_> {
     /// its own art cannot take the effect whole: a path in it would keep its shape, its copies
     /// would stop short, or a mask inside it would stay
     /// (no mask is left half moved). Returns whether the mask stayed for one of those reasons.
-    fn reshape_own_mask(&self, n: &mut Node, skip: &Skip, max: Budget, used: &mut Budget, depth: usize) -> bool {
-        if depth >= vectorcraft_doc::depth::MAX_DEPTH || !reshapes_mask_of(n) || moved_as_leaf(n, skip.moved) {
+    fn reshape_own_mask(&self, n: &mut Node, step: &MaskStep, max: Budget, used: &mut Budget, depth: usize) -> bool {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || !reshapes_mask_of(n) || moved_as_leaf(n, step.moved) {
             return false;
         }
-        let stays = skip.kept && holds_kept(n);
+        let stays = step.kept && holds_kept(n);
         let whole = n.extras().mask_copied_whole.or_else(|| self.wholes.get(&n.id).copied());
         let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return false };
         let before = (*used, self.room.get(), crate::member_images::places_counted());
         let mut art = (*m.art).clone();
         let whole = whole.unwrap_or_else(|| copies_whole(&art));
-        let ran = (!stays).then(|| self.run(&mut art, max, used, whole, None, true, depth + 1));
+        let ran = (!stays).then(|| self.run(&mut art, max, used, whole, None, Some(step.bounds), depth + 1));
         match ran {
             Some(ran) if ran.complete() => {
                 // What paints the mask's art as a whole follows the effect as the art does.
@@ -8861,11 +8883,12 @@ impl Step<'_> {
     }
 }
 
-/// The ids of leaves transformed as objects (`moved`), and whether an object kept its shape (`kept`),
-/// which [`holds_kept`] finds. With `objects`, the objects drawn as several pieces that are copied
+/// The source art's reference box, the ids of leaves transformed as objects (`moved`), and whether
+/// an object kept its shape (`kept`), which [`holds_kept`] finds. With `objects`, the objects drawn as several pieces that are copied
 /// whole ([`is_whole_object`]) took the effect whole. [`Step::reshape_masks`] leaves the linked masks
 /// of moved leaves, of those objects and of objects holding kept paths as they are.
-struct Skip<'a> {
+struct MaskStep<'a> {
+    bounds: Rect,
     moved: &'a HashSet<NodeId>,
     kept: bool,
     objects: bool,
@@ -12157,7 +12180,7 @@ mod review11_marks {
                 let (e, params, wholes, effect, no) = (&e, &params, &wholes, None, false);
                 let step =
                     Step { e, params, bounds, seed: 10, effect, apart: no, rows: no, doc, wholes, held: no, strict: no, room, offset_later: no };
-                step.run(&mut art, Budget::EFFECTS, &mut Budget { anchors: 0, lines: 0 }, false, None, false, 0);
+                step.run(&mut art, Budget::EFFECTS, &mut Budget { anchors: 0, lines: 0 }, false, None, None, 0);
                 counts.push(art.count_with_masks());
             }
             assert!(counts[0] >= least, "{what}: {counts:?}");

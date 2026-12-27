@@ -219,9 +219,9 @@ pub(crate) use geometry::{
     Budget, HiddenArt, apply_counted, note_incomplete_effect, painted_run_needs_document, requires_whole_effects, spend_painted_run, trial_effects,
 };
 pub use geometry::{
-    Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
-    apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, requires_complete_outlines,
-    try_live_outlines, try_whole_effects,
+    Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,
+    apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects,
+    requires_complete_outlines, takes_stroke_bounds, try_live_outlines, try_whole_effects,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

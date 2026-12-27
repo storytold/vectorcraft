@@ -2799,6 +2799,75 @@ fn scribble_angle_is_stored_above_minus_180_and_up_to_180() {
     assert_eq!(upgrade_params("distort.twist", &json!({"angle": 270})), json!({"angle": 270}));
 }
 
+/// A Warp or Twist with `strokeBounds` bends the path in the box of what its strokes paint, and one on
+/// a fill in the box of the outline.
+#[test]
+fn a_warp_or_twist_can_measure_the_path_with_its_strokes() {
+    use vectorcraft_doc::{Appearance, color::Paint};
+    let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+    let appearance = Appearance::basic(black(), black(), 20.0);
+    let own = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let fill = appearance.items.iter().position(|i| i.is_fill());
+    for id in ["warp.arc", "distort.twist"] {
+        let plain = fx(id, json!({"angle": 40, "bend": 50, "version": 1}));
+        let mut stroked = plain.clone();
+        stroked.params[crate::STROKE_BOUNDS] = json!(true);
+        let on = |e: &Effect, item| {
+            let ctx = GeomContext { appearance: Some(&appearance), item, ..GeomContext::default() };
+            apply_geometry_with(std::slice::from_ref(e), &square(), own, &ctx)
+        };
+        let grown = apply_geometry(std::slice::from_ref(&plain), &square(), own.inflate(10.0, 10.0));
+        let alike = |a: &PathData, b: &PathData| {
+            let points = |p: &PathData| p.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect::<Vec<_>>();
+            let (a, b) = (points(a), points(b));
+            a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.distance(*q) < 1e-6)
+        };
+        assert!(alike(&on(&stroked, None), &grown), "{id}");
+        assert!(!alike(&on(&plain, None), &grown), "{id}: without the parameter");
+        assert!(alike(&on(&stroked, fill), &on(&plain, None)), "{id}: on the fill");
+        // A stroke that doesn't show adds nothing.
+        let mut unseen = appearance.clone();
+        for item in &mut unseen.items {
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = item {
+                s.opacity = 0.0;
+            }
+        }
+        let ctx = GeomContext { appearance: Some(&unseen), ..GeomContext::default() };
+        assert!(alike(&apply_geometry_with(std::slice::from_ref(&stroked), &square(), own, &ctx), &on(&plain, None)), "{id}: unseen");
+        // In a group with an effect of its own, the path takes its effect as it does alone.
+        let member =
+            vectorcraft_doc::Node::path(vectorcraft_doc::NodeId(2), square(), Appearance { effects: vec![stroked.clone()], ..appearance.clone() });
+        let mut group = vectorcraft_doc::Node::group(vectorcraft_doc::NodeId(1), vec![std::sync::Arc::new(member)]);
+        group.appearance.effects = vec![fx("distort.transform", json!({"moveH": 5}))];
+        let (got, want) = (evaluate_container(None, &group).unwrap().geometric_bounds().unwrap(), grown.bounds().unwrap());
+        assert!(
+            close(got.x0, want.x0 + 5.0, 0.01) && close(got.width(), want.width(), 0.01) && close(got.height(), want.height(), 0.01),
+            "{id}: {got:?} {want:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stroke_measured_warp_bends_a_linked_opacity_mask_with_its_path() {
+    use vectorcraft_doc::{
+        Appearance, NodeId, OpacityMask,
+        color::{Color, Paint},
+    };
+
+    let path = square();
+    let black = Paint::solid(Color::BLACK);
+    let mut source = Node::path(NodeId(1), path.clone(), Appearance::basic(black.clone(), black, 20.0));
+    let mask = Node::path(NodeId(2), path.clone(), Appearance::default_art());
+    source.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true}));
+
+    let bent = crate::reshape::reshape_path_alone(source, &[warp], crate::Budget::EFFECTS, None).unwrap();
+    let outline = bent.path_data().unwrap();
+    let mask = &bent.extras().mask.as_ref().unwrap().art;
+    assert_ne!(outline, &path);
+    assert_eq!(outline, mask.path_data().unwrap());
+}
+
 #[test]
 fn effects_chain_in_order_and_skip_hidden_and_raster() {
     let chain = [fx("distort.transform", json!({"moveH": 10})), fx("distort.transform", json!({"scaleH": 200}))];

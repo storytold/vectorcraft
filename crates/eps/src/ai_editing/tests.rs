@@ -23196,6 +23196,26 @@ fn a_path_keeps_a_warp_on_a_fill_or_a_stroke() {
     }
 }
 
+/// A stroked path's Warp measured with the stroke comes back measured with it, and one measured by the
+/// outline comes back that way.
+#[test]
+fn a_warped_stroked_path_keeps_the_bounds_it_is_measured_from() {
+    // GUARDS: the file holds no setting for it, so the warp came back measured by the outline, or as its
+    // drawn look.
+    for stroked in [true, false] {
+        let mut warp = arc();
+        if stroked {
+            warp.params["strokeBounds"] = true.into();
+        }
+        let (n, warnings, _) =
+            read_one(|doc| styled_rect(doc, "Bent", Rect::new(20.0, 20.0, 90.0, 70.0), solid(SKY), black_fill(), vec![warp.clone()]));
+        assert_eq!(warnings, Vec::<String>::new(), "{stroked}");
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{stroked}: {n:?}");
+        let [e] = n.appearance.effects.as_slice() else { panic!("{stroked}: {:?}", n.appearance) };
+        assert_eq!((e.id.as_str(), e.params.get("strokeBounds").is_some_and(|v| v == true)), ("warp.arc", stroked));
+    }
+}
+
 /// A path with a Warp on its fill keeps it with an opacity mask, hidden and locked, in an opacity
 /// mask's art, and linked to a graphic style of its appearance.
 #[test]

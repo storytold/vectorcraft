@@ -105,6 +105,7 @@ pub use read::{
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub(crate) use read::{
     MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, read_locks, read_over_page,
     read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,

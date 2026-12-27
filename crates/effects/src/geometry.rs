@@ -591,6 +591,40 @@ pub(crate) fn spend_stroke_work(path: &PathData, s: &StrokeLayer) -> bool {
     spend_outline_work(path, s.width * s.profile_max().max(1.0), dashes)
 }
 
+/// The parameter that measures a Warp or Twist from the bounds of the path with its strokes instead
+/// of the bounds of its outline ([`takes_stroke_bounds`]).
+pub const STROKE_BOUNDS: &str = "strokeBounds";
+
+/// Does effect `id` take [`STROKE_BOUNDS`]: a Warp or Twist?
+pub fn takes_stroke_bounds(id: &str) -> bool {
+    id == "distort.twist" || id.starts_with("warp.")
+}
+
+/// Does effect `id` with params `p` measure the path with its strokes?
+pub(crate) fn measures_strokes(id: &str, p: &Value) -> bool {
+    takes_stroke_bounds(id) && util::flag(p, STROKE_BOUNDS, false)
+}
+
+/// The reference box of effect `id` with params `p` on `path`, whose box is `b` otherwise: with
+/// [`STROKE_BOUNDS`], grown to what the strokes of `ctx`'s object that show paint along `path`, or
+/// for the effects of one fill or stroke to what that stroke paints.
+pub(crate) fn stroked_box(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext) -> Rect {
+    if !measures_strokes(id, p) {
+        return b;
+    }
+    let Some(own) = path.bounds() else { return b };
+    let items = ctx.appearance.into_iter().flat_map(|a| a.items.iter().enumerate());
+    let strokes = items.filter(|(i, _)| ctx.item.is_none_or(|own| own == *i)).filter_map(|(_, item)| match item {
+        AppearanceItem::Stroke(s) if (s.visible || s.measure_in_clip_fill) && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 => Some(s),
+        _ => None,
+    });
+    let mut outline = None;
+    strokes.fold(b, |out, s| {
+        let painted = s.bounds_on(outline.get_or_insert_with(|| path.to_bezpath()), own);
+        if painted.is_finite() { out.union(painted) } else { out }
+    })
+}
+
 /// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
 pub(crate) type Showing<'a> = (&'a mut Vec<Arc<Overlay>>, &'a mut Steps);
 
@@ -642,6 +676,7 @@ pub(crate) fn chain(
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
         let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
+        let b = stroked_box(&e.id, &p, &cur, b, ctx);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         // Whether this effect makes copies that an Offset Path takes.
         let copied = ((offset_later || last_offset.is_some_and(|offset| at < offset)) && e.id == "distort.transform")

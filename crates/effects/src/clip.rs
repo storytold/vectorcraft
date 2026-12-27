@@ -713,10 +713,13 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
     Some(operand_group(n, shape, effects))
 }
 
-/// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke or
-/// a live-effect plug-in?
+/// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke, a
+/// Warp or Twist measured with them, or a live-effect plug-in?
 fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
-    e.visible && (e.id == "path.outlineStroke" || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
+    e.visible
+        && (e.id == "path.outlineStroke"
+            || crate::geometry::measures_strokes(&e.id, &e.params)
+            || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
 }
 
 /// Give path `shape` the fills and strokes that the geometry effects among `effects` leave it, with

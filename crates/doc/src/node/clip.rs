@@ -409,7 +409,7 @@ impl Node {
     /// the SVG and PDF writers: its fills, painted behind the clipped art, and its strokes, painted
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
     /// also only its characters' fills or strokes). The fills keep the strokes as hidden strokes
-    /// when an Outline Stroke effect takes its settings from them. A type path is returned
+    /// when Outline Stroke, Warp, or Twist measures them. A type path is returned
     /// separately as background artwork, outside the glyph clip, when a fill or stroke of it paints or
     /// its Crop Marks draw around it. `None` where it paints nothing, as right after Make Clipping
     /// Mask. When a Transform effect of the object, or of a fill or stroke
@@ -519,16 +519,23 @@ impl Node {
     /// characters keep the weight of their strokes for it
     /// ([`crate::NodeExtras::hidden_text_strokes`]). Type placed unevenly keeps neither: the
     /// effect outlines a 1 pt stroke there, as it does for the region the type clips to.
+    /// Warps and Twists that use stroke bounds keep the painted strokes hidden for measurement.
     pub fn only_fills(&self) -> Node {
         use crate::appearance::AppearanceItem;
         let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
         let of_object = even && outlines(&self.appearance.effects);
         let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
+        let measures_strokes = self
+            .appearance
+            .effects
+            .iter()
+            .any(|e| e.visible && (e.id == "distort.twist" || e.id.starts_with("warp.")) && e.params["strokeBounds"].as_bool() == Some(true));
         let mut n = self.clone();
         for i in (0..n.appearance.items.len()).rev() {
             let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
-            if keep {
+            s.measure_in_clip_fill |= measures_strokes && s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
+            if keep || s.measure_in_clip_fill {
                 s.visible = false;
                 s.plate_source = None;
                 s.effects.clear();
