@@ -970,6 +970,8 @@ fn changes_steps(n: &Node) -> bool {
 /// Why the steps of a blend that were made are not used.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StepsDropped {
+    /// Some are missing for the limit on copied anchors ([`with_copied_anchor_limit`]).
+    Copies,
     /// They draw deeper than [`MAX_DRAWN_DEPTH`].
     TooDeep,
     /// A stroke in them is too complex to outline, which a caller reports ([`keeping_failed_outlines`]).
@@ -988,7 +990,7 @@ fn bake_expanded_steps(
     let mut expanded = expanded_with_look(d, n);
     // This check rejects expansions with missing blend steps.
     if vectorcraft_doc::live::copies_left_out() {
-        return Err(RepeaterRefused);
+        return Ok((None, Some(StepsDropped::Copies)));
     }
     let steps = expanded.children_mut().map(std::mem::take).unwrap_or_default();
     if steps.is_empty() {

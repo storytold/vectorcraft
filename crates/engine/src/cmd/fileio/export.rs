@@ -488,8 +488,8 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
 
 /// Whether the artwork of `doc` that reaches any of `regions`, with only the symbols and patterns that
 /// artwork uses, holds a source of omitted blend steps in `lost`
-/// ([`vectorcraft_render::effects::blends_left_out_since`]). A distorted Repeater can be the source
-/// when its copies contain a blend. An id with no source in `doc` counts wherever it is. A placed
+/// ([`vectorcraft_render::effects::blends_left_out_since`]). A Repeat or an envelope can be the source
+/// when its art contains a blend. An id with no source in `doc` counts wherever it is. A placed
 /// document on those regions counts when `lost` has a blend without an id. A brush counts when its
 /// art, or that of a brush in it, holds a source with an id in `lost`. An omission also counts when
 /// another instance of a symbol on those regions lost steps, when the source is off those regions in
@@ -499,8 +499,11 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
 pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, lost: &HashSet<NodeId>) -> bool {
     use vectorcraft_doc::swatches::walk_with_masks;
 
-    let is_source =
-        |n: &Node| matches!(n.kind, NodeKind::Blend { .. }) || matches!(&n.kind, NodeKind::Repeat(r) if n.id != NodeId(0) && r.distorted());
+    let is_source = |n: &Node| match n.kind {
+        NodeKind::Blend { .. } => true,
+        NodeKind::Repeat(_) | NodeKind::Envelope { .. } => n.id != NodeId(0),
+        _ => false,
+    };
     let no_id = lost.contains(&NodeId(0));
     let mut unknown = lost.clone();
     unknown.remove(&NodeId(0));

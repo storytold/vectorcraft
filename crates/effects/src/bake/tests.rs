@@ -5284,6 +5284,14 @@ fn blend_steps_that_exceed_the_copy_limit_leave_baked_keys() {
     }
     assert_eq!(blend_steps_left_out() - before, 1);
 
+    // Past the refund, the refused steps take what was made of them, not all that the export may generate.
+    let room = vectorcraft_doc::live::MAX_GENERATED;
+    let ((), left) = within_allowance(room, || {
+        DISCARDED_STEPS_LEFT.set(0);
+        with_copied_anchor_limit(0, || bake(&d, None).unwrap());
+    });
+    assert!((room - 1_000..room).contains(&left), "{left} of {room} objects");
+
     let before = blend_steps_left_out();
     let (out, _) = with_copied_anchor_limit(usize::MAX, || bake(&d, None).unwrap());
     let NodeKind::Group { children: keys, .. } = &out.node(NodeId(810)).unwrap().kind else { panic!("the art of the blend") };
