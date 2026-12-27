@@ -205,9 +205,10 @@ pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     let side = 6.05 - 0.15 * detail;
     art.dab(0.0, side, side + JUDGE);
     // A round brush can't fill the light corners narrower than itself.
-    let brush = art.disc(2.84 - 0.06 * detail);
+    let radius = 2.84 - 0.06 * detail;
+    let brush = art.disc(radius);
     art.colour = [0, 1, 2].map(|c| art.without_light(&art.colour[c], &brush));
-    light_strokes(&mut art, &clear, fine);
+    light_strokes(&mut art, &clear, radius, fine);
 
     let tone = art.tone();
     let beside = art.lightest(&tone, &art.neighbours(1.5));
@@ -239,16 +240,18 @@ fn watercolor_flecks(art: &Canvas, tone: &[u8], strength: f32) -> Vec<f32> {
     tone.iter().zip(&without).map(fleck).collect()
 }
 
-/// Paint the light strokes that are too narrow for Watercolor's round brush back over `art`, in the
-/// colours `clear`, as strongly as `strength` (0..1).
-fn light_strokes(art: &mut Canvas, clear: &[Vec<u8>; 3], strength: f32) {
+/// Paint the light strokes of the colours `clear` that Watercolor's round brush, `radius` points in
+/// radius, is too wide for back over `art`, as strongly as `strength` (0..1).
+fn light_strokes(art: &mut Canvas, clear: &[Vec<u8>; 3], radius: f64, strength: f32) {
+    let light: Vec<u8> = (0..clear[0].len()).map(|k| clear[0][k].max(clear[1][k]).max(clear[2][k])).collect();
+    let wide = art.without_light(&light, &art.disc(radius));
     // Less than √2, so that it is round at a pixel per point too.
     let brush = art.disc(1.4);
     let clear = [0, 1, 2].map(|c| art.without_light(&clear[c], &brush));
     let tone = art.tone();
-    for (k, own) in tone.into_iter().enumerate() {
+    for (k, (own, wide)) in tone.into_iter().zip(wide).enumerate() {
         let light = f32::from(clear[0][k].max(clear[1][k]).max(clear[2][k]));
-        let cover = strength * share(light - f32::from(own), 22.0, 14.0) * share(light, 150.0, 30.0);
+        let cover = strength * share(light - f32::from(own.max(wide)), 22.0, 14.0) * share(light, 150.0, 30.0);
         for (plane, clear) in art.colour.iter_mut().zip(&clear) {
             plane[k] = (f32::from(plane[k]) + (f32::from(clear[k]) - f32::from(plane[k])) * cover).round() as u8;
         }

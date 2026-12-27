@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::patches::Canvas;
 use super::tests_paint::{fx, grey, image, run, space, tone};
-use super::{Channels, PixelSpace};
+use super::{Channels, PixelFx, PixelSpace};
 
 /// The object's bounds four times as large as the `w` × `h` raster of it: the rest is clear.
 fn mostly_clear(w: usize, h: usize) -> PixelSpace {
@@ -259,6 +259,18 @@ fn strokes_of_any_length_find_the_darkest_covered_value() {
 }
 
 #[test]
+fn smudge_stick_leaves_the_raster_alone_when_a_setting_is_no_number() {
+    let (w, h) = (24, 16);
+    let src = image(w, h, |x, _| grey(if x < 12 { 40 } else { 220 }));
+    let nan = f64::NAN;
+    for (stroke, highlight, intensity) in [(nan, 0.0, 10.0), (2.0, nan, 10.0), (2.0, 0.0, nan)] {
+        let mut out = src.clone();
+        PixelFx::SmudgeStick { stroke, highlight, intensity }.apply(&mut out, w, h, &space(w, h));
+        assert_eq!(out, src, "{stroke} {highlight} {intensity}");
+    }
+}
+
+#[test]
 fn a_larger_sponge_leaves_black_clean() {
     let (w, h) = (64, 48);
     let black = image(w, h, |_, _| grey(0));
@@ -348,6 +360,12 @@ fn watercolor_leaves_dark_flecks_and_mottles_light_paint_only_with_texture() {
     let out = run("artistic.watercolor", json!({}), &src, w, h);
     let at = |x: usize, y: usize| out[(y * w + x) * 4];
     assert!(at(48, 48) + 15 < at(48, 20), "{} {}", at(48, 48), at(48, 20));
+    // The widest washes leave none, and neither does the black plate of a CMYK document.
+    let wide = run("artistic.watercolor", json!({"brushDetail": 1}), &src, w, h);
+    let plate = applied("artistic.watercolor", json!({}), &src, w, h, &PixelSpace { channels: Channels::KPlane, ..space(w, h) });
+    for out in [wide, plate] {
+        assert_eq!(out[(48 * w + 48) * 4], out[(20 * w + 48) * 4]);
+    }
     // Slightly uneven light paint, in the middle half.
     let src = image(w, h, |x, y| match x {
         0..12 => grey(0),

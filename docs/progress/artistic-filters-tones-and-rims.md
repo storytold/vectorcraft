@@ -1,0 +1,3 @@
+# Artistic filters follow the object's own tones
+
+Film Grain and Smudge Stick lighten the lightest tones of the object itself, over a range that Highlight Area widens. Fresco draws a dark rim where a shape meets a lighter one, and spreads a thin dark line on white into a gray band that a brush of 8 or more drops. Sponge covers the object with crisp blobs of two tones, one lighter and one darker than its colors. Watercolor leaves dark flecks in dark washes, keeps narrow light strokes, and with Texture above 1 lets uneven light paint settle in patches. Tests: `crates/effects/src/pixel/tests_artistic.rs`, `crates/effects/src/pixel/tests_paint.rs` and `crates/effects/src/pixel/tests_patches.rs`.

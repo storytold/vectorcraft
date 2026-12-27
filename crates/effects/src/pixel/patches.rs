@@ -130,14 +130,14 @@ impl Canvas {
         vec![((-r, r), (-r, r))]
     }
 
-    /// `plane` without the light marks that are narrower than `window`.
+    /// `plane` without the light marks that are narrower than `window`. Wider ones stay in place.
     pub(super) fn without_light(&self, plane: &[u8], window: &Window) -> Plane {
-        self.lightest(&self.darkest(plane, window), window)
+        self.lightest(&self.darkest(plane, window), &mirrored(window))
     }
 
-    /// `plane` without the dark marks that are narrower than `window`.
+    /// `plane` without the dark marks that are narrower than `window`. Wider ones stay in place.
     pub(super) fn without_dark(&self, plane: &[u8], window: &Window) -> Plane {
-        self.darkest(&self.lightest(plane, window), window)
+        self.darkest(&self.lightest(plane, window), &mirrored(window))
     }
 
     /// [`Self::disc`], with at least the pixels next to each in it.
@@ -640,6 +640,11 @@ impl Histogram {
 fn span(n: usize) -> (isize, isize) {
     let lo = -((n / 2) as isize);
     (lo, lo + n as isize - 1)
+}
+
+/// `window` turned by half a turn: one an even number of pixels wide reaches farther to one side.
+fn mirrored(window: &Window) -> Window {
+    window.iter().map(|((left, right), (top, bottom))| ((-right, -left), (-bottom, -top))).collect()
 }
 
 /// A window's offsets without those that lie outside a line of `n` pixels from each of them, so that

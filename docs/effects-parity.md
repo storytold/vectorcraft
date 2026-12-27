@@ -156,7 +156,7 @@ pixel-identical copies. Each has live preview, appearance editing, document-unit
 object, bounded work per pixel and kept coverage (they paint nothing outside the object), and bakes to an
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
 - Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, default 0, Intensity 0–10): the darker tones smudged
-  into the lighter ones along short strokes that fall to the right, each pixel in its own hue. Intensity lightens the lightest tones of the
+  into the lighter ones along short strokes that fall to the right, each pixel in its own hue once specks finer than the strokes are cleared. Intensity lightens the lightest tones of the
   object, and Highlight Area widens the range of tones it lightens, as in Film Grain.
 - Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs in two tones, one a little
   lighter and one a little darker than the object's colours, in the same hue. Definition sets their contrast. A

@@ -458,6 +458,29 @@ fn a_round_window_reaches_as_far_in_every_direction() {
 }
 
 #[test]
+fn clearing_narrow_marks_leaves_wide_ones_in_place() {
+    let (w, h) = (32, 32);
+    let picture = |light: u8, dark: u8| -> Vec<[u8; 4]> {
+        // A square 16 wide, and a line 2 wide.
+        (0..w * h)
+            .map(|k| grey(if ((4..20).contains(&(k % w)) && (8..24).contains(&(k / w))) || (26..28).contains(&(k % w)) { light } else { dark }))
+            .collect()
+    };
+    for (mark, ground) in [(200, 50), (50, 200)] {
+        let px = picture(mark, ground);
+        let art = Canvas::new(&px, w, h, &space(w, h)).unwrap();
+        // Windows an odd and an even number of pixels wide.
+        for side in [5.0, 6.0] {
+            let (tone, window) = (art.tone(), art.square(side));
+            let out = if mark > ground { art.without_light(&tone, &window) } else { art.without_dark(&tone, &window) };
+            for (k, v) in out.iter().enumerate() {
+                assert_eq!(*v, if k % w < 24 { tone[k] } else { ground }, "{mark} {side} {k}");
+            }
+        }
+    }
+}
+
+#[test]
 fn pure_colours_reach_the_outline() {
     // A red square with an outline pixel whose rounded colour is blue: black and white channels
     // are found in its window, not missed.
