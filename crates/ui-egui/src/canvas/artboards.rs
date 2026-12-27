@@ -10,6 +10,7 @@ use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
 use vectorcraft_doc::GridSize;
+pub(crate) use vectorcraft_ui_dialogs::canvas::artboards::shows_transparency_grid;
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
 use crate::View;
@@ -198,12 +199,6 @@ pub(super) fn paper_color(setup: &vectorcraft_doc::DocSetup) -> Color32 {
 pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> Color32 {
     let [r, g, b] = ab.canvas_paper_rgb([paper.r(), paper.g(), paper.b()]);
     Color32::from_rgb(r, g, b)
-}
-
-/// The transparency grid covers the artboards of document `st`: it is shown, and the Background
-/// Contents are transparent.
-pub(crate) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
-    st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent
 }
 
 /// Does the area outside the artboards draw darker? Artboard Options › Fade Region Outside Artboard

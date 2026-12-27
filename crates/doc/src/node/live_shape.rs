@@ -604,6 +604,36 @@ fn scale_radii(radii: &mut [f64], a: Affine, relative: bool) -> bool {
     true
 }
 
+/// Which Repeaters a stretch ([`crate::pattern::is_stretch`]: a scale along two perpendicular axes,
+/// the page's or a turned bounding box's, by positive factors, without a turn, skew or reflection)
+/// resizes by changing their number of copies. Only a Repeater with Grid geometry and no template
+/// can: the stretch then resizes only its boundary ([`crate::RepeatSpec::transform`]). Its cells keep
+/// their size and spacing, so more or fewer copies fit. The shapes it repeats and its own strokes and
+/// effects keep their size, and Fixed Tile Count fits the steps to the new boundary. A Repeater in the
+/// source of another Repeat, or in a graph's art and masks, scales whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeaterExtent {
+    /// None: every Repeater scales whole.
+    #[default]
+    Whole,
+    /// Every one that can, whatever its own choice.
+    All,
+    /// Each as its own choice says ([`crate::repeater::RepeaterGrid::resize_changes_count`]). One without a choice
+    /// follows the value given here, and scales whole when there is none.
+    Own(Option<bool>),
+}
+
+impl RepeaterExtent {
+    /// Whether a stretch changes the number of copies of a Repeater whose own choice is `choice`.
+    pub fn changes_count(self, choice: Option<bool>) -> bool {
+        match self {
+            Self::Whole => false,
+            Self::All => true,
+            Self::Own(unset) => choice.or(unset).unwrap_or(false),
+        }
+    }
+}
+
 /// What a transform scales besides geometry, by its mean scale (the square root of its
 /// determinant). `Scaling::default()` (and `false`) scales nothing else; `true` scales stroke
 /// weights and dashes only. Transforms the user asks for take theirs from Scale Strokes & Effects
@@ -630,15 +660,12 @@ pub struct Scaling {
     /// a point (no area left), as a Transform effect leaves them, instead of being fixed to their
     /// fit and flattened to one color with the object.
     pub keep_fit_when_flat: bool,
-    /// A stretch ([`crate::pattern::is_stretch`]: a scale along two perpendicular axes, the page's
-    /// or a turned bounding box's, by positive factors, without a turn, skew or reflection) of a
-    /// Repeater with Grid geometry and no template resizes only its boundary
-    /// ([`crate::RepeatSpec::transform`]; General › Repeat › Resize Repeater Grids by Changing the
-    /// Copy Count). Its cells keep their size and spacing, so more or fewer copies fit. The shapes it
-    /// repeats and its own strokes and effects keep their size, and Fixed Tile Count fits the steps
-    /// to the new boundary. A Repeater in the source of another Repeat, or in a graph's art and
-    /// masks, scales whole.
-    pub repeater_extent: bool,
+    /// The Repeaters a stretch resizes by changing their number of copies.
+    pub repeater_extent: RepeaterExtent,
+    /// What a stretch that resizes ([`crate::pattern::is_resizing_stretch`]) leaves with each Repeater it could
+    /// resize by the number of copies that has no choice of its own, as that Repeater's choice
+    /// ([`crate::repeater::RepeaterGrid::resize_changes_count`]). `None` leaves them without one.
+    pub repeater_choice: Option<bool>,
     /// With `strokes`: what strokes, dashes and effects scale by, instead of the transform's mean
     /// scale. An inline graphic's art is sized by the type alone, not by the stretch that takes the
     /// art from symbol space to its natural size ([`crate::InlinePlacement`]).
@@ -650,6 +677,11 @@ pub struct Scaling {
 }
 
 impl Scaling {
+    /// The same, with every Repeater scaled whole and none given a choice.
+    pub fn with_repeaters_whole(self) -> Self {
+        Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }
+    }
+
     /// Map a stored geometry transform to the canvas for its pattern tiles.
     pub(crate) fn pattern_motion(&self, a: Affine) -> Affine {
         self.pattern_frame.map_or(a, |frame| frame * a * frame.inverse())

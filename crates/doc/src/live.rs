@@ -45,7 +45,13 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
+mod copies;
+pub use copies::{
+    CopiesMade, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
+    path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
+};
+pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
 mod mesh;
 mod outline;
@@ -64,27 +70,35 @@ pub use envelope::{
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
 pub use expand::{
-    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
-    expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
-    expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    reserve_copy_work, reserve_placement_work, subtree_has_live, with_generation_budget, with_inner_placement_work, with_placement_work,
-    without_second_charge,
+    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
+    counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
+    expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
+    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, forget_generation_refusals, generation_left,
+    generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
+    move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live, undoing_failed_work,
+    warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work, without_second_charge,
+    work_left,
 };
-pub(crate) use expand::{expanded_clip_group, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces};
+pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
+pub(crate) use expand::{
+    TileWork, blend_as_group, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
+    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+};
+pub(crate) use expand::{blend_step_room, max_outset_reshaped};
+pub use expand::{charge_generated_only, fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
-    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, top_object_orientation,
-    top_object_subpath,
+    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, nodes_bounds_alike,
+    nodes_bounds_with, top_object_orientation, top_object_subpath,
 };
 pub use outline::{
     MIN_OUTLINE_ANCHORS, envelope_outline, outline_anchor, outline_anchor_pairs, outline_handles, remove_outline_anchors, reshape_outline,
     set_outline_handle,
 };
 pub use warp::{
-    WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within, map_smooth_within, pieces, uses_net,
-    warp_point, warp_version,
+    MAX_PIECES as MAX_WARP_PIECES, WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within,
+    map_smooth_within, pieces, uses_net, warp_point, warp_version,
 };
 
 #[cfg(test)]
@@ -419,6 +433,7 @@ mod tests {
         path.close_path();
         let c = Coons::from_top_object(&PathData::from_bezpath(&path), Some([0, 1, 2, 4])).unwrap();
         let [u, v] = c.places();
+        assert!(u.len() > 1 && v.len() > 1, "{u:?} {v:?}");
         assert!(u.first() == Some(&0.0) && u.last() == Some(&1.0) && u.windows(2).all(|w| w[0] < w[1]), "{u:?}");
         assert!(v.first() == Some(&0.0) && v.last() == Some(&1.0) && v.windows(2).all(|w| w[0] < w[1]), "{v:?}");
         for w in u.windows(2) {
@@ -616,6 +631,7 @@ mod tests {
         path.transform(Affine::FLIP_X);
         let c = Coons::from_top_object(&path, Some([1, 2, 3, 4])).unwrap();
         let want = [(-30.0, 0.0), (-100.0, 0.0), (-100.0, 50.0), (0.0, 50.0)].map(Point::from);
+        // test-lint: allow all-unguarded corners gives [Point; 4]
         assert!(c.corners().iter().zip(want).all(|(p, q)| p.distance(q) < 1e-9), "{:?}", c.corners());
         let p = c.eval(0.5, 0.5);
         assert!(p.distance(Point::new(-50.0, 17.5)) < 1e-9, "{p:?}");
@@ -1481,6 +1497,23 @@ mod tests {
         assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
     }
 
+    /// A limit that the pieces fit gives them all, and one below their number, or below the number
+    /// of patches, gives none.
+    #[test]
+    fn mesh_pieces_within_a_limit_are_all_of_them_or_none() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::rgb(0.0, 0.0, 1.0);
+        let all = m.pieces(8);
+        assert!(all.len() > 2, "one patch keeps its quads");
+        assert_eq!(m.pieces_within(8, all.len()), Some(all.clone()));
+        for most in [all.len() - 1, 2, 1, 0] {
+            assert_eq!(m.pieces_within(8, most), None, "{most}");
+        }
+        m.points.pop();
+        assert_eq!(m.pieces_within(8, 0), Some(vec![]), "a damaged mesh has no pieces");
+    }
+
     #[test]
     fn opaque_mesh_pieces_overlap_across_patches_without_changing_paint() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -1585,6 +1618,51 @@ mod tests {
         assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
     }
 
+    /// The pieces of a patch keep its corners and how much of each they show, during a separation and
+    /// for swatches with a plate only. Two inks of one color are told apart, and nothing is saved.
+    #[test]
+    fn mesh_pieces_keep_the_inks_they_mix_during_a_separation() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 1, ink, MeshAppearance::Flat, 0.0).unwrap();
+        for (c, name) in ["Gold", "Rust"].into_iter().enumerate() {
+            for r in 0..=1 {
+                let i = m.idx(r, c);
+                m.points[i].set_paint(&Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 });
+            }
+        }
+        let fill = |n: &Node| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.clone(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let plain = mesh_quad_nodes(&m, 8);
+        assert_eq!(plain.len(), 1, "one color, one piece");
+        assert!(fill(&plain[0]).mesh_inks.is_none());
+        let converted = crate::with_mesh_inks(|_| false, || mesh_quad_nodes(&m, 8));
+        assert!(converted.len() == 1 && fill(&converted[0]).mesh_inks.is_none(), "no swatch has a plate");
+
+        let kept = crate::with_mesh_inks(|name| name == "Gold", || mesh_quad_nodes(&m, 8));
+        assert_eq!(kept.len(), 64, "the tint of Gold changes over the patch");
+        let gold: Vec<f32> = kept
+            .iter()
+            .map(|n| {
+                let f = fill(n);
+                let inks = f.mesh_inks.as_ref().unwrap();
+                let (corners, weights) = inks.of(&f.paint).unwrap();
+                assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{weights:?}");
+                assert!(inks.of(&Paint::solid(Color::BLACK)).is_none(), "a recolored piece has other inks");
+                corners.iter().zip(weights).filter(|((_, name, _), _)| name.as_deref() == Some("Gold")).map(|(_, w)| w).sum()
+            })
+            .collect();
+        for (i, share) in gold.iter().enumerate() {
+            let want = 1.0 - ((i % 8) as f32 + 0.5) / 8.0;
+            assert!((share - want).abs() < 1e-6, "piece {i}: {share}, not {want}");
+        }
+        let saved = serde_json::to_string(&kept[0]).unwrap();
+        assert!(!saved.contains("Gold"), "{saved}");
+        assert_eq!(mesh_quad_nodes(&m, 8), plain, "nothing is kept after the separation");
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]
@@ -1626,6 +1704,11 @@ mod tests {
                 let outline = c.knockout_outline().unwrap_or_else(|| panic!("masked {masked}: an outline"));
                 let NodeKind::Path { path, .. } = &outline.kind else { panic!("a path") };
                 assert_eq!(path.anchor_count(), 3);
+                assert!(c.knocked_out_outline().is_some_and(|o| Arc::ptr_eq(o, outline)), "masked {masked}");
+                // A piece whose opacity and mask define its knockout shape knocks out by its own alpha.
+                let mut shaped = (**c).clone();
+                shaped.knockout_shape = true;
+                assert!(shaped.knockout_outline().is_some() && shaped.knocked_out_outline().is_none(), "masked {masked}");
             }
         }
         // A clip group or masked image that is not a piece knocks out by what it paints.
@@ -1634,6 +1717,109 @@ mod tests {
         let piece = Arc::make_mut(&mut children[0]);
         piece.extras_mut().warp_piece = false;
         assert!(piece.knockout_outline().is_none());
+    }
+
+    /// The group of a mesh-warped image's pieces leaves out the image's visible Pathfinder effect,
+    /// which does nothing on an image, and keeps the hidden one.
+    #[test]
+    fn mesh_warp_image_leaves_out_the_images_pathfinder_effect() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        for masked in [false, true] {
+            assert_eq!(mesh_warp_image(&n, &im, &|p| p, 2, false, masked).appearance.effects, kept, "masked {masked}");
+        }
+    }
+
+    /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that
+    /// the pieces still meet. The overlap of a thin, sheared piece reaches across several cells.
+    #[test]
+    fn moved_warp_pieces_keep_their_corners_where_the_map_takes_them() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        // A Warp effect cuts 10 cells along each side, and an envelope 4 to 16. With 40, the overlap
+        // makes a piece about as large as one of 39 cells. With 100, some pieces also have the center
+        // of a cell of 97 or 103 cells, and with 128 that of a cell of 131.
+        let counts = [4_usize, 10, 11, 16, 40, 100];
+        // On the page the image is as large as its pixels, thin and sheared, and so large that the
+        // overlap of a piece is half a point. The last two are cut into equilateral pieces, not bent.
+        for (xf, bent, counts) in [
+            (Affine::IDENTITY, 400.0, &counts[..]),
+            (Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0]), 400.0, &counts[..]),
+            (Affine::scale(20.0), 400.0, &counts[..]),
+            (Affine::new([20.0, 0.0, -10.0, 10.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[128][..]),
+            (Affine::new([60.0, 0.0, -30.0, 30.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[100][..]),
+        ] {
+            let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / bent);
+            let im = crate::ImageObject { key: "pic".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            // The pieces as they were cut, and scaled out of proportion and in proportion since.
+            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5), Affine::scale(0.1)] {
+                for &cells in counts {
+                    let mut g = mesh_warp_image(&n, &im, &bend, cells, false, false);
+                    g.transform(since, true);
+                    let pieces = g.children().unwrap();
+                    assert_eq!(pieces.len(), 2 * cells * cells);
+                    for (at, piece) in pieces.iter().enumerate() {
+                        let mut piece = (**piece).clone();
+                        move_warp_piece(&mut piece, &next);
+                        let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                        // Two pieces a cell, by rows.
+                        let side = 400.0 / cells as f64;
+                        let (x, y) = (side * (at / 2 % cells) as f64, side * (at / (2 * cells)) as f64);
+                        let corner = if at % 2 == 0 { (side, 0.0) } else { (0.0, side) };
+                        for (dx, dy) in [(0.0, 0.0), (side, side), corner] {
+                            let p = Point::new(x + dx, y + dy);
+                            let want = next(since * bend(xf * p));
+                            let got = moved.xf * p;
+                            assert!(got.distance(want) < 1e-6, "{cells} cells, {xf:?} {since:?} piece {at}: {got:?} {want:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pieces of a distorted image reach past their triangles by a distance of their own. A bending
+    /// map takes the corners they are clipped by, so that they keep it.
+    #[test]
+    fn moved_pieces_of_a_distorted_image_keep_their_overlap() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
+        // With 4 cells the overlap is less than 2% of a side.
+        for cells in [4_usize, 8, 32] {
+            let g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let want = warp_piece_corners(piece).unwrap().map(next);
+                let mut piece = (**piece).clone();
+                move_warp_piece(&mut piece, &next);
+                let got = warp_piece_corners(&piece).unwrap();
+                let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
+                assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
     }
 
     /// Each piece of a mesh-warped colorized image keeps its color and whether it overprints.
@@ -1660,6 +1846,26 @@ mod tests {
                 }
             });
             assert_eq!(pieces, [true; 8], "masked {masked}");
+        }
+    }
+
+    /// A blend above the art it clips still clips it once expanded, and one that isn't a clipping
+    /// path takes no mark.
+    #[test]
+    fn an_expanded_blend_stays_the_clipping_path() {
+        let path = |id: u64, x: f64| {
+            let r = craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0);
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
+        };
+        for marked in [true, false] {
+            let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![path(3, 0.0), path(4, 50.0)], spec: Default::default() });
+            blend.set_clipping_path(marked);
+            let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![path(1, 0.0), Arc::new(blend)], clip: true });
+            let out = expand_deep(&clip, None);
+            let members = out.children().unwrap();
+            assert!(matches!(members[1].kind, NodeKind::Group { .. }), "{marked}: the blend is expanded");
+            assert_eq!(members[1].is_clipping_path(), marked);
+            assert_eq!(out.clipping_path().map(|n| n.id), Some(NodeId(if marked { 2 } else { 1 })));
         }
     }
 

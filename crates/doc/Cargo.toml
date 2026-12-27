@@ -19,6 +19,8 @@ locked-artboard-count = []
 swatch-scans = []
 # `vectorcraft_doc::visual_boxes_measured` for other crates' tests (dev-dependencies only).
 visual-box-count = []
+# `vectorcraft_doc::cmyk::with_image_room` for other crates' tests (dev-dependencies only).
+image-room = []
 
 [dependencies]
 craft-geom = { workspace = true }
@@ -30,6 +32,8 @@ image = { workspace = true }
 # Image headers (PNG and JPEG sizes, `pixels::header_size`) and CMYK JPEG inks (`cmyk`).
 craft-image-codecs = { workspace = true }
 tiff = { workspace = true }
+# Zeroed buffers for image samples that report a failed allocation (`cmyk::zeroed`).
+bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 # 1-bit TIFFs compressed with CCITT Group 3 (Compression 2 and 3).
 craft-stream-codecs = { workspace = true }
 serde = { workspace = true }

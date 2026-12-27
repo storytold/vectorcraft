@@ -61,7 +61,7 @@ pub fn tiling(pv: &PrintPreview, set: &PrintSettings) -> Vec<TilingPage> {
     let mut out: Vec<TilingPage> = vec![];
     let mut last = None;
     for s in &pv.sheets {
-        // Separations repeat each page once per ink, one after the other.
+        // Separations repeat each page once per ink, one after the other; In-RIP Separations don't.
         if last == Some((s.artboard, s.tile)) {
             continue;
         }

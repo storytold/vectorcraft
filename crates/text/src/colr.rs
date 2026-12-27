@@ -14,7 +14,8 @@ use skrifa::raw::TableProvider;
 use skrifa::raw::types::BoundingBox;
 use skrifa::{GlyphId, MetadataProvider};
 use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, FillLayer, ImageBlob, Node, NodeId, NodeKind};
+use vectorcraft_doc::coverage::draws_color;
+use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, ImageBlob, Node, NodeId, NodeKind};
 use vello_cpu::peniko;
 
 use crate::GlyphImage;
@@ -45,6 +46,47 @@ pub(crate) enum ColourContent {
     Art(Arc<Node>),
     /// Its picture, for paints VectorCraft has no form for.
     Image(Arc<GlyphImage>),
+}
+
+impl ColourContent {
+    /// Does it draw anything? Art can be an empty group, or hold only empty, transparent or clipped
+    /// shapes, and is still drawn in place of the glyph's outline. An image counts as drawn, without
+    /// a look at its pixels.
+    pub(crate) fn draws(&self) -> bool {
+        const ANYWHERE: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        match self {
+            ColourContent::Art(art) => art_draws(art, ANYWHERE),
+            ColourContent::Image(_) => true,
+        }
+    }
+}
+
+/// Does `n`, a node of a glyph's art, draw anything inside the box `clip`: a shape with an outline
+/// and a fill or stroke that shows, or a group that holds one? Clipping paths and shapes are
+/// compared by their boxes. An object that isn't a shape or a group counts as drawn.
+fn art_draws(n: &Node, clip: Rect) -> bool {
+    if n.draws_nothing() {
+        return false;
+    }
+    let meet = |a: Rect, b: Rect| {
+        let r = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+        (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
+    };
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| art_draws(c, clip)),
+        NodeKind::Group { children, clip: true } => {
+            children.first().and_then(|mask| meet(mask.geometric_bounds()?, clip)).is_some_and(|clip| children.iter().any(|c| art_draws(c, clip)))
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let shows = |i: &AppearanceItem| {
+                let weight = matches!(i, AppearanceItem::Fill(_)) || matches!(i, AppearanceItem::Stroke(s) if s.width > 0.0);
+                i.visible() && i.opacity() > 0.0 && weight && draws_color(i.paint())
+            };
+            let reach = n.appearance.outset();
+            n.appearance.items.iter().any(shows) && n.geometric_bounds().is_some_and(|b| meet(b.inflate(reach, reach), clip).is_some())
+        }
+        _ => true,
+    }
 }
 
 /// Does `font` have COLR colour glyphs?

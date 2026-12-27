@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn native_io_exercises_the_application_save_and_open_commands() {
-        native_io(&synthetic(3).unwrap()).unwrap();
+        assert_eq!(native_io(&synthetic(3).unwrap()), Ok(()));
     }
 
     #[test]

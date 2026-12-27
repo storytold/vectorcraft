@@ -139,6 +139,10 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
                 vec![c("Auto Spell Check", "edit.autoSpellCheck"), c("Check Spelling…", crate::dialogs::check_spelling::COMMAND)],
             ));
         }
+        // Type alone goes into the current library as a text item, as Add Content › Text in the Libraries panel adds it.
+        if roots.iter().all(|n| matches!(n.kind, NodeKind::Text(_))) {
+            v.push(cp("Add to Library", "library.add", json!({"kind": "text"})));
+        }
         // One image or unexpanded Image Trace object; left out otherwise, as the menu leaves out
         // every command that can't run.
         v.push(c("Concept to Vector…", crate::panels::concept_vector::OPEN));
@@ -153,6 +157,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             ),
             Sep,
             c("Export Selection…", "file.exportSelection"),
+            c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
         ]);
         // The commands plug-in manifests list here (`menu.context`), each run on the selection.
         let ids: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();

@@ -53,7 +53,8 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::draw2::FEEDBACK;
 use crate::guides::{DrawSnap, Leave, SnapSettings};
-use crate::pen::{continue_from, open_end_at};
+use crate::pen::{continue_from, end_point, open_end_at};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use edit::{Edit, Grab};
 use length::EndPiece;
@@ -829,6 +830,21 @@ impl QuickPenTool {
         Some(JoinEnd { at: end.p, other: Some((id, si, at_first)) })
     }
 
+    /// Where the anchor that a press at `p`, which the snap puts at `q`, takes is ([`Self::click`]): the
+    /// end it joins or the last point of the path being drawn, or with none an anchor of a selected
+    /// path or an open end.
+    fn anchor_under(&self, cx: &ToolContext, p: Point, q: Point) -> Option<Point> {
+        let tol = point_tol(cx);
+        if let Some((_, sp)) = self.active(cx) {
+            let last = sp.anchors.last()?.p;
+            return self.join_end(cx, &sp, p, q).map(|end| end.at).or_else(|| (p.distance(last) <= tol).then_some(last));
+        }
+        if let Some(Grab::Anchor { at, .. }) = edit::grab_at(cx, p, tol) {
+            return Some(at);
+        }
+        end_point(cx, open_end_at(cx, p, tol, None)?)
+    }
+
     /// The path end that the press under way joins when it is let go there.
     fn waiting_end(&self) -> Option<JoinEnd> {
         self.press.and_then(|pr| pr.join)
@@ -1377,6 +1393,13 @@ impl Tool for QuickPenTool {
                 }
                 self.hover = Some(q);
                 self.pointer = Some((p, on.is_some() && self.landed(cx, p, q, from.as_ref()), SnapSettings::of(cx)));
+                // A press on an anchor takes it, not the whole pixel beside it.
+                if cx.smart_guides
+                    && cx.snaps_to_pixel(PixelOp::Drawing)
+                    && let Some(at) = self.anchor_under(cx, p, q)
+                {
+                    self.snap.label(at, "anchor");
+                }
                 vec![]
             }
             PointerKind::Down => {
@@ -1732,7 +1755,7 @@ impl Tool for QuickPenTool {
                 && cx.measurement_labels
                 && last.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(last, h) });
             }
         }
         let n = sp.anchors.len();

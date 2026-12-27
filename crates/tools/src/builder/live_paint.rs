@@ -721,13 +721,13 @@ impl Tool for LivePaintBucketTool {
                 if ev.mods.alt {
                     self.note_press(None);
                     if ev.mods.shift {
-                        return crate::xform::eyedropper::sample_color_at(cx, p).map_or_else(Vec::new, |color| {
+                        return crate::xform::eyedropper::sample_into(cx, p, |color| {
                             vec![Action::Exec("paint.sampleColor".into(), json!({ "color": crate::params::color_json(&color), "ids": [] }))]
                         });
                     }
                     return crate::xform::eyedropper::sample_source(cx, p).map_or_else(Vec::new, |(source, _)| {
                         if cx.doc.node(source).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))) {
-                            return crate::xform::eyedropper::sample_color_at(cx, p).map_or_else(Vec::new, |color| {
+                            return crate::xform::eyedropper::sample_into(cx, p, |color| {
                                 vec![Action::Exec(
                                     "paint.sampleColor".into(),
                                     json!({ "color": crate::params::color_json(&color), "stroke": false, "ids": [], "clearStroke": true }),

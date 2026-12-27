@@ -241,7 +241,6 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     select(&mut s, &[boundary, art]);
     s.execute("object.repeater.make", &json!({ "distorted": true })).unwrap();
     // With each: how often the export warns when the Repeater fits in the allowance, and when not.
-    // The legacy .ai writer doesn't bake, so it writes every distorted Repeater undistorted.
     // Flattening for EPS draws a live one with its distortion; the editing data doesn't.
     let mut wrong = vec![];
     for (params, fits, live) in [
@@ -249,7 +248,7 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
         (json!({ "format": "pdf" }), 0, 1),
         (json!({ "format": "ai" }), 0, 1),
         (json!({ "format": "ai", "pdfCompatible": false }), 0, 1),
-        (json!({ "format": "ai", "aiVersion": "7" }), 1, 1),
+        (json!({ "format": "ai", "aiVersion": "7" }), 0, 1),
         (json!({ "format": "eps" }), 0, 0),
         (json!({ "format": "eps", "editableEps": true }), 0, 1),
         (json!({ "format": "dxf" }), 0, 1),
@@ -275,8 +274,8 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     if got != (0, 1) {
         wrong.push(format!("the EPS writer: {got:?}, not (0, 1)"));
     }
-    // Baking leaves the art of a placed document as it is, so its Repeater stays live in every file.
-    // As the art of an opacity mask or a pattern tile, it counts in the files that hold those.
+    // The Repeater in the art of a placed document is baked too when it fits, but not one in an opacity
+    // mask or a pattern tile there. These count in the files that hold masks or patterns.
     let (mut masked, mut tiled) = (Document::clone(&doc), Document::clone(&doc));
     let layer = doc.default_layer().unwrap();
     let repeater = doc.node(layer).unwrap().children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Repeat(_))).unwrap().clone();
@@ -293,12 +292,14 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     let mut clear = Document::clone(&doc);
     clear.node_mut(repeater.id).unwrap().opacity = 0.0;
     let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
-    for (what, doc, without) in [
-        ("a placed document", &*doc, &[][..]),
-        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..]),
-        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
+    // With each: the files that don't warn when the Repeater does not fit in the allowance, and
+    // whether it is baked when it does.
+    for (what, doc, without, bakes) in [
+        ("a placed document", &*doc, &[][..], true),
+        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..], false),
+        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..], false),
         // These formats hold no opacity, so their writers leave the art out.
-        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..]),
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..], true),
     ] {
         std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
         let mut s = session();
@@ -314,11 +315,16 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
                 "eps" => json!({ "format": "eps", "editableEps": true }),
                 _ => json!({ "format": format }),
             };
-            let out = s.execute("document.export", &params).unwrap();
-            let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
-            let expected = usize::from(!without.contains(&format));
-            if warned != expected {
-                wrong.push(format!("{format}, in {what}: {warned}, not {expected}"));
+            let mut warned = || {
+                let out = s.execute("document.export", &params).unwrap();
+                out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count()
+            };
+            let got = (warned(), with_repeater_allowance(0, &mut warned));
+            let live = usize::from(!without.contains(&format));
+            // The legacy .ai writer doesn't bake the art of placed documents.
+            let expected = (if bakes && format != "ai7" { 0 } else { live }, live);
+            if got != expected {
+                wrong.push(format!("{format}, in {what}: {got:?}, not {expected:?}"));
             }
         }
         std::fs::remove_file(&path).unwrap();
@@ -384,8 +390,10 @@ fn exports_warn_of_a_live_distorted_repeater_only_where_they_write_it() {
         ("a pattern in colored copies", repeater(tiled.clone(), false, BackdropMode::BackdropContent), "pdf", false, false),
         ("a pattern in copies", repeater(tiled.clone(), false, BackdropMode::None), "svg", false, true),
         ("a pattern in copies", repeater(tiled, false, BackdropMode::None), "pdf", false, true),
-        // A legacy .ai file holds symbols as their art, 8 levels deep.
-        ("a chain of symbols", grid(shows("Link 0")), "ai7", false, false),
+        // A legacy .ai file holds the art of symbols with a distorted Repeater at any depth.
+        ("a symbol", grid(shows("Copies")), "ai7", true, false),
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", true, false),
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", false, true),
         ("the end of a chain of symbols", grid(shows("Link 8")), "ai7", false, true),
         // The writers that place a symbol's art still find the Repeater in it, through other symbols too.
         ("a symbol in a symbol", grid(shows("Link 9")), "svg", false, true),

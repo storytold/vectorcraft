@@ -123,6 +123,9 @@ pub fn gradient_params(g: &GradientPaint) -> Value {
     if !g.gradient.method.is_classic() {
         v["method"] = json!(g.gradient.method.id());
     }
+    if !g.gradient.midpoints.is_straight() {
+        v["midpoints"] = json!(g.gradient.midpoints.id());
+    }
     // Freeform and contour gradients don't use the ramp's vector spread.
     if !g.gradient.spread.is_pad() && !matches!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform | vectorcraft_color::GradientKind::Contour)
     {

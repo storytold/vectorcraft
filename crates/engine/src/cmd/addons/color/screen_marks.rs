@@ -17,6 +17,10 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, LAYER_COLORS, LayerColor,
 use super::super::super::{CommandSpec, bad, clock_date, cmd, date_param, has_doc, index_opt, switch_or, text_param};
 use crate::{DocState, Result, Session};
 
+pub use vectorcraft_addons::color::screen_marks::KEY;
+use vectorcraft_addons::color::screen_marks::{COMMAND, owner, positions, tag};
+pub(crate) use vectorcraft_addons::color::screen_marks::{release, retag};
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
         "addon.color.screenMarks",
@@ -29,17 +33,8 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-/// The command.
-pub const COMMAND: &str = "addon.color.screenMarks";
-
-/// Where a target can go, in the order the command draws them.
-pub const POSITIONS: [&str; 8] = ["topLeft", "top", "topRight", "left", "right", "bottomLeft", "bottom", "bottomRight"];
-/// The targets drawn when `positions` is left out.
-pub const DEFAULT_POSITIONS: [&str; 4] = ["top", "bottom", "left", "right"];
 /// The name of the layer the marks go on, and of each artboard's group.
 pub const LAYER_NAME: &str = "Screen Print Marks";
-/// The object data key that marks the layer (`layer`) and each artboard's group (the artboard's id).
-pub const KEY: &str = "vc-screen-print-marks";
 /// Most spot inks one line names.
 const MAX_INKS: usize = 256;
 
@@ -59,26 +54,6 @@ fn choice(p: &Value, key: &str, options: [&'static str; 2], default: &'static st
         None => Ok(default),
         Some(v) => options.into_iter().find(|o| *o == v).ok_or_else(|| bad(COMMAND, format!("`{key}` must be {} or {}", options[0], options[1]))),
     }
-}
-
-/// The target positions `p` asks for, in [`POSITIONS`] order.
-fn positions(p: &Value) -> Result<Vec<&'static str>> {
-    let asked: Vec<&str> = match p.get("positions") {
-        None => return Ok(POSITIONS.into_iter().filter(|w| DEFAULT_POSITIONS.contains(w)).collect()),
-        Some(Value::Array(a)) => {
-            a.iter().map(|v| v.as_str().ok_or_else(|| bad(COMMAND, "`positions` must be a list of position names"))).collect::<Result<_>>()?
-        }
-        Some(_) => return Err(bad(COMMAND, "`positions` must be a list of position names")),
-    };
-    for (i, w) in asked.iter().enumerate() {
-        if !POSITIONS.contains(w) {
-            return Err(bad(COMMAND, format!("`{w}` is not a position: give {}", POSITIONS.join(", "))));
-        }
-        if asked[..i].contains(w) {
-            return Err(bad(COMMAND, format!("`positions` names `{w}` twice")));
-        }
-    }
-    Ok(POSITIONS.into_iter().filter(|w| asked.contains(w)).collect())
 }
 
 /// The paint of ink `name`: [Registration], or a spot swatch linked to it.
@@ -255,16 +230,6 @@ fn marks_layer(doc: &Document) -> Option<&Arc<Node>> {
     doc.layers.iter().find(|l| tag(l) == Some("layer"))
 }
 
-/// What `n`'s data holds under [`KEY`].
-fn tag(n: &Node) -> Option<&str> {
-    n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == KEY).map(|(_, v)| v.as_str())
-}
-
-/// The id of the artboard marks group `n` belongs to, from its data.
-fn owner(n: &Node) -> Option<u32> {
-    tag(n)?.parse().ok()
-}
-
 /// Each marks group on the marks layer of `d`, with the id of the artboard it belongs to.
 pub(crate) fn managed_owners(d: &Document) -> std::collections::HashMap<NodeId, u32> {
     d.screen_print_marks_owners()
@@ -287,43 +252,6 @@ pub(crate) fn copied_owners(d: &Document, locked_and_hidden: bool) -> Vec<(NodeI
     let layer = marks_layer(d).filter(|l| l.rides_with_artboard(locked_and_hidden));
     let kids = layer.and_then(|l| l.children()).into_iter().flatten();
     kids.filter(|k| k.rides_with_artboard(locked_and_hidden)).filter_map(|k| Some((k.id, owner(k)?))).collect()
-}
-
-/// Make copy `n` of an artboard's marks group belong to the artboard copied with it: its data
-/// names artboard `from`, and from now on names `to`. Duplicate Artboards, Alt-drag and paste call
-/// it on each copy they make. → whether `n` was such a group.
-pub(crate) fn retag(n: &mut Node, from: u32, to: u32) -> bool {
-    if owner(n) != Some(from) {
-        return false;
-    }
-    let (from, to) = (from.to_string(), to.to_string());
-    n.edit_attrs(|a| {
-        for (k, v) in a.data.iter_mut() {
-            if k == KEY && *v == from {
-                v.clone_from(&to);
-            }
-        }
-    });
-    true
-}
-
-/// Make the marks groups of the deleted artboards with ids `gone` ordinary art: a file opened
-/// again can give a new artboard one of those ids, and its marks are drawn afresh.
-pub(crate) fn release(d: &mut Document, gone: &std::collections::HashSet<u32>) {
-    // Groups moved off the marks layer keep their tag and count too.
-    let mut groups: Vec<NodeId> = vec![];
-    for l in &d.layers {
-        l.walk(&mut |n: &Node| {
-            if owner(n).is_some_and(|o| gone.contains(&o)) {
-                groups.push(n.id);
-            }
-        });
-    }
-    for id in groups {
-        if let Some(n) = d.node_mut(id) {
-            n.edit_attrs(|a| a.data.retain(|(k, _)| k != KEY));
-        }
-    }
 }
 
 /// Make top-level layer `layer`, which a paste made for a marks group it copied with an artboard,

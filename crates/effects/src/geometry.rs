@@ -3,14 +3,18 @@ use super::{
     Appearance, AppearanceItem, BezPath, Effect, FillRule, Node, NodeKind, PathData, Rect, StrokeLayer, Value, WarpStyle, distort, stroke, stylize,
     util, warp,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use vectorcraft_doc::Document;
 use vectorcraft_plugins::effect::{Overlay, Paints};
+use vectorcraft_three_d::{spend_geometry_work, spend_overlap_work};
 
-/// Whether a visible effect uses the object's ID as its random seed.
+/// Whether a visible effect uses the object's ID as its random seed: a Transform effect with Random
+/// on, or one whose stored effects hold such a Transform effect.
 pub fn is_id_seeded(e: &Effect) -> bool {
-    e.visible && e.id == "distort.transform" && util::flag(&e.params, "random", false)
+    e.visible && e.id == "distort.transform" && (util::flag(&e.params, "random", false) || crate::raster::stores_random(e))
 }
 
 /// Context the geometry effects may need from the object's appearance.
@@ -38,6 +42,9 @@ pub struct GeomContext<'a> {
     /// ([`vectorcraft_plugins::deferred`]). When `None`, it is the object `seed` names, `item` and
     /// the effect's index in the list being applied.
     pub stage: Option<vectorcraft_plugins::deferred::Stage>,
+    /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
+    /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
+    pub ran: Option<craft_geom::Affine>,
 }
 
 impl<'a> GeomContext<'a> {
@@ -54,7 +61,17 @@ impl<'a> GeomContext<'a> {
             _ => FillRule::NonZero,
         };
         let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none() && s.width > 0.0);
-        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None }
+        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None, ran: None }
+    }
+
+    /// The context of the effects on the object's fills and strokes, once `carry`'s pass applied
+    /// the object's own: they measure their raster effects as the Transform effects that ran left
+    /// them ([`Carry::hide_skipped`]).
+    pub fn after(self, carry: &Carry) -> Self {
+        let Some(appearance) = self.appearance.filter(|_| carry.skipped()) else { return self };
+        let mut effects = appearance.effects.clone();
+        carry.hide_skipped(&mut effects);
+        Self { ran: Some(crate::raster::contents_step(&effects, self.seed).unwrap_or(craft_geom::Affine::IDENTITY)), ..self }
     }
 
     /// The context of effect `e`, one of `list`: unless [`Self::stage`] is set, a live-effect
@@ -121,6 +138,12 @@ impl Budget {
         cost.anchors <= self.anchors && cost.lines <= self.lines
     }
 
+    /// What each of `shapes` shapes may make for all of them to fit this budget.
+    pub(crate) fn shared_by(self, shapes: usize) -> Self {
+        let shapes = shapes.max(1);
+        Self { anchors: self.anchors / shapes, lines: self.lines / shapes }
+    }
+
     /// What is left of this budget once `cost` is spent.
     pub(crate) fn minus(self, cost: Self) -> Self {
         Self { anchors: self.anchors.saturating_sub(cost.anchors), lines: self.lines.saturating_sub(cost.lines) }
@@ -134,9 +157,10 @@ impl Budget {
 
 /// Evaluate the visible geometry effects of `effects` on `path`, in order. `bounds` is the
 /// reference box of the first effect (usually the object's geometric bounds); each later effect
-/// uses the bounds of its input. Raster and unknown effects are skipped, and so is an effect
-/// whose result would pass 2 million anchors or 8 million lines drawn (or the path's own counts,
-/// when they are more).
+/// uses the bounds of its input. The reference point of a Transform effect lies on that box with the
+/// room the raster effects listed before it add ([`crate::raster::geometry_params`]). Raster and
+/// unknown effects are otherwise skipped, and so is an effect whose result would pass 2 million
+/// anchors or 8 million lines drawn (or the path's own counts, when they are more).
 pub fn apply_geometry(effects: &[Effect], path: &PathData, bounds: Rect) -> PathData {
     apply_geometry_with(effects, path, bounds, &GeomContext::default())
 }
@@ -184,6 +208,18 @@ pub(crate) fn optimize_geometry_effects<'a>(effects: &[&'a Effect], style_safe: 
         }
     }
     out
+}
+
+/// Is the effective style of `ctx` one whose Offset Path effects [`optimize_geometry_effects`] may
+/// run before a Transform effect's copies: a NonZero fill and no stroke?
+pub(crate) fn offsets_first(ctx: &GeomContext) -> bool {
+    let drawn = |s: &StrokeLayer| !s.paint.is_none() && s.width > 0.0;
+    let has_stroke = match ctx.item.and_then(|i| ctx.appearance?.items.get(i)) {
+        Some(AppearanceItem::Stroke(s)) => drawn(s),
+        Some(AppearanceItem::Fill(_)) => false,
+        None => ctx.stroke.is_some_and(drawn),
+    };
+    ctx.rule == FillRule::NonZero && !has_stroke
 }
 
 /// [`apply_geometry_with`] whose effects keep to `budget`, raised to what `path` costs where that
@@ -281,14 +317,25 @@ impl Carry {
         }
         let step = match id {
             "distort.transform" => Some(CarryStep::Affine { m: distort::transform_map(b, p, seed).0, from }),
-            _ => match (from, to) {
-                (Some(from), Some(to)) if from != to && [to.x0, to.y0, to.x1, to.y1].iter().all(|v| v.is_finite()) => {
-                    Some(CarryStep::Boxes { from, to })
-                }
-                _ => None,
-            },
+            _ => return Self::between(from, to),
         };
         Carry(step.into_iter().collect(), vec![])
+    }
+
+    /// [`Self::of`] for type, whose placed gradients also follow the effects that leave those of
+    /// other objects in place (Offset Path, Roughen and the like): from the box `from` of its outlines
+    /// before the effect to their box `to` after it. The copies of a Transform effect take their
+    /// gradients along on their own.
+    pub(crate) fn of_type(id: &str, p: &Value, b: Rect, from: Option<Rect>, to: Option<Rect>, seed: u64) -> Carry {
+        if id == "distort.transform" || Self::follows(id, p, b, seed) { Self::of(id, p, b, from, to, seed) } else { Self::between(from, to) }
+    }
+
+    /// From box `from` to box `to`; empty when they are the same or one is missing or not finite.
+    fn between(from: Option<Rect>, to: Option<Rect>) -> Carry {
+        match (from, to) {
+            (Some(from), Some(to)) if from != to && from.is_finite() && to.is_finite() => Carry(vec![CarryStep::Boxes { from, to }], vec![]),
+            _ => Carry::default(),
+        }
     }
 
     /// Does it leave gradients where they are?
@@ -305,7 +352,7 @@ impl Carry {
 
     /// The first step that fixes gradients fitted to the object: a map a refit would not
     /// reproduce, on geometry whose bounds are known.
-    fn pin(&self) -> Option<usize> {
+    pub(crate) fn pin(&self) -> Option<usize> {
         self.0.iter().position(|s| matches!(s, CarryStep::Affine { m, from: Some(_) } if fixes_fit(*m)))
     }
 
@@ -373,12 +420,11 @@ impl Carry {
 
     /// Hide each Transform effect of `effects`, the list the pass was given, that it left out (its
     /// result past the budget): the art stays where it was, so the raster effects listed before it
-    /// do not follow it ([`crate::raster::followed`]). Other effects stay as they are.
+    /// do not follow it ([`crate::raster::followed`]), and neither do those stored on the Transform
+    /// effects after it. Other effects stay as they are.
     pub fn hide_skipped(&self, effects: &mut [Effect]) {
         for &i in &self.1 {
-            if let Some(e) = effects.get_mut(i).filter(|e| e.id == "distort.transform") {
-                e.visible = false;
-            }
+            crate::raster::leave_out(effects, i);
         }
     }
 
@@ -434,6 +480,7 @@ struct Step {
     /// The list the effect is in (the object's, or the index of the fill or stroke whose effects
     /// it is in, [`GeomContext::item`]) and its place among those the chain runs.
     at: (Option<usize>, usize),
+    rule: FillRule,
     bounds: Rect,
     limit: Budget,
     input: PathData,
@@ -447,26 +494,101 @@ impl Steps {
         self.0.is_empty()
     }
 
-    /// What the effect at `at` made of `input` with reference box `bounds` within `limit`, when it
-    /// was given just that last time; else it runs `make` and keeps what it makes.
+    /// What the effect at `at` made of `input`, filled by `rule`, with reference box `bounds` within
+    /// `limit`, when it was given just that last time; else it runs `make` and keeps what it makes.
     fn made(
         &mut self,
         at: (Option<usize>, usize),
-        (input, bounds, limit): (&PathData, Rect, Budget),
+        (input, rule, bounds, limit): (&PathData, FillRule, Rect, Budget),
         make: impl FnOnce() -> Option<PathData>,
     ) -> Option<PathData> {
         let i = self.0.iter().position(|s| s.at == at);
-        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.bounds == bounds && s.limit == limit && s.input == *input) {
+        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.rule == rule && s.bounds == bounds && s.limit == limit && s.input == *input) {
             return s.made.clone();
         }
         let made = make();
-        let step = Step { at, bounds, limit, input: input.clone(), made: made.clone() };
+        let step = Step { at, rule, bounds, limit, input: input.clone(), made: made.clone() };
         match i.and_then(|i| self.0.get_mut(i)) {
             Some(s) => *s = step,
             None => self.0.push(step),
         }
         made
     }
+}
+
+/// The steps of 3D geometry ([`spend_geometry_work`]) one anchor a geometry effect reads or makes
+/// counts as.
+pub(crate) const ANCHOR_WORK: usize = 16;
+
+/// The steps one anchor counts as in one pass of Simplify: about 32 points of the outlines there are
+/// each measured to a curve.
+const SIMPLIFY_WORK: usize = 256;
+
+/// The steps one run of a live-effect plug-in counts as, however much it does: half the instructions
+/// a run may use on a small path. A run has limits of its own, on time too.
+const PLUGIN_WORK: usize = 25_000_000;
+
+/// The steps geometry effect `id` counts as on `path` before it is applied: its anchors read, a
+/// plug-in's run, and the passes of Simplify, each of which takes away about half the anchors that
+/// can go. Those that do more count it themselves as they are applied.
+fn effect_work(id: &str, path: &PathData) -> usize {
+    let anchors = path.anchor_count();
+    let run = if vectorcraft_plugins::effect::plugin_id(id).is_some() {
+        PLUGIN_WORK
+    } else if id == crate::addons::path::SIMPLIFY && anchors <= crate::addons::path::MAX_SIMPLIFY_ANCHORS {
+        let passes = (usize::BITS - anchors.leading_zeros()) as usize;
+        anchors.saturating_mul(SIMPLIFY_WORK).saturating_mul(passes)
+    } else {
+        0
+    };
+    anchors.saturating_mul(ANCHOR_WORK).saturating_add(run)
+}
+
+/// The steps of 3D geometry one anchor or dash counts as when a stroke is outlined or a path offset.
+const OUTLINE_WORK: usize = 64;
+
+/// The most dashes a stroke is outlined in: a pattern that makes more draws a solid line.
+const MAX_DASHES: f64 = 200_000.0;
+
+/// The most entries of a dash pattern that are followed along one path.
+const MAX_DASH_ENTRIES: usize = 20_000_000;
+
+/// Counts the steps of outlining `path` within `reach` of it in `dashes` dashes and gaps, before it
+/// is done: its anchors and dashes, and the pairs of its segments whose outlines may cross. `false`
+/// as [`spend_geometry_work`] gives it.
+pub(crate) fn spend_outline_work(path: &PathData, reach: f64, dashes: usize) -> bool {
+    let boxes: Vec<Rect> = vectorcraft_three_d::segment_boxes(path).into_iter().map(|b| b.inflate(reach, reach)).collect();
+    let pieces = 1 + dashes / boxes.len().max(1);
+    spend_geometry_work(path.anchor_count().saturating_add(dashes).saturating_mul(OUTLINE_WORK)) && spend_overlap_work(&boxes, pieces)
+}
+
+/// Counts the steps of outlining stroke `s` along `path` before it is done ([`spend_outline_work`]).
+/// Its dashes are measured along the control points, which are no shorter than the curves. Each
+/// subpath, and each corner where the dashes are aligned to corners, takes the whole pattern once more.
+/// A pattern without a length, or with more than [`MAX_DASHES`] dashes between the ends of the
+/// segments, draws a solid line and counts none. Dashes aligned to corners are fitted to each run in
+/// whole patterns, which leaves at least two thirds of them.
+pub(crate) fn spend_stroke_work(path: &PathData, s: &StrokeLayer) -> bool {
+    let dashes = s.dash.as_ref().map_or(0, |d| {
+        let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |i| sp.segment(i)));
+        let (mut longest, mut shortest) = (0.0f64, 0.0f64);
+        for c in segments {
+            longest += c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3);
+            shortest += c.p0.distance(c.p3);
+        }
+        let per_point = d.pattern.len() as f64 / d.pattern.iter().sum::<f64>();
+        let fewest = shortest * per_point * if d.align_corners { 2.0 / 3.0 } else { 1.0 };
+        if !(per_point > 0.0 && fewest <= MAX_DASHES) {
+            return 0;
+        }
+        // An odd pattern repeats with dashes and gaps swapped.
+        let entries = d.pattern.len().saturating_mul(1 + d.pattern.len() % 2);
+        let along = (longest * per_point).min(MAX_DASHES) as usize;
+        let runs = path.subpaths.len().saturating_add(if d.align_corners { path.anchor_count() } else { 0 });
+        along.saturating_add(runs.saturating_mul(entries)).min(MAX_DASH_ENTRIES)
+    });
+    // An inside or outside stroke is outlined at twice its width, and cut to its side.
+    spend_outline_work(path, s.width * s.profile_max().max(1.0), dashes)
 }
 
 /// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
@@ -484,36 +606,53 @@ pub(crate) fn chain(
     budget: Budget,
     (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
 ) -> Option<PathData> {
+    let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
+    let fx = optimize_geometry_effects(&visible_fx, offsets_first(ctx));
+    // What the object's own Transform effects do to the raster effects of the fill or stroke.
+    let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
     // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
     // effects.
-    let has_stroke = match (ctx.item, ctx.appearance) {
-        (Some(idx), Some(app)) => match app.items.get(idx) {
-            Some(AppearanceItem::Stroke(s)) => !s.paint.is_none() && s.width > 0.0,
-            Some(AppearanceItem::Fill(_)) => false,
-            None => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
-        },
-        _ => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
-    };
-    let style_safe = ctx.rule == FillRule::NonZero && !has_stroke;
-    let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
-    let fx = optimize_geometry_effects(&visible_fx, style_safe);
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
     let mut first = true;
+    // `effects` with the Transform effects left out so far hidden: a later one's reference point
+    // counts the raster effects as they are then drawn.
+    let mut ran = Cow::Borrowed(effects);
+    // Whether a clip, a compound shape or a Pathfinder operation takes the object's path: then its own
+    // effects make that path, whatever effects its fills and strokes have.
+    let region = crate::reshape::PathShapes::on();
+    // Whether an Offset Path comes after all of these: on a fill or stroke, when they are the object's
+    // effects, or on a group around the object.
+    let on_item = |a: &Appearance| a.items.iter().any(|i| crate::paints(i) && crate::offset::offsets(crate::bake::item_effects(i)));
+    let offset_later = crate::raster::LaterGroups::offsets() || (ctx.item.is_none() && !region && ctx.appearance.is_some_and(on_item));
+    // Its copies are then not put together, and the non-zero rule covers them all.
+    let copies = region && ctx.item.and(ctx.appearance).is_some_and(|a| crate::geometry_makes_copies(&a.effects));
+    let last_offset = fx.iter().rposition(|e| crate::offset::offsets([*e]));
     for (at, e) in fx.into_iter().enumerate() {
         if !first {
             b = cur.bounds().unwrap_or(b);
         }
         first = false;
-        if cur.is_empty() {
+        // Within a limit on 3D geometry ([`vectorcraft_three_d::within_geometry_work`]), a 3D effect
+        // is not checked on a shape that takes more work than is left.
+        if cur.is_empty() || !spend_geometry_work(effect_work(&e.id, &cur)) {
             break;
         }
-        let p = merged_params(&e.id, &e.params);
+        let index = effects.iter().position(|x| std::ptr::eq(x, e));
+        let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
+        // Whether this effect makes copies that an Offset Path takes.
+        let copied = ((offset_later || last_offset.is_some_and(|offset| at < offset)) && e.id == "distort.transform")
+            .then(|| distort::transform_map(b, &p, ctx.seed))
+            .filter(|(_, copies)| *copies > 0);
+        let outline = copied.map(|_| crate::offset::to_copy(cur.clone(), ctx.rule));
+        let source = outline.as_ref().unwrap_or(&cur);
+        let ctx = GeomContext { rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule }, ..*ctx };
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
-                let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
+                let ran = vectorcraft_plugins::effect::cached(plugin, &p, source, b, ctx.rule, ctx.paints())?;
                 // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
                 // with it, so that the canvas shows nothing for geometry drawing left out.
                 if limit.fits(Budget::of(&ran.path)) {
@@ -524,22 +663,29 @@ pub(crate) fn chain(
                 }
             }
             (Some((_, steps)), None) => {
-                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+                steps.made((ctx.item, at), (source, ctx.rule, b, limit), || apply_one(&e.id, &p, source, b, &ctx.at(effects, e), limit, false))
             }
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
+            (None, _) => apply_one(&e.id, &p, source, b, &ctx.at(effects, e), limit, false),
         };
         if let Some(next) = next {
+            let next = match copied {
+                Some((m, _)) => crate::offset::united(next, ctx.rule, (m, source.subpaths.len())),
+                None => next,
+            };
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
+            spend_geometry_work(next.anchor_count().saturating_mul(ANCHOR_WORK));
             cur = next;
-        } else if let Some(c) = carry.as_deref_mut()
-            && e.id == "distort.transform"
+        } else if e.id == "distort.transform"
             && !crate::raster::holds_back(e)
-            && let Some(i) = effects.iter().position(|x| std::ptr::eq(x, e))
+            && let Some(i) = index
         {
             // The raster effects before it stay as the art does.
-            c.skip(i);
+            crate::raster::leave_out(ran.to_mut(), i);
+            if let Some(c) = carry.as_deref_mut() {
+                c.skip(i);
+            }
         }
     }
     Some(cur)
@@ -564,9 +710,43 @@ pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &Geo
     out
 }
 
-/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
+/// [`apply_one`] that counts its steps of 3D geometry: those of [`effect_work`] before it is applied
+/// and the anchors it makes after. `None` as well when the first do not fit the steps left.
+pub(crate) fn apply_counted(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    if !spend_geometry_work(effect_work(id, path)) {
+        return None;
+    }
+    let out = apply_one(id, p, path, b, ctx, budget, strict)?;
+    spend_geometry_work(out.anchor_count().saturating_mul(ANCHOR_WORK));
+    Some(out)
+}
+
+/// Counts one run of a live-effect plug-in that paints its pieces on `path`, before it starts, as
+/// steps of 3D geometry. `false` as [`spend_geometry_work`] gives it.
+pub(crate) fn spend_painted_run(path: &PathData) -> bool {
+    spend_geometry_work(path.anchor_count().saturating_mul(ANCHOR_WORK).saturating_add(PLUGIN_WORK))
+}
+
+/// Did the run of live-effect plug-in `plugin` that [`spend_painted_run`] counted give pieces that need a
+/// document ([`vectorcraft_plugins::effect::needs_document`])? `false` once the steps of 3D geometry pass
+/// those left: the run may have been refused, and asking would start it.
+pub(crate) fn painted_run_needs_document(
+    plugin: &str,
+    params: &Value,
+    path: &PathData,
+    bounds: Rect,
+    rule: FillRule,
+    paints: vectorcraft_plugins::effect::Paints,
+) -> bool {
+    spend_geometry_work(0) && vectorcraft_plugins::effect::needs_document(plugin, params, path, bounds, rule, paints)
+}
+
+/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for, for
+/// another reason than that there is no room for them ([`vectorcraft_doc::live::copies_left_out`])?
 fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
-    id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
+    id == "distort.transform"
+        && !vectorcraft_doc::live::copies_left_out()
+        && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
 }
 
 /// [`apply_one`] that reports only a failed plug-in, whose geometry it keeps without `strict`.
@@ -623,6 +803,22 @@ pub fn requires_complete_outlines() -> bool {
 /// Evaluate live geometry for an edit that requires complete outlines. Report failures from the
 /// geometry pass itself, including effects evaluated inside transformed copies.
 pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::TooComplex> {
+    match with_outline_state(Some(false), evaluate) {
+        (_, Some(true)) => Err(stroke::TooComplex),
+        (output, _) => Ok(output),
+    }
+}
+
+/// Evaluate live geometry as the canvas draws it, inside an evaluation that requires complete
+/// outlines too: a stroke too complex to outline completely has the outline it is drawn with, and
+/// does not fail the enclosing evaluation ([`try_live_outlines`]).
+pub(crate) fn with_drawn_outlines<T>(evaluate: impl FnOnce() -> T) -> T {
+    with_outline_state(None, evaluate).0
+}
+
+/// `evaluate` with [`LIVE_OUTLINE_FAILED`] at `state`, and what it leaves there. The state before is
+/// put back.
+fn with_outline_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -630,9 +826,9 @@ pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::T
         }
     }
 
-    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(Some(false)));
+    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(state));
     let output = evaluate();
-    if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
+    (output, LIVE_OUTLINE_FAILED.get())
 }
 
 thread_local! {
@@ -648,6 +844,10 @@ pub(crate) struct HiddenArt(bool);
 impl HiddenArt {
     pub(crate) fn enter() -> Self {
         Self(HIDDEN_ART.replace(true))
+    }
+
+    pub(crate) fn on() -> bool {
+        HIDDEN_ART.get()
     }
 
     /// The art of `bake`, which outlines strokes for an envelope to bend; `None` in hidden art when
@@ -669,17 +869,82 @@ pub fn live_outlines_failed() -> bool {
     LIVE_OUTLINE_FAILED.get() == Some(true)
 }
 
+thread_local! {
+    /// How the art being evaluated is placed ([`with_outlines_placed`]).
+    static OUTLINES_PLACED: std::cell::Cell<craft_geom::Affine> = const { std::cell::Cell::new(craft_geom::Affine::IDENTITY) };
+}
+
+/// Evaluate art that `placed` then places: its stroke outlines are as close to the strokes there as
+/// other outlines are, however much `placed` enlarges them.
+pub(crate) fn with_outlines_placed<T>(placed: craft_geom::Affine, evaluate: impl FnOnce() -> T) -> T {
+    struct Restore(craft_geom::Affine);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTLINES_PLACED.set(self.0);
+        }
+    }
+
+    let _restore = Restore(OUTLINES_PLACED.replace(OUTLINES_PLACED.get() * placed));
+    evaluate()
+}
+
+/// How the art being evaluated is placed ([`with_outlines_placed`]).
+pub(crate) fn outlines_placed() -> craft_geom::Affine {
+    OUTLINES_PLACED.get()
+}
+
+/// The filled outline of stroke `st` along `path` as the art being evaluated is placed
+/// ([`with_outlines_placed`]), with an error for a stroke too complex to outline completely.
+pub(crate) fn try_live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, stroke::TooComplex> {
+    stroke::try_outline_region_placed(path, rule, st, OUTLINES_PLACED.get())
+}
+
+/// Run `attempt`, whose result is dropped when it is `Err`: the stroke outlines that failed in it are then
+/// not reported to the enclosing evaluation that requires complete outlines ([`try_live_outlines`]).
+pub(crate) fn dropping_failed_outlines<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = LIVE_OUTLINE_FAILED.get();
+    let out = attempt();
+    if out.is_err() {
+        LIVE_OUTLINE_FAILED.set(before);
+    }
+    out
+}
+
 /// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
 /// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
-/// is reported as a failure of the enclosing evaluation.
+/// is reported as a failure of the enclosing evaluation. A stroke whose outline takes more steps than
+/// are left for 3D geometry ([`spend_stroke_work`]) gives an empty path too.
 pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
-    if !requires_complete_outlines() {
-        return stroke::outline_region(path, rule, st);
+    if !spend_stroke_work(path, st) {
+        return PathData::default();
     }
-    stroke::try_outline_region(path, rule, st).unwrap_or_else(|_| {
+    if !requires_complete_outlines() {
+        return stroke::outline_region_placed(path, rule, st, OUTLINES_PLACED.get());
+    }
+    try_live_outline_region(path, rule, st).unwrap_or_else(|_| {
         LIVE_OUTLINE_FAILED.set(Some(true));
         PathData::default()
     })
+}
+
+/// [`live_outline_region`] of a stroke that is shown enlarged by `scale` (finite and over 1), in the
+/// space of `path`. Outlining fits curves to a fixed tolerance and drops shapes thinner than a fixed
+/// width, so the stroke is outlined at the size it is shown at and the region is scaled back. The
+/// inner lobes it loses at its own size, where the canvas trims them, are trimmed, and its other
+/// lobes stay ([`stroke::EnlargedStroke`]). A stroke too complex to outline completely at the size it
+/// is shown at is outlined at its own size. When nothing of it is left there, the result is what
+/// [`live_outline_region`] gives at the size it is shown at.
+pub(crate) fn live_outline_region_enlarged(path: &PathData, rule: FillRule, st: &StrokeLayer, scale: f64) -> PathData {
+    let enlarged = stroke::EnlargedStroke::new(&path.to_bezpath(), st, scale);
+    let shown = PathData::from_bezpath(&enlarged.path);
+    if !spend_stroke_work(&shown, &enlarged.stroke) {
+        return PathData::default();
+    }
+    let region = enlarged.outlined(|| try_live_outline_region(&shown, rule, &enlarged.stroke)).unwrap_or_else(|_| {
+        let own = live_outline_region(path, rule, st).transformed(Affine::scale(scale));
+        if own.is_empty() { enlarged.outlined(|| live_outline_region(&shown, rule, &enlarged.stroke)) } else { own }
+    });
+    region.transformed(Affine::scale(scale.recip()))
 }
 
 thread_local! {
@@ -693,7 +958,9 @@ thread_local! {
 pub struct IncompleteEffect;
 
 /// Run `evaluate` with [`EFFECT_INCOMPLETE`] set to `state`, and return what it leaves there. The
-/// enclosing evaluation gets its own state back.
+/// enclosing evaluation gets its own state back. Where whole effects are required, an evaluation past
+/// the steps left for 3D geometry ([`vectorcraft_three_d::within_geometry_work`]) leaves
+/// `Some(true)`, wherever in it a stage was refused.
 fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
     struct Restore(Option<bool>);
     impl Drop for Restore {
@@ -704,13 +971,16 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 
     let _restore = Restore(EFFECT_INCOMPLETE.replace(state));
     let output = evaluate();
-    (output, EFFECT_INCOMPLETE.get())
+    (output, EFFECT_INCOMPLETE.get().map(|incomplete| incomplete || !spend_geometry_work(0)))
 }
 
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
 /// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it.
+/// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
+/// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
+/// `Err` as well when the steps counted pass those left for 3D geometry
+/// ([`vectorcraft_three_d::within_geometry_work`]).
 pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
     let (output, state) = with_effect_state(Some(false), evaluate);
     if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }
@@ -763,12 +1033,17 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
         "distort.zigZag" => distort::zig_zag(path, b, p, max),
         "path.offsetPath" => {
             let off = num(p, "offset", 10.0).clamp(-1e5, 1e5);
-            if off.abs() < 1e-9 {
+            if off.abs() < 1e-9 || !spend_outline_work(path, off.abs(), 0) {
                 return path.clone();
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            craft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
+            match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
+                Ok(offset) => offset,
+                Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
+                // A path too complex to offset stays as it is (#4145).
+                Err(_) => path.clone(),
+            }
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its
         // glyph outlines (`reshape::reshape`), so type that carries it is drawn as those outlines.

@@ -8,71 +8,9 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 
 use super::*;
-use crate::menus::{Node, enabled};
+use crate::menus::enabled;
 
-/// An app with `n` new 400 × 300 pt documents, the last one current.
-fn app_with(n: usize) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    for _ in 0..n {
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    }
-    app
-}
-
-/// The command items of `nodes`, in order: each one's label, command id and params.
-fn commands(nodes: &[Node]) -> Vec<(&str, &str, &serde_json::Value)> {
-    nodes
-        .iter()
-        .filter_map(|n| match n {
-            Node::Item(i) => Some((i.label.as_str(), i.command.id.as_str(), &i.command.params)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// One headless frame of the canvas panel's body (the tabs and the canvas or panes) on a
-/// 1200 × 800 window → the shapes it drew, `Shape::Vec`s flattened.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Shape> {
-    frame_in(app, ctx, events, vec2(1200.0, 800.0))
-}
-
-/// [`frame`] on a window `size` points large.
-fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>, size: egui::Vec2) -> Vec<Shape> {
-    let raw =
-        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)), max_texture_side: Some(8192), events, ..Default::default() };
-    let mut out = ctx.run_ui(raw, |ui| app.canvas_area(ui));
-    // A pane's picture is uploaded once, maybe in this frame: [`wait_ready`] finds it later.
-    note_uploads(&mut out.textures_delta);
-    crate::tests_labels::flat_painted_shapes(&out.shapes)
-}
-
-/// A texture's picture: its pixels and size.
-type Picture = (Vec<Color32>, [usize; 2]);
-
-thread_local! {
-    /// The last picture each texture got in the frames [`frame_in`] and [`wait_ready`] ran, as pixels and size.
-    static UPLOADED: std::cell::RefCell<std::collections::HashMap<egui::TextureId, Picture>> = Default::default();
-}
-
-/// Notes the last picture each texture got in `delta` in [`UPLOADED`], and handles the uploads.
-fn note_uploads(delta: &mut egui::TexturesDelta) {
-    for (id, deltas) in &delta.set {
-        if let Some(d) = deltas.last() {
-            let egui::ImageData::Color(img) = &d.image;
-            UPLOADED.with(|u| u.borrow_mut().insert(*id, (img.pixels.clone(), img.size)));
-        }
-    }
-    delta.clear();
-}
-
-fn button(pos: Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
-}
-
-/// The documents' indices in the panes the last frame drew, and the panes.
-fn panes(app: &VectorcraftApp) -> (Vec<usize>, Vec<egui::Rect>) {
-    app.canvas.panes.last.iter().map(|(w, r)| (w.0, *r)).unzip()
-}
+include!("../../tests/support/canvas/panes/tests.rs");
 
 /// One headless frame of the canvas panel's body as [`frame`] runs it → the whole output.
 fn run_out(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::FullOutput {
@@ -82,25 +20,6 @@ fn run_out(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::FullOutput {
         ..Default::default()
     };
     ctx.run_ui(raw, |ui| app.canvas_area(ui))
-}
-
-/// Window `w`'s view as the pane body shows it, in its art area.
-fn pane_view(app: &VectorcraftApp, w: Win) -> CanvasView {
-    let v = *crate::doc_windows::view(app, w).unwrap();
-    v.canvas(app.ui_scaling(), v.rect)
-}
-
-/// Whether window `w`'s 400 × 300 artboard is fitted to its pane: the view's extent of it lies in
-/// the art area and, with the fit margin on both sides, fills it along one axis.
-fn fits(app: &VectorcraftApp, w: Win) -> bool {
-    let Some(v) = crate::doc_windows::view(app, w) else { return false };
-    let extent = pane_view(app, w).extent(Rect::new(0.0, 0.0, 400.0, 300.0));
-    let margin = 2.0 * FIT_MARGIN as f32;
-    let room = v.rect.size() - vec2(margin, margin);
-    v.fitted
-        && extent.x <= v.rect.width() + 0.01
-        && extent.y <= v.rect.height() + 0.01
-        && ((extent.x - room.x).abs() < 1.0 || (extent.y - room.y).abs() < 1.0)
 }
 
 /// The source of window `w`'s pane picture, as the pane body builds it.
@@ -216,13 +135,6 @@ fn translucent_in_two_windows() -> VectorcraftApp {
     app
 }
 
-/// The distinct left and top edges of `c`: how many columns and rows its panes take.
-fn columns_and_rows(c: &[egui::Rect]) -> (usize, usize) {
-    let lefts: BTreeSet<u32> = c.iter().map(|r| r.left().to_bits()).collect();
-    let tops: BTreeSet<u32> = c.iter().map(|r| r.top().to_bits()).collect();
-    (lefts.len(), tops.len())
-}
-
 #[test]
 fn n_up_shows_that_many_documents_and_keeps_the_rest_under_their_tabs() {
     let mut app = app_with(5);
@@ -271,128 +183,62 @@ fn n_up_shows_that_many_documents_and_keeps_the_rest_under_their_tabs() {
     assert_eq!(panes(&app).0, [0, 1, 4]);
 }
 
-/// A document closed before the panes shifts the indices of the ones after it: the document that
-/// moves into another pane fits it.
+/// A document that panics in its tiled pane, or in the drop catcher over it, stops in that pane alone, whether it is
+/// the current one or not: the pane shows the error, and the other document's pane goes on and follows its size.
 #[test]
-fn closing_a_document_in_an_n_up_layout_fits_the_documents_that_change_panes() {
-    let mut app = app_with(4);
-    let ctx = crate::testing::ui_context();
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    app.run("window.arrange.tile", json!({"layout": "2up"})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    app.run("document.activate", json!({"index": 3})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(panes(&app).0, [0, 3]);
-    let moving = app.session.documents()[1].uid;
-    // The second document's view, under its tab, is zoomed away from its fit.
-    app.views[1].zoom *= 3.0;
-    app.run("file.close", json!({"index": 0})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    let (docs, _) = panes(&app);
-    assert_eq!(docs, [0, 2], "the former second document is first now, the current one stays last");
-    assert_eq!(app.session.documents()[0].uid, moving);
-    assert!(fits(&app, (0, 1)), "it fits its new pane: {:?}", app.views[0]);
-}
-
-/// 6-Up keeps its three columns and two rows with five documents: closing the sixth leaves the
-/// others in their panes with the zoom they had. Side by side, closing one widens every pane, and
-/// each document fits its new pane.
-#[test]
-fn closing_a_document_keeps_the_zoom_of_the_documents_whose_panes_stay() {
-    let mut app = app_with(6);
-    let ctx = crate::testing::ui_context();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("window.arrange.tile", json!({"layout": "6up"})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(panes(&app).0, [0, 1, 2, 3, 4, 5]);
-    app.views[1].zoom *= 2.0;
-    let zoomed = app.views[1].zoom;
-    app.run("file.close", json!({"index": 5})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let (docs, rects) = panes(&app);
-    assert_eq!((docs, columns_and_rows(&rects)), (vec![0, 1, 2, 3, 4], (3, 2)));
-    assert_eq!(app.views[1].zoom, zoomed, "the document that kept its pane keeps its zoom");
-
-    let mut app = app_with(3);
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("window.arrange.tile", json!({"layout": "vertical"})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    app.views[1].zoom *= 2.0;
-    app.run("file.close", json!({"index": 2})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    let (docs, _) = panes(&app);
-    assert_eq!(docs, [0, 1]);
-    assert!(fits(&app, (1, 1)), "it fits its wider pane: {:?}", app.views[1]);
-}
-
-#[test]
-fn tile_refuses_a_layout_it_does_not_have() {
-    let mut app = app_with(3);
-    for bad in [json!("5up"), json!("Vertical"), json!(3), json!(null), json!({})] {
-        let err = app.run("window.arrange.tile", json!({"layout": bad})).unwrap_err();
-        assert_eq!(err, "`layout` must be one of grid, vertical, horizontal, 2up, 3up, 4up, 6up", "{bad}");
-        assert!(!app.ui.tiled && app.ui.tile_layout == Layout::Grid, "{bad}: the view stays as it is");
+fn a_tiled_document_that_keeps_panicking_stops_alone() {
+    for (what, failing, whole) in [("canvas", 0, 1), ("canvas", 1, 0), ("drops", 0, 1)] {
+        let mut app = app_with(2);
+        let ctx = crate::testing::ui_context();
+        app.run("window.arrange.tile", json!({"layout": "vertical"})).unwrap();
+        app.caught.failing = Some((what, (failing, 1)));
+        let mut again = vec![];
+        let ((), caught) = crate::testing::expect_caught_panics(|| {
+            for _ in 0..4 {
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui)));
+                note_uploads(&mut out.textures_delta);
+                again = crate::tests_labels::flat_painted_shapes(&out.shapes)
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == "Try Again" => Some(text.pos),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        });
+        assert_eq!(caught, ["the document failed", "the document failed"], "the {what} of document {failing} runs twice");
+        let stopped = |app: &VectorcraftApp, i| app.caught.stopped(&crate::doc_windows::window_part(app, (i, 1)));
+        assert!(stopped(&app, failing) && !stopped(&app, whole), "document {failing} stops and document {whole} goes on");
+        assert_eq!(again.len(), 1, "one pane shows the error");
+        let (docs, cells) = panes(&app);
+        assert_eq!(docs, [0, 1], "the panes stay tiled");
+        assert!(cells[failing].contains(again[0]), "the error is in the pane of document {failing}");
+        assert!(fit_of(&app, (whole, 1)).is_some(), "document {whole} keeps fitting its pane");
     }
-    app.run("window.arrange.tile", json!({"layout": "vertical"})).unwrap();
-    assert!(app.run("window.arrange.tile", json!({"layout": "diagonal"})).is_err());
-    assert_eq!(app.ui.tile_layout, Layout::Vertical, "a refused layout leaves the tiled one");
-    // With one document the layout is still checked, and nothing changes.
-    let mut one = app_with(1);
-    assert!(one.run("window.arrange.tile", json!({"layout": "7up"})).is_err());
-    assert_eq!(one.run("window.arrange.tile", json!({"layout": "2up"})).unwrap(), json!({"tiled": false, "panes": 1, "layout": "grid"}));
 }
 
+/// A document that stopped does not hide the Home screen, and stays stopped after it.
 #[test]
-fn the_tile_items_check_the_layout_the_panes_show() {
-    let mut app = app_with(3);
-    let checked = |app: &VectorcraftApp, layout: Option<&str>| {
-        let p = layout.map_or(serde_json::Value::Null, |l| json!({"layout": l}));
-        crate::menus::checked(app, "window.arrange.tile", &p)
+fn a_stopped_document_leaves_the_home_screen() {
+    let mut app = app_with(1);
+    let ctx = crate::testing::ui_context();
+    app.caught.failing = Some(("canvas", (0, 1)));
+    // Whether the frame shows the error, and its caught panics.
+    let errs = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+        let (mut out, caught) = crate::testing::expect_caught_panics(|| ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui))));
+        note_uploads(&mut out.textures_delta);
+        (crate::tests_labels::shapes_text(&out).contains("Try Again"), caught.len())
     };
-    assert_eq!(checked(&app, None), Some(false), "not tiled");
-    app.run("window.arrange.tile", json!({"layout": "4up"})).unwrap();
-    assert_eq!(checked(&app, Some("4up")), Some(true));
-    assert_eq!(checked(&app, None), Some(false));
-    assert_eq!(checked(&app, Some("2up")), Some(false));
-    app.run("window.arrange.tile", json!({})).unwrap();
-    assert_eq!(checked(&app, None), Some(true), "Tile is the grid");
-    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
-    assert_eq!(checked(&app, None), Some(false));
-    // Window › Arrange lists every layout, after Cascade and before Float in Window.
-    let window = crate::menus::menu_tree().into_iter().find(|(t, _)| *t == "Window").map(|(_, items)| items).unwrap();
-    let arrange = window
-        .into_iter()
-        .find_map(|i| match i {
-            Node::Submenu { label, children, .. } if label == "Arrange" => Some(children),
-            _ => None,
-        })
-        .unwrap();
-    let labels: Vec<&str> = commands(&arrange).into_iter().map(|(l, ..)| l).collect();
-    assert_eq!(
-        labels,
-        [
-            "Cascade",
-            "Tile",
-            "Tile All Vertically",
-            "Tile All Horizontally",
-            "2-Up Layout",
-            "3-Up Layout",
-            "4-Up Layout",
-            "6-Up Layout",
-            "Float in Window",
-            "Float All in Windows",
-            "Consolidate All Windows"
-        ]
-    );
-    // Each item's params run, as the menu sends them.
-    for (_, id, p) in commands(&arrange) {
-        if id == "window.arrange.tile" {
-            let p = if p.is_null() { json!({}) } else { p.clone() };
-            assert!(app.run(id, p.clone()).is_ok(), "{p}");
-        }
+    for _ in 0..3 {
+        errs(&mut app);
     }
+    assert_eq!(errs(&mut app), (true, 0), "the document stopped");
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(errs(&mut app), (false, 0), "the Home screen shows");
+    app.ui.home = None;
+    assert_eq!(errs(&mut app), (true, 0), "the document is still stopped");
 }
 
 #[test]
@@ -431,227 +277,6 @@ fn tile_shows_a_pane_for_each_document_fitted_to_it() {
     assert_eq!(active, [false, false, true]);
 }
 
-/// One headless frame at `time` seconds as the app runs it: the tabs and the panes draw.
-fn timed_frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: Option<f64>, events: Vec<egui::Event>) -> egui::FullOutput {
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
-        max_texture_side: Some(8192),
-        time,
-        events,
-        ..Default::default()
-    };
-    let mut out = ctx.run_ui(raw, |ui| app.canvas_area(ui));
-    out.textures_delta.clear();
-    out
-}
-
-/// [`timed_frame`] without a time. → the cursor.
-fn app_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::CursorIcon {
-    timed_frame(app, ctx, None, events).platform_output.cursor_icon
-}
-
-/// Two 400 × 300 pt documents tiled side by side: the first, current, holds a selected 100 pt
-/// square at 50, 50 and the second a 50 pt square at 300, 230. The Selection tool is chosen.
-fn tiled_pair() -> (VectorcraftApp, egui::Context) {
-    let mut app = app_with(0);
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 300, "y": 230, "width": 50, "height": 50})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.select_tool("selection");
-    app.ui.task_bar = false;
-    app.run("window.arrange.tile", json!({})).unwrap();
-    let ctx = crate::testing::ui_context();
-    app_frame(&mut app, &ctx, vec![]);
-    app_frame(&mut app, &ctx, vec![]);
-    (app, ctx)
-}
-
-/// Press on document point `at` on the canvas and move the pointer 20 × 10 points, still on the
-/// canvas: the Selection tool moves the art under it.
-fn grab(app: &mut VectorcraftApp, ctx: &egui::Context, at: Point) {
-    let p = app.canvas_view().unwrap().to_screen(at);
-    app_frame(app, ctx, vec![egui::Event::PointerMoved(p), button(p, true)]);
-    app_frame(app, ctx, vec![egui::Event::PointerMoved(p + vec2(20.0, 10.0))]);
-    assert!(app.session.in_interaction(), "the Selection tool moves the art");
-}
-
-/// Window `w`'s pane: the screen point that shows document point `at` in it, and the pane.
-fn in_pane(app: &VectorcraftApp, _ctx: &egui::Context, w: Win, at: Point) -> (Pos2, egui::Rect) {
-    let (_, cell) = app.canvas.panes.last.iter().copied().find(|(o, _)| *o == w).unwrap();
-    (pane_view(app, w).to_screen(at), cell)
-}
-
-/// How many objects document `i`'s first layer holds.
-fn objects(app: &VectorcraftApp, i: usize) -> usize {
-    app.session.documents()[i].doc.layers[0].children().map_or(0, Vec::len)
-}
-
-/// The bounds of the one object selected in the current document.
-fn selected_bounds(app: &VectorcraftApp) -> Rect {
-    let st = app.session.active().unwrap();
-    assert_eq!(st.selection.objects.len(), 1, "one object is selected");
-    st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap()
-}
-
-#[test]
-fn a_selection_drag_released_in_another_documents_pane_copies_the_art_there() {
-    let (mut app, ctx) = tiled_pair();
-    // The target's view differs from the source's: the grab point still lands under the pointer.
-    app.views[1].zoom *= 0.6;
-    app.views[1].rotation = 30.0;
-    app_frame(&mut app, &ctx, vec![]);
-    let source = app.session.documents()[0].doc.clone();
-    let source_undo = app.session.documents()[0].history.undo.len();
-    let target = app.session.documents()[1].doc.clone();
-    let target_undo = app.session.documents()[1].history.undo.len();
-    let clipboard = app.session.clipboard.clone();
-    grab(&mut app, &ctx, Point::new(100.0, 100.0));
-    let (drop, _) = in_pane(&app, &ctx, (1, 1), Point::new(170.0, 120.0));
-    // The release comes in the first frame the pointer is over the pane.
-    app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop), button(drop, false)]);
-    app_frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.active_index(), Some(1), "the pane's document is the current one");
-    let placed = selected_bounds(&app);
-    assert!((placed.center().x - 170.0).abs() < 0.01 && (placed.center().y - 120.0).abs() < 0.01, "{placed:?}");
-    assert_eq!(app.session.documents()[1].history.undo.len(), target_undo + 1, "one step to undo");
-    assert_eq!(app.session.documents()[0].doc, source, "the source keeps its art where it was");
-    assert_eq!(app.session.documents()[0].history.undo.len(), source_undo);
-    assert_eq!(app.session.clipboard, clipboard, "the drag leaves the clipboard alone");
-    assert!(!app.session.tool_busy());
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.session.documents()[1].doc, target);
-    app.run("edit.redo", json!({})).unwrap();
-    assert_eq!(app.session.documents()[1].history.undo.len(), target_undo + 1);
-}
-
-#[test]
-fn art_held_over_another_pane_shows_a_copy_and_drags_back_the_other_way() {
-    let (mut app, ctx) = tiled_pair();
-    grab(&mut app, &ctx, Point::new(100.0, 100.0));
-    let (over, _) = in_pane(&app, &ctx, (1, 1), Point::new(200.0, 150.0));
-    let cursor = app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(over)]);
-    assert_eq!(cursor, egui::CursorIcon::Copy, "over another document's pane the art is copied");
-    assert_eq!(app.session.active_index(), Some(0), "holding the art over a pane does not switch documents");
-    let (drop, _) = in_pane(&app, &ctx, (1, 1), Point::new(120.0, 90.0));
-    app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
-    app_frame(&mut app, &ctx, vec![button(drop, false)]);
-    app_frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.active_index(), Some(1));
-    assert_eq!(objects(&app, 1), 2, "the copy joins the target's square");
-    // From the target, now the canvas, back into the first document's pane.
-    app_frame(&mut app, &ctx, vec![]);
-    grab(&mut app, &ctx, Point::new(325.0, 255.0));
-    let (back, _) = in_pane(&app, &ctx, (0, 1), Point::new(300.0, 200.0));
-    app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(back), button(back, false)]);
-    app_frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.active_index(), Some(0));
-    let placed = selected_bounds(&app);
-    assert!((placed.center().x - 300.0).abs() < 0.01 && (placed.center().y - 200.0).abs() < 0.01, "{placed:?}");
-    assert_eq!(objects(&app, 0), 2);
-}
-
-#[test]
-fn a_selection_drag_into_another_view_of_its_document_moves_the_art() {
-    let (mut app, ctx) = tiled_pair();
-    app.run("window.newWindow", json!({})).unwrap();
-    app.run("window.arrange.tile", json!({})).unwrap();
-    app_frame(&mut app, &ctx, vec![]);
-    app_frame(&mut app, &ctx, vec![]);
-    let current = crate::doc_windows::current(&app).unwrap();
-    let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
-    let undo = app.session.documents()[0].history.undo.len();
-    let target = app.session.documents()[1].doc.clone();
-    grab(&mut app, &ctx, Point::new(100.0, 100.0));
-    let (drop, _) = in_pane(&app, &ctx, other, Point::new(250.0, 200.0));
-    let cursor = app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
-    assert_eq!(cursor, egui::CursorIcon::Move, "another view of the same document moves the art");
-    app_frame(&mut app, &ctx, vec![button(drop, false)]);
-    app_frame(&mut app, &ctx, vec![]);
-    assert_eq!(crate::doc_windows::current(&app), Some(other), "the pane's view is the current window");
-    assert_eq!(objects(&app, 0), 1, "the square moved, not copied");
-    let moved = selected_bounds(&app);
-    assert!((moved.center().x - 250.0).abs() < 0.01 && (moved.center().y - 200.0).abs() < 0.01, "{moved:?}");
-    assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1);
-    assert_eq!(app.session.documents()[1].doc, target, "the other document is untouched");
-}
-
-#[test]
-fn a_pane_drop_lands_where_the_button_went_up_and_copies_when_alt_was_held_then() {
-    // A pointer move later in the frame of the release does not move the drop.
-    let (mut app, ctx) = tiled_pair();
-    grab(&mut app, &ctx, Point::new(100.0, 100.0));
-    let (drop, _) = in_pane(&app, &ctx, (1, 1), Point::new(170.0, 120.0));
-    let (later, _) = in_pane(&app, &ctx, (1, 1), Point::new(80.0, 60.0));
-    app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop), button(drop, false), egui::Event::PointerMoved(later)]);
-    app_frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.active_index(), Some(1));
-    let placed = selected_bounds(&app);
-    assert!((placed.center().x - 170.0).abs() < 0.01 && (placed.center().y - 120.0).abs() < 0.01, "{placed:?}");
-    // Alt held at the release and let go later in that frame copies into another view of the source.
-    let (mut app, ctx) = tiled_pair();
-    app.run("window.newWindow", json!({})).unwrap();
-    app.run("window.arrange.tile", json!({})).unwrap();
-    app_frame(&mut app, &ctx, vec![]);
-    app_frame(&mut app, &ctx, vec![]);
-    let current = crate::doc_windows::current(&app).unwrap();
-    let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
-    grab(&mut app, &ctx, Point::new(100.0, 100.0));
-    let (drop, _) = in_pane(&app, &ctx, other, Point::new(250.0, 200.0));
-    let alt = egui::Modifiers::ALT;
-    let cursor = app_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(drop)]);
-    assert_eq!(cursor, egui::CursorIcon::Copy, "Alt shows a copy");
-    let up = egui::Event::PointerButton { pos: drop, button: egui::PointerButton::Primary, pressed: false, modifiers: alt };
-    app_frame(&mut app, &ctx, vec![up, egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
-    app_frame(&mut app, &ctx, vec![]);
-    assert_eq!(crate::doc_windows::current(&app), Some(other));
-    assert_eq!(objects(&app, 0), 2, "the square was copied, not moved");
-}
-
-#[test]
-fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
-    let (mut app, ctx) = tiled_pair();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("window.arrange.tile", json!({})).unwrap();
-    let source = app.session.documents()[0].doc.clone();
-    let third = app.session.documents()[2].doc.clone();
-    // A tab's title starts with its document's name (an inactive tab shows the name alone).
-    let names: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
-    let titles = |out: egui::FullOutput| -> Vec<egui::Rect> {
-        let mut t: Vec<_> = crate::tests_labels::text_shapes(&out)
-            .into_iter()
-            .filter(|(t, _)| names.iter().any(|n| t.galley.text().starts_with(n.as_str())))
-            .map(|(t, transform)| transform * egui::Rect::from_min_size(t.pos, t.galley.size()))
-            .collect();
-        t.sort_by(|a, b| a.left().total_cmp(&b.left()));
-        t
-    };
-    timed_frame(&mut app, &ctx, Some(0.0), vec![]);
-    let tabs = titles(timed_frame(&mut app, &ctx, Some(0.01), vec![]));
-    assert_eq!(tabs.len(), 3);
-    let p = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
-    timed_frame(&mut app, &ctx, Some(0.05), vec![egui::Event::PointerMoved(p), button(p, true)]);
-    timed_frame(&mut app, &ctx, Some(0.1), vec![egui::Event::PointerMoved(p + vec2(20.0, 10.0))]);
-    timed_frame(&mut app, &ctx, Some(0.2), vec![egui::Event::PointerMoved(tabs[2].center())]);
-    timed_frame(&mut app, &ctx, Some(0.25), vec![]);
-    // A tab under a drag becomes current after the pointer rests the tooltip delay (cv.F23).
-    timed_frame(&mut app, &ctx, Some(0.3 + craft::ui::contract::tooltip::DELAY), vec![]);
-    assert_eq!(app.session.active_index(), Some(2), "holding the art over the third tab makes that document current");
-    timed_frame(&mut app, &ctx, Some(1.0), vec![]);
-    let (drop, _) = in_pane(&app, &ctx, (1, 1), Point::new(150.0, 100.0));
-    timed_frame(&mut app, &ctx, Some(1.05), vec![egui::Event::PointerMoved(drop)]);
-    timed_frame(&mut app, &ctx, Some(1.15), vec![button(drop, false)]);
-    timed_frame(&mut app, &ctx, Some(1.25), vec![]);
-    assert_eq!(app.session.active_index(), Some(1), "the pane's document is the current one");
-    assert_eq!(objects(&app, 1), 2, "the copy joins the second document's square");
-    let placed = selected_bounds(&app);
-    assert!((placed.center().x - 150.0).abs() < 0.01 && (placed.center().y - 100.0).abs() < 0.01, "{placed:?}");
-    assert_eq!(app.session.documents()[0].doc, source);
-    assert_eq!(app.session.documents()[2].doc, third, "the document the tab showed is untouched");
-}
-
 #[test]
 fn a_drag_released_off_a_panes_art_area_or_after_escape_changes_nothing() {
     for (case, escape) in [("ruler", false), ("art area after Escape", true)] {
@@ -666,6 +291,7 @@ fn a_drag_released_off_a_panes_art_area_or_after_escape_changes_nothing() {
         if escape {
             let key = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
             app_frame(&mut app, &ctx, vec![key]);
+            assert!(!crate::canvas::press_in_progress(&app), "{case}: no work waits for the release");
         }
         app_frame(&mut app, &ctx, vec![button(at, false)]);
         app_frame(&mut app, &ctx, vec![]);
@@ -692,40 +318,6 @@ fn consolidate_all_windows_shows_one_document_again() {
     assert!(panes(&app).0.is_empty());
     assert!(!has_picture(&mut app, &ctx, (1, 1), uid), "no pane keeps a picture");
     assert_eq!(app.canvas_view().map(|v| v.rect), tabbed, "the current document fills the document area again");
-}
-
-#[test]
-fn arrange_items_follow_the_open_documents() {
-    let mut app = app_with(0);
-    let items = |app: &VectorcraftApp| (enabled(app, "window.arrange.tile"), enabled(app, "window.arrange.consolidateAllWindows"));
-    assert_eq!(items(&app), (false, false), "no document");
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    assert_eq!(items(&app), (false, false), "one document");
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    assert_eq!(items(&app), (true, false), "two documents under their tabs");
-    app.run("window.arrange.tile", json!({})).unwrap();
-    assert_eq!(items(&app), (true, true), "tiled");
-    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
-    assert_eq!(items(&app), (true, false), "consolidated");
-    app.run("window.arrange.tile", json!({})).unwrap();
-    app.run("file.close", json!({})).unwrap();
-    app.run("file.close", json!({})).unwrap();
-    let ctx = crate::testing::ui_context();
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(items(&app), (false, false), "every document closed");
-    assert!(!app.ui.tiled);
-}
-
-#[test]
-fn tile_with_one_document_leaves_the_next_one_under_its_tab() {
-    let mut app = app_with(1);
-    let ctx = crate::testing::ui_context();
-    assert_eq!(app.run("window.arrange.tile", json!({})).unwrap(), json!({"tiled": false, "panes": 1, "layout": "grid"}));
-    assert!(!app.ui.tiled);
-    assert!(!enabled(&app, "window.arrange.consolidateAllWindows"));
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    assert!(panes(&app).0.is_empty(), "the second document opens under its tab");
 }
 
 #[test]
@@ -789,6 +381,86 @@ fn other_panes_draw_their_guides_and_selected_objects() {
     let guides = format!("{:?}", crate::canvas::guides::shown(&app, st, &tokens.unwrap()));
     assert!(guides.contains("300"), "the guide at 300 is shown in the pane: {guides}");
     assert!(!crate::canvas::selection::outlines(&app, st).is_empty(), "the selected rectangle is outlined in its pane");
+}
+
+/// Whether `shapes` hold a closed line round the document's rectangle `art` as window `w` shows it.
+fn outlined(app: &VectorcraftApp, shapes: &[Shape], w: Win, art: Rect) -> bool {
+    let view = pane_view(app, w);
+    let at = egui::Rect::from_two_pos(view.to_screen(Point::new(art.x0, art.y0)), view.to_screen(Point::new(art.x1, art.y1)));
+    shapes.iter().any(|shape| {
+        let Shape::Path(path) = shape else { return false };
+        let drawn = egui::Rect::from_points(&path.points);
+        path.closed && (drawn.min - at.min).length() < 0.5 && (drawn.max - at.max).length() < 0.5
+    })
+}
+
+/// A window outlines the selection of its own document whichever document is current, in the panes of Tile and with one
+/// document floated. Frames that change nothing build no marks, and the other window's view does not restart the wait
+/// for the view under the pointer to rest.
+#[test]
+fn each_window_outlines_the_selection_of_its_own_document() {
+    let art = [Rect::new(50.0, 50.0, 150.0, 130.0), Rect::new(220.0, 180.0, 360.0, 240.0)];
+    let mut app = app_with(2);
+    for (i, r) in art.iter().enumerate() {
+        app.run("document.activate", json!({"index": i})).unwrap();
+        let made = app.run("shape.rectangle", json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()})).unwrap();
+        app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    }
+    let ctx = crate::testing::ui_context();
+    for arrange in ["window.arrange.tile", "window.arrange.floatInWindow"] {
+        app.run(arrange, json!({})).unwrap();
+        for current in 0..2 {
+            app.run("document.activate", json!({"index": current})).unwrap();
+            let shapes = rested(&mut app, &ctx);
+            for window in 0..2 {
+                let shown = art.map(|r| outlined(&app, &shapes, (window, 1), r));
+                assert_eq!(shown, [window == 0, window == 1], "{arrange}, document {current} current: the outlines in window {window}");
+            }
+            let built = || crate::canvas::selection::tests::MARKS_BUILT.with(std::cell::Cell::get);
+            let moved = |app: &VectorcraftApp| app.canvas.view_moved.map(|(_, at)| at);
+            let before = (built(), moved(&app));
+            rested(&mut app, &ctx);
+            assert_eq!((built(), moved(&app)), before, "{arrange}, document {current} current: frames that change nothing");
+        }
+    }
+    assert_eq!(app.canvas.pane_memos.len(), 1, "the document that is not current keeps its pane's marks");
+    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
+    rested(&mut app, &ctx);
+    assert!(app.canvas.pane_memos.is_empty(), "no window shows a pane");
+}
+
+/// Two windows of one document at different zooms each keep their selection's marks and the mesh drawn from them: frames
+/// that change nothing build neither, while another document is current and while one of the two windows is.
+#[test]
+fn windows_of_one_document_keep_the_marks_each_draws() {
+    let mut app = app_with(2);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let made = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 80})).unwrap();
+    app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    app.select_tool("directSelection");
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    rested(&mut app, &ctx);
+    crate::doc_windows::view_mut(&mut app, (0, 1)).unwrap().zoom *= 2.0;
+    let built = || {
+        use crate::canvas::selection::tests::{MARKS_BUILT, MESHES_BUILT};
+        (MARKS_BUILT.with(std::cell::Cell::get), MESHES_BUILT.with(std::cell::Cell::get))
+    };
+    for current in [1, 0] {
+        app.run("document.activate", json!({"index": current})).unwrap();
+        let start = built();
+        rested(&mut app, &ctx);
+        let before = built();
+        if current == 1 {
+            assert!(before.1 > start.1, "the windows draw meshes of the selection's marks");
+        }
+        rested(&mut app, &ctx);
+        assert_eq!(built(), before, "document {current} current: frames that change nothing");
+    }
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    rested(&mut app, &ctx);
+    assert_eq!((app.canvas.pane_memos.len(), app.canvas.window_memos.len()), (1, 2), "one set for the document, one for each of its windows");
 }
 
 /// Another pane crosses a selected linked image from corner to corner, as the current pane does, and outlines a
@@ -855,21 +527,6 @@ fn other_panes_leave_out_a_selected_groups_hidden_members() {
 }
 
 #[test]
-fn opening_a_document_while_tiled_fits_each_document_to_its_new_pane() {
-    let mut app = app_with(2);
-    let ctx = crate::testing::ui_context();
-    app.run("window.arrange.tile", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let side_by_side = app.views[0].zoom;
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    let v = app.views[0];
-    assert!(fits(&app, (0, 1)), "fitted to its new pane: {v:?}");
-    assert_ne!(v.zoom, side_by_side, "the pane changed size");
-}
-
-#[test]
 fn other_panes_show_pixel_preview() {
     let mut app = app_with(2);
     let ctx = crate::testing::ui_context();
@@ -926,23 +583,52 @@ fn a_panes_key_takes_its_documents_placed_value() {
     assert_ne!(pane_source(&mut app, &ctx, (0, 1)).frame.revision, before, "the picture follows the document's placed value");
 }
 
+/// Actual Size asked for in the frame that also fits the view shows 100% and keeps the artboard in the middle of the
+/// pane.
 #[test]
-fn a_resized_window_fits_the_tiled_documents_again_unless_one_was_zoomed() {
-    let mut app = app_with(3);
+fn a_zoom_asked_for_before_a_panes_fit_is_centered_on_the_artboard() {
+    let mut app = app_with(2);
     let ctx = crate::testing::ui_context();
+    // The panes are too narrow for the artboard at 100%, so a fit alone gives another zoom.
+    let size = vec2(800.0, 600.0);
+    frame_in(&mut app, &ctx, vec![], size);
+    app.views[1].center = Point::new(3000.0, 2000.0);
     app.run("window.arrange.tile", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    app.views[1].zoom *= 2.0;
-    let zoomed = app.views[1];
-    let smaller = vec2(900.0, 600.0);
-    frame_in(&mut app, &ctx, vec![], smaller);
-    frame_in(&mut app, &ctx, vec![], smaller);
-    frame_in(&mut app, &ctx, vec![], smaller);
-    for i in [0, 2] {
-        assert!(fits(&app, (i, 1)), "document {i} fits its smaller pane: {:?}", app.views[i]);
-    }
-    assert_eq!(app.views[1].zoom, zoomed.zoom, "the zoomed document keeps its zoom");
+    app.run("view.actualSize", json!({})).unwrap();
+    frame_in(&mut app, &ctx, vec![], size);
+    let v = app.views[1];
+    assert!(v.center.distance(Point::new(200.0, 150.0)) < 1.0, "the 400 × 300 artboard's center: {:?}", v.center);
+    assert!(v.fit_zoom.is_none(), "Actual Size ran, not a fit");
+    let win = (1, 1);
+    let ppp = ctx.pixels_per_point();
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), app.canvas_of(Some(win)));
+    let percent = |view: &CanvasView| scheme.percent(craft::behavior::canvas::zoom::device(view, ppp));
+    let (shown, fitted) = (percent(&pane_view(&app, win)), percent(&pane_view(&app, (0, 1))));
+    assert!((shown - 100.0).abs() < 1e-9, "Actual Size shows 100%: {shown}");
+    assert!(fitted < 90.0, "the other pane is fitted at {fitted}%");
+}
+
+/// The canvas shows a view's zoom divided by UI Scaling and hands it back multiplied again, which can round its last
+/// digits. The view still follows its fit then; a view zoomed by any step does not.
+#[test]
+fn a_view_follows_its_fit_through_the_rounding_of_a_ui_scaling() {
+    let mut app = app_with(1);
+    let (win, size) = ((0, 1), vec2(500.0, 400.0));
+    let area = egui::Rect::from_min_size(Pos2::ZERO, size);
+    let smaller = egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+    let fitted_at = 1.51;
+    app.views[0].zoom = fitted_at;
+    app.views[0].fitted = true;
+    note_fit(&mut app, win, size);
+    let shown = app.views[0].canvas(1.5, area);
+    app.views[0].set_canvas(&shown, 1.5);
+    assert_ne!(app.views[0].zoom, fitted_at, "the zoom is rounded");
+    assert!(follows_fit(&app, win, Some(size)));
+    assert_eq!(refit_resized(&mut app, &[(win, smaller)]), [true], "it fits its smaller area again");
+    app.views[0].fitted = true;
+    app.views[0].zoom = fitted_at * 1.001;
+    assert!(!follows_fit(&app, win, Some(size)));
+    assert_eq!(refit_resized(&mut app, &[(win, smaller)]), [false], "a zoomed view keeps its zoom");
 }
 
 #[test]

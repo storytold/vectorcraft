@@ -695,6 +695,37 @@ fn scissors_with_alt_adds_an_anchor() {
     assert_eq!(t.cursor(&cx, Point::new(400.0, 400.0), Mods::default()), Cursor::ScissorsNotAllowed);
 }
 
+/// With Shift+Alt held the Scissors tool marks the cut and shows its cursors as a plain hover does, and a click cuts
+/// there with the width profile cut too. Away from every path it does nothing.
+#[test]
+fn scissors_with_shift_alt_cuts_the_width_profile_too() {
+    let (d, id) = doc_with_rect();
+    let (selected, paint) = (Selection::default(), paint());
+    let cx = cx(&d, &selected, &paint);
+    let shift_alt = Mods { shift: true, alt: true, ..Mods::default() };
+    let hover = |mods| {
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Move, 204.0, 140.0).with_mods(mods));
+        tool
+    };
+    let (plain, mut tool) = (hover(Mods::default()), hover(shift_alt));
+    assert_eq!(review_8655_markers(&tool, &cx).len(), 1, "the cut is marked");
+    assert_eq!(tool.overlays(&cx), plain.overlays(&cx));
+    let at = Point::new(204.0, 140.0);
+    assert_eq!(tool.cursor(&cx, at, shift_alt), Cursor::Scissors);
+
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(shift_alt));
+    assert!(scissors_cut_at(&d, id, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
+    let cuts_profile = |actions: &[Action]| matches!(actions, [Action::Exec(_, args)] if args["cutWidthProfile"] == true);
+    assert!(cuts_profile(&actions), "{actions:?}");
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(!cuts_profile(&actions), "a plain click leaves the profile alone: {actions:?}");
+
+    let away = Point::new(400.0, 400.0);
+    assert_eq!(tool.cursor(&cx, away, shift_alt), Cursor::ScissorsNotAllowed);
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, away.x, away.y).with_mods(shift_alt)), vec![]);
+}
+
 /// The Add Anchor Point, Delete Anchor Point, Anchor Point and Scissors tools pick anchors and
 /// segments only on the art a click can pick: not on a Shaper Group's original shapes unless
 /// they are isolated (Construction mode), and in isolation mode only on the isolated object.
@@ -1149,7 +1180,8 @@ fn anchor_point_shift_drag_honors_measurement_labels() {
 }
 
 /// Disabled Drawing pixel snapping must behave like the same effective art-snap mode.
-/// Drawing enabled is the ordinary pixel-priority control at this integer cut point.
+/// Drawing enabled is the ordinary pixel-priority control at this integer cut point, where a label
+/// says what the cut lies on.
 #[test]
 fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
     let (mut d, rect) = doc_with_rect();
@@ -1186,8 +1218,17 @@ fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
         assert!(!actions.is_empty(), "drawing={drawing}: expected a valid isolated cut");
         assert!(scissors_cut_at(&d, rect, &actions).distance(at) < 1e-6, "drawing={drawing}: {actions:?}");
         assert_eq!(cursor, Cursor::Scissors, "drawing={drawing}");
-        assert!(labels.is_empty(), "rejected outside snap must not guide the raw cut: {labels:?}");
-        assert!(scissors_labels(&tool, &c).is_empty(), "the press also discards its rejected guide");
+        let pressed = scissors_labels(&tool, &c);
+        if drawing {
+            assert!(!labels.is_empty(), "the cut on a whole pixel says what it lies on");
+            assert!(!pressed.is_empty(), "the press still says what the cut lies on");
+            for (text, p) in labels.iter().chain(&pressed) {
+                assert_eq!(*p, at, "{text}");
+            }
+        } else {
+            assert!(labels.is_empty(), "rejected outside snap must not guide the raw cut: {labels:?}");
+            assert!(pressed.is_empty(), "the press also discards its rejected guide");
+        }
     }
 }
 
@@ -1497,6 +1538,233 @@ fn scissors_nearest_marks(tool: &AnchorTool, context: &ToolContext) -> Vec<Point
             _ => None,
         })
         .collect()
+}
+
+/// [`doc_with_masked_square`] with the line from `from` to `to` as the art that the mask,
+/// (400, 400)–(500, 500), clips: the document, the clipping path and the line.
+fn masked_line(from: Point, to: Point) -> (vectorcraft_doc::Document, NodeId, NodeId) {
+    let (mut d, _, clip, art) = doc_with_masked_square();
+    let line = craft_geom::PathData::single(SubPath::polyline(&[from, to], false));
+    *d.node_mut(art).unwrap() = vectorcraft_doc::Node::path(art, line, vectorcraft_doc::Appearance::default_art());
+    (d, clip, art)
+}
+
+/// What a press of tool `id` at `p` does.
+fn press(id: &str, c: &ToolContext, p: Point) -> Vec<Action> {
+    AnchorTool::new(id).pointer(c, &PointerEvent::new(PointerKind::Down, p.x, p.y))
+}
+
+/// The Add, Delete and Anchor Point tools and Scissors take neither a corner nor an edge of the art
+/// that a clipping mask hides, also while the clip group is selected; the Anchor Point tool's cursor
+/// offers no edge there. The clipping path's own corner is taken.
+#[test]
+fn a_press_on_art_a_mask_hides_edits_nothing() {
+    let (d, g, clip, _) = doc_with_masked_square();
+    let p = paint();
+    let mut group = Selection::default();
+    group.add(g);
+    for s in [Selection::default(), group] {
+        let c = cx(&d, &s, &p);
+        let unsnapped = ToolContext { smart_guides: false, snap_to_point: false, ..c };
+        for at in [Point::new(350.0, 350.0), Point::new(350.0, 450.0)] {
+            for id in ["addAnchor", "deleteAnchor", "scissors"] {
+                assert_eq!(press(id, &c, at), vec![], "{id} at {at:?} with {:?} selected", s.objects);
+            }
+            assert_eq!(press("scissors", &unsnapped, at), vec![], "at {at:?}");
+            assert!(matches!(AnchorTool::press_target(&c, at), State::Idle), "at {at:?} with {:?} selected", s.objects);
+            assert_eq!(press_cursor(&c, at), Cursor::AnchorPoint, "at {at:?}");
+            assert_eq!(super::super::hit_segment(&c, at, c.pick_tol()), None, "at {at:?}");
+        }
+        assert_eq!(press("deleteAnchor", &c, Point::new(400.0, 400.0)), vec![remove_anchor((clip, 0, 0))]);
+    }
+}
+
+/// The art a mask hides is edited where it shows whole: in isolation mode, in Outline view and once
+/// it is itself selected.
+#[test]
+fn hidden_art_is_edited_where_it_shows_whole() {
+    let (d, g, _, art) = doc_with_masked_square();
+    let (none, p) = (Selection::default(), paint());
+    let mut picked = Selection::default();
+    picked.add(art);
+    let base = cx(&d, &none, &p);
+    let isolated = ToolContext { isolation: Some(g), ..base };
+    let outline = ToolContext { outline: true, ..base };
+    let selected = ToolContext { selection: &picked, ..base };
+    for (c, name) in [(isolated, "isolated"), (outline, "outline"), (selected, "selected")] {
+        let (corner, edge) = (Point::new(350.0, 350.0), Point::new(350.0, 450.0));
+        assert_eq!(press("deleteAnchor", &c, corner), vec![remove_anchor((art, 0, 0))], "{name}");
+        assert_eq!(hit_owner_segment(&c, edge, c.pick_tol()).map(|(id, ..)| id), Some(art), "{name}");
+        assert!(matches!(AnchorTool::press_target(&c, corner), State::Convert { id, .. } if id == art), "{name}");
+        assert!(matches!(AnchorTool::press_target(&c, edge), State::Reshape { id, .. } if id == art), "{name}");
+        assert_eq!(scissors_cut_at(&d, art, &press("scissors", &c, corner)), corner, "{name}");
+    }
+}
+
+/// A press just outside a mask, within reach of a segment that runs out of it, adds an anchor or cuts
+/// where the segment meets the mask's edge.
+#[test]
+fn a_press_beside_a_mask_takes_the_shown_part_of_a_segment() {
+    let (d, _, art) = masked_line(Point::new(420.0, 450.0), Point::new(560.0, 450.0));
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let (at, edge) = (Point::new(502.0, 450.0), Point::new(500.0, 450.0));
+    let (id, si, seg, t) = hit_owner_segment(&c, at, c.pick_tol()).unwrap();
+    assert_eq!((id, si, seg), (art, 0, 0));
+    let added = drawn::subpath(&d, art, 0).unwrap().segment(0).eval(t);
+    assert!(added.distance(edge) < 1e-3, "{added:?}");
+    let cut = scissors_cut_at(&d, art, &press("scissors", &c, at));
+    assert!(cut.distance(edge) < 1e-3, "{cut:?}");
+    // On the hidden part of the segment, with the shown part out of reach.
+    let beyond = Point::new(504.0, 450.0);
+    assert_eq!(press("addAnchor", &c, beyond), vec![]);
+    assert!(press("scissors", &c, beyond).is_empty());
+}
+
+/// A segment that shows is taken past a nearer one of the same path that the mask hides.
+#[test]
+fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
+    let (mut d, _, art) = masked_line(Point::ZERO, Point::ZERO);
+    // The first segment runs out of the mask at (500, 451); the last one lies outside it at x = 502.
+    let points = [(450.0, 451.0), (560.0, 451.0), (560.0, 430.0), (502.0, 430.0), (502.0, 470.0)].map(|(x, y)| Point::new(x, y));
+    *d.node_mut(art).unwrap().path_data_mut().unwrap() = craft_geom::PathData::single(SubPath::polyline(&points, false));
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let at = Point::new(502.0, 450.0);
+    assert_eq!(hit_owner_segment(&c, at, c.pick_tol()).map(|(id, si, seg, _)| (id, si, seg)), Some((art, 0, 0)));
+    let cut = scissors_cut_at(&d, art, &press("scissors", &c, at));
+    assert!(cut.distance(Point::new(500.0, 451.0)) < 1e-3, "{cut:?}");
+}
+
+/// An open end that a mask hides does not keep Scissors from the part of its path that shows, neither
+/// under the pointer nor where the press snapped to another path's end at the same place.
+#[test]
+fn a_hidden_open_end_does_not_refuse_a_scissors_cut() {
+    let (hidden_end, edge) = (Point::new(502.0, 450.0), Point::new(500.0, 450.0));
+    let (mut d, _, art) = masked_line(Point::new(420.0, 450.0), hidden_end);
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let cut = scissors_cut_at(&d, art, &press("scissors", &c, hidden_end));
+    assert!(cut.distance(edge) < 1e-3, "{cut:?}");
+
+    let (layer, other) = (d.layers[0].id, d.alloc_id());
+    let line = craft_geom::shapes::line(hidden_end, Point::new(502.0, 480.0));
+    d.insert(Some(layer), 2, vectorcraft_doc::Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let c = ToolContext { smart_guides: false, snap_to_point: true, ..cx(&d, &s, &p) };
+    let (at, cut, fallback) = AnchorTool::scissors_target(&c, Point::new(501.5, 450.0), hidden_end);
+    assert!(fallback, "the snap to the other path's end gives way");
+    assert_eq!(cut.map(|cut| cut.subpath()), Some((art, 0)));
+    assert!(at.distance(edge) < 1e-3, "{at:?}");
+}
+
+/// The nearest-point highlight stays on the part of a segment that shows, and looks again when
+/// Outline view shows the rest of it. The clipping path is locked, so its edge is no nearer cut.
+#[test]
+fn scissors_highlight_skips_what_a_mask_hides() {
+    let (mut d, clip, _) = masked_line(Point::new(420.0, 450.0), Point::new(560.0, 450.0));
+    d.node_mut(clip).unwrap().locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut tool = AnchorTool::new("scissors");
+    let mut mark = |c: &ToolContext| {
+        tool.pointer(c, &PointerEvent::new(PointerKind::Move, 540.0, 470.0));
+        let marks = scissors_nearest_marks(&tool, c);
+        let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+        mark
+    };
+    let shown = mark(&c);
+    assert!(shown.distance(Point::new(500.0, 450.0)) < 1e-3, "{shown:?}");
+    let whole = mark(&ToolContext { outline: true, ..c });
+    assert!(whole.distance(Point::new(540.0, 450.0)) < 1e-3, "{whole:?}");
+}
+
+/// The highlight goes to the mask's edge where the open end beside it takes every nearer click: 4.8 pt
+/// of the line show, and the end takes the clicks within 4.5 pt.
+#[test]
+fn scissors_highlight_reaches_the_mask_edge_beside_an_open_end() {
+    let (mut d, clip, _) = masked_line(Point::new(495.2, 450.0), Point::new(560.0, 450.0));
+    d.node_mut(clip).unwrap().locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 480.0, 470.0));
+    let marks = scissors_nearest_marks(&tool, &c);
+    let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+    assert!(mark.distance(Point::new(500.0, 450.0)) < 1e-3, "{mark:?}");
+}
+
+/// Where a mask hides a short stretch beside an open end, the end still takes the clicks on the start
+/// of the next part that shows. The highlight goes just past the end's reach, whichever way the line
+/// runs, and no farther along that part.
+#[test]
+fn scissors_highlight_past_a_hidden_stretch_starts_at_the_open_ends_reach() {
+    use craft_geom::{PathData, Rect, shapes};
+    let (end, other) = (Point::new(450.0, 450.0), Point::new(560.0, 450.0));
+    for (from, to) in [(end, other), (other, end)] {
+        let (mut d, clip, _) = masked_line(from, to);
+        // The mask hides the line from 2 pt to 3 pt past its end.
+        let mut mask: PathData = shapes::rectangle(Rect::new(400.0, 400.0, 452.0, 500.0));
+        mask.subpaths.extend(shapes::rectangle(Rect::new(453.0, 400.0, 500.0, 500.0)).subpaths);
+        let node = d.node_mut(clip).unwrap();
+        *node.path_data_mut().unwrap() = mask;
+        node.locked = true;
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 440.0, 470.0));
+        let marks = scissors_nearest_marks(&tool, &c);
+        let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+        let past = mark.distance(end) - c.point_tol();
+        assert!(past > 0.0 && past < c.tol(1.0), "{past} past the reach of the end, from {from:?}");
+    }
+}
+
+/// The highlight is searched again when stroke trimming changes what a mask made from a stroke shows,
+/// with the pointer, the view and the document as they were.
+#[test]
+fn scissors_highlight_follows_a_mask_that_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (d, a, b) = doc_with_stroke_lobe_clip();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let on_edge = a.midpoint(b);
+    let along = (b - a).normalize();
+    let raw = on_edge + craft_geom::Vec2::new(along.y, -along.x) * 5.0;
+    let mut tool = AnchorTool::new("scissors");
+    let mut marks_edge = |trim: bool| {
+        with_trim_inner_lobes(trim, || {
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+            scissors_nearest_marks(&tool, &c).iter().any(|mark| mark.distance(on_edge) < 1e-3)
+        })
+    };
+    assert!(marks_edge(false), "the edge shows");
+    assert!(!marks_edge(true), "trimming hides the edge");
+}
+
+/// A direction handle's end keeps its press over an anchor that the mask of a selected clip group
+/// hides, and leaves it to the clipping path's own corner.
+#[test]
+fn a_handle_end_beside_a_hidden_anchor_keeps_its_press() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, g, clip, _) = doc_with_masked_square();
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let p = paint();
+    for (corner, takes) in [(350.0, true), (400.0, false)] {
+        let mut path = SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(320.0, 300.0)], false);
+        path.anchors[0].h_out = Point::new(corner + 2.0, corner);
+        let _ = d.remove(id);
+        d.insert(Some(layer), 2, Node::path(id, craft_geom::PathData::single(path), Appearance::default_art())).unwrap();
+        let mut s = Selection::default();
+        s.set([id, g]);
+        let c = cx(&d, &s, &p);
+        let target = AnchorTool::press_target(&c, Point::new(corner + 1.0, corner));
+        if takes {
+            assert!(matches!(target, State::Handle { id: taken, ai: 0, out: true, .. } if taken == id));
+        } else {
+            assert!(matches!(target, State::Convert { id: taken, ai: 0, .. } if taken == clip));
+        }
+    }
 }
 
 /// With Highlight Nearest Scissors Cut Point on, hovering off a path highlights the nearest
@@ -1855,6 +2123,24 @@ fn scissors_pref_on_nearest_search_counts_validations() {
         assert_eq!(scissors_nearest_marks(&tool, &on), marks);
         assert_eq!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()), 0, "grid={grid}: a redraw searches again");
     }
+}
+
+/// With Smart Guides and Snap to Pixel on, the search for the nearest cut gathers no guides for its
+/// candidates: only the hover itself gathers the art, once.
+#[test]
+fn scissors_nearest_search_on_whole_pixels_gathers_no_guides() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let on = ToolContext { highlight_nearest_scissors_cut: true, snap_to_pixel: true, ..cx(&d, &s, &p) };
+    super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+    crate::guides::DRAWING_GATHERS.with(|gathers| gathers.set(0));
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 250.0, 150.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].distance(Point::new(200.0, 150.0)) < 1e-6, "{marks:?}");
+    assert!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()) > 0, "the search validated a candidate");
+    assert_eq!(crate::guides::DRAWING_GATHERS.with(|gathers| gathers.get()), 1);
 }
 
 /// On a segment shorter than twice an end's hit region, the highlighted point is the

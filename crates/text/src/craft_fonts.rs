@@ -42,6 +42,12 @@ pub static INTERFACE_FACES: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
 #[cfg(target_arch = "wasm32")]
 pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
 
+/// A small face with the characters of 简体中文 and 한국어 that BIZ UDPGothic Regular lacks, cut from
+/// Noto Sans CJK SC by `build.rs`. The web build's interface font stack adds it after
+/// `SERVED_FONTS`, so that listing the languages does not fetch the whole Chinese or Korean face.
+/// Empty unless built with a `CRAFT_FONTS_DIR` that has the Chinese face.
+pub static LANGUAGE_NAME_FACES: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/language_name_faces.rs"));
+
 /// A craft-fonts face the web (wasm32) build fetches from beside the wasm instead of embedding,
 /// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). Fetched into
 /// the document font database by `apps/vectorcraft-web/src/fonts.rs`; copied into the site by
@@ -187,6 +193,75 @@ mod tests {
         assert!(has_tab_title_face_in(&[latin, tab]), "the tab-role face");
     }
 
+    /// The commands of an outline, each with its points.
+    #[derive(Debug, Default, PartialEq)]
+    struct Commands(Vec<(&'static str, Vec<f32>)>);
+
+    impl skrifa::outline::OutlinePen for Commands {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push(("move", vec![x, y]));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push(("line", vec![x, y]));
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            self.0.push(("quad", vec![cx0, cy0, x, y]));
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            self.0.push(("curve", vec![cx0, cy0, cx1, cy1, x, y]));
+        }
+        fn close(&mut self) {
+            self.0.push(("close", vec![]));
+        }
+    }
+
+    /// A font cut to a few characters keeps their outlines and widths and its license record, and
+    /// maps nothing else. A character the font lacks, or a file that is no font, is an error.
+    #[test]
+    fn a_cut_face_draws_its_characters_alone() {
+        use skrifa::MetadataProvider;
+        use skrifa::instance::{LocationRef, Size};
+        use skrifa::string::StringId;
+        let font = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let cut = crate::language_names_build::cut(font, 0, "gAA").unwrap();
+        assert!(cut.len() * 20 < font.len(), "{} of {} bytes", cut.len(), font.len());
+        assert!(crate::language_names_build::cut(font, 0, "A简").is_err());
+        assert!(crate::language_names_build::cut(b"not a font", 0, "A").is_err());
+        let (whole, cut) = (skrifa::FontRef::new(font).unwrap(), skrifa::FontRef::new(&cut).unwrap());
+        assert_eq!(cut.charmap().mappings().map(|(c, _)| c).collect::<Vec<_>>(), [u32::from('A'), u32::from('g')]);
+        for c in ['A', 'g'] {
+            let measure = |font: &skrifa::FontRef<'_>| {
+                let glyph = font.charmap().map(c).unwrap();
+                let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+                let mut outline = Commands::default();
+                font.outline_glyphs().get(glyph).unwrap().draw((Size::unscaled(), LocationRef::default()), &mut outline).unwrap();
+                assert!(outline.0.len() > 4, "{c} has an outline");
+                (metrics.advance_width(glyph), metrics.bounds(glyph), outline)
+            };
+            assert_eq!(measure(&cut), measure(&whole), "{c}");
+        }
+        let license = |font: &skrifa::FontRef<'_>| font.localized_strings(StringId::LICENSE_DESCRIPTION).english_or_first().map(|s| s.to_string());
+        assert!(license(&whole).is_some_and(|text| text.contains("Open Font License")));
+        assert_eq!(license(&cut), license(&whole));
+    }
+
+    /// The build's face for the language names has its characters and costs the web build little.
+    #[test]
+    fn the_language_name_face_is_small_and_has_its_characters() {
+        use skrifa::MetadataProvider;
+        if !CRAFT_FONTS.iter().any(|f| f.family == crate::language_names_build::SOURCE.0) {
+            eprintln!("skipping: built without craft-fonts, or one without a Simplified Chinese face");
+            return;
+        }
+        let [face] = LANGUAGE_NAME_FACES else { panic!("{} faces", LANGUAGE_NAME_FACES.len()) };
+        assert!(face.bytes.len() < 32 << 10, "{} bytes", face.bytes.len());
+        let charmap = skrifa::FontRef::new(face.bytes).unwrap().charmap();
+        for c in crate::language_names_build::CHARS.chars() {
+            assert!(charmap.map(c).is_some(), "{c}");
+        }
+        assert!(document_fonts().iter().all(|f| f.family != face.family), "documents do not list it");
+    }
+
     #[test]
     fn web_fonts_follow_the_list() {
         if CRAFT_FONTS.is_empty() {
@@ -216,13 +291,14 @@ mod tests {
         let expected: Vec<_> =
             ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
-        // Korean, Devanagari, Gujarati, Lao, Hebrew and Tamil faces are fetched only on demand, never at startup or
-        // in the background queue every session runs.
+        // Korean, Devanagari, Gujarati, Lao, Hebrew, Tamil and Chinese faces are fetched only on demand, never at startup
+        // or in the background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil"]
-            .into_iter()
-            .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
-            .collect();
+        let expected: Vec<_> =
+            ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"]
+                .into_iter()
+                .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
+                .collect();
         assert_eq!(demand, expected);
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
     }

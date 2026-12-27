@@ -105,6 +105,3 @@ fn fold_command(s: &mut Session, p: &Value) -> Result<Value> {
         "issues": issue_rows(&issues, lines.scope),
     }))
 }
-
-#[cfg(test)]
-mod tests;

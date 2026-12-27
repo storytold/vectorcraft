@@ -117,7 +117,7 @@ fn platform_dir(os: &str, legacy: bool, env: &impl Fn(&str) -> Option<OsString>)
 
 /// The portable settings folder of this copy, looked for once per process (it probes the disk, and
 /// the settings path is asked for many times).
-fn portable_dir() -> Option<PathBuf> {
+pub(crate) fn portable_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
         let os = std::env::consts::OS;

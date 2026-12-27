@@ -11,23 +11,14 @@ use crate::state::{CustomToolbar, UiState};
 use crate::tests::panel_harness::Panel;
 use crate::tests::picks::open_dialogs;
 
+include!("../../tests/support/custom_toolbars/items/tests.rs");
+
 const ALIGN_LEFT: &str = r#"object.align {"horizontal":"left"}"#;
 const CMYK: &str = r#"file.documentColorMode {"mode":"cmyk"}"#;
 const RGB: &str = r#"file.documentColorMode {"mode":"rgb"}"#;
 const SETTINGS: &str = r#"edit.preferences {"category":"General"}"#;
 /// The id Object › Group has if it is saved while it is not built.
 const GROUP_BY_PATH: &str = "menu:Object › Group";
-
-/// An app with two rectangles, neither selected, and a blank toolbar called Mine.
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
-    app.run("shape.rectangle", json!({"x": 80, "y": 50, "width": 30, "height": 30})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
-    crate::testing::windowed(app)
-}
 
 /// The commands of the toolbar called Mine, and the dialogs.
 fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -41,7 +32,8 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
+        let looks = crate::custom_toolbars::command_looks(app, ui, id);
+        crate::custom_toolbars::add_menu(app, ui, id, &looks, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }
@@ -56,10 +48,6 @@ fn shown(ids: &[&str], draw: fn(&mut VectorcraftApp, &mut egui::Ui)) -> Panel {
     panel.room(vec2(1200.0, 5000.0));
     panel.frame();
     panel
-}
-
-fn commands(app: &VectorcraftApp) -> Vec<String> {
-    app.ui.custom_toolbars[0].commands.clone()
 }
 
 /// The left edges of the selected objects, smallest first.
@@ -249,6 +237,40 @@ fn a_button_is_pressed_while_its_menu_item_is_checked() {
     assert_eq!(pressed(&panel), [off, on]);
     panel.click("CMYK Color");
     assert_eq!(pressed(&panel), [on, off], "the button ran its item");
+}
+
+/// A click on Snapping Preset opens the presets View › Snapping › Presets lists, with the one in use checked and Custom
+/// dimmed, and a click on one turns its switches on. The button does so with its icon and with a label of its own.
+#[test]
+fn the_snapping_preset_button_lists_the_presets() {
+    const BUTTON: &str = "Snapping Preset";
+    let mut panel = shown(&["view.snappingPreset"], draw);
+    let in_use = |panel: &Panel| panel.app().run("view.snappingPreset", json!({})).unwrap()["preset"].clone();
+    let checked = |panel: &Panel| ["Default", "Grid", "Pixel", "Glyph", "Custom"].map(|name| panel.toggled(name) == Some(Mixed::Same(true)));
+    assert_eq!(in_use(&panel), "default");
+    assert!(!panel.shows("Grid"), "the list is closed");
+
+    panel.click(BUTTON);
+    panel.frame();
+    assert_eq!(checked(&panel), [true, false, false, false, false]);
+    assert!(panel.menu_item_enabled("Grid") && !panel.menu_item_enabled("Custom"));
+    panel.click_menu_item("Grid");
+    assert_eq!(in_use(&panel), "grid");
+    let view = panel.app().ui.view.clone();
+    assert!(view.snap_to_grid && !view.smart_guides);
+    panel.frame();
+    assert!(!panel.shows("Grid"), "a pick closes the list");
+
+    panel.app().run("toolbar.renameCommand", json!({"command": "view.snappingPreset", "toolbar": "Mine", "label": "Snap"})).unwrap();
+    panel.app().run("view.snapToPixel", json!({})).unwrap();
+    assert_eq!(in_use(&panel), "custom", "Grid with Snap to Pixel on is no preset");
+    panel.frame();
+    panel.click("Snap, Snapping Preset");
+    panel.frame();
+    assert_eq!(checked(&panel), [false, false, false, false, true]);
+    panel.click_menu_item("Pixel");
+    assert_eq!(in_use(&panel), "pixel");
+    assert!(open_dialogs(&panel.app()).is_empty());
 }
 
 /// The button of a Window menu panel hides a docked panel and shows it again, as its menu item does.
@@ -526,18 +548,47 @@ fn menu_items_are_saved_with_their_toolbar() {
     assert!(panel.enabled("Group") && panel.enabled("Horizontal Align Left"));
 }
 
-/// A toolbar saved with a Select Slices or Highlight Variable button loads without the button and
-/// its label, and keeps its other buttons in order.
+/// A saved button whose click did nothing does not load as it was: a query's and the one for the
+/// read-only Custom row of the snapping presets go, with their labels, and one for a setting that a
+/// click gives no value loads as the button of the panel, drawer or dialog that has the setting. No
+/// toolbar takes one again; the preset rows that run stay on offer.
 #[test]
-fn a_saved_button_that_cleared_a_choice_is_dropped() {
+fn a_saved_button_that_did_nothing_goes_or_opens_its_settings() {
+    const CUSTOM: &str = r#"view.snappingPreset {"preset":"custom"}"#;
     let mut app = app();
     let mut saved = serde_json::to_value(&app.ui).unwrap();
-    let held = ["object.group", "object.slice.select", "no.such", "variable.highlight", "object.lock"];
-    let labels = json!({"object.slice.select": "Slices", "object.lock": "Keep"});
+    let dropped = ["learn.list", "print.printerOptions", CUSTOM];
+    let moved = [
+        ("window.workspace.setUnits", "window.workspace.options"),
+        ("toolbar.show", "window.editToolbar"),
+        ("ui.layersFilter", "panel:layers"),
+        ("ui.colorPanel", "panel:color"),
+        ("ui.colorWheel", "panel:colorWheel"),
+        ("retype.preview", "panel:retype"),
+    ];
+    let held: Vec<&str> = dropped.into_iter().chain(moved.map(|(old, _)| old)).chain(["object.group"]).collect();
+    let labels = json!({"learn.list": "Lessons", "ui.colorPanel": "Mode"});
     saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": held, "labels": labels}]);
     app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
-    assert_eq!(commands(&app), ["object.group", "no.such", "object.lock"]);
-    assert_eq!(app.ui.custom_toolbars[0].labels, [("object.lock".to_string(), "Keep".to_string())].into());
+    let now: Vec<&str> = moved.into_iter().map(|(_, now)| now).chain(["object.group"]).collect();
+    assert_eq!(commands(&app), now);
+    assert_eq!(app.ui.custom_toolbars[0].labels, [("panel:color".to_string(), "Mode".to_string())].into());
+    for id in dropped.into_iter().chain(moved.map(|(old, _)| old)) {
+        assert!(app.run("toolbar.addCommand", json!({"command": id, "toolbar": "Mine"})).is_err(), "{id}");
+    }
+    assert_eq!(commands(&app), now, "a refused button changes nothing");
+    assert!(can_hold(r#"view.snappingPreset {"preset":"grid"}"#));
+}
+
+/// A click on a Playback Options button opens the dialog.
+#[test]
+fn a_playback_options_button_opens_its_dialog() {
+    let mut panel = shown(&[crate::panels::actions::PLAYBACK_OPTIONS], draw);
+    assert!(open_dialogs(&panel.app()).is_empty());
+    panel.click("Playback Options");
+    panel.frame();
+    let open: Vec<_> = open_dialogs(&panel.app()).into_iter().map(|d| d.key).collect();
+    assert_eq!(open, [Some("actionPlayback".to_string())]);
 }
 
 /// Every item a toolbar can hold has a button with a label, and items that share an id run the same
@@ -555,8 +606,9 @@ fn every_menu_item_has_a_button() {
     assert_eq!(names.len(), all.items.len(), "each place in the menus has a name of its own");
 }
 
-/// The menus' rows for the user's own files, fonts, views and libraries, installed plug-ins' rows
-/// and the language rows are left out, and nothing else is.
+/// The menus' rows for the user's own files, fonts, views and libraries, installed plug-ins' rows,
+/// the language rows and the snapping presets' read-only Custom row are left out, and nothing else
+/// is.
 #[test]
 fn rows_that_list_the_users_own_things_are_left_out() {
     fn walk(nodes: &[Node], out: &mut Vec<CommandRef>) {
@@ -574,6 +626,7 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     }
     let families = [
         "file.openRecent",
+        "file.reopenClosed",
         "type.recentFont",
         "select.recall",
         "view.goto",
@@ -585,7 +638,10 @@ fn rows_that_list_the_users_own_things_are_left_out() {
         crate::scripts_menu::COMMAND,
         crate::dialogs::perspective_presets::SLOT,
     ];
-    let odd: Vec<_> = out.iter().filter(|c| !families.iter().any(|f| c.id.starts_with(f)) && !menus::lists_plugin(&c.id, &c.params)).collect();
+    let custom = CommandRef::with_params("view.snappingPreset", json!({"preset": "custom"}));
+    assert!(out.contains(&custom), "the Custom row is left out");
+    let known = |c: &CommandRef| *c == custom || families.iter().any(|f| c.id.starts_with(f)) || menus::lists_plugin(&c.id, &c.params);
+    let odd: Vec<_> = out.iter().filter(|c| !known(c)).collect();
     assert!(odd.is_empty(), "{odd:?}");
     let items = menu_bar_items();
     assert!(items.items.iter().any(|item| item.command.params == json!({"size": 12})), "Type › Size is held");
