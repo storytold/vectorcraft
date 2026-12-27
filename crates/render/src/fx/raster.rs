@@ -1142,7 +1142,7 @@ pub(super) fn view_margin<'a>(
     // the pixels wider than the next blur's reach too, so the narrowest blurs come first.
     blurs.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (reach, held) in blurs {
-        if wide <= 1.0 || wide <= reach {
+        if wide <= reach {
             break;
         }
         margin -= held;
