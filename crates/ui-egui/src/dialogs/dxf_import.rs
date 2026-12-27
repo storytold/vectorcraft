@@ -1879,7 +1879,7 @@ pub(super) mod tests {
         crate::opening::tests::with_threads(|| {
             std::os::unix::fs::symlink(&plan, &linked).unwrap();
             let mut app = host::app();
-            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.services.open_reader = Some(Box::new(crate::testing::open_file));
             app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
             crate::place::run_for_user(&mut app, &json!({ "path": linked.to_string_lossy() })).unwrap();
             assert_eq!(app.opening.converting.len(), 1);

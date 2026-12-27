@@ -58,6 +58,7 @@ fn lead(link: &Path, target: &Path) {
 fn app() -> VectorcraftApp {
     let mut app = host::app();
     app.services.read = Some(Box::new(|path: &str| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.open_reader = Some(Box::new(crate::testing::open_file));
     app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
     app
 }
@@ -124,29 +125,39 @@ fn a_confined_ok_places_no_page_of_a_pdf_unlocked_outside_the_root() {
     assert!(!placed(&app));
 }
 
-/// When the path leads to another file by the end of the read, the file the bytes came from isn't known:
-/// a request's OK is refused, and a person's OK places them.
+/// The bytes count as those of the file that was opened, also when the path leads to another file only while
+/// that file is opened. Read by the path alone, the file they came from isn't known. A request's OK is refused
+/// for a file opened outside the read root and for an unknown one, and a person's OK places the bytes.
 #[test]
-fn a_confined_ok_is_refused_when_the_path_moved_during_the_read() {
+fn a_confined_ok_goes_by_the_file_that_was_opened() {
     let folders = Folders::new("a.psd", &psd_import::tests::layered());
-    for (by_request, places) in [(true, false), (false, true)] {
-        folders.lead_to("in/a");
-        let mut app = app();
-        let (link, target) = (folders.link(), folders.dir.join("in/b"));
-        app.services.read = Some(Box::new(move |path: &str| {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string());
-            lead(&link, &target);
-            bytes
-        }));
-        crate::place::run_for_user(&mut app, &json!({"path": folders.linked("a.psd"), "link": false})).unwrap();
-        assert!(host::is_open(&app, psd_import::KIND));
-        let ok = |app: &mut VectorcraftApp| host::confirm(app, psd_import::KIND);
-        let r = if by_request { confine(Some(&folders.roots), || ok(&mut app)) } else { ok(&mut app) };
-        assert_eq!(placed(&app), places, "by a request: {by_request}: {r:?}");
-        assert_eq!(host::is_open(&app, psd_import::KIND), !places, "by a request: {by_request}");
-        match r {
-            Ok(()) => assert!(places),
-            Err(e) => assert!(e.contains("did not give the real path"), "{e}"),
+    for (opens, refusal) in [(Some("in/b"), None), (Some("outside"), Some("outside the read root")), (None, Some("did not give the real path"))] {
+        for by_request in [true, false] {
+            let case = format!("opens in {opens:?}, by a request: {by_request}");
+            folders.lead_to("in/a");
+            let mut app = app();
+            let (link, before) = (folders.link(), folders.dir.join("in/a"));
+            app.services.open_reader = opens.map(|folder| -> crate::services::OpenReaderFn {
+                let during = folders.dir.join(folder);
+                Box::new(move |path: &str| {
+                    lead(&link, &during);
+                    let file = std::fs::File::open(path).map_err(|e| e.to_string());
+                    lead(&link, &before);
+                    Ok(crate::OpenedFile::new(file?, path))
+                })
+            });
+            crate::place::run_for_user(&mut app, &json!({"path": folders.linked("a.psd"), "link": false})).unwrap();
+            assert!(host::is_open(&app, psd_import::KIND), "{case}");
+            let ok = |app: &mut VectorcraftApp| host::confirm(app, psd_import::KIND);
+            let r = if by_request { confine(Some(&folders.roots), || ok(&mut app)) } else { ok(&mut app) };
+            let refused = refusal.filter(|_| by_request);
+            assert_eq!(placed(&app), refused.is_none(), "{case}: {r:?}");
+            assert_eq!(host::is_open(&app, psd_import::KIND), refused.is_some(), "{case}");
+            match (r, refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(reason)) => assert!(e.contains(reason), "{case}: {e}"),
+                (r, _) => panic!("{case}: {r:?}"),
+            }
         }
     }
 }

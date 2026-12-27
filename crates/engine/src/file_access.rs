@@ -1,7 +1,7 @@
 //! The folders automation may read and write, as [`vectorcraft_engine_base::file_access`] holds
 //! them, and which of a command's params name a file.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(unix)]
 pub(crate) use vectorcraft_engine_base::file_access::check_write_real;
@@ -22,14 +22,6 @@ pub(crate) use vectorcraft_engine_base::file_access::{check_read_real, check_rea
 
 #[cfg(test)]
 pub(crate) use vectorcraft_engine_base::file_access::{ScriptScope, script_probes, take_lookups};
-
-/// The real path of the file at `path`, its links followed, for [`check_read_opened`] of the bytes
-/// read from it: on Windows it keeps the `\\?\` prefix, as the roots it is compared with do. `None`
-/// when the caller may not read `path` or the system doesn't give a real path.
-pub fn real_path(path: &str) -> Option<PathBuf> {
-    check_read(path).ok()?;
-    std::fs::canonicalize(path).ok()
-}
 
 /// May the caller have what was read from the file whose real path was `real` when it was read? What
 /// is at the path it was read by now doesn't matter. A file whose real path isn't known (`None`) is

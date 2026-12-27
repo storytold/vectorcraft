@@ -10,6 +10,7 @@ use craft::host::Wake;
 use craft::platform::clipboard::ClipboardBackend;
 use craft::suite_account::paths;
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_ui_egui::OpenedFile;
 use vectorcraft_ui_egui::artcraft_account::{ArtCraftHost, SharedStore};
 use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
 
@@ -866,7 +867,7 @@ fn read_file_refuses_what_is_not_a_regular_file() {
     assert!(read_file("/dev/zero").is_err());
 }
 
-fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
+fn open_reader(path: &str) -> Result<OpenedFile, String> {
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{path}: not a file"));
     }
@@ -874,7 +875,7 @@ fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{path}: not a file"));
     }
-    Ok(Box::new(file))
+    Ok(OpenedFile::new(file, path))
 }
 
 /// Read the first `max` bytes of a file (all of it when it is shorter), and nothing past them. Only
@@ -882,7 +883,7 @@ fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
 fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut out = vec![];
-    open_reader(path)?.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    open_reader(path)?.reader.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
