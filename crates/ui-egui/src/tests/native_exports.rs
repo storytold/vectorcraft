@@ -107,9 +107,8 @@ fn a_native_selection_export_is_encoded_before_the_panel_and_written_after_it() 
     picker.answer_saved(&path, None);
     let ctx = app.ui_ctx.clone().expect("a window context");
     poll(&mut app, &ctx);
-    // The file can be written on the background thread.
-    background::wait_all(&mut app);
-    assert_eq!(objects_in(&path), 1, "{}", app.ui.status);
+    assert!(std::path::Path::new(&path).exists(), "nothing was written: {}", app.ui.status);
+    assert_eq!(objects_in(&path), 1);
     assert!(picker.written().is_empty(), "the export used the whole-file writer");
 }
 
