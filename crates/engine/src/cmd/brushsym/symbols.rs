@@ -610,13 +610,11 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.knockout = vectorcraft_doc::Knockout::Off;
         group.knockout_shape = inst.knockout_shape;
         group.extras_mut().mask = mask.clone();
-        crate::cmd::object::mark_replacement(d, &[inst.id], &mut group);
         return Some(group);
     }
     if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
-    crate::cmd::object::mark_replacement(d, &[inst.id], &mut art);
     Some(art)
 }
 
@@ -1784,7 +1782,7 @@ mod tests {
         session.execute("select.set", &json!({"ids": ids})).unwrap();
         let group = NodeId(session.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
         let before = session.doc().unwrap().doc.clone();
-        let clip = before.node(group).unwrap().clipping_path().unwrap().id;
+        let clip = before.node(group).unwrap().children().unwrap()[0].id;
         let err = session.execute("symbol.duplicateLinked", &json!({"ids": [clip.0]})).unwrap_err().to_string();
         assert!(err.contains("a clipping path can't become a linked symbol"), "{err}");
         assert!(Arc::ptr_eq(&before, &session.doc().unwrap().doc), "nothing changed");
@@ -1869,7 +1867,7 @@ mod tests {
             let group = NodeId(session.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
             let before = session.doc().unwrap().doc.clone();
             let undo = session.doc().unwrap().history.undo.len();
-            let clip = before.node(group).unwrap().clipping_path().unwrap().id;
+            let clip = before.node(group).unwrap().children().unwrap()[0].id;
             let err = session.execute(command, &json!({"name": "Mark", "ids": [clip.0]})).unwrap_err().to_string();
             assert!(err.contains("a clipping path can't become a symbol instance"), "{command}: {err}");
             assert!(Arc::ptr_eq(&before, &session.doc().unwrap().doc), "{command}: nothing changed");

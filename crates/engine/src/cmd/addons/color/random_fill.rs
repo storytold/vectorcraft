@@ -89,8 +89,8 @@ fn left_alone(d: &Document, id: NodeId, clips: &mut vectorcraft_doc::ClippingPat
 }
 
 /// Add to `out` `n` when it is a filled path, compound path or live compound shape that is shown and unlocked, or the
-/// ones inside it when it is a group or a layer. Clipping paths (including compound paths),
-/// guides, type, images, symbol instances,
+/// ones inside it when it is a group or a layer. A clipping path (the first object of a clipping
+/// group or clipped layer, a compound path included), a guide, type, images, symbol instances,
 /// blends and envelopes are left as they are.
 fn filled(n: &Node, out: &mut Vec<NodeId>) {
     if !n.visible || n.locked {
@@ -104,11 +104,8 @@ fn filled(n: &Node, out: &mut Vec<NodeId>) {
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            let mask = n.clipping_path_index();
-            for (i, c) in children.iter().enumerate() {
-                if Some(i) != mask {
-                    filled(c, out);
-                }
+            for c in children.iter().skip(usize::from(n.clips())) {
+                filled(c, out);
             }
         }
         NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } if !n.appearance.fill_paint().is_none() => out.push(n.id),
