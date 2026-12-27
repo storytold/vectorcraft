@@ -391,15 +391,15 @@ fn artboard_properties_show_refusals_while_a_run_holds_the_documents() {
     }
 }
 
-/// A refusal the status line shows while a run holds the documents, as a paint control's, is cleared once the run
-/// ends.
+/// The status line shows why a command is refused while a run holds the documents, also when its caller drops the
+/// error, and the refusal is cleared once the run ends.
 #[test]
 fn on_the_web_a_refusal_shown_while_a_run_holds_the_documents_clears_when_it_ends() {
     let (mut app, fake) = web_app();
     hold(&mut app);
     let busy = app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap_err();
     assert_eq!(busy, vectorcraft_engine::EngineError::PluginBusy.to_string());
-    app.status(busy.clone());
+    assert_eq!(app.ui.status, busy, "the refusal shows");
     fake.ready(0);
     plugin_runs::poll(&mut app);
     assert_eq!(app.ui.status, busy, "the run still holds the documents");
@@ -590,6 +590,18 @@ fn on_the_web_a_plugin_command_runs_in_a_worker() {
     assert!(app.plugin_runs.running.is_empty());
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same");
     assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "the triangle it added");
+}
+
+/// On the web, a plug-in command whose run can't start, as one of a plug-in removed meanwhile, shows why in the
+/// status line.
+#[test]
+fn on_the_web_a_plugin_command_that_cannot_start_shows_why() {
+    let (mut app, fake) = web_app();
+    app.status("");
+    let refused = app.run("plugin.test.ui.web.removed.same", json!({})).unwrap_err();
+    assert!(!refused.is_empty());
+    assert_eq!(app.ui.status, refused);
+    assert!(app.plugin_runs.running.is_empty() && fake.started.borrow().is_empty(), "nothing runs");
 }
 
 /// On the web a plug-in command's dialog has no Preview, and OK runs the command in a worker, also

@@ -1025,9 +1025,8 @@ pub(crate) fn apply_click(app: &mut VectorcraftApp, ui: &Ui, mut params: Value) 
     run_or_report(app, proxy_cmd(app, alt), params);
 }
 
-/// Runs command `id` with `params` for a click or drop on a paint control, showing any error it returns in the status
-/// line, including the errors no status line shows otherwise: a UI command's, such as `ui.colorPicker`'s, and the
-/// refusal while a plug-in run holds the documents.
+/// Runs command `id` with `params` for a click or drop, showing any error it returns in the status line, including the
+/// errors that [`VectorcraftApp::run`] only returns: a UI command's own, such as `ui.colorPicker`'s.
 pub(crate) fn run_or_report(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
         app.status(e);

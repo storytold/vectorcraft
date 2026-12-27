@@ -143,6 +143,21 @@ fn a_group_removed_while_its_menu_is_open_disables_actions() {
     assert!(items.iter().all(|(_, on)| !*on), "{items:?}");
 }
 
+/// The options of a swatch or a group deleted while its menu is open do not open, and the status line shows why.
+#[test]
+fn options_of_a_removed_row_show_why_they_do_not_open() {
+    let mut app = app();
+    for (key, item, reason) in [
+        (SwatchKey::Swatch("Removed Ink".into()), "options", "no swatch `Removed Ink`"),
+        (SwatchKey::Group("Removed Inks".into()), "groupOptions", "no colour group `Removed Inks`"),
+    ] {
+        app.status("");
+        menu_command(&mut app, &key, item);
+        assert!(app.ui.status.contains(reason), "{item}: {}", app.ui.status);
+    }
+    assert!(open_dialogs(&app).is_empty(), "nothing opens");
+}
+
 /// Item `item` of swatch `name`'s row menu chosen.
 fn menu(app: &mut VectorcraftApp, name: &str, item: &str) {
     let key = key_of(app, name);

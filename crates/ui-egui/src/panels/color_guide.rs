@@ -646,7 +646,7 @@ fn edit_or_apply(app: &mut VectorcraftApp) {
     if limit_name(app, &app.ui.color_guide_limit).is_some() {
         p["library"] = json!(app.ui.color_guide_limit);
     }
-    app.run("ui.recolorDialog", p).ok();
+    super::run_or_report(app, "ui.recolorDialog", p);
 }
 
 /// The `swatch.new` / `swatch.newGroup` entries of the grid cells at `cells` (row, column), in the
@@ -921,7 +921,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, command: HarmonyCommand) -> Result<(
             save_selected(app, &cells)?;
         }
         Some(HarmonyMenuAction::Options) => {
-            app.run("ui.colorGuideOptions", json!({})).ok();
+            super::run_or_report(app, "ui.colorGuideOptions", json!({}));
         }
         _ => {}
     }

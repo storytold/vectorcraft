@@ -489,10 +489,16 @@ pub fn poll(app: &mut VectorcraftApp) {
             Ended::Thread(done) => finish(app, r, done.map(|d| *d)),
             Ended::Worker(out) => finish_worker(app, r, out),
         }
-        // A refusal shown while a run held the documents, as a paint control reports it, no longer applies.
-        if !holds_documents(app) && app.ui.status == EngineError::PluginBusy.to_string() {
-            app.ui.status.clear();
-        }
+        clear_refusal(app);
+    }
+}
+
+/// Clears the refusal that the status line shows of a command that came while a run held the documents, or while no
+/// worker was free for its run, when neither is the case any more.
+fn clear_refusal(app: &mut VectorcraftApp) {
+    let busy = holds_documents(app) || app.plugin_runs.in_workers() >= MAX_WORKERS;
+    if !busy && app.ui.status == EngineError::PluginBusy.to_string() {
+        app.ui.status.clear();
     }
 }
 
@@ -701,6 +707,7 @@ fn poll_checks(app: &mut VectorcraftApp) {
                 c.worker.request = None;
                 c.module = Value::Null;
                 c.failed = Some(e);
+                clear_refusal(app);
                 None
             }
             checked => checked,
@@ -712,6 +719,7 @@ fn poll_checks(app: &mut VectorcraftApp) {
         let c = app.plugin_runs.checks.remove(i);
         let Check { worker, module, hash, automated, opened, failed: _ } = c;
         drop(worker);
+        clear_refusal(app);
         let r = checked.and_then(|manifest| {
             app.session.hand_in_checked_plugin(&hash, manifest);
             crate::io::install_module_as(app, module, automated)

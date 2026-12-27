@@ -989,7 +989,7 @@ fn activate(app: &mut VectorcraftApp, key: &SwatchKey) {
         SwatchKey::Group(g) => actions::edit_group(app, g),
         // PLAN: the sheet sends a pattern swatch to `object.pattern.edit`; production opens Swatch Options for it.
         SwatchKey::Swatch(n) => {
-            app.run("ui.swatchOptions", json!({"name": n})).ok();
+            super::run_or_report(app, "ui.swatchOptions", json!({"name": n}));
         }
         _ => {}
     }
@@ -1053,7 +1053,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
     }
     match (key, command) {
         (SwatchKey::Swatch(name), "options") => {
-            app.run("ui.swatchOptions", json!({"name": name})).ok();
+            super::run_or_report(app, "ui.swatchOptions", json!({"name": name}));
         }
         (SwatchKey::Swatch(name), "duplicate") => {
             app.run("swatch.duplicate", json!({"name": name})).ok();
@@ -1061,7 +1061,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
         (SwatchKey::Swatch(name), "delete") => actions::delete(app, vec![name.clone()], false),
         (SwatchKey::Group(group), "editGroup") => actions::edit_group(app, group),
         (SwatchKey::Group(group), "groupOptions") => {
-            app.run("ui.colorGroupOptions", json!({"group": group})).ok();
+            super::run_or_report(app, "ui.colorGroupOptions", json!({"group": group}));
         }
         (SwatchKey::Group(group), "addToLibrary") => actions::add_to_library(app, group),
         (SwatchKey::Group(group), "ungroup") => {
@@ -1479,12 +1479,12 @@ fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterO
         Some(DELETE) if !del.is_empty() => actions::delete(app, del, out.mods.alt),
         Some(NEW) => actions::new_swatch(app, &sel, out.mods),
         Some(NEW_GROUP) => {
-            app.run("ui.newColorGroup", json!({"swatches": del})).ok();
+            super::run_or_report(app, "ui.newColorGroup", json!({"swatches": del}));
         }
         Some(EDIT) => match (group, opts) {
             (Some(g), _) => actions::edit_group(app, &g),
             (None, Some(n)) => {
-                app.run("ui.swatchOptions", json!({"name": n})).ok();
+                super::run_or_report(app, "ui.swatchOptions", json!({"name": n}));
             }
             _ => {}
         },
