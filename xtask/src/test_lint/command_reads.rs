@@ -160,8 +160,7 @@ struct Engine {
     imports: Vec<Imports>,
     /// The imports of each file from other crates.
     foreign: Vec<Vec<Span>>,
-    /// The names that each file imports from the crates of [`SPLIT`], with the file that declares each and the
-    /// scope of the import.
+    /// The names that each file imports from the crates of [`SPLIT`], with their paths and scopes.
     split: Vec<HashMap<String, (String, Span)>>,
     /// The names of the constants of each file.
     declared: Vec<HashSet<String>>,
@@ -394,24 +393,27 @@ impl Engine {
         if nearer.is_empty() { all } else { nearer }
     }
 
-    /// The file of a crate of [`SPLIT`] that declares what `path` at `at` in `code` names, when the path tells
-    /// it or an import does: `use vectorcraft_addons::pathtools::trim::pick;` for `pick`, or for `trim::pick`
-    /// the one in `trim.rs`.
+    /// The file of a crate of [`SPLIT`] that declares what `path` at `at` in `code` names, directly
+    /// or through an import.
     fn split_file(&self, path: &str, code: usize, at: usize) -> Option<String> {
         let imported = |name: &str| {
-            let (file, (from, to)) = self.split[code].get(name)?;
-            (*from <= at && at <= *to).then(|| file.clone())
+            let (path, (from, to)) = self.split[code].get(name)?;
+            (*from <= at && at <= *to).then_some(path.as_str())
         };
-        let Some((modules, name)) = path.rsplit_once("::") else { return imported(path) };
+        let Some((modules, name)) = path.rsplit_once("::") else { return imported(path).and_then(declaring_file) };
         if modules.starts_with(char::is_uppercase) {
-            return imported(modules);
+            return imported(modules).and_then(declaring_file);
+        }
+        let (root, rest) = path.split_once("::")?;
+        if let Some(file) = imported(root).and_then(|head| declaring_file(&format!("{head}::{rest}"))) {
+            return Some(file);
         }
         let module = modules.rsplit("::").next();
         let of_module = self.codes.iter().zip(&self.split).filter(|(code, _)| code.used_at.is_none() && Some(module_name(&code.path)) == module);
         let exported = of_module.filter_map(|(_, names)| names.get(name)).filter(|(_, scope)| scope.0 == 0);
-        let mut files: Vec<&String> = exported.map(|(file, _)| file).collect();
+        let mut files: Vec<String> = exported.filter_map(|(path, _)| declaring_file(path)).collect();
         files.dedup();
-        declaring_file(path).or_else(|| files.first().filter(|_| files.len() == 1).map(|file| (*file).clone()))
+        declaring_file(path).or_else(|| files.first().filter(|_| files.len() == 1).cloned())
     }
 
     /// The function that the path `path` at `at` in `code` names. `None` when it can name several, or
@@ -859,14 +861,14 @@ fn import_paths(m: &[u8]) -> Vec<Import> {
     imports(m).into_iter().flat_map(read).collect()
 }
 
-/// The names that the file `m` imports from the files of the crates of [`SPLIT`], each with its file and the
+/// The names that the file `m` imports from the crates of [`SPLIT`], each with its path and the
 /// scope of the import. One that another import gives too, or that some builds do not have, is left out.
 fn split_names(m: &[u8], imports: &Imports) -> HashMap<String, (String, Span)> {
     let always = imports.own.iter().filter(|import| import.always);
     let paths = always.flat_map(|import| leaves(m, import.path, "").into_iter().map(|(path, name)| (path, name, import.scope)));
-    let named = paths.filter_map(|(path, name, scope)| Some((name, (declaring_file(&path)?, scope))));
+    let named = paths.filter(|(path, _, _)| path.split_once("::").is_some_and(|(root, _)| is_split(root)));
     let once = |name: &str| imports.own.iter().chain(&imports.others).filter(|import| gives_name(m, import.path, name)).count() == 1;
-    named.filter(|(name, _)| once(name)).collect()
+    named.filter(|(_, name, _)| once(name)).map(|(path, name, scope)| (name, (path, scope))).collect()
 }
 
 /// The file of a crate of [`SPLIT`] that declares what `path` names, when the path starts at that crate.
@@ -1113,10 +1115,8 @@ mod tests {
             let src = format!("{import}\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn run(p: &Value) {{ {call}(p); }}\n")
                 .replace("ok, set", "ok, |s, p| run(p)");
             let size = format!("use vectorcraft_engine_base::params::given;\n{size}");
-            // A file of the engine with the name of the module.
-            let engine = if import.contains("arrange::size;") { "" } else { other };
             let read = found(&[
-                ("crates/engine/src/cmd/size.rs", engine),
+                ("crates/engine/src/cmd/size.rs", other),
                 ("crates/engine/src/cmd/a.rs", &src),
                 ("crates/addons/src/arrange/size.rs", &size),
                 ("crates/addons/src/arrange/color.rs", other),
