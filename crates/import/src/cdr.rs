@@ -467,6 +467,7 @@ impl shapes::Builder {
 /// bytes and dashes, since every copy builds its own path, dash pattern, text and font family.
 fn copy_cost(objects: &[cd::Object]) -> usize {
     let mut n: usize = 0;
+    let mut text_path_costs = HashMap::new();
     let mut stack: Vec<&cd::Object> = objects.iter().collect();
     while let Some(o) = stack.pop() {
         n = n.saturating_add(1);
@@ -475,7 +476,7 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
             // A bitmap takes one image object; its copies share one stored image.
             cd::Object::Image(_) => {}
-            cd::Object::Text(t) => n = n.saturating_add(text_cost(t)),
+            cd::Object::Text(t) => n = n.saturating_add(text_cost(t, &mut text_path_costs)),
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
                 // and as the clipping path, inside a group of their own.
@@ -501,8 +502,8 @@ fn shape_cost(s: &cd::Shape) -> usize {
 /// What one copy of text `t` takes past the object itself: the path it is set along, each paragraph
 /// with the line break before it, and each run, its text bytes, font name bytes and its outline's
 /// dashes.
-fn text_cost(t: &cd::Text) -> usize {
-    let path = t.on_path.as_ref().map_or(0, |p| text_path_cost(&p.geometry));
+fn text_cost(t: &cd::Text, path_costs: &mut HashMap<*const cd::Geometry, usize>) -> usize {
+    let path = t.on_path.as_ref().map_or(0, |p| text_path_cost(&p.geometry, path_costs));
     t.paragraphs.iter().fold(path, |n, p| {
         p.runs.iter().fold(n.saturating_add(1), |n, r| {
             n.saturating_add(1)
@@ -518,14 +519,14 @@ fn path_cost(s: &cd::Shape) -> usize {
     geometry_cost(&s.geometry)
 }
 
-/// The subpaths and segments of the path that text along `geometry` holds, at most: closing a subpath
-/// can add a segment, and a rectangle or an ellipse becomes one subpath of up to eight segments, a
-/// side and a corner four times.
-fn text_path_cost(geometry: &cd::Geometry) -> usize {
-    match geometry {
-        cd::Geometry::Path(p) => geometry_cost(geometry).saturating_add(p.subpaths.iter().filter(|part| part.closed).count()),
+/// Cache the path cost, including closing segments. Rectangles and ellipses count as one subpath
+/// with up to eight segments.
+fn text_path_cost(geometry: &Arc<cd::Geometry>, costs: &mut HashMap<*const cd::Geometry, usize>) -> usize {
+    // The drawing is borrowed throughout import, so its geometry pointers stay valid.
+    *costs.entry(Arc::as_ptr(geometry)).or_insert_with(|| match geometry.as_ref() {
+        cd::Geometry::Path(p) => p.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len() + usize::from(sp.closed))),
         cd::Geometry::Rect { .. } | cd::Geometry::Ellipse { .. } => 9,
-    }
+    })
 }
 
 /// The subpaths and segments of a path; none for a shape made from its sides.

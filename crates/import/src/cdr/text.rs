@@ -81,18 +81,15 @@ impl Builder {
         let mut strokes_approximated = false;
         let mut runs: Vec<TextRun> = Vec::new();
         let mut paras = Vec::with_capacity(t.paragraphs.len());
+        let last_paragraph = t.paragraphs.len().saturating_sub(1);
         for (i, p) in t.paragraphs.iter().enumerate() {
-            if i > 0 {
-                match runs.last_mut() {
-                    Some(last) => last.text.push('\n'),
-                    None => runs.push(TextRun::new("\n", CharStyle::default())),
-                }
-            }
+            let mut has_chars = false;
             for r in &p.runs {
                 let text = r.text.replace('\n', &LINE_BREAK.to_string());
                 if text.is_empty() {
                     continue;
                 }
+                has_chars = true;
                 let (mut style, repair, approximate) = self.char_style(r, &t.matrix, scale);
                 style.leading = self.leading(&style, p.line_spacing);
                 if let Some(a) = &along {
@@ -108,6 +105,27 @@ impl Builder {
                 match runs.last_mut() {
                     Some(last) if last.style == style => last.text.push_str(&text),
                     _ => runs.push(TextRun::new(text, style)),
+                }
+            }
+            if i < last_paragraph {
+                // Layout measures a blank paragraph at its newline. A final blank uses the
+                // preceding newline, which keeps its own spacing if it already ends a blank.
+                let blank = if !has_chars {
+                    Some(p)
+                } else if i + 1 == last_paragraph && t.paragraphs[last_paragraph].runs.iter().all(|r| r.text.is_empty()) {
+                    Some(&t.paragraphs[last_paragraph])
+                } else {
+                    None
+                };
+                if let Some(blank) = blank {
+                    let mut style = runs.last().map_or_else(CharStyle::default, |last| last.style.clone());
+                    style.leading = self.leading(&style, blank.line_spacing);
+                    match runs.last_mut() {
+                        Some(last) if last.style == style => last.text.push('\n'),
+                        _ => runs.push(TextRun::new("\n", style)),
+                    }
+                } else if let Some(last) = runs.last_mut() {
+                    last.text.push('\n');
                 }
             }
             paras.push(ParaStyle { justify: justify(p.align), ..ParaStyle::default() });
@@ -164,7 +182,8 @@ impl Builder {
             return None;
         }
         let scale = upright_scale(&t.matrix)?;
-        self.text_paths_left = self.text_paths_left.checked_sub(super::text_path_cost(&on.geometry))?;
+        let cost = super::text_path_cost(&on.geometry, &mut self.text_path_costs);
+        self.text_paths_left = self.text_paths_left.checked_sub(cost)?;
         let (path, _) = shapes::outline_of(&on.geometry, to_doc * affine(&on.matrix))?;
         if path.is_empty() || !shapes::in_range(&path) {
             return None;
@@ -695,6 +714,22 @@ mod tests {
                 assert_eq!(got.is_some(), want.is_some(), "{spacing:?}");
                 assert!((got.unwrap_or_default() - want.unwrap_or_default()).abs() < 1e-9, "{spacing:?}: {got:?} for {want:?}");
             }
+        }
+    }
+
+    #[test]
+    fn blank_paragraph_break_keeps_its_own_leading() {
+        let paragraph = |runs, spacing| cd::Paragraph { line_spacing: Some(spacing), ..para(cd::Align::Left, runs) };
+        let paragraphs = vec![paragraph(vec![run("one")], 1.0), paragraph(vec![], 3.0), paragraph(vec![run("two")], 1.0)];
+        let t = text(None, cd::Matrix::IDENTITY, paragraphs);
+        let n = Builder::new().text(&t, PAGE).unwrap();
+        let obj = type_of(&n);
+        assert_eq!(obj.plain_text(), "one\n\ntwo");
+        let [one, blank, two] = obj.runs.as_slice() else { panic!("expected three runs") };
+        assert_eq!((one.text.as_str(), blank.text.as_str(), two.text.as_str()), ("one\n", "\n", "two"));
+        let leading = blank.style.leading.unwrap();
+        for run in [one, two] {
+            assert!((leading - 3.0 * run.style.leading.unwrap()).abs() < 1e-9);
         }
     }
 

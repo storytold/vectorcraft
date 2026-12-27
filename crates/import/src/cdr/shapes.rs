@@ -95,6 +95,8 @@ pub(super) struct Builder {
     /// How many subpaths and segments the paths of text may still take
     /// ([`super::text::MAX_TEXT_PATHS`] at the start).
     pub(super) text_paths_left: usize,
+    /// The subpaths and segments of the paths text shares, each counted once.
+    pub(super) text_path_costs: HashMap<*const Geometry, usize>,
     /// The line heights of the fonts text uses, by family and style, as fractions of the size.
     pub(super) line_heights: HashMap<(String, String), f64>,
     /// A bitmap the drawing crops was kept whole.
@@ -133,6 +135,7 @@ impl Builder {
             text_repaired: false,
             text_straightened: false,
             text_paths_left: super::text::MAX_TEXT_PATHS,
+            text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             bitmaps_uncropped: false,
         }
