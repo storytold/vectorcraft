@@ -2399,7 +2399,7 @@ fn letters_clip_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pai
     if !work.letters.get() || !n.clips() {
         return None;
     }
-    let clip = n.children()?.first().filter(|c| c.visible)?;
+    let clip = n.clipping_path().filter(|c| c.visible)?;
     let mut holds_type = false;
     clip.walk(&mut |c| holds_type |= matches!(c.kind, NodeKind::Text(_)));
     if !holds_type {
