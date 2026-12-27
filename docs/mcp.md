@@ -15346,7 +15346,7 @@ numbered as in `object.mesh.movePoints`: those points move in the same undo step
 object stay, also when the object is selected. A listed object inside one that moves whole goes along with it. A point
 that is not there and an object that is locked or hidden are refused; an object locked or hidden during a drag stays,
 and the drag goes on without it. `object.transformAgain` does not repeat a move with `meshPoints`. `object.nudge`
-refuses them with `objects: false`, and with `copy: true` unless anchors are selected.
+refuses them with `objects: false` or `typeAreas: true`, and with `copy: true` unless anchors are selected.
 `path.insertAnchor` takes
 `with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
 each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of

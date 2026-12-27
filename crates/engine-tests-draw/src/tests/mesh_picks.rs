@@ -716,23 +716,55 @@ fn a_whole_path_moves_with_the_mesh_points_picked_with_it() {
 /// mesh points with the path as before, and leaves no copy.
 #[test]
 fn a_drag_moves_the_mesh_points_again_after_alt_is_let_go() {
-    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
-    let (mesh, path) = (points(&s, m), points(&s, square));
     let alt = Mods { alt: true, ..Mods::default() };
     let plain = Mods::default();
-    for (kind, by, mods) in [
-        (PointerKind::Down, 0.0, plain),
-        (PointerKind::Drag, 10.0, plain),
-        (PointerKind::Drag, 20.0, alt),
-        (PointerKind::Drag, 30.0, plain),
-        (PointerKind::Up, 30.0, plain),
-    ] {
-        s.pointer(&PointerEvent::new(kind, 100.0 + by, 10.0 + by).with_mods(mods), ViewInfo::default()).unwrap();
+    for start in [plain, alt] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        for (kind, by, mods) in [
+            (PointerKind::Down, 0.0, start),
+            (PointerKind::Drag, 10.0, start),
+            (PointerKind::Drag, 20.0, alt),
+            (PointerKind::Drag, 30.0, plain),
+            (PointerKind::Up, 30.0, plain),
+        ] {
+            s.pointer(&PointerEvent::new(kind, 100.0 + by, 10.0 + by).with_mods(mods), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(moved(&mesh, &points(&s, m)).0, [(60.0, 10.0), (60.0, 60.0)], "Alt at press: {}", start.alt);
+        assert_eq!(moved(&path, &points(&s, square)).0.len(), 4);
+        assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
+        assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2, "no copy is left");
     }
-    assert_eq!(moved(&mesh, &points(&s, m)).0, [(60.0, 10.0), (60.0, 60.0)]);
-    assert_eq!(moved(&path, &points(&s, square)).0.len(), 4);
-    assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
-    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2, "no copy is left");
+}
+
+#[test]
+fn alt_click_clears_mesh_picks_and_alt_drag_copies_whole_objects() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let v = ViewInfo::default();
+    for copy in [false, true] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        let undo = s.doc().unwrap().history.undo.len();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 10.0).with_mods(alt), v).unwrap();
+        let (x, y) = if copy { (130.0, 40.0) } else { (100.0, 10.0) };
+        if copy {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y).with_mods(alt), v).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, y).with_mods(alt), v).unwrap();
+        assert!(s.tool_mesh_points().is_none());
+        assert_eq!((points(&s, m), points(&s, square)), (mesh.clone(), path));
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + usize::from(copy));
+        assert_eq!(st.doc.layers[0].children().unwrap().len(), if copy { 4 } else { 2 });
+        assert_eq!(st.selection.objects.len(), 2);
+        if copy {
+            assert!(st.selection.objects.iter().all(|id| *id != m && *id != square));
+            let copied_mesh = *st.selection.objects.iter().find(|id| matches!(&st.doc.node(**id).unwrap().kind, NodeKind::Mesh(_))).unwrap();
+            assert_eq!(moved(&mesh, &points(&s, copied_mesh)).0.len(), mesh.len());
+        } else {
+            assert!(st.selection.contains(m) && st.selection.contains(square));
+        }
+    }
 }
 
 /// With Snap to Grid, a drag by the fill of a whole path picked together with mesh points puts the path's edges on the
@@ -867,6 +899,29 @@ fn an_anchor_drag_ends_when_the_picked_mesh_points_are_renumbered() {
     assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
 }
 
+#[test]
+fn a_nudge_preview_ends_when_its_mesh_points_are_renumbered() {
+    let (mut s, m) = mesh_session();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.nudge", &json!({"dx": 1, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+}
+
+#[test]
+fn committing_a_mesh_point_nudge_preview_keeps_transform_again() {
+    let (mut s, m) = mesh_session();
+    s.execute("object.move", &json!({"dx": 12, "dy": 15})).unwrap();
+    let last = s.doc().unwrap().last_transform.clone().unwrap();
+    let mesh = points(&s, m);
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.nudge", &json!({"dy": 1, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(moved(&mesh, &points(&s, m)).0, [(mesh[1].x, mesh[1].y)]);
+    assert_eq!(s.doc().unwrap().last_transform.as_ref(), Some(&last));
+}
+
 /// `path.moveAnchors` and `object.nudge` refuse `meshPoints` that name no point or a locked mesh, and a copy of
 /// whole objects with them; a move by 0 and an empty list of points record no undo step.
 #[test]
@@ -892,7 +947,11 @@ fn mesh_points_that_cannot_move_are_refused() {
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         p
     };
-    for (extra, why) in [(json!({"copy": true}), "copies whole objects"), (json!({"objects": false}), "`objects` is false")] {
+    for (extra, why) in [
+        (json!({"copy": true}), "copies whole objects"),
+        (json!({"objects": false}), "`objects` is false"),
+        (json!({"typeAreas": true}), "`meshPoints` and `typeAreas: true` cannot be used together"),
+    ] {
         let error = s.execute("object.nudge", &nudge(extra)).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");
     }

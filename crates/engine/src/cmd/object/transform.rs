@@ -1276,6 +1276,9 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     if mesh_points && !objects {
         return Err(bad("object.nudge", "`meshPoints` moves art, and `objects` is false"));
     }
+    if mesh_points && bool_or(p, "typeAreas", false) {
+        return Err(bad("object.nudge", "`meshPoints` and `typeAreas: true` cannot be used together"));
+    }
     if mesh_points && !anchors && bool_or(p, "copy", false) {
         return Err(bad("object.nudge", "`copy` copies whole objects: leave `meshPoints` out"));
     }

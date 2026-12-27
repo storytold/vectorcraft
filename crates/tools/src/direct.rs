@@ -446,6 +446,8 @@ pub struct DirectSelectionTool {
     /// The mesh points that move with the selection in the move in progress, as they were when it began
     /// ([`MeshEdit::moving_with_selection`]): while Alt copies, the selection is the copies.
     moving_points: Vec<Value>,
+    /// An Alt-press keeps mesh picks available until it ends as a click or copy.
+    alt_move_press: bool,
     /// A Group Selection click, or an Alt-click on a path selected whole, adds this enclosing
     /// group on release. A drag keeps the selection; an Alt-drag still copies it.
     click_group: Option<NodeId>,
@@ -584,6 +586,7 @@ impl DirectSelectionTool {
             click_segment: None,
             joined: SharedAnchors::new(),
             moving_points: vec![],
+            alt_move_press: false,
             click_group: None,
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
@@ -2246,6 +2249,7 @@ impl Tool for DirectSelectionTool {
                 self.click = None;
                 self.click_segment = None;
                 self.click_group = None;
+                self.alt_move_press = false;
                 self.frame_click = None;
                 if let Some(c) = CornerDrag::hit(cx, ev, true)
                     && !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))
@@ -2489,11 +2493,14 @@ impl Tool for DirectSelectionTool {
                 State::MoveAnchors { began, .. } | State::MoveObject { began, .. } | State::Segment { began, .. } | State::TypeArea { began, .. },
             ) => {
                 let moves = matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. });
+                let copied = matches!(self.state, State::MoveObject { .. }) && self.move_copies;
+                let alt_click_or_copy = std::mem::take(&mut self.alt_move_press) && (!began || copied);
                 let on_point = self.mesh.end_press_with_selection(began);
                 let out = self.release_move(cx, began);
                 // A click that selects something else lets the picked mesh points go; one that makes an anchor
                 // the key anchor keeps the selection.
-                if moves && !on_point && out.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd.starts_with("select.") && cmd != "select.key")) {
+                let changes_selection = out.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd.starts_with("select.") && cmd != "select.key"));
+                if alt_click_or_copy || (moves && !on_point && changes_selection) {
                     self.mesh.unfocus();
                 }
                 out
@@ -3252,18 +3259,16 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some((vec![], id))
     }
-    /// After a press took `points`, the mesh points picked before it, from the tool (`None` with Shift, which keeps
-    /// them): a press that moves the selection as it is, or bends a selected segment, gives them back, so a drag of the
-    /// selection moves them instead of their whole meshes. `pressed` is the object under the pointer and those
-    /// around it, or `None` on an anchor. The points stay let go with Alt, which takes objects whole, and when they
-    /// are on the pressed object, which then moves whole.
+    /// Restore mesh picks when a press keeps the selection, even if Alt is down.
+    /// Shift keeps the picks throughout. A press on a mesh with picks leaves them cleared.
     fn settle_mesh_points(&mut self, cx: &ToolContext, ev: &PointerEvent, points: Option<LetGo>, pressed: Option<&[NodeId]>, out: &[Action]) {
         if !matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. } | State::Segment { .. }) {
             return;
         }
         let Some(points) = points else { return self.mesh.join_selection() };
-        if out.is_empty() && !ev.mods.alt && !pressed.is_some_and(|ids| points.picks_any(ids)) {
+        if out.is_empty() && !pressed.is_some_and(|ids| points.picks_any(ids)) {
             self.mesh.take_back(cx, points);
+            self.alt_move_press = ev.mods.alt && !self.mesh.selection().is_empty();
         }
     }
     /// Pick a member or its enclosing group. Shift adds an area frame's type path among selected

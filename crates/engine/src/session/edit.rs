@@ -3236,7 +3236,7 @@ fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool
 fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
     let list = match cmd {
         "object.mesh.slidePoint" | "object.mesh.movePoint" | "object.mesh.movePoints" => "items",
-        "path.moveAnchors" => "meshPoints",
+        "path.moveAnchors" | "object.nudge" => "meshPoints",
         _ => return vec![],
     };
     let items = params.get(list).and_then(Value::as_array).into_iter().flatten();
