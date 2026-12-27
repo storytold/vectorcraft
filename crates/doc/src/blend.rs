@@ -56,7 +56,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -6973,6 +6973,26 @@ pub fn pinned_anchor(mut index: usize, splits: &[(usize, f64, bool)]) -> usize {
     index
 }
 
+/// The points of a pinned spine of `count` points that go with the `picked` points of the spine as it
+/// is `displayed`. A segment whose two ends are picked goes as a whole, with the points that `splits`
+/// put on it for key objects. For the closing segment of a spine that pinning opened, that takes in
+/// the copy of the first point at its end.
+pub fn pinned_anchors(picked: &BTreeSet<usize>, splits: &[(usize, f64, bool)], displayed: &SubPath, count: usize) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for &i in picked {
+        let at = pinned_anchor(i, splits);
+        out.insert(at);
+        if i + 1 < displayed.anchors.len() {
+            if picked.contains(&(i + 1)) {
+                out.extend(at..pinned_anchor(i + 1, splits));
+            }
+        } else if displayed.closed && i > 0 && picked.contains(&0) {
+            out.extend(at..count);
+        }
+    }
+    out
+}
+
 /// A pinned spine and the index changes from the displayed outline.
 pub struct EditableSpine {
     pub path: PathData,
@@ -13799,6 +13819,15 @@ mod tests {
         let pinned = BlendSpec { spine: Some(path), key_anchors: vec![0, 1, 2], ..Default::default() };
         let (moved, _) = blend_spine(&[key(0.0), key(100.0), key(300.0)], &pinned).unwrap();
         assert_eq!(moved.subpaths[0].anchors[2].p, Point::new(305.0, 5.0));
+    }
+
+    #[test]
+    fn both_ends_of_the_closing_spine_segment_move_its_pinned_points() {
+        let displayed = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true);
+        // The key is inserted at 3, and opening the spine copies its first point to 4.
+        let splits = [(3, 0.5, true)];
+        assert_eq!(pinned_anchors(&BTreeSet::from([0, 2]), &splits, &displayed, 5), BTreeSet::from([0, 2, 3, 4]));
+        assert_eq!(pinned_anchors(&BTreeSet::from([0]), &splits, &displayed, 5), BTreeSet::from([0]));
     }
 
     #[test]

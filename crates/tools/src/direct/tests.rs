@@ -86,8 +86,8 @@ fn shared_points_picked_together_keep_their_handles() {
     assert_eq!((handles(shared(), 1), handles(direct, 1), handles(shared(), 0)), (2, 0, 0));
 }
 
-/// The Shared Points tool shows pointers of its own wherever Direct Selection has one: over a point,
-/// over an edge, while it moves them and while it copies.
+/// Shared Points shows its own cursors for path points and edges, moves, and copies.
+/// A straight spine segment that a press moves keeps Direct Selection's cursor.
 #[test]
 fn the_shared_points_pointers_follow_what_is_under_them() {
     let (d, arch) = arch_doc();
@@ -117,6 +117,14 @@ fn the_shared_points_pointers_follow_what_is_under_them() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, edge.x, edge.y).with_mods(alt));
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(alt));
     assert_eq!(t.cursor(&c, to, alt), Cursor::SharedPointsCopy);
+
+    let (d, blend) = blend_doc_with_three_spine_points();
+    whole.set([blend]);
+    let c = cx(&d, &whole, &p);
+    let t = DirectSelectionTool::shared_points();
+    let at = Point::new(135.0, 310.0);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(t.cursor(&c, at, Mods { shift: true, ..Mods::default() }), Cursor::SharedPoints);
 }
 
 /// #414: a ruler guide is picked over the art, but an anchor on it is picked first.
@@ -137,6 +145,24 @@ fn direct_and_group_selection_pick_ruler_guides() {
     }
     let mut t = DirectSelectionTool::new(false);
     assert_eq!(down(&mut t, 100.0), vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]);
+}
+
+#[test]
+fn a_ruler_guide_drag_keeps_its_cursor_over_a_straight_spine_segment() {
+    let (mut d, blend) = blend_doc_with_three_spine_points();
+    let guide = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 300.0));
+    let mut s = Selection::default();
+    s.set([blend]);
+    s.guides.push(guide);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let at = Point::new(135.0, 310.0);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, at.y)), vec![]);
+    let drag = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x, at.y));
+    assert_eq!(drag.first(), Some(&Action::Begin("Move Guide".into())));
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::ResizeH);
 }
 
 /// A Cmd/Ctrl+Shift double-click with Direct Selection or Group Selection releases the ruler
@@ -1619,7 +1645,7 @@ fn escape_cancels_a_marquee_and_keeps_the_picked_spine_points() {
 }
 
 /// #1111: the Anchor Point tool bends a selected blend's straight spine; Direct Selection
-/// reshapes a curved spine segment and leaves a straight one alone, as it does a path's.
+/// reshapes a curved spine segment and does not bend a straight one, as with a path's.
 #[test]
 fn spine_segments_bend_with_the_anchor_point_tool_and_direct_selection() {
     let (mut d, g, _) = blend_doc();
@@ -1655,6 +1681,118 @@ fn spine_segments_bend_with_the_anchor_point_tool_and_direct_selection() {
         "{a:?}"
     );
     assert_eq!(t.pointer(&curved, &PointerEvent::new(PointerKind::Up, 160.0, 345.0)), vec![Action::Commit]);
+}
+
+/// Direct Selection moves a straight segment of a selected blend's spine by its two points, in one
+/// undo step, and they stay picked.
+#[test]
+fn a_drag_of_a_straight_spine_segment_moves_its_two_points() {
+    let (d, g) = blend_doc_with_three_spine_points();
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 135.0, 311.0)), vec![]);
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 145.0, 331.0));
+    assert_eq!(
+        a,
+        vec![
+            Action::Begin("Reshape Spine".into()),
+            Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": g.0, "anchor": 0, "x": 120.0, "y": 330.0, "with": [1]})),
+        ]
+    );
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 145.0, 331.0)), vec![Action::Commit]);
+    assert_eq!((t.spine, t.spine_more.clone()), (Some((g, 0)), vec![1]));
+}
+
+/// A drag of a straight spine segment between two picked points moves every picked point; a drag of
+/// one with an end that is not picked moves that segment's points alone.
+#[test]
+fn a_drag_of_a_straight_spine_segment_between_picked_points_moves_them_all() {
+    let (mut d, g) = blend_doc_with_three_spine_points();
+    let sp = craft_geom::SubPath::polyline(&[110.0, 140.0, 170.0, 210.0].map(|x| Point::new(x, 310.0)), false);
+    let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
+    (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![0, 3]);
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    for (at, anchor, x, with) in [(155.0, 1, 140.0, vec![2, 3]), (126.0, 0, 110.0, vec![1])] {
+        let mut t = DirectSelectionTool::new(false);
+        (t.spine, t.spine_more) = (Some((g, 3)), vec![1, 2]);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at, 310.0));
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at, 330.0));
+        assert_eq!(
+            a.last(),
+            Some(&Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": g.0, "anchor": anchor, "x": x, "y": 330.0, "with": with})))
+        );
+    }
+}
+
+/// Shift and Alt keep their object presses. A plain press on blend art moves the blend if every
+/// spine point would move. A partial spine move takes priority over the key.
+#[test]
+fn a_press_on_a_straight_spine_segment_gives_way_to_modifiers_and_a_whole_blend_move() {
+    let (d, g) = blend_doc_with_three_spine_points();
+    let (mut straight, whole, _) = blend_doc();
+    if let Some(NodeKind::Blend { spec, .. }) = straight.node_mut(whole).map(|n| &mut n.kind) {
+        spec.spacing = vectorcraft_doc::live::BlendSpacing::Steps(1);
+    }
+    let p = paint();
+    let mut s = Selection::default();
+    s.set([g]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 115.0, 310.0)), vec![]);
+    assert!(matches!(t.state, State::SpinePoint { id, anchor: 0, .. } if id == g), "the key: {:?}", t.state);
+    for (mods, actions) in [
+        (Mods { shift: true, ..Mods::default() }, vec![Action::Exec("select.toggle".into(), json!({"id": g.0}))]),
+        (Mods { alt: true, ..Mods::default() }, vec![]),
+    ] {
+        let mut t = DirectSelectionTool::new(false);
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 135.0, 310.0).with_mods(mods)), actions, "{mods:?}");
+        assert!(matches!(t.state, State::MoveObject { began: false, .. }), "{mods:?}: {:?}", t.state);
+    }
+    s.set([whole]);
+    let c = ToolContext { painted_live_art_only: true, ..cx(&straight, &s, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 115.0, 310.0)), vec![]);
+    assert!(matches!(t.state, State::MoveObject { .. }), "the key: {:?}", t.state);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    assert!(matches!(t.state, State::MoveObject { .. }), "the step: {:?}", t.state);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 135.0, 310.0));
+    assert!(matches!(t.state, State::SpinePoint { anchor: 0, .. }), "the gap: {:?}", t.state);
+    assert_eq!(t.spine_more, vec![1]);
+}
+
+/// A straight segment of a selected blend's spine takes the press, and the cursor, before a curve
+/// and before the point of an unselected mesh that lie under it.
+#[test]
+fn a_straight_blend_spine_segment_takes_priority_over_the_art_under_it() {
+    let (mut d, g) = blend_doc_with_three_spine_points();
+    let at = Point::new(135.0, 310.0);
+    let (none, p, m) = (Selection::default(), paint(), Mods::default());
+    let mut s = Selection::default();
+    s.set([g]);
+    let mut under_mesh = d.clone();
+    add_mesh_at(&mut under_mesh, at);
+    let c = cx(&under_mesh, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_mesh_hover_yields(&mut t, at, &cx(&under_mesh, &none, &p), &c);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(matches!(t.state, State::SpinePoint { anchor: 0, .. }), "{:?}", t.state);
+
+    let mut sp = craft_geom::SubPath::polyline(&[at + Vec2::new(-50.0, 0.0), at + Vec2::new(50.0, 0.0)], false);
+    sp.anchors[0].h_out = at + Vec2::new(-30.0, -20.0);
+    sp.anchors[1].h_in = at + Vec2::new(30.0, 20.0);
+    let curve = d.alloc_id();
+    d.insert(Some(d.layers[0].id), usize::MAX, Node::path(curve, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let t = DirectSelectionTool::new(false);
+    assert_eq!(t.cursor(&cx(&d, &none, &p), at, m), Cursor::ReshapeSegment, "the curve alone");
+    assert_eq!(t.cursor(&cx(&d, &s, &p), at, m), Cursor::ArrowHollow, "the spine over it");
 }
 
 /// [`selected_spines`] written as a filter of every spine, for comparing results.
