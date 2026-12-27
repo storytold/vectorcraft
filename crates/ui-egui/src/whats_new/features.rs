@@ -22,6 +22,8 @@ pub(super) enum Shows {
     PanelWithSetting { panel: &'static str, setting: &'static str, row: &'static str },
     /// Chooses this tool and marks its button.
     Tool(&'static str),
+    /// Chooses this tool and shows its options in the Control bar.
+    BarTool(&'static str),
     /// Chooses the Artboard tool and shows its options in the Properties panel. Without an artboard the panel has none, so
     /// Preferences opens at this setting.
     ArtboardTool { setting: &'static str },
@@ -328,10 +330,26 @@ const WORKSPACE: &[Feature] = &[
         shows: Shows::Setting("toolIconSize"),
     },
     Feature {
-        id: "0.28.optionsNearby",
-        name: tl_later!("Artboard and Panel Options"),
+        id: "0.28.toolSettings",
+        name: tl_later!("Settings Beside Your Tools"),
         line: tl_later!(
-            "Include Locked and Hidden is in the Artboard tool's options, and panel menus show or hide extra buttons. Both were only in Preferences."
+            "The Control bar has the settings of the Pen, Direct Selection, Curvature and Scissors tools. Others are in the options of their tool."
+        ),
+        pictures: pictures!("tool-settings"),
+        shows: Shows::BarTool("pen"),
+    },
+    Feature {
+        id: "0.28.smartGuidesMenu",
+        name: tl_later!("Smart Guides Menu"),
+        line: tl_later!("Choose which guides, labels and angles appear, from a menu in the status bar, the Control bar and View."),
+        pictures: pictures!("smart-guides-menu"),
+        shows: Shows::MenuRow("view.smartGuides"),
+    },
+    Feature {
+        id: "0.28.optionsNearby",
+        name: tl_later!("Grid, Artboard and Angle Controls"),
+        line: tl_later!(
+            "Properties has Grid Options, Constrain Angle and the Artboard tool's options, the zoom menu has Print Size, and panel menus show hidden buttons."
         ),
         pictures: pictures!("artboard-options"),
         shows: Shows::ArtboardTool { setting: "moveLockedWithArtboard" },

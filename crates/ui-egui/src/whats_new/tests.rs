@@ -55,6 +55,10 @@ fn every_entry_opens_what_it_names() {
             Shows::Command("ui.threeDMaterials") => assert!(panel_docking::visible(&app, panels::three_d::ID), "{entry}: the panel shows"),
             Shows::Command(_) | Shows::ToolOptions(_) => assert!(dialog, "{entry}: its dialog is open"),
             Shows::Tool(id) => assert_eq!(app.session.tool_id(), id, "{entry}: the tool is chosen"),
+            Shows::BarTool(id) => {
+                assert_eq!(app.session.tool_id(), id, "{entry}: the tool is chosen");
+                assert!(app.ui.control_bar, "{entry}: the bar with its options shows");
+            }
             Shows::ArtboardTool { .. } => {
                 assert_eq!(app.session.tool_id(), "artboard", "{entry}: the tool is chosen");
                 assert!(panel_docking::visible(&app, "properties"), "{entry}: the panel with its options shows");
@@ -107,6 +111,18 @@ fn preferences_stays_at_its_setting_when_the_list_closes() {
     assert!(row_in_view(&panel), "the row stays in view");
 }
 
+/// The Control bar is off by default, and its panel menu can leave out the tool options.
+#[test]
+fn show_me_shows_the_tool_options_of_a_hidden_control_bar() {
+    let mut app = app();
+    app.ui.control_bar = false;
+    app.run("window.control.options", json!({"group": "toolOptions", "visible": false})).expect("the group is off");
+    assert!(show_me(&mut app, Shows::BarTool("pen")).is_ok());
+    assert_eq!(app.session.tool_id(), "pen");
+    assert!(app.ui.control_bar);
+    assert!(app.ui.control_bar_hidden_groups.is_empty());
+}
+
 /// The Home screen covers the drawing, where the tool works.
 #[test]
 fn show_me_for_a_tool_leaves_the_home_screen() {
@@ -132,7 +148,7 @@ fn a_dialog_that_opens_beside_the_list_leaves_its_scroll_position() {
     for _ in 0..4 {
         panel.frame();
     }
-    let last = "Show Me: Artboard and Panel Options";
+    let last = "Show Me: Grid, Artboard and Angle Controls";
     assert!(!panel.in_view(last));
     panel.key(egui::Key::End, egui::Modifiers::NONE);
     for _ in 0..60 {
@@ -164,7 +180,7 @@ fn show_me_opens_the_panel_once_the_setting_that_shows_its_buttons_is_on() {
 /// Without the Control bar, only the Properties panel shows the Artboard tool's Include Locked and Hidden.
 #[test]
 fn show_me_opens_the_panel_with_the_artboard_tools_options() {
-    let shows = features().find(|feature| feature.name == "Artboard and Panel Options").expect("the list has the entry").shows;
+    let shows = features().find(|feature| feature.name == "Grid, Artboard and Angle Controls").expect("the list has the entry").shows;
     let mut app = app();
     app.ui.control_bar = false;
     app.run("window.panel.close", json!({"panel": "properties"})).expect("the panel closes");

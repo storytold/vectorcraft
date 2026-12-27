@@ -118,6 +118,11 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
             panels::learn::locate::show_status_reason(app, &located);
             Ok(located)
         }
+        Shows::BarTool(id) => {
+            app.ui.control_bar = true;
+            app.run("window.control.options", json!({"group": "toolOptions", "visible": true}))?;
+            show_me(app, Shows::Tool(id))
+        }
         Shows::ArtboardTool { setting } => {
             if app.session.active().is_none_or(|state| state.doc.artboards.is_empty()) {
                 return show_me(app, Shows::Setting(setting));
