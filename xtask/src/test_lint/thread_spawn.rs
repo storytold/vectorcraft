@@ -12,23 +12,24 @@
 //! Code under a `cfg` that only `test` or a feature for tests turns on, such as
 //! `any(test, feature = "test-access")`, does not ship. Code under `any(test, windows)` does.
 //!
-//! The rule resolves imports separately for Linux, FreeBSD, macOS, Windows and the web. It considers
-//! both imports when a feature or another predicate chooses between them in the same block.
+//! The rule reads the code of each build by itself, without what its `cfg`s leave out: for Linux,
+//! FreeBSD, macOS, Windows and the web, with each feature on and off ([`builds`]).
 //!
 //! The rule skips scopes stored in fields, untyped parameters of named closures, qualified types
 //! such as `<Scope<'_, '_>>::spawn`, paths that start with `crate::`, and re-exports from other files.
 
-use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::flow::{Callable, Source, Span, binding, callables, path_start, plain_let, receiver, unborrowed};
-use super::loops::shipped_where;
+use super::loops::shipped;
+use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
     CI_TARGETS, CfgSpan, File, Hit, PLATFORM_TARGETS, Rule, Target, angle_end, blank, cfg_expr_value, cfg_key_value, cfg_spans_of,
-    cfg_value_in_build, cfgs_at, closure_params_end, contains, enclosing_block, inline_module_name, is_ident, matching, norm, norm_words,
-    shadow_binding, skip_turbofish, skip_ws, statement_end, stringify_args, use_leaves, words,
+    cfg_value_in_build, closure_params_end, contains, enclosing_block, inline_module_name, is_ident, matching, norm, norm_words, pattern_binds,
+    pattern_places, shadow_binding, skip_turbofish, skip_ws, statement_end, stringify_args, use_leaves, words,
 };
 
 const SPAWN: &str = "std::thread::spawn";
@@ -38,18 +39,34 @@ const SCOPE_TYPE: &str = "std::thread::Scope";
 /// How many imports, modules or locals a name is followed through.
 const STEPS: usize = 8;
 
+/// How many features of one file are tried in every combination ([`builds`]).
+const COMBINED: usize = 8;
+
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !contains(&file.m, b"spawn") || !contains(&file.m, b"thread") {
         return vec![];
     }
-    let Some(mut m) = shipped_where(file, module_cfgs, for_tests) else { return vec![] };
+    let Some(mut m) = shipped(file, module_cfgs) else { return vec![] };
     for (open, close) in stringify_args(&m, 0, m.len()) {
         blank(&mut m, open + 1, close);
     }
-    let m = m.as_slice();
     let mut cfgs = cfg_spans_of(&file.m, file.src, true);
     cfgs.extend(module_cfgs.iter().cloned().map(|pred| CfgSpan { pred, at: 0, end: 0, span: (0, m.len()) }));
-    let names = Names { m, imports: imports(m, &cfgs), cfgs, all: OnceCell::new() };
+    // One start can be in several builds.
+    let found: BTreeMap<usize, &str> = builds(&m, &cfgs).flat_map(|code| starts(&code)).collect();
+    found
+        .into_iter()
+        .map(|(at, call)| {
+            let note = format!("`{call}` panics when the system can start no more threads");
+            Hit { column: file.lines.column(at), ..file.hit(at, Rule::ThreadSpawn, "", note) }
+        })
+        .collect()
+}
+
+/// Where the code `m` of one build starts threads, and the function of the standard library that each
+/// one uses.
+fn starts(m: &[u8]) -> Vec<(usize, &'static str)> {
+    let names = Names { m, imports: imports(m), all: OnceCell::new() };
     // An import can rename what another one renamed: `use std::thread::spawn as start; use self::start as launch;`.
     let mut spawns = BTreeSet::from(["spawn"]);
     loop {
@@ -60,20 +77,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         }
         spawns.extend(more);
     }
-    let mut hits = vec![];
+    let mut found = vec![];
     for name in spawns {
         for at in words(m, name.as_bytes(), 0, m.len()) {
-            if let Some(call) = names.starts(name, at) {
-                hits.push(file.hit(at, Rule::ThreadSpawn, "", format!("`{call}` panics when the system can start no more threads")));
-            }
+            found.extend(names.starts(name, at).map(|call| (at, call)));
         }
     }
-    hits
-}
-
-/// Whether the `cfg` predicate `pred` holds only in builds with `test` or a feature for tests.
-fn for_tests(pred: &str) -> bool {
-    cfg_expr_value(pred, &|atom| is_test_atom(atom).then_some(false)) == Some(false)
+    found
 }
 
 /// Whether `atom` of a `cfg` predicate is `test` or a feature for tests, whose name can be any string literal.
@@ -93,34 +103,90 @@ struct Import {
     absolute: bool,
     /// The `use` statement.
     span: Span,
-    /// See [`builds_at`].
-    builds: Vec<bool>,
 }
 
-/// On which systems the code at `at` can build: Linux, FreeBSD, macOS, Windows and the web.
-fn builds_at(cfgs: &[CfgSpan], at: usize) -> Vec<bool> {
+/// A target with its `target_vendor` and its `target_env`.
+struct System {
+    target: Target,
+    vendor: &'static str,
+    env: &'static str,
+}
+
+/// Linux, FreeBSD, macOS, Windows with Windows 7, and the web.
+fn systems() -> Vec<System> {
     const LINUX_AARCH64: Target = Target { os: "linux", family: "unix", arch: "aarch64" };
     const WEB: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
-    let preds = cfgs_at(cfgs, at);
     let targets = CI_TARGETS.iter().chain(PLATFORM_TARGETS.iter().map(|(_, target)| target)).chain([&LINUX_AARCH64, &WEB]);
-    targets.map(|target| !preds.iter().any(|(pred, ..)| cfg_in_build(pred, target) == Some(false))).collect()
+    let of = |target: &Target| {
+        let kinds: &[(&'static str, &'static str)] = match target.os {
+            "linux" => &[("unknown", "gnu"), ("unknown", "musl")],
+            "macos" => &[("apple", "")],
+            "windows" => &[("pc", "msvc"), ("pc", "gnu"), ("win7", "msvc"), ("win7", "gnu")],
+            _ => &[("unknown", "")],
+        };
+        kinds.iter().map(|&(vendor, env)| System { target: *target, vendor, env }).collect::<Vec<_>>()
+    };
+    targets.flat_map(of).collect()
 }
 
-/// The value of `pred` in a build for `target` that ships, which has no feature for tests. The shared
-/// evaluator assumes 64-bit targets, and the web build uses 32-bit pointers.
-fn cfg_in_build(pred: &str, target: &Target) -> Option<bool> {
-    cfg_expr_value(pred, &|atom| {
-        if is_test_atom(atom) {
-            Some(false)
-        } else if target.arch == "wasm32" && atom.starts_with("target_pointer_width=") {
-            Some(cfg_key_value(atom).1 == "32")
-        } else {
-            cfg_value_in_build(atom, target, false)
+/// The code `m` in each build for the [`systems`], with spaces for what the `cfgs` leave out there.
+/// Builds with the same code count once.
+///
+/// Features, and other settings whose values the system does not tell, are on and off in every
+/// combination. A file with more than [`COMBINED`] of them is read once for each system, with all the code
+/// that they can turn on.
+fn builds(m: &[u8], cfgs: &[CfgSpan]) -> impl Iterator<Item = Vec<u8>> {
+    let mut left_out = BTreeSet::new();
+    for system in &systems() {
+        let open: BTreeSet<_> = cfgs.iter().flat_map(|cfg| open_settings(&cfg.pred, system)).collect();
+        let open: Vec<_> = open.into_iter().collect();
+        let combined = if open.len() <= COMBINED { open.len() } else { 0 };
+        for on in 0..1usize << combined {
+            let chosen = |atom: &str| open[..combined].binary_search(&cfg_key_value(atom)).ok().map(|i| (on >> i) & 1 == 1);
+            let is_off = |cfg: &CfgSpan| cfg_expr_value(&cfg.pred, &|atom| atom_in_build(atom, system).or_else(|| chosen(atom))) == Some(false);
+            left_out.insert(cfgs.iter().map(is_off).collect::<Vec<bool>>());
         }
+    }
+    left_out.into_iter().map(move |off| {
+        let mut code = m.to_vec();
+        for (cfg, _) in cfgs.iter().zip(off).filter(|(_, off)| *off) {
+            blank(&mut code, cfg.span.0, cfg.span.1 + 1);
+        }
+        code
     })
 }
 
-fn imports(m: &[u8], cfgs: &[CfgSpan]) -> Vec<Import> {
+/// The settings in a `cfg` predicate whose values the system does not tell: each key and its value.
+fn open_settings<'a>(pred: &'a str, system: &System) -> Vec<(&'a str, String)> {
+    let open = RefCell::new(vec![]);
+    cfg_expr_value(pred, &|atom| {
+        let value = atom_in_build(atom, system);
+        if value.is_none() {
+            open.borrow_mut().push(cfg_key_value(atom));
+        }
+        value
+    });
+    open.into_inner()
+}
+
+/// The value of `atom` of a `cfg` predicate in a build for `system` that ships, which has no feature for
+/// tests; `None` when the system does not tell it. The shared evaluator assumes 64-bit targets, and the
+/// web build uses 32-bit pointers.
+fn atom_in_build(atom: &str, system: &System) -> Option<bool> {
+    if is_test_atom(atom) {
+        return Some(false);
+    }
+    let (key, value) = cfg_key_value(atom);
+    match key {
+        "target_pointer_width" if system.target.arch == "wasm32" => Some(value == "32"),
+        "target_vendor" => Some(value == system.vendor),
+        "target_env" => Some(value == system.env),
+        "target_endian" => Some(value == "little"),
+        _ => cfg_value_in_build(atom, &system.target, false),
+    }
+}
+
+fn imports(m: &[u8]) -> Vec<Import> {
     let mut out = vec![];
     for at in words(m, b"use", 0, m.len()) {
         let (from, end) = (skip_ws(m, at + "use".len()), statement_end(m, at));
@@ -128,7 +194,7 @@ fn imports(m: &[u8], cfgs: &[CfgSpan]) -> Vec<Import> {
         if from >= end || m[from] == b'<' {
             continue;
         }
-        let (block, builds) = (around(m, at), builds_at(cfgs, at));
+        let block = around(m, at);
         for leaf in use_leaves(&norm_words(&m[from..end])) {
             let (source, alias) = leaf.split_once(" as ").map_or((leaf.as_str(), None), |(source, alias)| (source, Some(alias)));
             let (source, absolute) = source.strip_prefix("::").map_or((source, false), |path| (path, true));
@@ -137,7 +203,7 @@ fn imports(m: &[u8], cfgs: &[CfgSpan]) -> Vec<Import> {
             if name == "*" {
                 path.pop();
             }
-            out.push(Import { block, name, path, absolute, span: (at, end), builds: builds.clone() });
+            out.push(Import { block, name, path, absolute, span: (at, end) });
         }
     }
     out
@@ -152,12 +218,11 @@ fn ends_with_word(code: &[u8], word: &str) -> bool {
     code.strip_suffix(word.as_bytes()).is_some_and(|before| !before.last().copied().is_some_and(is_ident))
 }
 
-/// What the names of a file stand for.
+/// What the names of a file stand for in one build.
 struct Names<'a> {
-    /// The code that ships.
+    /// The code of the build.
     m: &'a [u8],
     imports: Vec<Import>,
-    cfgs: Vec<CfgSpan>,
     /// The functions and the named closures, read at the first lookup of a local.
     all: OnceCell<Vec<Callable>>,
 }
@@ -173,52 +238,72 @@ impl Names<'_> {
         let next = skip_turbofish(m, skip_ws(m, at + name.len()));
         let before = m[..at].trim_ascii_end();
         if before.ends_with(b".") && !before.ends_with(b"..") {
-            let scoped = name == "spawn" && m.get(next) == Some(&b'(') && self.is_scope(receiver(m, at), &builds_at(&self.cfgs, at), STEPS);
+            let scoped = name == "spawn" && m.get(next) == Some(&b'(') && self.is_scope(receiver(m, at), STEPS);
             return scoped.then_some("Scope::spawn");
         }
         // A declaration, a macro, a lifetime, a field or a parameter with its type, and a module of that name.
-        let declared = ["fn", "let", "mut", "mod"].iter().any(|word| ends_with_word(before, word));
+        let declared = ["fn", "mod"].iter().any(|word| ends_with_word(before, word));
         let is_macro = m.get(next) == Some(&b'!') && m.get(next + 1) != Some(&b'=');
         if declared || is_macro || before.ends_with(b"'") || m.get(next) == Some(&b':') || self.imports.iter().any(|i| i.span.0 < at && at < i.span.1)
         {
             return None;
         }
         let from = path_start(m, at);
-        let builds = builds_at(&self.cfgs, at);
-        if self.is((from, at + name.len()), SPAWN, &builds) {
-            return Some("std::thread::spawn");
+        if self.is((from, at + name.len()), SPAWN) {
+            return (!self.declares(name, at)).then_some("std::thread::spawn");
         }
         let owner = m[from..at].strip_suffix(b"::").filter(|owner| name == "spawn" && !owner.is_empty())?;
-        self.is((from, from + owner.len()), SCOPE_TYPE, &builds).then_some("Scope::spawn")
+        self.is((from, from + owner.len()), SCOPE_TYPE).then_some("Scope::spawn")
+    }
+
+    /// Whether the `name` at `at` is a new one in the pattern of a `let` or of a function's parameter:
+    /// `let (spawn, count) = …`. [`Names::bound`] finds the names in other patterns.
+    fn declares(&self, name: &str, at: usize) -> bool {
+        let is_place = |(from, to): Span| from <= at && at < to && pattern_places(self.m, name.as_bytes(), from, to).contains(&at);
+        binders(self.m).let_declares(name.as_bytes(), at)
+            || self.all().iter().any(|own| own.span.0 < at && at < own.body.0 && self.parameters(own).into_iter().any(is_place))
     }
 
     /// Whether the path at `span` names the item `target`.
-    fn is(&self, (from, to): Span, target: &str, builds: &[bool]) -> bool {
+    fn is(&self, (from, to): Span, target: &str) -> bool {
         let text = norm(&self.m[from..to]);
-        let here = builds_at(&self.cfgs, from);
-        let mut targets = builds.iter().zip(&here).enumerate().filter_map(|(build, (&call, &path))| (call && path).then_some(build));
         // `::std` always names the crate.
         if let Some(path) = text.strip_prefix("::") {
-            return path == target && targets.next().is_some();
+            return path == target;
         }
         let path: Vec<String> = text.split("::").map(str::to_owned).collect();
-        let local = path.len() == 1 && self.bound(&text, from).is_some();
-        let block = around(self.m, from);
-        !local && targets.any(|build| self.leads(&path, block, target, build, STEPS, false))
+        // A local does not hide a type of the same name.
+        let local = path.len() == 1 && target != SCOPE_TYPE && self.bound(&text, from).is_some();
+        !local && self.leads(&path, around(self.m, from), target, STEPS, false)
     }
 
-    /// What binds the local `name` at `at` ([`binding`]), also in the value of a `static` or a `const`.
+    /// What binds the local `name` at `at` ([`binding`]), also in the value of a `static` or a `const`, and
+    /// in the pattern of a function's parameter.
     fn bound(&self, name: &str, at: usize) -> Option<(usize, Option<Source>)> {
-        binding(self.m, self.all(), name, at).or_else(|| {
+        let local = binding(self.m, self.all(), name, at).or_else(|| {
             let from = shadow_binding(self.m, name, at)?;
             let given = self.m[from..].starts_with(b"let").then(|| plain_let(self.m, from)).flatten();
             Some((from, given.filter(|(own, _)| own == name).map(|(_, value)| Source::Let(value))))
-        })
+        });
+        let around = |own: &&Callable| own.scope.is_none() && own.body.0 <= at && at <= own.body.1;
+        let function = self.all().iter().filter(around).max_by_key(|own| own.body.0);
+        // `binding` reads a parameter that is one name.
+        let pattern = function.filter(|own| local.as_ref().is_none_or(|(from, _)| *from < own.body.0));
+        let binds = |&(from, to): &Span| pattern_binds(self.m, name.as_bytes(), from, to);
+        match pattern.filter(|own| self.parameters(own).iter().any(binds)) {
+            Some(own) => Some((own.body.0, None)),
+            None => local,
+        }
     }
 
-    /// Follow imports and inline modules on the given build target.
+    /// The pattern and the type of each parameter of `own`.
+    fn parameters(&self, own: &Callable) -> Vec<Span> {
+        parameter_list(self.m, own).map_or(vec![], |list| param_spans(self.m, list))
+    }
+
+    /// Follow imports and inline modules.
     /// A path already qualified by a module must find a name in that module.
-    fn leads(&self, path: &[String], mut block: Option<usize>, target: &str, build: usize, steps: usize, qualified: bool) -> bool {
+    fn leads(&self, path: &[String], mut block: Option<usize>, target: &str, steps: usize, qualified: bool) -> bool {
         let (Some((first, rest)), Some(steps)) = (path.split_first(), steps.checked_sub(1)) else { return false };
         if first == "self" || first == "super" {
             let mut module = self.module(block);
@@ -227,12 +312,12 @@ impl Names<'_> {
                 let Some(open) = module else { return false };
                 module = self.module(around(self.m, open));
             }
-            return self.leads(rest, module, target, build, steps, true);
+            return self.leads(rest, module, target, steps, true);
         }
         // What a `*` import has to name for `path` to lead to the target: `std::thread` for `spawn`.
         let module = target.strip_suffix(&format!("::{}", path.join("::")));
         loop {
-            let here = |i: &&Import| i.block == block && i.builds[build];
+            let here = |i: &&Import| i.block == block;
             let mut named = self.imports.iter().filter(here).filter(|i| &i.name == first).peekable();
             if named.peek().is_some() {
                 return named.any(|i| {
@@ -241,15 +326,15 @@ impl Names<'_> {
                     if i.absolute || i.path.first() == Some(first) {
                         full.join("::") == target
                     } else {
-                        self.leads(&full, block, target, build, steps, false)
+                        self.leads(&full, block, target, steps, false)
                     }
                 });
             }
-            if let Some(at) = self.declaration(first, block, build) {
+            if let Some(at) = self.declaration(first, block) {
                 let open = skip_ws(self.m, at + first.len());
                 return self.m.get(open) == Some(&b'{')
                     && inline_module_name(&self.m[..open]).is_some()
-                    && self.leads(rest, Some(open), target, build, steps, true);
+                    && self.leads(rest, Some(open), target, steps, true);
             }
             let mut every = self.imports.iter().filter(here).filter(|i| i.name == "*");
             let gives = |i: &Import| {
@@ -257,10 +342,10 @@ impl Names<'_> {
                     return module == Some(i.path.join("::").as_str());
                 }
                 // `use workers::*;` of a module in this file gives what that module imports.
-                if i.path.first().is_some_and(|first| self.declaration(first, block, build).is_some()) {
-                    return self.leads(&[&i.path, path].concat(), block, target, build, steps, false);
+                if i.path.first().is_some_and(|first| self.declaration(first, block).is_some()) {
+                    return self.leads(&[&i.path, path].concat(), block, target, steps, false);
                 }
-                module.is_some_and(|module| self.leads(&i.path, block, module, build, steps, false))
+                module.is_some_and(|module| self.leads(&i.path, block, module, steps, false))
             };
             if every.clone().any(gives) {
                 return true;
@@ -283,8 +368,8 @@ impl Names<'_> {
         block
     }
 
-    /// The offset of a name declared in this block on this target.
-    fn declaration(&self, name: &str, block: Option<usize>, build: usize) -> Option<usize> {
+    /// The offset of a name declared in this block.
+    fn declaration(&self, name: &str, block: Option<usize>) -> Option<usize> {
         let m = self.m;
         let (from, to) = block.map_or((0, m.len()), |open| (open, matching(m, open).unwrap_or(m.len())));
         words(m, name.as_bytes(), from, to).into_iter().find(|&at| {
@@ -292,30 +377,29 @@ impl Names<'_> {
             ["fn", "mod", "type", "struct", "enum", "trait"].iter().any(|word| ends_with_word(before, word))
                 && around(m, at) == block
                 && type_head(m, at).is_none()
-                && builds_at(&self.cfgs, at)[build]
         })
     }
 
     /// Whether the expression at `span` is a local or a parameter that holds a scope of `std::thread::scope`.
-    fn is_scope(&self, span: Span, builds: &[bool], steps: usize) -> bool {
+    fn is_scope(&self, span: Span, steps: usize) -> bool {
         let m = self.m;
         let (from, to) = unborrowed(m, span);
         let Some(steps) = steps.checked_sub(1).filter(|_| from < to && m[from..to].iter().all(|&c| is_ident(c))) else { return false };
         let name = norm(&m[from..to]);
         match self.bound(&name, from) {
-            Some((_, Some(Source::Let(value)))) => self.is_scope(value, builds, steps),
-            Some((_, Some(Source::Param(own, index)))) => parameter_list(m, &self.all()[own])
-                .and_then(|list| param_spans(m, list).get(index).copied())
-                .and_then(|param| type_start(m, param))
-                .is_some_and(|at| self.is_scope_type(at, builds)),
+            Some((_, Some(Source::Let(value)))) => self.is_scope(value, steps),
+            Some((_, Some(Source::Param(own, index)))) => {
+                let param = self.parameters(&self.all()[own]).get(index).copied();
+                param.and_then(|param| type_start(m, param)).is_some_and(|at| self.is_scope_type(at))
+            }
             // A closure that no `let` binds starts at its `|`.
-            Some((pipe, None)) if m.get(pipe) == Some(&b'|') => self.gives_scope(pipe, &name, builds),
+            Some((pipe, None)) if m.get(pipe) == Some(&b'|') => self.gives_scope(pipe, &name),
             _ => false,
         }
     }
 
     /// Whether the closure whose parameters start at `pipe` gets a scope as its parameter `name`.
-    fn gives_scope(&self, pipe: usize, name: &str, builds: &[bool]) -> bool {
+    fn gives_scope(&self, pipe: usize, name: &str) -> bool {
         let m = self.m;
         let Some(end) = closure_params_end(m, pipe, m.len()) else { return false };
         let params = param_spans(m, (pipe + 1, end));
@@ -326,7 +410,7 @@ impl Names<'_> {
         };
         let Some(index) = params.iter().position(is_named) else { return false };
         if let Some(at) = type_start(m, params[index]) {
-            return self.is_scope_type(at, builds);
+            return self.is_scope_type(at);
         }
         let before = m[..pipe].trim_ascii_end();
         let before = if ends_with_word(before, "move") { before[..before.len() - "move".len()].trim_ascii_end() } else { before };
@@ -339,11 +423,11 @@ impl Names<'_> {
         });
         let callee = generics.flatten().map_or(callee, |at| &callee[..at]);
         let from = path_start(m, callee.len());
-        index == 0 && from < callee.len() && !m[..from].trim_ascii_end().ends_with(b".") && self.is((from, callee.len()), SCOPE, builds)
+        index == 0 && from < callee.len() && !m[..from].trim_ascii_end().ends_with(b".") && self.is((from, callee.len()), SCOPE)
     }
 
     /// Whether the type at `at` is a scope or a reference to one: `&'scope Scope<'scope, '_>`.
-    fn is_scope_type(&self, at: usize, builds: &[bool]) -> bool {
+    fn is_scope_type(&self, at: usize) -> bool {
         let m = self.m;
         let ident = |from: usize| m[from..].iter().take_while(|&&c| is_ident(c)).count();
         let mut from = skip_ws(m, at);
@@ -356,7 +440,7 @@ impl Names<'_> {
             };
         }
         let to = from + m[from.min(m.len())..].iter().take_while(|&&c| is_ident(c) || c == b':').count();
-        from < to && self.is((from, to), SCOPE_TYPE, builds)
+        from < to && self.is((from, to), SCOPE_TYPE)
     }
 }
 
@@ -442,6 +526,26 @@ mod tests {
                 "use std::thread::spawn;\nfn f() {\n    #[cfg(any(feature = \"test-access\", windows))]\n    use pool::spawn;\n    #[cfg(not(windows))]\n    spawn(read);\n}\n",
                 vec![6],
             ),
+            // The import and the local that hide the name are not in every build.
+            ("use std::thread::spawn;\nfn f() {\n    #[cfg(feature = \"optional\")]\n    use pool::spawn;\n    spawn(read);\n}\n", vec![5]),
+            (
+                "use std::thread::spawn;\nfn f() {\n    #[cfg(feature = \"a\")]\n    use a::spawn;\n    #[cfg(feature = \"b\")]\n    use b::spawn;\n    #[cfg(feature = \"c\")]\n    use c::spawn;\n    #[cfg(feature = \"d\")]\n    use d::spawn;\n    #[cfg(feature = \"e\")]\n    use e::spawn;\n    spawn(read);\n}\n",
+                vec![13],
+            ),
+            ("use std::thread::spawn;\nfn f() {\n    #[cfg(windows)]\n    let spawn = pool;\n    spawn(read);\n}\n", vec![5]),
+            // The call needs two of five features on and the others off.
+            (
+                "fn f() {\n    #[cfg(all(feature = \"a\", feature = \"b\", not(feature = \"c\"), not(feature = \"d\"), not(feature = \"e\")))]\n    std::thread::spawn(read);\n}\n",
+                vec![3],
+            ),
+            // The call needs one of nine features on and the others off.
+            (
+                "fn f() {\n    #[cfg(all(not(any(feature = \"a\", feature = \"b\", feature = \"c\", feature = \"d\", feature = \"e\", feature = \"f\", feature = \"h\", feature = \"i\")), feature = \"g\"))]\n    std::thread::spawn(read);\n}\n",
+                vec![3],
+            ),
+            ("#[cfg(target_vendor = \"win7\")]\nfn f() {\n    std::thread::spawn(read);\n}\n", vec![3]),
+            // The value of the `let` still names the import.
+            ("use std::thread::spawn;\nfn f() {\n    let (spawn, count) = (spawn, 1);\n    spawn(read);\n}\n", vec![3]),
             // Outside a function.
             (
                 "static DONE: LazyLock<()> = LazyLock::new(|| {\n    std::thread::scope(|s| {\n        let same = s;\n        same.spawn(read);\n    });\n});\n",
@@ -469,6 +573,13 @@ mod tests {
             (
                 "#[cfg(unix)]\nuse rayon::{Scope, scope};\n#[cfg(windows)]\nuse std::thread::{Scope, scope};\nfn f() {\n    scope(|s| {\n        #[cfg(unix)]\n        s.spawn(|_| read());\n        #[cfg(windows)]\n        s.spawn(read);\n    });\n}\nfn typed(s: &Scope<'_, '_>) {\n    #[cfg(unix)]\n    s.spawn(|_| read());\n    #[cfg(windows)]\n    s.spawn(read);\n}\n",
                 vec![10, 17],
+            ),
+            // A local with the name of the type.
+            ("use std::thread::Scope;\nfn f(s: &Scope<'_, '_>) {\n    let Scope = 1;\n    Scope::spawn(s, read);\n}\n", vec![4]),
+            // The local that hides the scope is in the Windows build only.
+            (
+                "struct Other;\nfn f() {\n    std::thread::scope(|s| {\n        #[cfg(windows)]\n        let s = Other;\n        #[cfg(unix)]\n        s.spawn(read);\n    });\n}\n",
+                vec![7],
             ),
             // Another name for the scope.
             ("fn f() {\n    std::thread::scope(|s| {\n        let same = &s;\n        same\n            .spawn(read);\n    });\n}\n", vec![5]),
@@ -516,6 +627,18 @@ mod tests {
             // A function, a parameter, a local and a module that hide the import.
             "use std::thread::*;\nfn f() {\n    fn spawn(work: fn()) {}\n    spawn(read);\n}\n",
             "use std::thread::spawn;\nfn f(spawn: fn(fn())) {\n    spawn(read);\n}\n",
+            // A pattern that binds the name.
+            "use std::thread::spawn;\nfn f() {\n    let (spawn,) = (|| {},);\n    spawn();\n}\n",
+            "use std::thread::spawn;\nfn f() {\n    let Pool { spawn, .. } = pool();\n    if let Some(spawn) = spawn {\n        spawn(read);\n    }\n}\n",
+            "use std::thread::spawn;\nfn f((spawn, count): (fn(fn()), usize)) {\n    spawn(read);\n}\n",
+            "use std::thread::spawn;\nfn f() {\n    for (spawn, _) in pools() {\n        spawn(read);\n    }\n    match pool() {\n        Some(spawn) => spawn(read),\n        None => {}\n    }\n    each(|(spawn, work)| spawn(work));\n}\n",
+            // Every macOS build has the vendor.
+            "use std::thread::spawn;\nfn f() {\n    #[cfg(target_vendor = \"apple\")]\n    let spawn = pool;\n    #[cfg(target_os = \"macos\")]\n    spawn(read);\n}\n",
+            // A Windows build has one environment.
+            "use std::thread::spawn;\nfn f() {\n    #[cfg(not(target_env = \"msvc\"))]\n    use pool::spawn;\n    #[cfg(target_env = \"gnu\")]\n    spawn(read);\n}\n",
+            // One feature chooses between two other libraries, and the import and the call need the same one.
+            "use std::thread::spawn;\nfn f() {\n    #[cfg(feature = \"optional\")]\n    use pool::spawn;\n    #[cfg(not(feature = \"optional\"))]\n    use rayon::spawn;\n    spawn(read);\n}\n",
+            "use std::thread::spawn;\nfn f() {\n    #[cfg(feature = \"optional\")]\n    use pool::spawn;\n    #[cfg(feature = \"optional\")]\n    spawn(read);\n}\n",
             "use std::thread::scope;\nfn f() {\n    let scope = rayon::scope;\n    scope(|s| s.spawn(|_| read()));\n}\n",
             "use std::thread as workers;\nmod a {\n    mod workers {\n        pub fn spawn(work: fn()) {}\n    }\n    fn f() {\n        workers::spawn(read);\n    }\n}\n",
             // A module does not see the imports of the one around it.

@@ -810,6 +810,9 @@ pub struct Hit {
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
     pub report_only: bool,
+    /// For `thread-spawn`, the byte offset of the hit on `line`, which tells two hits on one line apart;
+    /// 0 for the other rules.
+    pub column: usize,
 }
 
 impl Hit {
@@ -869,8 +872,7 @@ fn route_gate_changed(
 /// module, an allow comment left it out, or an import gave the name of the start to other code. The file
 /// at `base` is read under `base_ctx`. A hit is known by its line, which the diff follows to the base, so
 /// a module that gets another name keeps its hits, and equal code elsewhere in the file does not stand in
-/// for one. A thread start is also known by its note, which names the function, and each one at the base
-/// stands for one now, since a line can start several threads.
+/// for one. A thread start is also known by its [`Hit::column`], since a line can start several threads.
 fn newly_shipped(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let ships = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::ThreadSpawn);
     if !hits.iter().any(ships) {
@@ -878,25 +880,11 @@ fn newly_shipped(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &C
     }
     // With the blank lines at its start, which the lines of the diff count.
     let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
-    let key = |h: &Hit, line: usize| (h.rule, line, if h.rule == Rule::ThreadSpawn { h.note.clone() } else { String::new() });
-    let mut known: HashMap<_, usize> = HashMap::new();
-    for h in lint_file(path, &base_src, base_ctx).iter().filter(|h| ships(h)) {
-        *known.entry(key(h, h.line)).or_default() += 1;
-    }
+    let key = |h: &Hit, line: usize| (h.rule, line, h.column);
+    let known: HashSet<_> = lint_file(path, &base_src, base_ctx).iter().filter(|h| ships(h)).map(|h| key(h, h.line)).collect();
     let diff = line_diff(root, base, &format!(":(literal){path}"))?;
-    let mut is_known = |h: &Hit| {
-        let Some(line) = base_line(&diff, h.line) else { return false };
-        let Some(left) = known.get_mut(&key(h, line)).filter(|left| **left > 0) else { return false };
-        *left -= usize::from(h.rule == Rule::ThreadSpawn);
-        true
-    };
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&key(h, line)));
     Ok(hits.iter().filter(|h| ships(h) && !is_known(h)).cloned().collect())
-}
-
-/// Takes one hit that equals `hit` out of `hits`; `false` when there is none. Two thread starts on one
-/// line can be equal hits, of which one is new.
-fn take_equal(hits: &mut Vec<Hit>, hit: &Hit) -> bool {
-    hits.iter().position(|h| h == hit).map(|at| hits.swap_remove(at)).is_some()
 }
 
 /// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
@@ -1020,10 +1008,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let mut shipped = newly_shipped(root, &base, &path, &untouched, &base_ctx)?;
+        let shipped = newly_shipped(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
             let off = hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit);
-            if touches(&hit, lines) || off || take_equal(&mut shipped, &hit) {
+            if touches(&hit, lines) || off || shipped.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -2665,6 +2653,11 @@ impl Lines {
     fn of(&self, pos: usize) -> usize {
         self.0.partition_point(|&s| s <= pos)
     }
+
+    /// The byte offset of `pos` on its line.
+    fn column(&self, pos: usize) -> usize {
+        pos - self.0[self.of(pos) - 1]
+    }
 }
 
 // ---- Tests and calls ----
@@ -3270,7 +3263,8 @@ impl<'a> File<'a> {
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
+        let (path, test) = (self.path.to_owned(), test.to_owned());
+        Hit { path, line, rule, test, note, first: line, last: line, gates: vec![], report_only: false, column: 0 }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -22193,7 +22187,10 @@ mod tests {
         let two = "use std::thread::spawn as launch;\nuse std::thread::Scope;\n\nfn f(s: &Scope<'_, '_>) {\n    std::thread::spawn(read); launch(read);\n}\n";
         let mixed = two.replace("launch(read)", "s.spawn(read)").replace("std::thread::spawn(read)", "launch(read)");
         let other_spawn = |text: &str| text.replace("use std::thread::spawn", "use pool::spawn");
+        let second = "use pool::spawn as start;\nuse std::thread::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        let first = "use std::thread::spawn as start;\nuse pool::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
         for (src, base, count, case) in [
+            (second.to_owned(), first.to_owned(), 1, "the imports of the two calls changed places"),
             (two.to_owned(), two.to_owned(), 0, "both starts were there"),
             (two.to_owned(), other_spawn(two), 1, "one import named other code"),
             (two.to_owned(), two.replace("\n\n", "\n#[cfg(test)]\n"), 2, "only test builds had them"),
@@ -22204,9 +22201,9 @@ mod tests {
             let tree = git(&repo, &["write-tree"]).unwrap();
             std::fs::write(repo.join(path), &src).unwrap();
             let hits = lint_file(path, &src, &ctx());
-            let mut shipped = newly_shipped(&repo, &tree, path, &hits, &ctx()).unwrap();
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx()).unwrap();
             assert_eq!(shipped.len(), count, "{case}");
-            assert_eq!(hits.iter().filter(|h| take_equal(&mut shipped, h)).count(), count, "{case}: counted once each");
+            assert_eq!(hits.iter().filter(|h| shipped.contains(h)).count(), count, "{case}: counted once each");
         }
     }
 
