@@ -38,7 +38,8 @@ use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-use text::{FaceKey, FontUse};
+pub(crate) use paint::{one_place, smooth_offset_decimals};
+use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -95,9 +96,11 @@ fn export_scoped(
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
     // Hidden layers and objects are written when the options keep them; layers that do not print
-    // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
+    // always are. SVG Tiny files hold no opacity masks. `native` (Preserve Editing) is the document
+    // as it is, with its live effects.
     let hidden = opts.hidden_layers;
-    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
+    let masks = opts.profile != Profile::Tiny12;
+    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let unique = opts.object_ids == ObjectIds::Unique;
@@ -229,6 +232,7 @@ fn write(
         class_ids: HashMap::new(),
         user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
+        identified: HashSet::new(),
         next_suffix: HashMap::new(),
         next_fresh: HashMap::new(),
         linked_names: HashSet::new(),
@@ -271,7 +275,9 @@ fn write(
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
+        fine_clips: 0,
         stroke_space: StrokeSpace::Placed,
+        group_xf: Affine::IDENTITY,
         stroke_first: false,
         exact_type: false,
         symbols: HashMap::new(),
@@ -281,7 +287,9 @@ fn write(
         symbol_nodes: 0,
         inline_graphic: None,
         fonts: Vec::new(),
+        font_places: HashMap::new(),
         face_names: HashMap::new(),
+        carried: Vec::new(),
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
@@ -548,6 +556,8 @@ struct Writer<'a> {
     class_ids: HashMap<String, usize>,
     user_class_prefixes: HashSet<String>,
     used_ids: HashSet<String>,
+    /// The objects whose id an element has already ([`Self::id_attr`]).
+    identified: HashSet<NodeId>,
     /// The next suffix to try for a base name, so a repeated name doesn't probe the ones taken again.
     next_suffix: HashMap<String, usize>,
     /// The next number [`Writer::fresh_id`] tries for a prefix (every lower one is taken).
@@ -558,7 +568,8 @@ struct Writer<'a> {
     depth: usize,
     /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
     /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
-    /// [`Self::around_stretch`] it was written for (1 except in SVG Tiny).
+    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
+    /// ([`Self::fine_clips`]).
     patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
@@ -649,8 +660,14 @@ struct Writer<'a> {
     /// How much the patterns and the groups of scaled type around the current art enlarge it, which
     /// [`Self::xf`] leaves out: clips outside strokes are as fine as both ask for.
     around_stretch: f64,
+    /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
+    /// (SVG Tiny).
+    fine_clips: usize,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
+    /// The transform of the group that type is being written in (the identity outside such a group):
+    /// images of gradients are sampled for the size it draws them at.
+    group_xf: Affine,
     /// Whether the characters being written have their stroke under their fill.
     stroke_first: bool,
     /// Whether the `<text>` being written has its transform at full precision.
@@ -674,8 +691,12 @@ struct Writer<'a> {
     inline_graphic: Option<f64>,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
+    /// Where each face and description is in [`Self::fonts`].
+    font_places: HashMap<FontPlace, usize>,
     /// How each font that type names is written ([`Writer::face_names`]).
     face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
+    /// The fonts only the document carries that draw the type being written.
+    carried: Vec<CarriedFace>,
     /// The images written, which the ones drawn more than once share.
     images: ImageLog,
     /// The generated PNGs of gray images, keyed by source, size and baked RGB, each with whether

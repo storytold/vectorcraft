@@ -122,7 +122,7 @@ fn require_package_document(app: &VectorcraftApp, (document, reverts): (u64, u64
 /// What OK does: save a dirty document, then write the package (on the worker with Background Export on) or
 /// download it. While earlier jobs run, the save and the package are queued behind the ones they have to follow.
 /// `Err` refuses the OK and keeps the dialog open; the reply says whether the package is in the background.
-pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<Value, String> {
+pub(crate) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<Value, String> {
     let document = app.package_document.ok_or("no Package dialog open")?;
     require_package_document(app, document)?;
     let text = |key: &str| fields.text(key).unwrap_or_default();

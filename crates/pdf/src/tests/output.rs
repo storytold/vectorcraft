@@ -373,12 +373,17 @@ fn gold_gradient_pdf(stops: Vec<GradientStop>, perceptual: bool) -> String {
 /// A CMYK document whose rectangle is filled with gradient `stops` (Perceptual when `perceptual`),
 /// with spot swatch "Gold" (C0 M20 Y80 K10).
 fn gold_gradient_doc(stops: Vec<GradientStop>, perceptual: bool) -> Document {
-    let mut d = doc(ColorMode::Cmyk, &[]);
-    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let mut g = Gradient::new(GradientKind::Linear, stops);
     if perceptual {
         g.method = GradientMethod::Perceptual;
     }
+    gold_doc(g)
+}
+
+/// [`gold_gradient_doc`] with gradient `g`.
+fn gold_doc(g: Gradient) -> Document {
+    let mut d = doc(ColorMode::Cmyk, &[]);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
     let l = d.layers[0].id;
     let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
@@ -404,6 +409,94 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
         assert!(one.contains("[/Separation/Gold/") && one.contains(bounds), "midpoint {midpoint}, one ink: {one}");
         let two = gold_gradient_pdf(vec![gold, GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0))], false);
         assert!(two.contains("[/DeviceN[/Cyan/Gold]") && two.contains(bounds), "midpoint {midpoint}, two inks: {two}");
+    }
+}
+
+/// The tints of one ink, and the inks of two, run on the curve of a Smooth midpoint: in more parts
+/// than the two of a Straight one.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..gold_stop(0.0, 0.8) };
+    let cyan = GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0));
+    for (space, last) in [("[/Separation/Gold/", gold_stop(1.0, 0.4)), ("[/DeviceN[/Cyan/Gold]", cyan)] {
+        let straight = Gradient::new(GradientKind::Linear, vec![gold.clone(), last]);
+        let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+        let [two, many] = [straight, smooth].map(|g| {
+            let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
+            assert!(text.contains(space), "{text}");
+            text.split("/Bounds[").nth(1).and_then(|b| b.split(']').next()).map_or(0, |b| b.split_whitespace().count() + 1)
+        });
+        assert!(two == 2 && many > 6, "{space}: {two} and {many} parts");
+    }
+}
+
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is exported with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let offset = f32::from(i) / 3.0;
+        let stop = if i.is_multiple_of(2) { gold_stop(offset, 0.8) } else { GradientStop::new(offset, Color::cmyk(0.5, 0.0, 0.0, 0.0)) };
+        GradientStop { midpoint: 0.8, ..stop }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = gold_doc(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(gold_doc(g), "fill"), (along, "stroke")] {
+            let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+            assert_eq!(r.warnings.iter().any(|w| w.contains("Smooth midpoints")), reported, "{what} {repeats}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A gradient that repeats so often that its runs have no room for every stop along the curves of
+/// its Smooth midpoints is exported with fewer of them, and says so.
+#[test]
+fn simplified_curves_of_repeated_midpoints_are_reported() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, color) }
+    };
+    // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
+    let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
+    // A fill with it is written as an image, which leaves out no stops. Along a stroke, it is written
+    // as slices of those stops.
+    let cases = [
+        (GradientMethod::Classic, even, 3, [false, false]),
+        (GradientMethod::Classic, even, 100, [true, true]),
+        (GradientMethod::HueClockwise, mirrored, 100, [false, true]),
+    ];
+    for (method, spread, repeats, [in_fill, along_stroke]) in cases {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            method,
+            spread,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..=129).map(stop).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = gold_doc(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what, reported) in [(gold_doc(g), "fill", in_fill), (along, "stroke", along_stroke)] {
+            let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+            let warned = r.warnings.iter().any(|w| w.contains("fewer stops along the curves of their Smooth midpoints"));
+            assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -433,6 +526,154 @@ fn spot_gradients_keep_a_trace_of_process_ink_at_a_light_stop() {
             let text = gold_gradient_pdf(vec![gold_stop(0.0, 1.0), GradientStop::new(1.0, light)], perceptual);
             assert!(text.contains("[/DeviceN[/Black/Gold]"), "{light:?}, perceptual {perceptual}: K 0.1% is ink, not paper");
         }
+    }
+}
+
+/// The export with `settings` of a document of `mode` whose rectangle is filled with a gradient
+/// from spot swatch "Gold" to `other` (Perceptual when `perceptual`): its text and its warnings.
+fn gold_to(mode: ColorMode, other: Color, perceptual: bool, settings: Value) -> (String, Vec<String>) {
+    let mut d = doc(mode, &[]);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+    let method = if perceptual { GradientMethod::Perceptual } else { GradientMethod::Classic };
+    let g = Gradient { method, ..Gradient::new(GradientKind::Linear, vec![gold_stop(0.0, 1.0), GradientStop::new(1.0, other)]) };
+    let l = d.layers[0].id;
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(Some(l), 0, n).unwrap();
+    let r = pdf(&d, settings);
+    (String::from_utf8_lossy(&r.bytes).into_owned(), r.warnings)
+}
+
+/// Does an array under `key` (`/C0` or `/C1`) of a function in `text` hold the numbers `want`?
+fn has_tints(text: &str, key: &str, want: &[f32]) -> bool {
+    text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).any(|array| {
+        let got: Vec<f32> = array.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4)
+    })
+}
+
+const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";
+
+/// Where RGB and Lab colors stay RGB and Lab, a gradient from a spot ink to one is a DeviceN
+/// shading of the ink and the CMYK amounts of that color, with a warning.
+#[test]
+fn spot_gradients_to_rgb_and_lab_stops_keep_the_ink() {
+    let to_rgb = json!({"output": {"conversion": "destination", "destination": SRGB}});
+    let source = cms::active();
+    for (mode, settings) in [
+        (ColorMode::Rgb, json!({})),
+        (ColorMode::Rgb, json!({"output": {"profiles": "all"}})),
+        (ColorMode::Rgb, to_rgb.clone()),
+        (ColorMode::Cmyk, to_rgb),
+    ] {
+        for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+            let inks = source.to_cmyk(&other, source.settings().intent);
+            let mut names = String::new();
+            let (mut first, mut last) = (vec![], vec![]);
+            for (name, v) in ["/Cyan", "/Magenta", "/Yellow", "/Black"].into_iter().zip(inks) {
+                if v > 0.0 {
+                    names.push_str(name);
+                    first.push(0.0);
+                    last.push(v);
+                }
+            }
+            assert!(!last.is_empty(), "{other:?} has process ink");
+            first.push(1.0);
+            last.push(0.0);
+            for perceptual in [false, true] {
+                let what = format!("{mode:?}, {settings}, {other:?}, perceptual {perceptual}");
+                let (text, warnings) = gold_to(mode, other, perceptual, settings.clone());
+                assert!(text.contains(&format!("[/DeviceN[{names}/Gold]")), "{what}: {text}");
+                assert!(!text.contains("/Subtype/Image"), "{what}: a shading");
+                assert!(has_tints(&text, "/C0", &first), "{what}: Gold alone at the first stop: {text}");
+                assert!(has_tints(&text, "/C1", &last), "{what}: {last:?} at the last stop: {text}");
+                assert_eq!(warnings.iter().filter(|w| w.contains(SEPARATED)).count(), 1, "{what}: {warnings:?}");
+                assert!(!warnings.iter().any(|w| w.contains("without the spot ink")), "{what}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// A CMYK stop beside a spot ink keeps its own inks when the export converts colors to RGB.
+#[test]
+fn spot_gradients_to_cmyk_stops_keep_the_inks_with_an_rgb_destination() {
+    let cyan = Color::cmyk(0.6, 0.0, 0.0, 0.0);
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for perceptual in [false, true] {
+            let (text, warnings) = gold_to(mode, cyan, perceptual, json!({"output": {"conversion": "destination", "destination": SRGB}}));
+            let what = format!("{mode:?}, perceptual {perceptual}");
+            assert!(text.contains("[/DeviceN[/Cyan/Gold]") && !text.contains("/Subtype/Image"), "{what}: {text}");
+            assert!(has_tints(&text, "/C1", &[0.6, 0.0]), "{what}: {text}");
+            assert!(!warnings.iter().any(|w| w.contains(SEPARATED)), "{what}: {warnings:?}");
+        }
+    }
+}
+
+/// Opacity mask art, a gradient along a stroke and a composite print job show the RGB color of a
+/// stop beside a spot ink as it is: no DeviceN shading, and a warning that the ink is left out.
+#[test]
+fn spot_gradients_to_rgb_stops_keep_the_rgb_color_where_no_plate_is_kept() {
+    use vectorcraft_doc::{OpacityMask, StrokeGradientMode};
+    let curve = || shapes::ellipse(Rect::new(20.0, 20.0, 100.0, 80.0));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual] {
+        let stops = vec![gold_stop(0.0, 1.0), GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))];
+        let g = Gradient { method, ..Gradient::new(GradientKind::Linear, stops) };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        let with = |ap: Appearance, masked: bool| {
+            let mut d = doc(ColorMode::Rgb, &[]);
+            d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+            let mut n = Node::path(d.alloc_id(), curve(), ap);
+            if masked {
+                let mut object = Node::path(d.alloc_id(), curve(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                object.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+                n = object;
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            d
+        };
+        let filled = Appearance::basic(paint.clone(), Paint::None, 0.0);
+        let mut along = Appearance::basic(Paint::None, paint.clone(), 6.0);
+        along.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+        let print_options = PrintOptions { uncompressed: true, ..Default::default() };
+        let printed = print(&with(filled.clone(), false), &print_options).unwrap();
+        let mask = pdf(&with(filled.clone(), true), json!({}));
+        let stroke = pdf(&with(along, false), json!({}));
+        for (what, bytes, warnings) in
+            [("mask", mask.bytes, mask.warnings), ("along a stroke", stroke.bytes, stroke.warnings), ("print", printed.bytes, printed.warnings)]
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("/DeviceN"), "{what}, {method:?}: {text}");
+            assert!(!warnings.iter().any(|w| w.contains(SEPARATED)), "{what}, {method:?}: {warnings:?}");
+            assert!(warnings.iter().any(|w| w.contains("spot")), "{what}, {method:?}: {warnings:?}");
+        }
+        // The same gradient as a fill keeps the ink.
+        let r = pdf(&with(filled, false), json!({}));
+        assert!(String::from_utf8_lossy(&r.bytes).contains("/Gold]"), "{method:?}: {:?}", r.warnings);
+    }
+}
+
+/// PDF/A allows no calculator function, which a DeviceN space needs: a gradient that mixes a spot
+/// ink with other colors is written in process colors with a warning, and one of the ink alone
+/// keeps its Separation shading.
+#[test]
+fn spot_gradients_mixed_with_other_colors_export_to_pdf_a_in_process_colors() {
+    for (mode, other) in [
+        (ColorMode::Cmyk, Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+        (ColorMode::Rgb, Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+        (ColorMode::Rgb, Color::rgb(0.2, 0.7, 0.4)),
+    ] {
+        for (perceptual, warning) in [(false, "without the spot ink in PDF/A files"), (true, "spot colors in gradients exported as images")] {
+            let what = format!("{mode:?}, {other:?}, perceptual {perceptual}");
+            let (text, warnings) = gold_to(mode, other, perceptual, json!({"standard": "pdfA2b"}));
+            assert!(!text.contains("/DeviceN"), "{what}: {text}");
+            assert!(warnings.iter().any(|w| w.contains(warning)), "{what}: {warnings:?}");
+        }
+    }
+    for perceptual in [false, true] {
+        let (text, warnings) = gold_to(ColorMode::Rgb, Color::WHITE, perceptual, json!({"standard": "pdfA2b"}));
+        assert!(text.contains("[/Separation/Gold") && !text.contains("/DeviceN"), "perceptual {perceptual}: {text}");
+        assert!(!warnings.iter().any(|w| w.contains("spot")), "perceptual {perceptual}: {warnings:?}");
     }
 }
 
@@ -488,6 +729,37 @@ fn gradients_name_only_the_spot_inks_of_stops_that_color_what_draws() {
     let plated = GradientStop { plates: Some([0.3, 0.0, 0.0, 0.0]), ..gold_stop(1.0, 0.0) };
     let text = gold_gradient_pdf(vec![GradientStop::new(0.0, Color::cmyk(0.3, 0.0, 0.0, 0.0)), plated], false);
     assert!(text.contains("[/DeviceN[/Cyan/Gold]"), "{text}");
+}
+
+/// The process plates of a spot stop are converted as the page's CMYK colors are.
+#[test]
+fn a_destination_converts_the_process_plates_of_a_spot_stop() {
+    let ink = Color::cmyk(0.1, 0.2, 0.3, 0.4);
+    let mut d = doc(ColorMode::Cmyk, &[]);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+    let stop = |offset| GradientStop { plates: Some([0.1, 0.2, 0.3, 0.4]), ..gold_stop(offset, 0.6) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]))));
+    let l = d.layers[0].id;
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(Some(l), 0, n).unwrap();
+    // The inks of the DeviceN shading, those that print, and their tints at its start.
+    let start = |conversion: &str, inks: [f32; 4]| -> Vec<f32> {
+        let named: String = ["/Cyan", "/Magenta", "/Yellow", "/Black"].iter().zip(inks).filter(|(_, v)| *v > 0.0).map(|(name, _)| *name).collect();
+        let printed = inks.iter().filter(|v| **v > 0.0).count() + 1;
+        let bytes = pdf(&d, json!({"output": {"conversion": conversion, "destination": DEVICE_CMYK}})).bytes;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let starts =
+            text.split("/C0[").skip(1).map(|t| t.split(']').next().unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect::<Vec<f32>>());
+        assert!(text.contains(&format!("[/DeviceN[{named}/Gold]")), "{named}: {text}");
+        starts.into_iter().find(|v| v.len() == printed && v.ends_with(&[0.6])).unwrap_or_else(|| panic!("no shading of {named}/Gold: {text}"))
+    };
+    assert!(close(&start("preserveNumbers", [0.1, 0.2, 0.3, 0.4]), &[0.1, 0.2, 0.3, 0.4, 0.6]));
+    // The separation can leave a process ink out: the shading then does not name it.
+    let separated = to_cmyk(DEVICE_CMYK).lab_to_cmyk(cms::active().lab(&ink), cms::active_settings().intent);
+    let mut expected: Vec<f32> = separated.into_iter().filter(|v| *v > 0.0).collect();
+    expected.push(0.6);
+    let converted = start("destination", separated);
+    assert!(close(&converted, &expected), "{converted:?} vs {expected:?}");
 }
 
 #[test]
@@ -982,6 +1254,35 @@ fn the_cmyk_document_warning_counts_only_rgb_images_that_are_written() {
     let w = w.unwrap();
     assert!(w.contains("1 RGB image") && w.contains("written in RGB"), "{w}");
     assert!(!w.contains("converted to CMYK"), "{w}");
+}
+
+/// Reusing an RGB mask as artwork still reports what happens to the visible image.
+#[test]
+fn the_cmyk_document_warning_counts_artwork_reusing_an_rgb_mask() {
+    let mut d = image_doc(png([200, 30, 30]));
+    d.color_mode = ColorMode::Cmyk;
+    let l = d.layers[0].id;
+    let mut ids = vec![];
+    d.visit_images(|n, _| ids.push(n.id));
+    let mask = d.node(ids[0]).unwrap().clone();
+    d.remove(ids[0]).unwrap();
+    let mut art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask.clone(), true)));
+    d.insert(Some(l), 0, art).unwrap();
+    for settings in [json!({}), json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK}})] {
+        assert!(!pdf(&d, settings).warnings.iter().any(|w| w.contains("RGB image")));
+    }
+    d.insert(Some(l), 1, mask).unwrap();
+    for (settings, expected) in
+        [(json!({}), "written in RGB"), (json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK}}), "converted to CMYK")]
+    {
+        let result = pdf(&d, settings);
+        assert!(result.warnings.iter().any(|w| w.contains("1 RGB image") && w.contains(expected)), "{:?}", result.warnings);
+    }
 }
 
 /// A CMYK document's RGB image and RGB fill converted to a CMYK destination follow the Profile

@@ -98,15 +98,16 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_js::{
-    ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
-};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts};
+
+pub use vectorcraft_script::dom::MAX_TEXT_BYTES;
+use vectorcraft_script::dom::{Answer, arg, boolean, class, colors, coordinate, float, given, named, num, number, pair, point, text, whole};
+pub(super) use vectorcraft_script::dom::{Described, returns, typed};
 
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
-mod colors;
 mod defaults;
 mod gradients;
 mod images;
@@ -114,6 +115,7 @@ mod item_settings;
 pub(super) mod layers;
 mod matrix;
 mod paths;
+mod patterns;
 mod perspective;
 pub mod preferences;
 mod print;
@@ -129,7 +131,6 @@ mod transform;
 mod variables;
 mod workspaces;
 
-pub(super) use colors::of_color as color_data;
 #[cfg(test)]
 pub(crate) use paths::index_builds;
 #[cfg(test)]
@@ -193,8 +194,6 @@ const NAME_TOO_LONG: &str = "the name is too long";
 pub const STALE_VIEW: &str = "Stale view";
 /// The most objects one read of a selection gives, and the most a selection assignment takes.
 pub const MAX_LISTED: usize = 10_000;
-/// The longest name an object or a path query may have, in bytes.
-pub const MAX_TEXT_BYTES: usize = 4096;
 /// The most artboards `Documents.add` makes.
 pub const MAX_ARTBOARDS: f64 = 100.0;
 /// The largest width or height `Documents.add` takes, in points, as `file.new` takes them.
@@ -242,7 +241,7 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// points, the swatches, patterns, symbols, styles and brushes the run's objects name, whether a call's own
 /// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
@@ -279,7 +278,7 @@ pub(super) struct State {
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
     /// steps compared, which [`charge_scanned`] charges when the command ends.
     resources_gone: RefCell<GoneResources>,
-    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    /// The swatches, patterns, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
@@ -492,8 +491,6 @@ fn on_locked_artboard(h: &Host, st: &DocState, id: NodeId) -> bool {
     }
 }
 
-type Answer = std::result::Result<Data, HostError>;
-
 /// A member function: the run's host and the call's arguments, `this` first.
 type Member = fn(&Host, &[Data]) -> Answer;
 
@@ -557,20 +554,6 @@ fn point_method(link: &Link, f: Member) -> HostMember {
     HostMember::Method(point_function(link, f))
 }
 
-/// A member of a class with what `reflect` tells of it.
-pub(super) type Described = (String, HostMember, MemberInfo);
-
-/// A property's or a method's result's type for `reflect`.
-pub(super) fn typed(data_type: &str) -> MemberInfo {
-    MemberInfo { data_type: data_type.into(), ..MemberInfo::default() }
-}
-
-/// A method's result's type and its arguments' names and types, for `reflect`.
-pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
-    let arguments = arguments.iter().map(|(n, t)| ArgInfo { name: (*n).into(), data_type: (*t).into(), ..ArgInfo::default() }).collect();
-    MemberInfo { arguments, ..typed(data_type) }
-}
-
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
 /// the check that a document, layer, page item, path point or text range `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
@@ -604,33 +587,6 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
     (name.to_string(), HostMember::Unavailable(f), MemberInfo { unavailable: true, ..MemberInfo::default() })
 }
 
-fn text(s: impl Into<String>) -> Data {
-    Data::String(s.into())
-}
-
-fn num(n: f64) -> Data {
-    Data::Number(n)
-}
-
-fn pair(p: [f64; 2]) -> Data {
-    Data::Array(vec![num(p[0]), num(p[1])])
-}
-
-fn arg(a: &[Data], i: usize) -> &Data {
-    a.get(i).unwrap_or(&Data::Undefined)
-}
-
-/// A whole number from a handle or an argument, within 0 and 2^53.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn whole(n: f64) -> Option<u64> {
-    (n.is_finite() && n.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(&n)).then_some(n as u64)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn float(n: u64) -> f64 {
-    n as f64
-}
-
 /// A node id in a handle: its high and low 32 bits, each exact as a number.
 fn id_parts(id: NodeId) -> [f64; 2] {
     [float(id.0 >> 32), float(id.0 & 0xffff_ffff)]
@@ -640,39 +596,6 @@ fn id_parts(id: NodeId) -> [f64; 2] {
 fn id_of(high: f64, low: f64) -> Option<NodeId> {
     let (high, low) = (whole(high)?, whole(low)?);
     (high <= 0xffff_ffff && low <= 0xffff_ffff).then_some(NodeId((high << 32) | low))
-}
-
-/// A finite number argument, or a `TypeError` naming `what`.
-fn number(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
-    match d {
-        Data::Number(n) if n.is_finite() => Ok(*n),
-        _ => Err(HostError::Type(format!("{what} must be a finite number"))),
-    }
-}
-
-/// A coordinate argument: a finite number within the largest canvas, an infinite one (twice its
-/// limit, for a distance across it). The edit it leads to checks the document's own limit.
-fn coordinate(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
-    let n = number(d, what)?;
-    if n.abs() > vectorcraft_doc::MAX_COORD_INFINITE * 2.0 {
-        return Err(HostError::Range(format!("{what} is outside the canvas")));
-    }
-    Ok(n)
-}
-
-/// A point argument `[x, y]`.
-fn point(d: &Data, what: &str) -> std::result::Result<[f64; 2], HostError> {
-    match d {
-        Data::Array(a) if a.len() == 2 => Ok([coordinate(&a[0], what)?, coordinate(&a[1], what)?]),
-        _ => Err(HostError::Type(format!("{what} must be an array of two numbers"))),
-    }
-}
-
-fn boolean(d: &Data, what: &str) -> std::result::Result<bool, HostError> {
-    match d {
-        Data::Bool(b) => Ok(*b),
-        _ => Err(HostError::Type(format!("{what} must be true or false"))),
-    }
 }
 
 /// The handle of `d` when it is an object of `class` (or of a page item class, for `"PageItem"`).
@@ -1558,11 +1481,6 @@ struct NewDoc<'a> {
     title: Option<&'a Data>,
     preview: Option<&'a Data>,
     resolution: Option<&'a Data>,
-}
-
-/// `d`, unless it is `undefined`.
-fn given(d: &Data) -> Option<&Data> {
-    (!matches!(d, Data::Undefined)).then_some(d)
 }
 
 impl NewDoc<'_> {
@@ -3609,16 +3527,6 @@ fn typename_of(name: &'static str) -> HostMember {
     HostMember::Get(Rc::new(move |_| Ok(text(name))))
 }
 
-fn class(name: &str, parent: Option<&str>, members: Vec<Described>, index: Option<HostFunction>) -> HostClass {
-    let info = members.iter().map(|(n, _, i)| (n.clone(), i.clone())).collect();
-    let members = members.into_iter().map(|(n, m, _)| (n, m)).collect();
-    HostClass { name: name.into(), parent: parent.map(Into::into), members, info, index, construct: None }
-}
-
-fn named(items: Vec<(&str, HostMember, MemberInfo)>) -> Vec<Described> {
-    items.into_iter().map(|(n, m, i)| (n.to_string(), m, i)).collect()
-}
-
 /// The type of a `DocumentPreset` field's value.
 fn preset_type(field: &str) -> &'static str {
     match field {
@@ -3977,7 +3885,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         class(c, Some("PageItem"), members, None)
     }));
     classes.extend(paths::classes(l));
-    classes.extend(colors::classes(l));
+    classes.extend(colors::classes(&l.run));
     classes.extend(resources::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));

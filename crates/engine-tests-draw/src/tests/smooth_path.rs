@@ -282,3 +282,34 @@ fn single_direct_selected_anchor_smooths_the_whole_path() {
     assert!(after.anchor_count() <= before.anchor_count() / 4, "{} → {}", before.anchor_count(), after.anchor_count());
     assert!(farthest(&before, &after) > 20.0, "whole path should smooth when only one anchor is selected");
 }
+
+/// Smoothing a selected two-segment run that crosses anchor 0 of a closed path still restores the
+/// path's start near the original anchor 0 so dash offsets do not jump to a neighboring anchor.
+#[test]
+fn closed_two_segment_run_crossing_anchor_zero_keeps_start_position() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "path.create",
+            &json!({
+                "closed": true,
+                "anchors": [
+                    {"x": 100, "y": 0},
+                    {"x": 200, "y": 100},
+                    {"x": 100, "y": 200},
+                    {"x": 0, "y": 100},
+                ]
+            }),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let start_before = path_of(&s, id).subpaths[0].anchors[0].p;
+    // Select anchors 3, 0, 1 -> the two segments meeting at anchor 0 (segments 3 and 0).
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 3], [0, 0], [0, 1]]})).unwrap();
+    s.execute("object.path.smooth", &json!({"level": 60})).unwrap();
+    let start_after = path_of(&s, id).subpaths[0].anchors[0].p;
+    assert!(
+        start_after.distance(start_before) < 40.0,
+        "start should stay near original anchor 0 rather than jumping to anchor 1 or 3: {start_before:?} → {start_after:?}"
+    );
+}

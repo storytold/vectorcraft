@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_brush::{self as brush, Bristle, Brush, BrushKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration};
+use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{outermost, roots_in_paint_order, selected_roots};
 use super::pathops::{remove_each, separate};
@@ -32,6 +33,7 @@ pub use symbols::is_symbol_set;
 
 /// The Symbols panel's current symbol, as `symbol.list` answers it.
 pub use symbols::current_symbol;
+pub use symbols::symbol_in_use;
 
 /// Whether Reset Symbol Instance changes an instance, and the symbol of the nested symbol instance
 /// selected with Direct Selection.
@@ -52,24 +54,21 @@ use brushes::{
 };
 pub use brushes::{brush_targets, drawn_brush};
 pub(super) use brushes::{delete_unused_brushes, used_brush_art};
-pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_paint_part, selected_part};
+pub(crate) use dynamic::{edit_part, fit_parts, part_only, placed_on_part, selected_paint_part, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
 pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    DEFAULT_SPRAY_DENSITY, InstanceClip, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance,
-    expand_instances_under, expandable_instances, expands_as_drawn, instance_in_place, natural_size, normalize, place_xf,
-    sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, stored_natural_size, unreferenced_symbol_name,
+    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, expand_instances_under, expandable_instances, instance_in_place, natural_size,
+    normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, unreferenced_symbol_name,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
     symbol_new, symbol_options, symbol_place, symbol_replace, symbol_select_instances, symbol_set_current, symbol_sort, symbol_spray, symbol_unused,
     symbol_update,
 };
-
-const SIZES_KEY: &str = vectorcraft_doc::SYMBOL_SIZES;
 pub(crate) const CURRENT_SYMBOL: &str = "currentSymbol";
 /// Half the instance box `Node::geometric_bounds` uses for symbol instances.
 const HALF: f64 = vectorcraft_doc::SYMBOL_HALF;
@@ -147,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Brush",
             [],
             None,
-            "{name, expandStrokes?: bool (default false), trimInnerStrokeLobes?: bool} | {names: [name…], expandStrokes?, trimInnerStrokeLobes?} delete brushes; strokes using them, including type path strokes, become plain strokes. With expandStrokes: true, the paths, compound paths and compound shapes in the layers and in opacity masks that a visible stroke paints with one of the brushes, hidden and locked ones included, first have their appearance expanded (as effect.expandAppearance does, so their other visible fills and strokes become objects too, and their hidden ones are removed and not counted), in the same undo step; strokes that can't be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes, the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group, Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs, patterns and the art of other brushes) become plain strokes, and trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry) applies to the outlines → {plainStrokes: how many strokes became plain, warning?}; when an object can't be expanded in full, an error, and nothing changes",
+            "{name, expandStrokes?: bool (default false), trimInnerStrokeLobes?: bool} | {names: [name…], expandStrokes?, trimInnerStrokeLobes?} delete brushes; strokes using them, including type path strokes, become plain strokes. With expandStrokes: true, the paths, compound paths and compound shapes in the layers and in opacity masks that a visible stroke paints with one of the brushes, hidden and locked ones included, first have their appearance expanded (as effect.expandAppearance does, so their other visible fills and strokes become objects too, and their hidden ones are removed and not counted), in the same undo step; strokes that can't be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes, the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group, Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs, patterns and the art of other brushes) become plain strokes, and trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry) applies to the outlines → {plainStrokes: how many strokes became plain, warning? (also when expanded art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings)}; when an object can't be expanded in full, an error, and nothing changes",
             has_doc,
             brush_delete
         ),
@@ -201,7 +200,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Brush Strokes",
             [],
             None,
-            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect, or those of the shape's fills and strokes, and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art; a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first), and so is one that draws brush art when a geometry effect on the compound shape or its members can't be applied in full, as without its plug-in (turn that effect off first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect, or those of the shape's fills and strokes, and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art, where a painted row with a random Transform effect becomes the art it draws (refused when that row's effects cannot be applied in full); a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first), and so is one that draws brush art when a geometry effect on the compound shape or its members can't be applied in full, as without its plug-in or past the effects budget (turn that effect off or make fewer copies first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             expand_brush
         ),
@@ -265,7 +264,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Link to Symbol",
             [],
             None,
-            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids}",
+            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids, warning?: art lost the text wrap options of its instance because wrapping text around it would take too much work, warningDetails?: [the warning]}",
             has_selection,
             symbol_break_link
         ),
@@ -301,7 +300,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Symbol",
             [],
             None,
-            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false)",
+            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false) → nothing, or {warning, warningDetails: [the warning]} when expanded art lost the text wrap options of its instance because wrapping text around it would take too much work",
             has_doc,
             symbol_delete
         ),
@@ -320,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Symbol Instance Appearance",
             [],
             None,
-            "{id?|ids?: [one id] (default: the one selected object), path: [i…] (the object in the symbol's art: child indices in paint order from the art's root down through its groups; [] the root), fill?: \"#rrggbb\"|{…paint params of paint.setFill: color, none, swatch, tint, gradient, keepModel}|null (null: the symbol's own again), stroke?: as fill, opacity?: 0..100|null, blend?: name|null} change the appearance of one object of a dynamic symbol instance's art, for that instance only: it stays linked, so editing the symbol reshapes it and keeps the change; refused for a static symbol, a path naming no object, or a fill or stroke other than null for an object that does not draw it (a guide, blend, envelope, Repeat, Intertwine group, gradient mesh or placed document; a symbol instance's stroke, and its fill unless a solid color or none, which stains its art; an image's fill or stroke without a Convert to Shape or Outline Object effect), with nothing of the call applied; opacity, blend and null are taken for every object → {id, overrides: how many objects the instance changes}",
+            "{id?|ids?: [one id] (default: the one selected object), path: [i…] (the object in the symbol's art: child indices in paint order from the art's root down through its groups; [] the root), fill?: \"#rrggbb\"|{…paint params of paint.setFill: color, none, swatch, tint, pattern, patternMatrix (to the symbol's own coordinates), gradient, keepModel}|null (null: the symbol's own again), stroke?: as fill, opacity?: 0..100|null, blend?: name|null} change the appearance of one object of a dynamic symbol instance's art, for that instance only: it stays linked, so editing the symbol reshapes it and keeps the change; refused for a static symbol, a path naming no object, or a fill or stroke other than null for an object that does not draw it (a guide, blend, envelope, Repeat, Intertwine group, gradient mesh or placed document; a symbol instance's stroke, and its fill unless a solid color or none, which stains its art; an image's fill or stroke without a Convert to Shape or Outline Object effect), with nothing of the call applied; opacity, blend and null are taken for every object → {id, overrides: how many objects the instance changes}",
             has_selection,
             symbol_instance_set_appearance
         ),
@@ -462,12 +461,12 @@ fn art_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
 
 /// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept.
 pub(crate) fn selection_art(s: &Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
-    Ok(art_of(&s.doc()?.doc, &art_roots(s, p, cmd)?))
+    let d = &s.doc()?.doc;
+    Ok(as_one_art(art_roots(s, p, cmd)?.iter().filter_map(|id| d.node(*id).cloned()).collect()))
 }
 
-/// The objects `ids` as one art node (a group for several objects, in the order of `ids`), ids kept.
-fn art_of(d: &Document, ids: &[NodeId]) -> Option<Node> {
-    let nodes: Vec<Node> = ids.iter().filter_map(|id| d.node(*id).cloned()).collect();
+/// `nodes` as one art node (a group for several, in their order), ids kept.
+fn as_one_art(nodes: Vec<Node>) -> Option<Node> {
     match nodes.len() {
         0 => None,
         1 => nodes.into_iter().next(),

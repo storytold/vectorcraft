@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
-use crate::hyphen::points_for;
+use crate::hyphen::{Language, has_polytonic_letter, points_for};
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
@@ -44,6 +44,7 @@ use breaking::{break_line, candidates};
 pub(crate) use driver::layout_with_ruby_work_limit;
 pub use driver::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    take_source_composer,
 };
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
@@ -204,10 +205,9 @@ struct Ctx<'a> {
     /// a quarter turn back (see [`stands_upright`]); [`TextLayout::line_xf`] then stands the lines
     /// up as columns.
     vertical: bool,
-    /// Character panel menu › System Layout. On: positive advances are whole points.
-    system_layout: bool,
-    /// Character panel menu › Fractional Widths. Off, positive advances are whole points.
-    fractional_widths: bool,
+    /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
+    /// multiples of ([`TextObject::whole_widths`]).
+    whole_widths: Option<f64>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
     /// set after), so that a combining mark shaped into the same cluster turns with it.
@@ -273,6 +273,41 @@ impl Ctx<'_> {
         out
     }
 
+    /// Set the Greek glyphs `v` of paragraph `r` to break at the polytonic patterns when the paragraph
+    /// is in polytonic spelling: `elsewhere` (a part of it in another frame of a thread) or in its
+    /// Greek text here. A paragraph without Greek is only looked through for it.
+    fn mark_polytonic(&self, r: &Range<usize>, elsewhere: bool, v: &mut [SGlyph]) {
+        if v.iter().any(|g| g.hyphen_language.is_greek()) && (elsewhere || self.has_polytonic_greek(r)) {
+            for g in v.iter_mut().filter(|g| g.hyphen_language.is_greek()) {
+                g.hyphen_language = Language::PolytonicGreek;
+            }
+        }
+    }
+
+    /// Whether the Greek runs of paragraph `r` hold a letter that only polytonic spelling has.
+    /// Neighboring runs are read as one text: a letter and its marks can be in two of them.
+    fn has_polytonic_greek(&self, r: &Range<usize>) -> bool {
+        let polytonic = |stretch: &Range<usize>| self.text.get(stretch.clone()).is_some_and(has_polytonic_letter);
+        let first = self.runs.partition_point(|(rr, _)| rr.end <= r.start);
+        let mut stretch = r.start..r.start;
+        for (rr, st) in self.runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
+            #[cfg(test)]
+            count_paragraph_run();
+            if !Language::from_tag(st.language.as_deref()).is_greek() {
+                continue;
+            }
+            let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
+            if stretch.end != a {
+                if polytonic(&stretch) {
+                    return true;
+                }
+                stretch.start = a;
+            }
+            stretch.end = b;
+        }
+        polytonic(&stretch)
+    }
+
     /// Shape paragraph `r` (its bidi resolution `bidi`, its attributes `para`). A Standard composer
     /// sets a complex script glyph by glyph ([`OtFeatures::unshaped_complex`]).
     fn shape_para(&self, r: Range<usize>, bidi: Option<&BidiInfo<'_>>, para: &ParaStyle) -> Vec<SGlyph> {
@@ -290,7 +325,7 @@ impl Ctx<'_> {
     /// Layout on or Fractional Widths off, whole-point advances.
     fn finish_shaping<'s>(&self, v: &mut [SGlyph], style: impl Fn(&SGlyph) -> &'s CharStyle) {
         if self.vertical {
-            tate_chu_yoko(v, self.system_layout || !self.fractional_widths, |g| {
+            tate_chu_yoko(v, self.whole_widths, |g| {
                 let st = style(g);
                 // Type on a path sets warichu characters as they are, its digits included.
                 let warichu = st.warichu && !self.on_path;
@@ -350,12 +385,12 @@ impl Ctx<'_> {
         // tate-chu-yoko and the upright cells have set the glyphs' lengths along it. Type on a path
         // sets them as they are.
         if !self.on_path {
-            warichu::warichu(v, self.text, (self.vertical, self.system_layout || !self.fractional_widths), |g| warichu::WariStyle::of(style(g)));
+            warichu::warichu(v, self.text, (self.vertical, self.whole_widths), |g| warichu::WariStyle::of(style(g)));
         }
         // System Layout or Fractional Widths off: whole-point advances, after tate-chu-yoko and the
         // upright cell have set the widths the line breaker will use. A zero advance stays zero.
-        if self.system_layout || !self.fractional_widths {
-            whole_character_widths(v);
+        if let Some(unit) = self.whole_widths {
+            whole_character_widths(v, unit);
         }
     }
 
@@ -879,8 +914,7 @@ mod emit_kashida_mark_last {
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
@@ -954,8 +988,7 @@ mod emit_kashida_mark_last {
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),

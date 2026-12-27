@@ -1046,6 +1046,40 @@ fn a_tile_that_left_out_an_image_is_drawn_again_when_there_is_more_room() {
     assert_eq!(colors, [paper, paper, paper, paper, image, image]);
 }
 
+/// A tile without a CMYK image there wasn't enough memory to read is drawn again once there is, with
+/// the same room for decoded pixels as before.
+#[test]
+fn a_tile_that_left_out_a_cmyk_image_is_drawn_again_once_its_inks_can_be_read() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let mut run = 0;
+    let (short, enough, colors) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        // Each run has an image that nothing has decoded.
+        run += 1;
+        let blob = ImageBlob::cmyk_tiff(&Inks::new(10, 10, [204, 31, 9, run].repeat(100)).unwrap()).unwrap();
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("teal".into(), blob.clone());
+        let im =
+            ImageObject { key: "teal".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let mut colors = vec![];
+        let mut draw = || {
+            let (before, drawn) = (crate::decode_failures(), tiles_rasterized());
+            colors.push(frame(&mut r, &d, 1.0).pixel(5, 5));
+            (tiles_rasterized() - drawn, crate::DecodeFailures::since(before).no_room_for(&blob))
+        };
+        let short = with_image_room(1, &mut draw);
+        let enough = [draw(), draw()];
+        (short, enough, colors)
+    });
+    assert_eq!(short, (1, true));
+    assert_eq!(enough, [(1, false), (0, false)], "drawn again once, then kept");
+    assert_eq!(colors[0], [255; 4], "left out");
+    assert!(colors[1][0] < 128 && colors[1] == colors[2], "cyan ink: {colors:?}");
+}
+
 /// A tile of a pattern without images, drawn again at each new zoom, doesn't add up the bytes of
 /// the shared store's images.
 #[test]
@@ -1417,6 +1451,129 @@ fn the_color_of_a_pattern_nested_past_the_most_tiles_keeps_its_opacity() {
     assert!(r > 250 && (120..=136).contains(&g) && (120..=136).contains(&b), "half red on white: {r}, {g}, {b}");
 }
 
+/// The page's rectangle at `rect`, filled with "Checks" placed by `xf`.
+fn doc_with_placed_checks(rect: Rect, xf: Affine) -> Document {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let id = d.children(Some(d.layers[0].id)).unwrap()[0].id;
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf };
+    *d.node_mut(id).unwrap() = Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+    d
+}
+
+/// A pattern squeezed to thousands of tiles a pixel in one direction, and stretched in the other,
+/// is the mean of its tile in the squeezed direction. Half of a row through the red square is red.
+#[test]
+fn a_pattern_squeezed_far_below_a_pixel_is_drawn_as_its_mean_color() {
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    // Row or column 5 of the tile, inside its red square, all over the page.
+    let rows = Affine::scale_non_uniform(1e-5, 1e5) * Affine::translate((0.0, -5.0));
+    let columns = Affine::scale_non_uniform(1e5, 1e-5) * Affine::translate((-5.0, 0.0));
+    for xf in [rows, columns] {
+        let d = doc_with_placed_checks(page, xf);
+        for smooth_images in [true, false] {
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, ..Default::default() };
+            let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+            for p in img.pixels.as_chunks::<4>().0 {
+                assert!(p[0] > 250 && (120..136).contains(&p[1]) && (120..136).contains(&p[2]), "{p:?}, {xf:?}, smooth {smooth_images}");
+            }
+        }
+    }
+}
+
+/// A tile averaged down to a pixel per device pixel keeps its period up to a wide frame's far edge.
+#[test]
+fn a_pattern_averaged_down_keeps_its_period_and_requires_a_full_redraw() {
+    let page = Rect::new(0.0, 0.0, 4000.0, 4.0);
+    let xf = Affine::scale_non_uniform(0.2, 1e5) * Affine::translate((0.0, -5.0));
+    let d = doc_with_placed_checks(page, xf);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut r = Renderer::new();
+    let img = r.render(&d, 4000, 4, Affine::IDENTITY, &opts);
+    assert!(r.stats.view_sized > 0);
+    for x in 0..4000 {
+        let p = img.pixel(x, 2);
+        assert!(if x % 4 < 2 { is_red(p) } else { is_white(p) }, "column {x}: {p:?}");
+    }
+    r.render(&d, 8, 4, Affine::IDENTITY, &opts);
+    assert!(r.stats.view_sized > 0);
+    let unsqueezed = doc_with_placed_checks(page, Affine::IDENTITY);
+    r.render(&unsqueezed, 4000, 4, Affine::IDENTITY, &opts);
+    assert_eq!(r.stats.view_sized, 0);
+}
+
+/// Turned by 45°, a pattern with a period of 1.9 pixels repeats about every 2.7 pixels along a row,
+/// which its averaged tile still shows.
+#[test]
+fn a_diagonal_pattern_with_a_period_under_two_pixels_still_repeats() {
+    // The 20-unit tile repeats every 1.9 device pixels along the squeezed axis.
+    let xf = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale_non_uniform(0.095, 1e5) * Affine::translate((0.0, -5.0));
+    let d = doc_with_placed_checks(Rect::new(0.0, 0.0, 200.0, 200.0), xf);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let img = Renderer::new().render(&d, 3000, 200, Affine::IDENTITY, &opts);
+    let (darkest, lightest) = (4..64).map(|x| img.pixel(x, 32)[1]).fold((u8::MAX, u8::MIN), |(lo, hi), g| (lo.min(g), hi.max(g)));
+    assert!(lightest - darkest > 64, "green channel ranges from {darkest} to {lightest}");
+}
+
+#[test]
+fn a_pattern_squeezed_across_diagonal_bands_keeps_its_bands_in_a_small_frame() {
+    let xf = Affine::scale_non_uniform(0.01, 10.0) * Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut d = doc_with_placed_checks(Rect::new(0.0, 0.0, 200.0, 200.0), xf);
+    // Fill where (x + y) mod 20 is less than 10.
+    let bands = craft_geom::PathData::new(vec![
+        craft_geom::SubPath::polyline(&[(0.0, 0.0).into(), (10.0, 0.0).into(), (0.0, 10.0).into()], true),
+        craft_geom::SubPath::polyline(&[(20.0, 0.0).into(), (20.0, 10.0).into(), (10.0, 20.0).into(), (0.0, 20.0).into()], true),
+    ]);
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    d.patterns[0].art = vec![Arc::new(Node::path(NodeId(900), bands, fill))];
+    let img = render(&d, 1.0);
+    let (darkest, lightest) = (0..200).map(|y| img.pixel(32, y)[1]).fold((u8::MAX, u8::MIN), |(lo, hi), g| (lo.min(g), hi.max(g)));
+    assert!(lightest - darkest > 128, "green channel ranges from {darkest} to {lightest}");
+}
+
+#[test]
+fn averaging_a_row_splits_its_center_pixel_evenly() {
+    let pixels = (0..17)
+        .map(|x| {
+            let shade = if x == 8 { 0 } else { 255 };
+            vello_cpu::color::PremulRgba8 { r: shade, g: shade, b: shade, a: 255 }
+        })
+        .collect();
+    let row = Pixmap::from_parts(pixels, 17, 1);
+    let averaged = repeat::averaged(&row, 2, 1);
+    let left = averaged.sample(0, 0);
+    assert_eq!(left, averaged.sample(1, 0));
+    assert!(left.r > 0 && left.r < 255, "{left:?}");
+}
+
+/// Paints that squeeze the same tile share the one averaged down from it, and another tile of the
+/// same size gets its own. A tile within the painter's reach is used as it is.
+#[test]
+fn paints_that_squeeze_a_tile_share_its_average() {
+    let tile = |r: u8| {
+        let p = vello_cpu::color::PremulRgba8 { r, g: 0, b: 0, a: 255 };
+        Arc::new(Pixmap::from_parts(vec![p; 64 * 64], 64, 64))
+    };
+    let fitted = |pm: &Arc<Pixmap>, xf: Affine| repeat::fit(Affine::IDENTITY, pm.clone(), xf, (1.0, 1.0), (200, 200)).unwrap().pixmap;
+    let squeezed = Affine::scale_non_uniform(1e-6, 1.0);
+    let (dark, light) = (tile(40), tile(200));
+    let first = fitted(&dark, squeezed);
+    assert!(first.width() < dark.width() && first.height() == dark.height());
+    assert!(Arc::ptr_eq(&first, &fitted(&dark, squeezed * Affine::translate((3.0, 0.0)))));
+    assert_eq!((first.sample(0, 5).r, fitted(&light, squeezed).sample(0, 5).r), (40, 200));
+    assert!(Arc::ptr_eq(&dark, &fitted(&dark, Affine::IDENTITY)));
+}
+
+/// A tile whose placement has an inverse and loses it in the frame's own scale sets no paint.
+#[test]
+fn a_tile_without_an_inverse_in_the_frame_sets_no_paint() {
+    let mut ctx = RenderContext::new(8, 8);
+    let xf = Affine::scale(1e-100);
+    let set = |ctx: &mut RenderContext| set_tile_paint(ctx, Arc::new(Pixmap::new(2, 2)), xf, (1.0, 1.0), true);
+    assert!(xf.inverse().is_finite() && set(&mut ctx).is_some());
+    ctx.set_transform(Affine::scale(1e-100));
+    assert!(set(&mut ctx).is_none());
+}
+
 /// A pattern placed by a transform without an inverse draws nothing, also in its own tile, where
 /// drawing its tiles would have no end.
 #[test]
@@ -1729,16 +1886,6 @@ fn repeat_renders_instances() {
         assert_eq!(r.pixel(x, y), [0, 0, 0, 255], "({x},{y})");
     }
     assert!(is_white(r.pixel(15, 5)) && is_white(r.pixel(65, 5)));
-}
-
-#[test]
-fn raster_scale_is_power_of_two_and_capped() {
-    assert_eq!(raster_scale(1.0, (10.0, 10.0)), 1.0);
-    assert_eq!(raster_scale(1.5, (10.0, 10.0)), 2.0);
-    assert_eq!(raster_scale(3.0, (10.0, 10.0)), 4.0);
-    // A change within 2× keeps the raster.
-    assert_eq!(raster_scale(2.1, (10.0, 10.0)), raster_scale(3.9, (10.0, 10.0)));
-    assert!(raster_scale(64.0, (1000.0, 10.0)) * 1000.0 <= MAX_TILE_PX);
 }
 
 #[test]

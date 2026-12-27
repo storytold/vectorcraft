@@ -819,6 +819,14 @@ impl Studio {
         self.install.changed();
     }
 
+    /// Stops the kerning run and the automatic update of the installed font, as their drawing was closed. Dropping the
+    /// settings is not enough, because the saved preferences can hold a copy of them.
+    fn document_closed(&mut self) {
+        self.auto_kern.cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.install.cancel_update();
+    }
+
     /// Drops everything made from the settings before the user changed them.
     fn settings_changed(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2369,6 +2377,7 @@ fn window_closed(app: &mut VectorcraftApp) {
     app.ui.font_import_pick = None;
     app.ui.font_import_collection = None;
     app.ui.font_import_coverage = None;
+    app.ui.font_studio_view.auto_kern.clear();
     for studio in app.ui.font_studio.iter_mut().chain(app.ui.font_drafts.values_mut()) {
         studio.auto_kern.cancel();
     }
@@ -2376,13 +2385,15 @@ fn window_closed(app: &mut VectorcraftApp) {
     install::window_closed(app);
 }
 
-/// Drops the drafts and export warnings of closed documents, and stops their kerning runs.
+/// Drops the drafts, export warnings and requested kerning runs of closed documents, and stops the kerning runs and
+/// automatic font updates of the drafts.
 fn forget_closed_documents(app: &mut VectorcraftApp) {
+    app.ui.font_studio_view.auto_kern.retain(|uid| app.session.documents().iter().any(|doc| doc.uid == *uid));
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, studio| {
             let open = app.session.documents().iter().any(|doc| doc.uid == *uid);
             if !open {
-                studio.auto_kern.cancel();
+                studio.document_closed();
             }
             open
         });
@@ -2413,6 +2424,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             s.drop_preview();
             s.live.leave();
             app.ui.font_drafts.insert(uid, s);
+        } else {
+            s.document_closed();
         }
         s = uid.and_then(|uid| app.ui.font_drafts.remove(&uid)).unwrap_or_default();
     }
@@ -2613,8 +2626,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if open {
         auto_kern::save_result(&mut s, app, &ctx);
     }
-    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some() && open;
-    if let Some(ext) = action.or(kern_asked.then_some("auto-kern")) {
+    // One action runs in a frame, so a run that the command asked for waits for the next frame after another action.
+    let mut kern_asked = || open && uid.is_some_and(|uid| app.ui.font_studio_view.auto_kern.remove(&uid));
+    if let Some(ext) = action.or_else(|| kern_asked().then_some("auto-kern")) {
         s.perform_action(app, ext);
     }
     apply_collection_action(app, &ctx, collection, open);
@@ -2824,6 +2838,9 @@ mod tests {
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Artboard, Document, Node};
     use vectorcraft_engine::font_export::collect;
+
+    include!("tests/support/font_studio/tests.rs");
+
     fn app_with_artboards(rects: &[Rect]) -> VectorcraftApp {
         let mut doc = Document::new(275., 275.);
         doc.artboards[0].name = "A".into();
@@ -4049,45 +4066,6 @@ mod tests {
         }
     }
 
-    fn place_glyph_in_copy(doc: &Document) -> Result<Artboard, String> {
-        let mut session = vectorcraft_engine::Session::new();
-        session.add_document(doc.clone(), None);
-        session.execute("document.addGlyphArtboard", &serde_json::json!({"character": "B"})).map_err(|error| error.to_string())?;
-        Ok(session.doc().map_err(|error| error.to_string())?.doc.artboards[doc.artboards.len()].clone())
-    }
-
-    #[test]
-    fn missing_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
-        let mut doc = Document::new(100., 100.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let artwork = Rect::new(150., 30., 190., 70.);
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
-        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
-        let board = place_glyph_in_copy(&doc)?;
-        assert_eq!(board.name, "U+0042");
-        let placed = board.rect;
-        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn the_first_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
-        let mut doc = Document::new(100., 100.);
-        doc.artboards.clear();
-        let no_artwork = place_glyph_in_copy(&doc)?;
-        assert_eq!(no_artwork.name, "U+0042");
-        assert_eq!(no_artwork.rect, Rect::new(632., 0., 1244., 792.));
-        let artwork = Rect::new(700., 50., 730., 80.);
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
-        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|error| error.to_string())?;
-        let board = place_glyph_in_copy(&doc)?;
-        assert_eq!(board.name, "U+0042");
-        let placed = board.rect;
-        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
-        Ok(())
-    }
-
     #[test]
     fn adding_a_glyph_artboard_uses_placement_after_held_tool_input() {
         use serde_json::json;
@@ -4881,6 +4859,7 @@ mod tests {
         let imported = app.session.active().ok_or("Missing imported font")?;
         assert_eq!(imported.doc.artboards[0].name, "U+0041");
         assert_eq!(imported.imported_from.as_deref(), Some(path));
+        assert_eq!(app.session.index_of_file(|file| file == path, true), None, "another import may take other characters");
         Ok(())
     }
 

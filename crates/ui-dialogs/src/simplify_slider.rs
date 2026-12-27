@@ -208,15 +208,25 @@ pub fn auto_of(app: &mut VectorcraftApp, kind: StripKind) -> Result<Value, Strin
     if !strip.in_source(app) {
         return Err(not_open(kind));
     }
-    let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &json!({ "auto": true }));
-    let result = answer.unwrap_or_else(|| Ok(json!({ "level": strip.level() })));
-    if let Ok(v) = &result {
-        strip.level = v["level"].as_f64().unwrap_or(kind.default_level());
-        strip.auto = Some(strip.level());
-    }
-    let level = strip.level();
+    let params = json!({ "auto": true });
+    let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &params);
+    let shown = app
+        .session()
+        .active()
+        .and_then(|doc| doc.interaction.as_ref()?.preview.as_ref())
+        .is_some_and(|(cmd, showing)| cmd == kind.cmd() && showing == &params);
+    let result = match answer {
+        Some(Ok(v)) => {
+            strip.level = v["level"].as_f64().unwrap_or(kind.default_level());
+            strip.auto = Some(strip.level());
+            Ok(json!({ "level": strip.level() }))
+        }
+        Some(Err(e)) => Err(e),
+        None if shown => Ok(json!({ "level": strip.level() })),
+        None => Err(tl!("Finish the active edit first.").to_owned()),
+    };
     app.open_dialogs_mut().strip = Some(strip);
-    result.map(|_| json!({ "level": level }))
+    result
 }
 
 /// More Options (`ui.simplifyMoreOptions`): the Simplify dialog takes the slider's place, at the
@@ -483,6 +493,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, view: &CanvasView) {
         None => {
             let params = strip.params();
             let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &params);
+            if let Some(Ok(v)) = &answer
+                && strip.auto.is_some()
+                && let Some(level) = v["level"].as_f64()
+            {
+                strip.level = level;
+                strip.auto = Some(strip.level());
+            }
             app.open_dialogs_mut().strip = Some(strip);
             answer.unwrap_or(Ok(Value::Null))
         }

@@ -30,6 +30,7 @@ mod placement;
 mod runtime;
 mod script_access;
 
+pub(crate) use descriptions::description;
 pub(crate) use placement::section_titles;
 pub use runtime::*;
 
@@ -211,10 +212,16 @@ pub struct PrefsWindow {
     templates_default: Option<String>,
     /// The page a link on another page goes to, once the running pass has given the page state back.
     go_to: Option<&'static str>,
-    /// Whether the search field holds text: the pages then list the preferences whose control is elsewhere ([`moved`]).
+    /// Whether the search field held text when the running pass began: the pages then list the preferences whose control
+    /// is elsewhere ([`moved`]) and those kept in the tools' own options ([`model::MOVED`]).
     searching: bool,
     /// The preference whose panel or dialog a search result opens, once the running pass has given the page state back.
     leave_for: Option<&'static moved::Moved>,
+    /// The search field has held text: from then on the pages also list the settings that are elsewhere
+    /// ([`model::ELSEWHERE`]). They stay when the search clears, as picking one of its results does.
+    searched: bool,
+    /// A row showed a setting that is elsewhere: the window closes as Cancel does once the running pass ends.
+    leave: bool,
 }
 
 impl PrefsWindow {
@@ -444,6 +451,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         go_to: None,
         searching: false,
         leave_for: None,
+        searched: false,
+        leave: false,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -463,6 +472,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
     w.searching = !w.state.search.trim().is_empty();
+    w.searched |= w.searching;
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
@@ -497,6 +507,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             Err(e) => w.state.error = Some(e),
         }
+    }
+    if std::mem::take(&mut w.leave) && out.closed.is_none() {
+        (Live { app: &mut *app, w: &mut w }).cancel();
+        return;
     }
     if let Some(request) = out.pick_color {
         w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));
@@ -595,7 +609,7 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
 }
 
 /// Sets one field as the user editing it would.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
     set_fields(app, &[(key.to_string(), value)])
 }
@@ -693,6 +707,19 @@ pub(crate) fn inspect_options(app: &VectorcraftApp) -> Option<Value> {
 /// The id of the options dialog a row opened over the window; `None` when none is open.
 pub(crate) fn options_id(app: &VectorcraftApp) -> Option<DialogId> {
     app.prefs.as_ref()?.options_id()
+}
+
+/// Whether the options dialog open over the window has a Reset to run; `None` when none is open.
+pub(crate) fn can_reset_options(app: &VectorcraftApp) -> Option<bool> {
+    let w = app.prefs.as_ref()?;
+    Some(w.nested.can_reset_by_id(w.options_id()?))
+}
+
+/// Resets the options dialog open over the window. `None` when none is open, `Some(false)` when it has nothing to reset.
+pub(crate) fn reset_options(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<bool> {
+    let w = app.prefs.as_mut()?;
+    let id = w.options_id()?;
+    Some(w.nested.reset_by_id(ctx, id))
 }
 
 /// Whether an options dialog is still over Preferences, including while its accepted OK closes it.
@@ -809,6 +836,14 @@ pub(crate) fn set_by_command(app: &mut VectorcraftApp, key: &str, on: bool) -> R
     if let Some(w) = app.prefs.as_mut() {
         w.read_external(key, &json!(on));
     }
+    Ok(())
+}
+
+/// Sets the on/off preference `key` to `on` from a control outside the window: the host is asked to save it, as OK in
+/// the window asks, and an open window shows it unless the person changed that row there.
+pub(crate) fn save_switch(app: &mut VectorcraftApp, key: &str, on: bool) -> Result<(), String> {
+    set_by_command(app, key, on)?;
+    app.prefs_changed = true;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Swatches panel: a row of the proxy, the find field and the view buttons, Recent Colors (hidden by
 //! the panel menu's Show Recent Colors), thumbnail grid or list, color groups inline (each folder row followed by
-//! its swatches; as folders to open with Open Swatch Color Groups as Folders), None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
+//! its swatches; as folders to open with the panel menu's Open Swatch Color Groups as Folders), None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
 //! [`SwatchesPanel`]; this file feeds it the document's swatches and runs what it reports.
 //!
 //! Swatches drag to reorder, into and out of colour groups (`swatch.move`) and onto art (the active
@@ -9,7 +9,9 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -324,7 +326,7 @@ pub(crate) struct BodyInputs {
     #[memo_props(hash = "the Show Swatch Kinds filter")]
     kind: Kind,
     show_find: bool,
-    /// Whether color groups open as folders (Preferences › User Interface › Open Swatch Color Groups as Folders).
+    /// Whether color groups open as folders (the panel menu's Open Swatch Color Groups as Folders).
     folders: bool,
     open_group: Option<String>,
     focus: (bool, Option<egui::Id>),
@@ -685,18 +687,21 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     let labels = localized_labels(&data);
     // Without a selection the swatch of the active paint is highlighted.
     let picked = model.names();
-    let base = if picked.is_empty() { active.into_iter().collect() } else { picked };
+    let base = if picked.is_empty() { active.into_iter().collect() } else { picked.clone() };
     let Some(st) = app.session.active() else {
         app.ui.swatches_panel = model;
         return;
     };
+    let sel_names: Vec<String> = picked.into_iter().filter(|n| n == REGISTRATION || index.name_taken(&st.doc, n)).collect();
     let revision = (st.uid, st.revision);
     let lit = highlighted(&st.doc, &index, &base);
     let doc = Arc::clone(&st.doc);
     let start = dnd::DragStart::of(st, Arc::clone(&index));
-    // The row menu, the drop rules and the drag payload read the document, its reverts and the drag start alone, so
-    // the browser's rows replay while this version holds.
-    let host = start.version(st.revision);
+    // The row menu, the drop rules and the drag payload read the document, its reverts, the drag start and (for
+    // Make Gradient) the panel's selected swatches, so the browser's rows replay while this version holds.
+    let mut host_hasher = DefaultHasher::new();
+    (start.version(st.revision), &sel_names).hash(&mut host_hasher);
+    let host = host_hasher.finish();
     let document = st.uid;
     let reverts = st.reverts;
     let folder = model.navigation.open.as_ref().map(|folder| folder.name.as_str());
@@ -730,7 +735,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                     SwatchKey::Swatch(name) => row_icons(shown_app, &index, name),
                     _ => vec![],
                 })
-                .row_items(|key| row_items(shown_app, &index, key))
+                .row_items(|key| row_items(shown_app, &index, &sel_names, key))
                 .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
                 .host_version(host)
@@ -982,25 +987,50 @@ fn activate(app: &mut VectorcraftApp, key: &SwatchKey) {
     }
 }
 
+/// Solid non-reserved swatch names that `Make Gradient` will turn into evenly spaced stops for row `key`.
+/// On a swatch row, uses the panel's selected swatches and color groups `sel` (in click order, groups expanded)
+/// when `key` is part of the selection; on a color group row, uses the group's solid swatches in order.
+fn gradient_targets(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String], key: &SwatchKey) -> Vec<String> {
+    match key {
+        SwatchKey::Swatch(name) => {
+            if !sel.iter().any(|n| n == name) {
+                return vec![];
+            }
+            actions::gradient_swatches_in(app, index, sel)
+        }
+        SwatchKey::Group(group) => actions::gradient_swatches_in(app, index, std::slice::from_ref(group)),
+        _ => vec![],
+    }
+}
+
 /// The row menu's items for `key`: item actions target the clicked swatch or color group, independently of the paint
-/// or other selected rows. A swatch or group can be deleted while its menu is open, so the document is asked each pass.
-/// `index` holds the active document's names.
-fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<Entry<String>> {
+/// or other selected rows (except `Make Gradient`, which uses the selected solid swatches `sel` when the clicked row is
+/// selected, or a color group's solid swatches). A swatch or group can be deleted while its menu is open, so the
+/// document is asked each pass. `index` holds the active document's names.
+fn row_items(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String], key: &SwatchKey) -> Vec<Entry<String>> {
+    let can_make_gradient = gradient_targets(app, index, sel, key).len() >= 2;
     let (items, enabled) = match key {
-        SwatchKey::Swatch(name) => (
-            vec![("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch")), ("delete", tl!("Delete Swatch"))],
-            app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved()),
-        ),
-        SwatchKey::Group(group) => (
-            vec![
-                ("editGroup", tl!("Edit or Apply Color Group…")),
+        SwatchKey::Swatch(name) => {
+            let mut items = vec![("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch"))];
+            if can_make_gradient {
+                items.push(("makeGradient", tl!("Make Gradient")));
+            }
+            items.push(("delete", tl!("Delete Swatch")));
+            (items, app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved()))
+        }
+        SwatchKey::Group(group) => {
+            let mut items = vec![("editGroup", tl!("Edit or Apply Color Group…"))];
+            if can_make_gradient {
+                items.push(("makeGradient", tl!("Make Gradient")));
+            }
+            items.extend([
                 ("groupOptions", tl!("Color Group Options…")),
                 ("addToLibrary", tl!("Add to Library")),
                 ("ungroup", tl!("Ungroup Color Group")),
                 ("deleteGroup", tl!("Delete Swatch")),
-            ],
-            app.session.active().is_some_and(|st| index.is_group(&st.doc, group)),
-        ),
+            ]);
+            (items, app.session.active().is_some_and(|st| index.is_group(&st.doc, group)))
+        }
         _ => return vec![],
     };
     items.into_iter().map(|(id, label)| Entry::new(id.to_string(), label).enabled(enabled)).collect()
@@ -1008,6 +1038,11 @@ fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<
 
 /// Runs row menu item `command` on the clicked row `key`.
 fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
+    if command == "makeGradient" {
+        let targets = gradient_targets(app, &index_of(app), &selected(app), key);
+        let _ = actions::run_make_gradient(app, targets);
+        return;
+    }
     match (key, command) {
         (SwatchKey::Swatch(name), "options") => {
             app.run("ui.swatchOptions", json!({"name": name})).ok();
@@ -1092,10 +1127,11 @@ pub(super) fn paint_swatch(
     }
 }
 
-/// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`]); `false` when the pattern
-/// renders nothing.
+/// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`], and drawn again while it
+/// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing.
 fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
-    type Images = HashMap<PatternKey, (Option<egui::TextureHandle>, Rc<PatternUses>)>;
+    // Each image with which making of it this is: one made again takes the place of the one before.
+    type Images = HashMap<PatternKey, (u64, Option<egui::TextureHandle>, Rc<PatternUses>)>;
     thread_local! {
         static CACHE: crate::graphics::TexCache<Images> = crate::graphics::TexCache::default();
     }
@@ -1104,17 +1140,20 @@ fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, pai
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
     let cms = vectorcraft_color::cms::active();
     let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
-    let tex = CACHE.with(|c| c.borrow().get(&key).map(|(tex, _)| tex.clone())).unwrap_or_else(|| {
+    let kept = crate::ink_retry::KeptPicture::new(ctx, "pattern-swatches", &key);
+    let tries = kept.tries();
+    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone())).unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
-        let tex = pattern_image(doc, pattern, px)
+        let tex = kept
+            .draw(|| pattern_image(doc, pattern, px))
             .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() > 256 {
                 c.clear();
             }
-            c.insert(key, (tex.clone(), uses));
+            c.insert(key, (tries, tex.clone(), uses));
         });
         tex
     });
@@ -1565,6 +1604,7 @@ const KEEPS_GROUPS: &[&str] = &[
     "swatch.edit",
     "swatch.move",
     "swatch.merge",
+    "swatch.makeGradient",
     "swatch.duplicate",
     "swatch.addUsedColors",
     "swatch.sortByKind",

@@ -208,15 +208,32 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
-/// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
-pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
-    let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
-    given(None).or_else(|| given(Some(XLINK_NS))).map(|a| a.value())
+/// Does usvg read the attributes in the namespace `ns`: none, SVG, XLink or XML?
+pub(super) fn reads_namespace(ns: Option<&str>) -> bool {
+    matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI))
 }
 
-/// The id `<use>` `u` refers to, as usvg reads it.
-pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
-    Some(svgtypes::IRI::from_str(link_of(u)?).ok()?.0)
+/// The value of attribute `name` of `n`, in a namespace usvg reads attributes of ([`reads_namespace`]):
+/// that of the first when there are more.
+pub(super) fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
+    n.attributes().find(|a| a.name() == name && reads_namespace(a.namespace())).map(|a| a.value())
+}
+
+/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`,
+/// whichever comes first.
+pub(super) fn link<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
+    let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
+    given(None).or_else(|| given(Some(XLINK_NS)))
+}
+
+/// The link of `n`, as usvg reads it.
+pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    link(n).map(|a| a.value())
+}
+
+/// The id the link of `n` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    Some(svgtypes::IRI::from_str(link_of(n)?).ok()?.0)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
@@ -322,6 +339,15 @@ impl simplecss::Element for Element<'_, '_, '_> {
 pub(super) fn rule_matches(rule: &simplecss::Rule, n: XNode) -> bool {
     let tests = Tests { most_rules: u64::MAX, most_steps: u64::MAX, ..Tests::default() };
     rule.selector.matches(&Element { node: n, tests: &tests, subject: true })
+}
+
+/// Does usvg find that `selector` matches `n`? `steps` counts the tests; `None` once it passes `most`.
+pub(super) fn selector_matches(selector: &simplecss::Selector, n: XNode, steps: &mut u64, most: u64) -> Option<bool> {
+    let left = most.saturating_sub(*steps);
+    let tests = Tests { most_rules: left, most_steps: left, ..Tests::default() };
+    let found = selector.matches(&Element { node: n, tests: &tests, subject: true });
+    *steps = steps.saturating_add(1).saturating_add(tests.rules.get()).saturating_add(tests.steps.get());
+    (*steps <= most).then_some(found)
 }
 
 /// The bytes usvg copies for one declaration: three markers for `marker`, the resets and longhands
@@ -695,7 +721,7 @@ fn sheet_parts(css: &str) -> usize {
 /// the last of them. Those in a string, a comment or a function end none. The cascade, the search for
 /// colors and `simplecss` find the end of some of these in different places (a string with a line break or
 /// a `\`, a function in a function): from one of those on, every `;` and brace counts.
-fn attribute_parts(style: &str) -> usize {
+pub(super) fn attribute_parts(style: &str) -> usize {
     const ENDS: [char; 3] = [';', '{', '}'];
     // Do all find the end of a function that holds `inside` at the first `)`? It is one string, or has none.
     let plain = |inside: &str| {

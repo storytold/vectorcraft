@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
+use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
 
 pub use craft::i18n::Lang;
 
@@ -402,7 +403,7 @@ static SYSTEM: OnceLock<Lang> = OnceLock::new();
 /// The system language (cached). English when it can't be determined.
 pub fn system_lang() -> Lang {
     // Tests drive the UI by its English labels whatever the developer's locale is.
-    if cfg!(test) {
+    if crate::under_test() {
         return Lang::EN;
     }
     *SYSTEM.get_or_init(|| {
@@ -425,20 +426,16 @@ pub fn set_system_locales<S: AsRef<str>>(tags: &[S]) {
 }
 
 /// Position in [`offered`] of the language the UI is drawn in this frame. The app keeps one
-/// index for the whole process. Unit tests keep one per thread, as `ui_mirror!` keeps the
-/// shortcut and workspace mirrors, so a language one test sets does not change the language of
-/// the tests running beside it on other threads.
+/// index for the whole process. Tests keep one per thread, so a language one test sets does not
+/// change the language of the tests running beside it on other threads.
 fn current_index() -> &'static AtomicUsize {
-    #[cfg(not(test))]
-    {
-        static CURRENT: AtomicUsize = AtomicUsize::new(0);
-        &CURRENT
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static AtomicUsize = Box::leak(Box::default()));
+        return OF_THREAD.with(|c| *c);
     }
-    #[cfg(test)]
-    {
-        thread_local!(static CURRENT: &'static AtomicUsize = Box::leak(Box::default()));
-        CURRENT.with(|c| *c)
-    }
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    &CURRENT
 }
 
 /// Set the UI language for drawing (the shell calls this once per frame from the preference), so
@@ -814,19 +811,6 @@ const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
 /// The catalog context of [`TEXT_ITEM_LOSSES`].
 const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
 
-/// The setting names in `LOSSES` in `crates/engine/src/cmd/library/text.rs`.
-const TEXT_ITEM_LOSSES: [&str; 9] = [
-    "effects",
-    "transparency",
-    "fills",
-    "strokes",
-    "perspective",
-    "flow around wrap objects",
-    "text wrap",
-    "slice options",
-    "attributes (such as a URL or note)",
-];
-
 /// Translates a list of text item settings with the engine's commas and final "and".
 fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     let translate =
@@ -1035,21 +1019,4 @@ pub fn name_sort_key(name: &str) -> String {
             c => c,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod picker_order_tests {
-    use super::*;
-
-    #[test]
-    fn picker_lists_english_first_then_names_alphabetically() {
-        let order = Lang::for_picker();
-        assert_eq!(order.first().map(|l| l.code()), Some(Lang::EN.code()));
-        assert_eq!(order.len(), Lang::all().count());
-        let keys: Vec<String> = order[1..].iter().map(|l| name_sort_key(l.name())).collect();
-        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
-        assert_eq!(name_sort_key("Čeština"), "cestina");
-        assert_eq!(name_sort_key("Türkçe"), "turkce");
-        assert_eq!(name_sort_key("Łącza"), "lacza");
-    }
 }

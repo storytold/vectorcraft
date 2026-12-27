@@ -60,6 +60,17 @@ pub(super) const CLIPS_LEFT_OUT: &str =
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
 
+/// Warning: type filled and stroked with text knockout off stayed type though the strokes of its glyphs
+/// overlap other glyphs ([`super::builder`]).
+pub(super) const STROKES_KNOCK_OUT: &str = "some see-through text that is filled and stroked has text knockout turned off: \
+     where only the stroke of a letter reaches another letter, the two do not show through each other as in the file";
+
+/// Warning: where glyphs in text with replacement text overlap, their see-through strokes are over the fills
+/// of all of them, and strokes on the same type object do not show through each other ([`super::builder`]).
+pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has see-through strokes: \
+     where its letters overlap, the strokes are over the fills of all of them, \
+     and strokes on the same type object do not show through each other";
+
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
@@ -306,18 +317,29 @@ pub const RESHAPED_TEXT_NOTE: &str =
 pub const CONFLICTING_GLYPHS_NOTE: &str =
     "text that uses a different glyph for a character than the rest of its font (such as an alternate letter) was kept as outlines";
 
+/// Warning: see-through, blended or masked type whose glyphs overlap and show through each other (text
+/// knockout off, or glyphs of two text objects, ISO 32000-1, 9.3.8) was kept as outlines: one type object
+/// draws its glyphs as one.
+pub const OVERLAPPING_GLYPHS_NOTE: &str = "text whose overlapping letters show through each other was kept as outlines";
+
+/// [`OVERLAPPING_GLYPHS_NOTE`] where the steps to tell whether the glyphs overlap ran out
+/// ([`super::overlap`]).
+pub(super) const UNTOLD_OVERLAPS_NOTE: &str = "text too complex to tell whether its overlapping letters show through each other was kept as outlines";
+
 /// The end of the warning that glyphs whose characters the file doesn't name were kept as
 /// outlines, after "text in" and the font's name.
 pub const UNNAMED_CHARACTERS_NOTE: &str = "whose characters the file doesn't name (U+FFFD) was kept as outlines";
 
 /// Is `note` one of the warnings that glyphs were kept as outlines ([`OUTLINED_TEXT_NOTE`],
 /// [`UNMATCHED_GLYPHS_NOTE`], [`RESHAPED_TEXT_NOTE`], [`CONFLICTING_GLYPHS_NOTE`],
-/// [`UNNAMED_CHARACTERS_NOTE`])?
+/// [`OVERLAPPING_GLYPHS_NOTE`], [`UNNAMED_CHARACTERS_NOTE`])?
 pub fn is_outlines_note(note: &str) -> bool {
     note == OUTLINED_TEXT_NOTE
         || note == UNMATCHED_GLYPHS_NOTE
         || note == RESHAPED_TEXT_NOTE
         || note == CONFLICTING_GLYPHS_NOTE
+        || note == OVERLAPPING_GLYPHS_NOTE
+        || note == UNTOLD_OVERLAPS_NOTE
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 
@@ -467,6 +489,28 @@ fn page_read_result<T>(result: Result<T, PdfError>) -> Result<T, PdfError> {
     })
 }
 
+/// The document a PDF is read into, with no artboards and layers yet.
+fn blank_document(opts: &ImportOptions) -> Document {
+    let mut doc = Document::new(1.0, 1.0);
+    doc.title = "Imported PDF".into();
+    doc.artboards.clear();
+    doc.layers.clear();
+    if !opts.default_swatches {
+        doc.swatches.clear();
+        doc.swatch_groups.clear();
+    }
+    doc
+}
+
+/// Makes `doc` a CMYK document, with the CMYK default swatches when `opts` has it take the defaults.
+fn make_cmyk(doc: &mut Document, opts: &ImportOptions) {
+    doc.color_mode = ColorMode::Cmyk;
+    if opts.default_swatches {
+        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
+        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    }
+}
+
 /// [`read_with_reader_options`] of `original`, the PDF `bytes` read with `reader`.
 fn read_opened(
     bytes: &[u8],
@@ -491,10 +535,7 @@ fn read_opened(
     let mut settings = interpreter_settings(sink.clone(), incomplete.clone());
     ocgs.set_interpreter_visibility(&mut settings, all_on);
 
-    let mut doc = Document::new(1.0, 1.0);
-    doc.title = "Imported PDF".into();
-    doc.artboards.clear();
-    doc.layers.clear();
+    let mut doc = blank_document(opts);
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
     b.strokes_in_range = opts.strokes_in_range;
@@ -562,25 +603,19 @@ fn read_opened(
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
         let placed = ai && !scan.shadings.is_empty();
-        // The see-through text is matched to the paths drawn too, when what the walk found of it
-        // depends on the path after it: the interpreter leaves out some paths the walk counts, as of
-        // a shading it can't read.
-        let varies = scan.see_through_text_varies();
-        let count = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
-        let drawn = (tied || placed || varies).then(count).flatten();
-        let counted = (tied || placed) && drawn == Some(scan.paints.len());
+        let drawn = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
+        let counted = (tied || placed) && drawn() == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {
             scan.inks.clear();
         }
-        // Without a count the page's see-through text is told as one, the same as before each path.
-        scan.match_see_through_text(drawn);
         if route {
             let mut seen = HashSet::new();
             let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
+        b.measure_type3(&mut scan, pdf.xref(), &settings);
         let mut ctx = Context::new(xf, view, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);
@@ -718,9 +753,7 @@ fn read_opened(
     }
     // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
     if b.colors.cmyk_document() {
-        doc.color_mode = ColorMode::Cmyk;
-        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
-        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+        make_cmyk(&mut doc, opts);
     }
     // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
     let icc_cmyk = b.colors.icc_cmyk;

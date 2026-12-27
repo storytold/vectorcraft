@@ -530,6 +530,38 @@ fn opacity(p: &Value) -> f32 {
     (num(p, "opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32
 }
 
+/// The blend mode raster effect `e` paints with (`None`: not a raster effect, or one without).
+pub fn effect_mode(e: &Effect) -> Option<BlendMode> {
+    raster_effects(std::slice::from_ref(e)).first().and_then(RasterFx::mode)
+}
+
+/// The raster effects of `n` and its painted fills and strokes below `row`.
+/// Guides and clipping paths that paint nothing have no raster effects.
+pub fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
+    if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
+        return vec![];
+    }
+    let rows = n.appearance.items.iter().take(row).filter(|i| crate::draws_effects(n, i)).map(AppearanceItem::effects);
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| raster_effects_of(e, n.id.0)).collect()
+}
+
+/// Whether all raster effects paint below their source, with no effect on a row at or above `over`.
+pub fn below_only_from(n: &Node, over: usize) -> bool {
+    let over = n.appearance.items.iter().skip(over).filter(|i| crate::draws_effects(n, i));
+    raster_fx_below(n, n.appearance.items.len()).iter().all(RasterFx::is_below) && over.flat_map(|i| raster_effects(i.effects())).next().is_none()
+}
+
+/// The index of the first appearance row with art below it, ignoring the painted type frame.
+pub fn over_art_without_frame(n: &Node) -> usize {
+    let items = &n.appearance.items;
+    let painted = items.iter().position(crate::paints).map_or(items.len(), |i| i + 1);
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
+        painted.min(n.appearance.contents_at())
+    } else {
+        painted
+    }
+}
+
 /// The visible raster effects of `effects`, in stack order, each following the Transform effects
 /// listed after it ([`followed`]). This is for lists whose Transform effects have been applied, and
 /// for asking which effects there are: one listed before a Transform effect with Random on is read as
@@ -594,6 +626,13 @@ pub fn has_raster_effects(n: &Node) -> bool {
     raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
 }
 
+/// Whether visible raster effects can create pixels without painted input.
+pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| {
+        e.paints_without_input() && (e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some())
+    })
+}
+
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
@@ -605,7 +644,7 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usi
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
         }
-        raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
+        paints_without_input(effects)
     };
     let mut item_draws = |i: &AppearanceItem| {
         // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
@@ -1089,21 +1128,36 @@ pub(crate) fn image_draws(effects: &[Effect], moves_art: &[usize], seed: u64) ->
 /// effects and moves with them, its pixel grid and room around the art included, with what the
 /// raster effects between the two paint; each copy, and each copy of a copy, carries the same image
 /// ([`stage_maps`]). `None` when there is no such Transform effect, when another visible effect is
-/// listed after them ([`placed_image_end`]), or when their copies pass that limit.
+/// listed after them ([`placed_image_end`]), when their copies pass that limit, or when `n` is in the
+/// art of a symbol instance that images are placed of and passes the limits with those images.
 pub fn rasterize_stage(n: &Node) -> Option<Vec<usize>> {
-    last_image_run(&n.appearance.effects, moves_art(n), n.id.0).and_then(|run| run.tail.is_empty().then_some(run.at))
+    let run = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
+    (run.tail.is_empty() && fits_in_symbols(n)).then_some(run.at)
+}
+
+/// Do the images that the effects of `n` place fit in the limits with those around the symbol
+/// instances whose art `n` is in ([`ImageMarks::symbol_images`]), [`MAX_IMAGE_DRAWS`] and
+/// [`MAX_IMAGE_DEPTH`]? Past them the Transform effects move the art of the image. An object that no
+/// such image is around is within them: its own list was counted as a whole ([`ImageDraws::fit`]).
+fn fits_in_symbols(n: &Node) -> bool {
+    let Some(marks) = n.extras().image_marks.as_ref().filter(|marks| marks.symbol_images > 0) else { return true };
+    image_draws(&n.appearance.effects, moves_art(n), n.id.0).is_none_or(|(draws, inside)| {
+        draws.saturating_mul(marks.draws.max(1)) <= MAX_IMAGE_DRAWS && marks.symbol_images.saturating_add(inside) <= MAX_IMAGE_DEPTH
+    })
 }
 
 /// Where the effects of `n` split when raster effects are listed after the Transform effects that move
 /// the image of a Rasterize effect ([`rasterize_stage`]): the index after the last of those Transform
 /// effects. The effects before it place the image, and the raster effects from it on paint around
 /// what they place ([`crate::placed_image_group`]). `None` when no raster effect is listed after
-/// them, and past [`MAX_IMAGE_DRAWS`]. Also `None` when any other effect is: a geometry effect
+/// them, and past [`MAX_IMAGE_DRAWS`], the images around a symbol instance that `n` is in the art of
+/// counted. Also `None` when any other effect is: a geometry effect
 /// listed there reshapes the art, not its pixels, so the image is made of the reshaped art, as when
 /// no Transform effect is listed between the Rasterize effect and that one.
 pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
     let ImageRun { at, tail, .. } = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
-    (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
+    let paints = !tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image));
+    (paints && fits_in_symbols(n)).then(|| at.last().map(|i| i + 1)).flatten()
 }
 
 /// The renderer draws at most this many of an object's Rasterize effects, the last ones.
@@ -1474,13 +1528,20 @@ pub(crate) fn paints_on_copies(e: &Effect) -> bool {
     e.visible && (follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
 }
 
-/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
-/// listed before it, and with `rows` those of the object's fills and strokes? They do when every
-/// visible effect in `before` is a geometry effect or one that copies carry ([`carried`]), and there
-/// is a raster effect that paints: one in `before` ([`paints_on_copies`]) or, with `rows`, one on a
-/// fill or stroke.
+/// Is `e` a visible effect that each copy carries: a raster effect ([`carried`]) or Crop Marks?
+pub(crate) fn on_copies(e: &Effect) -> bool {
+    (e.visible && carried(&e.id)) || crate::marks::draws_marks(e)
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects and Crop Marks among
+/// `before`, the effects listed before it, and with `rows` the raster effects of the object's fills
+/// and strokes? They do when every visible effect in `before` is a geometry effect, a color
+/// adjustment, which recolors all the copies, or one that copies carry ([`on_copies`]), and there is
+/// one that paints: a raster effect ([`paints_on_copies`]) or Crop Marks in `before` or, with `rows`,
+/// a raster effect on a fill or stroke.
 pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone, rows: bool) -> bool {
-    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || carried(&e.id)) && (rows || before.clone().any(paints_on_copies))
+    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || crate::is_adjustment(&e.id) || on_copies(e))
+        && (rows || before.clone().any(|e| paints_on_copies(e) || crate::marks::draws_marks(e)))
 }
 
 /// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none
@@ -1741,13 +1802,17 @@ thread_local! {
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
+    /// Whether those groups, layers and live objects have an Offset Path effect ([`LaterGroups::offsets`]).
+    static LATER_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
-/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Outline
-/// Stroke effect among those effects counts until then too ([`crate::reshape::OutlinedMembers`]).
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Offset Path
+/// effect among those effects ([`LATER_OFFSET`]) and an Outline Stroke effect
+/// ([`crate::reshape::OutlinedMembers`]) count until then too.
 pub(crate) struct LaterGroups {
     was: Affine,
+    offset: bool,
     _outlined: crate::reshape::OutlinedMembers,
 }
 
@@ -1760,23 +1825,31 @@ impl LaterGroups {
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
-        let was = LATER_GROUPS.with(|l| l.get());
+        let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
+        LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
+        LaterGroups { was, offset, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let counted: Vec<Effect> = fx.iter().copied().filter(|e| matches!(&*e.id, "distort.transform" | "path.outlineStroke")).cloned().collect();
+        let counted = |e: &&Effect| matches!(&*e.id, "distort.transform" | "path.offsetPath" | "path.outlineStroke");
+        let counted: Vec<Effect> = fx.iter().copied().filter(counted).cloned().collect();
         Self::enter_effects(&counted, seed)
+    }
+
+    /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
+    pub(crate) fn offsets() -> bool {
+        LATER_OFFSET.with(|l| l.get())
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
         LATER_GROUPS.with(|l| l.set(self.was));
+        LATER_OFFSET.with(|l| l.set(self.offset));
     }
 }
 

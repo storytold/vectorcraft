@@ -11,7 +11,7 @@ use vectorcraft_tools::ToolKey;
 
 use crate::VectorcraftApp;
 
-mod held_tool;
+pub(crate) mod held_tool;
 mod labels;
 mod presentation;
 
@@ -100,8 +100,12 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         app.status(why);
         return;
     }
-    // Tab's Panels toggle fired from the palette, a menu or automation: the framework toggles the panels itself.
-    if ChromeCommand::from_ref(command).is_some() {
+    // Tab's Panels toggle fired from the palette, a menu or automation: the framework toggles the panels itself, in the
+    // next pass. The key's toggle ran in the pass its key went down.
+    if let Some(chrome) = ChromeCommand::from_ref(command) {
+        if chrome == ChromeCommand::TogglePanels && fired.source != FireSource::Key {
+            crate::panel_docking::note_tab(app);
+        }
         if picked {
             crate::palette::record_pick(app, command);
         }
@@ -176,8 +180,12 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         && command.id == "window.panel"
         && let Some(panel) = command.params.get("panel").and_then(serde_json::Value::as_str)
     {
-        match crate::panel_docking::reveal_panel(app, panel) {
-            Ok(_) => crate::palette::record_pick(app, command),
+        let shown = match crate::prefs_dialog::moved::of_command(command) {
+            Some(setting) => crate::prefs_dialog::moved::open(app, setting),
+            None => crate::panel_docking::reveal_panel(app, panel).map(drop),
+        };
+        match shown {
+            Ok(()) => crate::palette::record_pick(app, command),
             Err(e) => app.status(e),
         }
         return;
@@ -516,6 +524,14 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
             && let Some(delta) = keyboard_grid_delta(app, direction)
         {
             params["gridDelta"] = json!([delta.x, delta.y]);
+        }
+        // With the Shared Points tool, what a drag of the points would take along moves with them.
+        let view = app.view_info();
+        if !patterns_only && app.session.active().is_some_and(|d| !d.selection.anchors.is_empty()) {
+            let with = app.session.tool_nudged_along(view);
+            if !with.is_empty() {
+                params["with"] = json!(with);
+            }
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);

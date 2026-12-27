@@ -47,6 +47,3 @@ pub fn menu() -> Vec<Node> {
         ),
     ]
 }
-
-#[cfg(test)]
-mod tests;

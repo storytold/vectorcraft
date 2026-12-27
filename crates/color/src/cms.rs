@@ -182,6 +182,9 @@ pub enum CmsError {
     UnknownProfile(String),
     #[error("invalid ICC profile: {0}")]
     BadProfile(String),
+    /// A sound profile whose lookup tables hold more values than a transform is built from.
+    #[error("invalid ICC profile: its lookup tables are too large")]
+    LargeTables,
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("cannot read profile: {0}")]
@@ -1350,6 +1353,23 @@ impl Cms {
                 (Color::Cmyk { c, m, y, k }, false)
             }
             Color::Gray { .. } | Color::Lab { .. } => (*c, false),
+        }
+    }
+
+    /// Whether the context's CMYK space has these ICC profile bytes.
+    pub fn has_cmyk_icc(&self, bytes: &[u8]) -> bool {
+        match &self.cmyk {
+            CmykSpace::Icc(profile) => profile.has_bytes(bytes),
+            _ => icc_bytes(&self.settings.cmyk).is_ok_and(|own| &*own == bytes),
+        }
+    }
+
+    /// Express a colour from this context in another CMYK space.
+    pub fn inks_in(&self, dest: &Cms, color: &Color, intent: Intent) -> [f32; 4] {
+        match color {
+            Color::Cmyk { .. } => dest.to_cmyk(&self.convert_into(dest, color, intent), intent),
+            Color::Rgb { .. } => dest.srgb_to_cmyk(self.display_rgb(color), intent),
+            _ => dest.to_cmyk(color, intent),
         }
     }
 

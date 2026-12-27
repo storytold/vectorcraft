@@ -402,11 +402,10 @@ fn is_modified(r: &Value) -> bool {
 /// The status bar shows the line `done` makes of the reply `r` with the reply's `warnings`, or the
 /// error.
 fn report(app: &mut VectorcraftApp, r: Result<Value, String>, done: impl FnOnce(&Value) -> String) {
-    let msg = match r {
-        Ok(v) => with_warnings(done(&v), &v),
-        Err(e) => e,
-    };
-    app.status(msg);
+    match r {
+        Ok(v) => crate::io::show_with_notes(app, with_warnings(done(&v), &v), crate::io::notes_of(&v)),
+        Err(e) => app.status(e),
+    }
 }
 
 /// The status bar's line for `n` relinked images.
@@ -1040,6 +1039,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let row_ids = &cache.row_ids;
     let thumbs = super::layers::link_thumbnails(ui.ctx());
     let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let nodes = crate::ink_retry::InkRetry::new(ui.ctx(), super::layers::LINK_THUMBS, &nodes);
     let (thumbs, nodes) = (&thumbs, &nodes);
     let ppp = ui.ctx().pixels_per_point();
 

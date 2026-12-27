@@ -78,20 +78,22 @@ pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
     LiveBrushes, brush_art_bounds_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines, effect_cull_bounds,
-    export_clip_bounds, export_cull_bounds, export_measures_paint, measuring_left_out, painted_brush_width, painted_cull_bounds, painted_reach,
-    painted_reach_without, paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage, sharing_live_brushes, three_d_art_bounds,
-    with_reach_around,
+    export_clip_bounds, export_cull_bounds, export_measures_paint, measuring_left_out, painted_brush_tip, painted_brush_width, painted_cull_bounds,
+    painted_reach, painted_reach_without, paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage, sharing_live_brushes,
+    three_d_art_bounds, with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use brush_reach::made_brush_art_bounds;
-pub(crate) use brush_reach::{brush_art_bounds, pieces_bounds, pieces_outline};
+pub(crate) use brush_reach::{brush_art_bounds, brush_art_bounds_each, pieces_bounds, pieces_outline};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
 pub(crate) use pixels::{DrawWork, paint_names};
-pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects, without_own_effects};
+pub(crate) use predicates::{
+    draws_type_rows, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects, without_own_effects,
+};
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
     draws_in_bands, effects_in_source_colors, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks,

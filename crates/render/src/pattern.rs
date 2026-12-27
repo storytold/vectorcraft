@@ -3,7 +3,8 @@
 //! A pattern paint is drawn as a repeating image: the tiling's rectangular super-tile
 //! ([`PatternDef::period`]) is rasterized at the device scale it is painted at, rounded up to a
 //! power of two and capped ([`raster_scale`]), and used as an image paint with `Extend::Repeat`,
-//! with the paint transform mapping pixels → pattern space → document. Tiles are cached per
+//! with the paint transform mapping pixels → pattern space → document. A tile that is squeezed too
+//! far below a pixel to be repeated is averaged down first ([`repeat`]). Tiles are cached per
 //! pattern name, raster scale, undecoded-image mark setting and ink plane (see [`crate::ink`]) within
 //! [`lru::PATTERN_BUDGET`]. A tile is used while the pattern's definition is the one it was
 //! rasterized from (art `Arc` identity, tile, tile type, overlap): the pattern's "revision", and,
@@ -25,9 +26,9 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Point, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType};
+use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType, raster_scale};
 use vectorcraft_doc::{ColorMode, Document, Node};
-use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
+use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
@@ -38,8 +39,7 @@ use crate::lru::{self, FrameCache};
 use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer};
 
-/// Largest super-tile raster side (pixels).
-const MAX_TILE_PX: f64 = 2048.0;
+mod repeat;
 
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
@@ -437,15 +437,6 @@ pub(crate) fn hash_tiling(def: &PatternDef, h: &mut impl Hasher) {
     (def.overlap.right_in_front, def.overlap.bottom_in_front).hash(h);
 }
 
-/// Power-of-two raster scale for a pattern seen at device scale `s`, capped so the super-tile
-/// stays under [`MAX_TILE_PX`].
-pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
-    let s = s.clamp(1e-3, 1e3);
-    let p2 = 2f64.powf(s.log2().ceil());
-    let cap = MAX_TILE_PX / period.0.max(period.1).max(1e-6);
-    p2.min(cap).max(1e-3)
-}
-
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them. When it draws Rasterize images in bands, `band_pixels` is what the enclosing
 /// pass has charged for bands. Returns the pixmap, whether an image is left out, whether the tile
@@ -690,7 +681,7 @@ pub(crate) fn tile_depth() -> u32 {
 /// nested past [`MAX_TILE_DEPTH`] (effect images, shadows, sampled art) is not used where that
 /// pattern can be drawn as tiles.
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> T {
-    let keep = !vectorcraft_effects::requires_complete_outlines();
+    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let (mut r, swatch) = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         // Outside a render, no [`TileFrame`] is open.
@@ -787,10 +778,9 @@ fn set_stand_in(ctx: &mut RenderContext, def: &PatternDef, f: &Frame) -> bool {
     true
 }
 
-/// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
-/// frame `f` paints it. `r`, which paints with it, is charged for the tile's contour fallbacks and
-/// band pixels. `false`, with no paint set, when it paints nothing: a pattern without art or placed
-/// by a transform without an inverse, or a missing one on a separation's plate
+/// Set a pattern paint on `ctx` for frame `f`. Record the tile's contour fallbacks, band pixels, and
+/// whether fitting it can depend on the frame size. Return `false` for empty art, a placement that
+/// has no inverse on its own or in the frame, or a missing pattern on a separation's plate
 /// ([`set_placeholder`]).
 pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, r: &mut Renderer) -> bool {
     let (doc, ink) = (f.doc, f.ink);
@@ -837,7 +827,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     };
     let cms = vectorcraft_color::cms::active();
     // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
-    let keep = !vectorcraft_effects::requires_complete_outlines();
+    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let charged = &r.band_pixels;
     let current = |e: &TileEntry| {
         e.brush_plate.as_ref() == f.brush_plate
@@ -953,8 +943,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
             let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
-            let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
-            let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
+            let (w, h) = def.raster_size(scale);
             let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
             let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();
@@ -1053,7 +1042,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         }
     };
     let xf = near_placement(*ctx.transform(), xf, (pw, ph), (sx, sy));
-    set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images);
+    let Some(sized_by_frame) = set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images) else { return false };
+    r.stats.view_sized += usize::from(sized_by_frame);
     true
 }
 
@@ -1073,14 +1063,17 @@ fn near_placement(view: Affine, xf: Affine, (w, h): (f64, f64), (sx, sy): (f64, 
     if near.is_finite() { near } else { xf }
 }
 
-/// Set tile `pm`, `sx` × `sy` pixels a pattern unit, repeating as `ctx`'s paint, with paint
-/// transform `xf`.
-fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, (sx, sy): (f64, f64), smooth_images: bool) {
+/// Set tile `pm` as `ctx`'s repeating paint at `scale` pixels per pattern unit with transform `xf`.
+/// Return whether fitting the tile can depend on frame size, or `None` if the placement has no inverse in the frame.
+fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, scale: (f64, f64), smooth_images: bool) -> Option<bool> {
+    let repeat::Fitted { pixmap, xf, x_extend, y_extend, sized_by_frame } =
+        repeat::fit(*ctx.transform(), pm, xf, scale, (ctx.width(), ctx.height()))?;
     // With image smoothing off the tile is drawn with hard pixel edges, as its images were.
     let quality = if smooth_images { ImageQuality::Medium } else { ImageQuality::Low };
-    let sampler = ImageSampler { x_extend: Extend::Repeat, y_extend: Extend::Repeat, quality, alpha: 1.0 };
-    ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
-    ctx.set_paint_transform(xf * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
+    let sampler = ImageSampler { x_extend, y_extend, quality, alpha: 1.0 };
+    ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pixmap), sampler });
+    ctx.set_paint_transform(xf);
+    Some(sized_by_frame)
 }
 
 /// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`². In a

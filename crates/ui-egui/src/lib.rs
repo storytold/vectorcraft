@@ -77,6 +77,7 @@ pub mod hang_beacon;
 pub mod i18n;
 pub mod icon_data;
 pub mod icons;
+mod ink_retry;
 pub mod io;
 pub mod keymap;
 pub mod language_packs;
@@ -128,14 +129,37 @@ pub mod updates_ui;
 pub mod workspaces;
 
 #[cfg(test)]
-use tests::{
-    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, removeanchors as tests_removeanchors,
-    svg as tests_svg, synthetic as tests_synthetic, sysclip as tests_sysclip,
-};
+use testing::control_bar as tests_removeanchors;
 #[cfg(test)]
-mod testing;
+use tests::{
+    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, svg as tests_svg,
+    synthetic as tests_synthetic, sysclip as tests_sysclip,
+};
+/// What the interface's tests drive it with. It is part of this crate only in its own tests and with the feature
+/// `testing`, which only dev-dependencies turn on.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 #[cfg(test)]
 mod tests;
+
+/// Whether a test runs the interface: one of this crate, or one of the crates that hold its other tests.
+#[cfg(test)]
+const fn under_test() -> bool {
+    true
+}
+
+/// [`under_test`] in a build with the feature `testing`, which the app can be in too: a workspace's tests build both.
+#[cfg(all(not(test), feature = "testing"))]
+fn under_test() -> bool {
+    testing::in_test_crate()
+}
+
+/// [`under_test`] in every other build: no.
+#[cfg(not(any(test, feature = "testing")))]
+const fn under_test() -> bool {
+    false
+}
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
@@ -356,7 +380,7 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
-    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    /// The set Keyboard Shortcuts last migrated to the newer defaults, so a repaint does not repeat it.
     pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
@@ -484,16 +508,19 @@ pub struct VectorcraftApp {
     /// A test's clock for [`Self::tick`] and the progress window's delay, replacing the monotonic
     /// clock so idle scheduling can be driven one simulated frame at a time (production always
     /// leaves this `None`).
-    #[cfg(test)]
-    pub(crate) now_override: Option<f64>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub now_override: Option<f64>,
     /// The instant `now_override`'s zero stands for, so [`Self::instant`] reads the same test clock
     /// as an [`craft::ui::runtime::motion::Instant`].
-    #[cfg(test)]
-    pub(crate) clock_origin: craft::ui::runtime::motion::Instant,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub clock_origin: craft::ui::runtime::motion::Instant,
     /// An error the next tool choice returns before the engine sees it ([`Self::try_select_tool`]),
     /// so tests can drive a failed switch (production has no such field).
-    #[cfg(test)]
-    pub(crate) fail_next_tool_choice: Option<String>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fail_next_tool_choice: Option<String>,
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,

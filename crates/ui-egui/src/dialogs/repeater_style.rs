@@ -21,10 +21,10 @@ use vectorcraft_doc::repeater_sources::SourceSelection;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
 
 use crate::VectorcraftApp;
-use crate::panels::layers::{NodeThumb, NodeThumbs, link_thumbnails};
+use crate::panels::layers::{LINK_THUMBS, NodeThumb, NodeThumbs, link_thumbnails};
 use crate::panels::repeater::{dimmed_for, layout_option, selected_template};
 
-mod adjustment;
+pub(crate) mod adjustment;
 
 pub(crate) const KEY: &str = "repeaterStyle";
 type Command = (&'static str, Value);
@@ -276,6 +276,7 @@ fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<
                 let ctx = painter.painter.ctx();
                 let store = link_thumbnails(ctx);
                 let nodes = NodeThumbs::new(&doc, |id| (art.id == id).then(|| art.clone()));
+                let nodes = crate::ink_retry::InkRetry::new(ctx, LINK_THUMBS, &nodes);
                 let request = ThumbRequest::for_cell(rect.width().max(rect.height()), painter.pixels_per_point());
                 let state = store.state(ctx, &nodes, &NodeThumb { uid, node: art.id }, &request, Priority::VISIBLE);
                 store.paint(painter, rect, &state, &ThumbPaint::default());
@@ -338,86 +339,13 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
 
-    /// The window's dialogs with Repeater Style open over a Repeater of two sources, named First and Second.
-    fn dialog() -> Panel {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        for (x, name) in [(150, "First"), (170, "Second")] {
-            let id = app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
-            app.session
-                .edit("Name", |doc, _| {
-                    doc.node_mut(NodeId(id)).unwrap().name = Some(name.to_owned());
-                    Ok(())
-                })
-                .unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("object.repeater.make", json!({})).unwrap();
-        let mut panel = Panel::new(app, |app, ui| {
-            app.ui_ctx = Some(ui.ctx().clone());
-            if let Some(dialogs) = app.dialogs() {
-                dialogs.with(|host| host.run(ui));
-            }
-            crate::dialogs::host::pump(app, ui.ctx());
-        });
-        open(&mut panel.app()).unwrap();
-        panel.frame();
-        panel.frame();
-        panel
-    }
+    include!("../tests/support/dialogs/repeater_style/tests.rs");
 
     /// The selected Repeater's sources, in order.
     fn sources(panel: &Panel) -> Vec<NodeId> {
         let app = panel.app();
         let state = app.session.active().unwrap();
         repeated_art(&state.doc, state.selection.objects[0]).unwrap().iter().map(|source| source.id).collect()
-    }
-
-    fn option(panel: &Panel, key: &str) -> Value {
-        panel.app().session.execute("object.repeater.info", &json!({})).unwrap()["repeaters"][0][key].clone()
-    }
-
-    fn steps(panel: &Panel) -> usize {
-        panel.app().session.active().unwrap().history.undo.len()
-    }
-
-    /// Types `text` into Minimum Separation and leaves the field with Tab. Enter would also press the dialog's Close.
-    fn type_separation(panel: &mut Panel, text: &str) {
-        panel.click_role("Minimum Separation", Role::SPIN_BUTTON);
-        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-        panel.type_text(text);
-        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-        panel.frame();
-    }
-
-    /// Where Close, the first and last buttons of the source row, Randomize Sources and Minimum Separation are, once
-    /// the dialog has taken its size.
-    fn rects(panel: &mut Panel) -> Vec<egui::Rect> {
-        for _ in 0..3 {
-            panel.frame();
-        }
-        let buttons = ["Close", "Add Symbol", "Move Later", "Randomize Sources"].map(|name| (name, Role::BUTTON));
-        buttons.into_iter().chain([("Minimum Separation", Role::SPIN_BUTTON)]).map(|(name, role)| panel.rect_role(name, role)).collect()
-    }
-
-    /// Whether Replace, Remove, Move Earlier and Move Later are on.
-    fn source_buttons(panel: &Panel) -> [bool; 4] {
-        ["Replace", "Remove", "Move Earlier", "Move Later"].map(|name| panel.enabled_role(name, Role::BUTTON))
-    }
-
-    /// Selecting a source turns on the buttons that act on it and moves no control of the dialog (#13886).
-    #[test]
-    fn selecting_a_source_keeps_the_dialog_in_place() {
-        let mut panel = dialog();
-        let before = rects(&mut panel);
-        assert_eq!(source_buttons(&panel), [false; 4], "no source is selected");
-        panel.click("First");
-        assert_eq!(rects(&mut panel), before);
-        assert_eq!(source_buttons(&panel), [false, true, false, true], "no symbol is chosen, and the first source is selected");
-        panel.click_role("Move Later", Role::BUTTON);
-        assert_eq!(rects(&mut panel), before);
-        assert_eq!(source_buttons(&panel), [false, true, true, false], "the source is the last one now");
     }
 
     /// Each source button acts on the selected source, and changes nothing while it is dimmed.
@@ -477,33 +405,5 @@ mod tests {
         panel.click_role("Add Symbol", Role::BUTTON);
         panel.frame();
         assert_eq!(dots(&panel), [true, false, true]);
-    }
-
-    /// Randomize Sources and Minimum Separation stay, dimmed until Selection and Geometry read them.
-    #[test]
-    fn the_seed_and_separation_controls_stay_and_dim_while_they_do_nothing() {
-        let mut panel = dialog();
-        let before = rects(&mut panel);
-        let undo = steps(&panel);
-        let enabled =
-            |panel: &Panel| (panel.enabled_role("Randomize Sources", Role::BUTTON), panel.enabled_role("Minimum Separation", Role::SPIN_BUTTON));
-        assert_eq!(enabled(&panel), (false, false), "all sources on a grid");
-        panel.click_role("Randomize Sources", Role::BUTTON);
-        type_separation(&mut panel, "5");
-        assert_eq!(steps(&panel), undo, "a dimmed control changes nothing");
-
-        panel.app().run("object.repeater.options", json!({"sourceSelection": "random"})).unwrap();
-        assert_eq!(rects(&mut panel), before);
-        assert_eq!(enabled(&panel), (true, false));
-        let seed = option(&panel, "sourceSeed").as_u64().unwrap();
-        panel.click_role("Randomize Sources", Role::BUTTON);
-        panel.frame();
-        assert_eq!(option(&panel, "sourceSeed").as_u64(), Some(seed + 1));
-
-        panel.app().run("object.repeater.options", json!({"geometry": "halton"})).unwrap();
-        assert_eq!(rects(&mut panel), before);
-        assert_eq!(enabled(&panel), (true, true));
-        type_separation(&mut panel, "5");
-        assert_eq!(option(&panel, "scatterOptions")["minimumSeparation"], json!(5.0));
     }
 }

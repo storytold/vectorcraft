@@ -50,6 +50,7 @@ pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod shared;
 pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
@@ -79,8 +80,8 @@ mod kept_patterns;
 mod readout;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
-    nudge_step, ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
 pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
@@ -203,6 +204,10 @@ pub trait Tool: Send {
     }
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
+    }
+    /// Does the tool draw the measured page bounds during a deferred transform?
+    fn draws_deferred_square_box(&self) -> bool {
+        false
     }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
@@ -430,6 +435,17 @@ pub trait Tool: Send {
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
+    /// The paths whose anchors or segments the drag under way names by index though they aren't
+    /// selected, once it has begun. The session ends the drag when a command from outside the tool
+    /// numbers them anew.
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
+    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
@@ -508,6 +524,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
+        shared::ID => Box::new(direct::DirectSelectionTool::shared_points()),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
         connector::ID => Box::new(connector::ConnectorTool::default()),
@@ -1068,6 +1085,8 @@ pub(crate) mod testutil {
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
+            square_box: false,
+            deferred_box: None,
             preview_memo: None,
             unit: Unit::Points,
             bare_numbers_are_points: true,

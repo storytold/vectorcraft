@@ -57,7 +57,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
@@ -1670,12 +1670,19 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
+    // A set of construction guide angles is refused while its row is dimmed. Other commands with params run as they are.
+    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+        return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
+    // still computing.
+    if let Some(open) = crate::menus::snapping_options_opener(id) {
+        crate::unsaved::finish_tool_edit(app);
+        return Some(wrap(open(app).map(|()| Value::Null)));
+    }
     // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, and
     // Select All, Copy and Cut act on its value, as the menu items do; with params, and from `engine.execute`, they act
     // on the document.
-    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
-        return None;
-    }
     if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
         return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
     }
@@ -1817,10 +1824,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
-                // read, and Save for Web a background the request may not see.
+                // it was open. The Edit or Add New question refuses Edit of an effect that changed. Missing Fonts refuses a
+                // download that can't start and a document's Fonts folder that can't be read, and Save for Web a background
+                // the request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                        .and_then(|()| crate::dialogs::effect::check_confirm(app, host, &params))
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
                         .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
@@ -1869,7 +1878,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
                         if answer == "ui.dialog.confirm"
-                            && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                            && let Err(reason) = crate::dialogs::effect::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
                                 .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                         {
                             return Some(err(reason));
@@ -1971,7 +1981,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) = with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts));
+            let edges = app.session.prefs.warn_type_over_artboard_edge;
+            let (img, warnings) =
+                checking_type_edges(edges, || with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts)));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),

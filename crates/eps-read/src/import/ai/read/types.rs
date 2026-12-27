@@ -41,7 +41,7 @@ pub(super) const MAX_POINTS: usize = 4_000_000;
 /// Largest placed file's preview read (pixels).
 pub(super) const MAX_PIXELS: u64 = 1 << 25;
 /// Most placed files whose other placement ([`super::Structure::placed_elsewhere`]) is kept.
-pub(super) const MAX_PLACED_ELSEWHERE: usize = 4096;
+pub(crate) const MAX_PLACED_ELSEWHERE: usize = 4096;
 
 /// The note for an image past the hard limits ([`super::raster::Limits`]) in a file without page
 /// art to replace it.
@@ -185,6 +185,9 @@ pub(crate) struct GState {
     pub(super) isolate: bool,
     pub(super) knockout: Knockout,
     pub(super) knockout_shape: bool,
+    /// How many texts that were never updated the art was in where the transparency (`Xy`) was set last: in the art of
+    /// more of them, it is carried over from before the innermost one ([`Reader::note_carried_look`]).
+    pub(super) set_in: usize,
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
@@ -233,6 +236,7 @@ impl Default for GState {
             isolate: false,
             knockout: Knockout::Off,
             knockout_shape: false,
+            set_in: 0,
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
@@ -339,6 +343,11 @@ pub(super) struct AddedParts {
     pub(super) last: NodeId,
     /// The transparency that each has without the container's.
     pub(super) own: Vec<PartState>,
+    /// Where they were all painted with one transparency, which what is written after the container takes the place of: how
+    /// many objects are looked at to give them another.
+    pub(super) painted: Option<usize>,
+    /// The entry that each had in [`Reader::type_looks`].
+    pub(super) looks: Vec<Option<PartState>>,
     /// Do they have the container's transparency?
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
@@ -385,6 +394,12 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::skipped`] when it opened.
+    pub(super) skipped: usize,
+    /// [`Reader::left_out`] when it opened.
+    pub(super) left_out: usize,
+    /// An opacity mask's art: the warnings about it ([`Reader::warn_once_shown`]).
+    pub(super) notes: Vec<&'static str>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
 }
@@ -585,6 +600,8 @@ pub(super) struct PendingEnvelope {
     /// had: its drawn art is the one child after them.
     pub(super) depth: usize,
     pub(super) siblings: usize,
+    /// Where the innermost of them starts in the data ([`Frame::start`]): a later one can be as deep.
+    pub(super) start: usize,
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
@@ -671,6 +688,18 @@ pub(super) struct Raster {
     pub(super) max: usize,
     /// A digit waiting for its pair.
     pub(super) half: Option<u8>,
+    /// Its image doesn't show (`1 Xw`, outside a compound path).
+    pub(super) hidden: bool,
+    /// Its image has counted as one that isn't read ([`Reader::count_open_image`]).
+    pub(super) counted: bool,
+}
+
+impl Raster {
+    /// No image was read from the raster object so far: it has none, or `%AI5_EndRaster` has yet to
+    /// end the samples of the one it has.
+    pub(super) fn unread(&self) -> bool {
+        self.operands.is_some() || !self.header_read
+    }
 }
 
 /// A placed file's operands, from `` ` `` and its preview, until `~`.
@@ -774,6 +803,10 @@ pub(super) const EPS_MIME: &str = "application/postscript";
 /// What the open result says of placed files: they show the preview the file keeps of them.
 pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
+
+/// What the open result says of placed files the file's page has the pixels of: they show those.
+pub const LINKED_PAGE_PICTURES: &str =
+    "linked pictures show the copy in the file's PDF part until their files are found: relink them in the Links panel";
 
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a
 /// placeholder.

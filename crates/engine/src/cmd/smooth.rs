@@ -9,7 +9,7 @@
 //!   sweeping arc between their fixed endpoints, and closed loops round toward their best-fit
 //!   ellipse (preserving the fundamental harmonic so they never collapse toward a point).
 //! - Auto-Smooth analyzes the targeted paths' irregularity (high-frequency deviation, sharp
-//!   turns and anchor density) and picks an adaptive level in `15..=60`.
+//!   turns and anchor density) and picks an adaptive level in `15..=65`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
@@ -763,9 +763,8 @@ fn smooth_partial_subpath(sp: &SubPath, picked: &[bool], level: f64, tol: f64) -
         (SubPath::new(anchors, sp.closed), None, first)
     } else {
         let fit = SubPath::new(anchors, sp.closed);
-        let split = fit.anchors.len() + 1 < sp.anchors.len();
         match sp.anchors.first() {
-            Some(a) => start_near_within(fit, a.p, split, within),
+            Some(a) => start_near_within(fit, a.p, true, within),
             None => (fit, None, 0),
         }
     };
@@ -994,7 +993,7 @@ fn analyze_path(path: &PathData, picked: Option<&BTreeSet<(usize, usize)>>, acc:
     }
 }
 
-/// Compute the adaptive Auto-Smooth level (`15..=60`) for a slice of `(path, selected_segments)`.
+/// Compute the adaptive Auto-Smooth level (`15..=65`) for a slice of `(path, selected_segments)`.
 pub(crate) fn adaptive_auto_level<'a>(targets: impl IntoIterator<Item = (&'a PathData, Option<BTreeSet<(usize, usize)>>)>) -> f64 {
     let mut acc = (0.0, 0.0);
     for (path, picked) in targets {

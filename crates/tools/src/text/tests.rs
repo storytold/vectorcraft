@@ -3531,6 +3531,30 @@ fn a_paragraph_joined_while_typing_takes_the_style_above() {
     assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OnexTwo", normal)]);
 }
 
+/// Two breaks an input method deletes at once join their paragraphs straight to the first: "Six" keeps
+/// the size set on it, though the style of the paragraph between has the same. Deleted from the last
+/// break back, it would end in the size of "One".
+#[test]
+fn deleting_two_breaks_keeps_an_override_of_the_last_paragraph() {
+    let (mut d, id, mut tool) = editing("One\nTwo\nSix");
+    for (name, size) in [("Body", 24.0), ("Big", 36.0)] {
+        let chars = json!({"size": size}).as_object().cloned().unwrap();
+        d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    let (normal, body) = (styles.base(None), styles.base(Some("Body")));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs = vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two\nSix", body.clone())];
+    let para = |name: &str| vectorcraft_doc::ParaStyle { style_name: Some(name.into()), ..Default::default() };
+    t.set_paragraph_styles(vec![Default::default(), para("Body"), para("Big")]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    (tool.caret, tool.anchor) = (4, 4);
+    tool.delete_ranges(&c, &[(3, 4), (7, 8)]);
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OneTwo", normal), TextRun::new("Six", body)]);
+    assert_eq!((tool.caret, tool.anchor), (3, 3));
+}
+
 /// Joining two paragraphs in one typing session keeps a size set on characters of the last one that
 /// is also the size of the paragraph style between them, whichever way the breaks go, and the
 /// session's text is what its preview gives the document. Without the replay in [`Typing::preview`]
@@ -3559,7 +3583,8 @@ fn paragraphs_joined_in_one_session_keep_an_override() {
         let runs: Vec<TextRun> = serde_json::from_value(params["runs"].clone()).unwrap();
         let paras = serde_json::from_value(params["paras"].clone()).unwrap();
         let mut t = base.clone();
-        edit::replace_runs(&mut t, byte("start"), byte("end"), "", Some(&runs), Some(paras), &styles);
+        let new = edit::Replacement { runs: Some(&runs), paras: Some(paras), ..Default::default() };
+        edit::replace_styled(&mut t, byte("start"), byte("end"), new, &styles);
         t.runs
     };
     let joined = [TextRun::new("OneTwo", normal.clone()), TextRun::new("Th", mid), TextRun::new("ree", normal)];

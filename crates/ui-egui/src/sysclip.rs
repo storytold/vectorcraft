@@ -753,6 +753,7 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
             Some(Requirement::DiamondGradient) => tl_later!("Diamond gradients"),
             Some(Requirement::GradientSpread) => tl_later!("Gradient spread"),
             Some(Requirement::GradientMethod) => tl_later!("Gradient interpolation"),
+            Some(Requirement::GradientMidpoints) => tl_later!("Smooth gradient midpoints"),
             Some(Requirement::StrokeGradient) => tl_later!("Gradients on strokes"),
             Some(Requirement::Brush) => tl_later!("Brushes"),
             Some(Requirement::WidthProfile) => tl_later!("Width profiles"),
@@ -2472,7 +2473,7 @@ impl VectorcraftApp {
 
     /// The text on the system clipboard once the formats a Copy or Cut is making are written. When they could not be
     /// written, their text, or `None` when they have none ([`Self::unwritten_copy`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn written_clipboard_text(&mut self) -> Option<String> {
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
         self.unwritten_copy().ok().flatten().unwrap_or_else(|| self.system_clipboard_text())

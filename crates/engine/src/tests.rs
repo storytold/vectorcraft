@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 
+mod actionstudio;
 pub(super) mod adjust;
 mod appearance;
 mod areafit;
@@ -28,6 +29,7 @@ mod document_move;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod effect_inks;
 mod envelope_edit;
 pub(super) mod expand;
 mod expand_incomplete_effects;
@@ -144,9 +146,11 @@ mod turn_direction;
 mod turnedkeys;
 mod typearea;
 pub(super) mod typeclip;
+mod typeedge;
 mod typepath;
 mod undo_during_drag;
 mod variables;
+mod vector_bevel;
 mod xform;
 
 include!("tests/support/shared/tests.rs");

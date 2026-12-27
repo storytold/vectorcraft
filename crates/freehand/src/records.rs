@@ -129,15 +129,28 @@ pub(crate) struct ParaRec {
     pub runs: Vec<(u16, u32)>,
 }
 
+/// One line of the layout FreeHand stored for a text, in the space of the text's box.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineRec {
+    /// The left end of the baseline, with y up, and the width of the line.
+    pub place: [f64; 3],
+    /// The first UTF-16 unit of the line, and how many it has with the end of the paragraph.
+    pub start: u16,
+    pub len: u16,
+}
+
 /// A placed image. `data` names the list that holds the image file, and is 0 when the drawing
-/// only links to it.
+/// only links to it. `link` then names the [`Rec::LinkedFile`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImageRec {
     pub style: u32,
     pub data: u32,
+    pub link: u32,
     pub xform: u32,
     /// Left, bottom, width and height before `xform`, in y-up points.
     pub b: [f64; 4],
+    /// The Transparent setting: the white of a black-and-white or gray picture is see-through.
+    pub transparent: bool,
 }
 
 /// Art drawn in perspective. `art` is the object as it was drawn before.
@@ -226,6 +239,8 @@ pub(crate) enum Rec {
         paras: Vec<u32>,
     },
     Paragraph(ParaRec),
+    /// The stored layout of a text that has one line.
+    OnlyLine(LineRec),
     Image(ImageRec),
     Perspective(PerspectiveRec),
     /// A placed Flash movie.
@@ -234,6 +249,12 @@ pub(crate) enum Rec {
     Data(Piece),
     /// The pieces of one embedded file, in order.
     DataList(Vec<u32>),
+    /// A file outside the drawing. `name` is the id of its file name. `path` is its full path, when
+    /// that is plain ASCII: the record stores it in a code page it does not name.
+    LinkedFile {
+        name: u32,
+        path: Option<String>,
+    },
 }
 
 pub(crate) struct RawFile {
@@ -1250,17 +1271,19 @@ fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let _format = x.c.id()?;
     }
     let data = x.c.id()?;
-    let _file = x.c.id()?;
+    let link = x.c.id()?;
     let xform = x.c.id()?;
     let b = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
-    x.c.skip(18)?;
+    // The lowest bit is Transparent. The meaning of the other bits is not known.
+    let transparent = x.c.u16()? & 1 != 0;
+    x.c.skip(16)?;
     if x.version > 8 {
         let _format = x.c.cstr(1024)?;
     }
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image(ImageRec { style, data, xform, b }))
+    Ok(Rec::Image(ImageRec { style, data, link, xform, b, transparent }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1396,13 +1419,20 @@ fn perspective_grid(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
+/// The bytes at the end are the name of a platform, the full path, each ended by a zero, and bytes
+/// that mean nothing.
 fn file_descriptor(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let _ = x.c.id()?;
+    let name = x.c.id()?;
     let _ = x.c.id()?;
     x.c.skip(5)?;
     let n = usize::from(x.c.u16()?);
-    x.c.skip(n)?;
-    Ok(Rec::None)
+    let mut parts = x.c.bytes(n)?.split(|b| *b == 0);
+    let _platform = parts.next();
+    // The last part has no zero after it.
+    let path = parts.next().filter(|_| parts.next().is_some());
+    let path = path.filter(|p| !p.is_empty() && p.iter().all(|b| (0x20..0x7F).contains(b)));
+    let path = path.and_then(|p| std::str::from_utf8(p).ok()).map(str::to_string);
+    Ok(Rec::LinkedFile { name, path })
 }
 
 fn fw_shadow(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1542,15 +1572,22 @@ fn line_table(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     };
     let n = usize::from(count);
     take_items(x, n, "line table")?;
-    for _ in 0..n {
-        x.c.skip(48)?;
+    let mut only = None;
+    for i in 0..n {
+        if i == 0 && lines == 1 {
+            let place = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
+            only = Some(LineRec { place, start: x.c.u16()?, len: x.c.u16()? });
+            x.c.skip(32)?;
+        } else {
+            x.c.skip(48)?;
+        }
         let _ = x.c.id()?;
     }
     if x.version <= 8 {
         // An unused row can hold old bytes, so its last two are not read as an id.
         x.c.skip(mul_size(u32::from(capacity - count), 50, x.limits.max_decompressed)?)?;
     }
-    Ok(Rec::None)
+    Ok(only.map_or(Rec::None, Rec::OnlyLine))
 }
 
 /// A cache of the last layout of text on a path: a row count, two numbers, and rows of four

@@ -71,6 +71,8 @@ pub(crate) fn loads_texture(id: &str) -> bool {
 pub(super) const TRANSFORM: &str = "distort.transform";
 /// Scribble (Effect › Stylize › Scribble…).
 pub(super) const SCRIBBLE: &str = "stylize.scribble";
+/// Vector Bevel (Effect › Stylize › Vector Bevel…).
+pub(super) const VECTOR_BEVEL: &str = vectorcraft_effects::VECTOR_BEVEL;
 /// The Zig Zag effect (Effect › Distort & Transform › Zig Zag…).
 pub(super) const ZIG_ZAG: &str = "distort.zigZag";
 /// The Roughen effect (Effect › Distort & Transform › Roughen…).
@@ -110,6 +112,7 @@ pub(crate) fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> 
         GLASS | TEXTURIZER | ROUGH_PASTELS => effect_rows::textured(cx, fields),
         TRANSFORM => effect_rows::transform(cx, fields),
         SCRIBBLE => effect_rows::scribble(cx, fields),
+        VECTOR_BEVEL => effect_rows::vector_bevel(cx, fields),
         ZIG_ZAG | ROUGHEN => effect_rows::distort(cx, fields),
         PUCKER_BLOAT => effect_rows::pucker_bloat(cx, fields),
         TWEAK => effect_rows::tweak(cx, fields),
@@ -368,6 +371,8 @@ pub(super) fn choices(effect: &str, key: &str) -> Option<form::Choices> {
         ("video.deinterlace", "eliminate") => Some(&[("Odd Fields", "odd"), ("Even Fields", "even")]),
         ("video.deinterlace", "create") => Some(&[("Duplication", "duplication"), ("Interpolation", "interpolation")]),
         ("stylize.innerGlow", "source") => Some(&[("Center", "center"), ("Edge", "edge")]),
+        ("stylize.vectorBevel", "direction") => Some(&[("To Inside", "inside"), ("To Outside", "outside")]),
+        ("stylize.vectorBevel", "join") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("stylize.dropShadow", "shade") => Some(SHADES),
         ("path.offsetPath", "joins") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("distort.roughen" | "distort.zigZag", "points") => Some(&[("Smooth", "smooth"), ("Corner", "corner")]),
@@ -386,6 +391,9 @@ pub(super) fn own_choices(effect: &str, key: &str, cmyk: bool) -> Option<Vec<(&'
     let c3 = |s: &'static str| crate::i18n::tr_ctx(crate::i18n::current(), "3d", s);
     Some(match (effect, key) {
         (vectorcraft_effects::REVOLVE | vectorcraft_effects::CLASSIC_REVOLVE, "edge") => vec![(tl!("Left"), "left"), (tl!("Right"), "right")],
+        (vectorcraft_effects::VECTOR_BEVEL, "profile") => {
+            vectorcraft_effects::vector_bevel::PROFILES.iter().map(|(id, label)| (tl!(*label), *id)).collect()
+        }
         (
             vectorcraft_effects::REVOLVE | vectorcraft_effects::EXTRUDE | vectorcraft_effects::INFLATE | vectorcraft_effects::ROTATE,
             "shadowPosition",
@@ -441,12 +449,7 @@ pub(super) fn doc_rank(doc: &str, key: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
     use serde_json::json;
-    use vectorcraft_doc::NodeId;
-    use vectorcraft_engine::Session;
-
-    use crate::VectorcraftApp;
 
     /// A default color keeps its RGB numbers under a working space other than sRGB, as hex and as an RGB object. An ink
     /// color starts at the RGB numbers that show it.
@@ -468,55 +471,5 @@ mod tests {
             assert_eq!(Color::from_hex(&hex(&serde_json::to_value(ink).unwrap())).unwrap().to_hex(), ink.to_hex());
             assert_eq!(color_numbers(&json!("#zz")), None);
         });
-    }
-
-    #[test]
-    fn gallery_cutout_setting_uses_its_localized_label() {
-        // The Japanese pass measures Cutout in one frame and clicks it in a later one.
-        crate::testing::wait_for_cjk_fonts();
-        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
-        let mut shown_labels = Vec::new();
-        for (language, expected) in [("en", "Levels"), ("de", "Stufen"), ("ja", "レベル数")] {
-            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-            app.session.prefs.interface_language = language.to_owned();
-            let lang = app.ui_language();
-            let ctx = app.ui_ctx.clone().unwrap();
-            let mut time = 0.0;
-            let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
-                ctx.enable_accesskit();
-                time += 0.1;
-                crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time), screen_rect: Some(viewport), ..Default::default() })
-            };
-            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-            let square = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-            frame(&mut app, vec![]);
-            assert_eq!(ctx.content_rect(), viewport);
-            app.run("ui.effectGalleryDialog", json!({})).unwrap();
-            frame(&mut app, vec![]);
-            let nodes = frame(&mut app, vec![]).platform_output.accesskit_update.unwrap().nodes;
-            let filter = crate::i18n::effect_name(lang, "artistic.cutout").unwrap();
-            let bounds = nodes.iter().filter(|(_, node)| node.label() == Some(filter.as_str())).find_map(|(_, node)| node.bounds()).unwrap();
-            let at = pos2((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
-            assert!(viewport.contains(at), "{language}: Cutout is reachable");
-            frame(&mut app, vec![Event::PointerMoved(at)]);
-            for pressed in [true, false] {
-                frame(&mut app, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
-            }
-            frame(&mut app, vec![]);
-            let output = frame(&mut app, vec![]);
-            let state = app.session.active().unwrap();
-            let affected = &state.doc.node(NodeId(square)).unwrap().appearance.effects;
-            assert_eq!(affected.first().map(|effect| effect.id.as_str()), Some("artistic.cutout"), "{language}: Cutout is previewed");
-
-            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-            let found = [expected, "Levels"].into_iter().find(|label| {
-                nodes
-                    .iter()
-                    .any(|(_, node)| node.label() == Some(*label) && node.bounds().is_some_and(|b| viewport.contains(pos2(b.x0 as f32, b.y0 as f32))))
-            });
-            eprintln!("{language}: expected {expected:?}, found {found:?}");
-            shown_labels.push(found);
-        }
-        assert_eq!(shown_labels, [Some("Levels"), Some("Stufen"), Some("レベル数")]);
     }
 }

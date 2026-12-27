@@ -27,7 +27,8 @@ thread_local! {
 /// overlap ([`crate::NodeExtras::clip_intersect`]). A nested clip group is asked for its own
 /// clipping path.
 fn overlapping(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
-    children.first().filter(|clip| matches!(clip.kind, NodeKind::Group { clip: false, .. }) && clip.extras().clip_intersect)
+    let (clip, _) = crate::split_clipping_path(children)?;
+    (matches!(clip.kind, NodeKind::Group { clip: false, .. }) && clip.extras().clip_intersect).then_some(clip)
 }
 
 /// The most wrap work ([`wrap_copy_units`], [`wrap_work`]) that one document, or one edit of it, is
@@ -319,7 +320,7 @@ fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
         NodeKind::Group { children, clip: true } => match overlapping(children) {
             Some(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
             None => {
-                for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+                for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
                     clip_object_outline(c, budget, out);
                 }
             }
@@ -362,7 +363,7 @@ fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends
             }
         }
         NodeKind::Group { children, clip: true } if overlapping(children).is_none() => {
-            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+            for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
                 if matches!(c.kind, NodeKind::Group { .. }) {
                     member_outline(c, budget, out, ends);
                 } else {
@@ -485,10 +486,10 @@ fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, out: &mut Vec<Item<'
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => out.push(Item::Text(n)),
         NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-            // The clipping path is the first child.
-            let mut overlap = overlapping(children).filter(|_| *clip);
-            for c in children {
-                collect(c, overlap.take(), out);
+            let clip_at = n.clipping_path_index();
+            let overlap = overlapping(children).filter(|_| *clip);
+            for (i, c) in children.iter().enumerate() {
+                collect(c, overlap.filter(|_| Some(i) == clip_at), out);
             }
         }
         _ => {}
@@ -511,8 +512,8 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         NodeKind::Group { children, clip: true } => match overlapping(children) {
             Some(clip) => budget.size(clip),
-            None => children
-                .first()
+            None => n
+                .clipping_path()
                 .into_iter()
                 .flat_map(|c| c.clip_objects())
                 .map(|c| match c.clips_in_part() {
@@ -536,8 +537,18 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
 /// The anchors and subpaths of the outline type wraps around when `n` is a wrap object
 /// ([`wrap_outline`]), counted without making it.
 pub fn wrap_outline_units(n: &Node) -> usize {
-    let (anchors, subpaths) = outline_size(n, &mut OverlapBudget::new());
-    anchors.saturating_add(subpaths)
+    outline_units_together([n])
+}
+
+/// [`wrap_outline_units`] of `objects` (bottom first) together. One budget goes to the overlaps of all
+/// their clipping paths from the top down, as for the wrap objects of a layer ([`each_text_in`]).
+pub(crate) fn outline_units_together<'a>(objects: impl IntoIterator<Item = &'a Node>) -> usize {
+    let objects: Vec<&Node> = objects.into_iter().collect();
+    let mut budget = OverlapBudget::new();
+    objects.into_iter().rev().fold(0, |all: usize, n| {
+        let (anchors, subpaths) = outline_size(n, &mut budget);
+        all.saturating_add(anchors).saturating_add(subpaths)
+    })
 }
 
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:
@@ -658,14 +669,24 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
 /// [`resolve_wrap`] works them out. The copying is [`wrap_work`].
 pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
     for layer in &doc.layers {
-        each_text([layer.as_ref()], |n, above| {
-            if let NodeKind::Text(t) = &n.kind
-                && !above.is_empty()
-            {
-                f(n, above.iter().rev().map(|(s, _)| *s).collect(), shapes_of(t, above));
-            }
-        });
+        stack_sources([layer.as_ref()], &mut f);
     }
+}
+
+/// [`wrap_sources`] for the art of a symbol, as [`resolve_symbol_wrap`] wraps it. The copying is
+/// [`symbol_wrap_copy_units`].
+pub fn symbol_wrap_sources<'a>(art: &'a Arc<Node>, group: bool, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
+    stack_sources(symbol_wrap_roots(art, group).iter().map(Arc::as_ref), &mut f);
+}
+
+fn stack_sources<'a>(roots: impl IntoIterator<Item = &'a Node>, f: &mut impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
+    each_text(roots, |n, above| {
+        if let NodeKind::Text(t) = &n.kind
+            && !above.is_empty()
+        {
+            f(n, above.iter().rev().map(|(s, _)| *s).collect(), shapes_of(t, above));
+        }
+    });
 }
 
 /// [`wrap_sources`] without the shapes, for the layers that hold a wrap object in `ids`: each area

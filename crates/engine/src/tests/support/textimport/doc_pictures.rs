@@ -94,13 +94,6 @@ pub(crate) fn zlib(bytes: &[u8]) -> Vec<u8> {
     packed.finish().unwrap()
 }
 
-/// A metafile 60 by 40 points with one rectangle.
-pub(crate) fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
-    let mut s = session();
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
-    vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes
-}
-
 /// A shape with the identifier `id`, the flags `flags`, the properties `props` and the data `held` of
 /// those whose value is its size.
 pub(crate) fn shape(id: u32, flags: u32, props: &[(u16, i32)], held: &[u8]) -> Vec<u8> {

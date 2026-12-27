@@ -18,15 +18,15 @@ use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
 #[cfg(any(test, feature = "swatch-scans"))]
 thread_local! {
-    /// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-    /// name on this thread.
+    /// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+    /// [`Document::swatch_name_taken`] have compared by name on this thread.
     static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-/// name on this thread, for other crates' tests that count how much work their lookups by name do (the
-/// `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches up to the one it finds, or all of
-/// them for a name the document does not hold.
+/// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+/// [`Document::swatch_name_taken`] have compared by name on this thread, for other crates' tests that count how much
+/// work their lookups by name do (the `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches
+/// up to the one it finds (the last one, for several names), or all of them for a name the document does not hold.
 #[cfg(any(test, feature = "swatch-scans"))]
 #[doc(hidden)]
 pub fn swatch_scans() -> usize {
@@ -51,13 +51,41 @@ impl Document {
         });
         found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
+    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches that ends once
+    /// each has been found; it reads them all when the document holds no swatch of one of the names.
+    /// A name [`Document::swatch`] finds nothing for is left out.
+    pub fn swatches_named<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> HashMap<&str, &Swatch> {
+        let mut wanted: HashSet<&str> = names.into_iter().collect();
+        let mut found: HashMap<&str, &Swatch> = HashMap::new();
+        let mut swatches = self.swatches_iter();
+        while !wanted.is_empty()
+            && let Some(w) = swatches.next()
+        {
+            #[cfg(any(test, feature = "swatch-scans"))]
+            SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+            // Only the first swatch of a name is found by it.
+            if wanted.remove(w.name.as_str()) {
+                found.insert(w.name.as_str(), w);
+            }
+        }
+        if wanted.contains(REGISTRATION) {
+            found.insert(REGISTRATION, vectorcraft_color::swatch::registration());
+        }
+        found
+    }
     pub fn swatch_mut(&mut self, name: &str) -> Option<&mut Swatch> {
         self.swatches_iter_mut().find(|s| s.name == name)
     }
     /// The colour of global (or spot) swatch `name`, which its tints scale ([`Document::linked_color`]
     /// of its own); `None` when `name` isn't a global solid colour of its own (a tint swatch isn't).
     pub fn global_color(&self, name: &str) -> Option<Color> {
-        let w = self.swatch(name).filter(|w| w.global)?;
+        self.own_color(self.swatch(name)?)
+    }
+    /// [`Document::global_color`] for `w`, a swatch of this document.
+    pub fn own_color(&self, w: &Swatch) -> Option<Color> {
+        if !w.global {
+            return None;
+        }
         match &w.paint {
             Paint::Solid { color, swatch: None, .. } => Some(self.linked_color(*color, w.spot)),
             _ => None,
@@ -90,8 +118,13 @@ impl Document {
         let tint = tint.clamp(0.0, 1.0);
         Some(Paint::Solid { color: self.global_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
     }
-    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing).
+    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing). Several
+    /// swatches can have one name in an opened file; the name stands for the first, as in
+    /// [`Document::swatch`], so it is ungrouped when one outside the groups has it.
     pub fn swatch_group_of(&self, name: &str) -> Option<usize> {
+        if self.swatches.iter().any(|s| s.name == name) {
+            return None;
+        }
         self.swatch_groups.iter().position(|g| g.swatches.iter().any(|s| s.name == name))
     }
     /// Is `name` used by a swatch or a colour group (they share one namespace)?
@@ -292,6 +325,26 @@ pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
             mesh.points.iter().for_each(|p| f(&p.paint()));
         }
     });
+}
+
+/// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
+/// of `d`, black or white?
+pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
+        _ => true,
+    }
+}
+
+/// Is `c` black or white (white, or black alone at 100%)?
+fn black_or_white(c: &Color) -> bool {
+    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
+    match *c {
+        Color::Gray { k } => none(k) || full(k),
+        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
+        Color::Lab { .. } => false,
+    }
 }
 
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
@@ -702,6 +755,21 @@ mod tests {
         Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
     }
 
+    /// A name stands for its first swatch, which is an ungrouped one before one in a color group.
+    #[test]
+    fn a_name_is_in_the_group_of_its_first_swatch() {
+        let named = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot: false };
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(named("Twin"));
+        for (group, swatches) in [("First", vec![named("Twin"), named("Pair")]), ("Second", vec![named("Pair")])] {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches });
+        }
+        let group = |d: &Document, name: &str| d.swatch_group_of(name).map(|g| d.swatch_groups[g].name.clone());
+        assert_eq!((group(&d, "Twin"), group(&d, "Pair"), group(&d, "None")), (None, Some("First".into()), None));
+        d.remove_swatch("Twin").unwrap();
+        assert_eq!(group(&d, "Twin"), Some("First".into()), "the grouped one is left");
+    }
+
     /// The first swatches linked keep their links, Registration's always, and a swatch linked again
     /// counts once. Past the limit a paint, a gradient stop and a gradient keep their colors only.
     #[test]
@@ -774,6 +842,33 @@ mod tests {
         assert!(d.swatch_name_taken("Mine") && d.swatch_name_taken("Brand") && !d.swatch_name_taken("Nope"));
         assert_eq!(d.remove_swatch("Brand").map(|s| s.name), Some("Brand".into()));
         assert!(d.swatch("Brand").is_none() && d.remove_swatch("Brand").is_none());
+    }
+
+    /// Several names at once give what [`Document::swatch`] gives for each: the first swatch of a
+    /// name held twice, one in a color group, and the built-in Registration swatch. The swatches are
+    /// read once for all the names, and no further than the last one looked for.
+    #[test]
+    fn swatches_named_finds_what_swatch_finds() {
+        let (mut d, _, _) = doc();
+        let ink = |k: f32| Swatch { name: "Ink".into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let before_ink = d.swatches.len();
+        d.swatches.extend([ink(0.2), ink(0.8)]);
+        let names = ["Ink", "Brand", REGISTRATION, "Nope"];
+        let before = swatch_scans();
+        let found = d.swatches_named(names);
+        assert_eq!(swatch_scans() - before, d.swatches_iter().count());
+        assert_eq!(found.len(), 3);
+        assert_eq!(found.get("Ink").copied(), Some(&ink(0.2)));
+        for name in names {
+            assert_eq!(found.get(name).copied(), d.swatch(name), "{name}");
+        }
+
+        let before = swatch_scans();
+        assert!(d.swatches_named([]).is_empty());
+        assert_eq!(swatch_scans() - before, 0);
+        let one = d.swatches_named(["Ink"]);
+        assert_eq!(swatch_scans() - before, before_ink + 1);
+        assert_eq!(one, HashMap::from([("Ink", &ink(0.2))]));
     }
 
     #[test]

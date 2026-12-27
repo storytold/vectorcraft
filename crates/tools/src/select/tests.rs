@@ -4,6 +4,39 @@ use vectorcraft_doc::{Document, NodeKind, Selection};
 
 mod turned;
 
+/// #6618: the Selection tool isolates a live blend from a key or an intermediate step,
+/// subject to Double Click To Isolate, without expanding the blend.
+#[test]
+fn double_click_isolates_a_live_blend_when_enabled() {
+    use craft_geom::shapes;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
+
+    let mut d = Document::new(600.0, 400.0);
+    let layer = d.layers[0].id;
+    let blend = d.alloc_id();
+    let keys = [100.0, 300.0]
+        .into_iter()
+        .map(|x| std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 100.0, x + 40.0, 140.0)), Appearance::default_art())))
+        .collect();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    d.insert(Some(layer), 0, Node::new(blend, NodeKind::Blend { children: keys, spec })).unwrap();
+    let mut selected = Selection::default();
+    selected.set([blend]);
+    let paint = paint();
+    for x in [120.0, 220.0, 320.0] {
+        let event = ev(PointerKind::DoubleClick, x, 120.0);
+        let enabled = cx(&d, &selected, &paint);
+        assert_eq!(
+            SelectionTool::default().pointer(&enabled, &event),
+            vec![Action::Exec("object.isolate".into(), json!({"id": blend.0}))],
+            "a double-click at {x} isolates the live blend"
+        );
+        let disabled = ToolContext { double_click_isolate: false, ..enabled };
+        assert!(SelectionTool::default().pointer(&disabled, &event).is_empty(), "disabled at {x}");
+    }
+}
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.
@@ -5074,8 +5107,9 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
 }
 
-/// With Select Blends and Envelopes by Artwork on, a double-click between the keys of a blend acts
-/// on the art underneath, as a press there does.
+/// A double-click between the keys of a blend acts on the art underneath with Select Blends and
+/// Envelopes by Artwork on, as a press there does; with it off, the blend's bounds take the press,
+/// so the double-click isolates the blend (#6618).
 #[test]
 fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
     use vectorcraft_doc::{Appearance, Node, NodeKind, live};
@@ -5094,7 +5128,7 @@ fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
         let c = ToolContext { painted_live_art_only: by_art, ..cx(&d, &s, &p) };
         SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, 120.0, 150.0))
     };
-    assert_eq!(double(false), vec![], "the blend's bounds take it");
+    assert_eq!(double(false), vec![Action::Exec("object.isolate".into(), json!({"id": blend.0}))], "the blend's bounds take it");
     assert_eq!(double(true), vec![Action::Exec("object.isolate".into(), json!({"id": rect.0}))]);
 }
 
@@ -5767,6 +5801,31 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
         hidden.visible = true;
         hidden.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true });
         assert!(raster_coverage(&c, &hidden, Point::ORIGIN, &mut 100, &mut |_| None), "failed evaluation keeps a conservative hit");
+    }
+}
+
+/// The shadow of a clipped member shows inside the clipping path only, whether that path lies below
+/// or above the art it clips.
+#[test]
+fn a_clipped_shadow_is_hit_inside_the_clipping_path_wherever_it_lies() {
+    use vectorcraft_doc::{Appearance, ClippingPathAt, Effect, Node};
+    let mut d = Document::new(400.0, 400.0);
+    let mut rect =
+        |x0: f64, x1: f64| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x0, 100.0, x1, 200.0)), Appearance::default_art());
+    let (mut clip, mut art) = (rect(0.0, 300.0), rect(100.0, 200.0));
+    clip.appearance = Appearance::default().into();
+    art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 150, "y": 0, "blur": 0}), visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![clip.into(), art.into()]);
+    group.set_clips(true);
+    let id = d.insert(d.default_layer(), 0, group).unwrap();
+    let (s, paint) = (Selection::default(), paint());
+    for (at, index) in [(ClippingPathAt::First, 0), (ClippingPathAt::Top, 1)] {
+        d.put_clipping_paths(at);
+        let c = cx(&d, &s, &paint);
+        let node = d.node(id).unwrap();
+        assert_eq!(node.clipping_path_index(), Some(index));
+        assert!(raster_coverage(&c, node, Point::new(280.0, 150.0), &mut 100, &mut |_| None), "the shadow inside, {at:?}");
+        assert!(!raster_coverage(&c, node, Point::new(330.0, 150.0), &mut 100, &mut |_| None), "the shadow outside, {at:?}");
     }
 }
 

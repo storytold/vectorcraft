@@ -17,8 +17,9 @@ use vectorcraft_doc::{
 
 use crate::EngineError;
 
-use super::super::place::{adopt::leave_planes, pt_per_px};
+use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
+use super::nothing_left;
 use super::private::PRIVATE;
 use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
 
@@ -330,7 +331,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load PDF into Clipboard",
             [],
             None,
-            "{dataBase64, page?: 1, password? (an encrypted PDF), editingData?: false (true: the data is a .ai or .ait file, read as document.open reads it; when document.open would use its editing data, every object of that data comes in, each layer's objects in stacking order and a hidden layer's objects hidden; else page `page`), center?: [x, y]} replace the clipboard with the objects of one PDF page, or of a .ai file's editing data (with the images, patterns and swatches they use; a .ai saved without PDF compatibility: every object of its editing data, as document.open reads it, with or without editingData), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
+            "{dataBase64, page?: 1, password? (an encrypted PDF), editingData?: false (true: the data is a .ai or .ait file, read as document.open reads it; when document.open would use its editing data, every object of that data comes in, each layer's objects in stacking order, those of a layer that clips or has an opacity, effect or other look of its own as one group with it, and a hidden layer's objects hidden; else page `page`), center?: [x, y]} replace the clipboard with the objects of one PDF page, or of a .ai file's editing data (with the images, patterns and swatches they use; a .ai saved without PDF compatibility: every object of its editing data, as document.open reads it, with or without editingData), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
             has_doc,
             import_pdf
         ),
@@ -348,7 +349,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load EPS into Clipboard",
             [],
             None,
-            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
+            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; the objects of a layer that clips or has an opacity, effect or other look of its own as one group with it; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
             has_doc,
             import_eps
         ),
@@ -448,7 +449,7 @@ impl Clipboard {
     /// when there are no objects or their visual bounds have no area.
     fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
         let visual = self.bounds().filter(has_area)?;
-        let doc = self.to_document();
+        let doc = self.picture_document();
         // The visual bounds, with room for rounding.
         let whole = visual.inflate(0.01, 0.01);
         let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
@@ -463,15 +464,16 @@ impl Clipboard {
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
-        let (png, w, h, warnings) = png_of(&doc, b, scale)?;
+        let (png, w, h, warnings) = self.in_source_colors(|| png_of(&doc, b, scale))?;
         notes.extend(warnings);
         Ok(Some((png, w, h, notes)))
     }
 
-    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`] but in the active
+    /// color settings: those of the payload when it is a fallback in one.
     #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
-        png_of(&fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b, scale)
+        png_of(&fileio::with_single_artboard(self.picture_document(), b, "Clipboard"), b, scale)
     }
 
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
@@ -479,7 +481,7 @@ impl Clipboard {
     fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
         let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
         let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
-        match png_of(&doc, b, scale) {
+        match self.in_source_colors(|| png_of(&doc, b, scale)) {
             Ok((png, _, _, warnings)) => {
                 notes.extend(warnings);
                 (Some(png), notes)
@@ -501,7 +503,7 @@ impl Clipboard {
     /// `p` → (bytes, the notes); `None` when there are none.
     fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
-        let (bytes, warnings) = fileio::encode_with_warnings(&doc, format, p)?;
+        let (bytes, warnings) = self.in_source_colors(|| fileio::encode_with_warnings(&doc, format, p))?;
         notes.extend(warnings);
         Ok(Some((bytes, notes)))
     }
@@ -510,7 +512,7 @@ impl Clipboard {
     /// encoder's warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
-        let made = fileio::encode_all(&doc, "emf", &json!({}))?;
+        let made = self.in_source_colors(|| fileio::encode_all(&doc, "emf", &json!({})))?;
         warnings.extend(made.notes());
         let changes_look = made.metafile_changes_look;
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
@@ -693,7 +695,7 @@ impl Session {
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
     /// artboard's centre), under a new [`Clipboard::import`] → the number of objects. Pattern tiles
-    /// move with the objects, here and when they are pasted.
+    /// and unlinked opacity masks move with the objects, here and when they are pasted.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
         clip.foreign = true;
         let center = match point_param(p, "center") {
@@ -703,7 +705,7 @@ impl Session {
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
             for n in &mut clip.nodes {
-                n.transform(xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+                vectorcraft_doc::pattern::place_art(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
             }
         }
         let count = clip.nodes.len();
@@ -859,6 +861,7 @@ impl ImportedImage {
         if img.key != self.image.key {
             links::keep_pixels(&img.blob);
         }
+        let note = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
         let warnings = img.note.into_iter().chain(old_colors).chain(note).collect();
         let own_profile = img.embedded_profile == Some(true);
         let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, own_profile, warnings, inks });
@@ -893,6 +896,7 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
     let kept = inks.as_ref().and_then(|_| fileio::kept_bytes(bytes));
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let note = note.filter(|note| fileio::keep_policy_note(note, image.note.as_slice()));
     let warnings = image.note.clone().into_iter().chain(note).collect();
     let own_profile = img.embedded_profile == Some(true);
     let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), own_profile, warnings, inks });
@@ -1157,7 +1161,7 @@ fn art_of(cmd: &'static str, mut loaded: fileio::Loaded, fonts: u64) -> Result<A
 }
 
 /// Removes the paths of one anchor that paint nothing ([`shows_a_point`]) from `nodes`, and the
-/// groups and sublayers that leaves with nothing to show: legacy `.ai` programs mark the center of
+/// groups and layers that leaves with nothing to show: legacy `.ai` programs mark the center of
 /// an ellipse with a filled one. Guides, clipping paths, the members of compound paths and those of
 /// a group or layer with an appearance of its own, which can paint them, stay.
 fn drop_center_marks(nodes: &mut Vec<Arc<Node>>) {
@@ -1205,11 +1209,7 @@ fn read_eps(bytes: &[u8]) -> Result<ArtRead> {
     let mut loaded = load_picture(IMPORT_EPS, "Clipboard.eps", bytes)?;
     // An EPS that carries VectorCraft's own document has no such marks: each point in it was drawn.
     if !loaded.restored {
-        for layer in &mut loaded.doc.layers {
-            if let Some(children) = Arc::make_mut(layer).children_mut() {
-                drop_center_marks(children);
-            }
-        }
+        drop_center_marks(&mut loaded.doc.layers);
     }
     art_of(IMPORT_EPS, loaded, fonts)
 }
@@ -1219,7 +1219,15 @@ fn read_freehand(bytes: &[u8]) -> Result<ArtRead> {
     if !vectorcraft_freehand::is_freehand(bytes) {
         return Err(bad(IMPORT_FREEHAND, "the data isn't a FreeHand drawing"));
     }
-    read_picture(IMPORT_FREEHAND, "Clipboard.fh11", bytes)
+    let fonts = super::super::fonts::generation();
+    let mut loaded = load_picture(IMPORT_FREEHAND, "Clipboard.fh11", bytes)?;
+    // The clipboard has no folder to look for the files of linked images in.
+    let mut linked = std::collections::BTreeSet::new();
+    loaded.doc.visit_images(|_, image| linked.extend(image.link.as_ref().map(|link| link.name().to_string())));
+    loaded
+        .warnings
+        .extend(linked.iter().map(|name| format!("linked image '{name}' shows a placeholder: relink it in the Links panel to show its file")));
+    art_of(IMPORT_FREEHAND, loaded, fonts)
 }
 
 fn import_emf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1261,10 +1269,12 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
 }
 
 /// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
-/// had count `fonts`. The layers and the perspective grid are left out: the objects of a hidden
-/// layer come in hidden, and those on a plane of the grid on none.
+/// had count `fonts`. The layers and the perspective grid are left out: the objects of a layer with
+/// a look of its own come in one group with that look ([`group_styled_layers`]), those of a hidden
+/// layer hidden, and those on a plane of the grid on none.
 fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clipboard> {
     loaded.doc.drop_edit_modes();
+    group_styled_layers(&mut loaded.doc, false, &mut loaded.warnings);
     for note in Clipboard::measure_read(&mut loaded.doc, fonts) {
         if !loaded.warnings.contains(&note) {
             loaded.warnings.push(note);
@@ -1278,6 +1288,9 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
     if clip.is_empty() {
+        if let Some(error) = nothing_left(cmd, &loaded.warnings) {
+            return Err(error);
+        }
         return Err(bad(cmd, "the picture has no objects"));
     }
     clip.read_warnings.clone_from(&loaded.warnings);

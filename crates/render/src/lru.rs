@@ -54,6 +54,8 @@ pub(crate) const MESH_BUDGET: usize = 32 << 20;
 /// Pattern tile rasters, per thread and ink plane (`pattern::set_pattern_paint`): a tile is at
 /// most 4096² pixels, 64 MiB.
 pub(crate) const PATTERN_BUDGET: usize = 128 << 20;
+/// Pattern tiles averaged down to be repeated, per thread (`pattern::repeat::fit`).
+pub(crate) const AVERAGED_TILE_BUDGET: usize = 32 << 20;
 /// Freeform gradient grids, per thread (`freeform::set_freeform_paint`).
 pub(crate) const FREEFORM_BUDGET: usize = 32 << 20;
 /// Dithered gradient grids, per thread (`dither::set_dithered_paint`): a grid is at most 4096²
@@ -109,6 +111,15 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         let s = self.map.get_mut(k)?;
         (s.stamp, s.used) = (stamp, self.clock);
         Some(&s.value)
+    }
+
+    /// Mutate an entry without changing when it was last used.
+    pub(crate) fn peek_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get_mut(k).map(|s| &mut s.value)
     }
 
     /// Read an entry only when it matches `accept`; rejected entries keep their previous age so

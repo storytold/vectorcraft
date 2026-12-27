@@ -204,13 +204,13 @@ pub struct Session {
     /// in it are ones picked, not the Pen's last anchor, and Copy and Cut take them with the Pen or
     /// Curvature tool back too (#6123).
     pub(crate) lent_selection: Option<(u64, vectorcraft_doc::Selection)>,
-    /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
-    /// lends the other tools. None until one is chosen.
+    /// The selection tool chosen last (Selection, Direct Selection, Group Selection or Shared
+    /// Points): the one Cmd lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
     /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
     pub(crate) lent_selection_override: Option<&'static str>,
-    /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
-    /// Selection tool. None until one is chosen.
+    /// Direct Selection, Group Selection or Shared Points, whichever was chosen last: the one Cmd
+    /// lends the Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,
     /// The selection tool Cmd lent the last press, which also takes the double-click or
     /// triple-click that follows it, with the uid of the document and the id of the tool it was
@@ -425,10 +425,10 @@ pub struct Session {
     /// The running top-level query command changed the selection and is journaled like any other
     /// command ([`Session::journal_query`]).
     journal_query: bool,
-    /// The running top-level command changed only the paint defaults, as the Live Paint Bucket
-    /// or `defaultsOnly: true` has a paint command do, when new art would have taken this
-    /// appearance (none: nothing selected): unless a later batch step changes it, the selection's
-    /// appearance does not replace the defaults afterwards ([`Session::inherit_new_art`]).
+    /// The selected appearance when a command chose defaults or kept them during a character edit
+    /// (inner None means no selection). Inheritance skips that appearance. After a character edit,
+    /// the next successful batch step can inherit again unless it chooses or keeps the defaults
+    /// itself ([`Session::inherit_new_art`]).
     pub(crate) defaults_only_ran: Option<Option<cmd::newart::NewArtSource>>,
     /// The stroke weight Undo of a weight step gave back to new art, with the appearance new art takes from the
     /// selection then. Until the next top-level command starts, as for `defaults_only_ran`, the weight stays beside that
@@ -441,6 +441,10 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
+    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// `originRel` instead of the artboard-space `origin`.
+    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
@@ -771,7 +775,7 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 #[cfg(test)]
 use tests::{
     adjust as tests_adjust, colormgmt as tests_colormgmt, large_edits as tests_large_edits, links as tests_links, linkspanel as tests_linkspanel,
-    outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
+    outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, typeclip as tests_typeclip,
 };
 
 mod command_sets;
@@ -791,7 +795,7 @@ pub use command_sets::{
     DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_fonts,
     waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
-pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
+pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, SourceFile, SourceStamp, WindowView};
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{

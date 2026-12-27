@@ -2,6 +2,8 @@
 //! Paragraph Formats (alignment, direction, indents and spacing), Tabs (the style's tab stops), Composition
 //! (composer and Roman Hanging Punctuation), Hyphenation, Justification and East Asian Composition
 //! Settings (Bunri-Kinshi and Korean Line Break Anywhere), as the tabs of a hosted properties dialog.
+//! The character attributes the style gives its paragraphs' characters have the character formatting tabs
+//! of [`super::char_style_options`].
 //!
 //! Each field is unset (empty, absent, or a checkbox in its unset state) or set, and an unset field leaves
 //! its attribute out of the style. Distances are shown and typed in the General unit and kept in
@@ -22,18 +24,21 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedProperti
 use craft::ui::runtime::env::Label;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
-use vectorcraft_doc::{HyphenationOptions, JustificationOptions, TabAlign, TabStop, Unit};
-use vectorcraft_engine::cmd::textstyles::NORMAL_PARA;
+use vectorcraft_doc::{Document, HyphenationOptions, JustificationOptions, TabAlign, TabStop, Unit};
+use vectorcraft_engine::cmd::textstyles::{NORMAL_PARA, StyleAttrs};
 
 use super::char_style_options::{
-    Refusals, Values, canonical_map, general_rows, pump_in_opening_document, rows, select, style_dialog, text, to_fields, tri_state, value_of,
+    self, Refusals, TabIds, Values, canonical_map, general_rows, pump_in_opening_document, rows, select, style_dialog, text, to_fields, tri_state,
+    value_of,
 };
 use crate::VectorcraftApp;
 
 pub const KIND: &str = "paraStyleOptions";
 
-/// The section ids, in the order the tabs show them.
-pub(crate) const SECTIONS: [&str; 7] = ["general", "basic", "tabs", "composition", "hyphenation", "justification", "eastAsian"];
+/// The ids of General and the paragraph sections, in the order the tabs show them.
+const SECTIONS: [&str; 7] = ["general", "basic", "tabs", "composition", "hyphenation", "justification", "eastAsian"];
+/// The ids of the character formatting tabs; `basic` is Basic Paragraph Formats.
+const CHARACTER_TABS: TabIds = TabIds { basic: "charBasic", advanced: "charAdvanced", color: "charColor", opentype: "opentype" };
 /// The alignments of a tab stop with the names the `tabs` field gives them, in the Tabs panel's order.
 const TAB_ALIGNS: [(TabAlign, &str); 4] =
     [(TabAlign::Left, "left"), (TabAlign::Center, "center"), (TabAlign::Right, "right"), (TabAlign::Decimal, "decimal")];
@@ -89,8 +94,10 @@ const TAB_EDITORS: [(&str, &str); 4] =
 pub(crate) struct Opening {
     /// The style's name when the dialog opened; empty for a new style.
     pub(crate) style: String,
-    /// The style's attributes when the dialog opened.
+    /// The style's paragraph attributes when the dialog opened.
     pub(crate) attrs: Map<String, Value>,
+    /// What the character formatting tabs opened with: the character attributes the style gives.
+    chars: char_style_options::Opening,
     /// The unit distances are shown and typed in.
     pub(crate) unit: Unit,
     /// Whether the selected type is vertical, where Tabs names a stop's position Y.
@@ -98,22 +105,21 @@ pub(crate) struct Opening {
 }
 
 impl Opening {
-    /// The opening of style `style` with `attrs`, its distances shown in `unit`.
-    pub(crate) fn new(style: &str, attrs: Map<String, Value>, unit: Unit, vertical: bool) -> Opening {
-        Opening { style: style.into(), attrs, unit, vertical }
+    /// The opening of style `name` of `doc` with the attributes `style`, its distances shown in `unit`.
+    pub(crate) fn new(name: &str, style: StyleAttrs, doc: &Document, unit: Unit, vertical: bool) -> Opening {
+        let swatches = char_style_options::swatch_choices(doc);
+        let chars = char_style_options::Opening::new(name, style.chars, &doc.setup, swatches).tab_ids(CHARACTER_TABS);
+        Opening { style: name.into(), attrs: style.attrs, chars, unit, vertical }
     }
 
-    /// The dialog's values at opening, for a style called `name`.
+    /// The dialog's values at opening, for a style called `name`. No paragraph field has the key of a character field.
     pub(crate) fn fields(&self, name: &str) -> DialogFields {
-        let mut fields = form_fields(&self.attrs, self.unit);
-        fields.set("name", FieldValue::Text(name.into()));
+        let mut fields = self.chars.fields(name);
+        for (key, value) in to_fields(&fields_from_attrs(&self.attrs, self.unit)).iter() {
+            fields.set(key, value.clone());
+        }
         fields
     }
-}
-
-/// The dialog's values for a style's `attrs` in `unit`.
-pub(crate) fn form_fields(attrs: &Map<String, Value>, unit: Unit) -> DialogFields {
-    to_fields(&fields_from_attrs(attrs, unit))
 }
 
 /// Whether the first selected text is vertical type, where the Tabs section names a stop's
@@ -311,10 +317,16 @@ fn count(d: &Values, key: &str, lo: f64, hi: f64) -> Result<Option<u32>, String>
     Ok(Some(n as u32))
 }
 
-/// The style's attributes as the dialog's `fields` set them. A field still as it opened keeps its
+/// The style's paragraph and character attributes as the dialog's `fields` set them, or why they are
+/// refused.
+pub(crate) fn edited_style(fields: &DialogFields, opening: &Opening) -> Result<StyleAttrs, String> {
+    Ok(StyleAttrs { attrs: edited_attrs(fields, opening)?, chars: char_style_options::edited_attrs(fields, &opening.chars)? })
+}
+
+/// The style's paragraph attributes as the dialog's `fields` set them. A field still as it opened keeps its
 /// stored value without a check, so a style read from a file with a value out of range can still
 /// be renamed; a tab that was reset writes its unset fields as unset.
-pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<Map<String, Value>, String> {
+fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<Map<String, Value>, String> {
     let d = Values::new(fields);
     let original = &opening.attrs;
     let unit = opening.unit;
@@ -796,8 +808,9 @@ fn column_name(column: &str) -> &'static str {
     }
 }
 
-/// The seven tabs of Paragraph Style Options and New Paragraph Style over the dialog's current values.
-/// Every tab but General has a Reset Panel.
+/// The tabs of Paragraph Style Options and New Paragraph Style over the dialog's current values: General, Basic and
+/// Advanced Character Formats, the paragraph sections, Character Color and OpenType Features. Every tab but General
+/// has a Reset Panel.
 pub(crate) fn tabs(fields: &DialogFields, opening: &Opening) -> Vec<PropertiesTab> {
     let titles = [
         tl!("General"),
@@ -808,8 +821,9 @@ pub(crate) fn tabs(fields: &DialogFields, opening: &Opening) -> Vec<PropertiesTa
         tl!("Justification"),
         tl!("East Asian Composition Settings"),
     ];
+    let attributes = edited_style(fields, opening).map(|style| style.chars.into_iter().chain(style.attrs));
     let bodies = [
-        general_rows(edited_attrs(fields, opening), opening.style == NORMAL_PARA),
+        general_rows(attributes, opening.style == NORMAL_PARA),
         basic_rows(),
         tabs_rows(fields, opening),
         composition_rows(),
@@ -817,15 +831,12 @@ pub(crate) fn tabs(fields: &DialogFields, opening: &Opening) -> Vec<PropertiesTa
         justification_rows(),
         east_asian_rows(),
     ];
-    SECTIONS
-        .into_iter()
-        .zip(titles)
-        .zip(bodies)
-        .map(|((id, title), rows)| {
-            let tab = PropertiesTab::new(title, rows).key(id);
-            if id == "general" { tab } else { tab.resettable() }
-        })
-        .collect()
+    let mut paragraph = SECTIONS.into_iter().zip(titles).zip(bodies).map(|((id, title), rows)| {
+        let tab = PropertiesTab::new(title, rows).key(id);
+        if id == "general" { tab } else { tab.resettable() }
+    });
+    let [basic, advanced, color, opentype] = char_style_options::character_tabs(&opening.chars);
+    paragraph.next().into_iter().chain([basic, advanced]).chain(paragraph).chain([color, opentype]).collect()
 }
 
 /// The dialog of style `name` over `opening`, which `title` heads, kept open by a held OK.
@@ -849,13 +860,19 @@ pub(crate) struct ParaStyleOptions {
 
 impl ParaStyleOptions {
     /// The style's attributes as the dialog's values set them, or why they are refused.
-    pub(crate) fn edited(&self) -> Result<Map<String, Value>, String> {
-        edited_attrs(self.inner.fields(), &self.opening)
+    pub(crate) fn edited(&self) -> Result<StyleAttrs, String> {
+        edited_style(self.inner.fields(), &self.opening)
     }
 
-    fn command(&self, attrs: Map<String, Value>) -> Value {
+    /// The parameters of `paraStyle.edit`. The character attributes are left out while they are as the dialog opened
+    /// with them, which keeps the style's own without a check.
+    fn command(&self, style: StyleAttrs) -> Value {
         let to = self.inner.fields().text("name").unwrap_or_default();
-        json!({"name": self.opening.style, "to": to, "attrs": attrs})
+        let mut params = json!({"name": self.opening.style, "to": to, "attrs": style.attrs});
+        if style.chars != self.opening.chars.attrs {
+            params["charAttrs"] = Value::Object(style.chars);
+        }
+        params
     }
 }
 style_dialog!(ParaStyleOptions, KIND);
@@ -866,12 +883,12 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     let state = app.session.active().ok_or("no document open")?;
     let (document, doc) = ((state.uid, state.reverts), &state.doc);
     // [Normal Paragraph Style] has no definition until it is first redefined: it sets nothing.
-    let attrs = match doc.para_styles.iter().find(|s| s.name == name) {
-        Some(def) => def.attrs.clone(),
-        None if name == NORMAL_PARA => Map::new(),
+    let style = match doc.para_styles.iter().find(|s| s.name == name) {
+        Some(def) => StyleAttrs { attrs: def.attrs.clone(), chars: def.char_attrs.clone() },
+        None if name == NORMAL_PARA => StyleAttrs::default(),
         None => return Err(format!("no style `{name}`")),
     };
-    let opening = Arc::new(Opening::new(name, attrs, unit, vertical_text(app)));
+    let opening = Arc::new(Opening::new(name, style, doc, unit, vertical_text(app)));
     let dialog = ParaStyleOptions { inner: hosted(KIND, tl!("Paragraph Style Options"), &opening, name).previews(), opening, document };
     app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
     Ok(json!({"dialog": KIND}))
