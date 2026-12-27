@@ -1306,8 +1306,11 @@ fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_bud
     let mut children = vec![instance; 4096];
     children.push(Arc::new(blend));
     let group = Node::group(d.alloc_id(), children);
-    let b = output_bounds(&holding(d, group)).unwrap();
+    let d = holding(d, group);
+    let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
     assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
+    assert!(b.y0 < plain.y0 - 1.0, "the step's reach is counted: {b:?}, {plain:?}");
 }
 
 /// Past the first 4,096 placements, a blend counts the brush art of the step nearer a key at 0%
@@ -1416,9 +1419,11 @@ fn output_bounds_leave_out_the_brush_art_of_a_hidden_blend_key_no_step_copies() 
     let mut children = vec![instance; 4096];
     children.push(Arc::new(blend));
     let group = Node::group(d.alloc_id(), children);
-    let b = output_bounds(&holding(d, group)).unwrap();
-    // The room culling leaves for a 1 pt brushed stroke is 24 pt; the hidden nib reaches 50 pt.
-    assert!(b.y0 >= 10.0, "no step draws the hidden key's 100 pt nib: {b:?}");
+    let d = holding(d, group);
+    let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
+    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
+    // The reach of the hidden nib would come on top of it.
+    assert_eq!(b.y0, plain.y0, "no step draws the hidden key's 100 pt nib: {b:?}, {plain:?}");
 }
 
 /// Brushed strokes that draw no brush art leave the bounds an export crops to as they are: a hidden

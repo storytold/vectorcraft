@@ -17820,7 +17820,8 @@ inner lobes, so a crop can have empty space where a lobe was left out. The crop 
 of a brushed stroke, except in HP-GL, and in DXF and DWG outside blends, envelopes, repeats and the path of type. One
 measurement evaluates the brush art of up to 4,096 symbol instances, inline graphics, placed files, blends, envelopes and
 repeats, which the layers of a document share, from the bottom layer up. It estimates the brush art of the rest from
-their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds and
+the farthest their brushes can draw, so the crop can have empty space there. An envelope can still draw past that
+estimate. Fit to Artwork Bounds and
 the crops of HP-GL, DXF and DWG measure a brushed stroke by its width. In a blend, envelope or repeat, and on the path
 of type, Fit to Artwork Bounds, DXF and DWG also leave room for its brush art. Fit to Artwork Bounds does so in a group
 that has a fill, a stroke or an effect of its own too.

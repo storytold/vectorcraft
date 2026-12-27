@@ -1,5 +1,5 @@
 use super::brush_reach::{PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, made_brush_art_bounds, path_brush_bounds};
-use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
+use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
@@ -3470,6 +3470,11 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
 /// the two together. `type_art` is how the art around `n` draws
 /// the type in it.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
+    live_reach(symbols, n, culls, type_art, true)
+}
+
+/// [`live_content_reach`], and with `brushes` false without the room for brush art.
+fn live_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt, brushes: bool) -> f64 {
     if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) {
         return 0.0;
     }
@@ -3487,7 +3492,11 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
             },
             None => {
                 let art = if held { 0.0 } else { art_effects_reach_in(symbols, c, culls, baked) };
-                let pad = if culls { crate::brush_fx::pad_inside(symbols, c, around) } else { crate::brush_fx::edge_pad(symbols, c) };
+                let pad = match (brushes, culls) {
+                    (false, _) => 0.0,
+                    (true, true) => crate::brush_fx::pad_inside(symbols, c, around),
+                    (true, false) => crate::brush_fx::edge_pad(symbols, c),
+                };
                 art.max(path_effects_reach(symbols, c, culls)).max(glyphs) + pad
             }
         };
@@ -4125,6 +4134,28 @@ fn piece_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Re
 /// the art holds an effect that a color or an opacity can reshape.
 fn reach_by_value(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride]) -> bool {
     !overrides.is_empty() && art_holds(symbols, "effect shaped by paint", symbol, effects::has_effect_shaped_by_paint)
+}
+
+/// How much of the room [`cull_bounds`] leaves past a grid, radial or mirror repeat `n` is there for
+/// the brush art of the copies. 0 for any other object, and for a repeat that holds, in symbol art
+/// too, an object with effects or one that can enlarge or change the brush art in it: a compound
+/// shape, a blend, an envelope, a Repeater, a placed document or type with an inline graphic.
+pub(super) fn repeat_brush_room(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    let changes_art = |n: &Node| {
+        has_own_effects(n)
+            || has_object_fx(n)
+            || n.is_compound_shape()
+            || match &n.kind {
+                NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_) => true,
+                NodeKind::Repeat(r) => matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_)),
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            }
+    };
+    if !matches!(n.kind, NodeKind::Repeat(_)) || node_holds(symbols, "art that changes brush art", n, changes_art) {
+        return 0.0;
+    }
+    live_content_reach(symbols, n, true, TypeArt::Live) - live_reach(symbols, n, true, TypeArt::Live, false)
 }
 
 /// How far the effects of path or compound path `n` (a drop shadow, a glow, a geometry effect)
