@@ -4099,8 +4099,8 @@ impl Writer<'_> {
     /// The story of type `t` of object `id`, which is in no thread, added to the text document for
     /// the type to be written with an art style: type which the text document holds
     /// ([`texts::holds_type`]) with all its characters' patterns and gradients
-    /// ([`Self::held_texts`]) and all its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an
-    /// underline, a painted frame, tab stops the text document has no room for) show in the drawn look, which the reader replaces with
+    /// ([`Self::held_texts`]) and all its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (a
+    /// list, a painted frame, tab stops the text document has no room for) show in the drawn look, which the reader replaces with
     /// the type. Dynamic Text is written as the sizes its layout draws the type at, and area type's as
     /// its word spacing too.
     fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {

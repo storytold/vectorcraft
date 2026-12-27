@@ -11,11 +11,11 @@ use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
 use super::para_sheets::CHARACTERS;
 use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource, same, value};
-use super::{TextDoc, V, clone_v, dict, held_char, link_key, within_reader};
-use crate::import::NORMAL_CHAR_STYLE;
+use super::{TextDoc, V, clone_v, dict, held_char, link_key, open_type_entries, within_reader};
+use crate::import::{NORMAL_CHAR_STYLE, OpenType};
 
 /// What the text document leaves out of the document's character styles.
-pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, languages the editing data has a number for, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
+pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, languages the editing data has a number for, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions, figure styles, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
 
 /// The key of a character style's attributes in its sheet.
 const ATTRIBUTES: u32 = 6;
@@ -291,8 +291,11 @@ impl TextDoc {
             aki_left: kept.aki_left,
             aki_right: kept.aki_right,
             stroke_miter_limit: kept.stroke_miter_limit,
+            features: kept.features.clone(),
             ..style.clone()
         };
+        // OpenType features the text document has no key for are left out of those the style sets.
+        held &= kept.features == style.features;
         held &= attrs.len() == set && kept == rest && (!sets_font || self.resolved.kept(&style));
         // The font record holds Variable Font settings, as a run's does. The reader takes none from
         // it, so they count as lost above, but a style over this one writes its font with them.
@@ -314,11 +317,13 @@ fn weight<'a>(value: impl Fn(u32) -> Option<&'a V>) -> Option<V> {
 
 /// The attributes of a run or style with the attributes `features` that `TextDoc::char_features`
 /// leaves out of them, at the values type without their keys has: upright (10), the font's own
-/// kerning (11), the default language, English: USA (38), no aki added (49, 50) and Overprint Stroke
-/// off (60).
+/// kerning (11), Strikethrough and Underline off (15, 16), the default OpenType settings (18 to 30),
+/// the default language, English: USA (38), no aki added (49, 50) and Overprint Stroke off (60).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
-    [(10, V::Small(0.0)), (11, V::Int(1)), (38, V::Int(0)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
+    [(10, V::Small(0.0)), (11, V::Int(1)), (15, V::Int(0)), (16, V::Int(0)), (38, V::Int(0)), (49, V::Small(0.0)), (50, V::Small(0.0))]
         .into_iter()
+        .chain([(60, V::Bool(false))])
+        .chain(open_type_entries(OpenType::default()))
         .filter(|(k, _)| !features.iter().any(|(f, _)| f == k))
         .collect()
 }
@@ -405,6 +410,9 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         11 => &["kerning", "opticalKerning"],
         12 => &["all_caps", "small_caps"],
         13 => &["position"],
+        15 => &["strikethrough"],
+        16 => &["underline"],
+        18 | 19 | 20 | 23 | 24 | 25 | 26 | 28 | 30 => &["features"],
         35 => &["tateChuYoko", "standardVerticalRoman"],
         38 => &["language"],
         49 => &["akiLeft"],

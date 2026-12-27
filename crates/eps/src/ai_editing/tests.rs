@@ -10114,7 +10114,7 @@ fn kinsoku_settings_come_back_on_each_paragraph() {
     let mut lossy = doc.clone();
     let id = lossy.layers[0].children().unwrap()[0].id;
     if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
-        t.runs[0].style.underline = true;
+        t.runs[0].style.no_break = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
@@ -11177,11 +11177,11 @@ fn insert_aki_comes_back() {
         assert_eq!(decoded.matches(key).count(), count, "{key}: {decoded}");
     }
     assert_eq!(decoded.matches("/49 ").count() + decoded.matches("/50 ").count(), 5, "{decoded}");
-    // Underline is still left out, and reported.
+    // No Break is still left out, and reported.
     let mut lossy = doc.clone();
     let id = lossy.layers[0].children().unwrap()[0].id;
     if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
-        t.runs[0].style.underline = true;
+        t.runs[0].style.no_break = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
@@ -11763,9 +11763,9 @@ fn hyphenation_and_justification_options_come_back() {
 }
 
 /// A paragraph's tab stops come back at their positions with their alignments, with nothing reported
-/// (key 30), and the type lays out as it did; a paragraph without stops writes no key 30. Leaders, a
-/// decimal stop aligned on another character and a stop past the reader's positions are reported and
-/// left out, the other stops kept.
+/// (key 30), and the type lays out as it did; a paragraph without stops writes no key 30. So do their
+/// leaders and the characters decimal stops align on. A leader's characters past the eighth, control
+/// characters and a stop past the reader's positions are reported and left out, the other stops kept.
 #[test]
 fn tab_stops_come_back() {
     use vectorcraft_doc::{ParaStyle, TabAlign, TabStop, TextObject};
@@ -11791,13 +11791,17 @@ fn tab_stops_come_back() {
     let decoded = text_document(&program(&doc));
     let key = "/30 << /0 [ << /0 0.0 /1 0 >> << /0 60.25 /1 1 >> << /0 120.0 /1 2 >> << /0 180.5 /1 3 >> ] >>";
     assert_eq!((decoded.matches(key).count(), decoded.matches("/30 ").count()), (1, 1), "{decoded}");
-    // The character of a stop that isn't decimal draws nothing: nothing is lost.
-    let comma = TabStop { align_on: ',', ..stop(50.0, TabAlign::Right) };
-    assert!(export_ai_editing(&one_text(text("a\tb", vec![comma])), &opts()).unwrap().warnings.is_empty());
+    let led = |position: f64, leader: &str| TabStop { leader: leader.into(), ..stop(position, TabAlign::Right) };
+    let on = |position: f64, align: TabAlign, align_on: char| TabStop { align_on, ..stop(position, align) };
+    let marked = vec![led(50.0, ". "), led(90.0, "(\\)·→…12"), on(130.0, TabAlign::Decimal, ','), on(170.0, TabAlign::Right, '€')];
+    let doc = one_text(text("a\tb\tc\t1,50\td", marked.clone()));
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new());
+    assert_eq!(only_text(&read_back(&doc)).para.tabs, marked);
     let kept = stop(20.0, TabAlign::Left);
     for (lossy, read) in [
-        (TabStop { leader: ". ".into(), ..stop(50.0, TabAlign::Right) }, Some(stop(50.0, TabAlign::Right))),
-        (TabStop { align_on: ',', ..stop(50.0, TabAlign::Decimal) }, Some(stop(50.0, TabAlign::Decimal))),
+        (led(50.0, "123456789"), Some(led(50.0, "12345678"))),
+        (led(50.0, "\u{1}."), Some(led(50.0, "."))),
+        (on(50.0, TabAlign::Decimal, '\t'), Some(stop(50.0, TabAlign::Decimal))),
         (stop(100_001.0, TabAlign::Left), None),
     ] {
         let doc = one_text(text("a\tb", vec![kept.clone(), lossy.clone()]));
@@ -11819,6 +11823,60 @@ fn tab_stops_come_back() {
     for doc in [full, over] {
         assert_eq!(only_text(&read_back(&doc)).para.tabs.len(), crate::import::MAX_TABS);
     }
+}
+
+/// Underline, Strikethrough and the OpenType features the text document has keys for come back in
+/// type, and in character and paragraph styles, with nothing reported. Type that turns off what its
+/// style turns on stays so. Of a list with another feature, the held ones come back, with a warning.
+#[test]
+fn lines_and_open_type_settings_come_back() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let set = |underline: bool, strikethrough: bool, features: &[&str]| CharStyle {
+        underline,
+        strikethrough,
+        features: features.iter().map(|f| f.to_string()).collect(),
+        ..style(14.0, Color::BLACK)
+    };
+    let lines = |runs: &[TextRun]| -> Vec<_> {
+        runs.iter().map(|r| (r.text.trim_end().to_string(), r.style.underline, r.style.strikethrough, r.style.features.clone())).collect()
+    };
+    let warnings = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings;
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", style(14.0, Color::BLACK));
+    t.runs = vec![
+        TextRun::new("Both ", set(true, true, &[])),
+        TextRun::new("many ", set(true, false, &["-liga", "-calt", "dlig", "frac", "onum", "ordn", "swsh", "salt", "titl", "pnum"])),
+        TextRun::new("123 ", set(false, true, &["tnum", "lnum"])),
+        TextRun::new("plain", set(false, false, &[])),
+    ];
+    let doc = one_text(t.clone());
+    assert_eq!(warnings(&doc), Vec::<String>::new());
+    assert_eq!(lines(&only_text(&read_back(&doc)).runs), lines(&t.runs));
+    let decoded = text_document(&program(&doc));
+    assert_eq!(decoded.matches("/15 1 /16 1 ").count(), 1, "{decoded}");
+    t.runs = vec![TextRun::new("Alternates", set(false, false, &["ss01", "dlig"]))];
+    let doc = one_text(t);
+    assert_eq!(warnings(&doc), [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(only_text(&read_back(&doc)).runs[0].style.features, ["dlig"]);
+
+    let attrs = json!({"underline": true, "strikethrough": false, "features": ["-liga", "dlig"]});
+    let linked = |st: CharStyle| CharStyle { style_name: Some("Lined".into()), ..st };
+    let runs = vec![linked(set(true, false, &["-liga", "dlig"])), linked(set(false, true, &[]))];
+    let doc = in_character_styles((200.0, 100.0), &[("Lined", attrs.clone())], runs);
+    assert_eq!(warnings(&doc), Vec::<String>::new());
+    let back = read_back(&doc);
+    assert_eq!(character_style_attributes(&back, "Lined"), ["features", "strikethrough", "underline"]);
+    for key in ["features", "strikethrough", "underline"] {
+        assert_eq!(character_style_attr(&back, "Lined", key), attrs[key], "{key}");
+    }
+    assert_eq!(lines(&first_type(&back).runs), lines(&first_type(&doc).runs));
+
+    let runs = vec![TextRun::new("In the style ", set(true, false, &["-liga", "dlig"])), TextRun::new("not", set(false, true, &[]))];
+    let doc = in_type_styles((200.0, 100.0), &[("Body", attrs.clone())], &[Some("Body")], runs.clone());
+    assert_eq!(warnings(&doc), Vec::<String>::new());
+    let back = read_back(&doc);
+    assert_eq!(type_attributes(&back, "Body"), attrs);
+    assert_eq!(lines(&first_type(&back).runs), lines(&runs));
 }
 
 /// Type that is scaled keeps the lengths it draws: its tab stops and hyphenation zone come back
@@ -12286,7 +12344,7 @@ fn a_story_split_between_frames_comes_back_whole() {
     let second_id = doc.text_threads[0][1];
     let mut lossy = doc.clone();
     if let NodeKind::Text(t) = &mut lossy.node_mut(second_id).unwrap().kind {
-        t.runs[0].style.underline = true;
+        t.runs[0].style.no_break = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
     // So is a paragraph split between the frames whose second part has other attributes.
@@ -12477,8 +12535,10 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         (json!({"left_indent": "wide", "space_after": 4.0}), json!({"space_after": 4.0})),
         (json!({"left_indent": 1e9, "space_after": 4.0}), json!({"space_after": 4.0})),
         (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
-        (json!({"tabs": [stop(30.0, TabAlign::Right, ". ", '.')]}), json!({"tabs": [stop(30.0, TabAlign::Right, "", '.')]})),
-        (json!({"tabs": [stop(40.0, TabAlign::Decimal, "", ',')]}), json!({"tabs": [stop(40.0, TabAlign::Decimal, "", '.')]})),
+        (
+            json!({"tabs": [stop(30.0, TabAlign::Right, "123456789", '.'), stop(40.0, TabAlign::Decimal, "", ',')]}),
+            json!({"tabs": [stop(30.0, TabAlign::Right, "12345678", '.'), stop(40.0, TabAlign::Decimal, "", ',')]}),
+        ),
         (
             json!({"justification": JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..leading.clone() }}),
             json!({"justification": leading}),
@@ -12497,7 +12557,7 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         assert_eq!(set_attributes(&read_back(&doc).para_styles, "Body"), numbers(&set), "{attrs}");
     }
     // The warning lists the options and tab stops as held.
-    for held in ["hyphenation on or off and its options", "justification spacing and auto leading", "tab stops (without leaders"] {
+    for held in ["hyphenation on or off and its options", "justification spacing and auto leading", "tab stops with their leaders"] {
         assert!(writer::PARAGRAPH_STYLES.contains(held), "{held}: {}", writer::PARAGRAPH_STYLES);
     }
 }
@@ -12662,7 +12722,7 @@ fn character_attributes_of_a_paragraph_style_are_reported() {
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
         doc.para_styles[0].char_attrs = json!({"size": 18.0}).as_object().unwrap().clone();
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
-        doc.para_styles[0].char_attrs = json!({"size": 18.0, "underline": true}).as_object().unwrap().clone();
+        doc.para_styles[0].char_attrs = json!({"size": 18.0, "noBreak": true}).as_object().unwrap().clone();
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{name}");
         let back = read_back(&doc);
         assert_eq!(paragraph_style_attr(&back, name, "left_indent"), json!(7.0), "{name}");
@@ -12917,7 +12977,9 @@ fn character_styles_the_reader_would_not_take_are_reported() {
 
     let (lab, red) = (solid(Color::Lab { l: 80.0, a: -40.0, b: 10.0 }), solid(Color::rgb(1.0, 0.0, 0.0)));
     for (attrs, set) in [
-        (json!({"underline": true}), vec![]),
+        (json!({"noBreak": true}), vec![]),
+        // OpenType features without a key, beside one that has one.
+        (json!({"features": ["ss01", "dlig"]}), vec!["features"]),
         // Leading that type can't have.
         (json!({"leading": -30.0}), vec![]),
         // Manual kerning, whichever automatic kerning is beside it.
@@ -12954,7 +13016,7 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     // Attributes the sheets don't hold, set to the values type has without them, are left out without
     // a warning: type in the style looks the same. A stroke's attributes at those values come back.
     let attrs = json!({
-        "tracking": 5.0, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false,
+        "tracking": 5.0, "stroke_dash": null, "warichuLines": 2, "noBreak": false,
         "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false,
     });
     let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
@@ -13586,8 +13648,8 @@ fn type_keeps_its_look_over_a_character_style_and_paragraph_styles() {
 fn character_attributes_of_paragraph_styles_the_data_cant_hold_are_reported() {
     use serde_json::json;
     for (paragraph, chars, set) in [
-        (json!({}), json!({"underline": true, "size": 9.0}), json!({"size": 9.0})),
-        (json!({"roman_hanging": true}), json!({"underline": true, "size": 9.0}), json!({"size": 9.0})),
+        (json!({}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
+        (json!({"roman_hanging": true}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
         (json!({}), json!({"size": "large", "tracking": 5.0}), json!({"tracking": 5.0})),
         (json!({}), json!({"size": 1e9}), json!({})),
     ] {
@@ -13942,7 +14004,7 @@ fn type_the_data_cant_hold_is_written_as_its_outlines() {
 fn type_attributes_the_data_cant_hold_are_reported() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    let st = vectorcraft_doc::CharStyle { underline: true, ..style(18.0, Color::BLACK) };
+    let st = vectorcraft_doc::CharStyle { features: vec!["ss01".into()], ..style(18.0, Color::BLACK) };
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Under", st);
     let t = text_node(&mut doc, t);
     doc.insert(Some(layer), usize::MAX, t).unwrap();
@@ -18334,7 +18396,7 @@ fn type_with_an_effect_keeps_its_variable() {
 /// path, or on a large canvas, dashes aligned to corners on two strokes, on a hidden stroke alone, too
 /// fine to compare with the outlines, beside a brushed stroke, of more lengths than a style holds, under
 /// a drop shadow, which the outlines leave out, or with an arrowhead), its story leaves out what it
-/// paints (an underline, its type path's fill, a character's pattern that can't be written as a pattern:
+/// paints (small capitals at a size of their own, its type path's fill, a character's pattern that can't be written as a pattern:
 /// bricks, one repeat of them past the object limit), it is in a thread with a frame whose appearance is
 /// one of these, or it is somewhere a style isn't written on type (in perspective, an opacity mask's
 /// art, a clipping object). So is type with a Warp, a brush, a gradient, a pattern or dashes aligned to
@@ -18364,10 +18426,10 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             t.runs[0].style.fill = patterned("Dots", Affine::IDENTITY);
             put(doc, n);
         }),
-        ("an underline", |doc| {
+        ("small capitals at another size than the document's", |doc| {
             let mut n = with(doc, vec![], vec![drop_shadow()]);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-            t.runs[0].style.underline = true;
+            t.runs[0].style.small_caps = Some(80.0);
             put(doc, n);
         }),
         ("a painted type path", |doc| {
@@ -18850,15 +18912,15 @@ fn threaded_type_with_appearances_and_opacity_masks_keeps_both() {
     assert_eq!(text.matches("(AI9_Mask)").count(), 3, "{text}");
 }
 
-/// A frame without an appearance of its own whose underline the text document leaves out only warns,
+/// A frame without an appearance of its own whose No Break the text document leaves out only warns,
 /// as in a thread without appearances: the other frames keep theirs.
 #[test]
 fn a_plain_frame_that_loses_attributes_leaves_its_thread_type() {
     let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
     doc.node_mut(ids[0]).unwrap().appearance = sky_over_type().into();
     let NodeKind::Text(t) = &mut doc.node_mut(ids[2]).unwrap().kind else { panic!("type") };
-    t.runs[0].style.underline = true;
-    assert_thread_kept(&doc, &ids, &[writer::TYPE_ATTRIBUTES], "an underline in the last frame");
+    t.runs[0].style.no_break = true;
+    assert_thread_kept(&doc, &ids, &[writer::TYPE_ATTRIBUTES], "No Break in the last frame");
 }
 
 /// A frame whose own effect is hidden draws nothing but its characters: its thread stays type, with
@@ -18945,7 +19007,7 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
         }),
         ("a Warp without a map version", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![old_warp()]),
-        ("an underline in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.underline = true),
+        ("No Break in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.no_break = true),
         ("a paragraph with other attributes in the next frame", |doc, ids| {
             text_of(doc, ids[1]).set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
         }),
@@ -40732,7 +40794,7 @@ fn blends_write_the_same_bytes_again() {
 /// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask
 /// or a fill of its own (one with a blur or a drop shadow comes back live); more objects than the reader lays out for
-/// one blend (5,006); a key that is type stretched to twice its width, or type whose underline the text document
+/// one blend (5,006); a key that is type stretched to twice its width, or type whose No Break the text document
 /// leaves out; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
@@ -40817,10 +40879,10 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             })),
         ),
         (
-            "underlined type key",
+            "type key with No Break",
             Box::new(with_keys(|doc| {
-                let underlined = vectorcraft_doc::CharStyle { underline: true, ..vectorcraft_doc::CharStyle::default() };
-                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", underlined);
+                let unbroken = vectorcraft_doc::CharStyle { no_break: true, ..vectorcraft_doc::CharStyle::default() };
+                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", unbroken);
                 vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), type_key(doc, t)]
             })),
         ),

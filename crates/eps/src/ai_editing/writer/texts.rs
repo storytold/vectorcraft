@@ -34,6 +34,7 @@ use vectorcraft_doc::{
 use super::paints::writable_gradient;
 use crate::ai_ops::{self, block_spaced};
 use crate::gradient_key::gradient_key;
+use crate::import::OpenType;
 use crate::ps;
 
 mod char_sheets;
@@ -47,7 +48,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions and figure styles, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops with their leaders and decimal characters, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, kerning before a line's first character, languages the editing data has no number for, other OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -1192,8 +1193,8 @@ fn justification_held(j: &JustificationOptions) -> bool {
 
 /// Tab stops `tabs` as the reader's `Texts::para` reads key 30 back, at `scale` (document points to a
 /// unit of the text document): those at a position it reads, sorted, one at a place (by their
-/// positions as written, which the reader compares), without leaders, decimal stops aligned on a
-/// period, at most [`crate::import::MAX_TABS`].
+/// positions as written, which the reader compares), with the leaders it reads
+/// ([`crate::import::held_leader`]), at most [`crate::import::MAX_TABS`].
 fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     #[cfg(test)]
     TAB_LISTS.set(TAB_LISTS.get() + 1);
@@ -1201,12 +1202,12 @@ fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     let mut held: Vec<TabStop> = tabs
         .iter()
         .filter(|t| (0.0..=crate::import::MAX_TAB_POSITION).contains(&written(t)))
-        // A stop of another alignment doesn't use its character.
         .map(|t| TabStop {
             position: t.position,
             align: t.align,
-            leader: String::new(),
-            align_on: if t.align == TabAlign::Decimal { '.' } else { t.align_on },
+            leader: crate::import::held_leader(&t.leader),
+            // The reader takes a control character as a period.
+            align_on: if t.align_on.is_control() { '.' } else { t.align_on },
         })
         .collect();
     held.sort_by(|a, b| a.position.total_cmp(&b.position));
@@ -1233,8 +1234,9 @@ fn hyphenation_entries(h: &HyphenationOptions, scale: f64) -> [(u32, V); 6] {
     ]
 }
 
-/// Tab stops `tabs` ([`held_tabs`]) at `scale` as the text document's key 30, each its position and
-/// alignment. An empty list is no stops of the paragraph's own.
+/// Tab stops `tabs` ([`held_tabs`]) at `scale` as the text document's key 30, each its position,
+/// alignment, leader and the character a decimal stop aligns on, the last two where they aren't none
+/// and a period. An empty list is no stops of the paragraph's own.
 fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
     let stop = |t: &TabStop| {
         let align = match t.align {
@@ -1243,7 +1245,14 @@ fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
             TabAlign::Right => 2,
             TabAlign::Decimal => 3,
         };
-        dict(vec![(0, real(t.position / scale)), (1, V::Int(align))])
+        let mut d = vec![(0, real(t.position / scale)), (1, V::Int(align))];
+        if !t.leader.is_empty() {
+            d.push((2, V::Str(t.leader.clone())));
+        }
+        if t.align_on != '.' {
+            d.push((3, V::Str(t.align_on.to_string())));
+        }
+        dict(d)
     };
     (30, dict(vec![(0, V::List(tabs.iter().map(stop).collect()))]))
 }
@@ -1344,6 +1353,9 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
         aki_left: held_aki(s.aki_left),
         aki_right: held_aki(s.aki_right),
+        underline: s.underline,
+        strikethrough: s.strikethrough,
+        features: crate::import::held_features(&s.features),
         ..CharStyle::default()
     }
 }
@@ -1441,6 +1453,12 @@ fn loses(
                 // The writer writes type that starts before its open path starting at the
                 // path's start.
                 || t.kind.starts_before_path()))
+}
+
+/// The OpenType settings `o` as the text document's keys 18 to 30, all of them.
+fn open_type_entries(o: OpenType) -> Vec<(u32, V)> {
+    let (figure_key, figures) = o.figures();
+    o.switches().map(|(key, on)| (key, V::Bool(on))).chain([(figure_key, V::Int(figures))]).collect()
 }
 
 /// Key 35 of a run in style `st`, as the reader's `Texts::style` reads it: 3 for Tate-chu-yoko, 1
@@ -2093,6 +2111,16 @@ impl TextDoc {
             CharPosition::Subscript(_) => 2,
         };
         d.push((13, V::Int(position)));
+        // Strikethrough and Underline, and the OpenType settings that aren't at their defaults. No
+        // key is off or the default, except where the run's style sets one ([`char_sheets::unset`]).
+        for (key, on) in [(15, st.strikethrough), (16, st.underline)] {
+            if on {
+                d.push((key, V::Int(1)));
+            }
+        }
+        let default = open_type_entries(OpenType::default());
+        let own = open_type_entries(OpenType::of_tags(&st.features));
+        d.extend(own.into_iter().zip(&default).filter(|((_, own), (_, default))| !same(own, default)).map(|(own, _)| own));
         d.push((35, V::Int(baseline_direction(st))));
         // The dictionary language, as the reader's `dictionary_language` numbers them. No key is
         // type without a language of its own, except where the run's style sets one
