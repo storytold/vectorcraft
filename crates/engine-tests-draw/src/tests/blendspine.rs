@@ -296,6 +296,9 @@ fn a_command_that_renumbers_the_spine_ends_the_press_or_drag_on_it() {
         ("directSelection", "handle", false),
         ("directSelection", "handle", true),
         ("anchorPoint", "segment", true),
+        ("anchorPoint", "segment", false),
+        ("anchorPoint", "point", false),
+        ("anchorPoint", "handle", false),
     ];
     for (tool, held, dragged) in cases {
         for real_time in [true, false] {
@@ -309,7 +312,10 @@ fn a_command_that_renumbers_the_spine_ends_the_press_or_drag_on_it() {
                 "segment" => on_second_segment(&s, g),
                 "point" => point.p,
                 _ => {
-                    click(&mut s, point.p);
+                    // Anchor Point shows the handles of a selected blend's spine without a click.
+                    if tool == "directSelection" {
+                        click(&mut s, point.p);
+                    }
                     point.h_out
                 }
             };
@@ -370,6 +376,81 @@ fn a_patch_that_renumbers_the_spine_beneath_a_drag_ends_it() {
         assert_eq!(spec(&s, g), after, "{what}: the rest of the gesture edits nothing");
         assert!(!s.tool_claims_key(ToolKey::Down, ViewInfo::default()), "{what}: no point stays picked");
     }
+}
+
+/// A press on a spine handle joins the interaction of a panel that previews an edit of another object. A patch, or a
+/// command under a panel field's preview, that numbers the spine's points anew ends the press alone: the rest of the
+/// gesture edits nothing, and the panel's preview stays open until the panel keeps it.
+#[test]
+fn a_spine_press_ended_in_a_panels_interaction_leaves_the_panels_preview() {
+    use vectorcraft_tools::{Mods, PointerKind, ToolKey};
+
+    for (field, end) in
+        [(false, "release"), (false, "escape"), (false, "dropped press"), (true, "release"), (true, "escape"), (true, "dropped press")]
+    {
+        let what = format!("a panel field: {field}, {end}");
+        let mut s = session();
+        let g = curved_blend(&mut s, "directSelection");
+        let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let point = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+        click(&mut s, point.p);
+        s.begin_interaction("Panel").unwrap();
+        if field {
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.field_preview) = (true, true);
+        }
+        s.preview("path.moveAnchor", &json!({"id": other.0, "subpath": 0, "anchor": 0, "x": 280, "y": 280})).unwrap();
+        let opened = s.doc().unwrap().interaction.as_ref().unwrap().id;
+        let shown = node(&s, other);
+
+        point_below(&mut s, PointerKind::Down, point.h_out, 0.0);
+        if field {
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+        } else {
+            let patch = reverse_spine_patch(&mut s, g, None);
+            s.execute("document.patch", &patch).unwrap();
+        }
+        let after = spec(&s, g);
+        match end {
+            "escape" => drop(s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap()),
+            "dropped press" => s.drop_tool_press(ViewInfo::default()).unwrap(),
+            _ => point_below(&mut s, PointerKind::Drag, point.h_out, 20.0),
+        }
+        point_below(&mut s, PointerKind::Up, point.h_out, 20.0);
+
+        let open = s.doc().unwrap().interaction.as_ref().map(|it| it.id);
+        assert_eq!(open, Some(opened), "{what}: the panel's interaction stays open");
+        assert_eq!(node(&s, other), shown, "{what}: its preview stays on show");
+        s.commit_interaction().unwrap();
+        assert_eq!(node(&s, other), shown, "{what}: the panel keeps its edit");
+        assert_eq!(spec(&s, g), after, "{what}: the gesture edits nothing");
+    }
+}
+
+/// With Real-time Drawing off, the queued preview of a spine drag has taken the place of the panel's preview in the
+/// interaction it joined. A patch that numbers the spine's points anew cancels that interaction, so nothing
+/// commits the queued edit under the old number.
+#[test]
+fn a_patch_cancels_a_joined_interaction_that_holds_the_spine_drags_own_preview() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let g = curved_blend(&mut s, "directSelection");
+    let point = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+    click(&mut s, point.p);
+    s.begin_interaction("Panel").unwrap();
+    point_below(&mut s, PointerKind::Down, point.h_out, 0.0);
+    point_below(&mut s, PointerKind::Drag, point.h_out, 20.0);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the drag's edit is queued");
+    let patch = reverse_spine_patch(&mut s, g, None);
+    s.execute("document.patch", &patch).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    let after = spec(&s, g);
+    point_below(&mut s, PointerKind::Up, point.h_out, 20.0);
+    s.commit_interaction().unwrap();
+    assert_eq!(spec(&s, g), after);
 }
 
 /// A patch leaves out a blend that the drag's preview has changed, so the spine keeps its numbers and the drag goes on.

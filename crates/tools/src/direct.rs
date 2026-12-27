@@ -457,6 +457,8 @@ pub struct DirectSelectionTool {
     click_segment: Option<(NodeId, usize, usize)>,
     /// The anchors that joined the move in progress as it began ([`shared::take_along`]).
     joined: SharedAnchors,
+    /// The paths with anchors or segments selected when the move began.
+    moving_paths: BTreeSet<NodeId>,
     /// The mesh points that move with the selection in the move in progress, as they were when it began
     /// ([`MeshEdit::moving_with_selection`]): while Alt copies, the selection is the copies.
     moving_points: Vec<Value>,
@@ -601,6 +603,7 @@ impl DirectSelectionTool {
             shown_click: None,
             click_segment: None,
             joined: SharedAnchors::new(),
+            moving_paths: BTreeSet::new(),
             moving_points: vec![],
             alt_move_press: false,
             click_group: None,
@@ -1012,7 +1015,7 @@ impl SpineNumbers {
 
 /// The anchors Direct Selection edits on `n`, in document space: a path's, area type's frame or
 /// type on a path's path.
-fn editable_path(n: &Node) -> Option<Cow<'_, PathData>> {
+pub fn editable_path(n: &Node) -> Option<Cow<'_, PathData>> {
     match &n.kind {
         NodeKind::Path { path, .. } => Some(Cow::Borrowed(path)),
         NodeKind::Text(t) => t.area_frame().or_else(|| t.type_path()).map(Cow::Owned),
@@ -2049,8 +2052,23 @@ impl Tool for DirectSelectionTool {
     }
     fn dragged_paths(&self) -> Vec<NodeId> {
         match &self.state {
-            State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. } => self.joined.keys().copied().collect(),
-            State::Segment { began: true, with, .. } => with.iter().map(|s| s.id).collect(),
+            State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. } => {
+                self.moving_paths.iter().chain(self.joined.keys().filter(|&id| !self.moving_paths.contains(id))).copied().collect()
+            }
+            State::Segment { id, began: true, with, .. } => std::iter::once(*id).chain(with.iter().map(|s| s.id)).collect(),
+            State::Handle { id, .. } => vec![*id],
+            State::Handles { began: true, items, .. } => items.iter().map(|(id, _)| *id).collect(),
+            State::TypeArea { began: true, items, .. } => items.iter().map(|(id, _)| *id).collect(),
+            _ => vec![],
+        }
+    }
+    /// A press on a spine follows its numbers in the tool ([`Self::pressed_spine_renumbered`]), and one on a segment
+    /// to edit does in [`Self::continue_segment_edit`].
+    fn pressed_art(&self) -> Vec<NodeId> {
+        match &self.state {
+            State::Segment { id, began: false, with, .. } => std::iter::once(*id).chain(with.iter().map(|s| s.id)).collect(),
+            State::Handles { began: false, items, .. } => items.iter().map(|(id, _)| *id).collect(),
+            State::TypeArea { began: false, items, .. } => items.iter().map(|(id, _)| *id).collect(),
             _ => vec![],
         }
     }
@@ -3971,6 +3989,7 @@ impl DirectSelectionTool {
             self.moving_points = self.mesh.moving_with_selection(cx);
             self.partial_grid = grid.then(|| self.partial_grid_of(&moving));
             self.joined = along.anchors;
+            self.moving_paths = cx.selection.anchors.keys().chain(cx.selection.segments.keys()).copied().collect();
         }
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
@@ -4035,6 +4054,7 @@ impl DirectSelectionTool {
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
             self.partial_grid = grid.then(|| self.partial_grid_of(&moving));
             self.joined = along.anchors;
+            self.moving_paths = cx.selection.anchors.keys().chain(cx.selection.segments.keys()).copied().collect();
             out.push(Action::Begin(if copy && self.partial_snap.is_none() { "Copy".into() } else { "Move".into() }));
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
             if grab.is_some() {

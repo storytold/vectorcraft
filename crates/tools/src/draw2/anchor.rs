@@ -95,6 +95,27 @@ enum State {
     },
 }
 
+/// The object whose anchor, handle or segment a [`State`] names by number.
+struct Held {
+    id: NodeId,
+    /// The object is a blend, and the numbers are those of its spine.
+    spine: bool,
+    began: bool,
+}
+
+impl State {
+    fn held(&self) -> Option<Held> {
+        match *self {
+            Self::Idle => None,
+            Self::Convert { id, began, .. } | Self::Handle { id, began, .. } | Self::Move { id, began, .. } => Some(Held { id, spine: false, began }),
+            Self::SpineMove { id, began, .. } | Self::SpineConvert { id, began, .. } | Self::SpineHandle { id, began, .. } => {
+                Some(Held { id, spine: true, began })
+            }
+            Self::Reshape { id, began, spine, .. } => Some(Held { id, spine, began }),
+        }
+    }
+}
+
 /// Gesture to resume after Space is released mid-drag (#3694).
 #[derive(Clone, Copy, Debug)]
 enum SpaceResume {
@@ -931,13 +952,13 @@ impl Tool for AnchorTool {
         !matches!(self.state, State::Idle)
     }
     fn dragged_spine(&self) -> Option<NodeId> {
-        match self.state {
-            State::SpineMove { id, began: true, .. }
-            | State::SpineConvert { id, began: true, .. }
-            | State::SpineHandle { id, began: true, .. }
-            | State::Reshape { id, began: true, spine: true, .. } => Some(id),
-            _ => None,
-        }
+        self.state.held().filter(|held| held.began && held.spine).map(|held| held.id)
+    }
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        self.state.held().filter(|held| held.began && !held.spine).map(|held| held.id).into_iter().collect()
+    }
+    fn pressed_art(&self) -> Vec<NodeId> {
+        self.state.held().filter(|held| !held.began).map(|held| held.id).into_iter().collect()
     }
     /// Escape during an Anchor Point drag (an anchor pulled into a smooth point or moved, a
     /// handle, a segment, a blend spine's point, handle or segment) cancels it: what it moved goes

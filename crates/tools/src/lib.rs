@@ -446,10 +446,16 @@ pub trait Tool: Send {
     fn dragged_spine(&self) -> Option<NodeId> {
         None
     }
-    /// The paths whose anchors or segments the drag under way names by index though they aren't
-    /// selected, once it has begun. The session ends the drag when a command from outside the tool
-    /// numbers them anew.
+    /// The paths, and the type on a path, whose anchors or segments the drag under way names by index,
+    /// once it has begun. Include paths whose selected anchors or segments the drag moves. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
     fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The paths, the type on a path and the blends (for their spines) whose points or segments the press under way
+    /// names by index, while its drag has not begun. When an edit from outside the tool numbers them anew, the
+    /// session drops the press ([`Self::drop_press`]) before the tool gets its next drag or release.
+    fn pressed_art(&self) -> Vec<NodeId> {
         vec![]
     }
     /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges

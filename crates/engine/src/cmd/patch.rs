@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind, Selection};
 use super::globaledit::MeshEffect;
 use super::patterncmds::PatternOptions;
 use super::{CommandSpec, bad, cmd, has_doc};
-use crate::session::{Edit, spine_drag_renumbered};
+use crate::session::{DragNumbers, Edit, drag_numbers};
 use crate::{Result, Session};
 
 pub(crate) const CMD: &str = "document.patch";
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Patch Document",
         [],
         None,
-        "{uid, revision, identity (the document the caller's copy came from, as document.inspect or the last patch returned them: another document, or the same one after a revert, is an error, and a later revision too unless the patch carries keep), label?: undo step name (default \"Edit\"), extend?: step (the `step` an earlier patch reported: the patch adds to that undo step while it is the newest one, also once the edits after it are undone; otherwise it records its own), editLocked?: true lets the patch change locked art (for a client acting for the user, as a script does), remove?: [ids] (the last layer stays, unless the patch inserts another), replace?: [object JSON with its id (a container sent without its children keeps them; one sent with them holds only objects it held, in any order)], insert?: [{parent: id|null|{new: k} (null: the layer list; {new: k}: the k-th insert, an earlier one), index?: position among the parent's children (bottom first; default: on top), node: object JSON as document.node returns it (its ids are replaced with new ones)}], order?: [{parent: id|null|{new: k}, children: [id|{new: k}]}] (the parent's children become exactly these, bottom first; listed objects from elsewhere move here; {new: k} places the k-th insert), threads?: [[id|{new: k}]] (each list of frames, area type or type on a path, becomes one thread, in that order, which the threads they were in lose; a list of one frame takes it out of its thread; the stories flow again), keep?: {objects: [ids], lists: [parent id|null], patterns?: [names], symbols?: [names]} (what changed since the caller's copy of the document, which the patch leaves out, with the removes and the containers sent with their children that hold any of it), patterns?: [{name, tile?: [x, y, width, height], art?: [object JSON], tileType?: {type: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, offset?: brick offset}, overlap?: {rightInFront?: bool, bottomInFront?: bool}, hSpacing?, vSpacing?, sizeTileToArt?: bool}] (a new pattern swatch, or an existing one's with what's given replaced and its other options kept; a tile given turns Size Tile to Art off), symbols?: [{name, art: object JSON}] (a new symbol, or an existing one's art, in the symbol's space, replaced: its instances keep their transforms; ruler guides in the art of a symbol or pattern are left out), images?: [{mime: image/…, dataBase64}] (encoded images the objects show, each kept under its content key, img and the 64-bit FNV-1a hash of its bytes in 16 hex digits, which an image object's key names)} applied in that order, the images, patterns and symbols first, as one undo step; art locked when the patch starts (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is an error and changes nothing (but with editLocked); what follows other art or a definition still does: an instance shows its symbol's new art, and a dimension of removed art loses its link; during an interaction (a drag) it applies beneath it, with no undo step of its own (label and extend don't apply), leaving out the objects, patterns and symbols the interaction changed too, and a patch that gives the points of a blend's spine other numbers ends a tool's drag of that spine without keeping the drag → {uid, revision, identity (the base of the next patch), ids: [the new id of each insert, null for one left out], step?: the undo step the patch recorded or added to (left out when it changed nothing, and during an interaction), skipped?: [the objects left out, and the parents whose order it left out], skippedLayers?: true (it left out the layer list's order), skippedInserts?: [the inserts left out, by index: those into a container only the interaction's preview has, and in it], skippedPatterns?: [names], skippedSymbols?: [names]}",
+        "{uid, revision, identity (the document the caller's copy came from, as document.inspect or the last patch returned them: another document, or the same one after a revert, is an error, and a later revision too unless the patch carries keep), label?: undo step name (default \"Edit\"), extend?: step (the `step` an earlier patch reported: the patch adds to that undo step while it is the newest one, also once the edits after it are undone; otherwise it records its own), editLocked?: true lets the patch change locked art (for a client acting for the user, as a script does), remove?: [ids] (the last layer stays, unless the patch inserts another), replace?: [object JSON with its id (a container sent without its children keeps them; one sent with them holds only objects it held, in any order)], insert?: [{parent: id|null|{new: k} (null: the layer list; {new: k}: the k-th insert, an earlier one), index?: position among the parent's children (bottom first; default: on top), node: object JSON as document.node returns it (its ids are replaced with new ones)}], order?: [{parent: id|null|{new: k}, children: [id|{new: k}]}] (the parent's children become exactly these, bottom first; listed objects from elsewhere move here; {new: k} places the k-th insert), threads?: [[id|{new: k}]] (each list of frames, area type or type on a path, becomes one thread, in that order, which the threads they were in lose; a list of one frame takes it out of its thread; the stories flow again), keep?: {objects: [ids], lists: [parent id|null], patterns?: [names], symbols?: [names]} (what changed since the caller's copy of the document, which the patch leaves out, with the removes and the containers sent with their children that hold any of it), patterns?: [{name, tile?: [x, y, width, height], art?: [object JSON], tileType?: {type: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, offset?: brick offset}, overlap?: {rightInFront?: bool, bottomInFront?: bool}, hSpacing?, vSpacing?, sizeTileToArt?: bool}] (a new pattern swatch, or an existing one's with what's given replaced and its other options kept; a tile given turns Size Tile to Art off), symbols?: [{name, art: object JSON}] (a new symbol, or an existing one's art, in the symbol's space, replaced: its instances keep their transforms; ruler guides in the art of a symbol or pattern are left out), images?: [{mime: image/…, dataBase64}] (encoded images the objects show, each kept under its content key, img and the 64-bit FNV-1a hash of its bytes in 16 hex digits, which an image object's key names)} applied in that order, the images, patterns and symbols first, as one undo step; art locked when the patch starts (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is an error and changes nothing (but with editLocked); what follows other art or a definition still does: an instance shows its symbol's new art, and a dimension of removed art loses its link; during an interaction (a drag) it applies beneath it, with no undo step of its own (label and extend don't apply), leaving out the objects, patterns and symbols the interaction changed too, and a patch that reshapes a path or a mesh, or gives the points of a blend's spine other numbers, ends a tool's drag of those points without keeping the drag → {uid, revision, identity (the base of the next patch), ids: [the new id of each insert, null for one left out], step?: the undo step the patch recorded or added to (left out when it changed nothing, and during an interaction), skipped?: [the objects left out, and the parents whose order it left out], skippedLayers?: true (it left out the layer list's order), skippedInserts?: [the inserts left out, by index: those into a container only the interaction's preview has, and in it], skippedPatterns?: [names], skippedSymbols?: [names]}",
         has_doc,
         patch
     )]
@@ -489,11 +489,12 @@ impl From<&Slot> for Parent {
 /// to the document the interaction started from, so its next preview keeps the patch, and to the
 /// preview shown now. What the interaction changed wins: the patch leaves out the objects whose
 /// node it changed and the parents whose children it changed. It records no undo step of its own:
-/// undoing the interaction goes back to the document with the patch. A drag that names a
-/// point or a segment of a blend's spine by number is canceled when the patch numbers them anew.
+/// undoing the interaction goes back to the document with the patch. A tool's drag that names points
+/// of a path, a mesh or a blend's spine by number ends when the patch numbers them anew
+/// ([`drag_numbers`]). It is canceled, unless it joined an interaction that still shows a caller's preview, which
+/// stays open.
 /// Returns the new ids, and what it left out, with what's in `keep`.
 fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Result<(Vec<Option<u64>>, Skipped)> {
-    let dragged_spine = s.tool.dragged_spine();
     let st = s.doc_mut()?;
     let Some(it) = st.interaction.as_mut() else {
         return Err(bad(CMD, "no interaction in progress"));
@@ -550,8 +551,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // The patch changes the state the previous step left, so its undo takes the patch's swatch
     // edits along:
     let swatch_edits = crate::swatch_state::changes(&it.doc, &base, None);
-    let was = std::mem::replace(&mut it.doc, base);
-    let ends = spine_drag_renumbered(dragged_spine, it, &was);
+    let (began, dragged) = (std::mem::replace(&mut it.doc, base), it.selection.clone());
     // What was gathered from the base, such as the snap targets of a drag, is gathered again.
     it.revision = st.revision + 1;
     st.history.join_swatch_edits(swatch_edits);
@@ -576,8 +576,12 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     st.inline_resolved = inline;
     st.revision += 1;
-    if ends {
-        s.cancel_interaction()?;
+    let open = s.active().and_then(|st| st.interaction.as_ref());
+    let numbers = open.map_or(DragNumbers::Hold, |it| drag_numbers(&*s.tool, s.tool_drag, it, &began, &dragged, &it.doc, true));
+    match numbers {
+        DragNumbers::Hold => {}
+        DragNumbers::Moved => s.cancel_interaction()?,
+        DragNumbers::MovedUnderCaller => s.leave_joined_interaction(),
     }
     s.note_journal("keep", journaled);
     Ok((ids, skipped))

@@ -251,6 +251,74 @@ fn a_batch_that_renumbers_the_points_keeps_the_mesh_drag_first() {
     }
 }
 
+/// With Real-time Drawing off, a drag has not changed the mesh yet, so a `document.patch` beneath it replaces the mesh.
+/// A patch that adds mesh lines, or puts the points of as many lines in another order, ends the drag, and no point of
+/// the new mesh moves.
+#[test]
+fn a_patch_that_renumbers_a_mesh_beneath_a_point_drag_ends_it() {
+    let v = ViewInfo::default();
+    for (tool, grows) in [("mesh", true), ("directSelection", true), ("mesh", false)] {
+        let (mut s, id) = mesh_session();
+        s.prefs.real_time_drawing = false;
+        s.select_tool(tool, v).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        for (kind, x, y) in [(PointerKind::Down, 10.0, 10.0), (PointerKind::Drag, 20.0, 15.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+        }
+        assert!(s.doc().unwrap().interaction.is_some(), "{tool}: the drag is under way");
+        let mut grown = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let NodeKind::Mesh(mesh) = &mut grown.kind else { panic!("expected a gradient mesh") };
+        if grows {
+            mesh.add_lines_at(Point::new(35.0, 35.0), 0.0).unwrap();
+        } else {
+            mesh.points.swap(0, 1);
+        }
+        let expected = mesh.points.clone();
+        let base = s.execute("document.inspect", &json!({})).unwrap();
+        let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [grown]});
+        s.execute("document.patch", &patch).unwrap();
+        assert!(s.doc().unwrap().interaction.is_none(), "{tool}: the patch ends the drag");
+        for kind in [PointerKind::Drag, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 30.0, 20.0), v).unwrap();
+        }
+        assert_eq!(sliding_mesh(&s, id).points, expected, "{tool}: the patch stays and the rest of the gesture moves no point");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{tool}");
+    }
+}
+
+/// A press on one of the points picked on two meshes joins the interaction of a panel that previews an edit of another
+/// object. A patch that adds lines to the second mesh ends the press, and its release leaves the panel's preview open.
+#[test]
+fn a_mesh_click_ended_in_a_panels_interaction_leaves_it_open() {
+    let (mut s, id) = mesh_session();
+    let mut square = |x: i32| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": x, "width": 50, "height": 50})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let (other, previewed) = (square(200), square(300));
+    s.execute("object.mesh.create", &json!({"ids": [other.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 0}, {"id": other.0, "index": 0}]));
+    s.begin_interaction("Panel").unwrap();
+    s.preview("path.moveAnchor", &json!({"id": previewed.0, "subpath": 0, "anchor": 0, "x": 280, "y": 280})).unwrap();
+    let opened = s.doc().unwrap().interaction.as_ref().unwrap().id;
+    let shown = points(&s, previewed);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), v).unwrap();
+
+    let mut grown = s.doc().unwrap().doc.node(other).unwrap().clone();
+    let NodeKind::Mesh(mesh) = &mut grown.kind else { panic!("expected a gradient mesh") };
+    mesh.add_lines_at(Point::new(225.0, 225.0), 0.0).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [grown]});
+    s.execute("document.patch", &patch).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), v).unwrap();
+
+    assert_eq!(s.doc().unwrap().interaction.as_ref().map(|it| it.id), Some(opened), "the panel's interaction stays open");
+    assert_eq!(points(&s, previewed), shown, "its preview stays on show");
+}
+
 /// A second press during a Mesh tool drag picks a point of another mesh while the preview still
 /// names the first one. A command that adds a row to the first mesh ends the drag, so its preview moves no
 /// point of the renumbered mesh.
