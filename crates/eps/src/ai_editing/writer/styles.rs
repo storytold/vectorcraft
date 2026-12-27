@@ -3255,7 +3255,7 @@ mod tests {
             let name = w.object_style(&look, &orig).unwrap();
             w.max_objects = limit;
             let copies = w.copies_left;
-            assert!(w.styled_object(&look, &orig, &name, None, copies) == expected);
+            assert!(w.styled_object(&look, &orig, &name, None, copies, None) == expected);
             assert_eq!(w.warnings.iter().any(|s| s == super::super::brushes::BRUSH_EFFECTS), expected == Styling::Written);
         }
     }

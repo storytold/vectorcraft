@@ -997,7 +997,9 @@ fn a_mesh_spot_ink_keeps_its_link_when_a_type_color_and_a_local_swatch_have_the_
     let cases = [("process", process, Color::cmyk(0.0, 1.0, 0.0, 0.0), "Berry"), ("spot", spot, Color::rgb(1.0, 0.0, 0.5), "Berry 2")];
     for (what, style, want, of_type) in cases {
         let r = read_ok(&format!("{palette}{style}{}", layer(&mesh)));
-        let Some(Paint::Solid { swatch, .. }) = r.text_paints.get("Inked") else { panic!("{what}: the type's color") };
+        let Some(Paint::Solid { swatch, .. }) = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)) else {
+            panic!("{what}: the type's color")
+        };
         // GUARDS: process type followed the mesh's ink to its spot swatch.
         assert_eq!(swatch.as_deref(), Some(of_type), "{what}");
         assert!(!r.warnings.iter().any(|w| w.contains("lose their spot inks")), "{what}: {:?}", r.warnings);
@@ -1027,7 +1029,7 @@ fn a_symbol_librarys_type_color_defines_the_swatch_it_shares_with_a_mesh() {
     let swatch = |styles: &str, kind: &str| {
         let mesh = mesh_in(&format!("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /{kind}]"), "0.5");
         let data = stream(&format!("{styles}{}", symbols(&symbol("Net", &mesh, 5))));
-        let read = super::symbols(data.as_bytes(), &visible, &mut Names::default()).expect("the library's symbol");
+        let read = super::symbols(data.as_bytes(), &visible, &mut Names::default(), |_| None).expect("the library's symbol");
         let swatch = read.swatches.into_iter().find(|s| s.name == "Ink Red").expect("the shared swatch");
         (swatch.paint.color(), swatch.spot)
     };
@@ -1080,7 +1082,7 @@ fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
     let styles = type_ink_style(RGB_INK);
     let data = stream(&format!("{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
     let r = read(data.as_bytes()).unwrap();
-    assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(INK_RGB));
+    assert_eq!(r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).and_then(|p| p.color()), Some(INK_RGB));
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
 }
 
@@ -1095,7 +1097,7 @@ fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_mesh_and_a_gradient_sto
     let styles = type_ink_style(RGB_INK);
     let data = stream(&format!("{defs}{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
     let r = read(data.as_bytes()).unwrap();
-    assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(INK_RGB));
+    assert_eq!(r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).and_then(|p| p.color()), Some(INK_RGB));
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
 }
 
@@ -16650,7 +16652,7 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
 }
 
 /// Zig Zag's keys for ridges of 3 pt with corner points, one ridge in each segment.
-const ONE_RIDGE: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+const RIDGE_SETTINGS: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
 
 /// An open path through `points`, filled with `color` without closing it.
 fn open_path(color: &str, points: &[[f64; 2]]) -> String {
@@ -16695,12 +16697,12 @@ fn a_group_with_zig_zag_comes_in_as_itself_where_its_look_has_that_outline() {
     let member = format!("u\n{}U\n", styled_with("Own", &blue_once, &open_path("", &line(50.0))));
     let blue_twice = open_path(BLUE, &twice.map(|[x, y]| [x, y + 30.0]));
 
-    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let zig = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let own = |name: &str, keys: &str| {
         let own = distort_styles(name, keys, BLUE_FILL).replace("(Bent)", "(Own)");
         zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "")
     };
-    let zig_own = own("Adobe Zigzag", ONE_RIDGE);
+    let zig_own = own("Adobe Zigzag", RIDGE_SETTINGS);
     let read = |styles: &str, look: &str, object: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(&styled_shown("Bent", look, object))));
     let zig_zags = |n: &Node| n.appearance.effects.iter().filter(|e| e.id == "distort.zigZag").count();
 
@@ -16756,7 +16758,7 @@ fn a_group_with_a_hidden_zig_zag_or_pucker_bloat_comes_in_as_itself() {
     // look, as though the effect that draws nothing had to match it.
     let (red, blue) = (open_path(RED, &[[20.0, 20.0], [60.0, 20.0]]), open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 50.0], [60.0, 50.0]]));
     for (name, keys, id) in
-        [("Adobe Zigzag", ONE_RIDGE, "distort.zigZag"), ("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n", "distort.puckerBloat")]
+        [("Adobe Zigzag", RIDGE_SETTINGS, "distort.zigZag"), ("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n", "distort.puckerBloat")]
     {
         let shown = distort_styles(name, keys, None);
         let styles = shown.replacen("1 0 /Filter ,\n1 /Visible ,", "1 0 /Filter ,\n0 /Visible ,", 1);
@@ -16778,7 +16780,7 @@ fn a_copy_in_a_zig_zag_groups_look_is_not_compared() {
     let source = open_path(RED, &[[20.0, 20.0], [60.0, 20.0]]);
     let copy: String = source.lines().map(|l| format!("%_{l}\n")).collect();
     let look = format!("{copy}{}", open_path(RED, &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]));
-    let styles = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let styles = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let r = read_ok(&format!("{styles}{}", layer(&styled_shown("Bent", &look, &format!("u\n{source}U\n")))));
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     let a = art(&r.doc);
@@ -16792,7 +16794,7 @@ fn a_gradient_under_a_hidden_zig_zag_is_the_objects_own() {
     // GUARDS: a hidden Zig Zag, which draws nothing, took the gradient from the drawn look as a
     // shown one does, in place of the object's own.
     let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
-    let shown = distort_styles("Adobe Zigzag", ONE_RIDGE, gradient);
+    let shown = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, gradient);
     let styles = shown.replacen("1 0 /Filter ,\n1 /Visible ,", "1 0 /Filter ,\n0 /Visible ,", 1);
     assert_ne!(styles, shown);
     // The same line filled with `G` from (`x`, 20), 40 pt to the right.
@@ -16814,7 +16816,7 @@ fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
     const BLUE: &str = "0 0 1 0 0 0 1 Xa\n";
     // The member has a Roughen, which isn't read; its look is the line itself.
     let member = styled_with("Own", &open_path(BLUE, &[[20.0, 50.0], [60.0, 50.0]]), &open_path("", &[[20.0, 50.0], [60.0, 50.0]]));
-    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let zig = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let own = distort_styles("Adobe Roughen", "", BLUE_FILL).replace("(Bent)", "(Own)");
     let styles = zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "");
     let look = open_path(BLUE, &[[20.0, 53.0], [40.0, 47.0], [60.0, 53.0]]);
@@ -16831,7 +16833,7 @@ fn zig_zag_in_a_large_canvas_file_is_checked_at_the_documents_scale() {
     // so an object with it always came in as its drawn look.
     let look = open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]);
     let object = styled_shown("Bent", &look, &open_path("", &[[20.0, 20.0], [60.0, 20.0]]));
-    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", ONE_RIDGE, BLUE_FILL), layer(&object)));
+    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", RIDGE_SETTINGS, BLUE_FILL), layer(&object)));
     let large = file.replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
     for (file, size) in [(&file, 3.0), (&large, 30.0)] {
         let r = read(file.as_bytes()).unwrap();

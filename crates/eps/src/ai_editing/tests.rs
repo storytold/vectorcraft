@@ -20652,7 +20652,7 @@ fn placed_gradient() -> Paint {
 }
 
 /// A pattern `name` of one square in a 10-point grid tile.
-fn dots(doc: &mut Document, name: &str) -> vectorcraft_doc::PatternDef {
+fn dot_pattern(doc: &mut Document, name: &str) -> vectorcraft_doc::PatternDef {
     let dot = square(doc, Rect::new(1.0, 2.0, 5.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
     vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]) }
 }
@@ -20759,7 +20759,7 @@ fn graphic_styles_with_gradient_fills_come_back() {
 fn graphic_styles_with_pattern_fills_come_back() {
     let mut doc = Document::new(200.0, 100.0);
     let long = "Dots of a pattern with quite a long name";
-    let patterns = [dots(&mut doc, "Dots"), dots(&mut doc, long)];
+    let patterns = [dot_pattern(&mut doc, "Dots"), dot_pattern(&mut doc, long)];
     doc.patterns.extend(patterns);
     let turned = Affine::translate((3.0, 7.0)) * Affine::rotate(30f64.to_radians()) * Affine::scale(0.5);
     let mut over = FillLayer::new(Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 20.0))));
@@ -20825,7 +20825,7 @@ fn a_graphic_styles_pattern_keeps_the_type_in_its_tile() {
 #[test]
 fn a_graphic_style_with_a_brick_pattern_keeps_its_place() {
     let mut doc = Document::new(200.0, 100.0);
-    let bricks = vectorcraft_doc::PatternDef { tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }, ..dots(&mut doc, "Bricks") };
+    let bricks = vectorcraft_doc::PatternDef { tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }, ..dot_pattern(&mut doc, "Bricks") };
     doc.patterns.push(bricks);
     let placed = Affine::translate((3.0, 7.0)) * Affine::rotate(30f64.to_radians());
     let filled = Appearance::basic(Paint::Pattern { pattern: "Bricks".into(), xf: placed }, Paint::None, 0.0);
@@ -20845,9 +20845,9 @@ fn a_graphic_style_with_a_brick_pattern_keeps_its_place() {
 #[test]
 fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() {
     let mut doc = Document::new(200.0, 100.0);
-    let grid = dots(&mut doc, "Dots");
+    let grid = dot_pattern(&mut doc, "Dots");
     // Neither its tile nor one repeat of its tiles holds art.
-    let bare = vectorcraft_doc::PatternDef { art: vec![], ..dots(&mut doc, "Bare") };
+    let bare = vectorcraft_doc::PatternDef { art: vec![], ..dot_pattern(&mut doc, "Bare") };
     doc.patterns.extend([grid, bare]);
     let kept = vectorcraft_doc::GraphicStyle::new("Kept", Appearance::basic(black_fill(), Paint::None, 0.0));
     *doc.graphic_styles = vec![kept.clone()];
@@ -20908,7 +20908,7 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
 #[test]
 fn a_pattern_swatch_takes_its_room_before_a_graphic_styles_pattern() {
     let mut doc = Document::new(200.0, 100.0);
-    let patterns = [dots(&mut doc, "Swatched"), dots(&mut doc, "Styled")];
+    let patterns = [dot_pattern(&mut doc, "Swatched"), dot_pattern(&mut doc, "Styled")];
     doc.patterns.extend(patterns);
     let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
     swatches_plus(&mut doc, vec![Swatch { name: "Swatched".into(), paint: pattern("Swatched"), global: false, spot: false }]);
@@ -20929,7 +20929,7 @@ fn a_pattern_swatch_takes_its_room_before_a_graphic_styles_pattern() {
 fn a_graphic_style_with_a_pattern_past_those_read_is_left_out() {
     let max = crate::import::MAX_PATTERNS;
     let mut doc = Document::new(200.0, 100.0);
-    let tile = dots(&mut doc, "Styled");
+    let tile = dot_pattern(&mut doc, "Styled");
     let named = |name: String| vectorcraft_doc::PatternDef { name, ..tile.clone() };
     doc.patterns.extend((0..max).map(|i| named(format!("Tile {i}"))));
     doc.patterns.push(tile.clone());
@@ -20962,7 +20962,7 @@ fn a_graphic_style_with_a_pattern_past_those_read_is_left_out() {
 #[test]
 fn a_graphic_style_left_out_for_its_second_pattern_gives_back_the_room_of_its_first() {
     let mut doc = Document::new(200.0, 100.0);
-    let patterns = [dots(&mut doc, "First"), dots(&mut doc, "Second"), dots(&mut doc, "Later")];
+    let patterns = [dot_pattern(&mut doc, "First"), dot_pattern(&mut doc, "Second"), dot_pattern(&mut doc, "Later")];
     doc.patterns.extend(patterns);
     let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
     let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
@@ -21103,7 +21103,7 @@ fn type_linked_to_a_style_in_the_place_of_a_pattern_filled_one_keeps_its_link() 
 #[test]
 fn a_pattern_filled_graphic_style_keeps_its_place_among_styles_of_its_name() {
     let mut doc = Document::new(200.0, 100.0);
-    let grid = dots(&mut doc, "Dots");
+    let grid = dot_pattern(&mut doc, "Dots");
     doc.patterns.push(grid);
     let twin = |paint: Paint| vectorcraft_doc::GraphicStyle::new("Twin", Appearance::basic(paint, Paint::None, 0.0));
     let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
@@ -21135,7 +21135,7 @@ fn a_pattern_filled_graphic_style_keeps_its_place_among_styles_of_its_name() {
 fn a_full_graphic_styles_list_holds_the_first_styles_of_the_panel() {
     let max = u32::try_from(crate::import::MAX_LISTED).unwrap();
     let mut doc = Document::new(200.0, 100.0);
-    let grid = dots(&mut doc, "Dots");
+    let grid = dot_pattern(&mut doc, "Dots");
     doc.patterns.push(grid);
     let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
     let plain = |id: u32| vectorcraft_doc::GraphicStyle { id, ..vectorcraft_doc::GraphicStyle::new(format!("Style {id}"), filled(black_fill())) };
@@ -21174,7 +21174,7 @@ fn a_full_graphic_styles_list_holds_the_first_styles_of_the_panel() {
 fn a_link_to_a_style_past_a_full_list_leaves_no_art_out() {
     let max = u32::try_from(crate::import::MAX_LISTED).unwrap();
     let mut doc = Document::new(200.0, 100.0);
-    let grid = dots(&mut doc, "Dots");
+    let grid = dot_pattern(&mut doc, "Dots");
     doc.patterns.push(grid);
     let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
     let plain = |id: u32| vectorcraft_doc::GraphicStyle { id, ..vectorcraft_doc::GraphicStyle::new(format!("Style {id}"), filled(black_fill())) };
@@ -21252,7 +21252,7 @@ fn a_graphic_style_whose_pattern_lacks_a_symbols_art_is_left_out() {
     let clipped = group(&mut doc, vec![clip, tree], true);
     put(&mut doc, clipped);
     for (name, symbol) in [("Cut", "Many"), ("Whole", "Few")] {
-        let mut tile = dots(&mut doc, name);
+        let mut tile = dot_pattern(&mut doc, name);
         tile.art.push(Arc::new(instance(&mut doc, symbol, Affine::translate((7.0, 7.0)))));
         doc.patterns.push(tile);
     }
@@ -21278,7 +21278,7 @@ fn a_graphic_style_whose_pattern_lacks_a_symbols_art_is_left_out() {
 #[test]
 fn a_pattern_with_a_tile_height_the_file_rounds_keeps_its_place() {
     let mut doc = Document::new(200.0, 100.0);
-    let tile = vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.00004), ..dots(&mut doc, "Dots") };
+    let tile = vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.00004), ..dot_pattern(&mut doc, "Dots") };
     doc.patterns.push(tile);
     let placed = Affine::translate((3.0, 4.0)) * Affine::scale(500.0);
     let filled = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: placed }, Paint::None, 0.0);
@@ -21304,7 +21304,7 @@ fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_lo
     let graded = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 30.0)));
     for paint in [graded, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
         let mut doc = Document::new(200.0, 100.0);
-        let grid = dots(&mut doc, "Dots");
+        let grid = dot_pattern(&mut doc, "Dots");
         doc.patterns.push(grid);
         let ap = Appearance::basic(paint, Paint::None, 0.0);
         let mut style = vectorcraft_doc::GraphicStyle::new("Filled", ap.clone());

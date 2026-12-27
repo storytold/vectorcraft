@@ -336,7 +336,7 @@ mod tests {
     fn a_narrow_radial_gradient_keeps_its_shape_in_type() {
         let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
         let defs = HashMap::from([("Glow".to_string(), Gradient::new(GradientKind::Radial, stops))]);
-        let file = Arc::new(FilePaints::new(defs, ShownNames::default(), HashMap::new(), Affine::IDENTITY));
+        let file = Arc::new(FilePaints::new(defs, ShownNames::default(), NewNames::default(), Affine::IDENTITY));
         for (high, aspect) in [(1.0, 0.001), (1000.0, 1.0)] {
             let mut i = placed("Glow");
             i.xm(&[1000.0, 0.0, 0.0, high, 0.0, 0.0].map(V::Num));
