@@ -699,13 +699,7 @@ impl Studio {
                         app.run(COMMAND, params)
                     };
                     params["path"] = path.as_str().into();
-                    // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
-                    let source = app.session.documents().iter().find_map(|st| {
-                        use vectorcraft_engine::cmd::fileio;
-                        let source = fileio::lossy_source(st, &params).filter(|source| fileio::source_overwrite_losses(source, &path).is_some());
-                        source.map(|source| (st.uid, source))
-                    });
-                    if let Some((uid, source)) = source {
+                    if let Some((uid, source)) = imports_replaced(app, &path, &params) {
                         let mut params = params.clone();
                         params["acknowledgeLoss"] = true.into();
                         let replace = Box::new(move |app: &mut VectorcraftApp| {
@@ -909,6 +903,9 @@ impl Studio {
     /// Shows `error` below the settings and scrolls it into view.
     fn fail(&mut self, error: String) {
         self.error = error;
+        // A field that took a value back removes only its own error, also when another one has the same text.
+        self.kerning_classes.refused.clear();
+        self.optical_masters.refused.clear();
         self.show_message = Some(Message::Error);
     }
 
@@ -1308,6 +1305,28 @@ fn export_name(ext: &str) -> &'static str {
         "fea" => tl_later!("OpenType features"),
         _ => tl_later!("Font"),
     }
+}
+
+/// The first open drawing that writing `path` takes something from for good, because the drawing was imported from that
+/// file or from the folder around it, and what the imports of all such drawings left out. One answer counts for them all.
+fn imports_replaced(app: &VectorcraftApp, path: &str, params: &serde_json::Value) -> Option<(u64, vectorcraft_engine::cmd::fileio::LossySource)> {
+    use vectorcraft_engine::cmd::fileio;
+
+    let mut sources = app.session.documents().iter().filter_map(|st| {
+        let source = fileio::lossy_source(st, params)?;
+        fileio::source_overwrite_losses(&source, path)?;
+        Some((st.uid, source))
+    });
+    let (uid, mut all) = sources.next()?;
+    for (_, source) in sources {
+        all.files.extend(source.files);
+        for loss in source.losses {
+            if !all.losses.contains(&loss) {
+                all.losses.push(loss);
+            }
+        }
+    }
+    Some((uid, all))
 }
 
 /// Shows the error of the save named `export` in the open Create Font panel.
@@ -2694,6 +2713,30 @@ mod tests {
             let written = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
             assert_eq!(written.contains("-20"), proceed, "{written}");
         }
+        Ok(())
+    }
+
+    /// One answer replaces a file that two drawings were imported from, so the question names the losses of both.
+    #[test]
+    fn a_file_that_two_drawings_came_from_names_the_losses_of_both() -> Result<(), String> {
+        let folder = crate::tests_folder::Folder::new("font-feature-sources");
+        let [source, path, other] = ["Test.ufo", "Test.ufo/features.fea", "Other.fea"].map(|name| folder.join(name).to_string_lossy().into_owned());
+        std::fs::create_dir_all(&source).map_err(|error| error.to_string())?;
+        std::fs::write(&path, "# source\n").map_err(|error| error.to_string())?;
+        let mut app = app_with_artboards(&[]);
+        let first = app.session.active().ok_or("Missing drawing")?.uid;
+        app.session.add_document(Document::new(275., 275.), None);
+        for (index, losses) in [["OpenType features", "Anchors"], ["Images", "Anchors"]].into_iter().enumerate() {
+            app.session.set_active(index);
+            let state = app.session.active_mut().ok_or("Missing drawing")?;
+            state.imported_from = Some(source.clone());
+            state.import_losses = losses.map(String::from).to_vec();
+        }
+        let params = serde_json::json!({});
+        let (uid, found) = imports_replaced(&app, &path, &params).ok_or("No losses")?;
+        assert_eq!(uid, first);
+        assert_eq!(found.losses, ["OpenType features", "Anchors", "Images"]);
+        assert!(imports_replaced(&app, &other, &params).is_none());
         Ok(())
     }
 

@@ -1110,8 +1110,9 @@ editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
 original glyph. Set `previewOpticalSize` to a whole number of points from 1 to
 1,000 to show the font at that optical size. Within that range, a size past an
 end of the font's optical size axis shows that end. Without the setting the
-preview shows the regular drawings. Applications that use the exported font control these
-settings independently.
+preview uses the size of the regular drawings. Each preview setting applies on
+its own. Applications that use the exported font control these settings
+independently.
 
 ## Missing-link canvas markers
 

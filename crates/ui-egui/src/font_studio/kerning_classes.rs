@@ -18,7 +18,7 @@ pub(super) struct State {
     pair: [Option<String>; 2],
     amount: i16,
     /// Why the last class could not be set.
-    refused: String,
+    pub(super) refused: String,
 }
 
 /// Shows the section of the Kerning tab. → whether a setting changed.
@@ -86,8 +86,8 @@ fn class_fields(ui: &mut egui::Ui, studio: &mut Studio, doc: &Document, lang: cr
                 *state = State { right: state.right, pair, amount: state.amount, ..State::default() };
             }
             Err(error) => {
-                state.refused.clone_from(&error);
-                studio.fail(error);
+                studio.fail(error.clone());
+                studio.kerning_classes.refused = error;
             }
         }
     } else if edited.is_some() && Button::new(tr("Cancel edit")).show(ui).clicked() {

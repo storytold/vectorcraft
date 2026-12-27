@@ -864,17 +864,24 @@ mod tests {
     #[test]
     fn a_drawing_for_a_weight_and_a_size_keeps_its_advance_at_the_narrow_end() -> TestResult {
         let rect = |advance| (Rect::new(20., 0., 300., 650.).to_path(0.1), advance);
-        let mut letters = Letters::from([('A', rect(601)), ('B', rect(602)), ('C', rect(601)), ('D', rect(1))]);
-        let location_masters = vec![master(400, 72, "A=C"), master(650, 72, "A=D")];
-        Features { weight_masters: "A=B".into(), location_masters, width_axis: true, ..Default::default() }.apply(&mut letters)?;
-        let bytes = export(&letters, "Optical Proof", "", "ttf")?;
-        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
-        let id = face.glyph_index('A').ok_or("Missing A")?;
-        set(&mut face, b"wght", 650.)?;
-        set(&mut face, b"opsz", 72.)?;
-        for width in [100., 75.] {
-            set(&mut face, b"wdth", width)?;
-            assert_eq!(face.glyph_hor_advance(id), Some(1), "width {width}");
+        for [regular, heavy] in [[601, 602], [600, 605], [1, 4]] {
+            let mut letters = Letters::from([('A', rect(regular)), ('B', rect(heavy)), ('C', rect(regular)), ('D', rect(1))]);
+            let location_masters = vec![master(400, 72, "A=C"), master(650, 72, "A=D")];
+            for slant_axis in [false, true] {
+                let location_masters = location_masters.clone();
+                Features { weight_masters: "A=B".into(), location_masters, width_axis: true, slant_axis, ..Default::default() }
+                    .apply(&mut letters)?;
+                for format in ["ttf", "otf"] {
+                    let bytes = export(&letters, "Optical Proof", "", format)?;
+                    let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+                    set(&mut face, b"wght", 650.)?;
+                    set(&mut face, b"opsz", 72.)?;
+                    for width in [100., 75.] {
+                        set(&mut face, b"wdth", width)?;
+                        assert_eq!(advance(&face), Some(1), "{format} {regular} to {heavy}, width {width}, slant {slant_axis}");
+                    }
+                }
+            }
         }
         Ok(())
     }
