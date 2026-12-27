@@ -334,7 +334,7 @@ fn tiffs_whose_samples_pass_the_allowance_are_too_large() {
         file[at..at + 4].copy_from_slice(&side.to_le_bytes());
     }
     let e = raster_image(&file).err().expect("refused");
-    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw");
+    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw: it needs 2.3 GB of memory, and one image can use up to 2 GB");
 }
 
 /// A planar CMYK TIFF opens and places with its ink amounts, stored as a TIFF the image decoder

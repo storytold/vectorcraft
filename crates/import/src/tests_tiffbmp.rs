@@ -12,6 +12,41 @@ fn targa_header(kind: u8, w: u16, h: u16, depth: u8, descriptor: u8) -> Vec<u8> 
     f
 }
 
+/// The limit the app has now decides what Open and Place read: 1,440,000 bytes as RGBA are more than
+/// 1 MB and less than 2 MB. The message names both amounts.
+#[test]
+fn an_image_is_opened_within_the_current_limit() {
+    let mut bmp = Vec::new();
+    image::RgbImage::new(600, 600).write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+    let open = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || raster_image(&bmp).map(|i| (i.width, i.height)).map_err(|e| e.to_string()));
+    assert_eq!(open(2 << 20), Ok((600, 600)));
+    let refused = "an image of 600 × 600 pixels is too large to draw: it needs 2 MB of memory, and one image can use up to 1 MB";
+    assert_eq!(open(1 << 20), Err(refused.into()));
+}
+
+/// With 4 GB for one image, an interlaced image of 3.6 billion bytes as RGBA is not too large to
+/// draw. A file too short to hold it keeps the usual 2 GB.
+#[test]
+fn a_larger_limit_applies_to_a_file_long_enough_for_its_size() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend([30_000u32.to_be_bytes(), 30_000u32.to_be_bytes()].concat());
+    png.extend([8, 6, 0, 0, 1, 0, 0, 0, 0]);
+    let note = |file: &[u8], max: u64| vectorcraft_doc::with_max_raster_alloc(max, || super::load::too_large_note(file));
+    let refused = "an image of 30000 × 30000 pixels is too large to draw: it needs 3.4 GB of memory, and one image can use up to 2 GB";
+    assert_eq!(note(&png, 4 << 30).as_deref(), Some(refused), "the header alone");
+    png.resize(1_000_000, 0);
+    assert_eq!(note(&png, 4 << 30), None);
+    assert_eq!(note(&png, 2 << 30).as_deref(), Some(refused));
+    // 70,000 × 10,000 pixels fit 4 GB, but one side is past what is drawn in one piece: the usual
+    // limit holds, and an interlaced image can't be read at reduced size.
+    png[16..24].copy_from_slice(&[70_000u32.to_be_bytes(), 10_000u32.to_be_bytes()].concat());
+    let long = vectorcraft_doc::with_max_raster_alloc(4 << 30, || super::load::size_note(&png));
+    assert_eq!(
+        long.as_deref(),
+        Some("an image of 70000 × 10000 pixels is too large to draw: it needs 2.7 GB of memory, and one image can use up to 2 GB")
+    );
+}
+
 /// Targa pixels in every layout: run-length encoded rows stored top down (as the `image` crate
 /// writes them), a 16-bit file whose one attribute bit per pixel is its alpha, with runs, stored
 /// right to left and top down, 32-bit files with no attribute bits (opaque), with eight, and with
@@ -81,7 +116,7 @@ fn targa_layouts_and_alpha_read() {
     // its header.
     let huge = targa_header(11, 32768, 32768, 8, 0);
     let e = raster_image(&huge).err().expect("refused");
-    assert_eq!(e.to_string(), "an image of 32768 × 32768 pixels is too large to draw");
+    assert_eq!(e.to_string(), "an image of 32768 × 32768 pixels is too large to draw: it needs 4 GB of memory, and one image can use up to 2 GB");
 
     // Headers with values the specification doesn't define aren't Targa files.
     for bad in [targa_header(2, 0, 1, 24, 0), targa_header(1, 1, 1, 8, 0), targa_header(2, 1, 1, 12, 0), targa_header(2, 1, 1, 24, 0xc0)] {
