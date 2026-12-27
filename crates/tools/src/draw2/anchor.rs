@@ -1041,9 +1041,7 @@ impl Tool for AnchorTool {
                     if !far {
                         return out;
                     }
-                    if let State::SpineConvert { id, .. } = self.state
-                        && !cx.handles_multiple
-                    {
+                    if let State::SpineConvert { id, .. } = self.state {
                         self.spine_pin = Self::spine_pin(cx, id);
                     }
                     out.push(Action::Begin(

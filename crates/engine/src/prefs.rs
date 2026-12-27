@@ -328,8 +328,8 @@ pub struct Prefs {
     /// while the pointer is not on it.
     pub highlight_nearest_scissors_cut: bool,
     /// Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (off by default):
-    /// off, only selected segments and an anchor selected on its own show and drag their direction
-    /// handles.
+    /// off, only the direction handles of selected segments show and drag, and those of an anchor
+    /// selected on its own with the ones that face it.
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,

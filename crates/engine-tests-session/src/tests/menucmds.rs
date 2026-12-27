@@ -3609,6 +3609,22 @@ fn direction_handles_drag_with_the_default_preference_until_the_selection_is_rep
     assert_eq!(drag(&mut s, moved), moved);
 }
 
+/// Removing an anchor of one path leaves that path selected whole, so the handles of both paths hide
+/// again, also while the other path keeps its selected anchors.
+#[test]
+fn direction_handles_end_when_an_edit_drops_the_selected_anchors_of_one_path() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 20.0, 0.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    s.execute("select.object.directionHandles", &json!({})).unwrap();
+    assert!(s.doc().unwrap().selection.direction_handles);
+    s.execute("path.removeAnchor", &json!({"id": a.0, "anchor": 0})).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [a, b]);
+    assert_eq!(selection.anchors.keys().copied().collect::<Vec<_>>(), [b]);
+    assert!(!selection.direction_handles);
+}
+
 #[test]
 fn direction_handles_leave_out_hidden_and_locked_paths() {
     let mut s = session();

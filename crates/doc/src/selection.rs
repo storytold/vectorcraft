@@ -740,7 +740,8 @@ impl Selection {
                 .take(2)
                 .count()
         };
-        if self.direction_handles && (self.objects.is_empty() || points() == 0) {
+        // An edit that leaves a path selected whole changes which anchors are selected.
+        if self.direction_handles && (points() == 0 || self.objects.iter().any(|id| !self.anchors.contains_key(id))) {
             self.direction_handles = false;
         }
         let anchor_kept = self.key_anchor.is_some_and(|(id, (si, ai))| {
