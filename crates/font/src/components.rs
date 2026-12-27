@@ -3,11 +3,15 @@
 use crate::design::Letters;
 use crate::opentype::rules;
 use craft_geom::{Affine, BezPath, FillRule, PathData};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vectorcraft_text::retype::is_nonspacing_mark;
 use write_fonts::{
     tables::{
-        gpos::{AnchorTable, BaseArray, BaseRecord, MarkArray, MarkBasePosFormat1, MarkRecord, PositionLookup},
+        gdef::MarkGlyphSets,
+        gpos::{
+            AnchorTable, BaseArray, BaseRecord, Mark2Array, Mark2Record, MarkArray, MarkBasePosFormat1, MarkMarkPosFormat1, MarkRecord,
+            PositionLookup,
+        },
         layout::{ClassDef, Lookup, LookupFlag},
     },
     types::GlyphId16,
@@ -23,8 +27,6 @@ enum AnchorClass {
 }
 
 impl AnchorClass {
-    const ALL: [Self; 2] = [Self::Top, Self::Bottom];
-
     fn parse(value: &str) -> Option<Self> {
         match value {
             "top" => Some(Self::Top),
@@ -51,14 +53,21 @@ impl Anchors {
         self.bases.keys().copied().map(crate::opentype::script_tag)
     }
 
-    /// Whether `ch` is a combining mark that attaches to a base glyph.
+    /// Whether `ch` is a combining mark that attaches to a base glyph, directly or stacked on another mark.
     pub fn attaches(&self, ch: char) -> bool {
-        is_nonspacing_mark(ch) && self.marks.get(&ch).is_some_and(|(class, _)| self.bases.values().any(|points| points.contains_key(class)))
+        is_nonspacing_mark(ch) && self.marks.get(&ch).is_some_and(|(class, _)| self.reached_classes().contains(class))
     }
 
-    /// Whether `ch` is a combining mark that is not a base glyph as well.
+    /// Whether `ch` is a combining mark that the font does not use as a base glyph. A mark with only base anchors is a
+    /// base glyph, and one with a mark anchor as well stays a mark that others stack on.
     pub fn is_mark(&self, ch: char) -> bool {
-        is_nonspacing_mark(ch) && !self.bases.contains_key(&ch)
+        is_nonspacing_mark(ch) && (self.marks.contains_key(&ch) || !self.bases.contains_key(&ch))
+    }
+
+    /// Whether custom metrics of `ch` need an advance of 0: shaping gives every combining mark a zero advance in a font
+    /// that positions marks.
+    pub(crate) fn needs_zero_advance(&self, ch: char) -> bool {
+        self.is_mark(ch) && self.positions_marks()
     }
 
     pub(crate) fn check_weight_anchors(&self, base: char, master: char, check_horizontal: bool) -> Result<(), String> {
@@ -94,20 +103,50 @@ impl Anchors {
         self.unmatched_marks().next().map_or(Ok(()), |(_, error)| Err(error))
     }
 
-    /// Each combining mark with an anchor that no base anchor matches, with the error export gives for it.
+    /// Each combining mark with an anchor that no base glyph, and no mark that reaches one, has a base anchor for, with the
+    /// error export gives for it.
     pub fn unmatched_marks(&self) -> impl Iterator<Item = (char, String)> + '_ {
-        let unmatched = self.marks.keys().copied().filter(|&ch| is_nonspacing_mark(ch) && !self.attaches(ch));
-        unmatched.map(|ch| (ch, format!("Add a matching base anchor for this combining mark.\n{ch}")))
+        let reached = self.reached_classes();
+        let unmatched = self.marks.iter().filter(move |&(&ch, (class, _))| is_nonspacing_mark(ch) && !reached.contains(class));
+        unmatched.map(|(&ch, _)| ch).map(|ch| (ch, format!("Add a matching base anchor for this combining mark.\n{ch}")))
     }
 
+    /// Whether `ch` is a combining mark with a mark anchor. Base anchors on it hold the marks that stack on it.
+    fn is_anchored_mark(&self, ch: char) -> bool {
+        is_nonspacing_mark(ch) && self.marks.contains_key(&ch)
+    }
+
+    /// The glyphs with base anchors that are not marks themselves.
+    fn base_glyphs(&self) -> impl Iterator<Item = (&char, &BTreeMap<AnchorClass, Coordinate>)> {
+        self.bases.iter().filter(|&(&ch, _)| !self.is_anchored_mark(ch))
+    }
+
+    /// The marks that also have base anchors, for the marks that stack on them.
+    fn stacking_marks(&self) -> impl Iterator<Item = (&char, &BTreeMap<AnchorClass, Coordinate>)> {
+        self.bases.iter().filter(|&(&ch, _)| self.is_anchored_mark(ch))
+    }
+
+    /// The classes that a mark can attach by: those of the base glyphs, and those of the marks that attach to a base
+    /// glyph directly or through other marks.
+    fn reached_classes(&self) -> BTreeSet<AnchorClass> {
+        let mut reached: BTreeSet<_> = self.base_glyphs().flat_map(|(_, points)| points.keys().copied()).collect();
+        loop {
+            let before = reached.len();
+            for (ch, points) in self.stacking_marks() {
+                if self.marks.get(ch).is_some_and(|(class, _)| reached.contains(class)) {
+                    reached.extend(points.keys().copied());
+                }
+            }
+            if reached.len() == before {
+                return reached;
+            }
+        }
+    }
+
+    /// The classes that at least one combining mark attaches by.
     fn active_classes(&self) -> Vec<AnchorClass> {
-        AnchorClass::ALL
-            .into_iter()
-            .filter(|class| {
-                self.bases.values().any(|points| points.contains_key(class))
-                    && self.marks.iter().any(|(&ch, (kind, _))| kind == class && is_nonspacing_mark(ch))
-            })
-            .collect()
+        let used = |class: &AnchorClass| self.marks.iter().any(|(&ch, (kind, _))| kind == class && is_nonspacing_mark(ch));
+        self.reached_classes().into_iter().filter(used).collect()
     }
 
     fn attachment(&self, base: char, mark: char) -> Option<(Coordinate, Coordinate)> {
@@ -115,36 +154,94 @@ impl Anchors {
         Some((*self.bases.get(&base)?.get(&class)?, mark))
     }
 
-    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, ClassDef)> {
+    /// The one of `parts` that `mark` stacks on when it follows them in a recipe. As in shaped text, only the closest
+    /// combining mark with an anchor of the same class counts, and only when that is a base anchor.
+    fn stacked_on(&self, parts: &[(char, Coordinate)], mark: char) -> Option<(char, Coordinate)> {
+        let class = self.marks.get(&mark)?.0;
+        let holds = |ch: char| self.bases.get(&ch).is_some_and(|points| points.contains_key(&class));
+        let attaches_by_class = |ch: char| self.marks.get(&ch).is_some_and(|(kind, _)| *kind == class);
+        let closest = parts.iter().rev().find(|&&(ch, _)| self.is_anchored_mark(ch) && (holds(ch) || attaches_by_class(ch)));
+        closest.copied().filter(|&(ch, _)| holds(ch))
+    }
+
+    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<MarkPositioning> {
         let active = self.active_classes();
         if active.is_empty() {
             return None;
         }
         let glyph_id = |ch: &char| GlyphId16::new(ids[ch]);
         let anchor = |[x, y]: Coordinate| AnchorTable::format_1(x, y);
-        let mut marks = BTreeMap::new();
-        for (&ch, (class, point)) in &self.marks {
-            if is_nonspacing_mark(ch)
-                && let Some(index) = active.iter().position(|kind| kind == class)
-            {
-                marks.insert(ch, MarkRecord::new(index as u16, anchor(*point)));
+        // The marks that attach by one of `classes`, each with its place in that list.
+        let mark_table = |classes: &[AnchorClass]| {
+            let (glyphs, records): (Vec<_>, Vec<_>) = self
+                .marks
+                .iter()
+                .filter(|&(&ch, _)| is_nonspacing_mark(ch))
+                .filter_map(|(ch, (class, point))| {
+                    let index = classes.iter().position(|kind| kind == class)?;
+                    Some((glyph_id(ch), MarkRecord::new(index as u16, anchor(*point))))
+                })
+                .unzip();
+            (glyphs, MarkArray::new(records))
+        };
+
+        let base_classes: Vec<_> = active.iter().copied().filter(|class| self.base_glyphs().any(|(_, points)| points.contains_key(class))).collect();
+        let (marks, mark_array) = mark_table(&base_classes);
+        let records = self
+            .base_glyphs()
+            .map(|(_, points)| BaseRecord::new(base_classes.iter().map(|class| points.get(class).copied().map(anchor)).collect()))
+            .collect();
+        let bases = self.base_glyphs().map(|(ch, _)| glyph_id(ch)).collect();
+        let table = MarkBasePosFormat1::new(marks.into_iter().collect(), bases, mark_array, BaseArray::new(records));
+        let to_base = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
+
+        // Each class has a lookup that skips the marks with no anchor of that class, so a mark below the base does not
+        // come between two marks above it.
+        let mut pass = Vec::new();
+        let mut glyph_sets = Vec::new();
+        for class in active {
+            let (holders, records): (Vec<_>, Vec<_>) = self
+                .stacking_marks()
+                .filter_map(|(ch, points)| Some((glyph_id(ch), Mark2Record::new(vec![Some(anchor(*points.get(&class)?))]))))
+                .unzip();
+            if holders.is_empty() {
+                continue;
             }
+            let (marks, mark_array) = mark_table(&[class]);
+            let set: BTreeSet<_> = marks.iter().chain(&holders).copied().collect();
+            let table = MarkMarkPosFormat1::new(marks.into_iter().collect(), holders.into_iter().collect(), mark_array, Mark2Array::new(records));
+            let mut lookup = Lookup::new(LookupFlag::USE_MARK_FILTERING_SET, vec![table]);
+            lookup.mark_filtering_set = Some(glyph_sets.len() as u16);
+            glyph_sets.push(set.into_iter().collect());
+            pass.push(PositionLookup::MarkToMark(lookup));
         }
-        let mark_ids: Vec<_> = marks.keys().map(glyph_id).collect();
-        let bases =
-            self.bases.values().map(|points| BaseRecord::new(active.iter().map(|class| points.get(class).copied().map(anchor)).collect())).collect();
-        let table = MarkBasePosFormat1::new(
-            mark_ids.iter().copied().collect(),
-            self.bases.keys().map(glyph_id).collect(),
-            MarkArray::new(marks.into_values().collect()),
-            BaseArray::new(bases),
-        );
-        let bases = self.bases.keys().map(|ch| (glyph_id(ch), 1));
+        // A shaper can place a mark from where its parent is when the lookup runs, so a parent has to come first. The top
+        // lookup runs before the bottom one. A stack that goes back from bottom to top needs another pass each time.
+        let returns_to_top = self
+            .stacking_marks()
+            .any(|(ch, points)| points.contains_key(&AnchorClass::Top) && self.marks.get(ch).is_some_and(|(class, _)| *class == AnchorClass::Bottom));
+        let to_marks = std::iter::repeat_n(pass, if returns_to_top { MARK_PASSES } else { 1 }).flatten().collect();
+
+        let bases = self.base_glyphs().map(|(ch, _)| (glyph_id(ch), 1));
         let marks = ids.keys().filter(|&&ch| self.is_mark(ch)).map(|ch| (glyph_id(ch), 3));
-        let classes: ClassDef = bases.chain(marks).collect();
-        let lookup = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
-        Some((lookup, classes))
+        let glyph_classes = bases.chain(marks).collect();
+        let glyph_sets = (!glyph_sets.is_empty()).then(|| MarkGlyphSets::new(glyph_sets));
+        Some(MarkPositioning { to_base, to_marks, glyph_classes, glyph_sets })
     }
+}
+
+/// How often the mark-to-mark lookups run when a mark that attaches at the bottom holds marks at the top.
+const MARK_PASSES: usize = 4;
+
+/// The lookups that place combining marks, with the `GDEF` data that they need.
+pub(crate) struct MarkPositioning {
+    /// Places marks on base glyphs, for the `mark` feature.
+    pub(crate) to_base: PositionLookup,
+    /// Places marks on other marks, for the `mkmk` feature. Empty when no mark has a base anchor.
+    pub(crate) to_marks: Vec<PositionLookup>,
+    pub(crate) glyph_classes: ClassDef,
+    /// The sets of marks that the lookups in `to_marks` read.
+    pub(crate) glyph_sets: Option<MarkGlyphSets>,
 }
 
 fn point(text: &str) -> Option<Coordinate> {
@@ -176,8 +273,11 @@ fn read_anchors(bases: &str, marks: &str, glyph: &impl Fn(&str) -> Result<char, 
     for (ch, value) in rules(marks)? {
         let ch = glyph(ch)?;
         let (class, position) = parse(value).ok_or("Enter each mark anchor as a glyph, top or bottom, and two coordinates.")?;
-        if anchors.bases.contains_key(&ch) || anchors.marks.insert(ch, (class, position)).is_some() {
-            return Err("Use one mark anchor per mark glyph. Use different glyphs for base anchors.".into());
+        if anchors.marks.insert(ch, (class, position)).is_some() {
+            return Err("Use one mark anchor per mark glyph.".into());
+        }
+        if anchors.bases.contains_key(&ch) && !is_nonspacing_mark(ch) {
+            return Err(format!("Use both a base anchor and a mark anchor only on a combining mark.\n{ch}"));
         }
     }
     Ok(anchors)
@@ -330,7 +430,8 @@ pub fn apply(
             let placement = match offset {
                 None => [0, 0],
                 Some("anchor") => {
-                    let (base, [x, y]) = parts.first().copied().ok_or("Start a component recipe with its base glyph.")?;
+                    let &first = parts.first().ok_or("Start a component recipe with its base glyph.")?;
+                    let (base, [x, y]) = anchors.stacked_on(&parts[1..], part).unwrap_or(first);
                     let ([bx, by], [mx, my]) =
                         anchors.attachment(base, part).ok_or("Set matching base and mark anchors before attaching the accent.")?;
                     if is_needed(ch) {
@@ -380,11 +481,21 @@ pub fn apply(
     Ok(anchors)
 }
 
+/// The character that an anchor rule names, whether or not an artboard is mapped to it.
+fn named_glyph(text: &str) -> Result<char, String> {
+    glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"))
+}
+
 /// The combining marks that attach to a base anchor, which export gives an advance of 0. Empty when the anchor rules
 /// cannot be read.
 pub fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
-    let glyph = |text: &str| glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
-    attached_marks_for(bases, marks, &glyph).unwrap_or_default()
+    attached_marks_for(bases, marks, &named_glyph).unwrap_or_default()
+}
+
+/// The anchors entered as `bases` and `marks`, also of characters without an artboard. The set is empty when the anchor
+/// rules cannot be read.
+pub(crate) fn entered_anchors(bases: &str, marks: &str) -> Anchors {
+    read_anchors(bases, marks, &named_glyph).unwrap_or_default()
 }
 
 /// Identifies attached marks while retaining invalid-anchor errors for user-facing role queries.
@@ -531,6 +642,163 @@ mod tests {
         Features { components: components.into(), ..Default::default() }.apply(&mut letters)?;
         assert_eq!(letters[&'A'].1, 300);
         Ok(())
+    }
+
+    /// An A with an advance of 500, and three marks of 70 by 90 units.
+    fn marked_letters() -> Letters {
+        let base = Rect::new(10., 0., 400., 600.).to_path(0.1);
+        let accent = Rect::new(0., 0., 70., 90.).to_path(0.1);
+        let marks = ['\u{301}', '\u{302}', '\u{303}'].map(|ch| (ch, (accent.clone(), 100)));
+        Letters::from([('A', (base, 500)), marks[0].clone(), marks[1].clone(), marks[2].clone(), ('Ấ', (BezPath::new(), 900))])
+    }
+
+    /// The advance and the offsets of each glyph in `text`.
+    fn shape(bytes: &[u8], text: &str) -> Result<Vec<(i32, i32, i32)>, String> {
+        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
+        let data = harfrust::ShaperData::new(&font);
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+        Ok(shaped.glyph_positions().iter().map(|glyph| (glyph.x_advance, glyph.x_offset, glyph.y_offset)).collect())
+    }
+
+    /// The offsets of each glyph after the first in `text`, from the pen position after A.
+    fn shaped_marks(letters: &Letters, format: &str, text: &str) -> Result<Vec<(i32, i32)>, String> {
+        let glyphs = shape(&export(letters, "Proof", "", format)?, text)?;
+        Ok(glyphs.into_iter().skip(1).map(|(_, x, y)| (x, y)).collect())
+    }
+
+    fn read(bases: &str, marks: &str) -> Result<Anchors, String> {
+        read_anchors(bases, marks, &|text: &str| glyph_character(text).ok_or_else(|| text.to_owned()))
+    }
+
+    #[test]
+    fn marks_stack_on_marks_in_text_and_in_recipes() -> Result<(), String> {
+        let mut letters = marked_letters();
+        Features {
+            components: "Ấ=A+\u{302}@anchor+\u{303}@anchor+\u{301}@anchor".into(),
+            base_anchors: "A=top:300:650,A=bottom:200:0,\u{302}=top:35:110".into(),
+            mark_anchors: "\u{301}=top:10:0,\u{302}=top:10:0,\u{303}=bottom:30:90".into(),
+            ..Default::default()
+        }
+        .apply(&mut letters)?;
+        // The acute stands on the circumflex, and the mark below A between them does not separate the two.
+        for format in ["ttf", "otf"] {
+            assert_eq!(shaped_marks(&letters, format, "A\u{302}\u{303}\u{301}")?, [(-210, 650), (-330, -90), (-185, 760)], "{format}");
+            assert_eq!(shaped_marks(&letters, format, "A\u{301}")?, [(-210, 650)], "{format}");
+        }
+        let composed = letters[&'Ấ'].0.bounding_box();
+        assert_eq!((composed.y0, composed.y1, letters[&'Ấ'].1), (-90., 760. + 90., 500));
+        Ok(())
+    }
+
+    #[test]
+    fn a_mark_without_a_base_anchor_ends_the_stack() -> Result<(), String> {
+        let mut letters = marked_letters();
+        let features = Features {
+            components: "Ấ=A".into(),
+            base_anchors: "A=top:300:650,\u{302}=top:35:110".into(),
+            mark_anchors: "\u{301}=top:10:0,\u{302}=top:10:0,\u{303}=top:10:0".into(),
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        assert_eq!(shaped_marks(&letters, "ttf", "A\u{302}\u{303}\u{301}")?, [(-210, 650), (-185, 760), (-210, 650)]);
+        let anchors = read(&features.base_anchors, &features.mark_anchors)?;
+        let (lower, upper) = (('\u{302}', [0, 0]), ('\u{303}', [25, 110]));
+        assert_eq!(anchors.stacked_on(&[lower], '\u{301}'), Some(lower));
+        assert_eq!(anchors.stacked_on(&[lower, upper], '\u{301}'), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stack_can_alternate_between_bottom_and_top() -> Result<(), String> {
+        let mut letters = marked_letters();
+        Features {
+            components: "Ấ=A+\u{302}@anchor+\u{303}@anchor+\u{301}@anchor".into(),
+            base_anchors: "A=top:300:650,\u{302}=bottom:20:-30,\u{303}=top:35:110".into(),
+            mark_anchors: "\u{301}=top:10:0,\u{302}=top:10:0,\u{303}=bottom:10:0".into(),
+            ..Default::default()
+        }
+        .apply(&mut letters)?;
+        // Each mark is placed from the final position of the one before it, as in the recipe.
+        assert_eq!(shaped_marks(&letters, "ttf", "A\u{302}\u{303}\u{301}")?, [(-210, 650), (-200, 620), (-175, 730)]);
+        assert_eq!(letters[&'Ấ'].0.bounding_box().y1, 730. + 90.);
+        let twice = shaped_marks(&letters, "ttf", "A\u{302}\u{303}\u{302}\u{303}")?;
+        assert_eq!(twice, [(-210, 650), (-200, 620), (-175, 730), (-165, 700)]);
+        Ok(())
+    }
+
+    #[test]
+    fn marks_stack_below_beside_kerning_and_ligature_carets() -> Result<(), String> {
+        use skrifa::raw::TableProvider;
+
+        let mut letters = marked_letters();
+        let base = letters[&'A'].clone();
+        letters.glyphs.insert('B', base);
+        Features {
+            components: "Ấ=A".into(),
+            base_anchors: "A=bottom:200:0,\u{303}=bottom:35:-20".into(),
+            mark_anchors: "\u{301}=bottom:10:90,\u{303}=bottom:30:90".into(),
+            ligatures: "BB=Ấ".into(),
+            ligature_carets: "Ấ=250".into(),
+            ..Default::default()
+        }
+        .apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "AB -50", "ttf")?;
+        assert_eq!(shape(&bytes, "A\u{303}\u{301}")?, [(500, 0, 0), (0, -330, -90), (0, -305, -200)]);
+        assert_eq!(shape(&bytes, "AB")?, [(450, 0, 0), (500, 0, 0)]);
+        let font = skrifa::FontRef::new(&bytes).map_err(|e| e.to_string())?;
+        let gdef = font.gdef().map_err(|e| e.to_string())?;
+        assert!(matches!(gdef.lig_caret_list(), Some(Ok(_))), "GDEF keeps the ligature carets");
+        Ok(())
+    }
+
+    #[test]
+    fn a_mark_can_attach_only_through_another_mark() -> Result<(), String> {
+        let (bases, marks) = ("\u{302}=bottom:20:-30", "\u{302}=top:10:0,\u{303}=bottom:10:0");
+        let mut letters = marked_letters();
+        Features { components: "Ấ=A".into(), base_anchors: format!("A=top:300:650,{bases}"), mark_anchors: marks.into(), ..Default::default() }
+            .apply(&mut letters)?;
+        assert_eq!((letters[&'\u{302}'].1, letters[&'\u{303}'].1), (0, 0));
+        assert_eq!(attached_marks(&format!("A=top:300:650,{bases}"), marks), ['\u{302}', '\u{303}'].into());
+        assert_eq!(shaped_marks(&letters, "ttf", "A\u{302}\u{303}")?, [(-210, 650), (-200, 620)]);
+
+        // Without a base glyph under the stack, no mark in it attaches.
+        let unmatched = |bases: &str, marks: &str| Ok::<_, String>(read(bases, marks)?.unmatched_marks().map(|(ch, _)| ch).collect::<Vec<_>>());
+        assert_eq!(unmatched(bases, marks)?, ['\u{302}', '\u{303}']);
+        assert_eq!(unmatched("\u{302}=top:35:110", "\u{302}=top:10:0")?, ['\u{302}']);
+        assert!(!read(bases, marks)?.positions_marks());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_combining_mark_has_both_kinds_of_anchor() -> Result<(), String> {
+        let error = read("A=top:300:650,´=top:35:110", "´=top:10:0").err().ok_or("A spacing accent took both anchors.")?;
+        assert_eq!(error, "Use both a base anchor and a mark anchor only on a combining mark.\n´");
+        let anchors = read("A=top:300:650,\u{302}=top:35:110,\u{303}=top:35:110", "\u{302}=top:10:0")?;
+        // A mark with only a base anchor is a base glyph.
+        assert!(anchors.is_mark('\u{302}') && !anchors.is_mark('\u{303}'));
+        Ok(())
+    }
+
+    #[test]
+    fn both_anchors_of_a_stacking_mark_follow_its_bearing() -> Result<(), String> {
+        let bearing = |ch: char| if ch == '\u{302}' { 20 } else { 0 };
+        let (bases, marks) = ("A=top:300:650,\u{302}=top:35:110", "\u{301}=top:10:0,\u{302}=top:10:0");
+        let anchors = apply(&mut marked_letters(), "Ấ=A", bases, marks, None, true, &bearing)?;
+        assert_eq!(anchors.attachment('A', '\u{302}'), Some(([300, 650], [30, 0])));
+        assert_eq!(anchors.attachment('\u{302}', '\u{301}'), Some(([55, 110], [10, 0])));
+        Ok(())
+    }
+
+    #[test]
+    fn weight_masters_of_a_stacking_mark_need_its_base_anchor() -> Result<(), String> {
+        let marks = "\u{301}=top:10:0,\u{302}=top:10:0,\u{303}=top:10:0";
+        let check = |bases: &str| read(bases, marks)?.check_weight_anchors('\u{302}', '\u{303}', true);
+        assert!(check("A=top:300:650,\u{302}=top:35:110").is_err());
+        assert!(check("A=top:300:650,\u{302}=top:35:110,\u{303}=top:35:120").is_err());
+        check("A=top:300:650,\u{302}=top:35:110,\u{303}=top:35:110")
     }
 
     #[test]

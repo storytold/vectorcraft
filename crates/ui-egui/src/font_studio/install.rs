@@ -38,6 +38,9 @@ const MAX_NAMED: usize = 10;
 /// Said when the updates that follow the drawing would replace a build that this drawing is not known to have installed.
 const NOT_THIS_DRAWING: &str = tl_later!("Another drawing or app may have installed this font. To replace it with this drawing, click Update first.");
 
+/// Said in the window and in the status bar, by its message row in both.
+const REMOVED: &str = "The installed font was removed.";
+
 /// What the user asked for in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked {
@@ -120,7 +123,7 @@ impl Failed {
     fn text(&self, lang: Lang) -> String {
         match (self.glyph, self.error.split_once('\n')) {
             (Some((glyph, _)), Some((cause, _))) => {
-                fmt(tr(lang, tl_later!("{glyph}: {cause}")), &[("glyph", &glyph.to_string()), ("cause", tr(lang, cause))])
+                fmt(tr(lang, tl_later!("{glyph}: {cause}")), &[("glyph", &glyph.to_string()), ("cause", &crate::i18n::note(lang, cause))])
             }
             _ => super::error_text(lang, &self.error),
         }
@@ -174,7 +177,7 @@ impl Shown {
         let of_the_font = |template: &'static str| fmt(tr(lang, template), &[("font", self.family.trim())]);
         match self.state {
             State::Missing => tr(lang, "Not installed").to_owned(),
-            State::Removed => tr(lang, "The installed font was removed.").to_owned(),
+            State::Removed => crate::i18n::note(lang, REMOVED),
             State::Working(Work::Installing) => of_the_font(tl_later!("Installing {font}…")),
             State::Working(Work::Updating) => of_the_font(tl_later!("Updating {font}…")),
             State::Working(Work::Removing) => of_the_font(tl_later!("Removing {font}…")),
@@ -945,12 +948,12 @@ impl Report {
             // Stopped by the person before the cause mattered.
             Err(_) if canceled && !wrote => None,
             Err(failure) => Some(failure.error.replace('\n', " ")),
-            Ok(Done::Removed) => Some(tl_later!("The installed font was removed.").into()),
+            Ok(Done::Removed) => Some(REMOVED.into()),
             Ok(Done::Compared { .. } | Done::Installed { installed: Installed::Canceled, .. }) => None,
             Ok(Done::Installed { copies_behind: true, .. }) => Some(vectorcraft_engine::font_install::COPIES_BEHIND.into()),
-            Ok(Done::Installed { installed: Installed::Unchanged, .. }) => Some(tl_later!("The installed font is already up to date.").into()),
-            Ok(Done::Installed { .. }) if self.updated => Some(tl_later!("The installed font was updated.").into()),
-            Ok(Done::Installed { .. }) => Some(tl_later!("The font was installed.").into()),
+            Ok(Done::Installed { installed: Installed::Unchanged, .. }) => Some("The installed font is already up to date.".into()),
+            Ok(Done::Installed { .. }) if self.updated => Some("The installed font was updated.".into()),
+            Ok(Done::Installed { .. }) => Some("The font was installed.".into()),
         };
         let uid = Some(self.uid);
         // The settings can name another font by now, which is the one that the window's status is about.
@@ -961,6 +964,10 @@ impl Report {
         let told = elsewhere.is_some();
         if let Some(message) = elsewhere {
             app.status(message);
+            // The bar translates the sentence of an error apart from its detail line.
+            if let Err(failure) = &result {
+                app.ui.status_font_error = Some((app.ui.status.clone(), failure.error.clone()));
+            }
         }
         let studio = app.ui.font_studio.as_mut().filter(|studio| studio.uid == uid).or_else(|| app.ui.font_drafts.get_mut(&self.uid));
         let running = |running: &mut Running| Weak::ptr_eq(&Arc::downgrade(&running.ticket), &self.ticket);
@@ -2517,6 +2524,38 @@ mod tests {
         assert_eq!(fonts.generation(), 0);
         let error = failed(&panel).unwrap().error;
         assert_eq!(panel.app().ui.status, error.replace('\n', " "));
+    }
+
+    /// The status bar translates the sentence of a failed install and shows the glyph that it names as it is.
+    #[test]
+    fn a_failed_install_that_names_a_glyph_is_translated_in_the_status_bar() {
+        use crate::chrome::status_message;
+        use crate::i18n::{Lang, LangExt, in_language, tr_ctx_row};
+
+        let german = Lang::from_code("de").unwrap();
+        let sentence = "an inline graphic has no glyphs";
+        let translated = tr_ctx_row(german, "@msg", sentence).unwrap();
+        assert_ne!(translated, sentence);
+        let (mut panel, fonts, _dir) = window();
+        let held = fonts.take_turn();
+        press(&mut panel, "Install");
+        let report = report(&panel, &fonts, super::Job::Install);
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.open = false;
+        }
+        report.finish(&mut panel.app(), Err(super::Failure { error: format!("{sentence}\nA"), drawing: true }), None);
+        let english = format!("{sentence} A");
+        assert_eq!(panel.app().ui.status, english);
+        assert_eq!(in_language(Lang::EN, || status_message(&panel.app())), english);
+        assert_eq!(in_language(german, || status_message(&panel.app())), format!("{translated} A"));
+        // A detail that holds a line break stays on the line too.
+        panel.app().ui.status_font_error = Some((english.clone(), format!("{sentence}\nA\nB")));
+        assert_eq!(in_language(german, || status_message(&panel.app())), format!("{translated} A B"));
+        // The same line from elsewhere is an ordinary message.
+        panel.app().status(english.as_str());
+        assert!(panel.app().ui.status_font_error.is_none());
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
     }
 
     /// A font removed outside the window, for one by a command or another app, is not installed again.

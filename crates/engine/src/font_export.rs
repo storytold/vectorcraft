@@ -3,9 +3,9 @@ use crate::cmd::{
     newdoc::{side_error, side_in_range},
 };
 pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
-use crate::font_design::{GLYPH_LIMIT_ERROR, empty_glyph};
-pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject, is_reserved_glyph_name};
-pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES};
+use crate::font_design::GLYPH_LIMIT_ERROR;
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, empty_glyph, error_subject, is_reserved_glyph_name};
+pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES, mixed_import_warning};
 pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
 pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, LocationInstance, LocationMaster, OPTICAL_SIZES, OpticalRange, Style, VariationSequence};
@@ -1785,12 +1785,12 @@ pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> 
         for &ch in features.glyph_metric_links.keys() {
             if !features.glyph_metrics.contains_key(&ch) {
                 let glyphs = collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
-                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                let (outline, _) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
                 if outline.is_empty() {
                     return Err("Draw the glyph before linking its metrics.".into());
                 }
-                let left_bearing = features.default_bearing(&glyphs, ch)?;
-                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+                let metrics = features.default_metrics(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, metrics);
             }
         }
         let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
@@ -1851,7 +1851,7 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     crate::font_formats::export(letters, family, pairs, format)
 }
 
-pub use crate::font_formats::export_with_warnings;
+pub use crate::font_formats::{export_with_warnings, proof_font};
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     let result = output(session, p, "document.exportFont", false)?;
@@ -2076,7 +2076,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
             return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let ttf = proof_font(&letters, family, pairs).map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
@@ -3938,6 +3938,25 @@ mod tests {
         for (command, params) in [("document.setFontSettings", save), ("document.exportFont", export)] {
             let error = session.execute(command, &params).unwrap_err().to_string();
             assert!(error.contains("Use an advance of 0 for a combining mark in a font that positions marks.\n\u{300}"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_of_one_bearing_of_a_positioned_mark_exports() -> crate::Result<()> {
+        let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{301}', Some(Rect::new(0., 0., 60., 80.)))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for side in ["left", "right"] {
+            let features = json!({
+                "baseAnchors": "A=top:220:700",
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetricLinks": {"\u{301}": {side: {"glyph": "A", "metric": side, "offset": 10}}},
+            });
+            let result = session.execute("document.updateLinkedFontMetrics", &json!({"features": features}))?;
+            let updated = &result["features"];
+            assert_eq!(updated["glyphMetrics"]["\u{301}"]["advance"], 0, "{side}: {updated}");
+            session.execute("document.exportFont", &json!({"format": "ttf", "family": "Marks", "features": updated}))?;
         }
         Ok(())
     }

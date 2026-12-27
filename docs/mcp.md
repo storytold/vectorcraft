@@ -385,7 +385,8 @@ the glyphs that use that glyph name it, and the other recipes are still built.
 A component list that cannot be read stops every recipe, as it does in export.
 Components use the custom advance of a glyph with custom metrics, and custom
 metrics on a composed glyph are reported on that glyph. A combining mark anchor
-without a matching base anchor is reported on the mark. Composed glyphs whose
+without a matching base anchor on a base glyph, or on a mark that reaches one,
+is reported on the mark. Composed glyphs whose
 components have custom glyph metrics are listed: their masters are not compared
 and their outlines are not checked against TrueType limits. When the audit
 finds nothing else that stops export, it runs export's checks of component
@@ -825,7 +826,9 @@ numeric `scale` (default 1) and `offset` (default 0 font units). Font Studio's
 **Linked glyph metrics** controls apply new links and explicitly update saved
 links from the current artwork and numeric metrics. Use **Save Settings** to
 keep the updated rules and values in the drawing. Linked values keep the
-measured ink width fixed. An update with a missing or undrawn source, a cycle,
+measured ink width fixed. In a font that positions marks, a combining
+mark with a link of only one side keeps an advance of 0, and its other side
+changes. An update with a missing or undrawn source, a cycle,
 an inconsistent set of three links or an out-of-range result leaves the previous
 metrics and rules intact. Removing a link keeps its last numeric values. Resetting
 custom metrics for its target also removes that target's links. Export uses the
@@ -974,6 +977,19 @@ combining mark itself, such as U+0301, and assign it a mark anchor. Export the
 positioning with TTF, OTF, WOFF, or WOFF2. A positioned combining mark has
 a zero advance, so custom metrics for it must use an advance of 0. Mark
 positioning cannot be combined with the width or slant axis.
+To stack combining marks, give the lower mark a base anchor as well as its
+mark anchor. With `A=top:300:700,\u{302}=top:40:120` in **Base anchors** and
+`\u{302}=top:40:0,\u{301}=top:40:0` in **Mark anchors**, an acute typed after
+a circumflex attaches to the circumflex. `Ấ=A+\u{302}@anchor+\u{301}@anchor`
+stacks them in the same way: `@anchor` uses the closest earlier combining mark
+that has an anchor for that position, when that mark has a base anchor for it,
+and the first component otherwise. Every combining mark with a mark anchor must
+reach a base glyph, directly or through other marks. A mark that has anchors only for the other
+position does not separate two stacked marks. Recipes keep the order in which
+you enter the components; text can sort marks before they attach, such as a
+dot below before a circumflex. In text, one stack can go from a bottom mark back to a top mark on it up to
+three times. Marks after a fourth time can be drawn at the wrong height.
+Only a combining mark can have both a base anchor and a mark anchor.
 Spacing accent glyphs keep their artboard advances when used as components.
 Anchors move horizontally with their source outlines when automatic margins
 or a custom left bearing move the outline.
@@ -982,7 +998,8 @@ A spacing glyph must start with a component with a nonzero advance. Save
 Settings checks custom advances inherited through nested component recipes.
 If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
 When the font positions marks, custom metrics for any combining mark, including
-a mark without an anchor, must use an advance of 0. When a glyph or its weight
+a mark without an anchor, must use an advance of 0. A mark with only base
+anchors counts as a base glyph and can have an advance. When a glyph or its weight
 master, or the first component it is composed from, has a custom left bearing, Save Settings skips the horizontal anchor
 comparison, and preview and export compare the anchors after applying the
 bearings.
@@ -1001,7 +1018,7 @@ up to 4,096 bytes. Each component recipe can use up to eight parts and
 eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
 plus glyph. Kerning suggestions calculate component placements for the sample
 and its component sources. Use **Check** to check all placements. When the font positions marks,
-suggestions skip mapped nonspacing marks that are not bases. Manual
+suggestions skip mapped nonspacing marks, except a mark with only base anchors. Manual
 kerning pairs require glyphs outside that mark class.
 SVG and UFOZ can export the combined outlines
 when the font uses no mark positioning.
@@ -1106,6 +1123,16 @@ the stops are taken from that artboard's gradient fill, so their colors need not
 For example, `[{"FF0000":[0,128,255]}]` replaces red with blue in the
 first additional palette. Set `previewPalette` to 0 for the original
 palette or to the 1-based position of an additional palette.
+
+Turn on **Add SVG color glyphs to the font** in **Color palettes**, or set
+`features.svgGlyphs` to true, for programs that read OpenType SVG and not
+COLR. TTF, OTF, WOFF and WOFF2 then have an `SVG ` table next to COLR and
+CPAL, with a document for each glyph in `layers`. The glyph's own outline
+stays the monochrome fallback. SVG glyphs show the original palette only and
+keep the opacity of gradient stops. Font export refuses color layers with a
+conic gradient or with variable axes while the setting is on. PNG, PDF and
+CSV proofs take both. A font without color layers gets no `SVG ` table. The
+document of a glyph takes up to 1 MiB and the table up to 32 MiB.
 
 Open **Small caps, fractions and contextual alternates** to author mapped
 glyph replacements. Map `smallCaps` as `a=ᴀ` and set a numbered entry in

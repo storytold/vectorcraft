@@ -34,16 +34,28 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     Ok(bytes)
 }
 
-/// The font file in `format`, with a warning for each metric that the format cannot hold and that was left out. A font
-/// feature that the format would lose is an error.
-pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
+/// The font that a proof or a preview is drawn from: the TTF file without the SVG glyphs, which proofs do not read.
+pub fn proof_font(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
+    check_glyphs(letters, "ttf")?;
+    crate::design::compile_proof(letters, family.trim(), pairs)
+}
+
+/// Checks that `format` keeps the features of this font and that every character has a filled glyph.
+fn check_glyphs(letters: &Letters, format: &str) -> Result<(), String> {
     letters.check_format(format)?;
-    let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
         if !path.is_finite() || (path.area() == 0. && !crate::design::has_fill(path).map_err(|error| format!("{error}\n{ch}"))?) {
             return Err(crate::design::empty_glyph(ch));
         }
     }
+    Ok(())
+}
+
+/// The font file in `format`, with a warning for each metric that the format cannot hold and that was left out. A font
+/// feature that the format would lose is an error.
+pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
+    check_glyphs(letters, format)?;
+    let family = family.trim();
     let mut warnings = Vec::new();
     let bytes = match format {
         "ttf" => compile(letters, family, pairs),

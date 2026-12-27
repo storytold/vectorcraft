@@ -660,10 +660,15 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
 fn limitations<'a>(fonts: impl Iterator<Item = &'a Font<'a>>) -> String {
     let (faces, sources): (Vec<_>, Vec<_>) = fonts.partition(|font| matches!(font, Font::Face(_)));
     match (faces.is_empty(), sources.is_empty()) {
-        (false, false) => format!("{FACE_LIMITATIONS} {}", source::LIMITATIONS),
+        (false, false) => mixed_import_warning(),
         (true, _) => source::LIMITATIONS.into(),
         (false, true) => FACE_LIMITATIONS.into(),
     }
+}
+
+/// The warning of an import that takes glyphs from both font files and UFO sources.
+pub fn mixed_import_warning() -> String {
+    format!("{FACE_LIMITATIONS} {}", source::LIMITATIONS)
 }
 
 pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {

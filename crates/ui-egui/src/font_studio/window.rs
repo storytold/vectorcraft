@@ -402,9 +402,9 @@ impl Contents<'_> {
         let mut changed = false;
         section(ui, tr("Glyph components and anchors"), |ui| {
             for (caption, value) in [
-                ("Components (Á=A+´@300:720)", &mut self.s.features.components),
-                ("Base anchors (A=top:300:700)", &mut self.s.features.base_anchors),
-                ("Mark anchors (choose top or bottom)", &mut self.s.features.mark_anchors),
+                (tl_later!("Components (Á=A+´@300:720)"), &mut self.s.features.components),
+                (tl_later!("Base anchors (A=top:300:700)"), &mut self.s.features.base_anchors),
+                (tl_later!("Mark anchors (choose top or bottom)"), &mut self.s.features.mark_anchors),
             ] {
                 let label = tr(caption);
                 Text::new(label).show(ui);
@@ -413,6 +413,10 @@ impl Contents<'_> {
                 changed |= *value != before;
             }
             Text::new(tr("Use @anchor to align a mark to the first component's matching base anchor.")).show(ui);
+            Text::new(tr(
+                "To stack marks, give the lower combining mark a matching base anchor as well as its mark anchor. @anchor then uses that mark.",
+            ))
+            .show(ui);
             Text::new(tr("Composed glyphs use the first component's advance and metrics.")).show(ui);
         });
         changed
@@ -505,10 +509,10 @@ impl Contents<'_> {
             let baseline = s.baseline.unwrap_or(800) as i16;
             let metrics = &mut s.features.font_metrics;
             for (caption, field, initial, range) in [
-                ("Ascender", &mut metrics.ascent, baseline, 0..=16000),
-                ("Descender", &mut metrics.descent, baseline - 1000, -16000..=0),
-                ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
-                ("X-height", &mut metrics.x_height, 500, 1..=16000),
+                (tl_later!("Ascender"), &mut metrics.ascent, baseline, 0..=16000),
+                (tl_later!("Descender"), &mut metrics.descent, baseline - 1000, -16000..=0),
+                (tl_later!("Cap height"), &mut metrics.cap_height, 700, 1..=16000),
+                (tl_later!("X-height"), &mut metrics.x_height, 500, 1..=16000),
             ] {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = field.is_some();
@@ -729,9 +733,9 @@ impl Contents<'_> {
             });
             let f = &mut s.features;
             for (title, field) in [
-                ("Ligatures (fi=ﬁ)", &mut f.ligatures),
-                ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
-                ("Alternates (A=BC)", &mut f.alternates),
+                (tl_later!("Ligatures (fi=ﬁ)"), &mut f.ligatures),
+                (tl_later!("Ligature carets in font units (ﬃ=200+400)"), &mut f.ligature_carets),
+                (tl_later!("Alternates (A=BC)"), &mut f.alternates),
             ] {
                 changed |= captioned_text(ui, tr(title), field);
             }
@@ -740,9 +744,9 @@ impl Contents<'_> {
             }
             section(ui, tr("Small caps, fractions and contextual alternates"), |ui| {
                 for (caption, rules) in [
-                    ("Small caps (a=ᴀ)", &mut f.small_caps),
-                    ("Fractions (1/2=½)", &mut f.fractions),
-                    ("Contextual alternates (ABA=C)", &mut f.contextual),
+                    (tl_later!("Small caps (a=ᴀ)"), &mut f.small_caps),
+                    (tl_later!("Fractions (1/2=½)"), &mut f.fractions),
+                    (tl_later!("Contextual alternates (ABA=C)"), &mut f.contextual),
                 ] {
                     changed |= captioned_text(ui, tr(caption), rules);
                 }
@@ -785,19 +789,21 @@ impl Contents<'_> {
         let mut changed = false;
         section_from(ui, tr("Font metadata"), true, |ui| {
             for (caption, value) in [
-                ("Version (for example 1.025)", &mut metadata.version),
-                ("Designer", &mut metadata.designer),
-                ("Designer website", &mut metadata.designer_url),
-                ("Manufacturer", &mut metadata.manufacturer),
-                ("Manufacturer website", &mut metadata.vendor_url),
-                ("Trademark", &mut metadata.trademark),
-                ("License website", &mut metadata.license_url),
+                (tl_later!("Version (for example 1.025)"), &mut metadata.version),
+                (tl_later!("Designer"), &mut metadata.designer),
+                (tl_later!("Designer website"), &mut metadata.designer_url),
+                (tl_later!("Manufacturer"), &mut metadata.manufacturer),
+                (tl_later!("Manufacturer website"), &mut metadata.vendor_url),
+                (tl_later!("Trademark"), &mut metadata.trademark),
+                (tl_later!("License website"), &mut metadata.license_url),
             ] {
                 changed |= captioned_text(ui, tr(caption), value);
             }
-            for (caption, value) in
-                [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
-            {
+            for (caption, value) in [
+                (tl_later!("Copyright"), &mut metadata.copyright),
+                (tl_later!("Description"), &mut metadata.description),
+                (tl_later!("License text"), &mut metadata.license),
+            ] {
                 let label = tr(caption);
                 Text::new(label).show(ui);
                 let before = value.clone();
@@ -1010,7 +1016,7 @@ impl Contents<'_> {
             found(Message::Error, show_error(ui, lang, error).rect);
         }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
-            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::note(lang, warning)).collect();
             found(Message::Warnings, notice(ui, Tone::Warn, warnings.join(" ")));
         }
         if shown.is_positive() {

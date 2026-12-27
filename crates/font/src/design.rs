@@ -458,10 +458,18 @@ fn add_positioning(
         lookups.push(PositionLookup::Pair(Lookup::new(flags, subtables)));
         features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
     }
-    if let Some((lookup, classes)) = anchors.positioning(ids) {
-        features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
-        lookups.push(lookup);
-        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    if let Some(marks) = anchors.positioning(ids) {
+        for (tag, added) in [(b"mark", vec![marks.to_base]), (b"mkmk", marks.to_marks)] {
+            if added.is_empty() {
+                continue;
+            }
+            let first = lookups.len() as u16;
+            lookups.extend(added);
+            features.push(FeatureRecord::new(Tag::new(tag), Feature::new(None, (first..lookups.len() as u16).collect())));
+        }
+        let gdef = gdef.get_or_insert_with(Gdef::default);
+        gdef.glyph_class_def = Some(marks.glyph_classes).into();
+        gdef.mark_glyph_sets_def = marks.glyph_sets.into();
     }
     if let Some(gdef) = gdef {
         font.add_table(&gdef).map_err(|e| e.to_string())?;
@@ -539,8 +547,17 @@ pub(crate) fn compile(letters: &Letters, family: &str, pairs: &str) -> Result<Ve
     sfnt(letters, family, pairs, Flavor::TrueType)
 }
 
-enum Flavor {
+/// Compiles the TrueType font that proofs and previews are drawn from. It has no SVG glyphs.
+pub(crate) fn compile_proof(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
+    sfnt(letters, family, pairs, Flavor::Proof)
+}
+
+/// What a font is compiled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flavor {
     TrueType,
+    /// A TrueType font that proofs and previews are drawn from.
+    Proof,
     Web,
     Cff,
 }
@@ -844,6 +861,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let mut font = FontBuilder::new();
     let gdef = crate::opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
+    crate::svg_glyphs::add_table(&mut font, letters, &ids, flavor)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
@@ -871,6 +889,14 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     Ok(bytes)
 }
 
+/// The tables that a WOFF2 directory names by number, from 0 (<https://www.w3.org/TR/WOFF2/#table_dir_format>).
+const WOFF2_TAGS: [&[u8; 4]; 63] = [
+    b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm", b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT",
+    b"EBLC", b"gasp", b"hdmx", b"kern", b"LTSH", b"PCLT", b"VDMX", b"vhea", b"vmtx", b"BASE", b"GDEF", b"GPOS", b"GSUB", b"EBSC", b"JSTF", b"MATH",
+    b"CBDT", b"CBLC", b"COLR", b"CPAL", b"SVG ", b"sbix", b"acnt", b"avar", b"bdat", b"bloc", b"bsln", b"cvar", b"fdsc", b"feat", b"fmtx", b"fvar",
+    b"gvar", b"hsty", b"just", b"lcar", b"mort", b"morx", b"opbd", b"prop", b"trak", b"Zapf", b"Silf", b"Glat", b"Gloc", b"Feat", b"Sill",
+];
+
 fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let invalid = "Invalid TrueType table directory.";
     let count = u16::from_be_bytes(ttf.get(4..6).ok_or(invalid)?.try_into().map_err(|_| invalid)?);
@@ -886,23 +912,11 @@ fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     for row in ttf.get(12..12 + 16 * usize::from(count)).ok_or(invalid)?.as_chunks::<16>().0 {
         let offset = u32::from_be_bytes(row[8..12].try_into().map_err(|_| invalid)?) as usize;
         let len = u32::from_be_bytes(row[12..].try_into().map_err(|_| invalid)?);
-        let tag = match &row[..4] {
-            b"cmap" => 0,
-            b"head" => 1,
-            b"hhea" => 2,
-            b"hmtx" => 3,
-            b"maxp" => 4,
-            b"name" => 5,
-            b"OS/2" => 6,
-            b"post" => 7,
-            b"glyf" => 0xc0 | 10,
-            b"loca" => 0xc0 | 11,
-            b"kern" => 19,
-            b"GPOS" => 27,
-            _ => 63,
-        };
-        out.push(tag);
-        if tag == 63 {
+        let index = WOFF2_TAGS.iter().position(|tag| row.starts_with(*tag)).unwrap_or(WOFF2_TAGS.len()) as u8;
+        // The glyph tables are stored as they are, which is their transform version 3.
+        let transform = if matches!(&row[..4], b"glyf" | b"loca") { 0xc0 } else { 0 };
+        out.push(transform | index);
+        if index == 63 {
             out.extend_from_slice(&row[..4]);
         }
         for shift in [28, 21, 14, 7, 0] {
@@ -1195,6 +1209,21 @@ mod tests {
         let mut actual = Vec::new();
         brotli::BrotliDecompress(&mut &web[pos..], &mut actual).map_err(|e| e.to_string())?;
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    /// The directory numbers the tables that the WOFF2 specification lists and spells out the others.
+    #[test]
+    fn a_web_font_names_known_tables_by_number() -> Result<(), String> {
+        let tags = [b"COLR", b"CPAL", b"HVAR", b"SVG ", b"glyf"];
+        let mut font = vec![0, 1, 0, 0, 0, tags.len() as u8, 0, 0, 0, 0, 0, 0];
+        for tag in tags {
+            font.extend(tag);
+            // An empty table: the checksum, the offset and the length.
+            font.extend([0; 12]);
+        }
+        let web = woff2(&font, (1, 0))?;
+        assert!(web[48..].starts_with(b"\x22\0\x23\0\x3fHVAR\0\x24\0\xca\0"), "{:?}", &web[48..]);
         Ok(())
     }
 

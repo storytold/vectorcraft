@@ -24,6 +24,7 @@ pub mod kerning;
 pub mod metadata;
 pub mod opentype;
 pub mod spacing;
+mod svg_glyphs;
 pub mod vertical;
 
 /// The largest TTC or OTC file `document.exportFontCollection` writes.
