@@ -6076,12 +6076,16 @@ mod candidate_tests {
     /// wrote, where that mask's art is at its own size.
     #[test]
     fn scaling_a_read_document_scales_unlinked_opacity_masks() {
+        use vectorcraft_doc::{GapOptions, GapSize};
+
         for own_size in [false, true] {
             let mut doc = Document::new(100.0, 100.0);
             let mut boxes = vec![];
             for linked in [true, false] {
-                let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
-                let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+                let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
+                let mut art = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+                art.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size: GapSize::Small, ..GapOptions::default() }));
+                let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
                 mask.linked = linked;
                 let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
                 n.extras_mut().mask = Some(Box::new(mask));
@@ -6091,9 +6095,11 @@ mod candidate_tests {
             scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
             assert!(notes.is_empty(), "{notes:?}");
             for (linked, id) in boxes {
-                let mask = doc.node(id).and_then(|n| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
-                let want = if linked || !own_size { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
-                assert_eq!(mask, Some(want), "linked {linked}, own size {own_size}");
+                let art = &doc.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+                let scaled = linked || !own_size;
+                let want = if scaled { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
+                assert_eq!(art.geometric_bounds(), Some(want), "linked {linked}, own size {own_size}");
+                assert_eq!(art.gap_options().size, if scaled { GapSize::Custom(30.0) } else { GapSize::Small });
             }
         }
     }

@@ -2470,11 +2470,14 @@ impl<'a> Reader<'a> {
         for p in std::mem::take(&mut self.envelopes) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        // So does an Image Trace object, and its source image stays hidden.
+        self.settle_unclosed_plugins();
+    }
+
+    /// Warn when Image Trace or Live Paint keeps its drawn art and hidden source.
+    pub(super) fn settle_unclosed_plugins(&mut self) {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
-        // And a Live Paint group, whose source paths stay hidden.
         if self.live_paint.pending.take().is_some() {
             self.warn(super::live_paint::DRAWN);
         }

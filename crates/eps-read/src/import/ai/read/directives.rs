@@ -1338,8 +1338,9 @@ impl<'a> Reader<'a> {
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
     /// the patterns its art paints with, whether it left out a paint that waited for the color mode,
     /// which blacks it set and in which modes the definitions left out for their clipping paths can be
-    /// read.
+    /// read. Settle unclosed plug-in art before the definition takes its art.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.settle_unclosed_plugins();
         self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
         // The objects `sub` counted go on from this reader's, its designs among them.
         self.refused_nodes = self.refused_nodes.min(sub.refused_nodes.saturating_sub(self.design_objects));

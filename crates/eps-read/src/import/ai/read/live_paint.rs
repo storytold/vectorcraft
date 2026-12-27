@@ -76,7 +76,11 @@ impl Work {
 fn gap_options(o: &Obj, scale: f64) -> Option<GapOptions> {
     let mut options = GapOptions::default();
     if let Some(vals) = o.get(DETECT) {
-        options.detect = vals.iter().find_map(V::num).filter(|v| v.is_finite())? != 0.0;
+        options.detect = match vals.iter().find_map(V::num)? {
+            0.0 => false,
+            1.0 => true,
+            _ => return None,
+        };
     }
     if let Some(vals) = o.get(LENGTH) {
         options.size = gap_size(vals, scale, options.detect)?;
@@ -84,7 +88,7 @@ fn gap_options(o: &Obj, scale: f64) -> Option<GapOptions> {
     Some(options)
 }
 
-/// Decode the gap length, using the default for an out-of-range size with detection off.
+/// Decode the gap length, using the default for zero with detection off.
 fn gap_size(vals: &[V], scale: f64, detect: bool) -> Option<GapSize> {
     let bits = vals.iter().find_map(|v| match v {
         V::Name(n) => n.parse::<u32>().ok(),
@@ -92,10 +96,10 @@ fn gap_size(vals: &[V], scale: f64, detect: bool) -> Option<GapSize> {
         _ => None,
     })?;
     let points = f64::from(f32::from_bits(bits)) / UNITS * scale;
-    if !points.is_finite() || points < 0.0 {
+    if !(0.0..=GapSize::MAX).contains(&points) {
         return None;
     }
-    if points == 0.0 || points > GapSize::MAX {
+    if points == 0.0 {
         return (!detect).then_some(GapSize::default());
     }
     let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
@@ -381,13 +385,33 @@ impl Matching<'_> {
                 _ => {
                     let ends = paths.into_iter().flat_map(ends).collect::<Vec<_>>();
                     work.spend((d.segments + ends.len()).saturating_mul(ends.len()))?;
-                    if !self.draws_in_pieces(d, &ends) {
+                    if !self.matches_open_ends(&d.path, &ends, work)? || !self.draws_in_pieces(d, &ends) {
                         return None;
                     }
                 }
             }
         }
         Some(found)
+    }
+
+    /// Match each open end to an edge end or to an open end of another drawn subpath.
+    fn matches_open_ends(&self, path: &PathData, ends: &[(Point, bool)], work: &mut Work) -> Option<bool> {
+        work.spend(path.subpaths.len())?;
+        let open: Vec<_> = path
+            .subpaths
+            .iter()
+            .enumerate()
+            .filter(|(_, sp)| !sp.closed)
+            .flat_map(|(i, sp)| [sp.anchors.first(), sp.anchors.last()].into_iter().flatten().map(move |a| (i, a.p)))
+            .collect();
+        for &(i, p) in &open {
+            work.spend(ends.len() + open.len())?;
+            let near = |q: Point| (q - p).hypot() <= self.near;
+            if !ends.iter().any(|&(q, _)| near(q)) && !open.iter().any(|&(j, q)| j != i && near(q)) {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Does the drawn edge `d` look the same cut at the ends `ends` of its pieces ([`ends`])?
@@ -401,13 +425,14 @@ impl Matching<'_> {
             // shows through a faint stroke.
             let overlaps = faint && (s.cap != LineCap::Butt || crossed());
             let rounded = s.cap == LineCap::Round && s.join == LineJoin::Round;
-            !follows_path(s) && !overlaps && (rounded || !self.cuts_a_corner(&d.path, s.width, ends))
+            // Butt ends at a corner also overlap inside the turn, at any stroke width.
+            let (width, limit) = if faint { (1.0, 0.001) } else { (s.width, CORNER * self.scale * self.scale) };
+            !follows_path(s) && !overlaps && (rounded || !self.cuts_a_corner(&d.path, width, ends, limit))
         })
     }
 
-    /// Is one of the open `ends` at a corner of `path` that a stroke of weight `width` shows open
-    /// there?
-    fn cuts_a_corner(&self, path: &PathData, width: f64, ends: &[(Point, bool)]) -> bool {
+    /// Does an open end cut a corner whose area at `width` exceeds `limit`?
+    fn cuts_a_corner(&self, path: &PathData, width: f64, ends: &[(Point, bool)], limit: f64) -> bool {
         path.subpaths.iter().any(|sp| {
             let n = sp.segment_count();
             (usize::from(!sp.closed)..n).any(|i| {
@@ -419,8 +444,7 @@ impl Matching<'_> {
                 // times half the weight squared.
                 let half_turn = from.cross(to).abs() / (from.dot(to) + from.hypot() * to.hypot());
                 let open = width * width / 4.0 * half_turn;
-                (open.is_nan() || open > CORNER * self.scale * self.scale)
-                    && ends.iter().any(|(p, open)| *open && (*p - after.p0).hypot() <= self.near)
+                (open.is_nan() || open > limit) && ends.iter().any(|(p, open)| *open && (*p - after.p0).hypot() <= self.near)
             })
         })
     }
@@ -532,8 +556,10 @@ impl Reader<'_> {
         }
         let gaps = gap_options(o, self.space_scale());
         let Some(id) = self.last_object().map(|n| n.id).filter(|id| self.hidden_ids.contains(id)) else { return };
-        let Some(source) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })) else { return };
+        let Some(source) = self.last_object() else { return };
+        let NodeKind::Group { clip, .. } = source.kind else { return };
         source.visible = false;
+        let gaps = if clip { None } else { gaps };
         if self.live_paint.pending.replace(PendingLivePaint { source: id, gaps }).is_some() {
             self.warn(DRAWN);
         }
@@ -543,6 +569,10 @@ impl Reader<'_> {
     /// after them become one Live Paint group, or, where they can't, the drawn art stays. Whether
     /// the group is live.
     pub(super) fn end_live_paint(&mut self) -> bool {
+        let Some(waiting) = &self.live_paint.pending else { return false };
+        if !self.frames.last().is_some_and(|f| f.children.iter().rev().any(|n| n.id == waiting.source)) {
+            return false;
+        }
         let Some(waiting) = self.live_paint.pending.take() else { return false };
         let live = self.make_live_paint(&waiting).is_some();
         if !live {
@@ -720,6 +750,22 @@ mod tests {
     }
 
     #[test]
+    fn a_clipping_source_group_stays_hidden() {
+        let clip: String = format!("{}W\nn\n", ai::rect(10.0, 10.0, 90.0, 90.0)).lines().map(|l| format!("%_{l}\n")).collect();
+        let sources = source(&squares(), "").replacen("%_u\n", &format!("%_q\n{clip}"), 1).replacen("%_U\n", "%_Q\n", 1);
+        let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        stays_drawn(&(sources + &drawn(&face, "")));
+    }
+
+    #[test]
+    fn a_nested_plugin_end_leaves_the_outer_source_pending() {
+        let face = format!("({PLUGIN}) 1 0 0 XP\n{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        let (art, warnings) = read(&(source(&squares(), "") + &drawn(&face, "")));
+        let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        assert!(group.extras().live_paint_gaps.is_some() && !warnings.iter().any(|w| w == DRAWN), "{warnings:?}");
+    }
+
+    #[test]
     fn a_source_group_without_its_plugin_end_stays_hidden() {
         let orphan = source(&squares(), "");
         let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
@@ -732,6 +778,51 @@ mod tests {
             assert!(live.visible && live.extras().live_paint_gaps.is_some());
             assert_eq!(warnings.iter().filter(|w| *w == DRAWN).count(), 1, "{warnings:?}");
         }
+    }
+
+    #[test]
+    fn an_unclosed_live_paint_group_in_a_definition_warns() {
+        let art = source(&squares(), "") + &format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        for def in [
+            format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 100 100\n0 A\n{art}E\n%AI3_EndPattern\n"),
+            format!("%AI14_BeginSymbol\n(Badge) 0 A 0 Xw 0 Ae\nu\n{art}U\n9 () XW\n%AI10_EndSymbol\n"),
+        ] {
+            let data = ai::editing_data(200.0, 100.0, &format!("{def}{}", ai::layer("Art", "")));
+            let s = crate::import::ai::read(data.as_bytes(), true).unwrap();
+            assert_eq!(s.warnings.iter().filter(|w| *w == DRAWN).count(), 1, "{def}\n{:?}", s.warnings);
+        }
+    }
+
+    #[test]
+    fn a_symbol_definition_shares_the_live_paint_work_budget() {
+        let art = source(&squares(), "") + &format!("({PLUGIN}) 1 0 0 XP\n");
+        let def = format!("%AI14_BeginSymbol\n(Badge) 0 A 0 Xw 0 Ae\nu\n{art}U\n9 () XW\n%AI10_EndSymbol\n");
+        for spent in [0, MAX_WORK] {
+            let mut reader = Reader::new(def.as_bytes());
+            reader.live_paint.work = Work(spent);
+            reader.run().unwrap();
+            assert!(reader.live_paint.work.0 > spent);
+            assert_eq!(reader.warnings.iter().any(|w| w == DRAWN), spent == MAX_WORK);
+        }
+    }
+
+    #[test]
+    fn source_paths_that_make_no_faces_or_edges_stay_hidden() {
+        let point = [line(&[(20.0, 20.0), (20.0, 20.0)])];
+        let (art, warnings) = read(&(source(&point, "") + &format!("({PLUGIN}) 1 0 0 XP\n")));
+        let [source] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        assert!(!source.visible && source.extras().live_paint_gaps.is_none());
+        assert!(warnings.iter().any(|w| w == DRAWN), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_live_paint_group_in_a_compound_path_stays_a_compound_path() {
+        let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        let (art, warnings) = read(&format!("*u\n{}{}*U\n", source(&squares(), ""), drawn(&face, "")));
+        let [compound] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        assert!(matches!(compound.kind, NodeKind::Compound { .. }));
+        compound.walk(&mut |n| assert!(n.extras().live_paint_gaps.is_none()));
+        assert!(warnings.iter().any(|w| w == DRAWN), "{warnings:?}");
     }
 
     #[test]
@@ -800,6 +891,19 @@ mod tests {
         let overlap = line(&[(30.0, 20.0), (34.0, 20.0)]);
         let stroke = format!("{RED} XA\n1 J 10 w\n*u\n{first}S\n{second}S\n{overlap}S\n*U\n");
         stays_drawn(&(source(&whole, "") + &drawn("", &stroke)));
+    }
+
+    #[test]
+    fn overlapping_subpaths_that_hide_a_gap_keep_the_drawn_stroke() {
+        let paths = [line(&[(20.0, 20.0), (80.0, 20.0)]), line(&[(50.0, 20.0), (50.0, 50.0)])];
+        let stroke = |spans: &[(f64, f64)]| {
+            let pieces: String = spans.iter().map(|&(a, b)| line(&[(a, 20.0), (b, 20.0)]) + "S\n").collect();
+            source(&paths, "") + &drawn("", &format!("{RED} XA\n0 J 1 w\n*u\n{pieces}*U\n"))
+        };
+        let (art, warnings) = read(&stroke(&[(20.0, 31.0), (31.0, 80.0)]));
+        let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        assert!(group.extras().live_paint_gaps.is_some());
+        stays_drawn(&stroke(&[(20.0, 31.0), (34.0, 80.0), (23.0, 26.0)]));
     }
 
     #[test]
@@ -887,6 +991,19 @@ mod tests {
     }
 
     #[test]
+    fn a_thin_faint_strokes_corner_where_pieces_meet_keeps_the_drawn_art() {
+        let tail = line(&[(50.0, 20.0), (50.0, 10.0)]);
+        let stroke = |y, opacity| {
+            let path = line(&[(20.0, 20.0), (50.0, 20.0), (80.0, y)]);
+            let edge = format!("{RED} XA\n0 {opacity} 0 0 0 Xy\n0 J 0 j 0.001 w\n{path}S\n");
+            source(&[path, tail.clone()], "") + &drawn("", &edge)
+        };
+        assert_eq!(read(&stroke(50.0, 1.0)).0.len(), 1);
+        assert_eq!(read(&stroke(20.00000001, 0.5)).0.len(), 1);
+        stays_drawn(&stroke(50.0, 0.5));
+    }
+
+    #[test]
     fn gap_detection_with_a_size_that_isnt_read_keeps_the_drawn_art() {
         let face = format!("{BLUE} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
         for (entries, size) in [
@@ -900,6 +1017,7 @@ mod tests {
         }
         for entries in [
             gaps(true, 100.0),
+            gaps(false, 100.0),
             gaps(true, 72.00031),
             gaps(true, f32::NAN),
             gaps(false, f32::NAN),
@@ -912,8 +1030,10 @@ mod tests {
 
     #[test]
     fn a_malformed_gap_flag_keeps_the_drawn_art() {
-        let flag = format!("%_(bad) /Bool ({DETECT}) ,\n");
         let face = format!("{BLUE} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
-        stays_drawn(&(source(&squares(), &flag) + &drawn(&face, "")));
+        for value in ["(bad)", "2"] {
+            let flag = format!("%_{value} /Bool ({DETECT}) ,\n");
+            stays_drawn(&(source(&squares(), &flag) + &drawn(&face, "")));
+        }
     }
 }
