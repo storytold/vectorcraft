@@ -203,8 +203,8 @@ impl Counted {
     /// unchanged nodes of the other document. Less counts as not shared.
     const SEARCH_FROM: usize = 64 << 10;
 
-    /// The search looks at one node, subpath or chunk for each this many bytes it looks for, so its length
-    /// follows the edit's size and not the document's. What it doesn't reach counts as not shared.
+    /// The search looks at one node, path, subpath or chunk for each this many bytes it looks for, so its
+    /// length follows the edit's size and not the document's. What it doesn't reach counts as not shared.
     const BYTES_PER_LOOK: usize = 16;
 
     /// The bytes that the other side doesn't hold: neither the nodes entered on it, which noted
@@ -226,7 +226,7 @@ impl Counted {
     }
 }
 
-/// Remove from `left` the allocations that `n` or what is under it holds, until `looks` nodes,
+/// Remove from `left` the allocations that `n` or what is under it holds, until `looks` nodes, paths,
 /// subpaths and chunks were looked at. Whether there is still something to look for, and a look left.
 fn remove_held(n: &Node, left: &mut HashMap<usize, usize>, looks: &mut usize) -> bool {
     if left.is_empty() || *looks == 0 {
@@ -234,10 +234,12 @@ fn remove_held(n: &Node, left: &mut HashMap<usize, usize>, looks: &mut usize) ->
     }
     *looks -= 1;
     left.remove(&appearance_address(n));
-    // A subpath without anchors holds no chunk, and is a look too.
-    let subpaths = anchor_paths(n).flat_map(|p| &p.subpaths);
-    let chunks = subpaths.flat_map(|s| std::iter::once(None).chain(s.anchors.chunk_allocations().map(|(at, _)| Some(at))));
-    for at in chunks.take(*looks) {
+    // A path without subpaths and a subpath without anchors hold no chunk, and are a look each too.
+    let steps = anchor_paths(n).flat_map(|p| {
+        let chunks = p.subpaths.iter().flat_map(|s| std::iter::once(None).chain(s.anchors.chunk_allocations().map(|(at, _)| Some(at))));
+        std::iter::once(None).chain(chunks)
+    });
+    for at in steps.take(*looks) {
         *looks -= 1;
         if let Some(at) = at {
             left.remove(&at);
@@ -906,6 +908,30 @@ mod tests {
         assert!(kept < anchors && added >= anchors, "{kept} and {added} bytes for a path with a copy");
         after.remove(copy).unwrap();
         assert!(before.retained_bytes(&after) >= anchors, "nothing holds the old anchors once the copy is gone");
+    }
+
+    /// The search for shared anchors ends after a number of looks that follows the edit's size: anchors
+    /// it doesn't reach count. Paths without subpaths take looks too.
+    #[test]
+    fn the_search_for_shared_anchors_is_bounded() {
+        const POINTS: usize = 4000;
+        let anchors = POINTS * size_of::<Anchor>();
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
+        let added_past = |empty_paths: usize| {
+            let mut before = doc_with_rects(0);
+            let layer = before.layers[0].id;
+            let mut woven = Node::group(before.alloc_id(), vec![]);
+            woven.extras_mut().intertwine_tiers = vec![PathData::default(); empty_paths];
+            before.insert(Some(layer), usize::MAX, woven).unwrap();
+            let id = before.alloc_id();
+            before.insert(Some(layer), usize::MAX, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+            let mut after = before.clone();
+            let art = Arc::new(Node::path(after.alloc_id(), path.clone(), Appearance::default_art()));
+            after.graph_designs.push(crate::GraphDesign { name: "Design".into(), art });
+            before.retained_bytes_each(&after).1
+        };
+        assert!(added_past(1) < anchors, "the path is reached");
+        assert!(added_past(2 * anchors / Counted::BYTES_PER_LOOK) >= anchors, "the looks end before the path");
     }
 
     /// An object given the appearance of one that didn't change shares it, whatever its size.
