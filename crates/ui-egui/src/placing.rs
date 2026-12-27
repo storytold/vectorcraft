@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+pub(crate) use vectorcraft_ui_dialogs::placing::Taken;
 
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
@@ -1144,16 +1145,6 @@ pub(crate) fn cancel_swatch_paste(app: &mut VectorcraftApp) {
         }
         finish_chain(app, waiting.chain);
     }
-}
-
-/// What a question a deferred paste waits on answered this pass.
-pub(crate) enum Taken {
-    /// The user answered; the value has the keys `command`, `params`, `deferred` and `asked`.
-    Answered(Value),
-    /// The question closed without an answer.
-    Cancelled,
-    /// The question is still open.
-    Open,
 }
 
 /// The questions a paste asks before it runs, which differ in the param that holds the answer and
