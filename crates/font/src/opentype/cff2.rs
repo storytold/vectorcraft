@@ -213,22 +213,23 @@ fn variations(
         if master.is_none() && combination == 0 {
             continue;
         }
-        let mut terms = Vec::new();
-        for (&part, default) in base {
-            if part & combination != part {
-                continue;
-            }
-            let factor = if (part ^ combination).count_ones() % 2 == 0 { 1 } else { -1 };
-            if let Some(master) = master {
-                terms.push((master.designs.get(&part).ok_or("Missing CFF2 master axis design.")?, factor));
-                terms.push((default, -factor));
-            } else {
-                terms.push((default, factor));
-            }
-        }
+        // The residuals of the combinations inside this one count here too, so this one adds only what they leave.
+        let inside = |part: u8| part & combination == part;
+        let regular = &base[&combination];
+        let (target, from) = match master {
+            Some(master) => (master.designs.get(&combination).ok_or("Missing CFF2 master axis design.")?, regular),
+            None => (regular, &base[&0]),
+        };
+        let mut terms = vec![(target, 1), (from, -1)];
+        terms.extend(residuals.iter().filter(|&(&part, _)| inside(part)).map(|(_, residual)| (residual, -1)));
         let mut delta = Design::combine(&terms)?;
         if let Some(master) = master.filter(|master| !master.earlier.is_empty()) {
-            let earlier: Vec<_> = master.earlier.iter().filter_map(|(changes, share)| Some((changes.get(&combination)?, *share))).collect();
+            // A font reader adds the changes of all these combinations and rounds their sum once.
+            let earlier: Vec<_> = master
+                .earlier
+                .iter()
+                .flat_map(|&(changes, share)| changes.iter().filter(move |&(&part, _)| inside(part)).map(move |(_, change)| (change, share)))
+                .collect();
             delta.subtract(&earlier);
         }
         if plan.slant_axis || plan.has_drawn_masters() {
