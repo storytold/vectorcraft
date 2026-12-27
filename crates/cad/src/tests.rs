@@ -2158,6 +2158,204 @@ fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
     }
 }
 
+/// Make layer `id` of `d` clip by its first member.
+fn clip_layer(d: &mut Document, id: vectorcraft_doc::NodeId) {
+    let Some(NodeKind::Layer { clip, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("a layer") };
+    *clip = true;
+}
+
+/// A layer's clipping path clips a rectangle that crosses the region, in a sublayer of a locked
+/// sublayer. Cropped, the rectangle is written, with the notes about the clipping mask and the
+/// layer's blending mode, when the clipping path is on the region. When the path is left of the
+/// region, neither the rectangle nor a note is written, and the drawing has the same DXF layers.
+/// Without the crop the rectangle is written either way.
+#[test]
+fn crop_leaves_out_what_a_layer_clips_off_the_region() {
+    let layers = |out: &DxfOutput| -> Vec<(String, String)> {
+        table(out, "LAYER").iter().map(|o| (get(o, 2).unwrap().to_string(), get(o, 70).unwrap().trim().to_string())).collect()
+    };
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let layer = d.layers[0].id;
+        let clip = path(&mut d, shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let member = path(&mut d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red, Paint::None, 0.0);
+        let sublayer = |d: &mut Document, name: &str, parent| {
+            let n = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+            d.insert(Some(parent), usize::MAX, n).unwrap()
+        };
+        d.insert(Some(layer), 0, clip).unwrap();
+        let cuts = sublayer(&mut d, "Cuts", layer);
+        let lines = sublayer(&mut d, "Lines", cuts);
+        d.insert(Some(lines), 0, member).unwrap();
+        d.node_mut(cuts).unwrap().locked = true;
+        d.node_mut(layer).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        clip_layer(&mut d, layer);
+
+        let whole = export(&d, &DxfOptions { crop: false, ..opts(&d) }).unwrap();
+        assert_eq!(kinds(&whole), ["LWPOLYLINE", "HATCH"], "clip from {left}, not cropped");
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        assert_eq!(!entities(&out).is_empty(), on, "clip from {left}: {:?}", kinds(&out));
+        for note in ["clipping masks", "blending modes"] {
+            assert_eq!(out.warnings.iter().any(|w| w.contains(note)), on, "clip from {left}, {note}: {:?}", out.warnings);
+        }
+        let expected = [("0", "0"), ("Layer 1", "0"), ("Cuts", "4"), ("Lines", "4")].map(|(name, flags)| (name.to_string(), flags.to_string()));
+        assert_eq!(layers(&out), expected, "clip from {left}");
+    }
+}
+
+/// A clipping layer holds groups with a layer in each: one that crosses the region, one that is
+/// hidden, one off the region, and a clip group that clips by a layer. The drawing has the same DXF
+/// layers, without that of the hidden group, of the group off the region or of the clipping path,
+/// whether the clipping layer's path is on the region or left of it, where no art is written.
+#[test]
+fn layers_in_groups_that_a_layer_clips_off_the_region_are_kept() {
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let square = |d: &mut Document, x: f64| {
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 100.0, 60.0)), red, Paint::None, 0.0))
+        };
+        let layer = |d: &mut Document, name: &str, x: f64| {
+            let mut n = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+            n.children_mut().unwrap().push(square(d, x));
+            Arc::new(n)
+        };
+        let clip = path(&mut d, shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let cuts = layer(&mut d, "Cuts", -50.0);
+        let crossing = Node::group(d.alloc_id(), vec![cuts]);
+        let unseen = layer(&mut d, "Unseen", -50.0);
+        let mut hidden = Node::group(d.alloc_id(), vec![unseen]);
+        hidden.visible = false;
+        let far = layer(&mut d, "Far", 400.0);
+        let outside = Node::group(d.alloc_id(), vec![far]);
+        let (mask, inner) = (layer(&mut d, "Mask", -50.0), layer(&mut d, "Inner", -50.0));
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, inner], clip: true });
+        let top = d.layers[0].id;
+        for n in [clip, crossing, hidden, outside, clipped] {
+            d.insert(Some(top), usize::MAX, n).unwrap();
+        }
+        clip_layer(&mut d, top);
+
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let names: Vec<String> = table(&out, "LAYER").iter().map(|o| get(o, 2).unwrap().to_string()).collect();
+        assert_eq!(names, ["0", "Layer 1", "Cuts", "Inner"], "clip from {left}");
+        assert_eq!(!entities(&out).is_empty(), on, "clip from {left}: {:?}", kinds(&out));
+    }
+}
+
+/// A clipping path with a 10 pt blue stroke clips a red rectangle that crosses the region, in a
+/// layer and in a group. When the path ends 3 pt left of the region, so that only its stroke reaches
+/// it, a cropped drawing holds the stroke, without the rectangle and the note about clipping masks.
+/// It holds all of them when the path reaches the region, and so does a drawing that is not cropped.
+#[test]
+fn crop_leaves_out_what_a_path_clips_when_only_its_stroke_reaches_the_region() {
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let mut d = doc_with(|d| {
+                let clip = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue.clone(), 10.0);
+                let member = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red.clone(), Paint::None, 0.0);
+                if layer {
+                    vec![clip, member]
+                } else {
+                    vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+                }
+            });
+            if layer {
+                let id = d.layers[0].id;
+                clip_layer(&mut d, id);
+            }
+            for (crop, group_blocks) in [(true, false), (true, true), (false, false)] {
+                let out = export(&d, &DxfOptions { crop, group_blocks, ..opts(&d) }).unwrap();
+                let case = format!("path to {right}, layer={layer}, crop={crop}, blocks={group_blocks}");
+                let written = reaches || !crop;
+                assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "{case}: {:?}", out.warnings);
+                // A group written as a block has its entities there.
+                if layer || !group_blocks {
+                    let colors: Vec<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+                    assert!(colors.iter().any(|c| c == "255"), "{case}: {colors:?}");
+                    assert_eq!(colors.iter().any(|c| c == "16711680"), written, "{case}: {colors:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A clip group whose clipping path is a group of two rectangles, clipping by their overlap, holds a
+/// rectangle on the region. When the two do not overlap they clip to nothing, and the rectangle is
+/// left out without the note about clipping masks, whether the drawing is cropped or not.
+#[test]
+fn what_a_path_without_an_outline_clips_is_left_out() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let d = doc_with(|d| {
+            let parts =
+                [10.0, second].map(|x| Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, Paint::None, 0.0)));
+            let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+            clip.extras_mut().clip_intersect = true;
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), overlap, "second from {second}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, overlap, "second from {second}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// An open clipping path of three points on the region clips a rectangle. With the points on one
+/// line the path encloses no area, and the rectangle is left out without the note about clipping
+/// masks, whether the drawing is cropped or not. With a bend it is written.
+#[test]
+fn what_a_straight_clipping_path_clips_is_left_out() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (middle, bent) in [(50.0, false), (80.0, true)] {
+        let d = doc_with(|d| {
+            let mut line = craft_geom::BezPath::new();
+            line.move_to((10.0, 40.0));
+            line.line_to((50.0, middle));
+            line.line_to((90.0, 60.0));
+            let clip = path(d, PathData::from_bezpath(&line), Paint::None, Paint::None, 0.0);
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), bent, "middle at {middle}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, bent, "middle at {middle}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A clipping path of two alike rectangles on the region clips a rectangle. By the even-odd rule the
+/// two cancel one another, and the rectangle is left out without the note about clipping masks,
+/// whether the drawing is cropped or not. By the nonzero rule it is written.
+#[test]
+fn what_contours_that_cancel_one_another_clip_is_left_out() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (fill_rule, written) in [(NonZero, true), (EvenOdd, false)] {
+        let d = doc_with(|d| {
+            let rectangle = shapes::rectangle(Rect::new(10.0, 40.0, 90.0, 60.0)).subpaths;
+            let mut clip = path(d, PathData::new([rectangle.clone(), rectangle].concat()), Paint::None, Paint::None, 0.0);
+            let NodeKind::Path { rule, .. } = &mut clip.kind else { panic!("a path") };
+            *rule = fill_rule;
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{fill_rule:?}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written, "{fill_rule:?}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// A green path on the region, with a fill and a stroke, clips a red rectangle. The path is written
 /// either way, and the note about clipping masks is given only when the rectangle is written too.
 #[test]
@@ -2219,9 +2417,9 @@ fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
 /// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
 /// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
 /// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
-/// brush art. As the clipping path of a clip group it is written the same way, without the art it
-/// clips, which shows inside it alone, off the region. An image with that stroke, which paints no
-/// brush art on it, is left out. An object left out gives no note about its blending mode.
+/// brush art. As the clipping path of a clip group or layer it is written the same way, without the
+/// art it clips, which shows inside it alone, off the region. An image with that stroke, which paints
+/// no brush art on it, is left out. An object left out gives no note about its blending mode.
 #[test]
 fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
     let cases = [
@@ -2230,12 +2428,14 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
         ("compound path", -7.0, true, true),
         ("symbol", -7.0, true, true),
         ("clip group", -7.0, true, true),
+        ("clip layer", -7.0, true, true),
         ("unbrushed path", -7.0, false, false),
         ("short path", -15.0, true, false),
         ("short group", -15.0, true, false),
         ("short symbol", -15.0, true, false),
         ("short instance", -15.0, true, false),
         ("short clip group", -15.0, true, false),
+        ("short clip layer", -15.0, true, false),
         ("image", -7.0, true, false),
         ("distorted image", -7.0, true, false),
     ];
@@ -2280,10 +2480,18 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
                 i
             }
             // The path clips a green rectangle that crosses the region.
-            "clip group" | "short clip group" => {
+            "clip group" | "short clip group" | "clip layer" | "short clip layer" => {
                 let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
                 let member = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
-                Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+                if what.ends_with("layer") {
+                    // The layer clips by the path, and the rectangle goes above it.
+                    let layer = d.layers[0].id;
+                    d.insert(Some(layer), 0, n).unwrap();
+                    clip_layer(&mut d, layer);
+                    member
+                } else {
+                    Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+                }
             }
             // An image with the path's fill and stroke, which paint nothing on it.
             "image" | "distorted image" => {
@@ -2323,6 +2531,26 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
 
         let editable = export(&d, &DxfOptions { crop: true, preserve: Preserve::Editability, ..opts(&d) }).unwrap();
         assert!(entities(&editable).is_empty(), "{what}: {:?}", kinds(&editable));
+    }
+}
+
+/// An open path that Document Setup leaves unfilled is written as plain lines when nothing else paints
+/// it. Left of the region it is left out, even where the brush of a stroke at 0% opacity has room to
+/// reach the region.
+#[test]
+fn crop_leaves_out_an_unpainted_open_path_whose_clear_brush_could_reach_the_region() {
+    let mut d = Document::new(200.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let open = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M-27 40 L-7 40 L-7 60").unwrap());
+    let mut n = path(&mut d, open, blue, red, 1.0);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("3 pt. Round".into()), 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    for crop in [false, true] {
+        let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+        assert_eq!(entities(&out).is_empty(), crop, "crop={crop}: {:?}", kinds(&out));
     }
 }
 
