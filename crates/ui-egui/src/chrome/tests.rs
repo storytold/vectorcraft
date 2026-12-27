@@ -3749,13 +3749,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     check(&bar, "Snap to Slices", true);
 }
 
-/// [`tool_bar`] with the Selection tool.
+/// [`tool_menu_bar`] with the Selection tool.
 fn selection_tool_bar() -> (Shown, impl Drop) {
-    tool_bar("selection")
+    tool_menu_bar("selection")
 }
 
 /// The Control bar over a new document with `tool`, in English, and the guard that puts the language back.
-fn tool_bar(tool: &str) -> (Shown, impl Drop + use<>) {
+fn tool_menu_bar(tool: &str) -> (Shown, impl Drop + use<>) {
     struct RestoreLanguage(crate::i18n::Lang);
     impl Drop for RestoreLanguage {
         fn drop(&mut self) {
@@ -3896,7 +3896,7 @@ fn the_selection_options_menu_leaves_before_the_controls_of_the_selection() {
 /// then hold, and shows it when the menu opens again. The other three stay as they were.
 #[test]
 fn the_new_type_options_menu_sets_each_preference() {
-    let (mut bar, _language) = tool_bar("type");
+    let (mut bar, _language) = tool_menu_bar("type");
     let rows = [
         ("Fill New Type Objects With Placeholder Text", "placeholderText", false),
         ("Auto Size New Area Type", "autoSizeAreaType", true),
@@ -3923,7 +3923,7 @@ fn the_new_type_options_menu_sets_each_preference() {
 /// The New Type Options menu shows a change made in Preferences or by `prefs.set`.
 #[test]
 fn the_new_type_options_menu_follows_the_preferences() {
-    let (mut bar, _language) = tool_bar("areaType");
+    let (mut bar, _language) = tool_menu_bar("areaType");
     bar.app().run("prefs.set", json!({"values": {"autoSizeAreaType": true, "typedLists": false}})).unwrap();
     bar.settle().click("New Type Options").settle();
     for (label, on) in [
@@ -3941,7 +3941,7 @@ fn the_new_type_options_menu_follows_the_preferences() {
 /// group does not have to show.
 #[test]
 fn the_new_type_options_menu_shows_only_with_a_type_tool() {
-    let (mut bar, _language) = tool_bar("type");
+    let (mut bar, _language) = tool_menu_bar("type");
     let shows = |bar: &mut Shown| bar.settle().find("New Type Options").is_some();
     assert!(shows(&mut bar));
     for (tool, shown) in
@@ -3964,7 +3964,7 @@ fn the_new_type_options_menu_shows_only_with_a_type_tool() {
 /// makes no undo step.
 #[test]
 fn the_new_type_options_menu_keeps_the_text_being_edited() {
-    let (mut bar, _language) = tool_bar("type");
+    let (mut bar, _language) = tool_menu_bar("type");
     let editing = {
         let mut app = bar.app();
         app.run("text.create", json!({"x": 20, "y": 80, "text": "Letters"})).unwrap();
@@ -3987,7 +3987,7 @@ fn the_new_type_options_menu_keeps_the_text_being_edited() {
 /// Character group.
 #[test]
 fn the_new_type_options_menu_leaves_a_narrow_bar_after_snapping() {
-    let (mut bar, _language) = tool_bar("type");
+    let (mut bar, _language) = tool_menu_bar("type");
     let seen = control_bar_widths(&mut bar, &["Snapping", "New Type Options", "Character:"]);
     assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows them all");
     assert!(seen.iter().any(|s| !s[0] && s[1]), "some width shows it without Snapping");
