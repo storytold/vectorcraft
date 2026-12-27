@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::appearance::MAX_RASTERIZE;
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -554,7 +555,7 @@ pub fn below_only_from(n: &Node, over: usize) -> bool {
 /// The index of the first appearance row with art below it, ignoring the painted type frame.
 pub fn over_art_without_frame(n: &Node) -> usize {
     let items = &n.appearance.items;
-    let painted = items.iter().position(crate::paints).map_or(items.len(), |i| i + 1);
+    let painted = items.iter().position(crate::draws).map_or(items.len(), |i| i + 1);
     if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
         painted.min(n.appearance.contents_at())
     } else {
@@ -1159,9 +1160,6 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
     let paints = !tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image));
     (paints && fits_in_symbols(n)).then(|| at.last().map(|i| i + 1)).flatten()
 }
-
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
 pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {

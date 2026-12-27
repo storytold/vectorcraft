@@ -9,6 +9,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) use vectorcraft_doc::appearance::MAX_RASTERIZE;
+
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
         dx: dx as f32,
@@ -52,10 +54,6 @@ pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
     let (w, h) = (rect.width() + 5.0 * px, rect.height() + 5.0 * px);
     px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
 }
-
-/// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
-/// draws the content again inside the one after it.
-pub(super) const MAX_RASTERIZE: usize = 16;
 
 /// The columns and rows of the image Rasterize `r` makes over `rect` (whole pixels of the image,
 /// `line` points wide at the document's raster effects resolution). `None` when the image would

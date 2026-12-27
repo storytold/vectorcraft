@@ -418,6 +418,8 @@ impl Node {
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
+    /// A stroke of no weight paints when an effect of its own creates pixels without painted input
+    /// ([`crate::AppearanceItem::paints_without_input`]).
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -570,12 +572,15 @@ impl Node {
 }
 
 /// Whether `item` is a fill (`fill`) or a stroke (not `fill`) that paints. On a plate (`plate`,
-/// [`Node::clip_paint_on`]) one that overprints without a paint does too.
+/// [`Node::clip_paint_on`]) one that overprints without a paint does too, and so does a stroke of no
+/// weight whose own effect creates pixels ([`crate::AppearanceItem::paints_without_input`]).
 fn item_paints(fill: bool, item: &crate::appearance::AppearanceItem, plate: bool) -> bool {
     use crate::appearance::AppearanceItem;
     match item {
         AppearanceItem::Fill(f) => fill && f.visible && (!f.paint.is_none() || (plate && f.overprint)),
-        AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
+        AppearanceItem::Stroke(s) => {
+            !fill && (s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0 || item.paints_without_input())
+        }
     }
 }
 

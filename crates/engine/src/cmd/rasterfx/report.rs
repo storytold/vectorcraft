@@ -12,6 +12,8 @@ use super::{ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the objects being walked are elements of a knockout group.
+    pub knocked_out: bool,
     pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
     /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
@@ -105,6 +107,7 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
+            knocked_out: false,
             // SVG has no CMYK images.
             stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
@@ -136,10 +139,12 @@ impl FlattenReport {
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
-    /// canvas does.
+    /// canvas does. The mask is no element of a knockout group around the masked object.
     pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let spot_plates = std::mem::take(&mut self.spot_plates);
+        let enclosing = std::mem::replace(&mut self.knocked_out, false);
         let made = make(self);
+        self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
     }

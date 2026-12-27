@@ -399,11 +399,15 @@ impl Exporter<'_> {
     /// The children of a knockout group ([`Self::measured_children`]).
     #[inline(never)]
     fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool) {
-        let elements: Vec<(&Node, Measured)> = Node::knockout_elements(children)
+        let (elements, off_page): (Vec<(&Node, Measured)>, Vec<_>) = Node::knockout_elements(children)
             .into_iter()
             .map(|c| (&**c, self.measure(c)))
-            .filter(|(_, m)| m.bounds.is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page)))
-            .collect();
+            .partition(|(_, m)| m.bounds.is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page)));
+        // The PDF layers off the page are written for their content. They paint nothing on the page, so
+        // they are no elements of the group and count toward none of its limits.
+        for (c, m) in off_page.iter().filter(|(c, _)| self.carries_layers(c)).collect::<Vec<_>>() {
+            self.measured_node(s, c, page, false, Some(m));
+        }
         if elements.is_empty() {
             return;
         }
@@ -1085,6 +1089,14 @@ impl Exporter<'_> {
                 && !self.draws_something(n))
     }
 
+    /// Is `n` written as a PDF layer, or is it a clip group with a member that is? A layer is written
+    /// also where the page shows none of it, so that it has its content. A clip group's clipping path
+    /// clips the layers in it where they are used.
+    fn carries_layers(&self, n: &Node) -> bool {
+        let written = |n: &Node| self.layer_index.contains_key(&address(n));
+        self.layers && (written(n) || matches!(&n.kind, NodeKind::Group { children, clip: true } if children.iter().any(|c| written(c))))
+    }
+
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
         if self.layers
@@ -1108,7 +1120,7 @@ impl Exporter<'_> {
         let own = (measured.is_none() && !(force && n.is_container())).then(|| self.measure(n));
         let measured = measured.or(own.as_ref());
         match measured.map(|m| m.bounds) {
-            Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) => return,
+            Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) && !self.carries_layers(n) => return,
             Some(None) if !n.is_container() => return,
             Some(Some(b)) if self.in_gap(s, b, page) && !self.brushed(n) => {
                 self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));

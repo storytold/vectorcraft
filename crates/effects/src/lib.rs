@@ -88,9 +88,9 @@ pub use bake::{
     bake_document_leaving_files, bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks,
     bake_isolated_document, bake_type_appearance, bake_whole_appearance, before_raster, blend_steps_left_out, blends_left_out_since, builds_faces,
     drawn_patterns, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, keeping_failed_outlines, keeping_spot_blends,
-    needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
-    try_bake_appearance, type_rows_need_frame, with_copied_anchor_limit, written_anchors,
+    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, keep_knockout_element, keeping_failed_outlines,
+    keeping_spot_blends, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects,
+    take_live_effects, try_bake_appearance, type_rows_need_frame, with_copied_anchor_limit, written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
@@ -105,7 +105,7 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws_effects,
+    SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects,
     evaluate_container, evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder,
     has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_pathfinder, keeps_members_three_d, measuring_three_d_members,
     member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,

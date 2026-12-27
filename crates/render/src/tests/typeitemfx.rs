@@ -124,6 +124,97 @@ fn a_type_row_shadow_keeps_a_frame_that_paints_only_through_rasterize() {
     assert!(worst(&drawn, &expected) <= 4, "the frame and characters draw as their separate artwork");
 }
 
+/// A black stroke of no weight with a Rasterize on `background`.
+fn weightless_stroke(background: &str) -> AppearanceItem {
+    let mut stroke = StrokeLayer::new(solid(0.0, 0.0, 0.0), 0.0);
+    stroke.effects.push(fx("rasterize", json!({"background": background, "clippingMask": false})));
+    AppearanceItem::Stroke(stroke)
+}
+
+/// `art` in `d` drawn on black.
+fn draw_on_black(mut d: Document, art: Node) -> Rendered {
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let opts = RenderOptions { background: Some([0, 0, 0, 255]), ..Default::default() };
+    Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+}
+
+/// How many pixels are white.
+fn white(img: &Rendered) -> usize {
+    img.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().all(|v| *v > 240)).count()
+}
+
+/// A stroke of no weight on type draws the white background of its Rasterize effect as one on a path
+/// of the type's outline does. A Rasterize without a background draws nothing there.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_draws_on_type_as_on_a_path() {
+    let _fonts = fonts_steady();
+    for (kind_name, kind) in kinds() {
+        for below in [false, true] {
+            let what = format!("{kind_name}, below the characters {below}");
+            let (drawn, expected) = with_fonts_unchanged(|| {
+                let mut d = Document::new(200.0, 200.0);
+                let n = type_with(&mut d, kind.clone(), Some(weightless_stroke("white")), below);
+                let paths = as_paths(&mut d, &n, below);
+                (draw_on_black(d.clone(), n), draw_on_black(d, paths))
+            });
+            assert!(white(&expected) > 200, "{what}: the image on the path is white: {} pixels", white(&expected));
+            let off = worst(&drawn, &expected);
+            assert!(off <= 4, "{what}: a channel is {off} off the same effect on a path");
+        }
+        let (clear, without) = with_fonts_unchanged(|| {
+            let made = |item: Option<AppearanceItem>| {
+                let mut d = Document::new(200.0, 200.0);
+                let n = type_with(&mut d, kind.clone(), item, false);
+                draw_on_black(d, n)
+            };
+            (made(Some(weightless_stroke("transparent"))), made(None))
+        });
+        assert_eq!((worst(&clear, &without), white(&clear)), (0, 0), "{kind_name}: an image without a background is clear");
+    }
+}
+
+/// Clipping type keeps the white background that a Rasterize paints on a stroke of no weight: behind
+/// the characters' clip for a stroke of its frame, and over it for one of its own.
+#[test]
+fn clipping_type_draws_a_white_rasterize_on_a_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    for on_frame in [true, false] {
+        let made = |background: &str, separate: bool| {
+            let mut d = Document::new(200.0, 200.0);
+            let own = (!on_frame).then(|| weightless_stroke(background));
+            let mut n = type_with(&mut d, kinds()[1].1.clone(), own, false);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+            t.type_path_paint = on_frame.then(|| Box::new(Appearance { items: vec![weightless_stroke(background)], ..Default::default() }));
+            let row = match (separate, on_frame) {
+                (false, _) => None,
+                (true, true) => n.type_path_shape().map(Arc::new),
+                (true, false) => as_paths(&mut d, &n, false).children().and_then(|c| c.last().cloned()),
+            };
+            if separate {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+                t.type_path_paint = None;
+                n.appearance = Appearance::default().into();
+            }
+            n.set_clipping_path(true);
+            let blue = Appearance::basic(solid(0.0, 0.0, 1.0), Paint::None, 0.0);
+            let inside = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), blue);
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { clip: true, children: vec![Arc::new(n), Arc::new(inside)] });
+            let art = match row {
+                None => clip,
+                Some(row) if on_frame => Node::group(d.alloc_id(), vec![row, Arc::new(clip)]),
+                Some(row) => Node::group(d.alloc_id(), vec![Arc::new(clip), row]),
+            };
+            draw_on_black(d, art)
+        };
+        let (drawn, expected, clear) = with_fonts_unchanged(|| (made("white", false), made("white", true), made("transparent", false)));
+        assert!(white(&expected) > 200, "frame {on_frame}: the image is white: {} pixels", white(&expected));
+        let off = worst(&drawn, &expected);
+        assert!(off <= 4, "frame {on_frame}: a channel is {off} off the clip and the image as separate art");
+        assert!(blue(&clear) > 50, "frame {on_frame}: the characters show the art inside them");
+        assert_eq!(white(&clear), 0, "frame {on_frame}: an image without a background is clear");
+    }
+}
+
 #[test]
 fn effects_on_types_own_fill_and_stroke_draw_as_on_a_path() {
     let _fonts = fonts_steady();

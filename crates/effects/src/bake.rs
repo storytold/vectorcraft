@@ -2270,7 +2270,8 @@ pub fn type_rows_need_frame(n: &Node) -> bool {
         && crate::has_painted_type_frame(n)
         && !crate::below_only_from(n, crate::over_art_without_frame(n))
         && n.appearance.items.iter().any(|i| {
-            paints(i) && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
+            crate::draws(i)
+                && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
         })
 }
 
@@ -2935,6 +2936,19 @@ fn identified(mut part: Node, name: Option<String>) -> Node {
     group
 }
 
+/// When `knocked_out` is true, preserve how a neutral clip group `n` draws after separation
+/// ([`crate::expand_clipping`]): the outer group `apart` keeps the clipping path's strokes and
+/// clipped art together as one element, and its inner clip group knocks out its members.
+pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
+    if n.knockout != Knockout::Neutral || apart.clips() || !knocked_out {
+        return;
+    }
+    apart.knockout = Knockout::Off;
+    if let Some(inner) = apart.children_mut().into_iter().flatten().find(|c| c.id == n.id && c.clips()) {
+        Arc::make_mut(inner).knockout = Knockout::On;
+    }
+}
+
 /// Do the groups and layers around `n` in `d`, or the page, make it an element of a knockout group?
 /// `false` for an object that is not in the layers of `d`.
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
@@ -3519,11 +3533,10 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// copy stroked by that stroke alone (its weight, caps, joins, dashes, arrowheads, alignment and
 /// width profile stay stroke attributes, which Object → Expand or Outline Stroke outline later,
 /// #3089), or for a brushed stroke the brush art `stroke_art` makes of it; each with its fill's or
-/// stroke's opacity and blend mode as its own (they stay on a fill or stroke that casts shadows or
-/// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
-/// transparency, opacity mask and remaining (raster) effects. A single piece
-/// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// stroke's opacity and blend mode placed by [`hoist_transparency`], in paint order, as the members
+/// of a group that keeps `n`'s id, name, transparency, opacity mask and remaining raster effects.
+/// A single piece without transparency or effects of its own takes `n`'s place itself. Hidden fills,
+/// strokes and effects are dropped, and so are Pathfinder effects, which do nothing on a path.
 /// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::vector_bevel_art(d, n) {
@@ -3559,8 +3572,9 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 }
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
-/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object. They stay on one
+/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it, so
+/// its shadows and outer glows can show through its paint. A white Rasterize or an SVG filter also
+/// keeps them on the row, where they apply to the paint supplied to the effect. They stay on one
 /// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
@@ -3568,7 +3582,12 @@ fn hoist_transparency(mut p: Node) -> Node {
         && !item.darkened()
     {
         let fx = crate::raster_effects(item.effects());
-        if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
+        let paints_without_input = fx.iter().any(|f| match f {
+            crate::RasterFx::Rasterize(r) => r.white,
+            crate::RasterFx::Pixel(crate::PixelFx::Svg(_)) => true,
+            _ => false,
+        });
+        if paints_without_input || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below)) {
             return p;
         }
         let (opacity, blend) = match item {
