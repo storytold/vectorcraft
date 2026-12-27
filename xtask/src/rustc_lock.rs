@@ -1,5 +1,5 @@
-//! The rustc wrapper of `cargo xtask ci archive`'s build: a compile starts only while the memory it
-//! needs fits the hosted runner beside the compiles already running.
+//! The rustc wrapper of the builds of `cargo xtask ci archive` and `ci group`: a compile starts only
+//! while the memory it needs fits the hosted runner beside the compiles already running.
 //!
 //! `ci archive` builds every shard's tests with one cargo command, which shares one feature
 //! resolution and one compile of each dependency. Cargo runs as many compiles at the same time as
@@ -79,10 +79,10 @@ const LARGE: &[(&str, Unit, usize)] = &[
     ("vectorcraft_ui_egui", Unit::Tests, LIMIT),
 ];
 
-/// Sets `cmd`, a cargo command of `ci archive`, to run its compiles through [`wrap`] with the lock
+/// Sets `cmd`, a cargo command of `ci archive` or `ci group`, to run its compiles through [`wrap`] with the lock
 /// files in the folder `lock`; a `RUSTC_WRAPPER` already in the environment runs inside it.
 pub fn locked(cmd: &mut Command, lock: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("ci archive: the path of xtask, for RUSTC_WRAPPER: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("rustc lock: the path of xtask, for RUSTC_WRAPPER: {e}"))?;
     if let Some(inner) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
         cmd.env(INNER_ENV, inner);
     }
@@ -90,10 +90,10 @@ pub fn locked(cmd: &mut Command, lock: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The folder for the lock files of this `ci archive`, in the temporary directory. Dropping it
+/// The folder for the lock files of this command, in the temporary directory. Dropping it
 /// deletes the folder.
 pub fn lock_folder() -> Result<tempfile::TempDir, String> {
-    tempfile::Builder::new().prefix("xtask-rustc-").tempdir().map_err(|e| format!("ci archive: a folder for the rustc locks: {e}"))
+    tempfile::Builder::new().prefix("xtask-rustc-").tempdir().map_err(|e| format!("rustc lock: a folder for the lock files: {e}"))
 }
 
 /// The memory in GiB the rustc invocation `args` (without the rustc path) reserves, or `None` for
