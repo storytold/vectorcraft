@@ -12,9 +12,9 @@
 
 use super::PixelSpace;
 use super::brushstrokes::{LEFT, RIGHT};
-use super::sketch::{finest, straight_alpha_threshold, stroke};
+use super::pixelate::Place;
+use super::sketch::{finest, stroke};
 use super::sketch_relief::{Field, paint, start};
-use super::texture::{premultiply, straight};
 
 /// The length (points) of the strokes that smear Charcoal's ink, and of those that shape its
 /// contours.
@@ -130,14 +130,17 @@ pub(super) fn photocopy(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
 /// The σ (points) of the surroundings that Stamp compares a pixel with.
 const STAMP_SURROUNDINGS: f64 = 3.45;
 
+/// The σ (points) that Stamp softens the tones by before it compares them.
+const STAMP_NEAR: f64 = 0.25;
+
 /// The σ (points) that Stamp softens its ink by for Smoothness `smoothness` (1..50).
 fn stamp_softness(smoothness: f64) -> f64 {
     0.35 + 0.52 * smoothness.clamp(1.0, 50.0)
 }
 
-/// How far (points) Stamp carries the tones that decide a pixel.
-pub(super) fn stamp_carry(smoothness: f64) -> f64 {
-    3.0 * (STAMP_SURROUNDINGS + stamp_softness(smoothness))
+/// How far (points) Stamp reaches: a pixel's surroundings, and what its ink is softened by.
+pub(super) fn stamp_reach(smoothness: f64) -> f64 {
+    3.0 * (STAMP_SURROUNDINGS + stamp_softness(smoothness)) + 1.0
 }
 
 /// Stamp: the object as solid black and white, like a rubber stamp. The darkest areas print whole;
@@ -148,25 +151,33 @@ pub(super) fn stamp(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, 
     if !(balance.is_finite() && smoothness.is_finite()) {
         return;
     }
-    // Read straight colors where coverage is at least a quarter of the maximum, with a minimum
-    // alpha of 1. The painted result keeps the original coverage.
-    let least = straight_alpha_threshold(px);
-    let opaque: Vec<_> = px.iter().map(|&p| if p[3] >= least { premultiply(straight(p), 1.0) } else { p }).collect();
-    let Some((place, _, tones)) = start(&opaque, w, h, space) else { return };
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(px.len()) {
+        return;
+    }
+    let Some(place) = Place::new(space, w, h) else { return };
+    let cover = Field { v: px.iter().map(|p| f32::from(p[3]) / 255.0).collect(), w, h };
+    // Softens `f`, whose values are multiplied by the coverage. What is not covered doesn't count.
+    let soften = |f: Field, sigma: f64| {
+        let mut f = f.blur(sigma / place.px);
+        for (v, a) in f.v.iter_mut().zip(cover.clone().blur(sigma / place.px).v) {
+            *v = if a > 1e-4 { (*v / a).clamp(0.0, 1.0) } else { 1.0 };
+        }
+        f
+    };
     let balance = balance.clamp(0.0, 50.0);
-    let tones = tones.blur(0.25 / place.px);
-    let around = tones.clone().blur(STAMP_SURROUNDINGS / place.px);
+    let tones = Field { v: px.iter().map(|p| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 765.0).collect(), w, h };
+    let around = soften(tones.clone(), STAMP_SURROUNDINGS);
     // The tone below which an area prints whole.
     let solid = 0.2 + 0.0047 * balance;
-    let mut paper = tones;
-    for (v, around) in paper.v.iter_mut().zip(around.v) {
+    let mut paper = soften(tones, STAMP_NEAR);
+    for ((v, around), a) in paper.v.iter_mut().zip(around.v).zip(&cover.v) {
         let tone = f64::from(*v);
         let darker = (f64::from(around) - tone).max(0.0);
         let ink = 1.6 * balance * darker * (1.0 - tone).max(0.0) + 60.0 * (solid - tone).max(0.0);
-        *v = (1.0 - ink).max(0.0) as f32;
+        *v = a * (1.0 - ink).max(0.0) as f32;
     }
     let soft = stamp_softness(smoothness);
-    let paper = paper.blur(soft / place.px);
+    let paper = soften(paper, soft);
     /// The share of paper at which ink and paper meet.
     const MEET: f64 = 0.655;
     // An edge about a pixel wide, whatever the softening.

@@ -121,15 +121,10 @@ impl HalftonePattern {
 /// black and white. A flatter object keeps its tones.
 const LEAST_SPREAD: f64 = 0.1;
 
-/// The minimum alpha used to read an object's straight colors.
-pub(super) fn straight_alpha_threshold(px: &[[u8; 4]]) -> u8 {
-    (px.iter().map(|p| p[3]).max().unwrap_or(0) / 4).max(1)
-}
-
 /// The spread of an object's own tones, whatever its coverage. Pixels that it covers far less than
-/// others are skipped because their straight colors are less precise.
+/// others don't count: their colors are rounded.
 fn spread(px: &[[u8; 4]]) -> f64 {
-    let least = straight_alpha_threshold(px);
+    let least = (px.iter().map(|p| p[3]).max().unwrap_or(0) / 4).max(1);
     let own = px.iter().filter(|p| p[3] >= least).map(|p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / (3.0 * f64::from(p[3])));
     let (low, high) = own.fold((1.0, 0.0), |(lo, hi): (f64, f64), v| (lo.min(v), hi.max(v)));
     high - low
@@ -140,24 +135,22 @@ pub(super) fn halftone_soft(size: f64) -> f64 {
     0.93 + 0.3 * size
 }
 
-/// The share of an object's bounds that Halftone Pattern lets run to full black, and to full white.
+/// The share of each sample set that Halftone Pattern lets run to full black or full white.
+/// Black uses covered pixels. White uses the object's bounds, or covered pixels if the ends are too close.
 const HALFTONE_ENDS: f64 = 0.034;
 
-/// The tones that [`HALFTONE_ENDS`] of `tones` lie below and above.
-fn halftone_ends(mut tones: Vec<f32>) -> Option<(f64, f64)> {
+/// The tone at `share` of the way from the lowest to the highest value in `tones`.
+fn tone_at_share(tones: &mut [f32], share: f64) -> Option<f64> {
     let last = tones.len().checked_sub(1)?;
-    let k = (HALFTONE_ENDS * last as f64).round() as usize;
-    let (_, low, _) = tones.select_nth_unstable_by(k, f32::total_cmp);
-    let low = f64::from(*low);
-    let (_, high, _) = tones.select_nth_unstable_by(last - k, f32::total_cmp);
-    Some((low, f64::from(*high)))
+    let k = (share * last as f64).round() as usize;
+    Some(f64::from(*tones.select_nth_unstable_by(k, f32::total_cmp).1))
 }
 
-/// Halftone Pattern: the object in grays under a soft `kind` screen anchored at its center. The
-/// darkest tones within the object's bounds go to black and the lightest to white, where what the
-/// object leaves open counts as white. The screen's marks repeat every 4 × `size` (1..12) + 2
-/// points and the tones are softened to suit. `contrast` (0..50) hardens tones and screen, to pure
-/// black and white at 50.
+/// Halftone Pattern: the object in grays under a soft `kind` screen anchored at its center. Covered
+/// pixels set the black point. All pixels within the object's bounds, including openings, set the
+/// white point. If the points are too close, both come from covered pixels. The screen's marks
+/// repeat every 4 × `size` (1..12) + 2 points and the tones are softened to suit. `contrast` (0..50)
+/// hardens tones and screen, to pure black and white at 50.
 pub(super) fn halftone_pattern(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, contrast: f64, kind: HalftonePattern) {
     if !(size.is_finite() && size > 0.0 && contrast.is_finite()) {
         return;
@@ -187,15 +180,18 @@ pub(super) fn halftone_pattern(px: &mut [[u8; 4]], w: usize, h: usize, space: &P
         let tone = f64::from(*v);
         *v = (tone + strength(tone) * screen) as f32;
     }
-    // The ends of the tones that `counts` holds for, unless they lie too close to stretch.
-    let ends = |counts: &dyn Fn(usize) -> bool| {
-        let v = tones.v.iter().enumerate().filter(|(i, _)| counts(*i)).map(|(_, v)| *v).collect();
-        halftone_ends(v).filter(|(low, high)| high - low >= LEAST_SPREAD)
+    let ends = || {
+        let mut covered: Vec<_> = tones.v.iter().zip(px.iter()).filter(|(_, p)| p[3] > 0).map(|(v, _)| *v).collect();
+        let mut inside: Vec<_> = tones.v.iter().enumerate().filter(|(i, _)| bounds.holds(place.at(i % w, i / w))).map(|(_, v)| *v).collect();
+        let low = tone_at_share(&mut covered, HALFTONE_ENDS)?;
+        let high_share = 1.0 - HALFTONE_ENDS;
+        let high = match tone_at_share(&mut inside, high_share) {
+            Some(high) if high - low >= LEAST_SPREAD => high,
+            _ => tone_at_share(&mut covered, high_share)?,
+        };
+        (high - low >= LEAST_SPREAD).then_some((low, high))
     };
-    let inside = |i: usize| bounds.holds(place.at(i % w, i / w));
-    // An object a few pixels across has most of its tones in the pixels along its sides.
-    let covered = |i: usize| px.get(i).is_some_and(|p| p[3] > 0);
-    let found = if even { None } else { ends(&inside).or_else(|| ends(&covered)) };
+    let found = if even { None } else { ends() };
     let (low, high) = found.unwrap_or((0.0, 1.0));
     let gain = (0.95 * (50.0 / (50.0 - contrast).max(1e-6)).powf(1.4)).max(1.0);
     place.each(px, |x, y, p| {

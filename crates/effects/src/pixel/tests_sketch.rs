@@ -170,11 +170,30 @@ fn sketch_filters_reach_beyond_nothing_they_do_not_paint() {
         assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 50.0, 50.0)), 0.0, "{id} keeps the object's coverage");
     }
     // These look for the object's edges in all of it.
-    for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
+    for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy"] {
         assert_eq!(fx(id, json!({})).reach(1.0), None, "{id}");
     }
-    let carries = |smoothness: i32| fx("sketch.stamp", json!({"smoothness": smoothness})).carries(Rect::new(0.0, 0.0, 50.0, 50.0));
-    assert!(carries(50) > carries(1) && carries(1) > 10.0, "{} {}", carries(1), carries(50));
+}
+
+/// Stamp draws a part of an object from the pixels within its reach as it draws the whole.
+#[test]
+fn stamp_draws_a_part_as_it_draws_the_whole() {
+    let (w, h, from) = (160, 48, 60);
+    let art = |x: usize, y: usize| {
+        let v = ((x * 7 + y * 3) % 160) as u8;
+        // A slanted side, so that a part has other bounds than the whole.
+        if x + y < 190 { [v, v, v, 255] } else { [0; 4] }
+    };
+    let stamp = fx("sketch.stamp", json!({"smoothness": 1}));
+    let reach = stamp.reach(1.0).expect("Stamp has a reach").ceil() as usize;
+    let whole = run("sketch.stamp", json!({"smoothness": 1}), &image(w, h, art), w, h);
+    let mut part = image(w - from, h, |x, y| art(x + from, y));
+    stamp.apply(&mut part, w - from, h, &PixelSpace { to_doc: Affine::translate((from as f64, 0.0)), ..space(w, h) });
+    for (x, y) in (from + reach..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+        assert!(at(&whole, w, x, y).abs_diff(at(&part, w - from, x - from, y)) <= 1, "({x}, {y})");
+    }
+    let farther = fx("sketch.stamp", json!({"smoothness": 50})).reach(1.0);
+    assert!(farther.is_some_and(|r| r > reach as f64), "{farther:?}");
 }
 
 #[test]
@@ -189,9 +208,12 @@ fn stamp_outlines_lighter_areas_and_fills_the_darkest() {
     assert_eq!(square(20), [0, 0, 255], "a nearly black one prints whole");
     let faint = image(w, h, |_, _| [0, 0, 0, 128]);
     assert_eq!(run("sketch.stamp", json!({}), &faint, w, h), faint, "half covering black stays black");
-    let mixed = image(w, h, |x, _| if x < w / 2 { [0, 0, 0, 128] } else { [255; 4] });
-    let out = run("sketch.stamp", json!({}), &mixed, w, h);
-    assert_eq!(out.as_chunks::<4>().0[(h / 2) * w + w / 4], [0, 0, 0, 128]);
+    for alpha in [128, 40] {
+        let black = [0, 0, 0, alpha];
+        let mixed = image(w, h, |x, _| if x < w / 2 { black } else { [255; 4] });
+        let out = run("sketch.stamp", json!({}), &mixed, w, h);
+        assert_eq!(out.as_chunks::<4>().0[(h / 2) * w + w / 4], black);
+    }
 }
 
 #[test]

@@ -755,7 +755,6 @@ impl PixelFx {
             PixelFx::Reticulation { .. } => sketch::reticulation_carry(),
             PixelFx::Charcoal { thickness, detail, .. } => sketch_ink::charcoal_carry(thickness, detail),
             PixelFx::Photocopy { detail, .. } => 3.0 * sketch_ink::copy_surroundings(detail),
-            PixelFx::Stamp { smoothness, .. } => sketch_ink::stamp_carry(smoothness),
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
@@ -769,6 +768,7 @@ impl PixelFx {
             | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
             | PixelFx::SprayedStrokes { .. }
+            | PixelFx::Stamp { .. }
             | PixelFx::Underpainting { .. }
             | PixelFx::DiffuseGlow { .. }
             | PixelFx::Glass { .. }
@@ -808,6 +808,7 @@ impl PixelFx {
             PixelFx::OceanRipple { size, magnitude } => Some(std::f64::consts::SQRT_2 * distort::ripple_shift(size, magnitude)),
             PixelFx::GlowingEdges { width, smoothness, .. } => Some(edges::glow_reach(width, smoothness)),
             PixelFx::UnsharpMask { radius, .. } => Some(3.0 * radius),
+            PixelFx::Stamp { smoothness, .. } => Some(sketch_ink::stamp_reach(smoothness)),
             // The cells around the pixel's, and the cells around theirs.
             // (Without a usable grid there are no dots: see `pixelate::color_halftone`.)
             PixelFx::ColorHalftone { max_radius, .. } => {
@@ -819,7 +820,7 @@ impl PixelFx {
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             // Cutout's palette and the tones Fresco and Watercolor spread come from the whole object.
-            // The Sketch filters measure where the object ends, and Plastic Wrap how far
+            // The Sketch filters but Stamp measure where the object ends, and Plastic Wrap how far
             // from every edge a pixel lies.
             PixelFx::Cutout { .. }
             | PixelFx::PlasticWrap { .. }
@@ -836,7 +837,6 @@ impl PixelFx {
             | PixelFx::Photocopy { .. }
             | PixelFx::Plaster { .. }
             | PixelFx::Reticulation { .. }
-            | PixelFx::Stamp { .. }
             | PixelFx::TornEdges { .. }
             | PixelFx::WaterPaper { .. } => None,
             // The softened tones around the pixel.

@@ -176,6 +176,24 @@ fn halftone_counts_the_openings_in_an_object_as_white() {
     assert!(whole > 210.0 && disk < 115.0, "{whole} {disk}");
 }
 
+#[test]
+fn halftone_uses_covered_pixels_for_the_black_point() {
+    let (w, h) = (96, 96);
+    let src = image(w, h, |x, y| {
+        if x < 10 && y < 10 {
+            gray(40)
+        } else if x >= w - 10 && y >= h - 10 {
+            gray(140)
+        } else {
+            [0; 4]
+        }
+    });
+    let out = run("sketch.halftonePattern", json!({}), &src, w, h);
+    let dark = mean(&out, w, 0..10, 0..10);
+    let light = mean(&out, w, w - 10..w, h - 10..h);
+    assert!(dark < 30.0 && light >= dark + 60.0, "{dark} {light}");
+}
+
 /// The tones of an object a few pixels wide stretch too, those along its sides included.
 #[test]
 fn halftone_stretches_a_strip_three_pixels_wide() {
