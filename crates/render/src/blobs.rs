@@ -70,12 +70,23 @@ pub(crate) fn blob_pixmap_with(
             // shown from them are admitted together, as other images are, before either is made:
             // without room, or with a side too long for a pixmap, the image is read as other images
             // are (which reduces it).
-            let room = || blob.header_size().is_some_and(|(w, h)| inks_fit(w, h));
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
             // Without the memory for the inks it isn't drawn: its RGB would show other colors.
-            let shown = match lut.filter(|_| room()) {
-                Some(lut) => ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?,
-                None => None,
+            let shown = if let Some(lut) = lut
+                && let Some((w, h)) = blob.header_size()
+                && inks_fit(w, h)
+            {
+                // Reading the inks of a deeper TIFF can hold more than the two buffers.
+                if let Some(held) = blob.inks_memory()
+                    && held > u64::from(w) * u64::from(h) * 8
+                    && !paint::fits_beside_pinned(held)
+                {
+                    paint::refuse_inks(&key.content);
+                    return None;
+                }
+                ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
+            } else {
+                None
             };
             let pm = match shown {
                 Some(pm) => pm,

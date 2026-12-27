@@ -319,8 +319,9 @@ pub(crate) fn within_allowance(w: u32, h: u32, buffers: u64) -> bool {
 }
 
 /// Whether `bytes` of decoded pixels fit beside the images paints hold, which can't be evicted from
-/// the cache: a new image is decoded only while those and it fit [`painted_room`]. When they don't, the rasters being drawn note the room there was ([`crate::images::RasterRoom`]).
-fn fits_beside_pinned(bytes: u64) -> bool {
+/// the cache: a new image is decoded only while those and it fit [`painted_room`]. When they don't,
+/// the rasters being drawn note the room there was ([`crate::images::RasterRoom`]).
+pub(crate) fn fits_beside_pinned(bytes: u64) -> bool {
     let store = crate::images::store();
     let pinned = store.pinned_bytes() as u64;
     let fits = fits_beside(bytes, pinned);
@@ -1124,6 +1125,21 @@ mod tests {
         assert_eq!(fits(8 << 30, 40_000, 15_000), [true, true]);
         assert_eq!(fits(4 << 30, 40_000, 15_000), [false, false], "both buffers count");
         assert_eq!(fits(8 << 30, 65_536, 1), [false, false], "a side too long for a pixmap");
+    }
+
+    /// A single strip needs 12 bytes per pixel at 16 bits and 8 bytes per pixel at 8 bits.
+    #[test]
+    fn a_deep_cmyk_image_needs_room_for_its_samples_and_its_inks() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+        let blob = |image: Image| ImageBlob::new("image/tiff", encode(&image, Format::Tiff, &EncodeOptions::default()).unwrap());
+        let deep = blob(Image::from_u16(100, 1, ChannelLayout::Cmyk, &[11_263, 53_721, 29_119, 60_407].repeat(100)).unwrap());
+        let eight = blob(Image::from_raw(100, 1, ChannelLayout::Cmyk, SampleType::U8, [43, 197, 109, 223].repeat(100)).unwrap());
+        let draw = |blob: &ImageBlob, room| with_decode_room(room, || crate::blobs::blob_pixmap(blob, false));
+        let (key, _, _) = crate::blobs::blob_key(&deep);
+        assert!(draw(&deep, 100 * 12 - 1).is_none());
+        assert!(crate::blobs::lookup(&key, false).is_none());
+        assert!(draw(&deep, 100 * 12).is_some());
+        assert!(draw(&eight, 100 * 8).is_some());
     }
 
     /// An image is refused during the draw of a raster, and there is room again before the draw is
