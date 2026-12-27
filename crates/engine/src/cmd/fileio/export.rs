@@ -1017,11 +1017,11 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. Objects on template layers are not selected artwork. For `format`
-/// `txt`, the output holds the selected objects on one layer and omits enclosing clipping paths, and
-/// selected type that its clips hide is exported too, measured without them. HP-GL and the formats that
-/// apply no clips have crops of their own ([`CropKind`]). `cmd` names the command in the error when the
-/// selection contains no exportable artwork, as when the clips around the objects hide them all.
+/// artboard sized to its crop, only the resources the objects use, and the slices that meet the crop.
+/// Objects on template layers are left out. For `txt`, the selected objects share one layer and
+/// enclosing clipping paths are left out. Type hidden by its clips is measured and exported without
+/// them. HP-GL and formats that apply no clips use their own crops ([`CropKind`]). The error for
+/// a selection with no exportable artwork names `cmd`.
 pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;

@@ -3601,13 +3601,16 @@ OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
 
-A file of some objects has only the document resources that those objects use, directly or through another resource:
-symbols, patterns, swatches, graphic, character and paragraph styles, brushes, graph designs, composite fonts,
-Kinsoku Shori and Mojikumi sets and SVG filters. The Default Graphic Style and the Normal text styles always stay
-with the resources they use. Saved selections, collected assets, slices, variables and data sets are kept as far as
-they are about the exported objects. Saved views, print and export settings, the document's
-material and Repeater style lists and the data that plug-ins stored in the document are left out. This holds for
-`document.exportSelection`, `selectedOnly`, `assets.export` and `document.exportForScreens` with `selection`,
+A file of some objects keeps only the symbols, patterns, swatches, graphic, character and paragraph styles,
+brushes, graph designs, composite fonts, Kinsoku Shori and Mojikumi sets and SVG filters that the objects use,
+directly or through another resource. The Default Graphic Style and the Normal text styles always stay with
+the resources they use. None and Registration stay. Every spot swatch stays when a linked image shows its
+preview. Swatches and patterns named in a plug-in effect's settings count as used. A stored brush entry that does
+not read as a brush is left out. Saved selections, collected assets, variables and data sets keep what is about
+the exported objects. A cropped export keeps the slices that meet the crop. Saved views, print and export
+settings, the document's material and Repeater style lists and the data that plug-ins stored in the document
+are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets.export` and
+`document.exportForScreens` with `selection`,
 `layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
 editing. With `selectedOnly`, the file keeps the document's artboards and all its slices.
 

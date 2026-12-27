@@ -86,6 +86,8 @@ impl Res {
 /// A reference from art to a resource.
 enum Ref<'a> {
     Name(Res, &'a str),
+    /// Text in a plug-in effect setting.
+    Setting(&'a str),
     ImagePlates(&'a str, &'a vectorcraft_doc::LinkInfo),
     /// A colour linked to a swatch, at a tint.
     Swatch(&'a str, f32),
@@ -137,10 +139,7 @@ fn appearance_refs(a: &Appearance, f: Visit) {
     let mut settings: Vec<_> = effects.filter(|e| e.id.starts_with(vectorcraft_plugins::PREFIX)).map(|e| &e.params).collect();
     while let Some(value) = settings.pop() {
         match value {
-            Value::String(text) => {
-                f(Ref::Name(Res::Swatch, text));
-                f(Ref::Name(Res::Pattern, text));
-            }
+            Value::String(text) => f(Ref::Setting(text)),
             Value::Array(items) => settings.extend(items),
             Value::Object(fields) => settings.extend(fields.values()),
             _ => {}
@@ -387,17 +386,17 @@ fn named<'l, T>(index: &OnceCell<NameIndex>, list: &'l [T], name_of: impl Fn(&T)
     at.iter().filter_map(move |&i| list.get(i))
 }
 
-/// The brushes references lead to: a document's library, read the first time a brush is used
-/// (`vectorcraft_brush::library` parses it), or the clipboard's own.
+/// The brushes references lead to: a document's library, read the first time a brush is used,
+/// or the clipboard's own.
 enum Brushes<'a> {
-    Lazy(&'a Document, &'a OnceCell<Vec<Brush>>),
+    Lazy(&'a Document, &'a OnceCell<Vec<Brush>>, fn(&Document) -> Vec<Brush>),
     Ready(&'a [Brush]),
 }
 
 impl<'a> Brushes<'a> {
     fn get(&self) -> &'a [Brush] {
         match *self {
-            Brushes::Lazy(d, cell) => cell.get_or_init(|| vectorcraft_brush::library(d)),
+            Brushes::Lazy(d, cell, read) => cell.get_or_init(|| read(d)),
             Brushes::Ready(list) => list,
         }
     }
@@ -414,7 +413,7 @@ impl<'a> Defs<'a> {
             styles: &d.graphic_styles,
             char_styles: &d.char_styles,
             para_styles: &d.para_styles,
-            brushes: Brushes::Lazy(d, brushes),
+            brushes: Brushes::Lazy(d, brushes, vectorcraft_brush::library),
             graph_designs: &d.graph_designs,
             placed: None,
             index: DefIndex::default(),
@@ -436,6 +435,7 @@ enum Source<'a> {
 #[derive(Default)]
 pub(super) struct Used {
     names: BTreeMap<Res, BTreeSet<String>>,
+    follow_settings: bool,
     image_plates: BTreeSet<String>,
     mapped_images: BTreeMap<String, BTreeSet<PlateMapping>>,
     /// The tints (below 100 %) of each swatch used, as [`tint_key`] gives them.
@@ -574,8 +574,19 @@ impl Used {
                 }
                 return;
             }
+            Ref::Setting(name) => {
+                if self.follow_settings {
+                    self.note_name(defs, Res::Swatch, name, todo);
+                    self.note_name(defs, Res::Pattern, name, todo);
+                }
+                return;
+            }
             Ref::Name(res, name) => (res, name),
         };
+        self.note_name(defs, res, name, todo);
+    }
+
+    fn note_name<'a>(&mut self, defs: &Defs<'a>, res: Res, name: &str, todo: &mut Vec<Source<'a>>) {
         let set = self.names.entry(res).or_default();
         if set.contains(name) {
             return;
@@ -586,7 +597,7 @@ impl Used {
             Res::Image => {
                 if let Some(blob) = defs.images.get(name) {
                     for (ink, _) in blob.spot_plates() {
-                        self.note(defs, Ref::Name(Res::Swatch, &ink), todo);
+                        self.note_name(defs, Res::Swatch, &ink, todo);
                     }
                 }
             }
@@ -1468,7 +1479,8 @@ impl<'c> Def<'c> {
         let mut g = |r: Ref<'_>| match r {
             Ref::Name(res, n) => f(res, n),
             Ref::PlacedBrush(_, n) => f(Res::Brush, n),
-            _ => {}
+            Ref::Setting(_) | Ref::ImagePlates(..) | Ref::Swatch(..) | Ref::Style(_) | Ref::Family(_) | Ref::DimensionFamily(_) | Ref::Placed(..) => {
+            }
         };
         match self {
             Def::Style(_, s) => {

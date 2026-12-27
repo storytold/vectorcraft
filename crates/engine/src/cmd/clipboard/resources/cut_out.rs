@@ -9,32 +9,35 @@ use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    DEFAULT_GRAPHIC_STYLE, Document, KinsokuSet, Node, NodeKind, ParaStyle, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED,
+    DEFAULT_GRAPHIC_STYLE, Document, KinsokuSet, Node, NodeId, NodeKind, ParaStyle, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED,
     SYMBOL_REGISTRATION, SYMBOL_SIZES, SYMBOL_VARIANTS, VariantBases, name_template_sources, name_template_sources_in,
 };
 use vectorcraft_tools::distort::perspective;
 
 use super::super::super::textstyles::{NORMAL_CHAR, NORMAL_PARA};
-use super::{Defs, Ref, Res, Source, Used, appearance_filter_names, node_filter_names};
+use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node_filter_names};
 
-/// `d` with only the resources that the objects on its layers use, found as Copy finds them
-/// ([`Used`]): the symbols, patterns, swatches, styles, brushes, graph designs, composite fonts,
-/// paragraph sets and SVG filters. The saved selections, collected assets, variables and data sets
+/// `d` with only the resources that the objects on its layers use, including paragraph sets and
+/// SVG filters. The saved selections, collected assets, variables and data sets
 /// keep what is about those objects. The saved views, the materials and Repeater styles in the
 /// document's lists (objects hold copies of theirs), the print and export settings, and the data of
 /// plug-ins and other apps are left out. The Default Graphic Style and the Normal text styles stay
 /// with the resources they use. The settings that decide how the objects are drawn stay too.
 /// A save leaves out the images that nothing in the document shows.
 pub(in crate::cmd) fn with_used_resources(mut d: Document) -> Document {
-    drop_other_records(&mut d);
+    let held = drop_other_records(&mut d);
     let library = OnceCell::new();
-    let used = Used::of_document(&Defs::of(&d, &library), &d);
+    // An open path in brush art can use a fill that is hidden now.
+    let stored = |d: &Document| {
+        d.unknown.get(vectorcraft_brush::DOC_KEY).map_or_else(|| vectorcraft_brush::defaults().to_vec(), vectorcraft_brush::parse_library)
+    };
+    let used = Used::of_document(&Defs { brushes: Brushes::Lazy(&d, &library, stored), ..Defs::of(&d, &library) }, &d);
     let mut brushes: Vec<Brush> = library.into_inner().unwrap_or_default();
     brushes.retain(|b| used.has(Res::Brush, &b.name));
 
     let bases: VariantBases = d.variant_bases().into_iter().filter(|(name, of)| used.has(Res::Symbol, name) && !used.has(Res::Symbol, of)).collect();
     let stores_brushes = d.unknown.contains_key(vectorcraft_brush::DOC_KEY);
-    d.unknown = used_records(&d.unknown, &used, &brushes).into();
+    d.unknown = used_records(&d.unknown, &used, &brushes, &held).into();
     d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
     d.patterns.retain(|p| used.has(Res::Pattern, &p.name));
     d.graph_designs.retain(|g| used.has(Res::GraphDesign, &g.name));
@@ -71,7 +74,7 @@ impl Used {
     /// Resources used by the objects on the layers of `d`, the Default Graphic Style, the Normal
     /// text styles, and the pattern being edited if its layer stays.
     fn of_document<'a>(defs: &Defs<'a>, d: &'a Document) -> Self {
-        let mut used = Self::default();
+        let mut used = Self { follow_settings: true, ..Self::default() };
         let mut todo: Vec<Source<'a>> = d.layers.iter().map(|l| Source::Node(l)).collect();
         todo.extend(d.graphic_styles.iter().filter(|g| g.name == DEFAULT_GRAPHIC_STYLE).map(|g| Source::Appearance(&g.appearance)));
         used.note(defs, Ref::Name(Res::CharStyle, NORMAL_CHAR), &mut todo);
@@ -94,8 +97,9 @@ impl Used {
 }
 
 /// Takes out of `d` what its lists and settings say about objects that its layers don't hold, and
-/// the lists and settings that decide nothing about how the objects are drawn.
-fn drop_other_records(d: &mut Document) {
+/// the lists and settings that decide nothing about how the objects are drawn. Returns the ids of the
+/// objects on its layers.
+fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
     let mut held = HashSet::new();
     for l in &d.layers {
         l.walk(&mut |n| {
@@ -125,12 +129,13 @@ fn drop_other_records(d: &mut Document) {
     d.export_settings.clear();
     d.print_setup = None;
     d.extra.clear();
+    held
 }
 
-/// The entries of `records` ([`Document::unknown`]) about the resources `used`, with those that hold
-/// no names of others: the perspective grid and the Symbol Set Densities, by object id. The link of a
-/// symbol variant stays when its base symbol is used too. `brushes` are the brushes used.
-fn used_records(records: &Map<String, Value>, used: &Used, brushes: &[Brush]) -> Map<String, Value> {
+/// The entries of `records` ([`Document::unknown`]) for the resources `used`, the perspective grid,
+/// and the Symbol Set Densities for the objects in `held`. A symbol variant keeps its link when
+/// its base symbol is used too. `brushes` are the brushes used.
+fn used_records(records: &Map<String, Value>, used: &Used, brushes: &[Brush], held: &HashSet<NodeId>) -> Map<String, Value> {
     let entries = |value: &Value, keep: &dyn Fn(&str, &Value) -> bool| {
         let kept: Map<String, Value> =
             value.as_object()?.iter().filter(|(name, v)| keep(name, v)).map(|(name, v)| (name.clone(), v.clone())).collect();
@@ -155,8 +160,10 @@ fn used_records(records: &Map<String, Value>, used: &Used, brushes: &[Brush]) ->
         }
         vectorcraft_brush::CURRENT_KEY => names(Res::Brush, Some(value)).then(|| value.clone()),
         vectorcraft_brush::SEED_NAMES => entries(value, &|name, _| used.has(Res::Brush, name)),
-        ROLES_KEY => entries(value, &|_, swatch| names(Res::Swatch, Some(swatch))),
-        perspective::DOC_KEY | Document::SYMBOL_SET_DENSITY_KEY => Some(value.clone()),
+        // A missing role takes a default name, which can be another role's swatch.
+        ROLES_KEY => value.as_object()?.values().any(|swatch| names(Res::Swatch, Some(swatch))).then(|| value.clone()),
+        Document::SYMBOL_SET_DENSITY_KEY => entries(value, &|id, _| id.parse::<u64>().is_ok_and(|id| held.contains(&NodeId(id)))),
+        perspective::DOC_KEY => Some(value.clone()),
         _ => None,
     };
     records.iter().filter_map(|(key, value)| Some((key.clone(), kept(key, value)?))).collect()
@@ -265,13 +272,14 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Point};
+    use craft_geom::{Affine, PathData, Point, SubPath};
     use vectorcraft_color::{Color, SwatchGroup};
     use vectorcraft_doc::pattern::{add_pattern, pattern_paint};
     use vectorcraft_doc::shaper::{FaceEdit, FaceSelector, ShaperSpec};
     use vectorcraft_doc::{
-        Appearance, DataSet, DataValue, Effect, GraphicStyle, ImageBlob, ImageObject, NodeId, PatternDef, PatternEdit, RepeatKind, RepeatSpec,
-        SavedSelection, SavedView, SvgFilter, Symbol, SymbolOverride, SymbolVariant, TextStyleDef, Variable, VariableKind,
+        Appearance, DataSet, DataValue, Effect, ExportAsset, GraphicStyle, ImageBlob, ImageObject, Mojikumi, MojikumiSet, PatternDef, PatternEdit,
+        RepeatKind, RepeatSpec, SavedSelection, SavedView, SvgFilter, Symbol, SymbolOverride, SymbolVariant, TextObject, TextStyleDef, Variable,
+        VariableKind,
     };
 
     use super::super::DUOTONE;
@@ -286,6 +294,12 @@ mod tests {
 
     fn linked(name: &str) -> Paint {
         Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 }
+    }
+
+    fn open_path(id: u64, fill: Paint) -> Node {
+        let open = SubPath::polyline(&[Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)], false);
+        let appearance = Appearance::basic(fill, Paint::solid(Color::BLACK), 1.0);
+        Node::path(NodeId(id), PathData::new(vec![open]), appearance)
     }
 
     fn ink(name: &str) -> Swatch {
@@ -373,6 +387,49 @@ mod tests {
         assert_eq!(vectorcraft_brush::library(&with_used_resources(d)), []);
     }
 
+    #[test]
+    fn a_brush_keeps_the_swatch_of_its_hidden_open_fill() {
+        let mut brushed = open_path(2, Paint::None);
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Ink brush".into());
+        let mut d = doc_of(vec![brushed]);
+        let art = open_path(3, linked("Ink"));
+        let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Ink brush".into(), kind }]);
+        d.swatches.push(ink("Ink"));
+        d.setup.dont_fill_open_paths = true;
+
+        let d = with_used_resources(d.with_open_fills_hidden().into_owned());
+        assert_eq!(names(&d.swatches, |w| &w.name), ["Ink"]);
+    }
+
+    #[test]
+    fn a_used_packaging_swatch_keeps_the_whole_role_table() {
+        use vectorcraft_addons::packaging::roles::{Role, RoleTable};
+
+        let table = json!({"cut": "Knife", "crease": "Cut", "partialCut": "Score", "perforation": "Perf"});
+        for (fill, used) in [(linked("Cut"), true), (Paint::None, false)] {
+            let mut d = doc_of(vec![filled(2, fill)]);
+            d.swatches.push(ink("Cut"));
+            d.unknown.insert(ROLES_KEY.into(), table.clone());
+
+            let d = with_used_resources(d);
+            assert_eq!(d.unknown.get(ROLES_KEY), used.then_some(&table));
+            if used {
+                assert_eq!(RoleTable::of(&d).role_of_swatch("Cut"), Some(Role::Crease));
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_set_densities_stay_for_objects_on_layers() {
+        let mut d = doc_of(vec![filled(2, Paint::None)]);
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"2": 2.0, "99": 4.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"2": 2.0}));
+    }
+
     /// The document's redefined Normal styles decide how type without other styles looks.
     #[test]
     fn styles_stay_when_used_and_the_normal_styles_always() {
@@ -404,6 +461,27 @@ mod tests {
         assert_eq!(names(&d.swatches, |w| &w.name), ["Ink"]);
     }
 
+    #[test]
+    fn objects_keep_the_paragraph_sets_and_svg_filters_they_use() {
+        let kinsoku = |name: &str| KinsokuSet { name: name.into(), ..Default::default() };
+        let mojikumi = |name: &str| MojikumiSet::new(name.into(), Mojikumi::None);
+        let filter = |name: &str| SvgFilter { name: name.into(), xml: "<filter/>".into() };
+        let mut text = TextObject::point(Point::ZERO, "Text", Default::default());
+        text.para.kinsoku_set = Some(Arc::new(kinsoku("Breaks")));
+        text.para.mojikumi_set = Some(Arc::new(mojikumi("Spacing")));
+        let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(Effect { id: Appearance::SVG_FILTER.into(), params: json!({"name": "Shadow"}), visible: true });
+        let mut d = doc_of(vec![n]);
+        d.kinsoku_sets = vec![kinsoku("Breaks"), kinsoku("Unused")].into();
+        d.mojikumi_sets = vec![mojikumi("Spacing"), mojikumi("Unused")].into();
+        d.svg_filters = vec![filter("Shadow"), filter("Unused")];
+
+        let d = with_used_resources(d);
+        assert_eq!(names(&d.kinsoku_sets, |set| &set.name), ["Breaks"]);
+        assert_eq!(names(&d.mojikumi_sets, |set| &set.name), ["Spacing"]);
+        assert_eq!(names(&d.svg_filters, |filter| &filter.name), ["Shadow"]);
+    }
+
     /// What the document's lists say about other objects goes with those objects.
     #[test]
     fn records_about_other_objects_are_left_out() {
@@ -411,6 +489,8 @@ mod tests {
         let (kept, other) = (NodeId(2), NodeId(99));
         let selection = |name: &str, objects: &[NodeId]| SavedSelection { name: name.into(), objects: objects.to_vec() };
         d.saved_selections = vec![selection("Both", &[kept, other]), selection("Other", &[other])].into();
+        let asset = |id, name: &str, nodes: &[NodeId]| ExportAsset { id, name: name.into(), nodes: nodes.to_vec(), format_3d: None };
+        d.assets = vec![asset(3, "Both", &[kept, other]), asset(4, "Other", &[other])];
         d.views = vec![SavedView { name: "Corner".into(), center: Point::ZERO, zoom: 1.0, rotation: 0.0 }];
         d.svg_filters = vec![SvgFilter { name: "Shadow".into(), xml: "<filter/>".into() }];
         d.export_settings.insert("folder".into(), json!("/home/person/out"));
@@ -424,10 +504,13 @@ mod tests {
             values: bound.iter().map(|v| ((*v).to_string(), DataValue::Visible(true))).collect(),
         };
         d.variables.datasets = vec![set("One", &["shown", "price"]), set("Two", &["price"])];
+        d.variables.active_dataset = Some("One".into());
+        assert_eq!(with_used_resources(d.clone()).variables.active_dataset.as_deref(), Some("One"));
         d.variables.active_dataset = Some("Two".into());
 
         let d = with_used_resources(d);
         assert_eq!(*d.saved_selections, [selection("Both", &[kept])]);
+        assert_eq!(d.assets, [asset(3, "Both", &[kept])]);
         assert_eq!((d.views.len(), d.svg_filters.len(), d.export_settings.len()), (0, 0, 0));
         assert_eq!(d.unknown.keys().collect::<Vec<_>>(), [vectorcraft_brush::DOC_KEY, perspective::DOC_KEY]);
         assert_eq!(d.variables.variables, [variable("shown")]);
@@ -525,6 +608,17 @@ mod tests {
         assert_eq!(names(&d.swatches, |w| &w.name), ["Object ink", "Stroke ink"]);
     }
 
+    #[test]
+    fn copy_leaves_out_the_swatch_named_only_in_a_plug_in_effect() {
+        let mut n = filled(2, Paint::None);
+        let id = format!("{}paint", vectorcraft_plugins::PREFIX);
+        n.appearance.effects.push(Effect { id, params: json!({"ink": "Ink"}), visible: true });
+        let mut d = doc_of(vec![n.clone()]);
+        d.swatches.push(ink("Ink"));
+
+        assert!(super::super::Clipboard::gather(&d, vec![n]).swatches.is_empty());
+    }
+
     /// The preview of a linked image doesn't tell which spot plates the file has.
     #[test]
     fn spot_swatches_stay_with_an_image_that_shows_its_preview() {
@@ -572,7 +666,7 @@ mod tests {
             n.appearance.stroke_mut().unwrap().brush = Some(name.into());
             n
         };
-        let mut d = doc_of(vec![brushed(2, "Template"), brushed(3, "Plain")]);
+        let mut d = doc_of(vec![brushed(2, "Template"), brushed(3, "Plain"), brushed(10, "Pattern")]);
         d.symbols = vec![symbol("Card", filled(4, Paint::None)), symbol("Changed", filled(5, Paint::None))];
         d.set_symbol_variant("Changed", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
         let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(6, "Changed"))], Arc::new(filled(7, Paint::None)));
@@ -584,16 +678,35 @@ mod tests {
             entry["note"] = json!(name);
             entry
         };
-        let template = brush("Template", Node::new(NodeId(8), NodeKind::Repeat(repeat)));
+        let repeater = Node::new(NodeId(8), NodeKind::Repeat(repeat));
+        let template = brush("Template", repeater.clone());
         let plain = brush("Plain", filled(9, Paint::None));
-        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([template, plain]));
+        let fill = Paint::solid(Color::WHITE);
+        let corner = Node::group(NodeId(12), vec![Arc::new(repeater), Arc::new(open_path(13, fill.clone()))]);
+        let kind = BrushKind::Pattern(vectorcraft_brush::PatternBrush {
+            side: filled(11, Paint::None),
+            outer_corner: Some(corner),
+            inner_corner: None,
+            ..Default::default()
+        });
+        let mut pattern = serde_json::to_value(Brush { name: "Pattern".into(), kind }).unwrap();
+        pattern["note"] = json!("Corner");
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([template, plain, pattern]));
+        d.setup.dont_fill_open_paths = true;
 
-        let d = with_used_resources(d);
-        let library = vectorcraft_brush::library(&d);
+        let d = with_used_resources(d.with_open_fills_hidden().into_owned());
+        let stored = &d.unknown[vectorcraft_brush::DOC_KEY];
+        let library = vectorcraft_brush::parse_library(stored);
         let NodeKind::Repeat(repeat) = &library[0].art()[0].kind else { panic!("expected a Repeater") };
         assert_eq!(repeat.source[0].name.as_deref(), Some("Card"));
-        let stored = &d.unknown[vectorcraft_brush::DOC_KEY];
         assert_eq!(stored[0]["note"], "Template");
         assert_eq!(stored[1], plain);
+        let BrushKind::Pattern(pattern) = &library[2].kind else { panic!("expected a pattern brush") };
+        let corner = pattern.outer_corner.as_ref().unwrap().children().unwrap();
+        let NodeKind::Repeat(repeat) = &corner[0].kind else { panic!("expected a Repeater") };
+        assert_eq!(repeat.source[0].name.as_deref(), Some("Card"));
+        assert_eq!(corner[1].appearance.fill_paint(), fill);
+        assert!(pattern.inner_corner.is_none());
+        assert_eq!(stored[2]["note"], "Corner");
     }
 }
