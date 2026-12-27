@@ -957,6 +957,32 @@ mod tests {
         assert_eq!(out.subpaths.len(), 1);
         assert!(!out.subpaths[0].closed);
         assert!(within_limit(&out, 1e6));
+
+        // Same zero-chord loop cubic embedded inside a longer path is preserved, not dropped.
+        let longer = SubPath::new(
+            vec![
+                Anchor::corner(Point::new(-50.0, 0.0)),
+                Anchor::with_handles(Point::new(0.0, 0.0), Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+                Anchor::with_handles(Point::new(0.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 0.0)),
+                Anchor::corner(Point::new(0.0, -50.0)),
+            ],
+            false,
+        );
+        let longer_out = offset_subpath(&longer, 10.0, CornerJoin::Miter, 4.0).expect("offset path with loop");
+        let len = longer_out.to_bezpath().segments().map(|s| s.arclen(0.1)).sum::<f64>();
+        assert!(len > 150.0, "loop segment stays in longer path (arclen={len})");
+    }
+
+    #[test]
+    fn over_cap_wavy_open_path_returns_none_instead_of_untrimmed_folds() {
+        // Non-collinear zigzag exceeding MAX_POLY_PTS cannot be collapsed and must return None.
+        let mut anchors = Vec::with_capacity(MAX_POLY_PTS + 200);
+        for i in 0..MAX_POLY_PTS + 200 {
+            let y = if i % 2 == 0 { 0.0 } else { 20.0 };
+            anchors.push(Anchor::corner(Point::new(i as f64 * 5.0, y)));
+        }
+        let sp = SubPath::new(anchors, false);
+        assert!(offset_subpath(&sp, 10.0, CornerJoin::Miter, 4.0).is_none());
     }
 
     #[test]

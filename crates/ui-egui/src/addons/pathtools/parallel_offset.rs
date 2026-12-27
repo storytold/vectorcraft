@@ -10,6 +10,7 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::display::Text;
 use craft::ui::pickers::Select;
 use craft::ui::text::NumberField;
+use craft_geom::BezPath;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
@@ -65,24 +66,45 @@ fn read_options(app: &VectorcraftApp) -> Options {
     }
 }
 
-/// Collect editable path node IDs from `root` (matching `addon.pathtools.parallelOffset`).
-fn collect_editable_paths(doc: &Document, id: NodeId, out: &mut Vec<NodeId>, limit: usize) {
+/// Cache key for panel live preview geometry so repeated canvas passes do zero offset work when
+/// the document, selection, and options are unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewKey {
+    doc_uid: u64,
+    revision: u64,
+    selection: Vec<NodeId>,
+    distance_bits: u64,
+    count: u32,
+    side_neg: bool,
+    joins: CornerJoin,
+    miter_limit_bits: u64,
+}
+
+/// Cached live preview curves for the Parallel Offset panel.
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewCache {
+    key: PreviewKey,
+    paths: Vec<BezPath>,
+}
+
+/// Collect editable non-clipping path node IDs from `root` (matching `addon.pathtools.parallelOffset`).
+fn collect_editable_paths(doc: &Document, editable: &impl Fn(NodeId) -> bool, id: NodeId, out: &mut Vec<NodeId>, limit: usize) {
     if out.len() >= limit {
         return;
     }
     let Some(node) = doc.node(id) else { return };
-    if !node.visible || node.locked || node.is_template() || !doc.is_editable(id) {
+    if !node.visible || node.locked || node.is_template() || !editable(id) {
         return;
     }
     match &node.kind {
-        NodeKind::Path { guide: false, .. } => {
+        NodeKind::Path { guide: false, clipping: false, .. } => {
             if !out.contains(&id) {
                 out.push(id);
             }
         }
         NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } => {
             for c in children {
-                collect_editable_paths(doc, c.id, out, limit);
+                collect_editable_paths(doc, editable, c.id, out, limit);
             }
         }
         _ => {}
@@ -91,17 +113,17 @@ fn collect_editable_paths(doc: &Document, id: NodeId, out: &mut Vec<NodeId>, lim
 
 fn selected_paths(app: &VectorcraftApp, limit: usize) -> Vec<NodeId> {
     let Some(st) = app.session.active() else { return vec![] };
+    let editable = st.doc.editable();
     let mut out = Vec::new();
     for &id in &st.selection.objects {
-        collect_editable_paths(&st.doc, id, &mut out, limit);
+        collect_editable_paths(&st.doc, &editable, id, &mut out, limit);
     }
     out
 }
 
 /// Always-on live preview overlays while the Parallel Offset panel is visible and another tool
-/// (e.g. Selection) is active. When the Parallel Offset Tool itself is active, the tool owns its
-/// own hover, direction arrows, and live preview so a newly created offset does not show a stray
-/// preview before the user picks it.
+/// (e.g. Selection) is active. Results are cached per document revision, selection, and options so
+/// idle canvas passes avoid recomputing offsets.
 pub(crate) fn preview_overlays(app: &mut VectorcraftApp, pass: u64) -> Vec<Overlay> {
     if app.ui.parallel_offset_shown_pass.is_none_or(|shown| pass.saturating_sub(shown) > 1) {
         return vec![];
@@ -109,28 +131,54 @@ pub(crate) fn preview_overlays(app: &mut VectorcraftApp, pass: u64) -> Vec<Overl
     if app.session.tool_id() == tool::ID {
         return vec![];
     }
-    let Some(st) = app.session.active() else { return vec![] };
-    let targets = selected_paths(app, MAX_PREVIEW_PATHS);
-    if targets.is_empty() {
-        return vec![];
-    }
     let opts = read_options(app);
-    let signed = opts.distance * if opts.side < 0.0 { -1.0 } else { 1.0 };
-    let mut overlays = Vec::new();
-    let mut subpaths_seen = 0usize;
-    for id in targets {
-        let Some(node) = st.doc.node(id) else { continue };
-        let NodeKind::Path { path, .. } = &node.kind else { continue };
-        for sp in &path.subpaths {
-            if subpaths_seen >= MAX_PREVIEW_SUBPATHS {
-                return overlays;
-            }
-            subpaths_seen += 1;
-            for copy in offset_subpath_copies(sp, signed, opts.count, opts.joins, opts.miter_limit) {
-                overlays.push(Overlay::Path { path: copy.to_bezpath(), color: tool::PREVIEW_RED, width: 1.5, dashed: false });
+    let side_neg = opts.side < 0.0;
+    let key = {
+        let Some(st) = app.session.active() else { return vec![] };
+        if st.selection.objects.is_empty() {
+            return vec![];
+        }
+        PreviewKey {
+            doc_uid: st.uid,
+            revision: st.revision,
+            selection: st.selection.objects.clone(),
+            distance_bits: opts.distance.to_bits(),
+            count: opts.count,
+            side_neg,
+            joins: opts.joins,
+            miter_limit_bits: opts.miter_limit.to_bits(),
+        }
+    };
+
+    if let Some(cache) = &app.ui.parallel_offset_preview
+        && cache.key == key
+    {
+        return cache.paths.iter().map(|p| Overlay::Path { path: p.clone(), color: tool::PREVIEW_RED, width: 1.5, dashed: false }).collect();
+    }
+
+    let targets = selected_paths(app, MAX_PREVIEW_PATHS);
+    let mut paths = Vec::new();
+    if !targets.is_empty()
+        && let Some(st) = app.session.active()
+    {
+        let signed = opts.distance * if side_neg { -1.0 } else { 1.0 };
+        let mut subpaths_seen = 0usize;
+        'outer: for id in targets {
+            let Some(node) = st.doc.node(id) else { continue };
+            let NodeKind::Path { path, .. } = &node.kind else { continue };
+            for sp in &path.subpaths {
+                if subpaths_seen >= MAX_PREVIEW_SUBPATHS {
+                    break 'outer;
+                }
+                subpaths_seen += 1;
+                for copy in offset_subpath_copies(sp, signed, opts.count, opts.joins, opts.miter_limit) {
+                    paths.push(copy.to_bezpath());
+                }
             }
         }
     }
+    let overlays = paths.iter().map(|p| Overlay::Path { path: p.clone(), color: tool::PREVIEW_RED, width: 1.5, dashed: false }).collect();
+    app.ui.parallel_offset_preview = Some(PreviewCache { key, paths });
     overlays
 }
 

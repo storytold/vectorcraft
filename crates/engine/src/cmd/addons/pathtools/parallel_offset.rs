@@ -22,7 +22,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Parallel Offset",
         ["Object", "Plug-ins", "Path Precision Tools"],
         None,
-        "{id? (default: the selected paths), subpath?: index (only with a single path; default: every subpath), replace?: [id, ...] (update existing offset paths in place using `source`), source?: SubPath (used with `replace`), distance: pt 0.01..100000 (10), side?: number (>= 0: +normal / outward; < 0: -normal / inward; default 1), count?: 1..100 (1), joins?: \"miter\"|\"round\"|\"bevel\" (\"miter\"), miterLimit?: 1..500 (4), deleteOriginal?: bool (false)} create or adjust single-sided parallel offset curves from open or closed paths: open paths stay open stroke-only curves (so fills never cover neighboring curves), closed paths expand outward (side >= 0) or inset inward (side < 0), placed in non-occluding order; when deleteOriginal is true, removes each offset subpath or source path; selects the created paths in one undo step → {ids}",
+        "{id? (default: the selected paths), subpath?: index (only with a single path; default: every subpath), replace?: [id, ...] (update existing offset paths in place using `source`), source?: SubPath (used with `replace`), distance: pt 0.01..100000 (10), side?: 1|-1 (1: +normal / outward; -1: -normal / inward; default 1), count?: 1..100 (1), joins?: \"miter\"|\"round\"|\"bevel\" (\"miter\"), miterLimit?: 1..500 (4), deleteOriginal?: bool (false)} create or adjust single-sided parallel offset curves from open or closed paths: open paths stay open stroke-only curves (so fills never cover neighboring curves), closed paths expand outward (side = 1) or inset inward (side = -1), placed in non-occluding per-contour order; clipping masks are skipped/refused; when deleteOriginal is true, removes only contours that produced a copy; selects the created paths in one undo step → {ids}",
         has_doc,
         parallel_offset
     )]
@@ -45,21 +45,22 @@ fn offset_appearance(src: &Appearance, is_open: bool) -> vectorcraft_doc::Shared
     vectorcraft_doc::Shared::new(app)
 }
 
-/// Collect editable path node IDs inside `root` (itself if a path, or path children of groups/compounds).
-fn collect_paths(d: &Document, id: NodeId, out: &mut Vec<NodeId>) {
+/// Collect editable non-clipping path node IDs inside `root` (itself if a path, or path children
+/// of groups/compounds).
+fn collect_paths(d: &Document, editable: &impl Fn(NodeId) -> bool, id: NodeId, out: &mut Vec<NodeId>) {
     let Some(node) = d.node(id) else { return };
-    if !node.visible || node.locked || node.is_template() || !d.is_editable(id) {
+    if !node.visible || node.locked || node.is_template() || !editable(id) {
         return;
     }
     match &node.kind {
-        NodeKind::Path { guide: false, .. } => {
+        NodeKind::Path { guide: false, clipping: false, .. } => {
             if !out.contains(&id) {
                 out.push(id);
             }
         }
         NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } => {
             for c in children {
-                collect_paths(d, c.id, out);
+                collect_paths(d, editable, c.id, out);
             }
         }
         _ => {}
@@ -74,9 +75,10 @@ fn target_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
     let st = s.doc()?;
     let d = &st.doc;
+    let editable = d.editable();
     let mut ids = Vec::new();
     for &id in &st.selection.objects {
-        collect_paths(d, id, &mut ids);
+        collect_paths(d, &editable, id, &mut ids);
     }
     if ids.is_empty() {
         return Err(bad(COMMAND, "select a path or give `id`"));
@@ -84,19 +86,22 @@ fn target_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(ids)
 }
 
+struct GeneratedCopy {
+    path: PathData,
+    place_below: bool,
+}
+
 struct Planned {
     source_id: NodeId,
     compound_parent: Option<NodeId>,
     parent_id: Option<NodeId>,
-    insert_at: usize,
-    place_below: bool,
     remove_whole: bool,
-    remove_subpath: Option<usize>,
+    remove_subpaths: Vec<usize>,
     rule: FillRule,
     appearance: vectorcraft_doc::Shared<vectorcraft_doc::Appearance>,
     opacity: f32,
     blend: vectorcraft_color::BlendMode,
-    paths: Vec<PathData>,
+    copies: Vec<GeneratedCopy>,
 }
 
 /// Update existing offset path(s) in place from `source` at the new distance (for Up/Down arrows).
@@ -126,20 +131,25 @@ fn replace_offsets(
     if generated.is_empty() {
         return Err(bad(COMMAND, "the offset left no curve"));
     }
-    let st = s.doc()?;
-    let coord_limit = st.doc.canvas.coord_limit();
-    for path in &generated {
-        if !within_limit(path, coord_limit) {
-            return Err(bad(COMMAND, "the offset curve reaches past the canvas"));
+    {
+        let st = s.doc()?;
+        let coord_limit = st.doc.canvas.coord_limit();
+        for path in &generated {
+            if !within_limit(path, coord_limit) {
+                return Err(bad(COMMAND, "the offset curve reaches past the canvas"));
+            }
         }
-    }
-    for &id in &replace_ids {
-        let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
-        if !st.doc.is_editable(id) {
-            return Err(bad(COMMAND, "the offset path is locked or hidden"));
-        }
-        if !matches!(node.kind, NodeKind::Path { guide: false, .. }) {
-            return Err(bad(COMMAND, format!("object {} is not a path", id.0)));
+        let editable = st.doc.editable();
+        for &id in &replace_ids {
+            let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
+            if !editable(id) {
+                return Err(bad(COMMAND, "the offset path is locked or hidden"));
+            }
+            match node.kind {
+                NodeKind::Path { guide: false, clipping: false, .. } => {}
+                NodeKind::Path { clipping: true, .. } => return Err(bad(COMMAND, "clipping masks cannot be offset")),
+                _ => return Err(bad(COMMAND, format!("object {} is not a path", id.0))),
+            }
         }
     }
 
@@ -197,8 +207,10 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
     if !(tool::DISTANCE_RANGE.0..=tool::DISTANCE_RANGE.1).contains(&distance) {
         return Err(bad(COMMAND, format!("`distance` must be from {} to {} pt", tool::DISTANCE_RANGE.0, tool::DISTANCE_RANGE.1)));
     }
-    let side_raw = number_or(p, "side", 1.0, COMMAND)?;
-    let side = if side_raw < 0.0 { -1.0 } else { 1.0 };
+    let side = number_or(p, "side", 1.0, COMMAND)?;
+    if side != 1.0 && side != -1.0 {
+        return Err(bad(COMMAND, "`side` must be 1 or -1"));
+    }
     let count = match p.get("count") {
         None | Some(Value::Null) => tool::COUNT,
         Some(v) => {
@@ -232,17 +244,19 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
     let st = s.doc()?;
     let d = &st.doc;
+    let editable = d.editable();
     let coord_limit = d.canvas.coord_limit();
     let signed = distance * side;
     let mut plans = Vec::with_capacity(ids.len());
 
     for id in ids {
         let src = d.node(id).ok_or(EngineError::NoNode(id))?;
-        if !d.is_editable(id) {
+        if !editable(id) {
             return Err(bad(COMMAND, "the target path is locked or hidden"));
         }
         let (src_path, rule) = match &src.kind {
-            NodeKind::Path { path, rule, guide: false, .. } => (path, *rule),
+            NodeKind::Path { path, rule, guide: false, clipping: false, .. } => (path, *rule),
+            NodeKind::Path { clipping: true, .. } => return Err(bad(COMMAND, "clipping masks cannot be offset")),
             _ => return Err(bad(COMMAND, format!("object {} is not a path", id.0))),
         };
         let indices: Vec<usize> = match subpath_idx {
@@ -255,37 +269,41 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
             None => (0..src_path.subpaths.len()).collect(),
         };
 
-        let mut generated = Vec::new();
-        for i in &indices {
-            let copies = offset_subpath_copies(&src_path.subpaths[*i], signed, count, joins, miter_limit);
-            for path in copies {
+        let mut copies = Vec::new();
+        let mut succeeded_subpaths = Vec::new();
+        for &i in &indices {
+            let sp = &src_path.subpaths[i];
+            let generated = offset_subpath_copies(sp, signed, count, joins, miter_limit);
+            if generated.is_empty() {
+                continue;
+            }
+            let place_below = sp.closed && signed > 0.0;
+            succeeded_subpaths.push(i);
+            for path in generated {
                 if !within_limit(&path, coord_limit) {
                     return Err(bad(COMMAND, "the offset curve reaches past the canvas"));
                 }
-                generated.push(path);
+                copies.push(GeneratedCopy { path, place_below });
             }
         }
-        if generated.is_empty() {
+        if copies.is_empty() {
             continue;
         }
 
-        // Closed outward offsets sit below the smaller original so fills never hide the original.
-        let all_closed = indices.iter().all(|&i| src_path.subpaths[i].closed);
-        let place_below = all_closed && signed > 0.0;
-        let remove_whole = indices.len() == src_path.subpaths.len();
-        let (compound_parent, parent_id, insert_at, style_owner) = match d.position(id) {
-            Some((Some(par), idx, _)) => {
+        let remove_whole = succeeded_subpaths.len() == src_path.subpaths.len();
+        let (compound_parent, parent_id, style_owner) = match d.position(id) {
+            Some((Some(par), _, _)) => {
                 if let Some(par_node) = d.node(par)
                     && matches!(par_node.kind, NodeKind::Compound { .. })
                 {
-                    let (target_parent, at) = match d.position(par) {
-                        Some((Some(grand), gidx, _)) => (Some(grand), if place_below { gidx } else { gidx + 1 }),
-                        _ => (st.target_parent_for_path()?, usize::MAX),
+                    let target_parent = match d.position(par) {
+                        Some((Some(grand), _, _)) => Some(grand),
+                        _ => st.target_parent_for_path()?,
                     };
                     let owner = if !par_node.appearance.items.is_empty() || src.appearance.items.is_empty() { par_node } else { src };
-                    (Some(par), target_parent, at, owner)
+                    (Some(par), target_parent, owner)
                 } else {
-                    (None, Some(par), if place_below { idx } else { idx + 1 }, src)
+                    (None, Some(par), src)
                 }
             }
             _ => return Err(EngineError::NoNode(id)),
@@ -295,17 +313,16 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
             source_id: id,
             compound_parent,
             parent_id,
-            insert_at,
-            place_below,
             remove_whole,
-            remove_subpath: if remove_whole { None } else { subpath_idx },
+            remove_subpaths: if remove_whole { Vec::new() } else { succeeded_subpaths },
             rule,
             appearance: style_owner.appearance.clone(),
             opacity: style_owner.opacity,
             blend: style_owner.blend,
-            paths: generated,
+            copies,
         });
     }
+    drop(editable);
 
     if plans.is_empty() {
         return Err(bad(COMMAND, "the offset left no curve"));
@@ -315,44 +332,51 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
         let mut all_created = Vec::new();
         for plan in plans {
             let anchor_id = plan.compound_parent.unwrap_or(plan.source_id);
-            let mut pos = match d.position(anchor_id) {
-                Some((Some(par), idx, _)) if Some(par) == plan.parent_id => {
-                    if plan.place_below {
-                        idx
-                    } else {
-                        idx + 1
-                    }
-                }
-                _ => plan.insert_at,
+            let (pos_below, mut pos_above) = match d.position(anchor_id) {
+                Some((Some(par), idx, _)) if Some(par) == plan.parent_id => (idx, idx + 1),
+                _ => (usize::MAX, usize::MAX),
             };
-            for path in plan.paths {
-                let is_open = path.subpaths.iter().all(|sp| !sp.closed);
+            for copy in plan.copies {
+                let is_open = copy.path.subpaths.iter().all(|sp| !sp.closed);
                 let new_id = d.alloc_id();
-                let mut node = Node::new(new_id, NodeKind::Path { path, rule: plan.rule, live: None, clipping: false, guide: false });
+                let mut node = Node::new(new_id, NodeKind::Path { path: copy.path, rule: plan.rule, live: None, clipping: false, guide: false });
                 node.appearance = offset_appearance(&plan.appearance, is_open);
                 node.opacity = plan.opacity;
                 node.blend = plan.blend;
-                d.insert(plan.parent_id, pos, node)?;
-                if pos != usize::MAX && !plan.place_below {
-                    pos += 1;
+                if copy.place_below && pos_below != usize::MAX {
+                    d.insert(plan.parent_id, pos_below, node)?;
+                    if pos_above != usize::MAX {
+                        pos_above += 1;
+                    }
+                } else {
+                    d.insert(plan.parent_id, pos_above, node)?;
+                    if pos_above != usize::MAX {
+                        pos_above += 1;
+                    }
                 }
                 all_created.push(new_id);
             }
             if delete_original {
-                if plan.remove_whole {
+                let mut emptied = plan.remove_whole;
+                if !emptied
+                    && let Some(node) = d.node_mut(plan.source_id)
+                    && let NodeKind::Path { path, live, .. } = &mut node.kind
+                {
+                    for &sp_i in plan.remove_subpaths.iter().rev() {
+                        if sp_i < path.subpaths.len() {
+                            path.subpaths.remove(sp_i);
+                        }
+                    }
+                    *live = None;
+                    emptied = path.subpaths.is_empty();
+                }
+                if emptied {
                     let _ = d.remove(plan.source_id);
                     if let Some(comp_id) = plan.compound_parent
                         && d.node(comp_id).is_some_and(|n| n.children().is_some_and(|ch| ch.is_empty()))
                     {
                         let _ = d.remove(comp_id);
                     }
-                } else if let Some(sp_i) = plan.remove_subpath
-                    && let Some(node) = d.node_mut(plan.source_id)
-                    && let NodeKind::Path { path, live, .. } = &mut node.kind
-                    && sp_i < path.subpaths.len()
-                {
-                    path.subpaths.remove(sp_i);
-                    *live = None;
                 }
             }
         }
@@ -417,7 +441,7 @@ mod tests {
         let (mut s, line_id) = session_with_line();
         // Give the open line default white fill + black stroke (same as Pen/Freehand default).
         s.execute("paint.setFill", &json!({"id": line_id.0, "color": "#ffffff"})).unwrap();
-        s.execute("paint.setStroke", &json!({"id": line_id.0, "color": "#000000", "width": 1.0})).unwrap();
+        s.execute("paint.setStroke", &json!({"id": line_id.0, "color": "#000000"})).unwrap();
         let r = s.execute(COMMAND, &json!({"id": line_id.0, "distance": 10, "side": 1})).unwrap();
         let new_id = NodeId(r["ids"][0].as_u64().unwrap());
         let doc = &s.doc().unwrap().doc;
@@ -478,17 +502,165 @@ mod tests {
         let b = s.execute("shape.rectangle", &json!({"x": 70, "y": 70, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
         s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
         let comp = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
-        s.execute("paint.setStroke", &json!({"id": comp, "color": "#ff0000", "width": 2.0})).unwrap();
+        s.execute("paint.setStroke", &json!({"id": comp, "color": "#ff0000"})).unwrap();
 
+        // Explicit `subpath: 0` on a single-contour compound member removes that member instead of leaving an empty path.
+        let member_id = s.doc().unwrap().doc.node(NodeId(comp)).unwrap().children().unwrap()[0].id;
+        let sub_res = s.execute(COMMAND, &json!({"id": member_id.0, "subpath": 0, "distance": 5, "side": -1, "deleteOriginal": true})).unwrap();
+        assert_eq!(sub_res["ids"].as_array().unwrap().len(), 1);
+        assert!(s.doc().unwrap().doc.node(member_id).is_none(), "single-contour member removed cleanly");
+
+        // Offsetting the remaining compound removes it once emptied and inherits compound appearance.
+        s.execute("select.set", &json!({"ids": [comp]})).unwrap();
         let res = s.execute(COMMAND, &json!({"distance": 5, "side": -1, "deleteOriginal": true})).unwrap();
         let ids = res["ids"].as_array().unwrap();
-        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.len(), 1);
         let doc = &s.doc().unwrap().doc;
         assert!(doc.node(NodeId(comp)).is_none(), "emptied compound removed when deleteOriginal is true");
         for id in ids {
             let n = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
             assert!(!n.appearance.items.is_empty(), "created offset inherits compound appearance");
         }
+    }
+
+    #[test]
+    fn clipping_mask_is_skipped_in_group_and_refused_by_id() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let content = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let mask = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [content, mask]})).unwrap();
+        let clip_group = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+
+        // Explicit id on the clipping mask is refused.
+        assert!(s.execute(COMMAND, &json!({"id": mask, "distance": 10, "side": 1})).is_err());
+
+        // Selecting the clip group offsets only the content path, keeping the clipping mask first.
+        s.execute("select.set", &json!({"ids": [clip_group]})).unwrap();
+        let res = s.execute(COMMAND, &json!({"distance": 10, "side": 1})).unwrap();
+        assert_eq!(res["ids"].as_array().unwrap().len(), 1);
+        let first_child = &s.doc().unwrap().doc.node(NodeId(clip_group)).unwrap().children().unwrap()[0];
+        assert_eq!(first_child.id, NodeId(mask), "clipping mask stays first in the clip group");
+    }
+
+    #[test]
+    fn locked_artboard_and_hidden_group_paths_are_refused() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let a = s.execute("shape.line", &json!({"x1": 50, "y1": 50, "x2": 50, "y2": 150})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        let grp = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.hide", &json!({"ids": [grp]})).unwrap();
+        assert!(s.execute(COMMAND, &json!({"id": a, "distance": 10, "side": 1})).is_err(), "path in hidden group refused");
+
+        // Lock the artboard and verify a path on it is refused.
+        let b = s.execute("shape.line", &json!({"x1": 100, "y1": 50, "x2": 100, "y2": 150})).unwrap()["id"].as_u64().unwrap();
+        s.edit("lock artboard", |d, _| {
+            d.artboards[0].locked = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.execute(COMMAND, &json!({"id": b, "distance": 10, "side": 1})).is_err(), "path on locked artboard refused");
+    }
+
+    #[test]
+    fn delete_original_keeps_contours_that_produced_no_offset() {
+        use craft_geom::{Anchor, Point};
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let big = SubPath::new(
+            vec![
+                Anchor::corner(Point::new(0.0, 0.0)),
+                Anchor::corner(Point::new(100.0, 0.0)),
+                Anchor::corner(Point::new(100.0, 100.0)),
+                Anchor::corner(Point::new(0.0, 100.0)),
+            ],
+            true,
+        );
+        let tiny = SubPath::new(
+            vec![
+                Anchor::corner(Point::new(200.0, 0.0)),
+                Anchor::corner(Point::new(206.0, 0.0)),
+                Anchor::corner(Point::new(206.0, 6.0)),
+                Anchor::corner(Point::new(200.0, 6.0)),
+            ],
+            true,
+        );
+        let multi_id = s
+            .edit("test", |d, _| {
+                let id = d.alloc_id();
+                let node = Node::new(
+                    id,
+                    NodeKind::Path {
+                        path: PathData { subpaths: vec![big, tiny] },
+                        rule: FillRule::NonZero,
+                        live: None,
+                        clipping: false,
+                        guide: false,
+                    },
+                );
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), usize::MAX, node)?;
+                Ok(id)
+            })
+            .unwrap();
+        let res = s.execute(COMMAND, &json!({"id": multi_id.0, "distance": 10, "side": -1, "deleteOriginal": true})).unwrap();
+        assert_eq!(res["ids"].as_array().unwrap().len(), 1);
+        let leftover = s.doc().unwrap().doc.node(multi_id).expect("source keeps tiny contour");
+        let NodeKind::Path { path, .. } = &leftover.kind else { panic!("expected path") };
+        assert_eq!(path.subpaths.len(), 1, "only the tiny contour without an offset remains");
+        assert!((path.subpaths[0].anchors[0].p.x - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mixed_open_and_closed_contours_place_outward_closed_below_and_open_above() {
+        use craft_geom::{Anchor, Point};
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let open = SubPath::new(vec![Anchor::corner(Point::new(0.0, 0.0)), Anchor::corner(Point::new(0.0, 100.0))], false);
+        let closed = SubPath::new(
+            vec![
+                Anchor::corner(Point::new(50.0, 0.0)),
+                Anchor::corner(Point::new(150.0, 0.0)),
+                Anchor::corner(Point::new(150.0, 100.0)),
+                Anchor::corner(Point::new(50.0, 100.0)),
+            ],
+            true,
+        );
+        let mixed_id = s
+            .edit("test", |d, _| {
+                let id = d.alloc_id();
+                let node = Node::new(
+                    id,
+                    NodeKind::Path {
+                        path: PathData { subpaths: vec![open, closed] },
+                        rule: FillRule::NonZero,
+                        live: None,
+                        clipping: false,
+                        guide: false,
+                    },
+                );
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), usize::MAX, node)?;
+                Ok(id)
+            })
+            .unwrap();
+        let res = s.execute(COMMAND, &json!({"id": mixed_id.0, "distance": 10, "side": 1})).unwrap();
+        let ids: Vec<NodeId> = res["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+        assert_eq!(ids.len(), 2);
+        let doc = &s.doc().unwrap().doc;
+        let src_idx = doc.position(mixed_id).unwrap().1;
+        let open_idx = doc.position(ids[0]).unwrap().1;
+        let closed_idx = doc.position(ids[1]).unwrap().1;
+        assert!(closed_idx < src_idx, "outward closed offset sits below source ({closed_idx} vs {src_idx})");
+        assert!(open_idx > src_idx, "open offset sits above source ({open_idx} vs {src_idx})");
+    }
+
+    #[test]
+    fn side_rejects_values_other_than_one_and_minus_one() {
+        let (mut s, line_id) = session_with_line();
+        assert!(s.execute(COMMAND, &json!({"id": line_id.0, "distance": 10, "side": 0})).is_err());
+        assert!(s.execute(COMMAND, &json!({"id": line_id.0, "distance": 10, "side": 2})).is_err());
     }
 
     #[test]

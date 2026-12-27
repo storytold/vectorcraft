@@ -101,6 +101,8 @@ pub struct ParallelOffsetTool {
     hover: Option<CurvePick>,
     /// Live side (`+1.0` or `-1.0`) and preview paths while in step 2 (also used as panel default side).
     side: f64,
+    /// Side for which `preview` was last computed, so moving on the same side avoids recomputation.
+    preview_side: Option<f64>,
     preview: Vec<BezPath>,
     /// Revision + isolation when `picked` was captured; an outside edit drops `picked`.
     picked_state: Option<((u64, u64), Option<NodeId>)>,
@@ -127,6 +129,7 @@ impl Default for ParallelOffsetTool {
             picked: None,
             hover: None,
             side: 1.0,
+            preview_side: None,
             preview: Vec::new(),
             picked_state: None,
             pending_commit: None,
@@ -145,13 +148,14 @@ fn reach(cx: &ToolContext) -> f64 {
     cx.tol(REACH_PX).min(100.0)
 }
 
-/// Find the nearest editable path subpath within `tol` of `p`.
+/// Find the nearest editable non-clipping path subpath within `tol` of `p`.
 fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) -> Option<CurvePick> {
     let tol2 = tol * tol;
     let root = crate::ordinary_isolation(doc, isolation);
+    let editable = doc.editable();
     let mut best: Option<(f64, CurvePick)> = None;
     let mut inspect_node = |id: NodeId, path: &PathData| {
-        if !doc.is_editable(id) {
+        if !editable(id) {
             return;
         }
         for (idx, sp) in path.subpaths.iter().enumerate() {
@@ -179,12 +183,12 @@ fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) 
                 continue;
             }
             match &node.kind {
-                NodeKind::Path { path, guide: false, .. } => inspect(node.id, path),
+                NodeKind::Path { path, guide: false, clipping: false, .. } => inspect(node.id, path),
                 NodeKind::Compound { children, .. } => {
                     for c in children {
                         if c.visible
                             && !c.locked
-                            && let NodeKind::Path { path, guide: false, .. } = &c.kind
+                            && let NodeKind::Path { path, guide: false, clipping: false, .. } = &c.kind
                         {
                             inspect(c.id, path);
                         }
@@ -222,28 +226,37 @@ impl ParallelOffsetTool {
     fn clear_pick(&mut self) {
         self.picked = None;
         self.preview.clear();
+        self.preview_side = None;
         self.picked_state = None;
     }
 
     fn rebuild_preview(&mut self) {
         let Some(picked) = &self.picked else {
             self.preview.clear();
+            self.preview_side = None;
             return;
         };
         if !self.live_preview {
             self.preview.clear();
+            self.preview_side = Some(self.side);
             return;
         }
         let copies = offset_subpath_copies(&picked.source_subpath, self.distance * self.side, self.count, self.joins, self.miter_limit);
         self.preview = copies.into_iter().map(|p| p.to_bezpath()).collect();
+        self.preview_side = Some(self.side);
     }
 
     fn refresh_preview(&mut self, pointer: Point) {
         let Some(picked) = &self.picked else {
             self.preview.clear();
+            self.preview_side = None;
             return;
         };
-        self.side = side_for_point(&picked.source_subpath, pointer);
+        let next_side = side_for_point(&picked.source_subpath, pointer);
+        if self.preview_side == Some(next_side) {
+            return;
+        }
+        self.side = next_side;
         self.rebuild_preview();
     }
 
@@ -267,10 +280,14 @@ impl ParallelOffsetTool {
         let Some(last) = &self.last_offset else {
             return false;
         };
+        let editable = cx.doc.editable();
         self.last_offset_state == Some(state(cx))
             && !last.created_ids.is_empty()
             && cx.selection.objects == last.created_ids
-            && last.created_ids.iter().all(|&id| cx.doc.is_editable(id) && matches!(cx.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { .. })))
+            && last
+                .created_ids
+                .iter()
+                .all(|&id| editable(id) && matches!(cx.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { clipping: false, .. })))
     }
 }
 
@@ -295,6 +312,7 @@ impl Tool for ParallelOffsetTool {
                 if let Some(picked) = self.picked.take() {
                     let side = side_for_point(&picked.source_subpath, ev.pos);
                     self.preview.clear();
+                    self.preview_side = None;
                     self.picked_state = None;
                     self.hover = None;
                     self.last_offset = None;
@@ -326,6 +344,7 @@ impl Tool for ParallelOffsetTool {
                 } else if let Some(hit) = pick_curve_at(cx.doc, cx.isolation, ev.pos, reach(cx)) {
                     self.clear_last_offset();
                     self.hover = None;
+                    self.preview_side = None;
                     self.picked = Some(hit);
                     self.picked_state = Some(state(cx));
                     self.refresh_preview(ev.pos);
@@ -496,7 +515,10 @@ impl Tool for ParallelOffsetTool {
             "distance" => crate::option_check::number(key, value, DISTANCE_RANGE.0, DISTANCE_RANGE.1),
             "step" => crate::option_check::number(key, value, STEP_RANGE.0, STEP_RANGE.1),
             "count" => crate::option_check::whole(key, value, u64::from(COUNT_RANGE.0), u64::from(COUNT_RANGE.1)),
-            "side" => crate::option_check::number(key, value, -1.0, 1.0),
+            "side" => match value.as_f64() {
+                Some(s) if s == 1.0 || s == -1.0 => Ok(()),
+                _ => Err("`side` must be 1 or -1".into()),
+            },
             "joins" => crate::option_check::one_of(key, value, &["miter", "round", "bevel"]),
             "miterLimit" => crate::option_check::number(key, value, MITER_LIMIT_RANGE.0, MITER_LIMIT_RANGE.1),
             "deleteOriginal" | "livePreview" => crate::option_check::boolean(key, value),
@@ -505,12 +527,15 @@ impl Tool for ParallelOffsetTool {
     }
 
     fn set_option(&mut self, key: &str, value: &Value) {
+        let mut preview_changed = false;
         match key {
             "distance" => {
                 if let Some(d) = value.as_f64()
                     && d.is_finite()
                 {
-                    self.distance = d.clamp(DISTANCE_RANGE.0, DISTANCE_RANGE.1);
+                    let next = d.clamp(DISTANCE_RANGE.0, DISTANCE_RANGE.1);
+                    preview_changed = next != self.distance;
+                    self.distance = next;
                 }
             }
             "step" => {
@@ -522,18 +547,22 @@ impl Tool for ParallelOffsetTool {
             }
             "count" => {
                 if let Some(c) = value.as_u64() {
-                    self.count = (c as u32).clamp(COUNT_RANGE.0, COUNT_RANGE.1);
+                    let next = (c as u32).clamp(COUNT_RANGE.0, COUNT_RANGE.1);
+                    preview_changed = next != self.count;
+                    self.count = next;
                 }
             }
             "side" => {
                 if let Some(s) = value.as_f64()
-                    && s.is_finite()
+                    && (s == 1.0 || s == -1.0)
                 {
-                    self.side = if s < 0.0 { -1.0 } else { 1.0 };
+                    preview_changed = s != self.side;
+                    self.side = s;
                 }
             }
             "joins" => {
                 if let Some(j) = value.as_str().and_then(CornerJoin::from_key) {
+                    preview_changed = j != self.joins;
                     self.joins = j;
                 }
             }
@@ -541,7 +570,9 @@ impl Tool for ParallelOffsetTool {
                 if let Some(m) = value.as_f64()
                     && m.is_finite()
                 {
-                    self.miter_limit = m.clamp(MITER_LIMIT_RANGE.0, MITER_LIMIT_RANGE.1);
+                    let next = m.clamp(MITER_LIMIT_RANGE.0, MITER_LIMIT_RANGE.1);
+                    preview_changed = next != self.miter_limit;
+                    self.miter_limit = next;
                 }
             }
             "deleteOriginal" => {
@@ -551,12 +582,15 @@ impl Tool for ParallelOffsetTool {
             }
             "livePreview" => {
                 if let Some(on) = value.as_bool() {
+                    preview_changed = on != self.live_preview;
                     self.live_preview = on;
                 }
             }
             _ => {}
         }
-        self.rebuild_preview();
+        if preview_changed {
+            self.rebuild_preview();
+        }
     }
 }
 
@@ -659,6 +693,24 @@ mod tests {
         assert!((tool.options()["distance"].as_f64().expect("distance") - DISTANCE).abs() < 1e-6);
         tool.notify(&cx1, ADJUSTED_NOTIFY);
         assert!((tool.options()["distance"].as_f64().expect("distance") - (DISTANCE + STEP)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn picker_skips_clipping_masks_and_side_rejects_non_unit_values() {
+        let mut doc = Document::new(400.0, 400.0);
+        let clip_id = doc.alloc_id();
+        let sp = SubPath::new(vec![Anchor::corner(Point::new(100.0, 50.0)), Anchor::corner(Point::new(100.0, 200.0))], false);
+        let clip_node =
+            Node::new(clip_id, NodeKind::Path { path: PathData::single(sp), rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().expect("layer").push(Arc::new(clip_node));
+
+        assert!(pick_curve_at(&doc, None, Point::new(100.0, 120.0), 10.0).is_none(), "clipping mask must not be picked");
+
+        let tool = ParallelOffsetTool::default();
+        assert!(tool.check_option("side", &json!(1)).is_ok());
+        assert!(tool.check_option("side", &json!(-1)).is_ok());
+        assert!(tool.check_option("side", &json!(0)).is_err());
+        assert!(tool.check_option("side", &json!(2)).is_err());
     }
 
     #[test]
