@@ -332,9 +332,9 @@ fn starts_group(m: &[u8], last: usize) -> bool {
         b')' | b']' | b'}' | b'!' | b'?' => false,
         c if is_ident(c) || c >= 0x80 => {
             let word = word_before(m, last);
-            // A lifetime comes before a type.
-            let is_lifetime = m[..last + 1 - word.len()].ends_with(b"'");
-            is_lifetime || [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word)
+            // A label or a lifetime: `break 'done (a,)`, `&'a (A,)`.
+            m[..last + 1 - word.len()].ends_with(b"'")
+                || [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word)
         }
         _ => true,
     }
@@ -919,7 +919,9 @@ mod tests {
         let edited = WAITS.replace("n.count(), 1", "n.count(), 2");
         assert_eq!(since(&[(A, WAITS)], &[(A, &edited), (B, WAITS)]), [sleep(B, 4)], "the code stays and is edited");
         let rewritten = "#[test]\nfn waits() {\n    let mut list = read();\n    list.sort();\n    list.dedup();\n    assert_eq!(list, [1, 2]);\n}\n";
-        assert_eq!(since(&[(A, WAITS)], &[(A, rewritten), (B, WAITS)]), [sleep(B, 4)], "the code stays with another body");
+        // Only three of the nine lines are kept.
+        let long = WAITS.replace("    let n = start();\n", "    let n = start();\n    n.add(1);\n    n.add(2);\n    n.add(3);\n");
+        assert_eq!(since(&[(A, &long)], &[(A, rewritten), (B, &long)]), [sleep(B, 7)], "the code stays with another body");
         let visible = rewritten.replace("fn waits()", "pub(crate) fn waits()");
         assert_eq!(since(&[(A, WAITS)], &[(A, &visible), (B, WAITS)]), [sleep(B, 4)], "the code stays with another visibility and body");
         let other = rewritten.replace("fn waits()", "async fn waits()");
@@ -1016,6 +1018,17 @@ mod tests {
     }
 
     #[test]
+    fn words_that_become_a_message_with_the_move_make_a_new_hit() {
+        let code = "crates/a/src/load.rs";
+        let to = "crates/a/src/load/tests.rs";
+        let test = "#[test]\nfn cuts() {\n    assert!(notes()[0].contains(\"the rest was left out\"));\n}\n";
+        let message = |text: &str| format!("pub(crate) const CUT: &str = \"{text}\";\n");
+        let (same, other) = (message("the rest was left out at the limit"), message("some of the rows were dropped"));
+        assert_eq!(since(&[(code, &same), (A, test)], &[(code, &same), (to, test)]), [], "a message before the move");
+        assert_eq!(since(&[(code, &other), (A, test)], &[(code, &same), (to, test)]), [(to.to_owned(), 3, "copied-message")]);
+    }
+
+    #[test]
     fn other_line_breaks_are_the_same_code() {
         let test = |call: &str| format!("#[test]\nfn waits() {{\n    let n = {call};\n    assert_eq!(n, 1);\n}}\n");
         let (long, short) = (test("run(\n        first,\n        thread::sleep(D),\n    )"), test("run(first, thread::sleep(D))"));
@@ -1029,6 +1042,9 @@ mod tests {
         let tuple = test("(\n        thread::sleep(D),\n    )");
         assert_eq!(since(&[(A, &tuple)], &[(B, &test("(thread::sleep(D),)"))]), [], "a tuple of one element");
         assert_eq!(since(&[(A, &tuple)], &[(B, &tuple.replace("(D),", "(D)"))]), [sleep(B, 4)], "no tuple without its comma");
+        let given = |tuple: &str| test(&format!("'done: loop {{\n        break 'done {tuple};\n    }}"));
+        let broken = given("(\n            thread::sleep(D),\n        )");
+        assert_eq!(since(&[(A, &broken)], &[(B, &given("(thread::sleep(D),)"))]), [], "a tuple after a label");
     }
 
     #[test]
@@ -1043,9 +1059,21 @@ mod tests {
         assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
         assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
         let whole = |src: &str| joined(&keys(src), 1..=src.lines().count()).0;
-        let calls = [("f", false), ("f::<A>", false), ("vec!", false)];
-        let types = [("&mut ", true), ("&'static ", true), ("&'a ", true), ("&'_ ", true), ("fn f() -> ", true)];
-        let starts = calls.into_iter().chain(types).chain([("return ", true), ("f(b, ", true)]);
+        let starts = [
+            ("f", false),
+            ("f::<A>", false),
+            ("vec!", false),
+            ("break 'done f", false),
+            ("&mut ", true),
+            ("return ", true),
+            ("break ", true),
+            ("break 'done ", true),
+            ("&'static ", true),
+            ("&'a ", true),
+            ("&'_ ", true),
+            ("fn f() -> ", true),
+            ("f(b, ", true),
+        ];
         for element in ["f::<Vec<A>, B>(a)", "|a, b| c", "move |a, b| -> R<(), ()> { c }"] {
             assert_ne!(whole(&format!("(\n    {element},\n)")), whole(&format!("({element})")), "{element}");
         }
