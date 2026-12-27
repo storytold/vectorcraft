@@ -200,6 +200,11 @@ fn halftone_stretches_a_strip_three_pixels_wide() {
     let src = image(3, 48, |x, _| gray([10, 60, 200][x]));
     let out = run("sketch.halftonePattern", json!({"contrast": 50}), &src, 3, 48);
     assert!(mean(&out, 3, 0..1, 0..48) < mean(&out, 3, 2..3, 0..48) - 128.0);
+    // The column in the middle is as dark as the first one, so the white point comes from the last.
+    let src = image(3, 48, |x, _| gray([90, 90, 180][x]));
+    let out = run("sketch.halftonePattern", json!({}), &src, 3, 48);
+    let (dark, light) = (mean(&out, 3, 0..1, 0..48), mean(&out, 3, 2..3, 0..48));
+    assert!(dark < 60.0 && light > 200.0, "{dark} {light}");
 }
 
 /// A gap in an object one or two pixels high is open too: it counts as white.
@@ -213,6 +218,23 @@ fn a_gap_in_a_thin_object_counts_as_white() {
         let (whole, open) = (beside("sketch.halftonePattern", 0..0), beside("sketch.halftonePattern", 40..68));
         assert!(open < whole - 40.0, "Halftone Pattern {h}: {open} {whole}");
     }
+    // A gap in one of two rows.
+    let strip =
+        |gap: std::ops::Range<usize>| image(96, 2, |x, y| if y == 0 && gap.contains(&x) { [0; 4] } else { gray(if x < 24 { 40 } else { 120 }) });
+    let beside = |gap| mean(&run("sketch.halftonePattern", json!({}), &strip(gap), 96, 2), 96, 72..90, 1..2);
+    let (whole, open) = (beside(0..0), beside(30..70));
+    assert!(open < whole - 40.0, "{open} {whole}");
+}
+
+/// A mark too faint to see still has its color once Water Paper spreads it.
+#[test]
+fn water_paper_keeps_the_color_of_a_faint_mark() {
+    let (w, h) = (161, 161);
+    let src = image(w, h, |x, y| if (x, y) == (80, 80) { [0, 0, 0, 3] } else { [0; 4] });
+    let place = PixelSpace { px: 0.1, to_doc: Affine::scale(0.1), ..space(w, h) };
+    let mut out = src.clone();
+    fx("sketch.waterPaper", json!({"fiberLength": 3, "brightness": 50, "contrast": 50})).apply(&mut out, w, h, &place);
+    assert_eq!(out, src);
 }
 
 #[test]

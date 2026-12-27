@@ -182,7 +182,13 @@ pub(super) fn halftone_pattern(px: &mut [[u8; 4]], w: usize, h: usize, space: &P
     }
     let ends = || {
         let mut covered: Vec<_> = tones.v.iter().zip(px.iter()).filter(|(_, p)| p[3] > 0).map(|(v, _)| *v).collect();
-        let mut inside: Vec<_> = tones.v.iter().enumerate().filter(|(i, _)| bounds.encloses(place.at(i % w, i / w))).map(|(_, v)| *v).collect();
+        // A clear pixel on a side has the tone next to it, but in a thin object it is an opening.
+        let tone = |i: usize, v: f32| {
+            let q = place.at(i % w, i / w);
+            let opening = px[i][3] == 0 && !bounds.holds(q);
+            bounds.encloses(q).then_some(if opening { 1.0 } else { v })
+        };
+        let mut inside: Vec<_> = tones.v.iter().enumerate().filter_map(|(i, v)| tone(i, *v)).collect();
         let low = tone_at_share(&mut covered, HALFTONE_ENDS)?;
         let high_share = 1.0 - HALFTONE_ENDS;
         let high = match tone_at_share(&mut inside, high_share) {
@@ -399,7 +405,8 @@ fn mean_and_deviation(px: &[[u8; 4]], field: &Field) -> (f64, f64) {
 /// shadows and lower midtones are dark, broken into clumps by darker cracks, and the lighter tones
 /// rise from them to light paper with dark specks. The higher `density` (0..50), the more of the
 /// midtones rise. `foreground` (0..50) darkens the shadows and `background` (0..50) lightens the
-/// paper. A picture with a full range of tones is spread about its mean, and an even one stays dark.
+/// paper. A picture of varied tones is spread about its mean, but not one of mostly blacks and whites.
+/// One of nearly even dark or middle tones stays dark.
 pub(super) fn reticulation(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, density: f64, foreground: f64, background: f64) {
     if !(density.is_finite() && foreground.is_finite() && background.is_finite()) {
         return;
@@ -557,7 +564,9 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     };
     let over = |mut sums: Field, cover: &Field, unreached: f32| {
         for (v, a) in sums.v.iter_mut().zip(&cover.v) {
-            *v = if *a > 1e-4 { (*v / a).clamp(0.0, 1.0) } else { unreached };
+            // However little a faint mark covers once it is spread, it keeps its color. What is
+            // left below that is rounding.
+            *v = if *a > 1e-9 { (*v / a).clamp(0.0, 1.0) } else { unreached };
         }
         sums
     };

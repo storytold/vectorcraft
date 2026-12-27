@@ -196,16 +196,24 @@ fn stamp_draws_a_part_as_it_draws_the_whole() {
         // A slanted side, so that a part has other bounds than the whole.
         if x + y < 190 { [v, v, v, 255] } else { [0; 4] }
     };
-    let stamp = fx("sketch.stamp", json!({"smoothness": 1}));
-    let reach = stamp.reach(1.0).expect("Stamp has a reach").ceil() as usize;
-    let whole = run("sketch.stamp", json!({"smoothness": 1}), &image(w, h, art), w, h);
-    let mut part = image(w - from, h, |x, y| art(x + from, y));
-    stamp.apply(&mut part, w - from, h, &PixelSpace { to_doc: Affine::translate((from as f64, 0.0)), ..space(w, h) });
-    for (x, y) in (from + reach..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
-        assert!(at(&whole, w, x, y).abs_diff(at(&part, w - from, x - from, y)) <= 1, "({x}, {y})");
+    // At 72 and at 96 ppi.
+    for (smoothness, px) in [(1, 1.0), (3, 0.75)] {
+        let stamp = fx("sketch.stamp", json!({ "smoothness": smoothness }));
+        let reach = (stamp.reach(1.0).expect("Stamp has a reach") / px).ceil() as usize;
+        let mut whole = image(w, h, art);
+        let place = PixelSpace { px, to_doc: Affine::scale(px), ..space(w, h) };
+        stamp.apply(&mut whole, w, h, &place);
+        let mut part = image(w - from, h, |x, y| art(x + from, y));
+        let moved = Affine::translate((from as f64 * px, 0.0)) * Affine::scale(px);
+        stamp.apply(&mut part, w - from, h, &PixelSpace { to_doc: moved, ..place });
+        for (x, y) in (from + reach..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+            assert!(at(&whole, w, x, y).abs_diff(at(&part, w - from, x - from, y)) <= 1, "({x}, {y}) at {px}");
+        }
     }
-    let farther = fx("sketch.stamp", json!({"smoothness": 50})).reach(1.0);
-    assert!(farther.is_some_and(|r| r > reach as f64), "{farther:?}");
+    let [near, far] = [1, 50].map(|smoothness| fx("sketch.stamp", json!({ "smoothness": smoothness })).reach(1.0).unwrap());
+    // The surroundings read 15 pixels and the ink 9 at Smoothness 3 and 96 ppi.
+    let fine = fx("sketch.stamp", json!({"smoothness": 3})).reach(1.0).unwrap();
+    assert!(near < fine && fine >= 24.0 * 0.75 && fine < far, "{near} {fine} {far}");
 }
 
 #[test]

@@ -70,12 +70,16 @@ pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpac
         let (own, a, b) = (tones.v[k], rising.v[k], falling.v[k]);
         share((a - own).abs().min((b - own).abs()), 0.0, 0.01)
     });
+    // Each of these is as large as the raster, so they go once they are read.
+    drop((rising, falling));
     let near = specks.highest(pixels(2.0)).blur(pixels(0.8));
     let much = specks.blur(pixels(DETAILED[0]));
     let full = field(&|k| share(much.v[k], 0.4, 0.2)).highest(pixels(DETAILED[1])).blur(pixels(1.0));
+    drop(much);
 
     let (above, below) = (strokes.highest(next), strokes.lowest(next));
     let uneven = field(&|k| share(above.v[k] - below.v[k], 0.0, 0.006)).highest(next).blur(pixels(0.8));
+    drop(below);
     let beside = strokes.clone().blur(pixels(1.2));
     let dark = 0.276 + 0.0036 * (balance.clamp(0.0, 100.0) as f32 - 50.0);
     let range = 0.243 - 0.009 * bold;
@@ -87,6 +91,7 @@ pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpac
         // The strokes' tones are rounded, which leaves a trace of detail along plain edges too.
         near.v[k] * ink + share(near.v[k], 0.4, 0.4) * line.min(0.4)
     });
+    drop((above, uneven, beside));
 
     // An edge that rises to the right is still steep in the tones smeared that way.
     let smeared = tones.mean_along(RIGHT * STROKE, &place, Some(&bounds));
@@ -148,9 +153,10 @@ fn stamp_softness(smoothness: f64) -> f64 {
     0.35 + 0.52 * smoothness.clamp(1.0, 50.0)
 }
 
-/// How far (points) Stamp reaches: a pixel's surroundings, and what its ink is softened by.
+/// How far (points) Stamp reaches: a pixel's surroundings, and what its ink is softened by. Each of
+/// the two softenings reads whole pixels, up to 1.75 past three times its σ.
 pub(super) fn stamp_reach(smoothness: f64) -> f64 {
-    3.0 * (STAMP_SURROUNDINGS + stamp_softness(smoothness)) + 1.0
+    3.0 * (STAMP_SURROUNDINGS + stamp_softness(smoothness)) + 3.5
 }
 
 /// Stamp: the object as solid black and white, like a rubber stamp. The darkest areas print whole;

@@ -249,8 +249,8 @@ pub enum PixelFx {
     /// (1..15) says and rounded by `smoothness` (1..15).
     BasRelief { detail: f64, smoothness: f64, light: Light },
     /// Sketch › Charcoal: dark detailed areas hatched along both diagonals, as fine as `detail`
-    /// (0..5) says, and outlines inside dark flat areas, broader the higher `thickness` (1..7) is;
-    /// `balance` (0..100) sets how far into the lights the charcoal reaches.
+    /// (0..5) says, and lines along edges that rise to the right. Above 1, `thickness` (1..7) adds
+    /// outlines inside dark flat areas, broader the higher it is; `balance` (0..100) sets how far into the lights the charcoal reaches.
     Charcoal { thickness: f64, detail: f64, balance: f64 },
     /// Sketch › Photocopy: ink where a pixel is darker than its surroundings, which `detail`
     /// (1..24) widens, as dense as `darkness` (1..50) says.

@@ -147,6 +147,10 @@ impl Field {
     fn line(&self, half: Vec2, place: &Place) -> (Vec2, usize) {
         let [a, b, c, d, _, _] = place.to_px.as_coeffs();
         let dir = Vec2::new(a * half.x + c * half.y, b * half.x + d * half.y);
+        // Pixels too small to count along the line: each window holds its own pixel only.
+        if !dir.is_finite() {
+            return (Vec2::ZERO, 0);
+        }
         // A window wider than the raster holds no more than one as wide.
         (dir, dir.x.abs().max(dir.y.abs()).round().min(self.w.max(self.h) as f64) as usize)
     }
@@ -274,6 +278,14 @@ mod tests {
                     assert!((median.v[k] - want.1).abs() < 1e-5, "median {k} {n} ({dx}, {dy}): {} {want:?}", median.v[k]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_line_of_no_finite_length_holds_its_own_pixel() {
+        let (f, place) = (field(), Place::new(&space(W, H), W, H).unwrap());
+        for half in [Vec2::new(f64::INFINITY, 1.0), Vec2::new(1.0, f64::NAN)] {
+            assert_eq!(f.mean_along(half, &place, None).v, f.v, "{half:?}");
         }
     }
 
