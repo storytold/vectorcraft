@@ -51,6 +51,7 @@ mod live;
 mod marks;
 mod member_images;
 mod offset;
+mod passes;
 pub mod pixel;
 mod placed;
 mod placed_image;
@@ -130,6 +131,7 @@ pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks
 pub use member_images::drawn_container;
 pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
+pub use passes::{beside_pixels, draws_art_again, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
 pub use placed_image::PlacedImage;

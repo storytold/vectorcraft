@@ -1037,34 +1037,68 @@ impl Rules<'_> {
         }
     }
 
-    /// Shadows and glows as `box-shadow` (type: `text-shadow`), a Gaussian blur as `filter`. A drop
-    /// shadow with Darkness is left out and the art marked unsupported.
+    /// Shadows and glows as `box-shadow` (type: `text-shadow`), and Gaussian blurs as `filter`, which
+    /// blurs the shadows listed before it too. A shadow or outer glow listed after a blur is a
+    /// `drop-shadow()` in the filter, cast from the blurred art. The glow is fainter there than on the
+    /// canvas, where it falls from the blurred art's whole shape. A drop shadow with Darkness, and an
+    /// Inner Glow listed after a shadow, glow or blur, are left out and the art marked unsupported.
     fn effects(&mut self, n: &Node, text: bool, art: &mut Art) {
         let fx = &n.appearance.effects;
         if fx.iter().any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id)) {
             art.unsupported("live effects");
         }
         let mut shadows = vec![];
-        let mut filter = None;
+        let mut filter = vec![];
+        let (mut painted, mut blurred) = (false, false);
         for f in vectorcraft_effects::raster_effects_of(fx, n.id.0) {
-            match f {
-                RasterFx::DropShadow { darkness: Some(_), .. } => art.unsupported("drop shadows with Darkness"),
+            let follows_paint = painted;
+            painted = vectorcraft_effects::paints_silhouette(painted, std::slice::from_ref(&f));
+            let below = match f {
+                RasterFx::DropShadow { darkness: Some(_), .. } => {
+                    art.unsupported("drop shadows with Darkness");
+                    continue;
+                }
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {
-                    shadows.push(format!("{} {} {} {}", self.len(dx), self.len(dy), self.len(blur), color_css(&color, opacity)))
+                    (format!("{} {}", self.len(dx), self.len(dy)), blur, color_css(&color, opacity))
                 }
-                RasterFx::OuterGlow { opacity, blur, color, .. } => shadows.push(format!("0 0 {} {}", self.len(blur), color_css(&color, opacity))),
-                RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text => {
-                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), color_css(&color, opacity)))
+                RasterFx::OuterGlow { opacity, blur, color, .. } => {
+                    if blurred && opacity > 0.0 {
+                        art.unsupported("an outer glow on blurred art");
+                    }
+                    ("0 0".into(), blur, color_css(&color, opacity))
                 }
-                RasterFx::GaussianBlur { radius, .. } => filter = Some(format!("blur({})", self.len(radius / 2.0))),
-                RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => art.unsupported("inner glows or feathering"),
-                RasterFx::Pixel(_) | RasterFx::Rasterize(_) => art.unsupported("pixel effects"),
+                RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text && !follows_paint => {
+                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), color_css(&color, opacity)));
+                    continue;
+                }
+                RasterFx::GaussianBlur { radius, .. } => {
+                    filter.push(format!("blur({})", self.len(radius / 2.0)));
+                    blurred |= radius > 0.0;
+                    continue;
+                }
+                RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => {
+                    art.unsupported("inner glows or feathering");
+                    continue;
+                }
+                RasterFx::Pixel(_) | RasterFx::Rasterize(_) => {
+                    art.unsupported("pixel effects");
+                    continue;
+                }
+            };
+            let (offset, blur, color) = below;
+            if blurred {
+                // `drop-shadow()` takes a standard deviation, which is half the blur of a `box-shadow`.
+                filter.push(format!("drop-shadow({offset} {} {color})", self.len(blur / 2.0)));
+            } else {
+                shadows.push(format!("{offset} {} {color}", self.len(blur)));
             }
         }
         if !shadows.is_empty() {
             art.props.push((if text { "text-shadow" } else { "box-shadow" }, shadows.join(", ")));
         }
-        art.props.extend(filter.map(|f| ("filter", f)));
+        if !filter.is_empty() {
+            art.props.push(("filter", filter.join(" ")));
+        }
     }
 }
 

@@ -18323,8 +18323,8 @@ makes, and 32 for each symbol instance whose art is measured. Past any of these 
 the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
 moves the object by the box measured without those effects.
 Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
-the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
-and glows before them. Blurs and filters change the art separately. A 100 pt square with
+the ink of its glyphs without the reach of its raster effects. Each effect is measured around what the effects listed
+before it paint: a shadow after a blur falls from the blurred art. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
@@ -23870,7 +23870,8 @@ the 3D asset's Format is picked in Asset Export, with USDA first; the file layou
 selected objects (or `ids`) with, one rule per object, as Window › CSS Properties shows it: a rectangle's or ellipse's
 fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its stroke as `border`, its corners as
 `border-radius`; type's font, `color`, spacing and alignment; opacity, blend mode, shadows and glows (`box-shadow`,
-`text-shadow`) and blur (`filter`). Layers and plain groups stand for what they hold. Properties SVG export writes too
+`text-shadow`) and blur (`filter`, with `drop-shadow()` for a shadow or outer glow listed after a blur; the glow is approximate, with `unsupported`). An inner glow
+listed after a shadow, a glow or a blur is left out with `unsupported`. Layers and plain groups stand for what they hold. Properties SVG export writes too
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has

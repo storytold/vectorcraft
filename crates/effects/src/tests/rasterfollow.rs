@@ -756,8 +756,8 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     }
 }
 
-/// The room of several raster effects is what Use Preview Bounds measures: a shadow or glow paints
-/// around the ones before it, and a blur spreads the art alone.
+/// The room of several raster effects is what Use Preview Bounds measures: each paints around or
+/// spreads what the ones before it paint, so a blur before a shadow leaves other room than after it.
 #[test]
 fn the_room_of_several_raster_effects_is_their_visual_bounds() {
     let glow = || fx("stylize.outerGlow", json!({"blur": 5}));

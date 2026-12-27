@@ -1018,7 +1018,10 @@ fn reads_backdrop_within(n: &Node, left: &Cell<usize>) -> bool {
     if !n.visible || n.is_guide() {
         return false;
     }
-    let blends = |fx: &[Effect]| effects::raster_effects(fx).iter().any(|fx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal));
+    let blends = |fx: &[Effect]| {
+        let blends = |fx: &effects::RasterFx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal);
+        effects::beside_pixels(&effects::raster_effects(fx)).iter().any(blends)
+    };
     // The pieces of a compound path don't paint.
     let walks_members = n.children().is_some() && !matches!(n.kind, NodeKind::Compound { .. });
     let paint_blends = || {

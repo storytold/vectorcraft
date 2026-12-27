@@ -24,6 +24,11 @@
 //!   effects before it in the stack, and the shadows and glows after it, are drawn around it by
 //!   splitting the stack there ([`Renderer::raster_fx`]).
 //!
+//! The effects draw in the order they are listed in, each around what the ones before it paint. One
+//! pass draws shadows and outer glows, then the content through the effects that change its pixels,
+//! then inner glows. A stack in another order, such as a blur before a shadow, is drawn in several
+//! passes, split where [`effects::last_pass`] says.
+//!
 //! While [`crate::RenderOptions::interacting`], an object whose content only moved draws its
 //! cached shadows, glows and filtered content at its new place instead of running the effects
 //! again ([`Renderer::move_shadow`], [`Renderer::move_pixel_content`]).

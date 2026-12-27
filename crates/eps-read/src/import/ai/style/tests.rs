@@ -331,8 +331,8 @@ fn a_blur_that_is_off_is_read_at_any_document_scale() {
 
 #[test]
 fn a_blur_that_would_draw_in_another_order_is_not_simple() {
-    // GUARDS: the object was reshaped and then blurred, whichever the file listed first, and its
-    // shadow was cast from the unblurred object.
+    // GUARDS: the object was reshaped and then blurred, whichever the file listed first. A shadow or a
+    // Feather draws in the listed order, before the blur and after it.
     let blur = || basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n");
     let round = || basic("Adobe Round Corners", "5 /Real (radius) ,\n");
     let feather = || basic("Adobe Fuzzy Mask", "2 /Real (Radius) ,\n");
@@ -347,10 +347,9 @@ fn a_blur_that_would_draw_in_another_order_is_not_simple() {
         ([blur(), round()], false),
         ([hidden(blur()), round()], true),
         ([feather(), blur()], true),
-        ([blur(), feather()], false),
-        ([blur(), shadow()], false),
-        ([shadow(), blur()], false),
-        ([hidden(shadow()), blur()], true),
+        ([blur(), feather()], true),
+        ([blur(), shadow()], true),
+        ([shadow(), blur()], true),
         ([shadow(), round()], true),
     ] {
         let style = chain(&effects);
@@ -913,23 +912,22 @@ fn a_path_takes_raster_effects_on_single_fills_and_strokes() {
     let outer = || basic("Adobe Outer Glow", &glow_keys("sclr")); // brand-ok: the filter's name in the files
     let inner = || basic("Adobe Inner Glow", &format!("{}1 /Int (gtyp) ,\n", glow_keys("gclr"))); // brand-ok: the filter's name in the files
     let hidden = |effect: String| effect.replacen("1 /Visible", "0 /Visible", 1);
-    // The shadow and the outer glow are 34 points wide, and a blur twice its saved deviation.
+    // The effects of one fill or stroke draw in the order they are listed in, so none keeps the look.
     let cases = [
         ("a shadow", vec![], vec![shadow()], vec![], true),
         ("a feather on the fill and a blur on the stroke", vec![], vec![feather()], vec![blur(3.0)], true),
-        ("a blur and a shadow more than 4 times as wide", vec![], vec![blur(4.0), shadow()], vec![], true),
-        ("a blur and a shadow less than 4 times as wide", vec![], vec![blur(4.5), shadow()], vec![], false),
-        ("a shadow and a blur of both", vec![], vec![shadow(), blur(3.0)], vec![], false),
-        ("a blur and an outer glow of the blurred art", vec![], vec![blur(1.0), outer()], vec![], false),
-        ("a blur and a feather to the blurred art", vec![], vec![blur(3.0), feather()], vec![], false),
+        ("a blur and a shadow of the blurred art", vec![], vec![blur(4.5), shadow()], vec![], true),
+        ("a shadow and a blur of both", vec![], vec![shadow(), blur(3.0)], vec![], true),
+        ("a blur and an outer glow of the blurred art", vec![], vec![blur(1.0), outer()], vec![], true),
+        ("a blur and a feather of the blurred art", vec![], vec![blur(3.0), feather()], vec![], true),
         ("a feather and a blur of the feathered art", vec![], vec![feather(), blur(3.0)], vec![], true),
-        ("a blur and a shadow in the blurred art's colors", vec![], vec![blur(4.0), dark()], vec![], false),
+        ("a blur and a shadow in the blurred art's colors", vec![], vec![blur(4.0), dark()], vec![], true),
         ("a shadow in the art's colors", vec![], vec![dark()], vec![], true),
         ("a shadow and an outer glow", vec![], vec![shadow(), outer()], vec![inner()], true),
-        ("an inner glow and a shadow of both", vec![], vec![inner(), shadow()], vec![], false),
-        ("a shadow and an inner glow of both", vec![], vec![shadow(), inner()], vec![], false),
-        ("a shadow of the feathered art", vec![], vec![feather(), shadow()], vec![], false),
-        ("an inner glow and a feather of both", vec![], vec![inner(), feather()], vec![], false),
+        ("an inner glow and a shadow of both", vec![], vec![inner(), shadow()], vec![], true),
+        ("a shadow and an inner glow of both", vec![], vec![shadow(), inner()], vec![], true),
+        ("a shadow of the feathered art", vec![], vec![feather(), shadow()], vec![], true),
+        ("an inner glow and a feather of both", vec![], vec![inner(), feather()], vec![], true),
         ("a shadow and a feather that is off", vec![], vec![hidden(feather()), shadow()], vec![], true),
         ("an effect that reshapes the fill", vec![], vec![round()], vec![], false),
         ("an effect on the object too", vec![round()], vec![shadow()], vec![], false),

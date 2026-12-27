@@ -401,6 +401,36 @@ fn the_tiles_of_a_picture_draw_an_effect_on_one_grid() {
     }
 }
 
+/// What earlier effects paint is kept only as far as the view needs it when all of it is over the
+/// budget. An Inner Glow around it doesn't take the edge of that part for an edge of the art, and
+/// shadows in it still fall from one another.
+#[test]
+fn effects_after_others_draw_the_same_from_a_part_of_what_those_painted() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let blur = || ("blur.gaussian", json!({"radius": 1}));
+    let shadow = |x: f64| ("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "color": "#000000", "mode": "normal"}));
+    let glow = ("stylize.innerGlow", json!({"blur": 1, "opacity": 100, "color": "#ff0000", "mode": "normal"}));
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    // The effects, the corner of the 10 pt square in view, and the pixels of the budget: more than the
+    // view's part of the raster takes, and less than all of it.
+    for (name, effects, corner, budget) in [
+        ("an inner glow on blurred art", vec![blur(), glow], (18.0, 45.0), 40_000.0),
+        ("a shadow of stacked shadows", vec![shadow(3.0), shadow(3.0), blur(), shadow(8.0)], (39.0, 45.0), 60_000.0),
+    ] {
+        let d = doc_with(Rect::new(14.0, 40.0, 34.0, 60.0), Color::BLACK, effects);
+        let view = Affine::scale(10.0) * Affine::translate((-corner.0, -corner.1));
+        let draw = || Renderer::new().render(&d, 100, 100, view, &opts);
+        let whole = draw();
+        let kept = PIXEL_CONTENT_BUDGET.replace(budget);
+        let part = draw();
+        PIXEL_CONTENT_BUDGET.set(kept);
+        assert!(whole.pixel(50, 50)[0] < 20, "{name}: the view shows ink");
+        let apart = whole.pixels.iter().zip(&part.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(apart <= Some(6), "{name}: {apart:?}");
+    }
+}
+
 /// A Brush Strokes filter looks across some of its raster's pixels whatever their size, and they are
 /// as wide in a small tile at the picture's edge as in a whole one: both draw at the same scale.
 #[test]
@@ -3719,6 +3749,7 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
@@ -3776,6 +3807,7 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let child = Content { cache: None, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3841,6 +3873,7 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let blur_rect = Rect::new(3.0, 3.0, 9.0, 5.5);
         let child = Content { reach: blur_rect, object: blur_rect, ..content };
@@ -3886,6 +3919,7 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3945,6 +3979,7 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let before = crate::rasterize_band_fallbacks();
@@ -3994,6 +4029,7 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::Pixel(PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] })];
@@ -4043,6 +4079,7 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let outer = [RasterFx::Rasterize(effect)];
         let nested = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
@@ -4162,6 +4199,7 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         for reject in [false, true] {
@@ -4386,6 +4424,7 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let cached_child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(effect)];
@@ -4631,6 +4670,7 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
             kept: None,
             split: None,
             blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
@@ -8149,15 +8189,15 @@ fn effects_after_a_rasterize_image_over_its_limits_clip_type_as_the_frame_draws_
     }
 }
 
-/// Inner Glow over feathered type whose raster is made at a lower resolution to fit its budget ends
+/// Inner Glow over filtered type whose raster is made at a lower resolution to fit its budget ends
 /// at the baseline that the raster's pixels put the letter on, also when the kept raster draws.
 #[test]
-fn inner_glow_clips_feathered_type_to_the_reduced_grid() {
+fn inner_glow_clips_filtered_type_to_the_reduced_grid() {
     use super::pixels::PIXEL_CONTENT_BUDGET;
 
     let _fonts = fonts_steady();
     let effects =
-        [("stylize.feather", json!({"radius": 2})), ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}))];
+        [("sharpen.unsharpMask", json!({})), ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}))];
     let baseline = 40.61_f64;
     let d = type_page(Point::new(10.37, baseline), "H", false, &effects);
     let opts = page_options(crate::AntiAlias::Type);
@@ -8481,15 +8521,15 @@ fn type_clips_to_the_letters_after_an_inline_symbol_that_widened() {
     }
 }
 
-/// Inner Glow after a Rasterize clips to the letters where Feather drew them at a lower resolution
+/// Inner Glow after a Rasterize clips to the letters where a filter drew them at a lower resolution
 /// before it. The drop shadow is drawn first and makes the image that Inner Glow is then drawn over.
 #[test]
-fn inner_glow_over_a_kept_image_clips_to_the_letters_that_feather_drew() {
+fn inner_glow_over_a_kept_image_clips_to_the_letters_that_a_filter_drew() {
     use super::pixels::PIXEL_CONTENT_BUDGET;
 
     let _fonts = fonts_steady();
     let effects = [
-        ("stylize.feather", json!({"radius": 2})),
+        ("sharpen.unsharpMask", json!({})),
         point_pixels("type", false),
         ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})),
         ("stylize.dropShadow", json!({"x": 3, "y": 3, "blur": 1, "opacity": 100})),
@@ -8504,7 +8544,7 @@ fn inner_glow_over_a_kept_image_clips_to_the_letters_that_feather_drew() {
             r.snapped_clips.used_in(r.stamp).filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
         (pixels, regions)
     });
-    let [region] = regions[..] else { panic!("Feather and Inner Glow clip to the letters on one grid: {regions:?}") };
+    let [region] = regions[..] else { panic!("Inner Glow clips to the letters on one grid, under the shadow and over it: {regions:?}") };
     // An H stands on its baseline, so the region and the glow end there.
     let red = |row: &[u8; 240]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
     let end = pixels.as_chunks::<240>().0.iter().rposition(red).unwrap() + 1;

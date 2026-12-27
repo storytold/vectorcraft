@@ -1,11 +1,11 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{
-    Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, feather_outline, raster_bytes,
+    Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, StackPart, feather_outline, raster_bytes,
 };
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_owner, image_size, linear_key,
+    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_size, kept_image_owner, linear_key,
     margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
     restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap, view_margin,
 };
@@ -379,7 +379,7 @@ impl Renderer {
         let (size, around_budget) = margin_view(tile_side, (screen.width(), screen.height()), crop_budget(f.opts.dragging));
         let margin = view_margin(chain.iter().copied(), line, f.own_px(), size, around_budget).map(|(m, _)| m);
         let linear = linear_key(f.view);
-        let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
+        let key = content.cache.filter(|_| !content.part.cropped).map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
@@ -575,7 +575,8 @@ impl Renderer {
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         let charged = feathers_loose_art(content, &chain).then(|| self.draw_work());
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
-        let image = TileId::image(image_owner(content.node), colors, f.opts.plans_coverage());
+        let owner = kept_image_owner(content.node, content.kept.map_or(0, |kept| kept.effects));
+        let image = TileId::image(owner, colors, f.opts.plans_coverage());
         let side = tile_raster_side(tile_side, crop_margin, full, k);
         let tile = std::mem::replace(&mut self.tile_side, side);
         let (((mut pm, grid), lobe_fallback), nesting) = with_nesting(|| {
@@ -1611,7 +1612,9 @@ impl Renderer {
         if matches!(grid, SourceGrid::Filtered) {
             return None;
         }
-        if frame.opts.coverage_opacity && matches!(grid, SourceGrid::Output) {
+        // The pixels that earlier effects painted are the silhouette as they are. A Rasterize first in
+        // the chain replaces these with its image ([`Self::apply_pixel_chain`]).
+        if content.part.painted || (frame.opts.coverage_opacity && matches!(grid, SourceGrid::Output)) {
             return Some(pm.clone());
         }
         let opts = crate::RenderOptions { coverage_opacity: true, ..frame.opts.clone() };
@@ -1717,8 +1720,9 @@ impl Renderer {
                         image_outline = Some(bounds.to_path(0.1));
                     }
                     if let Some(art) = art.as_mut().filter(|_| i == 0 || r.white) {
-                        if bitmap {
-                            // The pixels a transparent Bitmap keeps are opaque whatever the art's opacity.
+                        if bitmap || content.part.painted {
+                            // The pixels a transparent Bitmap keeps are opaque whatever the art's opacity,
+                            // and the image of what earlier effects painted is the silhouette.
                             art.clone_from(pm);
                         } else {
                             r.apply(art.data_as_u8_slice_mut(), wz, hz, space, before, source_anti_alias);
@@ -2196,7 +2200,7 @@ impl Renderer {
                 node: n,
                 owner: None,
                 instance: None,
-                cache: Some((j + 1) << 8),
+                cache: Some((j + 1) * super::renderer::ITEM_SLOTS),
                 reach,
                 object: reach,
                 outline: brushed.map(|(g, _)| (&**g, FillRule::NonZero)).or(outline.as_ref().map(|g| (g, orule))),
@@ -2208,6 +2212,7 @@ impl Renderer {
                 // Effects that change the item's pixels draw it apart from the art below, so what they
                 // make blends with that art in the item's mode. Shadows and glows have modes of their own.
                 blend: crate::renderer::coverage_item(f, item).blend(),
+                part: StackPart::default(),
             };
             self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
@@ -2377,9 +2382,10 @@ fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, 
     bounds.inflate(outset, outset)
 }
 
-/// Whether a Feather in `chain` follows the pixels that `content` draws ([`Content::loose`]).
+/// Whether a Feather in `chain` follows the pixels that `content` draws ([`Content::loose`]), or those
+/// that earlier effects painted ([`super::entries::StackPart::painted`]).
 fn feathers_loose_art(content: &Content, chain: &[&RasterFx]) -> bool {
-    content.loose && chain.iter().any(|fx| matches!(fx, RasterFx::Feather { .. }))
+    (content.loose || content.part.painted) && chain.iter().any(|fx| matches!(fx, RasterFx::Feather { .. }))
 }
 
 /// Multiply each of `pm`'s premultiplied pixels by the matching value in `alphas` (0 clear, 255 kept).

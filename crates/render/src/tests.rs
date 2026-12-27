@@ -17,6 +17,7 @@ mod colrglyphs;
 mod container;
 mod curvedstrokeedges;
 mod dither;
+mod effectorder;
 pub(super) mod fontchange;
 mod framebuffer;
 mod freeform;

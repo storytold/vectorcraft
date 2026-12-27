@@ -66,6 +66,23 @@ pub(super) struct Content<'a> {
     /// The blend mode that the pixels effects make of this content are drawn with: that of the fill
     /// or stroke it is.
     pub(super) blend: vectorcraft_doc::color::BlendMode,
+    /// How a split of the effect stack leaves this content.
+    pub(super) part: StackPart,
+}
+
+/// The part of a split effect stack that a [`Content`] belongs to ([`Renderer::raster_fx`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct StackPart {
+    /// Whether the content's silhouette is what the effects before the split painted
+    /// ([`effects::paints_silhouette`]): Feather and Inner Glow then follow the alpha of its pixels.
+    pub(super) painted: bool,
+    /// Whether the content is drawn from an image that covers only what this frame needs, so no
+    /// raster made of it is kept for another frame.
+    pub(super) cropped: bool,
+    /// How many splits between drawing passes the content lies inside.
+    pub(super) splits: usize,
+    /// How many effects of the stack come before this part.
+    pub(super) start: usize,
 }
 
 impl Content<'_> {
@@ -82,19 +99,25 @@ impl Content<'_> {
     }
 }
 
-/// The image of the last Rasterize before a split in an effect stack ([`Renderer::raster_fx`]). It
-/// is made the first time the effects after the split draw the content and drawn from here the
-/// other times, so the content before the split is drawn once.
+/// The image of the last Rasterize before a split in an effect stack ([`Renderer::raster_fx`]), or
+/// what the drawing passes before a split paint. It is made the first time the effects after the
+/// split draw the content and drawn from here the other times, so the content before the split is
+/// drawn once.
 pub(crate) struct Kept {
     /// Where the effects after the split take the content from
     /// ([`super::raster::carried_window`]).
     pub(super) window: Rect,
     /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
-    /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
+    /// [`Renderer::rasterize_image`]'s limits or holds drawing passes: the content is then drawn in that
+    /// frame.
     pub(super) frame: Option<(Affine, f64, f64)>,
     /// In a picture drawn in tiles, the pixels of the longer side of a whole tile's window in
     /// [`Self::frame`]: the image is drawn at one scale in all the tiles.
     pub(super) tile_side: Option<u32>,
+    /// How many effects from the start of the stack the image holds when it is kept for the shadows
+    /// and glows of a later drawing pass, which tells it apart from the object's other images. 0 for
+    /// the image of a Rasterize.
+    pub(super) effects: usize,
     /// The kept pixels of each [`KeptMode`].
     images: [std::cell::RefCell<Option<KeptImage>>; 3],
     /// The symbols that making each of them charged.
@@ -269,11 +292,18 @@ impl Kept {
         Self { window, frame, tile_side, ..Self::empty(false) }
     }
 
+    /// Keep what the first `effects` effects of the stack paint, for the shadows and glows of a later
+    /// drawing pass ([`Self::effects`]).
+    pub(super) fn for_pass(effects: usize, window: Rect, frame: (Affine, f64, f64), tile_side: Option<u32>) -> Self {
+        Self { effects, ..Self::for_split(window, Some(frame), tile_side) }
+    }
+
     fn empty(shared: bool) -> Self {
         Self {
             window: Rect::ZERO,
             frame: None,
             tile_side: None,
+            effects: 0,
             images: Default::default(),
             works: Default::default(),
             bands: Default::default(),

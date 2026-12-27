@@ -2328,8 +2328,8 @@ fn artboard_bounds_fit_a_feathered_piece_from_its_shadow() {
     assert_eq!(renderer.art_bounds_on(&d, board), on, "cached bounds keep the piece whole");
 }
 
-/// A shadow at 0% opacity adds nothing to the bounds of a piece, and a blur of the layer does not
-/// spread its shadow, which ends at x 250.
+/// A shadow at 0% opacity adds nothing to the bounds of a piece, and a blur listed after a shadow
+/// spreads the shadow, which ends at x 250 without it, as far as it spreads the piece.
 #[test]
 fn artboard_bounds_end_where_a_layers_shadow_paints() {
     let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -2350,10 +2350,10 @@ fn artboard_bounds_end_where_a_layers_shadow_paints() {
     assert!(shadow.is_none(), "an artboard where only a clear shadow falls has no art: {shadow:?}");
     let [near, shadow] = on_boards(100, 20);
     assert!(near.is_some_and(|b| b.x0 < -29.0), "the blur spreads the pieces: {near:?}");
-    assert!(shadow.is_some_and(|b| b.x1 > 249.0 && b.x1 < 251.0), "the blur leaves the shadow's edge: {shadow:?}");
+    assert!(shadow.is_some_and(|b| b.x1 > 279.0 && b.x1 < 281.0), "the blur spreads the shadow 30 pt too: {shadow:?}");
 }
 
-/// Feather clips the blur listed before it to a piece's outline, and Rasterize with Create Clipping
+/// Feather fades what the blur listed before it paints past a piece, and Rasterize with Create Clipping
 /// Mask clips the shadow listed before it. The effects listed after them still reach past the piece.
 #[test]
 fn artboard_bounds_follow_clips_in_a_layers_raster_effect_stack() {
@@ -2363,7 +2363,7 @@ fn artboard_bounds_follow_clips_in_a_layers_raster_effect_stack() {
     let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 150, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
     let mask = effect("rasterize", serde_json::json!({"background": "transparent", "clippingMask": true}));
     for (case, stack, xs, reaches) in [
-        ("blur then Feather", [blur.clone(), feather.clone()], 104..124, false),
+        ("blur then Feather", [blur.clone(), feather.clone()], 104..124, true),
         ("Feather then blur", [feather, blur], 104..124, true),
         ("shadow then Rasterize", [shadow.clone(), mask.clone()], 200..250, false),
         ("Rasterize then shadow", [mask, shadow], 200..250, true),
@@ -2599,14 +2599,16 @@ fn artboard_bounds_hold_the_crystals_around_each_pathfinder_piece() {
 }
 
 /// Each copy that a Transform makes of a layer carries the effects listed before it: an Outer Glow
-/// paints past each piece of the copy, and Feather cuts the blur before it to the piece.
+/// paints past each piece of the copy, and so does a blur, which a Feather after it leaves there. A
+/// Feather alone stays within the piece.
 #[test]
 fn artboard_bounds_follow_the_glow_and_feather_that_each_copy_carries() {
     let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
     let glow = effect("stylize.outerGlow", serde_json::json!({"mode": "normal", "opacity": 100, "blur": 20}));
     let blur = effect("blur.gaussian", serde_json::json!({"radius": 20}));
     let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
-    for (case, carried, reaches) in [("Outer Glow", vec![glow], true), ("blur then Feather", vec![blur, feather], false)] {
+    let cases = [("Outer Glow", vec![glow], true), ("blur then Feather", vec![blur, feather.clone()], true), ("Feather", vec![feather], false)];
+    for (case, carried, reaches) in cases {
         let mut d = clipping_layer_with("pathfinder.divide");
         let layer = Arc::make_mut(&mut d.layers[0]);
         layer.set_clips(false);

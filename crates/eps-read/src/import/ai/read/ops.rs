@@ -6596,7 +6596,7 @@ mod tests {
 
     /// An image, with an opacity mask or without, takes a style of one or several Transforms and Warps,
     /// with copies and with a Feather too, and keeps their order. It takes a Gaussian Blur before
-    /// Transforms that scale evenly, and not before others, a Warp or a Feather. A path takes none of
+    /// Transforms that scale evenly and a Feather, and not before others or a Warp. A path takes none of
     /// these but one Transform; `style_marker` compares one with copies with the drawn look.
     #[test]
     fn an_image_takes_transforms_and_effects_beside_them() {
@@ -6655,6 +6655,7 @@ mod tests {
             (&[warp, warp], &[w, w], false),
             (&[copied, warp, feather, warp], &[t, w, f, w], false),
             (&[warp, blur, halved], &[w, b, t], false),
+            (&[blur, moved, feather], &[b, t, f], false),
         ];
         for (effects, ids, on_a_path) in cases {
             let st = effects_style(effects, "0 0");
@@ -6667,9 +6668,8 @@ mod tests {
             assert_eq!(styled(&square(3, Paint::None), &look, &st, &paints, checks).is_some(), on_a_path, "{effects:?} on a path");
         }
         // A blur before what VectorCraft draws before it: a Transform that scales more one way than
-        // the other, a Warp and a Feather.
-        let others: [Filters; 6] =
-            [&[blur, narrowed], &[blur, moved, narrowed], &[blur, warp], &[blur, moved, warp], &[blur, moved, feather], &[blur, feather]];
+        // the other, and a Warp.
+        let others: [Filters; 4] = [&[blur, narrowed], &[blur, moved, narrowed], &[blur, warp], &[blur, moved, warp]];
         for effects in others {
             let st = effects_style(effects, "0 0");
             assert_eq!((st.effects.len(), st.plain, st.image_shape), (effects.len(), true, false), "{effects:?}");

@@ -27765,17 +27765,16 @@ fn an_image_with_a_shadow_keeps_its_graphic_style_and_its_variable() {
     assert_eq!(back.node(back.variables.objects_of("picture")[0]).unwrap().appearance.effects.len(), 1);
 }
 
-/// An image with an effect that no style of the data holds, or a blur with a shadow, is written
-/// once, with no art style, and its effects are left out with a warning. So are the effects of an
-/// image in a symbol.
+/// An image with an effect that no style of the data holds is written once, with no art style, and
+/// its effects are left out with a warning. So are the effects of an image in a symbol.
 #[test]
 fn image_effects_that_no_style_holds_are_left_out_with_a_warning() {
-    let blur = |linear: bool| fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": linear}));
+    let blur = || fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": true}));
     let cases = [
-        ("a blur in linear light", vec![blur(true)]),
+        ("a blur in linear light", vec![blur()]),
         ("another effect", vec![fx("artistic.coloredPencil", serde_json::json!({}))]),
         ("another effect with a shadow", vec![drop_shadow(), fx("artistic.coloredPencil", serde_json::json!({}))]),
-        ("a blur with a shadow", vec![blur(false), drop_shadow()]),
+        ("a blur in linear light with a shadow", vec![blur(), drop_shadow()]),
     ];
     for (what, effects) in cases {
         let doc = photo_doc(|d| warped_photo(d, effects));
@@ -28054,6 +28053,9 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
         (vec![flag(), mirrored(), arc()], None),
         (vec![arc(), blur(), halved()], None),
         (vec![arc(), drop_shadow(), moved(), feather()], None),
+        (vec![blur(), feather()], None),
+        (vec![blur(), drop_shadow(), blur()], None),
+        (vec![blur(), halved(), drop_shadow()], Some(1)),
     ];
     let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
     for (kind, make) in makes {
@@ -28074,7 +28076,7 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
 /// A Gaussian Blur before what VectorCraft draws before it, or in a way the file doesn't, isn't
 /// written on an image, and the save warns: before a Transform that scales more one way than the
 /// other, that makes copies of an image with a linked opacity mask or that scales the blur past the
-/// largest radius drawn, a Warp and a Feather.
+/// largest radius drawn, and a Warp.
 #[test]
 fn a_blur_drawn_in_another_order_than_the_files_is_left_out_with_the_warning() {
     use serde_json::json;
@@ -28085,7 +28087,6 @@ fn a_blur_drawn_in_another_order_than_the_files_is_left_out_with_the_warning() {
         ("copied under a mask", vec![blur(2.5), copied()], true),
         ("scaled past the largest radius", vec![blur(600.0), fx("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0}))], false),
         ("before a warp", vec![blur(2.5), fx("warp.arc", json!({"bend": 40.0}))], false),
-        ("before a feather", vec![blur(2.5), fx("stylize.feather", json!({"radius": 3.5}))], false),
     ];
     for (what, effects, masked) in cases {
         let doc = photo_doc(|d| {
@@ -28963,7 +28964,7 @@ fn a_transform_that_saves_no_shadow_stays_live() {
     }
 }
 
-/// An image whose Gaussian Blur comes with a shadow, which no style holds, takes no room from the
+/// An image with a shadow and a Gaussian Blur in linear light, which no style holds, takes no room from the
 /// Transform of an image below it: without room for both twice, the Transform stays live.
 #[test]
 fn a_transformed_image_stays_live_under_an_image_whose_effects_have_no_style() {
@@ -28972,7 +28973,7 @@ fn a_transformed_image_stays_live_under_an_image_whose_effects_have_no_style() {
     below.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
     put(&mut doc, below);
     let mut above = speckled_photo(&mut doc);
-    above.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0})), drop_shadow()];
+    above.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": true})), drop_shadow()];
     put(&mut doc, above);
     let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(4 * (SPECKLED_WHOLE - 2) - 1));
     let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));

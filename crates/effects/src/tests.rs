@@ -2835,8 +2835,20 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), 10.0 + 9.0, 1e-9));
+    // The glow goes round the shadow, and the blur spreads both.
+    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), (10.0 + 9.0) + 7.5 + 3.0, 1e-9));
     assert_eq!(outset(&[], craft_geom::Rect::ZERO, 1), 0.0);
+}
+
+/// A shadow at zero opacity counts toward the largest reach, and later effects use the earlier paint.
+#[test]
+fn zero_opacity_shadows_do_not_extend_later_effects() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 1000, "y": 0, "blur": 0, "opacity": 0}));
+    let blur = fx("blur.gaussian", json!({"radius": 2}));
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let single = outset(std::slice::from_ref(&shadow), bounds, 1);
+    assert!(single > outset(std::slice::from_ref(&blur), bounds, 1));
+    assert_eq!(outset(&[shadow.clone(), shadow, blur], bounds, 1), single);
 }
 
 #[test]

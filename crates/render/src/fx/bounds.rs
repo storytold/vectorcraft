@@ -3,6 +3,7 @@ use super::brush_reach::{
 };
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects};
 use super::raster::doc_raster_ppi;
+use super::renderer::MAX_PASS_SPLITS;
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
     effects,
@@ -2796,14 +2797,15 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 }
 
 /// Measures how far the raster effects of `art` paint around one object's bounds, as separate boxes.
-/// Each stage spreads its content and casts its shadows and glows from the same input. Blurs and
-/// pixel filters spread only the content. Smart Blur in Edge Only mode preserves coverage.
+/// Each stage, a drawing pass or the part of one up to a Rasterize, works on what the stages before
+/// it paint: it spreads its content or casts its shadows and glows from that input. Smart Blur in
+/// Edge Only mode preserves coverage.
 /// Clear shadows and glows add no paint. A box inside another is left out.
 /// Each clip, each shadow stack and each stage unites neighbors from left to right when it has more
 /// than 16 boxes. A [`SideBudget`] limits the boxes and the work of all pieces together.
-/// Feather blurs and clips the content to the outline. A zero-radius Feather runs only in a stage
-/// with a positive-radius Feather or Gaussian Blur, a pixel filter, or a preceding Rasterize
-/// and no shadows or glows in the stage.
+/// Feather blurs and clips the content to the outline, or stays within what earlier effects painted.
+/// A zero-radius Feather runs only in a stage with a positive-radius Feather, a pixel filter, or a
+/// preceding Rasterize and no shadows or glows in the stage.
 /// Rasterize puts the stage's paint on a grid from the corner of the whole art. Smooth edges keep
 /// every pixel the paint touches, and so do hard edges after another effect. A first Rasterize with
 /// hard edges keeps the pixels whose centers the object covers.
@@ -2844,18 +2846,23 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
     // Inner Glow fills the outline, so a later one adds nothing to the first.
     let mut glows = outline.as_ref();
     let mut start = 0;
+    let mut painted = false;
     for (i, fx) in stack.iter().enumerate() {
         let around = area;
         area = around.map(|b| fx.spread(b, line));
         if let RasterFx::Rasterize(r) = fx {
-            let mut stage = SideStage::new(&stack[start..i], start > 0, outline.is_some());
+            let (mut passes, glow) = pass_stages(&stack[start..i], painted, start > 0, outline.is_some());
+            painted = effects::paints_silhouette(painted, &stack[start..=i]);
+            let mut stage = passes.pop().unwrap_or_default();
             // What earlier effects paint can cover a pixel in part, also with hard edges.
             let smooth = r.anti_alias || i > 0;
             stage.grid = around.map(|b| SideGrid { image: r.image(b, line), cell: r.cell(line), smooth });
             stage.masked = r.clipping_mask;
-            if let Some(outline) = glows.take_if(|_| inner_glow(&stack[start..i])) {
-                filled.push((stages.len() + 1, stage.fill(outline)));
+            if let Some((at, outline)) = glow.and_then(|at| Some((at, glows.take()?))) {
+                let parts = if at == passes.len() { stage.fill(outline) } else { outline.boxes().collect() };
+                filled.push((stages.len() + at + 1, parts));
             }
+            stages.append(&mut passes);
             if let Some(b) = around.filter(|_| r.white) {
                 let image = r.image(b, line);
                 let parts = match &outline {
@@ -2869,12 +2876,43 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
         }
     }
     if start < stack.len() {
-        stages.push(SideStage::new(&stack[start..], start > 0, outline.is_some()));
-        if let Some(outline) = glows.filter(|_| inner_glow(&stack[start..])) {
-            filled.push((stages.len(), outline.boxes().collect()));
+        let (mut passes, glow) = pass_stages(&stack[start..], painted, start > 0, outline.is_some());
+        if let Some((at, outline)) = glow.zip(glows) {
+            filled.push((stages.len() + at + 1, outline.boxes().collect()));
         }
+        stages.append(&mut passes);
     }
     SideReach { stages, outline, filled, line }
+}
+
+/// The stages of `stack`, effects without a Rasterize, one for each of their drawing passes
+/// ([`effects::last_pass`]), and which of them has the first Inner Glow that fills the outline.
+/// `painted` when the effects before `stack` painted its silhouette ([`effects::paints_silhouette`]).
+/// An Inner Glow and a Feather that follow what earlier effects painted stay within it.
+/// After [`MAX_PASS_SPLITS`] splits, the remaining effects at the start share one stage.
+fn pass_stages(stack: &[effects::RasterFx], mut painted: bool, follows_rasterize: bool, has_outline: bool) -> (Vec<SideStage>, Option<usize>) {
+    let mut starts = vec![stack.len()];
+    while let Some(&end) = starts.last().filter(|&&end| end > 0) {
+        let start = if starts.len() > MAX_PASS_SPLITS { 0 } else { effects::last_pass(painted, &stack[..end]) };
+        starts.push(start);
+    }
+    let mut glow = None;
+    let mut stages = Vec::new();
+    for pass in starts.windows(2).rev() {
+        let fx = &stack[pass[1]..pass[0]];
+        let stage = if painted {
+            let spreads: Vec<_> = fx.iter().filter(|fx| !matches!(fx, effects::RasterFx::Feather { .. })).cloned().collect();
+            SideStage::new(&spreads, false, false)
+        } else {
+            if inner_glow(fx) {
+                glow = glow.or(Some(stages.len()));
+            }
+            SideStage::new(fx, follows_rasterize && pass[1] == 0, has_outline)
+        };
+        stages.push(stage);
+        painted = effects::paints_silhouette(painted, fx);
+    }
+    (stages, glow)
 }
 
 fn inner_glow(stack: &[effects::RasterFx]) -> bool {
@@ -4749,6 +4787,21 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    /// A long alternating list uses the same number of splits as the renderer.
+    #[test]
+    fn pass_stages_respects_the_renderer_split_limit() {
+        let stack: Vec<_> = (0..50)
+            .flat_map(|_| {
+                [
+                    Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+                    Effect { id: "stylize.dropShadow".into(), params: json!({"opacity": 75}), visible: true },
+                ]
+            })
+            .collect();
+        let (stages, _) = pass_stages(&effects::raster_effects(&stack), false, false, true);
+        assert_eq!(stages.len(), MAX_PASS_SPLITS + 1);
+    }
 
     /// While brush art is left out, a brushed line beside type is measured as the same line without a
     /// brush.

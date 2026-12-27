@@ -1010,7 +1010,7 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
 
 /// Feather and Gaussian Blur with positive radii make the edges of an opaque fill translucent, and
 /// type without fills of its own shows what is behind translucent characters. A Multiply Inner Glow
-/// blends with the art behind in both cases.
+/// blends with the art behind in both cases, and where an effect listed before it painted past the art.
 #[test]
 fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
@@ -1032,6 +1032,22 @@ fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
                 add(&mut d, n);
                 assert_eq!(warns(&d), radius > 0, "{effect}, radius {radius}, object {on_object}");
             }
+        }
+    }
+    // Effects of the object before its glow leave an opaque fill soft edges or paint past it, and one
+    // after it takes the glow into its pixels.
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "normal", "opacity": 50}), visible: true };
+    for (own, warned) in
+        [(vec![blur(), inner.clone()], true), (vec![shadow, inner.clone()], true), (vec![inner.clone(), blur()], false), (vec![inner.clone()], false)]
+    {
+        for on_type in [true, false] {
+            let (mut d, mut n) = over_blue_square(on_type);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.runs[0].style.fill = Paint::solid(Color::BLACK);
+            }
+            n.appearance.effects = own.clone();
+            add(&mut d, n);
+            assert_eq!(warns(&d), warned, "type {on_type}: {own:?}");
         }
     }
     for translucent in [true, false] {
@@ -1080,15 +1096,16 @@ fn a_blended_row_splits_only_without_an_inner_glow_that_shows() {
 }
 
 /// One image holds the blur and the Multiply shadow of a fill, or of an object, so the export says
-/// that the shadow does not blend with the art behind, once for all such objects.
+/// that the shadow does not blend with the art behind, once for all such objects. A blur listed after
+/// the shadow draws it as pixels on the canvas too, and nothing is lost.
 #[test]
 fn pdf_warns_once_of_blend_modes_an_image_loses() {
     let shadow = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
-    for on_fill in [true, false] {
+    for (on_fill, blur_first) in [(true, true), (false, true), (true, false), (false, false)] {
         let mut d = Document::new(200.0, 200.0);
         for x in [20.0, 110.0] {
             let mut n = rect(&mut d, Rect::new(x, 40.0, x + 50.0, 90.0), Color::rgb(0.2, 0.4, 0.9));
-            let both = vec![shadow.clone(), blur()];
+            let both = if blur_first { vec![blur(), shadow.clone()] } else { vec![shadow.clone(), blur()] };
             if on_fill {
                 n.appearance.fill_mut().unwrap().effects = both;
             } else {
@@ -1097,7 +1114,7 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
             add(&mut d, n);
         }
         let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
-        assert_eq!(r.warnings, [crate::cmd::rasterfx::BLENDS_LOST], "on the fill: {on_fill}");
+        assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; usize::from(blur_first)], "on the fill: {on_fill}, blur first: {blur_first}");
     }
 }
 

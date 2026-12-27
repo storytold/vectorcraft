@@ -985,21 +985,6 @@ impl RasterBounds {
         (!self.empty).then_some(self.frame)
     }
 
-    /// Both boxes together, or the painted one when only one paints. The grid box is kept only
-    /// when both have one.
-    fn union(self, other: Self) -> Self {
-        match (self.empty, other.empty) {
-            (false, true) => self,
-            (true, false) => other,
-            _ => Self {
-                frame: self.frame.union(other.frame),
-                page: self.page.zip(other.page).map(|(a, b)| a.union(b)),
-                extent: self.extent.zip(other.extent).map(|(a, b)| a.union(b)),
-                empty: self.empty,
-            },
-        }
-    }
-
     /// These boxes grown by what `fx` paints past them. A Rasterize makes its image on the document's
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
     /// Clipping Mask it paints only inside `clip`. Empty paint stays empty through an effect that
@@ -1048,35 +1033,20 @@ impl RasterBounds {
     }
 }
 
-/// The paint of one raster stack. Rasterize can clip the incoming paint to the original outline.
+/// The paint of one raster stack: each effect spreads what the effects before it paint. Rasterize can
+/// clip that to the original outline, or to the image of an earlier Rasterize on white without a
+/// clipping mask.
 fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> RasterBounds {
-    spread_stack_and_clip(fx, r, clip, a, ppi).0
-}
-
-/// [`spread_stack`], and the outline a later Create Clipping Mask clips to: after a Rasterize on
-/// white without one, its image.
-fn spread_stack_and_clip(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> (RasterBounds, Option<RasterBounds>) {
-    let fx = &*drawn_rasterize(fx);
-    let changes_content =
-        |fx: &RasterFx| matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_));
-    if let Some(at) = fx.iter().rposition(|fx| matches!(fx, RasterFx::Rasterize(_))) {
-        let paints_around = fx.get(at + 1..).is_some_and(|rest| rest.iter().any(|fx| !changes_content(fx)));
-        let split = if paints_around { Some(at + 1) } else { (at > 0).then_some(at) };
-        if let Some((before, after)) = split.and_then(|split| Some((fx.get(..split)?, fx.get(split..)?))) {
-            let (inner, clip) = spread_stack_and_clip(before, r, clip, a, ppi);
-            return spread_stack_and_clip(after, inner, clip, a, ppi);
+    let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
+        if fx.is_below() && !reaches(fx) {
+            // It paints nothing, and still gives the next ones more room.
+            return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
-    }
-    let below = fx.iter().filter(|fx| fx.is_below() && reaches(fx));
-    let (content, later_clip) = fx.iter().filter(|fx| changes_content(fx)).fold((r, clip), |(s, clip), fx| {
         let next = s.spread(fx, clip, a, ppi);
         let image_clips = matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask);
         (next, if image_clips { Some(next) } else { clip })
-    });
-    let drawn = below.fold(None, |s, fx| Some(s.unwrap_or(r).spread(fx, clip, a, ppi))).map_or(content, |b| b.union(content));
-    // Each effect in turn gives the next ones more room, whichever of them it paints around.
-    let extent = fx.iter().fold(r, |s, fx| RasterBounds { extent: s.grown_extent(fx, ppi), ..s }).extent;
-    (RasterBounds { extent, ..drawn }, later_clip)
+    };
+    drawn_rasterize(fx).iter().fold((r, clip), spread).0
 }
 
 /// `r`, a box in the frame `a` maps document coordinates to, grown by the document distance `d`.

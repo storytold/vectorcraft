@@ -1103,9 +1103,9 @@ pub fn pixels_blend(n: &Node) -> BlendMode {
 
 /// Draw the image that the effects of `n` make with the blend mode `blend` of the fill or stroke that
 /// `n` is: as the mode of `n`, or as that of its pixels alone ([`pixels_blend`]) when shadows or glows
-/// with modes of their own draw beside the image. A Rasterize effect takes earlier shadows and glows
-/// into its image. An effect that changes pixels after the last Transform effect that places the
-/// image ([`placed_image_end`]) also takes the shadows and glows before that placement into its pixels.
+/// with modes of their own draw beside the image. An effect that changes pixels takes the shadows and
+/// glows listed before it into its pixels, also those before the last Transform effect that places
+/// the image ([`placed_image_end`]).
 pub(crate) fn blend_image(n: &mut Node, blend: BlendMode) {
     if blend == BlendMode::Normal {
         return;
@@ -1115,7 +1115,7 @@ pub(crate) fn blend_image(n: &mut Node, blend: BlendMode) {
         .map(|end| raster_effects(&effects[end..]))
         .filter(|tail| tail.iter().any(changes_pixels))
         .unwrap_or_else(|| raster_effects(effects));
-    let beside = fx.iter().rev().take_while(|fx| !matches!(fx, RasterFx::Rasterize(_))).any(paints_with_mode);
+    let beside = crate::beside_pixels(&fx).iter().any(paints_with_mode);
     if beside {
         n.extras_mut().image_marks.get_or_insert_default().blend = blend;
     } else {
@@ -1769,8 +1769,7 @@ fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
 
 /// How far the visible raster effects of `before`, the effects listed before a Transform effect in
 /// the same list, paint past the art, as Use Preview Bounds measures them: the box they paint round
-/// a point at the origin. A shadow or glow paints around the ones before it, and a blur or pixel
-/// filter spreads the art alone. Each follows the Transform effects between it and the end of the
+/// a point at the origin. Each paints around, or spreads, what the ones before it paint. Each follows the Transform effects between it and the end of the
 /// list, one with Random on by the shares of the object `seed` names; before one that makes copies,
 /// and before a random one without a `seed`, it counts at its own distances ([`followed`]). Only
 /// effects that [`follows`] accepts count, and Radial Blur does not: its reach depends on the size
@@ -1781,19 +1780,15 @@ fn room(before: &[Effect], seed: Option<u64>, back: Affine) -> Rect {
     if back != Affine::IDENTITY {
         before.to_mut().iter_mut().for_each(|e| follow_transform(e, back, Affine::IDENTITY));
     }
-    let (mut spread, mut around) = (0.0, Rect::ZERO);
-    let mut paint = |o: Vec2, blur: f64| around = around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
-    for fx in read_raster(&before) {
-        match fx {
-            RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(Vec2::new(dx, dy), blur),
-            RasterFx::OuterGlow { blur, opacity, .. } if opacity > 0.0 => paint(Vec2::ZERO, blur),
-            RasterFx::GaussianBlur { radius, .. } => spread += radius.max(0.0),
-            RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. }) => {}
-            RasterFx::Pixel(px) => spread += px.outset(Rect::ZERO).max(0.0),
-            _ => {}
-        }
-    }
-    around.union(Rect::ZERO.inflate(spread, spread))
+    let paint = |around: Rect, o: Vec2, blur: f64| around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
+    read_raster(&before).into_iter().fold(Rect::ZERO, |around, fx| match fx {
+        RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(around, Vec2::new(dx, dy), blur),
+        RasterFx::OuterGlow { blur, opacity, .. } if opacity > 0.0 => paint(around, Vec2::ZERO, blur),
+        RasterFx::GaussianBlur { radius, .. } => paint(around, Vec2::ZERO, radius),
+        RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. }) => around,
+        RasterFx::Pixel(px) => paint(around, Vec2::ZERO, px.outset(Rect::ZERO)),
+        _ => around,
+    })
 }
 
 /// `b`, the bounds of the art a Transform effect with params `p` takes, with the [`room`] that the
@@ -2049,7 +2044,14 @@ pub(crate) fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
 
 /// How far the visible raster effects of `effects`, a list of the object `seed` names
 /// ([`raster_effects_of`]), paint beyond `bounds`, the (effected) geometry's, in document units.
-/// Geometry effects are accounted for by evaluating them.
+/// Each effect reaches past what the earlier effects paint. A shadow or glow at zero opacity counts
+/// toward the largest reach. Later effects still use the earlier paint. Geometry effects are
+/// accounted for by evaluating them.
 pub fn outset(effects: &[Effect], bounds: Rect, seed: u64) -> f64 {
-    raster_effects_of(effects, seed).iter().map(|fx| fx.outset(bounds)).fold(0.0, f64::max)
+    let (_, largest) = raster_effects_of(effects, seed).iter().fold((0.0, 0.0_f64), |(painted, largest), fx| {
+        let reach = painted + fx.outset(bounds.inflate(painted, painted));
+        let painted = if fx.mode().is_some() && !paints_with_mode(fx) { painted } else { reach };
+        (painted, largest.max(reach))
+    });
+    largest
 }
