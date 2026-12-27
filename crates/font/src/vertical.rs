@@ -430,6 +430,8 @@ mod tests {
 
     #[test]
     fn a_variable_font_has_one_vertical_origin_for_all_its_weights() -> Result<(), String> {
+        use skrifa::{MetadataProvider, raw::TableProvider};
+
         for format in ["ttf", "otf"] {
             let mut letters = Letters::from([('A', block(0., 700.)), ('B', block(0., 800.))]);
             let vertical_writing = VerticalWriting { enabled: true, ..Default::default() };
@@ -441,6 +443,18 @@ mod tests {
             assert_eq!((face.glyph_ver_advance(glyph), face.glyph_ver_side_bearing(glyph)), (Some(1000), Some(100)), "{format}");
             face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).ok_or("Missing weight axis")?;
             assert_eq!(face.glyph_ver_advance(glyph), Some(1000), "{format}");
+            if format == "ttf" {
+                // The origin of a TrueType glyph is the top phantom point, which stays while the top of the outline moves.
+                let bounds = face.glyph_bounding_box(glyph).ok_or("Missing outline")?;
+                assert_eq!(bounds.y_max, 800);
+                let error = |error: skrifa::raw::ReadError| error.to_string();
+                let font = skrifa::FontRef::new(&bytes).map_err(error)?;
+                let (glyf, loca) = (font.glyf().map_err(error)?, font.loca(None).map_err(error)?);
+                let black = font.axes().location([("wght", 900.)]);
+                let points = font.gvar().map_err(error)?.phantom_point_deltas(&glyf, &loca, black.coords(), skrifa::GlyphId::new(glyph.0.into()));
+                let points = points.map_err(error)?.ok_or("Missing variations")?;
+                assert!(points[2..].iter().all(|point| (point.x.to_f64(), point.y.to_f64()) == (0., 0.)), "{points:?}");
+            }
         }
         Ok(())
     }

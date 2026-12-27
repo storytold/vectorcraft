@@ -692,11 +692,30 @@ impl Studio {
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, export_name("fea"), error)),
                 move |app, path| {
-                    if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
-                        return Err("The font project changed. Export the feature file again.".into());
+                    let write = move |app: &mut VectorcraftApp, params: serde_json::Value| {
+                        if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                            return Err("The font project changed. Export the feature file again.".into());
+                        }
+                        app.run(COMMAND, params)
+                    };
+                    params["path"] = path.as_str().into();
+                    // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
+                    let source = app.session.documents().iter().find_map(|st| {
+                        use vectorcraft_engine::cmd::fileio;
+                        let source = fileio::lossy_source(st, &params).filter(|source| fileio::source_overwrite_losses(source, &path).is_some());
+                        source.map(|source| (st.uid, source))
+                    });
+                    if let Some((uid, source)) = source {
+                        let mut params = params.clone();
+                        params["acknowledgeLoss"] = true.into();
+                        let replace = Box::new(move |app: &mut VectorcraftApp| {
+                            write(app, params).inspect_err(|error| show_in_panel(app, COMMAND, export_name("fea"), error))
+                        });
+                        if let Some(asked) = crate::io::save::ask_before_losing_then(app, uid, Some(&source), &path, replace) {
+                            return Ok(asked);
+                        }
                     }
-                    params["path"] = path.into();
-                    app.run(COMMAND, params)
+                    write(app, params)
                 },
             );
         }
@@ -2640,6 +2659,40 @@ mod tests {
                 file_asks::poll(&mut app);
                 assert!(app.ui.font_import_error.is_none(), "browser={browser}: canceling {action} stays silent");
             }
+        }
+        Ok(())
+    }
+
+    /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question.
+    #[test]
+    fn a_feature_file_of_the_imported_folder_is_replaced_after_a_question() -> Result<(), String> {
+        use crate::tests::picks;
+
+        let folder = crate::tests_folder::Folder::new("font-feature-source");
+        let [source, path] = ["Test.ufo", "Test.ufo/features.fea"].map(|name| folder.join(name).to_string_lossy().into_owned());
+        std::fs::create_dir_all(&source).map_err(|error| error.to_string())?;
+        for proceed in [false, true] {
+            std::fs::write(&path, "# source\n").map_err(|error| error.to_string())?;
+            let mut app = app_with_artboards(&[Rect::new(350., 0., 625., 275.)]);
+            let state = app.session.active_mut().ok_or("Missing drawing")?;
+            state.imported_from = Some(source.clone());
+            state.import_losses = vec!["OpenType features".into()];
+            let uid = state.uid;
+            let picker = picks::scripted(&mut app);
+            let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+            app.ui.font_studio = Some(Studio { open: true, uid: Some(uid), ..Default::default() });
+            studio.perform_action(&mut app, "fea-export");
+            picker.answer_saved(&path, None);
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error, None);
+            let question = picks::open_dialogs(&app).last().map(|dialog| dialog.id).ok_or("No question")?;
+            if proceed {
+                picks::answer_dialog(&mut app, question, &[], true);
+            } else {
+                picks::cancel_dialog(&mut app, question);
+            }
+            let written = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+            assert_eq!(written.contains("-20"), proceed, "{written}");
         }
         Ok(())
     }
@@ -4918,6 +4971,8 @@ mod tests {
         studio.features.slant_axis = true;
         let master = LocationMaster { weight: 400, optical_size: 72, rules: "A=B".into() };
         studio.features.set_location_master(master).unwrap();
+        // Set master takes the focus once there are rules to set.
+        studio.optical_masters.master.rules = "A=C".into();
         let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
         studio.features.set_location_instance(instance).unwrap();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
