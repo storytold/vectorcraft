@@ -470,11 +470,18 @@ mod tests {
             assert!(tables(&expected, 12, 16).iter().any(|name| name == tag));
             assert!(tables(&bytes, 44, 20).iter().any(|name| name == tag), "WOFF {}", String::from_utf8_lossy(tag));
         }
-        // A WOFF2 directory names a table outside its list of known tables by its tag.
+        // A WOFF2 directory names its known tables by number: 23 is `vhea`, 24 is `vmtx`, and 63 stands before a tag.
+        // The length of the table follows, in bytes whose high bit is set on all but the last one.
         let woff2 = built(settings(), "woff2")?;
-        for tag in [b"vhea", b"vmtx"] {
-            assert!(woff2.windows(4).take(400).any(|name| name == tag), "WOFF2 {}", String::from_utf8_lossy(tag));
+        let mut at = 48;
+        let mut numbers = Vec::new();
+        for _ in 0..u16::from_be_bytes([woff2[12], woff2[13]]) {
+            let number = woff2[at] & 63;
+            numbers.push(number);
+            at += if number == 63 { 5 } else { 1 };
+            at += woff2[at..].iter().take_while(|&&byte| byte >= 128).count() + 1;
         }
+        assert!([23, 24].iter().all(|number| numbers.contains(number)), "WOFF2 {numbers:?}");
         Ok(())
     }
 
