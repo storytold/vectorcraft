@@ -5622,7 +5622,7 @@ mod candidate_tests {
     /// The gap sizes of Live Paint groups scale with the art, in the masks that move with it too.
     #[test]
     fn scaling_art_scales_the_gap_sizes_of_its_live_paint_groups() {
-        use vectorcraft_doc::{GapOptions, GapSize};
+        use vectorcraft_doc::{GapOptions, GapSize, OpacityMask};
         let group = |id: u64, size: GapSize| {
             let mut n = Node::group(NodeId(id), vec![]);
             n.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size, ..GapOptions::default() }));
