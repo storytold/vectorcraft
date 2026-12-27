@@ -18,6 +18,7 @@ doctest = false
 # vectorcraft-engine-tests crate has the same list, also of the crates only another one uses, so
 # that the engine builds once for all of them, tested alone or together.
 vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }

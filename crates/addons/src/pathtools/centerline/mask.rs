@@ -1,8 +1,11 @@
-//! The binary mask a centerline is traced from.
-use super::{COMMAND, bad};
-use crate::Result;
+//! The filled area that a centerline is traced from.
+
 use craft_geom::kurbo::{self, PathEl};
 use craft_geom::{Affine, FillRule, PathData, Point};
+use vectorcraft_engine_base::Result;
+use vectorcraft_engine_base::params::bad;
+
+use crate::pathtools::centerline::COMMAND;
 
 /// The most crossings of outline edges with rows of cells in one command.
 pub(super) const MAX_CROSSINGS: usize = 200_000_000;
@@ -11,8 +14,9 @@ pub(super) const MAX_PIECES: usize = 4_000_000;
 /// How far, in cells, a curve may stray from the edges it is drawn with.
 const FLATNESS: f64 = 0.05;
 
+/// The crossings and outline pieces that a command has counted.
 #[derive(Default)]
-pub(super) struct Work {
+pub struct Work {
     pub(super) crossings: usize,
     pub(super) pieces: usize,
 }
@@ -40,14 +44,7 @@ struct Crossing {
 /// The cells of a `width` by `height` grid whose centers are in `path`, with cell (0, 0) at `origin` and `step` a cell.
 ///
 /// Fill each row between crossings and count the crossings and outline pieces for the whole command.
-pub(super) fn sample(
-    path: &PathData,
-    rule: FillRule,
-    origin: Point,
-    step: f64,
-    (width, height): (usize, usize),
-    work: &mut Work,
-) -> Result<Vec<bool>> {
+pub fn sample(path: &PathData, rule: FillRule, origin: Point, step: f64, (width, height): (usize, usize), work: &mut Work) -> Result<Vec<bool>> {
     let edges = edges(path, Affine::scale(1.0 / step) * Affine::translate(-origin.to_vec2()), height, work)?;
     let mut mask = vec![false; width * height];
     let mut windings = vec![0i32; path.subpaths.len()];

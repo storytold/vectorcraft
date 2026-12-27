@@ -18,8 +18,8 @@ use vectorcraft_render::effects::{
     stroke::{OUTLINE_TOL as EXPORT_OUTLINE_TOL, is_plain, line_outline, round_cap_support},
 };
 
-use super::DEFAULT_CUT_STROKE_WIDTH;
-
+/// The width of a cut line that has no stroke of its own, in points.
+pub const DEFAULT_CUT_STROKE_WIDTH: f64 = 1.0;
 const ACCURACY: f64 = 1e-6;
 const MAX_BRIDGES: usize = 512;
 const OUTLINE_TOL: f64 = 1e-4;
@@ -54,10 +54,12 @@ const CUT_TOO_SHORT: &str = "a cut between bridges is too short for SVG export t
 const BRIDGE_BELOW_HPGL_STEP: &str = "a bridge needs more than one HP-GL step (0.025 mm) of separation on at least one axis";
 const CUT_BELOW_HPGL_STEP: &str = "a cut between bridges needs more than one HP-GL step (0.025 mm) of length on at least one axis";
 const CUT_WITHOUT_PAINT: &str = "cannot verify paint on every retained cut";
-pub(super) const TOO_MANY_CUT_ANCHORS: &str = "the repeated bridges would create too many cut anchors (limit 1,000,000)";
+/// The error for bridges that split the copies into too many cuts.
+pub const TOO_MANY_CUT_ANCHORS: &str = "the repeated bridges would create too many cut anchors (limit 1,000,000)";
 const BRIDGE_LIMIT: &str = "use between 1 and 512 bridges per contour";
 
-pub(super) struct StrokeEnd<'a> {
+/// What a stroke of the contour draws at the ends of its cuts, on the canvas and in exports.
+pub struct StrokeEnd<'a> {
     cap: LineCap,
     left: f64,
     right: f64,
@@ -150,13 +152,13 @@ fn gradient_has_transparency(g: &GradientPaint) -> bool {
 }
 
 /// The opacity that SVG export writes, which keeps three decimals.
-pub(super) fn exported_opacity(opacity: f32) -> f64 {
+pub fn exported_opacity(opacity: f32) -> f64 {
     svg_number(f64::from(opacity), 3)
 }
 
 /// Whether SVG export keeps both the opacity and the width of a stroke row above zero. A row that
 /// fails can still draw on the canvas.
-pub(super) fn stroke_exports(stroke: &StrokeLayer) -> bool {
+pub fn stroke_exports(stroke: &StrokeLayer) -> bool {
     let keeps_width = if svg_writes_outline(stroke) { painted_width(stroke) > SVG_OUTLINE_WIDTH } else { svg_number(stroke.width, 3) > 0.0 };
     exported_opacity(stroke.opacity) > 0.0 && keeps_width
 }
@@ -231,7 +233,7 @@ fn drawn_fills<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a P
 }
 
 /// Validate paint that survives opening the contour, recording canvas and export coverage.
-pub(super) fn collect_stroke_ends<'a>(
+pub fn collect_stroke_ends<'a>(
     doc: &Document,
     node: &'a Node,
     remove_fills: bool,
@@ -265,13 +267,14 @@ pub(super) fn collect_stroke_ends<'a>(
     Ok(())
 }
 
-pub(super) fn has_candidate_paint(ends: &[StrokeEnd<'_>]) -> bool {
+/// Whether one of the strokes can draw the retained cuts.
+pub fn has_candidate_paint(ends: &[StrokeEnd<'_>]) -> bool {
     ends.iter().any(|end| matches!(end.cut_paint, CutPaint::Present | CutPaint::Gradient { .. }))
 }
 
 /// Verify coverage on each retained cut. Only vector gradients can use interior point
 /// probes here, since a raster grid may miss or quantize away those samples.
-pub(super) fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placements: impl Iterator<Item = Affine>) -> Result<(), &'static str> {
+pub fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placements: impl Iterator<Item = Affine>) -> Result<(), &'static str> {
     if ends.iter().any(|end| matches!(end.cut_paint, CutPaint::Present)) {
         return Ok(());
     }
@@ -319,7 +322,7 @@ pub(super) fn verify_cut_paint(open: &PathData, ends: &[StrokeEnd<'_>], placemen
 }
 
 /// Validate and add the replacement stroke after all surviving strokes have been checked.
-pub(super) fn add_fallback_stroke<'a>(doc: &Document, node: &'a Node, ends: &mut Vec<StrokeEnd<'a>>) -> Result<StrokeLayer, &'static str> {
+pub fn add_fallback_stroke<'a>(doc: &Document, node: &'a Node, ends: &mut Vec<StrokeEnd<'a>>) -> Result<StrokeLayer, &'static str> {
     let fill = drawn_fills(doc, node)
         .map(|paint| (paint, CutPaint::new(doc, paint, None, true)))
         .find(|(_, cut_paint)| !matches!(cut_paint, CutPaint::Absent));
@@ -330,7 +333,8 @@ pub(super) fn add_fallback_stroke<'a>(doc: &Document, node: &'a Node, ends: &mut
     Ok(stroke)
 }
 
-pub(super) fn stroke_can_draw(doc: &Document, owner: Option<&Node>, stroke: &StrokeLayer) -> bool {
+/// Whether `stroke`, of the object `owner`, draws anything on the canvas.
+pub fn stroke_can_draw(doc: &Document, owner: Option<&Node>, stroke: &StrokeLayer) -> bool {
     PatternPaint::new(doc, true).stroke_can_draw(owner, stroke, 0)
 }
 
@@ -1432,8 +1436,11 @@ struct Interval {
     pieces: usize,
 }
 
-pub(super) enum Frequency {
+/// How many bridges a contour gets.
+pub enum Frequency {
+    /// This many.
     Count(usize),
+    /// As many as keep each cut and its gap within this length.
     Spacing(f64),
 }
 
@@ -1446,14 +1453,19 @@ fn center_intervals(centers: &[f64], total: f64) -> impl Iterator<Item = (f64, f
 }
 
 /// A bridge's width is measured along the contour in document points.
-pub(super) struct Bridges {
+pub struct Bridges {
+    /// How long each gap is.
     pub width: f64,
+    /// How many bridges there are.
     pub frequency: Frequency,
+    /// Whether the bridges start at the extremes of the contour and not at even distances.
     pub at_extremes: bool,
 }
 
 impl Bridges {
-    pub(super) fn cut(
+    /// The open cuts that are left when the gaps are taken out of the closed `contour`. An error when a stroke of
+    /// `stroke_ends` would close a gap, or when `validate_output` refuses the result.
+    pub fn cut(
         &self,
         contour: &PathData,
         stroke_ends: &[StrokeEnd<'_>],
@@ -1608,7 +1620,8 @@ impl Bridges {
     }
 }
 
-pub(super) fn check_hpgl_bridges(open: &PathData) -> Result<(), &'static str> {
+/// Checks that a cutter language with steps of 0.025 mm keeps each bridge open and each cut longer than a step.
+pub fn check_hpgl_bridges(open: &PathData) -> Result<(), &'static str> {
     let step_pt = Language::Hpgl.step_mm() / MM_PER_PT;
     let exceeds_step = |delta: Vec2| delta.x.abs().max(delta.y.abs()) > step_pt + ACCURACY;
     for (before, after) in open.subpaths.iter().zip(open.subpaths.iter().cycle().skip(1)) {
@@ -2158,6 +2171,24 @@ mod tests {
             assert_eq!(line_outline(&native, &stroke, stroke.width, OUTLINE_TOL).winding(center), 0);
             assert!(check_body(&native, &bodies, &[], None, Some(&centers), &mut PaintChecks(MAX_PAINT_CHECKS)).unwrap(), "{svg}");
             assert!(!check_body(&native, &bodies, &[], None, Some(&clear_centers), &mut PaintChecks(MAX_PAINT_CHECKS)).unwrap(), "{svg}");
+        }
+    }
+
+    #[test]
+    fn cut_bridges_respect_micropoint_spacing_maxima() {
+        use craft_geom::kurbo::{BezPath, ParamCurveArclen as _};
+
+        let square = PathData::from_bezpath(&BezPath::from_svg("M0 0H0.00001V0.00001H0Z").unwrap());
+        for (placement, expected_count) in [("even", 10), ("extremes", 12)] {
+            let (spacing, width) = (4.1e-6, 1.9e-6);
+            // Stroke checks refuse gaps this small, so measure the spacing without a stroke.
+            let bridges = Bridges { width, frequency: Frequency::Spacing(spacing), at_extremes: placement == "extremes" };
+            let path = bridges.cut(&square, &[], |_| Ok(())).unwrap();
+            assert_eq!(path.subpaths.len(), expected_count, "{placement}");
+            for span in &path.subpaths {
+                let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-12)).sum();
+                assert!(!span.closed && length + width <= spacing + 1e-12, "{placement} must leave open spans within the requested spacing");
+            }
         }
     }
 }
