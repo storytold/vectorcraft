@@ -13279,12 +13279,21 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
+The same happens when the clipping path of another clip group or clipping layer that holds art between the two has a fill
+and the topmost art overlaps that fill or art over it. Topmost art apart from them is flattened with the art below when
+the flat art can go in the place of art below the fill. It cannot when that art is all in clip groups or clipping layers
+that do not hold the topmost art, or when their layers print, show or are templates differently.
+It also cannot when a layer or group with opacity, a blend mode, an opacity mask or effects holds only one of the two, or
+when an isolated one holds only the topmost art. An isolated layer or group around art below allows it, unless art in it
+above that place blends with the art behind it, or some of the art has to stay in its own layer. When the flat art has no
+place below the fill, the topmost art is flattened on its own as above.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a
-layer above would cover, and it and all visible art in the
+layer above would cover, or that would cover flat art of objects that were drawn over it, and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). An opaque clipping path with a fill alone also stays as it is
 when the bounds of all such art over the fill also overlap those of art in the layer, directly or through other targets,
+none of the art that overlaps is below the layer, and the layer has no fills, strokes or effects of its own,
 because the fill is then drawn behind that art.
 In the other cases, the layer flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity

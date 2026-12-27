@@ -24,8 +24,8 @@ pub struct Targets {
     /// The objects, in paint order.
     pub roots: Vec<NodeId>,
     /// The clipping layers whose clipping path and visible art are all targets: what that path paints
-    /// with transparency, or under see-through art of a layer above, is flattened with the art
-    /// ([`flattened_clip_layers`]).
+    /// with transparency, or where flat art of the layers above would cover it or go under it, is
+    /// flattened with the art ([`flattened_clip_layers`]).
     pub clip_layers: Vec<NodeId>,
 }
 
@@ -395,8 +395,8 @@ pub struct FlattenReport {
     only_members: HashMap<NodeId, NodeId>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
-    /// Top-level objects flattening changes: the overlapping groups with transparency, and those
-    /// the outline and overprint options change.
+    /// Top-level objects flattening changes, including those changed by the outline and overprint
+    /// options and the clip groups that receive the art of clipping layers.
     pub affected: Vec<NodeId>,
     /// Objects with pattern paint in the flattened art.
     pub patterns: Vec<NodeId>,
@@ -545,15 +545,26 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
 /// What flattening `targets` of `doc`, with `groups` ([`group_layer_looks`]) among them, with `o` would
 /// do. Fails as [`report`] does.
 pub fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
-    let layers = flattened_clip_layers(doc, &targets.clip_layers, &targets.roots, o)?;
+    let mut o = FlattenOptions { target_clip_layers: targets.clip_layers, ..o.clone() };
+    let layers = flattened_clip_layers(doc, &o.target_clip_layers, &targets.roots, &o)?;
     let mut r = if layers.is_empty() {
-        report_with_groups(doc, &targets.roots, groups, o)?
+        report_with_groups(doc, &targets.roots, groups, &o)?
     } else {
         let mut prepared = doc.clone();
         let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
-        let o = FlattenOptions { clip_layer_groups: clip_groups.iter().map(|(group, _)| *group).collect(), ..o.clone() };
+        o.clip_layer_groups = clip_groups.iter().map(|(group, _)| *group).collect();
         let mut r = report_with_groups(&prepared, &roots, groups, &o)?;
-        r.prepared.get_or_insert(prepared);
+        let prepared = r.prepared.get_or_insert(prepared);
+        if !r.affected.is_empty() {
+            // Flattening moves the clipping layers' art into clip groups when the plan changes the document.
+            let mut affected: HashSet<_> = r.affected.iter().copied().collect();
+            let count = r.affected.len();
+            r.affected.extend(clip_groups.iter().map(|&(group, _)| group).filter(|&group| affected.insert(group)));
+            if r.affected.len() != count {
+                let paths = prepared.index_paths(r.affected.iter().copied());
+                r.affected.sort_by_key(|id| paths.get(id));
+            }
+        }
         r.layer_groups.extend(clip_groups);
         r
     };

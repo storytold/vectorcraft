@@ -158,6 +158,9 @@ pub struct FlattenOptions {
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
     pub clip_layer_groups: Vec<NodeId>,
+    /// The clipping layers whose clipping paths are targets of this flattening.
+    #[serde(skip)]
+    pub target_clip_layers: Vec<NodeId>,
     /// The flat art of a layer goes in the layer, as Object › Flatten Transparency puts it, so a
     /// layer that paints nothing counts as the objects in it, and one that flattens with
     /// transparency of its own stays out of a layer that prints, shows or is a template where it
@@ -227,6 +230,7 @@ impl FlattenOptions {
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
+            target_clip_layers: vec![],
             in_layers: false,
             plate: false,
         }
