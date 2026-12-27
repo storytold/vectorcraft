@@ -830,13 +830,9 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
     match app.ui.status_bar_show {
         StatusBarShow::CurrentTool => {
             let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
-                .map(|t| {
-                    // The catalog keys carry the full label ("Selection Tool"); only English drops the suffix.
-                    let shown = tl!(t.label);
-                    if crate::i18n::current() == crate::i18n::Lang::EN { shown.trim_end_matches(" Tool") } else { shown }
-                })
-                .unwrap_or("");
-            (tool.to_string(), None)
+                .map(|t| crate::i18n::status_tool_name(crate::i18n::current(), t).into_owned())
+                .unwrap_or_default();
+            (tool, None)
         }
         StatusBarShow::ArtboardName => {
             let name = st.and_then(|d| {

@@ -521,6 +521,34 @@ fn a_filter_installed_over_the_active_tool_ends_it() {
 
 /// `plugin.install` refuses a tool until its permissions are granted, and `plugin.run` doesn't run it.
 #[test]
+fn a_script_chooses_a_plugins_tool_by_its_name_and_a_built_in_one_first() {
+    let mut s = session();
+    // By plug-in id, "names.a" and "names.b" come before "names.c".
+    for (id, name) in
+        [("names.a", "Adobe Pen Tool"), ("names.b", "Trail (Plug-in)"), ("names.c", "Trail"), ("names.d", "plugin.names.c"), ("names.e", "Star")]
+    {
+        let mut m: Value = serde_json::from_str(&manifest(id, ALL)).unwrap();
+        m["name"] = json!(name);
+        install(&mut s, &module::tool(&m.to_string(), &[("down", "{}")]), ALL);
+    }
+    for (name, tool) in [
+        ("Trail", "plugin.names.c"),
+        ("Trail (Plug-in)", "plugin.names.c"),
+        ("Trail (Plug-in) (Plug-in)", "plugin.names.b"),
+        ("plugin.names.c", "plugin.names.c"),
+        ("plugin.names.c (Plug-in)", "plugin.names.d"),
+        ("Adobe Pen Tool", "pen"),
+        ("Adobe Pen Tool (Plug-in)", "plugin.names.a"),
+        ("Star Tool", "star"),
+        ("Star (Plug-in)", "plugin.names.e"),
+    ] {
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        run(&mut s, "script.run", json!({"source": format!("app.selectTool({});", json!(name)), "name": "t.js"}));
+        assert_eq!(s.tool_id(), tool, "{name}");
+    }
+}
+
+#[test]
 fn a_tool_is_installed_with_its_permissions_and_is_no_filter() {
     let mut s = session();
     let data = vectorcraft_format::base64_encode(&wat::parse_str(module::tool(&manifest("engine.tool.asks", ALL), &[("down", "{}")])).unwrap());
