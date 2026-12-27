@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Circle, Point, Rect, Shape as _};
@@ -437,7 +437,9 @@ fn united_letters_take_the_font_most_other_shapes_match() {
         }
         let mut found = vec![vec![]];
         assert_eq!(into_found(read, &votes, &mut found).into_iter().collect::<Vec<_>>(), [0]);
-        let faces: Vec<Vec<u32>> = found[0].iter().map(|ms| ms.iter().map(|m| m.face.id()).collect()).collect();
+        // A letter keeps every glyph of the font that fits it: the o is also the Cyrillic and the Greek one.
+        let faces: Vec<Vec<u32>> =
+            found[0].iter().map(|ms| ms.iter().map(|m| m.face.id()).collect::<BTreeSet<u32>>().into_iter().collect()).collect();
         assert_eq!(faces, [[face], [face]], "{votes:?}");
     }
 }
