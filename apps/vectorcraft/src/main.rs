@@ -837,6 +837,7 @@ fn main() -> std::process::ExitCode {
     mac_fonts::install();
     // VectorCraft's own Fonts folder, which text.addFontFiles copies fonts into.
     prefs_dir::install_fonts();
+    prefs_dir::install_saved_font_list("app");
     // Language packs: installs and index fetches run on their own threads, so the window keeps
     // working while a pack downloads.
     prefs_dir::use_language_packs();

@@ -831,6 +831,22 @@ fn profile_names(settings: &Value) -> Vec<&str> {
     settings["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect()
 }
 
+/// The first font scan of a run saves its list of fonts, and the next run uses that list: it finds
+/// the same fonts, and does not write a list again as a run that could not use the list does.
+#[test]
+fn the_next_run_uses_the_saved_font_list() {
+    let config = config_dir("font-list");
+    let families = || run_in(&config, &[("text.fontList", json!({}))]).remove(0)["families"].clone();
+    let first = families();
+    let lists: Vec<_> = std::fs::read_dir(config.join("Font List/cli")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    let [list] = &lists[..] else { panic!("one list: {lists:?}") };
+    // A list written again gets the time of the write.
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(list).unwrap().set_modified(long_ago).unwrap();
+    assert_eq!(families(), first);
+    assert_eq!(std::fs::metadata(list).unwrap().modified().unwrap(), long_ago, "the second run wrote the list again");
+}
+
 /// #2168, #2174: the PDF presets saved and the ICC profiles loaded in one headless run are there in
 /// the next run, and gone again once deleted.
 #[test]

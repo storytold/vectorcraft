@@ -202,7 +202,7 @@ client under roots takes them, the folder it sets is confined again. When the re
 different folder, for example after two open windows or an earlier version saved different folders, the app does not
 read it until it is cleared and set again. A folder saved without a record, as earlier versions saved it, is read as
 before. The app's own folders
-(preferences, Data Recovery, the library folders, VectorCraft's Fonts folder) are not confined, since no
+(preferences, Data Recovery, the library folders, VectorCraft's Fonts and Font List folders) are not confined, since no
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race. The font files that `text.findFontFiles` and `text.addFontFiles` read are
 also checked once open (see [MCP](mcp.md#confining-file-access)).

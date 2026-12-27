@@ -103,14 +103,18 @@ pub(crate) fn uses_font_service() -> bool {
 /// [`set_platform_font_files`] lists. On Windows the scan reads the fonts the registry lists, and
 /// the change check compares them, also when the font service is off ([`Catalog::with_registry`]).
 /// On macOS, font lists leave out the fonts in the font folders that the lister leaves out
-/// ([`lister_hides_unlisted`]).
+/// ([`lister_hides_unlisted`]). The scan keeps its list of fonts in the folder of
+/// [`set_saved_font_list_dir`].
 pub(super) fn system_catalog() -> Catalog {
     // Read once, so the font service and the lister's kind agree.
     let service = uses_font_service();
     let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_registry(true);
     let catalog = with_platform_lister(catalog, Arc::new(platform_font_files), lister_hides_unlisted(service));
     #[cfg(not(target_arch = "wasm32"))]
-    USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get().apply(&catalog);
+    {
+        USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get().apply(&catalog);
+        catalog.set_saved_list_dir(SAVED_FONT_LIST_DIR.get().cloned());
+    }
     catalog
 }
 
@@ -532,6 +536,28 @@ pub fn set_app_font_dir(dir: PathBuf) {
         if let Some(db) = super::FontDb::global_if_made() {
             user.get().apply(&db.catalog);
         }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = dir;
+}
+
+/// The folder of the saved font list, set by the app ([`set_saved_font_list_dir`]).
+#[cfg(not(target_arch = "wasm32"))]
+static SAVED_FONT_LIST_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Have [`FontDb::global`]'s scans keep a list of the installed fonts in `dir`, so the first scan of
+/// the next launch reads only new and changed font files ([`Catalog::set_saved_list_dir`]). The
+/// folder is made when the list is first written. Set it before the first scan: one that ran before
+/// has read every file. Each program needs a folder of its own, because a list made by another
+/// program file is not used. The list holds the fonts' paths, so `dir` is a folder of the user's own
+/// on this computer. Only the first call counts. Ignored on wasm.
+pub fn set_saved_font_list_dir(dir: PathBuf) {
+    // A second call keeps the first folder, as documented.
+    #[cfg(not(target_arch = "wasm32"))]
+    if SAVED_FONT_LIST_DIR.set(dir).is_ok()
+        && let Some(db) = super::FontDb::global_if_made()
+    {
+        db.catalog.set_saved_list_dir(SAVED_FONT_LIST_DIR.get().cloned());
     }
     #[cfg(target_arch = "wasm32")]
     let _ = dir;

@@ -179,7 +179,7 @@ craft-update records, downloads and logs otherwise live in the stable app's fold
 profile fence refuses.
 
 All user state of a nightly launch lives in the profile root the Launcher passes: `config.toml`,
-`logs`, `Data Recovery`, `Plug-ins`, `Fonts`, the user's libraries and script data, the
+`logs`, `Data Recovery`, `Plug-ins`, `Fonts`, `Font List`, the user's libraries and script data, the
 single-instance record, the session record and the framework's `window.json` (the window's size
 and position). eframe's own persistence is off in this build (its `persistence` feature is not
 enabled, so no `app.ron` is written anywhere); if it is ever turned on, its state goes to
