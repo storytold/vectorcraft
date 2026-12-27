@@ -459,10 +459,10 @@ fn a_clip_to_the_artboard_does_not_divide_a_line_of_an_actual_text() {
 #[test]
 fn actual_text_is_divided_at_the_end_of_a_repeated_page_clip() {
     let content = format!(
-        "/Span << /ActualText (ABC) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET /M gs \
+        "/Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q /M gs \
          q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (B) Tj ET Q BT /F1 20 Tf 23.34 40 Td (C) Tj ET Q EMC"
     );
-    assert_eq!(page_art(&open_artboard_clip_span(&content)), ["A", "B in Multiply", "C in Multiply"]);
+    assert_eq!(page_art(&open_artboard_clip_span(&content)), ["clip[A]", "B in Multiply", "C in Multiply"]);
 }
 
 /// When a space leaves the inner artboard clip empty, closing the outer clip gives each
@@ -490,11 +490,17 @@ fn actual_text_stays_on_one_line_after_a_nonempty_repeated_page_clip() {
 /// An open path around the artboard.
 const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 
-/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1` and a blend mode `/M`.
+/// A clip round the type at height 80 alone. Its end puts that type in the art before a clip after it
+/// opens. A blend mode set between them doesn't: it is in effect only when something is drawn in it.
+const ROUND_UPPER: &str = "0 70 m 100 70 l 100 98 l 0 99 l h W n";
+
+/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1` and a blend mode `/M`. The
+/// page states its trim box, as one written from an artboard does: only text on a page without one is
+/// the notice of a file saved without its PDF part.
 fn open_artboard_clip_span(content: &str) -> ImportReport {
     let page = PdfPage {
         resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /M << /BM /Multiply >> >>".into(),
-        entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        entries: "/TrimBox [0 0 100 100] /PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
         ..PdfPage::new(100.0, 100.0, content)
     };
     import_with_report(&vectorcraft_testkit::pdf::pdf(&[page], None), &ImportOptions::default()).unwrap()
@@ -519,7 +525,7 @@ fn closing_a_no_op_inner_page_clip_keeps_actual_text_together() {
         let last = "BT /F1 20 Tf 36.68 40 Td (C) Tj ET";
         let tail = if close_before_last { format!("Q {last}") } else { format!("{last} Q") };
         let content = format!(
-            "/Span << /ActualText (one two six red) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET /M gs \
+            "/Span << /ActualText (one two six red) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q /M gs \
              q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (A) Tj ET q {OPEN_PAGE_CLIP} BT /F1 20 Tf 23.34 40 Td (B) Tj ET {tail} Q EMC"
         );
         open_artboard_clip_span(&content)
