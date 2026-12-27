@@ -385,7 +385,7 @@ fn a_plugin_tool_hovers_at_the_last_move_and_again_when_shift_changes() {
     let step = |app: &mut VectorcraftApp, events| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-        crate::testing::part_frame(app, &ctx, raw, |app, ui| crate::canvas::show(app, ui));
+        crate::testing::part_frame(app, &ctx, raw, crate::canvas::show);
     };
     for _ in 0..3 {
         step(&mut app, vec![]);
