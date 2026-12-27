@@ -18,9 +18,9 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
     FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Native, Node,
     NodeId, NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
-    TextKnockout, TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity,
-    function_paint, gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec,
-    mesh_shading, shading_gradient,
+    TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint,
+    gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading,
+    shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_scan::MAX_NESTING;
@@ -3180,7 +3180,7 @@ impl<'p> Builder<'p> {
         let (w, h) = (r.width(), r.height());
         if plain && let Some(&(sx, sy)) = self.raster_scales.get(&key) {
             let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
-            let mask = self.placed_alpha_mask(mkey, w, h, xf);
+            let mask = self.placed_image_mask(mkey, r, xf);
             self.add_image_masked(key, || None, xf, mask, None, false);
             return true;
         }
@@ -3255,10 +3255,10 @@ impl<'p> Builder<'p> {
         let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
         let mask = if any_mask {
             // When it can't be decoded for its mask it is left out, with a warning, as a CMYK image is.
-            let Ok(mask) = self.alpha_mask(key, r, w, h, xf) else { return true };
+            let Ok(mask) = self.alpha_mask(key, r, xf) else { return true };
             mask
         } else {
-            self.placed_alpha_mask(mkey, w, h, xf)
+            self.placed_image_mask(mkey, r, xf)
         };
         for (source, name, color) in spots {
             self.colors.mark_raster_ink(&source, &name, color);

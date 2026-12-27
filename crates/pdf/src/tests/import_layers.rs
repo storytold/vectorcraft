@@ -242,7 +242,7 @@ fn art_of_several_layers_in_one_clip_stays_on_its_layers() {
         assert_eq!(clip_groups(&d.layers[0]), [((100.0, 100.0), 2), ((100.0, 100.0), 1)], "{config}{usage}");
         assert_eq!(clip_groups(&d.layers[1]), [((100.0, 100.0), 1)], "{config}{usage}");
         let mut art = vec![];
-        colors_by_visibility(&d.layers, true, &mut art);
+        colors_where(&d.layers, |n| n.visible, true, &mut art);
         assert_eq!(art, [(red, true), (red, true), (green, true), (blue, shown)], "{config}{usage}");
         assert!(!r.warnings.iter().any(|w| w.contains("hidden layers")), "{config}{usage}: {:?}", r.warnings);
     }
@@ -293,7 +293,7 @@ fn a_clip_in_a_transparency_group_stays_one_group() {
             let counts: Vec<usize> = document_clips(&r.document).into_iter().map(|(_, n)| n).collect();
             assert_eq!(counts, if left_out { vec![1] } else { sizes.clone() }, "{group}, off: {off}");
             let mut art = vec![];
-            colors_by_visibility(&r.document.layers, true, &mut art);
+            colors_where(&r.document.layers, |n| n.visible, true, &mut art);
             let expected = if left_out { vec![(red, true)] } else { vec![(red, true), (blue, !off)] };
             assert_eq!(art, expected, "{group}, off: {off}");
             assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{:?}", r.warnings);

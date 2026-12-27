@@ -2687,7 +2687,7 @@ impl<'p> Walker<'_, 'p> {
                 let clips = std::mem::take(clip);
                 self.clip_to_path(clips);
                 // The interpreter sets no clip for an empty path.
-                if clips && self.path.ended.bounds.is_some() {
+                if clips && self.path.ended.is_some() {
                     self.open_state_frame(false);
                 }
             }
