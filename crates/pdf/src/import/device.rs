@@ -441,7 +441,7 @@ impl Builder<'_> {
                 };
                 let px = match alpha {
                     _ if white => {
-                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
+                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; w as usize * h as usize]);
                         (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
                     }
                     // An opaque image's samples are encoded as they are.

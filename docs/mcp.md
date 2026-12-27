@@ -5126,8 +5126,9 @@ when a resolution is chosen.
 The most it takes is the image's own resolution (along the denser side of its pixel grid, however it is turned), or
 300 ppi for a linked image; above that it is refused with `ppi can't be more than {max} for this image`. A value
 outside 1 to 2400 is refused with `ppi must be between 1 and 2400`, and a value that is not a positive number with
-`ppi must be a positive number, not {ppi}`. A resample whose working copies would pass the raster allowance (2 GB,
-512 MB in the web app) is refused with `an image of {w} × {h} pixels is too large to resample`, naming the size
+`ppi must be a positive number, not {ppi}`. A resample whose working copies would pass the raster allowance (2 GB, or
+a fifth of installed memory when that is more, on Linux of the process's cgroup memory limit where that is lower; always 2 GB in
+a 32-bit build and 512 MB in the web app) is refused with `an image of {w} × {h} pixels is too large to resample`, naming the size
 of the pixels being resampled. A null `ppi` is read as a missing one, and `ppi` with
 `trim` is refused. While the Crop Image tool is chosen, `tool.setOption` sets `ppi` (the resolution Apply sends),
 `reference` (0 to 8, left to right and top to bottom: the point of the box that the Control bar's X and Y name and
@@ -10335,7 +10336,12 @@ already walks Image Trace. Short agent entry points:
   gradient mesh or placed document takes neither. A refused fill or stroke (VectorCraft's own rule) gives an error
   that names the key and the object, and nothing of the call is applied; `opacity`, `blend` and `null` are taken for
   every object, so a stored change can be taken back. `opacity` is 0..100 and `blend` a blend mode name; `null` gives
-  one back to the symbol. It is refused for a static symbol and for a path that names no object. On the canvas (VectorCraft's own rule), a Direct Selection click on an instance of a
+  one back to the symbol. It is refused for a static symbol and for a path that names no object. When
+  `symbol.delete`, or while the dynamic symbol is edited `symbol.breakLink` or `object.expand {stroke: false}`, puts a nested
+  symbol instance's art in its place (VectorCraft's own rule), a solid `fill` on that instance stays as a tint of
+  every solid fill and stroke of the art. A new `fill` for the same `path` goes over the tint, and a null `fill`
+  takes both back; an instance inside that art with a fill of its own keeps it. Art inside it that the tint
+  did not reach stays out of the tint, also after a null `fill` for its own `path`. An instance with such a tint is written to an `.ai` file as its art. On the canvas (VectorCraft's own rule), a Direct Selection click on an instance of a
   dynamic symbol selects the path, compound path, type object or nested symbol instance of its art under the pointer and outlines it
   (`symbol.instance.selectPart {id, path}`; Alt or Shift selects the instance whole). While it is selected,
   `paint.setFill` and `paint.setStroke` (solid, none, gradient or pattern) and `paint.invert` and `paint.complement`
@@ -22296,10 +22302,12 @@ brushed stroke): `{id, name, linked, status: ok|modified|missing|embedded, forma
 found?, page?, preview?, note?, owner?}` (`owner`, for an object outside the layer tree:
 `{kind: layers|symbol|graphDesign|pattern|brush, name?, maskOf?, index?, tile?}`, `maskOf` naming the object whose
 opacity mask holds it, `index` a brush's place in the library as `brush.list` lists it and `tile` the pattern brush tile
-that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance, 2 GiB
-or 512 MiB in the web app, as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
+that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
+or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file
+is long enough for the size it declares; 512 MiB in the web app; 32-bit builds, CMYK images, Lab TIFFs, and TIFFs with extra
+channels other than an RGB image's alpha keep 2 GiB), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
 reduced size"; the document keeps the whole file) or, when it can't be read that way or has more pixels than the
-allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw"); `document.open` and `file.place` say the same in their `warnings`). `links.info {id?}` is the Link Info: `image.info`'s fields plus
+allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance); `document.open` and `file.place` say the same in their `warnings`). `links.info {id?}` is the Link Info: `image.info`'s fields plus
 `status`, `format`, the file's `ppi` and the `effectivePpi`, `scale` (% of 100%), `rotation` (degrees,
 counter-clockwise), `placement` and, for a linked file, `fileName`, `location`, `fileSize`, `created`, `modified`.
 With automation read roots, a file outside them has no `path` or `found` in `links.list` and `links.check`, and no

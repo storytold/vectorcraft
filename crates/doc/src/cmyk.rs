@@ -6,6 +6,7 @@
 //! one of 32-bit or 64-bit unsigned integers is read at 16 bits). [`ImageBlob::cmyk_tiff`] writes the latter, inks together, Deflate-compressed. Every other image
 //! decodes to RGB(A) only.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -645,6 +646,12 @@ fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
 /// 0 not alpha, 1 associated alpha, 2 unassociated alpha. Empty without the tag.
 fn extra_samples(d: &mut ShownDecoder<'_>) -> Vec<u16> {
     d.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples).ok().flatten().unwrap_or_default()
+}
+
+/// Whether TIFF or BigTIFF `bytes` names the first sample after its color as alpha. Reads only its
+/// header.
+pub(crate) fn tiff_first_extra_is_alpha(bytes: &[u8]) -> bool {
+    page_decoder(bytes).is_some_and(|mut d| matches!(extra_samples(&mut d).first(), Some(1 | 2)))
 }
 
 /// The first extra sample named as alpha: its offset after the colorants and whether it is associated.
@@ -1750,15 +1757,25 @@ pub const CLIP_KEYWORD: &str = "VectorCraft clip";
 /// The TIFF must have a known color type or recognized deep CMYK inks.
 /// Returns `None` if the inks can't be read. Returns an error if there isn't enough memory.
 pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
+    match kept_cmyk_tiff(bytes, ppi)? {
+        Some(Cow::Borrowed(same)) => copied(same).map(Some),
+        Some(Cow::Owned(written)) => Ok(Some(written)),
+        None => Ok(None),
+    }
+}
+
+/// [`stored_cmyk_tiff`] without a copy of a file it keeps as it is, which is `bytes` borrowed.
+pub fn kept_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Cow<'_, [u8]>>, TooLarge> {
+    // For a file kept as it is, the inks are decoded only to check that they read.
     let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
     let Some(mut d) = tiff_with_color(bytes) else { return Ok(None) };
     if !planar(&mut d) && later_shown_page(bytes).is_none() {
-        // Decoded only to check that they read: their memory is free for the copy.
-        drop(source);
-        return copied(bytes).map(Some);
+        return Ok(Some(Cow::Borrowed(bytes)));
     }
     let description = clip_json(&mut d).map(|json| format!("{CLIP_KEYWORD}\n{json}"));
-    write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref(), description.as_deref()).transpose()
+    let written =
+        write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref(), description.as_deref()).transpose()?;
+    Ok(written.map(Cow::Owned))
 }
 
 /// The clipping path a TIFF's ImageDescription holds ([`CLIP_KEYWORD`]), as JSON.

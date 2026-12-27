@@ -1045,7 +1045,9 @@ pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
         Ok(after) => (false, after),
         Err(e) => (true, e.duration()),
     });
-    Some(crate::SourceStamp { size: m.len(), modified })
+    // As [`file_stamp`] gives it, which links keep.
+    let ms = modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
+    Some(crate::SourceStamp { size: m.len(), modified, link_time: crate::cmd::links::settled(ms) })
 }
 
 #[cfg(target_arch = "wasm32")]

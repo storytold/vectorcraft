@@ -1291,7 +1291,8 @@ fn has_clipping_path(n: &Node) -> bool {
 /// clipping path.
 fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> {
     let mut clips = vec![];
-    if o.path.len() > crate::symbol_overrides::MAX_PATH_DEPTH || ![&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()) {
+    let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
+    if o.path.len() > crate::symbol_overrides::MAX_PATH_DEPTH || !paints {
         return clips;
     }
     let (mut n, mut paints) = (art, false);

@@ -44,6 +44,11 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     a == b
 }
 
+/// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
+fn written_as_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
+}
+
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
 fn has_transparency(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
@@ -131,7 +136,7 @@ pub(super) struct Writer<'a> {
     /// The lock state the last `A` set.
     locked: bool,
     /// Symbols and live objects being written inside one another.
-    nest: u32,
+    pub(super) nest: u32,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// What to do with hidden objects.
@@ -812,8 +817,9 @@ impl<'a> Writer<'a> {
     }
 
     /// Stroke `s` of `path` as a group of the art its brush draws. False, with nothing written, when
-    /// its library has no such brush, inside too many symbols and live objects, and when the art has more
-    /// than the file has room for ([`Self::brush_room`]).
+    /// its library has no such brush, inside too many symbols and live objects for all of the art, and when
+    /// the art has more than the file has room for ([`Self::brush_room`]). The symbols and live objects in it
+    /// count as the art they are written as.
     fn brush_art(&mut self, path: &PathData, s: &StrokeLayer) -> bool {
         if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
             return false;
@@ -834,15 +840,57 @@ impl<'a> Writer<'a> {
         if left == 0 {
             return false;
         }
-        self.brush_room = left - 1;
         if s.overprint && s.blend == BlendMode::Normal {
             pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
         }
         let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
+        let Some(room) = self.room_after_expanding(&pieces, left - 1) else { return false };
+        self.brush_room = room;
         self.nest += 1;
         self.group(&pieces, false, self.locked);
         self.nest -= 1;
         true
+    }
+
+    /// What [`Self::brush_room`] is once a stroke's `pieces` are written, with `left` after the pieces as
+    /// they are: less where they hold symbols or live objects, which are written as their art. `None` when
+    /// that art has more than there is room for, or when some of it would be left out for being too deep.
+    fn room_after_expanding(&self, pieces: &[Arc<Node>], left: usize) -> Option<usize> {
+        let mut expands = false;
+        pieces.iter().for_each(|piece| piece.walk(&mut |n| expands |= written_as_art(n)));
+        if !expands {
+            return Some(left);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !pieces.iter().all(|piece| self.nests_whole(piece, (self.nest + 1, false), &mut seen)) {
+            return None;
+        }
+        // One tile of the pieces has the size of their art.
+        let def = PatternDef::new("Brush art", pieces.to_vec());
+        let mut work = TileWork::with_limit(self.brush_room);
+        self.reserve_tiles(&mut work, &def, self.to_art, 1).then(|| work.left().min(left))
+    }
+
+    /// Whether all of the art that [`Self::node`] writes of `n`, inside `nest` symbols and live objects, is
+    /// within [`MAX_NEST`]. In a live object (`live`), the live objects are written with it, no deeper.
+    /// `seen` holds the symbols looked at, by name, each with how deep its art is.
+    fn nests_whole<'d>(&'d self, n: &'d Node, (nest, live): (u32, bool), seen: &mut std::collections::HashSet<(&'d str, u32)>) -> bool {
+        if n.opacity.is_nan() || n.opacity <= 0.0 {
+            return true;
+        }
+        let instance = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol) } else { None };
+        let expands = instance.is_some() || (!live && written_as_art(n));
+        if expands && nest >= MAX_NEST {
+            return false;
+        }
+        let inside = nest + u32::from(expands);
+        if let Some(symbol) = instance {
+            let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return true };
+            // Art seen at this depth already was within the limit, or the search would have ended.
+            return !seen.insert((sym.name.as_str(), inside)) || self.nests_whole(&sym.art, (inside, false), seen);
+        }
+        let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+        n.children().into_iter().flatten().filter(|c| hidden || c.visible).all(|c| self.nests_whole(c, (inside, live || expands), seen))
     }
 
     /// One fill or stroke of a path as an object of its own, a brushed stroke as its brush's art
@@ -946,7 +994,15 @@ impl<'a> Writer<'a> {
     /// that a text object can't hold ([`Self::text`]), with its characters' strokes made for the size
     /// they are drawn at ([`Self::run_art`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
-        let placed = self.to_art * paint_xf;
+        let mut work = std::mem::take(&mut self.tile_work);
+        let fits = self.reserve_tiles(&mut work, def, self.to_art * paint_xf, count);
+        self.tile_work = work;
+        fits
+    }
+
+    /// Whether `work` has room for `count` tiles of `def` drawn under `placed` ([`Self::tiles_fit`]), which
+    /// are then taken off it.
+    fn reserve_tiles(&self, work: &mut TileWork, def: &PatternDef, placed: Affine, count: usize) -> bool {
         let writer = TileWriter {
             guides: true,
             stroke_outlines: stroke::placed_width_scale(placed).is_none(),
@@ -965,7 +1021,7 @@ impl<'a> Writer<'a> {
             let ((brush, st), path) = (brushes.resolved_stroke(doc, st)?, path?);
             Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left))
         };
-        self.tile_work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
+        work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
         })
     }

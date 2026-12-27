@@ -794,8 +794,8 @@ impl PixelFx {
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
     /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
     /// that measure where the object ends). It holds for pixels up to a point in size: larger ones
-    /// reach farther, as the filters read whole pixels. A blur narrower than a pixel reads the
-    /// adjacent pixel beyond this distance ([`super::RasterFx::narrow_blur_extra`]).
+    /// reach farther, as the filters read whole pixels. A step narrower than a pixel reads the
+    /// adjacent pixel beyond this distance ([`super::RasterFx::narrow_step_extra`]).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
@@ -881,14 +881,24 @@ impl PixelFx {
         }
     }
 
-    /// How far (document units) each step looks where the effect blurs what an earlier step made, or
-    /// reads its blurred colors some way off. [`Self::reach`] holds them all, for pixels narrower than
-    /// each. Empty for the other effects.
+    /// How far (document units) each step looks where the effect reads around a pixel what an earlier
+    /// step made, or reads its blurred colors some way off. [`Self::reach`] holds them all, for pixels
+    /// narrower than each. Empty for the effects with one step or none.
     pub(crate) fn steps(&self) -> Vec<f64> {
         match *self {
             PixelFx::Craquelure { spacing, .. } => plaster::craquelure_steps(spacing).to_vec(),
+            // The pixels that tell where an outline runs, and the rounding of up to four windows to
+            // whole pixels, a quarter of a pixel each.
+            PixelFx::DryBrush { .. } | PixelFx::PaletteKnife { .. } | PixelFx::Sponge { .. } => vec![brushstrokes::MARGIN; 2],
+            // The neighbors that sharpen the dabs too.
+            PixelFx::PaintDaubs { .. } => vec![brushstrokes::MARGIN; 3],
+            // The pixels a sample of a stroke lies between, or the softened tones around the pixel.
+            PixelFx::SmudgeStick { .. } => vec![brushstrokes::MARGIN],
+            PixelFx::Stamp { smoothness, .. } => sketch_ink::stamp_steps(smoothness).to_vec(),
+            PixelFx::NeonGlow { size, .. } => drawn::neon_glow_steps(size).to_vec(),
+            PixelFx::PosterEdges { .. } => drawn::poster_edges_steps().to_vec(),
             PixelFx::ColoredPencil { width, .. } => drawn::colored_pencil_steps(width).to_vec(),
-            PixelFx::RoughPastels { .. } => drawn::rough_pastels_steps().to_vec(),
+            PixelFx::RoughPastels { length, .. } => drawn::rough_pastels_steps(length).to_vec(),
             PixelFx::Underpainting { brush_size, .. } => drawn::underpainting_steps(brush_size).to_vec(),
             PixelFx::Pointillize { .. } | PixelFx::Crystallize { .. } | PixelFx::StainedGlass { .. } => vec![pixelate::CELL_SOFT],
             _ => vec![],
@@ -898,11 +908,15 @@ impl PixelFx {
     /// How many pixels, on top of [`Self::reach`] or [`Self::carries`], the effect looks across
     /// whatever their size: the neighboring cells of the Brush Strokes filters and the finest marks
     /// of the Sketch filters are pixels where a pixel is wider than a point, as in a view zoomed out.
-    /// Glowing Edges' lines read a further pixel in part, and Glass and Ocean Ripple take the pixel
-    /// that holds a point, whose center lies up to half a pixel farther each way. Glowing Edges and
-    /// Diffuse Glow work on tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]).
+    /// Glowing Edges' lines read a further pixel in part, and Glass, Ocean Ripple, Crystallize,
+    /// Pointillize, Stained Glass and Patchwork take the pixel that holds a point, whose center lies up
+    /// to half a pixel farther each way. Glowing Edges and Diffuse Glow work on tones that the coverage
+    /// a few pixels away decides ([`paper::TONE_PIXELS`]).
     pub fn pixels_around(&self) -> f64 {
         match *self {
+            PixelFx::Crystallize { .. } | PixelFx::Pointillize { .. } | PixelFx::StainedGlass { .. } | PixelFx::Patchwork { .. } => {
+                std::f64::consts::FRAC_1_SQRT_2
+            }
             PixelFx::GlowingEdges { .. } => 1.0 + paper::TONE_PIXELS,
             PixelFx::DiffuseGlow { glow, .. } if glow > 0.0 => paper::TONE_PIXELS,
             PixelFx::Glass { distortion, .. } if distortion > 0.0 => std::f64::consts::FRAC_1_SQRT_2,

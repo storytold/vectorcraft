@@ -39,25 +39,33 @@ const WORKER_UNTIL_ARG: &str = "--dwg-worker-until";
 
 /// Serve one conversion and return the exit code if this process was started as a worker. A
 /// worker started by [`use_own_worker_for`] exits with code 1 once its time is up, wherever the
-/// conversion is.
+/// conversion is. The exit code is also 1, with nothing converted, when the system does not start
+/// the thread that waits for that time.
 pub fn serve_if_asked() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     if args.next()? != WORKER_ARG {
         return None;
     }
-    if args.next().is_some_and(|a| a == WORKER_UNTIL_ARG)
-        && let Some(millis) = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok())
-        && let Some(until) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))
-    {
-        if until <= std::time::SystemTime::now() {
-            return Some(1);
-        }
-        std::thread::spawn(move || {
-            std::thread::sleep(until.duration_since(std::time::SystemTime::now()).unwrap_or_default());
-            std::process::exit(1);
-        });
+    limit_time(args, std::thread::Builder::new()).or_else(craft_dwg::serve_if_asked)
+}
+
+/// Starts the time limit that `args`, the arguments after [`WORKER_ARG`], ask for, on a thread made
+/// by `timer`. Returns the exit code when the worker must not convert: its time is already up, or
+/// the thread did not start.
+fn limit_time(mut args: impl Iterator<Item = std::ffi::OsString>, timer: std::thread::Builder) -> Option<i32> {
+    if args.next()? != WORKER_UNTIL_ARG {
+        return None;
     }
-    craft_dwg::serve_if_asked()
+    let millis = args.next()?.to_str()?.parse::<u64>().ok()?;
+    let until = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))?;
+    if until <= std::time::SystemTime::now() {
+        return Some(1);
+    }
+    let started = timer.spawn(move || {
+        std::thread::sleep(until.duration_since(std::time::SystemTime::now()).unwrap_or_default());
+        std::process::exit(1);
+    });
+    started.is_err().then_some(1)
 }
 
 /// [`use_own_worker`], each worker exiting once `limit` from this call is up (a deadline passed to it
@@ -340,6 +348,19 @@ mod tests {
             calls.set(calls.get() + 1);
             Ok(Converted { dxf: dxf.to_vec(), notes: vec![] })
         }
+    }
+
+    /// A worker whose time limit cannot start exits with code 1. One that was given no time limit starts no thread and
+    /// goes on to its conversion.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_worker_whose_time_limit_cannot_start_does_not_convert() {
+        // (No system has room for a stack this large.)
+        let refused = || std::thread::Builder::new().stack_size(1 << 62);
+        let in_an_hour = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let millis = in_an_hour.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        assert_eq!(limit_time([WORKER_UNTIL_ARG.into(), millis.into()].into_iter(), refused()), Some(1));
+        assert_eq!(limit_time(std::iter::empty(), refused()), None);
     }
 
     #[test]

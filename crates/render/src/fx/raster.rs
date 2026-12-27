@@ -1113,23 +1113,37 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
-/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_blur_extra`].
+/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_step_extra`]. A Drop
+/// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
+        RasterFx::Feather { radius: blur }
+        | RasterFx::GaussianBlur { radius: blur, .. }
+        | RasterFx::DropShadow { blur, .. }
+        | RasterFx::OuterGlow { blur, .. }
+        | RasterFx::InnerGlow { blur, .. } => Some(1.5 * blur + fx.silhouette_growth(line)),
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
-        _ => Some(0.0),
+    }
+}
+
+/// Does what `fx` draws depend on the pixels of the content before it? Not for a shadow or glow at
+/// zero opacity, nor for an Inner Glow cast by the outline of paths (`from_outline`).
+pub(super) fn shows_pixels(fx: &RasterFx, from_outline: bool) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
+        RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0 && !from_outline,
+        _ => true,
     }
 }
 
 /// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
 /// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
 /// lines `line` apart. The margin includes two spare device pixels, and a whole pixel of the raster
-/// for each step of a blur ([`RasterFx::blur_steps`]) narrower than that pixel. Also returns the
+/// for each step of an effect ([`RasterFx::neighbor_steps`]) narrower than that pixel. Also returns the
 /// raster's maximum pixel width in device pixels (1 when no effect looks across pixels whatever
-/// their size and no blur is narrower than them). `None` when an effect looks anywhere in the object, or when no raster within `budget`
-/// holds the pixels the effects look across.
+/// their size and no step is narrower than them). `None` when an effect looks anywhere in the object,
+/// or when no raster within `budget` holds the pixels the effects look across.
 pub(super) fn view_margin<'a>(
     effects: impl IntoIterator<Item = &'a RasterFx>,
     line: f64,
@@ -1138,20 +1152,20 @@ pub(super) fn view_margin<'a>(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let (mut margin, mut pixels) = (2.0, 0.0);
-    // How far each step of each blur looks, and how much of that the margin holds, in device pixels.
-    let mut blurs = Vec::new();
+    // How far each step of each effect looks, and how much of that the margin holds, in device pixels.
+    let mut steps = Vec::new();
     for fx in effects {
         let looks = looks_around(fx, line)? / px;
         margin += looks;
         pixels += fx.pixels_around();
-        blurs.extend(fx.blur_steps().into_iter().map(|step| (step / px, looks.min(step / px))));
+        steps.extend(fx.neighbor_steps(line).into_iter().map(|step| (step / px, looks.min(step / px))));
     }
     let widest = |margin: f64, pixels: f64| widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget);
     let Some(mut wide) = widest(margin, pixels) else { return (pixels <= 0.0).then_some((margin, 1.0)) };
-    // A blur narrower than a pixel reads one pixel instead of its reach. Holding that pixel can make
-    // the pixels wider than the next blur's reach too, so the narrowest blurs come first.
-    blurs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (reach, held) in blurs {
+    // A step narrower than a pixel reads one pixel instead of its reach. Holding that pixel can make
+    // the pixels wider than the next step's reach too, so the narrowest steps come first.
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (reach, held) in steps {
         if wide <= reach {
             break;
         }
@@ -1198,8 +1212,9 @@ pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Opti
 /// what they look at around that, or all of the content, which lies in `whole`, when one of them
 /// looks anywhere in the object.
 pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
+    let grid = effects::PixelGrid { px, line };
     let window = after.iter().try_fold(visible, |w, fx| {
-        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_blur_extra(px) + fx.pixels_around() * px;
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_step_extra(grid) + fx.pixels_around() * px;
         Some(w.inflate(o, o))
     });
     window.unwrap_or(whole)

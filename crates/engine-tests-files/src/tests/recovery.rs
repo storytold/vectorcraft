@@ -523,9 +523,10 @@ fn a_document_of_a_file_replaced_as_it_opened_does_not_stand_for_it() {
     let stamp = SourceFile::stamp_of(&name);
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
-    let file = cmd::fileio::read_for_open(&name, &read, Some(name.clone()), &json!(null), false, false).unwrap();
+    let from = cmd::fileio::ReadFrom { path: Some(name.clone()), stamp };
+    let file = cmd::fileio::read_stamped_for_open(&name, (&read).into(), from, &json!(null), false, false, false).unwrap();
     let mut s = Session::new();
-    cmd::fileio::open_read(&mut s, file.read_when(stamp)).unwrap();
+    cmd::fileio::open_read(&mut s, file).unwrap();
     assert_eq!(s.index_of_file(|file| file == name, true), None);
     std::fs::remove_file(&path).unwrap();
 }

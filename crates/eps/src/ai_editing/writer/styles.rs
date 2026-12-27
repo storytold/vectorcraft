@@ -2997,9 +2997,16 @@ impl Writer<'_> {
         let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
         let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
         warped.extend(definitions.clone().filter(paths).map(|_| no_page));
-        let images: Vec<Arc<Node>> = definitions.filter(|n| checked_image(n)).cloned().collect();
-        let images = self.compared_images(images);
-        others.extend(images.iter().map(|_| None).chain(std::iter::repeat_n(no_page, more(&images))));
+        // Once the others take all of the checks, no image is read: more of them only change what paths
+        // under a Warp are compared with.
+        if others.len() < limit || !warped.is_empty() {
+            let images: Vec<Arc<Node>> = definitions.filter(|n| checked_image(n)).cloned().collect();
+            // A symbol's art and a pattern's tile hold their linked images embedded.
+            let in_symbol = std::mem::replace(&mut self.in_symbol, true);
+            let images = self.compared_images(images);
+            self.in_symbol = in_symbol;
+            others.extend(images.iter().map(|_| None).chain(std::iter::repeat_n(no_page, more(&images))));
+        }
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
     }
 

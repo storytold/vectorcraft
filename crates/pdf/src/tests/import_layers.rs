@@ -1288,7 +1288,7 @@ fn thousands_of_layers_hidden_ones_included_all_come_in() {
     assert!(d.layers.iter().enumerate().all(|(i, l)| l.visible == (i % 2 == 1) && l.children().is_some_and(|c| c.len() == 1)));
 }
 
-/// Import `bytes` with the scan's operator limit lowered to `n`.
+/// Import `bytes` with the scan's operator limit for a small page lowered to `n`.
 fn import_with_max_ops(bytes: &[u8], n: usize) -> Result<ImportReport, PdfError> {
     let old = crate::import_scan::TEST_MAX_OPS.replace(n);
     // (On this thread: the limit is this thread's.)
@@ -1297,32 +1297,56 @@ fn import_with_max_ops(bytes: &[u8], n: usize) -> Result<ImportReport, PdfError>
     r
 }
 
-#[test]
-fn art_past_the_scan_limit_is_rejected_with_hidden_layers() {
-    // "Shapes" draws 100 operators before its square, then "Hidden" (off, not printed) its own.
-    let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
-    let filler = "q Q ".repeat(50);
+/// A page whose "Shapes" draws `filler` before its square, then "Hidden" (not printed) its own,
+/// then a square outside the groups. `/X0` is a form of 100 operators that draw nothing.
+fn filled_page(config: &str, filler: &str) -> Vec<u8> {
+    let (objs, catalog, ids) = groups(1, config);
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", &"q Q ".repeat(50));
     let page = PdfPage {
-        resources: format!("/Properties << /MC0 {} 0 R /MC1 {} 0 R >>", ids[0], ids[1]),
+        resources: format!("/Properties << /MC0 {} 0 R /MC1 {} 0 R >> /XObject << /X0 {} 0 R >>", ids[0], ids[1], ids[1] + 1),
         ..PdfPage::new(
             100.0,
             100.0,
-            &format!("/OC /MC0 BDC {filler}1 0 0 rg 10 10 30 30 re f EMC /OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC 0 1 0 rg 0 0 5 5 re f"),
+            &format!("/OC /MC0 BDC {filler} 1 0 0 rg 10 10 30 30 re f EMC /OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC 0 1 0 rg 0 0 5 5 re f"),
         )
     };
-    let bytes = pdf_with_catalog(&[page], &[&objs[0], &objs[1]], &catalog, None);
-    // Within the limit, every group is told apart.
-    assert_eq!(names(&import(&bytes).unwrap()), ["Shapes", "Hidden", "Page 1"]);
-    let error = import_with_max_ops(&bytes, 60).unwrap_err();
-    assert!(error.to_string().contains("no document was imported"));
+    pdf_with_catalog(&[page], &[&objs[0], &objs[1], &form], &catalog, None)
 }
 
+/// With a hidden layer (which a first walk of the page looks for) and without one.
+const LAYER_CONFIGS: [&str; 2] = ["/OFF [{B}]", ""];
+
 #[test]
-fn art_past_the_scan_limit_is_rejected_with_shown_layers() {
-    let bytes = three_groups([&ocg("A", ""), &ocg("B", ""), &ocg("C", "")], &[], "");
-    assert_eq!(names(&import(&bytes).unwrap()), ["A", "B", "C"]);
-    let error = import_with_max_ops(&bytes, 4).unwrap_err();
-    assert!(error.to_string().contains("no document was imported"));
+fn art_past_the_scan_limit_is_rejected() {
+    for config in LAYER_CONFIGS {
+        // A small file drawing far more operators than it has bytes.
+        let bytes = filled_page(config, &"/X0 Do ".repeat(200));
+        assert!(bytes.len() < 200 * 100, "{} bytes", bytes.len());
+        // Within the limit, every group is told apart.
+        assert_eq!(names(&import(&bytes).unwrap()), ["Shapes", "Hidden", "Page 1"], "{config}");
+        // The page has fewer bytes than the limit, so they don't raise it.
+        assert!(bytes.len() < 10_000, "{} bytes", bytes.len());
+        let error = import_with_max_ops(&bytes, 10_000).unwrap_err().to_string();
+        assert!(error.contains("a page draws with more than 10000 operators"), "{config}: {error}");
+        assert!(error.contains("no document was imported"), "{config}: {error}");
+    }
+}
+
+/// A page with more operators than the limit opens when its content is large enough to have them
+/// all written out. The operators of its forms keep the limit.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_scan_limit_follows_the_length_of_a_large_page_for_its_own_operators() {
+    let filler = "q Q ".repeat(500);
+    for config in LAYER_CONFIGS {
+        let report = import_with_max_ops(&filled_page(config, &filler), 60).unwrap();
+        assert_eq!(names(&report.document), ["Shapes", "Hidden", "Page 1"], "{config}");
+        assert_eq!(colors(&report.document.layers[0]), [Color::rgb(1.0, 0.0, 0.0)], "{config}");
+        // The form has 100 operators: drawn once it is within the limit, drawn twice it isn't.
+        assert!(import_with_max_ops(&filled_page(config, &format!("{filler}/X0 Do")), 150).is_ok(), "{config}");
+        let error = import_with_max_ops(&filled_page(config, &format!("{filler}/X0 Do /X0 Do")), 150).unwrap_err().to_string();
+        assert!(error.contains("the forms a page draws have more than 150 operators"), "{config}: {error}");
+    }
 }
 
 /// Art reaching past the page keeps a clip to it in a plain PDF (as viewers show it), but not in
@@ -1913,6 +1937,35 @@ fn private_data_reads_without_a_pdf_part_that_cant_be_read() {
     let bare = pdf_with_catalog(&[PdfPage::new(100.0, 100.0, "")], &[], "", None);
     assert_eq!(read_illustrator_data_without_pdf_part(&bare, None), Ok(None));
     assert_eq!(read_illustrator_data_without_pdf_part(b"not a pdf", None), Ok(None));
+}
+
+/// The reader holds a shared file itself while its private data is read, and lets it go after that, also
+/// when the file can't be opened or the data can't be read.
+#[test]
+fn private_data_of_a_shared_file_is_read_without_a_copy_of_it() {
+    use std::sync::Arc;
+    let page = PdfPage {
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "1 0 0 rg 10 10 30 30 re f")
+    };
+    let file = |data: &str| Arc::new(pdf_with_catalog(std::slice::from_ref(&page), &[data], "", None));
+    let whole = file(&stream("", "%AI24_ZStandard_Data all"));
+    let read = read_shared_illustrator_data_without_pdf_part_with(&whole, None, |r| {
+        let mut data = vec![];
+        r.read_to_end(&mut data).unwrap();
+        (data, Arc::strong_count(&whole))
+    });
+    let (data, holders) = read.unwrap().unwrap().data;
+    assert_eq!(data, b"%AI24_ZStandard_Data all");
+    assert!(holders > 1, "the reader holds the file itself");
+    assert_eq!(Arc::strong_count(&whole), 1);
+    for (bytes, want) in [
+        (file(&stream("/Filter /Bogus", "x")), Err("it is stored in a form that isn't read".to_string())),
+        (Arc::new(b"not a pdf".to_vec()), Ok(None)),
+    ] {
+        assert_eq!(read_shared_illustrator_data_without_pdf_part_with(&bytes, None, |_| ()), want);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
 }
 
 /// The private data streams read one after the other, each decoded as it is reached, give what

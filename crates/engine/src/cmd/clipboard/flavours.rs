@@ -1350,7 +1350,8 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
 
 fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importPdf";
-    let bytes = data_param(p, C)?;
+    // Each read below shares the file rather than copying it.
+    let bytes = Arc::new(data_param(p, C)?);
     let page = match p.get("page") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or_else(|| bad(C, "page must be a whole number from 1"))? as usize,
@@ -1364,7 +1365,7 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
-        match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
+        match vectorcraft_doc::cancel::quiet(|| fileio::load_shared_with("Clipboard.ai", &bytes, &opts)) {
             Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded, fonts),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
@@ -1374,11 +1375,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Cancelled => e,
         _ => bad(C, e.to_string()),
     };
-    let (mut doc, warnings) = match fileio::page_document(&bytes, page - 1, &opts) {
+    let (mut doc, warnings) = match fileio::shared_page_document(&bytes, page - 1, &opts) {
         // For a .ai saved without PDF compatibility, the clipboard takes every object of its
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
-            let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
+            let loaded = fileio::load_shared_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
             return import_loaded(s, p, C, loaded, fonts);
         }
         read => read.map_err(import_error)?,

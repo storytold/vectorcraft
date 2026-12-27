@@ -1308,6 +1308,7 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
     let a = dir.file("in/a.png", &png(10, 10, 72.0));
     let notes = dir.file("in/notes.txt", NOTES);
     let two = dir.file("in/two.pdf", &pdf(&two_pages(), None));
+    let locked = dir.file("in/locked.pdf", &pdf(&two_pages(), Some("pw")));
     let outside_pdf = dir.file("outside.pdf", &pdf(&two_pages(), None));
     let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap();
     let narrower = AutomationRoots::new(&[&dir.join("b")], &[]).unwrap();
@@ -1333,6 +1334,13 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
     assert_eq!(dialog_kind(&app).as_deref(), Some(PDF_IMPORT));
     unconfined(|| answer(&mut app, &[("path", json!(outside_pdf))]));
     assert_eq!(undo_steps(&app), before, "the PDF outside the roots");
+    dismiss(&mut app);
+    // A locked PDF's OK reads no file outside the roots either, and unlocks one inside them.
+    ask(&mut app, &locked);
+    for (path, still_locked) in [(&outside_pdf, true), (&two, false)] {
+        unconfined(|| answer(&mut app, &[("path", json!(path)), ("password", json!("pw"))]));
+        assert_eq!(flag(&app, "__locked"), still_locked, "{path}");
+    }
     dismiss(&mut app);
     // The text file inside the roots is placed.
     ask(&mut app, &notes);

@@ -584,6 +584,8 @@ mod tests_export_selection;
 #[cfg(test)]
 mod tests_import_pdf;
 #[cfg(test)]
+mod tests_moved_path;
+#[cfg(test)]
 mod tests_package;
 #[cfg(test)]
 mod tests_plugin_export;

@@ -533,8 +533,13 @@ fn outsets_follow_the_object() {
     let zoom = |center: f64| fx("blur.radial", json!({"method": "zoom", "amount": 100, "centerX": center, "centerY": center})).outset(b);
     assert!((zoom(1.0) - 2.0 * zoom(0.5)).abs() < 1e-9, "a zoom about a corner reaches twice as far");
     assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 0.0);
-    // The edge modes also read the copy blurred over a wide radius's samples.
-    assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(1.0), Some(5.0));
+    // The edge modes also read the copy blurred over a wide radius's samples, and take colors from it.
+    let edges = fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"}));
+    assert_eq!((edges.reach(1.0), edges.carries(b)), (Some(5.0), 5.0));
+    // Two passes, each along the rows and the columns, look 2.5 standard deviations far.
+    let low = fx("blur.smart", json!({"radius": 4, "quality": "low"}));
+    let reach = 5.0 * 6f64.sqrt();
+    assert!((low.reach(1.0).unwrap() - reach).abs() < 1e-9 && (low.carries(b) - reach).abs() < 1e-9, "{:?}", low.reach(1.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
     assert_eq!(spin.reach(1.0), None);
     assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(1.0), Some(6.0));
@@ -1075,24 +1080,63 @@ fn a_narrow_blur_handles_the_edges_of_its_raster() {
     assert_eq!((&partial[..8], &partial[8..]), (&whole[..], &[[0u16; 4]; 2][..]));
 }
 
-/// In pixels wider than its blurs, an effect that blurs what it has blurred reads a pixel for each,
-/// and no farther than it says.
+/// Smart Blur's passes in Normal mode, and the blurred copy that a wide radius's edges are read from,
+/// read content past the radius, and none past the effect's reach.
 #[test]
-fn effects_with_several_narrow_blurs_read_a_pixel_for_each() {
+fn smart_blur_reads_past_its_radius_and_no_farther_than_its_reach() {
+    let (w, h) = (60, 24);
+    for (radius, params, past) in [
+        (3, json!({"radius": 3, "threshold": 100, "quality": "high"}), 130),
+        (8, json!({"radius": 8, "threshold": 5, "quality": "low", "blurMode": "edgeOnly"}), 40),
+    ] {
+        let effect = fx("blur.smart", params.clone());
+        let reach = effect.reach(1.0).unwrap().ceil() as usize;
+        // The gray of the pixel at column 20 when the art is `past` from column `from` on.
+        let middle = |from: usize| {
+            let mut d = image(w, h, |x, _| grey(if x < from { 100 } else { past }));
+            effect.apply(&mut d, w, h, &space(w, h));
+            at(&d, w, 20, 12)[0]
+        };
+        let flat = middle(w);
+        assert!(middle(20 + radius + 1) > flat, "{params}: art {} pixels away counts", radius + 1);
+        assert_eq!(middle(20 + reach + 1), flat, "{params}: art past {reach} pixels does not");
+    }
+}
+
+/// In pixels wider than its steps, an effect that reads the pixels around each one, once or several
+/// times over, reads a pixel for each step, and no farther than it says.
+#[test]
+fn effects_with_narrow_steps_read_a_pixel_for_each() {
     let (side, px) = (41, 12.0);
     let coarse = PixelSpace { to_doc: Affine::scale(px), px, ..space(side, side) };
     let grid = crate::PixelGrid { px, line: 1.0 };
     let bounds = Rect::new(0.0, 0.0, side as f64 * px, side as f64 * px);
-    for (id, params, blurs) in [
+    for (id, params, steps) in [
         ("texture.craquelure", json!({"crackSpacing": 5}), 3.0),
         ("artistic.roughPastels", json!({}), 2.0),
         ("artistic.underpainting", json!({}), 2.0),
         ("artistic.coloredPencil", json!({}), 2.0),
+        // The slope of the surface.
+        ("texture.mosaicTiles", json!({}), 1.0),
+        // The nearest pixels, whatever the radius, and the passes of a wide one.
+        ("blur.smart", json!({"radius": 0.1, "blurMode": "edgeOnly"}), 1.0),
+        ("blur.smart", json!({"radius": 18}), 2.0),
+        // The softened tones, and their slope.
+        ("sketch.stamp", json!({}), 2.0),
+        // The samples of a stroke.
+        ("artistic.smudgeStick", json!({}), 1.0),
+        // The neighbors that sharpen the dabs, and those that tell where an outline runs.
+        ("artistic.paintDaubs", json!({}), 2.0),
+        // The softened tones, the colors taken where there is no art, and those that faint art takes.
+        ("artistic.neonGlow", json!({"glowSize": 0}), 3.0),
+        ("artistic.posterEdges", json!({}), 3.0),
+        // The softened colors around the pixel that holds a crystal's point.
+        ("pixelate.crystallize", json!({"cellSize": 6}), 1.0),
     ] {
         let effect = fx(id, params);
         let reads = RasterFx::Pixel(effect.clone()).reads_on(bounds, grid);
-        assert!(reads >= blurs * px, "{id} reads {reads} pt around a pixel {px} pt wide");
-        let far = (reads / px).ceil() as usize;
+        assert!(reads >= steps * px - 1e-9, "{id} reads {reads} pt around a pixel {px} pt wide");
+        let far = (reads / px + 1e-9).floor() as usize;
         let middle = side / 2;
         assert!(far < middle, "{id} reads {far} pixels");
         let near = |v: usize| v.abs_diff(middle) <= far;
@@ -1106,15 +1150,27 @@ fn effects_with_several_narrow_blurs_read_a_pixel_for_each() {
     }
 }
 
-/// A single blur narrower than a pixel reads one pixel; the pixels of a fine raster add nothing.
+/// A single step narrower than a pixel reads one pixel; the pixels of a fine raster add nothing.
 #[test]
-fn a_narrow_blur_reads_one_pixel_and_a_wide_one_its_reach() {
-    let extra = |id: &str, params: serde_json::Value, px: f64| RasterFx::Pixel(fx(id, params)).narrow_blur_extra(px);
+fn a_narrow_step_reads_one_pixel_and_a_wide_one_its_reach() {
+    let on = |id: &str, params: serde_json::Value, grid: crate::PixelGrid| RasterFx::Pixel(fx(id, params)).narrow_step_extra(grid);
+    let extra = |id: &str, params: serde_json::Value, px: f64| on(id, params, crate::PixelGrid { px, line: 1.0 });
     assert_eq!(extra("sharpen.unsharpMask", json!({"radius": 1}), 12.0), 9.0);
+    // De-Interlace reads as far as the lines of the document's raster grid are apart.
+    let lines = |line: f64| on("video.deinterlace", json!({}), crate::PixelGrid { px: 12.0, line });
+    assert_eq!((lines(1.0), lines(6.0)), (10.0, 0.0));
+    // Mezzotint decides each pixel by itself.
+    assert_eq!(extra("pixelate.mezzotint", json!({}), 12.0), 0.0);
     for id in [
         "texture.craquelure",
+        "texture.mosaicTiles",
         "artistic.roughPastels",
         "artistic.underpainting",
+        "artistic.coloredPencil",
+        "artistic.neonGlow",
+        "artistic.posterEdges",
+        "artistic.paintDaubs",
+        "sketch.stamp",
         "pixelate.crystallize",
         "pixelate.pointillize",
         "texture.stainedGlass",

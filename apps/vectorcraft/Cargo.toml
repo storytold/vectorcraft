@@ -27,6 +27,9 @@ vectorcraft-ui-egui = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-overlay-gpu = { workspace = true, optional = true }
 vectorcraft-text = { workspace = true }
+# The renderer's image limit follows the computer's memory (src/main.rs), and on Windows its worker count the
+# cores the process may run on (src/windows_cores.rs).
+vectorcraft-render = { workspace = true }
 # Shared across the Craft suite: the UI runtime and its eframe hooks, settings, control server, file dialogs, the window
 # frame policy and placement store (so VectorCraft matches the rest on Linux, see #217), printing and
 # the update client.
@@ -99,8 +102,6 @@ pollster = "1"
 # so a PostScript printer gets the job as PostScript and keeps CutContour and other spot colours,
 # as a print-and-cut RIP expects.
 windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_ColorSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-# The renderer's worker count follows those cores (src/windows_cores.rs).
-vectorcraft-render = { workspace = true }
 
 # `tablet-wintab`: a pen's pressure, tilt, rotation, wheel and eraser end where the tablet driver has
 # Windows Ink turned off (src/windows_tablet.rs). It loads the driver's own `Wintab32.dll` at run time.

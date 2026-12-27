@@ -105,6 +105,7 @@ pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
     is_postscript, open_pdf, open_shared_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
+    read_shared_illustrator_data_without_pdf_part_with,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use pages::{read_mark, reads_of, reads_of_since};
@@ -113,6 +114,8 @@ pub use post::{THUMBNAIL_SIZE, Thumbnail};
 pub use print::*;
 pub use settings::*;
 pub use tags::check_tagged;
+
+use std::sync::Arc;
 
 use vectorcraft_doc::Document;
 
@@ -138,8 +141,8 @@ pub struct PdfOptions {
     pub created: Option<i64>,
     /// Modification date as Unix seconds (UTC); `None` = the creation date.
     pub modified: Option<i64>,
-    /// The native document (`.vectorcraft` bytes) Preserve Editing embeds.
-    pub native: Option<Vec<u8>>,
+    /// The native document (`.vectorcraft` bytes) Preserve Editing embeds, shared with the writer.
+    pub native: Option<Arc<Vec<u8>>>,
     /// The editing copy of the art for every page's `PieceInfo`, as a `.ai` file carries it.
     pub private_data: Option<PrivateData>,
     /// The pages drawn small, in page order: what Embed Page Thumbnails embeds (the writer

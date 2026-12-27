@@ -130,7 +130,13 @@ fn stamp_softness(smoothness: f64) -> f64 {
 
 /// How far (document units) Stamp reaches: the softened tones and their neighbours.
 pub(super) fn stamp_reach(smoothness: f64) -> f64 {
-    3.0 * stamp_softness(smoothness) + MARGIN
+    stamp_steps(smoothness).iter().sum()
+}
+
+/// How far (document units) Stamp's steps look: the softening of the tones, and the neighbors that
+/// give their slope.
+pub(super) fn stamp_steps(smoothness: f64) -> [f64; 2] {
+    [3.0 * stamp_softness(smoothness), MARGIN]
 }
 
 /// Stamp: the object as solid black and white, like a rubber stamp. `balance` (0..50) sets how much
