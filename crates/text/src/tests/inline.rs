@@ -415,6 +415,47 @@ fn a_tall_or_raised_graphic_stays_inside_a_round_frame() {
     }
 }
 
+/// The corners of the one graphic of `t`, set in a circle of radius 200, that are outside the circle.
+fn corners_outside_the_circle(t: &mut TextObject, from_file: bool) -> Vec<Point> {
+    let circle = kurbo::Circle::new((200.0, 200.0), 200.0);
+    t.set_new_frame(PathData::from_bezpath(&circle.to_path(0.01)));
+    if from_file {
+        t.cap_height_lines = false;
+        t.keep_source_lines(vec![t.plain_text().len()], vec![]);
+        assert!(t.source_lines_in_use().is_some());
+    }
+    let l = layout(db(), t);
+    assert_eq!((l.lines.len(), l.inlines.len()), (1, 1));
+    let b = l.inlines[0].bounds;
+    let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
+    corners.map(Point::from).into_iter().filter(|&p| (p - circle.center).hypot() > circle.radius + 0.5).collect()
+}
+
+/// A line kept from a file is measured by its cap height in type without that setting too, and has
+/// room for all of a tall graphic.
+#[test]
+fn a_tall_graphic_on_a_line_kept_from_a_file_stays_inside_a_round_frame() {
+    let mut t = text("", art(3.0), "B", 20.0);
+    assert_eq!(corners_outside_the_circle(&mut t, true), []);
+}
+
+/// A graphic that Character Alignment raises beside a larger character has room where it is drawn.
+#[test]
+fn a_graphic_aligned_with_a_larger_character_stays_inside_a_round_frame() {
+    use vectorcraft_doc::{CharAlign, Composer};
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        for align in [CharAlign::RomanBaseline, CharAlign::EmBoxTop, CharAlign::IcfTop, CharAlign::EmBoxBottom] {
+            for from_file in [false, true] {
+                let mut t = text("", art(1.0), "B", 20.0);
+                t.runs[1].style.char_align = align;
+                t.runs[2].style.size = 60.0;
+                t.para.composer = composer;
+                assert_eq!(corners_outside_the_circle(&mut t, from_file), [], "{composer:?}, {align:?}, from a file: {from_file}");
+            }
+        }
+    }
+}
+
 /// Under a flat top edge, a line whose first baseline is fixed moves down until a graphic raised by
 /// its Baseline Shift is inside the frame.
 #[test]

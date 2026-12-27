@@ -83,20 +83,24 @@ fn frame_shape(path: &PathData) -> String {
         let side = |v: f64, low: f64, high: f64| if on(v, low) { Some(0) } else { on(v, high).then_some(1) };
         Some((side(p.x, bounds.x0, bounds.x1)?, side(p.y, bounds.y0, bounds.y1)?))
     };
+    let one_side = |points: &[(i32, i32)]| points.windows(2).all(|p| p[0].0 == p[1].0) || points.windows(2).all(|p| p[0].1 == p[1].1);
     let mut corners = vec![];
-    let all_corners = outline.elements().iter().all(|el| {
+    let along_sides = outline.elements().iter().all(|el| {
+        // A segment starts where the one before it ended. A curve whose points turn a corner bends.
+        let start = corners.len().saturating_sub(1);
         let points: &[kurbo::Point] = match el {
             kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => &[*p],
             kurbo::PathEl::QuadTo(a, p) => &[*a, *p],
             kurbo::PathEl::CurveTo(a, b, p) => &[*a, *b, *p],
             kurbo::PathEl::ClosePath => &[],
         };
-        points.iter().all(|&p| corner(p).map(|c| corners.push(c)).is_some())
+        points.iter().all(|&p| corner(p).map(|c| corners.push(c)).is_some()) && corners.get(start..).is_none_or(one_side)
     });
     let is_box = path.subpaths.len() == 1
-        && all_corners
+        && along_sides
         && [(0, 0), (0, 1), (1, 0), (1, 1)].iter().all(|c| corners.contains(c))
-        && corners.iter().zip(corners.iter().skip(1)).all(|(a, b)| a.0 == b.0 || a.1 == b.1);
+        // The frame closes with a straight line from its last point to its first.
+        && corners.first().zip(corners.last()).is_some_and(|(&first, &last)| one_side(&[last, first]));
     if is_box {
         return format!("box {}", near(bounds.width()));
     }

@@ -303,6 +303,25 @@ fn cap_height_lines_are_on_in_a_new_frame_and_off_in_older_type() {
     assert!(!old.cap_height_lines);
 }
 
+/// A frame is an upright box when its outline runs along the box's sides, drawn with lines or with
+/// straight curves. A curve or a closing line across the box makes it a shaped frame, even with all
+/// its points at the box's corners.
+#[test]
+fn a_curve_between_a_boxs_corners_makes_a_shaped_frame() {
+    let frames = [
+        ("M0,0 L100,0 L100,100 L0,100 Z", false),
+        ("M0,0 C0,0 100,0 100,0 C100,0 100,100 100,100 L0,100 Z", false),
+        ("M0,0 C0,0 100,0 100,100 L0,100 Z", true),
+        ("M0,0 Q100,0 100,100 L0,100 Z", true),
+        ("M0,0 L100,0 L100,100 L0,100 L100,100 Z", true),
+    ];
+    for (outline, shaped) in frames {
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.set_new_frame(craft_geom::PathData::from_bezpath(&kurbo::BezPath::from_svg(outline).unwrap()));
+        assert_eq!(t.in_shaped_frame(), shaped, "{outline}");
+    }
+}
+
 /// Character Direction is saved only when set, and styles written before it existed read as
 /// Default.
 #[test]

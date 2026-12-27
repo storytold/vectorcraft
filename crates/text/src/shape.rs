@@ -190,6 +190,9 @@ pub(crate) struct InlineBox {
     /// How far the box, raised by its run's Baseline Shift, goes above and below the baseline (0
     /// where it doesn't decide where a line goes).
     pub reach: (f64, f64),
+    /// How far Character Alignment raises the box for each point the line's largest em is larger
+    /// than its own (0 where `reach` is, and until layout sets it).
+    pub align: f64,
 }
 
 /// A glyph's place in a tate-chu-yoko block: the block takes one em of the column, its glyphs side
@@ -1788,7 +1791,7 @@ fn inline_glyph(
         // U+FFFC is a bidi neutral (ON): its level, resolved from its neighbours, places it in
         // RTL text like any other glyph once the line is reordered.
         level,
-        inline: Some(InlineBox { art: drawn, xf, reach: (h * 0.5 + mid + bshift, h * 0.5 - mid - bshift) }),
+        inline: Some(InlineBox { art: drawn, xf, reach: (h * 0.5 + mid + bshift, h * 0.5 - mid - bshift), align: 0.0 }),
         word_end: false,
         keeps_word: false,
         keeps_next: false,

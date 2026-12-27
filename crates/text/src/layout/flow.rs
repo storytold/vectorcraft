@@ -1,11 +1,11 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
     CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, closes, drawn_after_tab, drawn_width, hangs,
-    leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
+    largest_em, leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
 };
 use super::region::Region;
 use super::vertical::{
-    EM_CENTER, MojikumiRules, align_shift, compress_punctuation, dot_quarter, em_along, glyph_em, halve_punctuation, punct_half,
+    EM_CENTER, MojikumiRules, align_share, align_shift, compress_punctuation, dot_quarter, em_along, halve_punctuation, punct_half,
     space_japanese_and_latin,
 };
 use super::{
@@ -58,9 +58,28 @@ fn measures_caps(t: &TextObject) -> bool {
 
 /// Whether how far the inline graphics of `t` reach ([`Metrics::art`]) decides where a line goes in
 /// `regions`: some cell is shaped, without wrap objects, and its lines are measured by their cap
-/// height. Elsewhere a line has room for its full ascent and descent, which hold its graphics.
+/// height, or may be because its file's lines are. Elsewhere a line has room for its full ascent and
+/// descent, which hold its graphics.
 fn measures_art(t: &TextObject, regions: Option<&[Region]>) -> bool {
-    measures_caps(t) && regions.is_some_and(|r| r.iter().any(|r| !r.rect && !r.polys.is_empty() && r.wraps.is_empty()))
+    (measures_caps(t) || (t.source_lines.is_some() && !t.vertical))
+        && regions.is_some_and(|r| r.iter().any(|r| !r.rect && !r.polys.is_empty() && r.wraps.is_empty()))
+}
+
+/// Let the inline graphics of `sg` not decide where a line goes ([`measures_art`]).
+fn clear_art(sg: &mut [SGlyph]) {
+    for graphic in sg.iter_mut().filter_map(|glyph| glyph.inline.as_mut()) {
+        (graphic.reach, graphic.align) = ((0.0, 0.0), 0.0);
+    }
+}
+
+/// Set how Character Alignment moves the inline graphics of `sg` ([`crate::shape::InlineBox::align`]).
+fn align_art(cx: &Ctx<'_>, sg: &mut [SGlyph]) {
+    for glyph in sg.iter_mut().filter(|glyph| glyph.inline.is_some()) {
+        let share = align_share(glyph, cx.style_at(glyph.byte).char_align, cx.vertical);
+        if let Some(graphic) = &mut glyph.inline {
+            graphic.align = share;
+        }
+    }
 }
 
 /// Advance removed at the start of the current line. A custom gap can add space instead.
@@ -591,8 +610,10 @@ fn prepare_paragraph<'a, 'text>(
             glyph.leading = auto_leading(cx.style_at(glyph.byte));
         }
     }
-    if !measures_art(t, pen.regions) {
-        sg.iter_mut().filter_map(|glyph| glyph.inline.as_mut()).for_each(|graphic| graphic.reach = (0.0, 0.0));
+    if measures_art(t, pen.regions) {
+        align_art(cx, &mut sg);
+    } else {
+        clear_art(&mut sg);
     }
     let pm = {
         let face = cx.face_at(pr.start);
@@ -638,6 +659,10 @@ fn prepare_paragraph<'a, 'text>(
         })
     };
     let from_file = kept.is_some();
+    if !from_file && !measures_caps(t) {
+        // The file's lines don't suit the room here: the paragraph's own have their full height.
+        clear_art(&mut sg);
+    }
     let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued));
     pen.measure_caps(from_file || measures_caps(t));
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
@@ -1892,7 +1917,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     let line_index = cx.out.lines.len();
     let glyph_start = cx.out.glyphs.len();
     // Character Alignment lines smaller characters up with the line's largest em box.
-    let line_em = sg.get(index..position.end).map_or(0.0, |glyphs| glyphs.iter().map(glyph_em).fold(0.0, f64::max));
+    let line_em = sg.get(index..position.end).map_or(0.0, largest_em);
     // Tab stops are measured from the frame's left edge (point type: the origin).
     let tab_origin = if paragraph.regions.is_some() { position.x0 } else { 0.0 };
     // A line with tabs is measured as if it started at the left (see `drawn_width`), then

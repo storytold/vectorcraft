@@ -337,6 +337,18 @@ pub(super) fn glyph_em(g: &SGlyph) -> f64 {
 /// largest characters only when its run's size is, and moves with the text of its run (its art
 /// stays centred on that text's cap height).
 pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f64, vertical: bool) -> f64 {
+    em_shift(g, align_share(g, a, vertical), line_em)
+}
+
+/// How far up a glyph `g` that moves `share` ([`align_share`]) of the difference goes on a line whose
+/// largest em is `line_em`.
+pub(super) fn em_shift(g: &SGlyph, share: f64, line_em: f64) -> f64 {
+    if share == 0.0 { 0.0 } else { share * (line_em - glyph_em(g)).max(0.0) }
+}
+
+/// The part of the difference between the line's largest em and its own that Character Alignment `a`
+/// moves glyph `g` up by ([`align_shift`]).
+pub(super) fn align_share(g: &SGlyph, a: vectorcraft_doc::CharAlign, vertical: bool) -> f64 {
     use vectorcraft_doc::CharAlign;
     let icf = || g.face.icf_margins();
     let k = match a {
@@ -347,7 +359,7 @@ pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f6
         CharAlign::IcfTop => 0.5 - if vertical { icf().right } else { icf().top },
         CharAlign::IcfBottom => -0.5 + if vertical { icf().left } else { icf().bottom },
     };
-    (g.face.ideographic_centre() + k) * (line_em - glyph_em(g)).max(0.0)
+    g.face.ideographic_centre() + k
 }
 
 /// The length an upright glyph takes down the column before tracking and justification: its

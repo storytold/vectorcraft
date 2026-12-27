@@ -1849,6 +1849,60 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
     assert_eq!(first_line(&custom), Some(50.0), "the word A BC needs the band below");
 }
 
+/// A line grown glyph by glyph in the every-line composer has the room of the same line measured at
+/// once, with an inline graphic that Character Alignment raises beside a larger character. The
+/// composer goes on to that line, though the graphic alone reaches no higher than the line before it.
+#[test]
+fn a_line_grown_by_an_aligned_graphic_has_the_room_for_it() {
+    use super::shaped::Shaped;
+    use crate::composer::Measure;
+    let mut glyphs = full_width("Abc");
+    for g in &mut glyphs {
+        g.leading = 100.0;
+    }
+    // The larger character's em is 40 pt, 30 pt more than the graphics'.
+    glyphs[0].sy *= 4.0;
+    let graphic = |up: f64, align: f64| crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (up, 0.0), align };
+    glyphs[1].inline = Some(graphic(30.0, 0.0));
+    glyphs[2].inline = Some(graphic(5.0, 1.0));
+    // As wide as it is far from its top.
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((200.0, 200.0).into()),
+        PathEl::LineTo((0.0, 200.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let mut pen = source_pen(&regions);
+    pen.measure_caps(true);
+    let para = ParaStyle::default();
+    let width = |ends: &[usize]| {
+        let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        let mut last = None;
+        for &end in ends {
+            last = measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width);
+        }
+        (last.expect("a line in the frame"), measure.may_widen(&state, 0, ends[ends.len() - 1]))
+    };
+    let (two, goes_on) = width(&[2]);
+    let (whole, _) = width(&[3]);
+    let (grown, _) = width(&[2, 3]);
+    assert!(goes_on, "the graphic after the line can rise above it");
+    // The third glyph reaches 35 pt up on this line, 5 pt more than the second.
+    assert!((two - whole - 5.0).abs() < 0.01, "{two} {whole}");
+    assert!((grown - whole).abs() < 1e-9, "{grown} {whole}");
+    // The larger character last: it raises the graphics already on the line.
+    glyphs.swap(0, 2);
+    let width = |ends: &[usize]| {
+        let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        ends.iter().fold(None, |_, &end| measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width))
+    };
+    let (grown, whole) = (width(&[2, 3]).expect("a line grown"), width(&[3]).expect("a line measured at once"));
+    assert!((whole - 73.0).abs() < 0.01 && (grown - whole).abs() < 1e-9, "{grown} {whole}");
+}
+
 /// The glyphs of `text`, each 10 pt wide, with Korean words kept whole unless `anywhere` (Korean
 /// Line Break Anywhere on).
 fn korean(text: &str, anywhere: bool) -> Vec<SGlyph> {
