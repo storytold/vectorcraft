@@ -391,7 +391,9 @@ fn map_art_outlines_its_surface_on_the_artboard_while_previewing() {
         settle_panel(panel);
     };
     assert!(red_lines(&mut panel) > 0, "the dialog opens with Preview on");
-    set(&mut panel, "__page", json!("object"));
+    // Map Art takes the place of the tabs until its Done.
+    panel.click("Done");
+    settle_panel(&mut panel);
     assert_eq!(red_lines(&mut panel), 0, "another page");
     set(&mut panel, "__page", json!("mapArt"));
     assert!(red_lines(&mut panel) > 0, "back on Map Art");
