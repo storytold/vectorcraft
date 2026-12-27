@@ -99,7 +99,7 @@ pub fn after_paint_matters(id: &str) -> bool {
 /// such a copy, so they draw nothing. Subtract and Minus Back leave the members as they are, and Crop
 /// leaves the front object, or what it crops when it has no fill.
 pub fn applies_after_paint(e: &Effect) -> bool {
-    after_paint_matters(&e.id) && e.params.get(PATHFINDER_AFTER_PAINT).and_then(Value::as_bool) == Some(true)
+    after_paint_matters(&e.id) && e.is_after_paint()
 }
 
 /// The effect list without Trap overlays that no visible Pathfinder operation takes as operands.
@@ -224,10 +224,9 @@ pub fn cuts_members(n: &Node) -> bool {
 }
 
 /// Is `e` a visible Pathfinder effect whose operation gives the members other shapes? Trap does not, and
-/// neither does a Subtract or Minus Back that applies after the paint ([`applies_after_paint`]).
+/// neither does a Subtract or Minus Back that applies after the paint ([`Effect::leaves_members`]).
 pub fn replaces_members(e: &Effect) -> bool {
-    let keeps = |op: PathfinderOp| matches!(op, PathfinderOp::MinusFront | PathfinderOp::MinusBack) && applies_after_paint(e);
-    e.visible && op_of(&e.id).is_some_and(|op| !keeps(op))
+    e.visible && op_of(&e.id).is_some() && !e.leaves_members()
 }
 
 /// Make evaluated art `n` art of a document: the copies of raised members keep their marks where a

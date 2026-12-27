@@ -245,7 +245,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     let before = effects.get(..t)?;
     let combines_letters = n.combines_letters();
     let does_nothing = live || matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let unused = |e: &Effect| (combines_letters && !e.goes_on_art()) || (does_nothing && crate::is_pathfinder(&e.id));
+    let unused = |e: &Effect| (combines_letters && !e.goes_on_art()) || e.leaves_members() || (does_nothing && crate::is_pathfinder(&e.id));
     let carried = crate::raster::carried_by_copies(before.iter().filter(|e| !unused(e)), rows);
     let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || crate::has_solid(n)

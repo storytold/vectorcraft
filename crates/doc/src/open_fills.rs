@@ -353,6 +353,8 @@ struct Within {
     /// In the art of a brush or a pattern, which strokes and fills draw in copies: a file does not
     /// hold its unpainted paths.
     piece: bool,
+    /// Among the members that [`joins_members`] is about, whose fills stay.
+    joined: bool,
 }
 
 /// An object, the place it was asked for, and what it draws as: `None` when that is itself. While
@@ -420,7 +422,8 @@ impl Kept {
     /// [`Self::shared`] of an object that no document holds.
     fn node(&mut self, n: &Node, at: Within) -> Option<Node> {
         let mut out: Option<Node> = None;
-        let mask = n.extras().mask.as_ref().and_then(|m| self.shared(&m.art, Within { piece: at.piece, ..Within::default() }));
+        let own_mask = n.extras().mask.as_ref().filter(|_| !at.joined);
+        let mask = own_mask.and_then(|m| self.shared(&m.art, Within { piece: at.piece, ..Within::default() }));
         if let Some(art) = mask
             && let Some(m) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
         {
@@ -429,13 +432,16 @@ impl Kept {
         match &n.kind {
             NodeKind::Path { guide: true, .. } => {}
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-                if let Some(ap) = leaf_appearance(n, at) {
+                if !at.joined
+                    && let Some(ap) = leaf_appearance(n, at)
+                {
                     out.get_or_insert_with(|| n.clone()).appearance = ap.into();
                 }
             }
-            _ if joins_members(n) => {}
             _ => {
-                let inner = Within { blend: at.blend || matches!(n.kind, NodeKind::Blend { .. }), ..at };
+                // A group in a joined one whose Crop applies after the paint draws its own members.
+                let joined = joins_members(n) || (at.joined && !first_operation(n).is_some_and(crops_paint));
+                let inner = Within { blend: at.blend || matches!(n.kind, NodeKind::Blend { .. }), joined, ..at };
                 let mask = n.clipping_path_index();
                 let made: Vec<Option<Arc<Node>>> = n
                     .children()
@@ -454,7 +460,7 @@ impl Kept {
                     }
                 }
                 let paints = n.appearance.items.iter().any(paints_fill);
-                if (paints || at.symbol) && n.children().is_some() && !fills_closed_parts(&n.appearance) && holds_open(n) {
+                if !joined && (paints || at.symbol) && n.children().is_some() && !fills_closed_parts(&n.appearance) && holds_open(n) {
                     let ap = &mut out.get_or_insert_with(|| n.clone()).appearance;
                     close_parts(ap);
                     if at.symbol {
@@ -486,17 +492,26 @@ pub const PATHFINDER_OPERATIONS: [&str; 12] = [
 
 /// Does what `n` draws replace its members by the closed areas a Pathfinder operation makes of them:
 /// is it a compound shape, or an object that a Pathfinder effect acts on ([`Node::runs_pathfinder`])
-/// with a visible one of [`PATHFINDER_OPERATIONS`] that takes the members' shapes first? With
-/// `afterPaint`, Subtract and Minus Back leave the members alone, and Crop takes their painted look.
-pub(crate) fn joins_members(n: &Node) -> bool {
-    let after_paint = |e: &Effect| e.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true);
-    let takes_members = |e: &&Effect| {
-        e.visible
-            && PATHFINDER_OPERATIONS.contains(&e.id.as_str())
-            && !(matches!(e.id.as_str(), "pathfinder.subtract" | "pathfinder.minusBack") && after_paint(e))
-    };
-    n.is_compound_shape()
-        || (n.runs_pathfinder() && n.appearance.effects.iter().find(takes_members).is_some_and(|e| e.id != "pathfinder.crop" || !after_paint(e)))
+/// whose first operation ([`first_operation`]) is no Crop of the painted members?
+fn joins_members(n: &Node) -> bool {
+    n.is_compound_shape() || first_operation(n).is_some_and(|e| !crops_paint(e))
+}
+
+/// Is `n` a compound shape, or an object whose members a Pathfinder operation replaces?
+pub(crate) fn replaces_members(n: &Node) -> bool {
+    n.is_compound_shape() || first_operation(n).is_some()
+}
+
+/// The first visible one of [`PATHFINDER_OPERATIONS`] that acts on `n` and gives its members other
+/// shapes.
+fn first_operation(n: &Node) -> Option<&Effect> {
+    let operates = |e: &&Effect| e.visible && PATHFINDER_OPERATIONS.contains(&e.id.as_str()) && !e.leaves_members();
+    n.appearance.effects.iter().find(operates).filter(|_| n.runs_pathfinder())
+}
+
+/// Is `e` a Crop that applies after the paint? It leaves the front object by the fill that it shows.
+fn crops_paint(e: &Effect) -> bool {
+    e.id == "pathfinder.crop" && e.is_after_paint()
 }
 
 /// How many open and closed subpaths the path or compound path `n` has.
@@ -964,7 +979,17 @@ mod tests {
         assert!(!keeps_fill(&drawn[1]));
         let add = effect("pathfinder.add", true);
         assert!(!keeps_fill(&drawn_members(&kind, &[crop.clone(), add.clone()])[1]));
-        assert!(keeps_fill(&drawn_members(&kind, &[add, crop])[1]));
+        assert!(keeps_fill(&drawn_members(&kind, &[add.clone(), crop.clone()])[1]));
+        // Its group hides the fill as well when an operation joins the group with other members.
+        for (what, own, keeps) in [("Crop", vec![crop], false), ("no effect", vec![], true)] {
+            let mut inner = Node::new(NodeId(20), kind.clone());
+            inner.appearance.effects = own;
+            let mut members = closed_and_open();
+            members.push(Arc::new(inner));
+            let outer = drawn_members(&NodeKind::Group { children: members, clip: false }, std::slice::from_ref(&add));
+            assert!(keeps_fill(&outer[1]), "{what}: the open member next to the group");
+            assert_eq!(keeps_fill(&outer[2].children().unwrap()[1]), keeps, "{what}");
+        }
     }
 
     #[test]
