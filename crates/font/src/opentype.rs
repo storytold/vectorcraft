@@ -1572,9 +1572,6 @@ impl Features {
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
         plan.svg_glyphs = self.svg_glyphs && !plan.layers.is_empty();
-        if plan.svg_glyphs && plan.is_variable() {
-            return Err("SVG color glyphs cannot change along an axis. Turn them off or remove the variable axes.".into());
-        }
         let mut add_replacements = |tag, text: &str| -> Result<(), String> {
             let mut substitutions = BTreeMap::new();
             for (input, output) in rules(text)? {

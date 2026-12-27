@@ -215,6 +215,21 @@ mod tests {
         assert_eq!(document(&mut session)?, None);
         run(&mut session, "edit.redo", json!({}))?;
         assert_eq!(document(&mut session)?, Some(svg));
+
+        // The proofs are drawn without the SVG glyphs, so only the font is refused for a conic layer.
+        run(
+            &mut session,
+            "paint.setFill",
+            json!({"ids": [id], "gradient": {
+                "kind": "conic", "start": [1225, 475], "end": [1425, 475],
+                "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
+            }}),
+        )?;
+        for (format, refused) in [("ttf", true), ("png", false), ("csv", false)] {
+            let result = run(&mut session, "document.exportFont", json!({"format": format, "sample": "A"}));
+            assert_eq!(result.is_err(), refused, "{format}: {:?}", result.err());
+        }
+        run(&mut session, crate::font_specimen::COMMAND, json!({"sample": "A"}))?;
         Ok(())
     }
 

@@ -1086,11 +1086,10 @@ Turn on **Add SVG color glyphs to the font** in **Color palettes**, or set
 COLR. TTF, OTF, WOFF and WOFF2 then have an `SVG ` table next to COLR and
 CPAL, with a document for each glyph in `layers`. The glyph's own outline
 stays the monochrome fallback. SVG glyphs show the original palette only and
-keep the opacity of gradient stops. Export refuses a conic gradient in a
-layer, and the settings refuse variable axes, because an SVG glyph has one
-shape. PNG, PDF and CSV proofs still take conic gradients. A font without
-color layers gets no `SVG ` table. The document of a glyph takes up to 1 MiB
-and the table up to 32 MiB.
+keep the opacity of gradient stops. Font export refuses color layers with a
+conic gradient or with variable axes while the setting is on. PNG, PDF and
+CSV proofs take both. A font without color layers gets no `SVG ` table. The
+document of a glyph takes up to 1 MiB and the table up to 32 MiB.
 
 Open **Small caps, fractions and contextual alternates** to author mapped
 glyph replacements. Map `smallCaps` as `a=ᴀ` and set a numbered entry in

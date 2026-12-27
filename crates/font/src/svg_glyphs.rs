@@ -17,6 +17,9 @@ const RECORD_BYTES: usize = 12;
 /// `ids` are the glyphs of the font by character. The layers have the outlines that the font has for them, which are
 /// cubic when `cff` is set.
 pub(crate) fn add_table(font: &mut write_fonts::FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+    if letters.plan.is_variable() {
+        return Err("SVG color glyphs cannot change along an axis. Turn them off or remove the variable axes.".into());
+    }
     let mut outlines = BTreeMap::new();
     let mut documents = BTreeMap::new();
     let mut size = 0;
@@ -356,9 +359,9 @@ mod tests {
     #[test]
     fn what_svg_glyphs_cannot_show_is_an_error() -> Result<(), String> {
         let variable = Features { width_axis: true, ..svg_features("A=B#FF0000") };
-        assert!(variable.apply(&mut letters()).is_err_and(|error| error.contains("variable axes")));
+        assert!(compiled(&mut letters(), &variable, "ttf").is_err_and(|error| error.contains("variable axes")));
         // Without color layers there is no SVG glyph that the axis would leave behind.
-        Features { layers: String::new(), ..variable }.apply(&mut letters())?;
+        compiled(&mut letters(), &Features { layers: String::new(), ..variable }, "ttf")?;
 
         let mut glyphs = letters();
         glyphs.plan.gradient_sources.insert('C', placed(GradientKind::Conic, 1.));
@@ -399,6 +402,21 @@ mod tests {
         let face = ttf_parser::Face::parse(&proof, 0).map_err(|error| error.to_string())?;
         assert!(face.tables().svg.is_none());
         assert!(face.is_color_glyph(face.glyph_index('A').ok_or("Missing A")?));
+
+        let mut variable = letters();
+        Features { width_axis: true, ..svg_features("A=B#FF0000") }.apply(&mut variable)?;
+        proof_font(&variable, "Sample", "")?;
+        Ok(())
+    }
+
+    /// SVG glyphs keep the drawn colors when the font has a palette with others.
+    #[test]
+    fn another_palette_does_not_change_the_svg_glyphs() -> Result<(), String> {
+        let mut features = svg_features("A=B#FF0000");
+        features.palettes.push(BTreeMap::from([("FF0000".to_owned(), [0, 255, 0])]));
+        features.preview_palette = 1;
+        let layers = art(&compiled(&mut letters(), &features, "ttf")?, 'A')?;
+        assert_eq!(layers.iter().map(|(_, paint)| solid(paint)).collect::<Vec<_>>(), [Some([255, 0, 0])]);
         Ok(())
     }
 
