@@ -1095,7 +1095,7 @@ impl Texts {
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
         let normal = self.para(None);
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
@@ -1109,13 +1109,12 @@ impl Texts {
                 let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                 if name != NORMAL_PARA_STYLE {
                     let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
-                    // Another direction than Normal's turns round the left or right alignment of a single
-                    // word, so key 20 alone can put it on Normal's side, which the style then takes.
+                    // VectorCraft can write key 20 alone to preserve Normal's alignment in either direction.
                     let turned = matches!(para.single_word, Some(0 | 1)) && para.rtl != normal.rtl;
                     let options = sets(&["7", "17", "18", "19"]) || single_word(&para) != single_word(&normal);
                     attrs.retain(|field, _| {
                         if turned && field == "justification" {
-                            return options;
+                            return options || (!own_data && sets(&["20"]));
                         }
                         PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys))
                     });
@@ -3540,34 +3539,38 @@ mod tests {
             let runs = texts.stories[0].get("0").and_then(|s| s.get("5")).and_then(|p| p.get("0")).unwrap().list();
             let read: Vec<_> = runs.iter().map(|run| para_style(&texts.para(run.get("0").and_then(|r| r.get("0"))), 1.0).justify).collect();
             assert_eq!(read, paras, "{creator} {mark}");
-            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own);
             let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
             assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
         }
     }
 
-    /// A paragraph style of another direction than Normal's also sets the justification options where
-    /// Normal aligns single words left or right, which the direction turns round, and only there.
+    /// A direction change can change single word alignment. Other apps' explicit settings are kept.
     #[test]
     fn a_style_that_sets_a_direction_turns_normals_single_word_alignment_round() {
-        let options = |normal: &str, own: &str| {
+        use SingleWordJustify::{AlignLeft, AlignRight};
+
+        let options = |normal: &str, own: &str, own_data| {
             let sheets = [("Normal", format!("/5 << {normal} >>")), ("Body", format!("/5 << {own} >> /6 0"))];
             let texts = with_para_sheets("", &sheets.each_ref().map(|(name, rest)| (*name, rest.as_str())), "");
-            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data);
             let body = defs.iter().find(|def| def.name == "Body").unwrap();
             body.attrs.get("justification").map(|j| serde_json::from_value::<JustificationOptions>(j.clone()).unwrap().single_word)
         };
-        assert_eq!(options("/20 0", "/33 1"), Some(SingleWordJustify::AlignRight));
-        assert_eq!(options("/20 0 /33 1", "/33 0"), Some(SingleWordJustify::AlignLeft));
-        // Turned round for its direction, the alignment is Normal's.
-        assert_eq!(options("/20 0", "/20 1 /33 1"), None);
-        assert_eq!(options("/20 0", "/7 1.5 /20 1 /33 1"), Some(SingleWordJustify::AlignLeft));
-        assert_eq!(options("/20 0 /33 1", "/33 1"), None);
-        assert_eq!(options("/20 0", "/33 0"), None);
-        assert_eq!(options("/20 0", "/2 3"), None);
-        assert_eq!(options("/20 2", "/33 1"), None);
-        assert_eq!(options("", "/33 1"), None);
-        assert_eq!(options("", "/20 1"), Some(SingleWordJustify::AlignRight));
+        assert_eq!(options("/20 0", "/20 1 /33 1", true), None);
+        assert_eq!(options("/20 0", "/20 1 /33 1", false), Some(AlignLeft));
+        for own_data in [true, false] {
+            let options = |normal, own| options(normal, own, own_data);
+            assert_eq!(options("/20 0", "/33 1"), Some(AlignRight));
+            assert_eq!(options("/20 0 /33 1", "/33 0"), Some(AlignLeft));
+            assert_eq!(options("/20 0", "/7 1.5 /20 1 /33 1"), Some(AlignLeft));
+            assert_eq!(options("/20 0 /33 1", "/33 1"), None);
+            assert_eq!(options("/20 0", "/33 0"), None);
+            assert_eq!(options("/20 0", "/2 3"), None);
+            assert_eq!(options("/20 2", "/33 1"), None);
+            assert_eq!(options("", "/33 1"), None);
+            assert_eq!(options("", "/20 1"), Some(AlignRight));
+        }
     }
 
     /// Key 7 is the paragraph's auto leading, a share of the type size; one that can't be read
@@ -3928,7 +3931,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -3939,7 +3942,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -3987,7 +3990,7 @@ mod tests {
             ("Empty", "/5 << /2 3 /32 << >> >> /6 0"),
         ];
         let texts = with_para_sheets("/1 14 /38 4 /61 1", &sheets, "/32 << /38 0 >>");
-        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
         let red = json!(Paint::solid(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
         let given: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
         assert_eq!(
@@ -4010,12 +4013,12 @@ mod tests {
 
         let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
         let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         assert_eq!(json!(defs[0].char_attrs), json!({"leading": 20.0}));
 
         let sheets = [("Normal", "/5 << /32 << /19 false /23 true >> >>")];
         let texts = with_para_sheets("/19 true", &sheets, "/32 << /19 false >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         assert_eq!(json!(defs[0].char_attrs), json!({"features": ["frac"]}));
         let normal = Val::Num(0.0);
         let runs = texts.char_runs(&[(4, None)], &[(4, Some(&normal))], 4);
