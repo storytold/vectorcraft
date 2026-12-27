@@ -18030,6 +18030,101 @@ fn one_missing_copy_among_many_keeps_the_drawn_look() {
     }
 }
 
+/// A fill for [`fills_style`] that paints with `color`, with `effects` of its own, each a filter and its
+/// entries, and the blend mode numbered `mode`. The first effect is listed before the paint.
+fn fill_with(color: &str, effects: &[(&str, &str)], mode: u8) -> String {
+    let basic = |name: &str, body: &str| {
+        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
+    };
+    let mut parts: Vec<String> = effects.iter().map(|(name, keys)| basic(name, keys)).collect();
+    parts.insert(effects.len().min(1), basic("Fill Style Filter", &format!("/FillStyle : 0 O\n{color}0 1 Xd\n/Def ;\n (FillStyle) ,\n")));
+    parts.push(basic("Blend Style Filter", &format!("/BlendStyle : {mode} 1 0 0 0 Xy\n/Def ;\n (BlendStyle) ,\n")));
+    format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n", parts.concat())
+}
+
+/// An art style section with style `Bent`: `fills` ([`fill_with`]), the top one first.
+fn fills_style(fills: &[String]) -> String {
+    format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Bent) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{}\
+         /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n%AI9_EndArtStyles\n",
+        fills.concat()
+    )
+}
+
+/// Offset Path by 2 pt with mitered corners, as [`fill_with`] takes an effect.
+const OFFSET_2: (&str, &str) = ("Adobe Offset Path", "2 /Real (ofst) ,\n4 /Real (mlim) ,\n2 /Int (jntp) ,\n"); // brand-ok: the filter's name in the files
+
+/// The look of [`copied_square`] in blue over a red fill 2 pt larger with `copies` copies, each `step` pt
+/// to the right of the last. The copy numbered `missing` is left out.
+fn offset_copies(copies: usize, step: f64, missing: Option<usize>) -> String {
+    let red = |i: usize| format!("{}f\n", rect_path(18.0 + step * i as f64, 18.0, 62.0 + step * i as f64, 52.0));
+    let reds: String = (0..=copies).rev().filter(|i| Some(*i) != missing).map(red).collect();
+    format!("{RED}{reds}0 0 0 0 0 0 1 Xa\n{}f\n", copied_square(0.0))
+}
+
+#[test]
+fn a_path_whose_fills_have_their_own_offset_and_transform_opens_live() {
+    // GUARDS: a path with Offset Path or Transform on one of its fills came in as its drawn look.
+    const BLUE: &str = "0 0 0 0 0 0 1 Xa\n";
+    let transform = "Adobe Transform"; // brand-ok: the filter's name in the files
+    let copies_of = |copies, step| fills_style(&[fill_with(BLUE, &[], 0), fill_with(RED, &[OFFSET_2, (transform, &copied(copies, step))], 0)]);
+    let own = format!("{}f\n", copied_square(0.0));
+    // Two fills moved apart, each in Multiply.
+    let moved = fills_style(&[fill_with(BLUE, &[(transform, &copied(0, 5.0))], 1), fill_with(RED, &[(transform, &copied(0, -5.0))], 1)]);
+    let multiplied = format!("1 1 0 0 0 Xy\n{RED}{}f\n{BLUE}{}f\n0 1 0 0 0 Xy\n", copied_square(-5.0), copied_square(5.0));
+    // A frame, its hole's subpath running the other way.
+    let frame = |x: f64| format!("*u\n{}f\n{}f\n*U\n", copied_square(x), rect_path(50.0 + x, 30.0, 30.0 + x, 40.0));
+    let frames = format!("{BLUE}{}", [20.0, 10.0, 0.0].map(frame).concat());
+    // Two squares apart, each with a look of its own.
+    let part = |y: f64| {
+        let square = |x: f64| format!("{}f\n", rect_path(20.0 + x, y, 40.0 + x, y + 20.0));
+        bent_object(&format!("{BLUE}{}", [20.0, 10.0, 0.0].map(square).concat()), &square(0.0))
+    };
+    let parts = format!("*u\n{}{}*U\n", part(10.0), part(60.0));
+    let copied_blue = fills_style(&[fill_with(BLUE, &[(transform, &copied(2, 10.0))], 0)]);
+    let (offset, transform_id) = ("path.offsetPath", "distort.transform");
+    let offset_and = |copies| vec![(offset, None), (transform_id, Some(copies))];
+    for (what, styles, object, effects) in [
+        ("copies apart", copies_of(2, 10.0), bent_object(&offset_copies(2, 10.0, None), &own), offset_and(2)),
+        ("copies less than a pixel apart", copies_of(40, 0.1), bent_object(&offset_copies(40, 0.1, None), &own), offset_and(40)),
+        ("moved fills in Multiply", moved, bent_object(&multiplied, &own), vec![(transform_id, Some(0)), (transform_id, Some(0))]),
+        ("a compound path", copied_blue.clone(), bent_object(&frames, &frame(0.0)), vec![(transform_id, Some(2))]),
+        ("a compound path of parts with looks", copied_blue, parts, vec![(transform_id, Some(2))]),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(&object)));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert!(matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }), "{what}: {object:#?}");
+        let rows = object.appearance.items.iter().flat_map(|i| i.effects());
+        let found: Vec<_> = rows.map(|e| (e.id.as_str(), e.params["copies"].as_i64())).collect();
+        assert_eq!(found, effects, "{what}");
+        assert!(object.appearance.effects.is_empty(), "{what}: {:?}", object.appearance);
+    }
+}
+
+#[test]
+fn a_path_whose_look_lacks_a_copy_of_its_fill_keeps_the_look() {
+    let style = |step| {
+        let copies = copied(40, step);
+        // brand-ok: the filter's name in the files
+        fills_style(&[fill_with("0 0 0 0 0 0 1 Xa\n", &[], 0), fill_with(RED, &[OFFSET_2, ("Adobe Transform", &copies)], 0)])
+    };
+    let own = format!("{}f\n", copied_square(0.0));
+    for (what, styles, look) in [
+        // The copies on both sides of it cover what the missing one would paint.
+        ("a hidden copy missing", style(0.1), offset_copies(40, 0.1, Some(20))),
+        ("copies on the other side", style(-1.0), offset_copies(40, 1.0, None)),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(&bent_object(&look, &own))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert!(matches!(object.kind, NodeKind::Group { .. }), "{what}: the drawn look: {object:#?}");
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
+}
+
 /// The objects whose Transform's copies one import checks against their looks are limited
 /// ([`MAX_COPY_CHECKS`]): past the limit, an object that would draw as its look keeps the look. The
 /// file has one more [`copied_once`] than that.

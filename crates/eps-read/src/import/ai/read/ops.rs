@@ -1182,8 +1182,11 @@ impl<'a> Reader<'a> {
         // which the look doesn't hold; `image_look`'s `blurs_follow` tells whether a blur before a
         // Transform draws in the file's order. Warps and Transforms don't bend or move an opacity
         // mask, so an image whose own alpha channel became one keeps its look with them. A path or
-        // compound path with a Warp that shows is compared the same way, with all its effects and
-        // without its opacity mask, and takes one check however many Warps it has.
+        // compound path with a Warp that shows, or with an effect that shows and reshapes a fill or stroke,
+        // is compared the same way, with all its effects and without its opacity mask, and takes one check
+        // however many of them it has, and one of [`crate::import::ai::CopyChecks`] when a Transform of a
+        // fill or stroke makes copies, all of which the look has to hold ([`holds_row_copies`]). Dashes
+        // aligned to corners on it take no check of their own.
         // A stroke with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is
         // compared with its drawn look too, within checks of its own
         // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: outside opacity
@@ -1212,9 +1215,12 @@ impl<'a> Reader<'a> {
         let appearance = match appearance {
             // Compared above.
             Some(ap) if moved => Some(ap),
-            Some(ap) if is_reshaped_image(object, &ap) || is_warped_path(object, &ap) => {
+            Some(ap) if is_reshaped_image(object, &ap) || is_reshaped_path(object, &ap) => {
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
-                let alike = compared.filter(|(_, needed)| self.envelope_checks >= *needed).is_some_and(|(bare, needed)| {
+                let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed);
+                let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
+                let compared = compared.filter(|_| !crate::import::ai::envelope::copies_rows(&ap) || self.copy_checks.take(object, &ap));
+                let alike = compared.is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
                     let layer = self.doc.alloc_id();
                     let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
@@ -2580,10 +2586,10 @@ fn moved_as_look(
         && (!copied || look_alike(object, appearance, look, varied.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent))
 }
 
-/// Is `object` a path or compound path to which `appearance` gives a Warp that shows, on the object or
-/// on a fill or stroke that paints?
-fn is_warped_path(object: &Node, appearance: &Appearance) -> bool {
-    matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::ai::envelope::warps(appearance)
+/// Is `object` a path or compound path to which `appearance` gives a Warp that shows, or an effect that
+/// shows and reshapes a fill or stroke that paints ([`crate::import::ai::envelope::bends_path`])?
+fn is_reshaped_path(object: &Node, appearance: &Appearance) -> bool {
+    matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::ai::envelope::bends_path(appearance)
 }
 
 /// `object` with `appearance` and without its opacity mask, which its drawn look doesn't hold.
@@ -2596,7 +2602,7 @@ fn without_mask(object: &Node, appearance: &Appearance) -> Node {
     n
 }
 
-/// What of `object`, a [reshaped image](is_reshaped_image) or a [warped path](is_warped_path) with
+/// What of `object`, a [reshaped image](is_reshaped_image) or a [reshaped path](is_reshaped_path) with
 /// `appearance`, is compared with `look`, its drawn look: it without what the look doesn't hold, and how
 /// many of the import's checks that takes, one for a path. `None` for an image that keeps its look, as
 /// one whose own alpha channel became its opacity mask (`alpha_masked`) does, and one with a blur that
@@ -2623,9 +2629,9 @@ fn within_shares(
 
 /// Can VectorCraft draw `object` with `appearance`, whatever the widths of its strokes are, a little apart
 /// from its drawn look: with dashes aligned to corners, as an image with a Warp or Transforms, as a path
-/// with a Warp, or with the copies of a Transform?
+/// with a Warp or an effect that reshapes a fill or stroke, or with the copies of a Transform?
 fn draws_apart(object: &Node, appearance: &Appearance) -> bool {
-    aligns_dashes(appearance) || is_reshaped_image(object, appearance) || is_warped_path(object, appearance) || makes_copies(object, appearance)
+    aligns_dashes(appearance) || is_reshaped_image(object, appearance) || is_reshaped_path(object, appearance) || makes_copies(object, appearance)
 }
 
 /// `look`, the drawn look of `object`, which came in with its appearance in a mask, as it can take the
@@ -2808,6 +2814,19 @@ pub(super) fn look_alike(
     weighed.is_some() == varied.is_some() && alike(&live, weighed.as_ref())
 }
 
+/// Does `look`, the drawn look of `object`, hold each copy that the Transforms of the fills and strokes in
+/// `appearance` make ([`crate::import::ai::envelope::draws_row_copies`])? The look is taken as
+/// [`look_alike`] compares it.
+pub(super) fn holds_row_copies(
+    object: &Node,
+    appearance: &Appearance,
+    (look, hidden): (&Node, bool),
+    (ids, states): (LookIds<'_>, LookStates<'_>),
+) -> bool {
+    use crate::import::ai::envelope::{copies_rows, draws_row_copies};
+    !copies_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
+}
+
 /// Does `n`, or an object in it, have an opacity mask?
 fn holds_mask(n: &Node) -> bool {
     n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| holds_mask(c))
@@ -2845,8 +2864,8 @@ fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
 
 /// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
 /// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
-/// and one of `copy_checks` when its Transform makes copies. Returns whether they were left; when
-/// they weren't, none is taken.
+/// and one of `copy_checks` when its Transform, or one of a fill or stroke, makes copies. Returns
+/// whether they were left; when they weren't, none is taken.
 pub(super) fn take_checks(
     object: &Node,
     appearance: &Appearance,
@@ -2854,7 +2873,8 @@ pub(super) fn take_checks(
     dash_checks: &mut usize,
     copy_checks: &mut crate::import::ai::CopyChecks,
 ) -> bool {
-    if stroked && *dash_checks == 0 || makes_copies(object, appearance) && !copy_checks.take(object, appearance) {
+    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::copies_rows(appearance);
+    if stroked && *dash_checks == 0 || copied && !copy_checks.take(object, appearance) {
         return false;
     }
     if stroked {
@@ -4934,8 +4954,8 @@ pub struct StyleRead {
     /// An image is read with it where it draws with its Warps and Transforms as its drawn look
     /// ([`crate::import::ai::style::ArtStyle::image_shape`]).
     pub image_shape: bool,
-    /// A path or compound path is read with it where its live Warps draw as its drawn look
-    /// ([`crate::import::ai::style::ArtStyle::path_warp`]).
+    /// A path or compound path is read with it where its live Warps and the effects on its fills and
+    /// strokes draw as its drawn look ([`crate::import::ai::style::ArtStyle::path_warp`]).
     pub path_warp: bool,
     /// It has Effect › Pathfinder effects, which only a group with no fills or strokes is read with.
     pub pathfinder: bool,
@@ -6530,10 +6550,16 @@ mod tests {
         let path = square(3, Paint::None);
         let ap = styled(&path, &look, &st, &paints, checks).expect("a path takes a Warp over its fill");
         assert_eq!((ap.items.len(), ap.effects.len()), (1, 1), "{ap:?}");
-        assert!(is_warped_path(&path, &ap) && !is_warped_path(&Node::group(NodeId(5), vec![]), &ap));
+        assert!(is_reshaped_path(&path, &ap) && !is_reshaped_path(&Node::group(NodeId(5), vec![]), &ap));
         let mut unseen = ap.clone();
         unseen.effects[0].visible = false;
-        assert!(!is_warped_path(&path, &unseen), "a hidden Warp draws nothing to check");
+        assert!(!is_reshaped_path(&path, &unseen), "a hidden Warp draws nothing to check");
+        // On a fill, an effect that reshapes it is checked, and one that doesn't isn't.
+        for (id, checked) in [("path.offsetPath", true), ("stylize.feather", false)] {
+            let mut on_fill = unseen.clone();
+            on_fill.items[0].effects_mut().push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+            assert_eq!(is_reshaped_path(&path, &on_fill), checked, "{id}");
+        }
         assert!(styled(&Node::group(NodeId(5), vec![path]), &look, &st, &paints, checks).is_none());
     }
 

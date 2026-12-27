@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::live::{
     EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
@@ -73,8 +73,8 @@ pub(crate) fn drawn_note(typed: bool) -> &'static str {
 }
 /// The most envelopes waiting for their drawn art at once.
 pub(super) const MAX_PENDING: usize = 64;
-/// The most envelopes and images, paths and text objects with a Warp one import draws to check; more
-/// keep their drawn art.
+/// The most envelopes, images and text objects with a Warp, and paths with a Warp or with an effect that
+/// reshapes one of their fills or strokes, one import draws to check; more keep their drawn art.
 pub const MAX_CHECKED: usize = 256;
 /// The most comparisons with pages those checks, and those of [`MAX_DASH_CHECKS`] on type in opacity
 /// masks, make in one import, one for each page an object is on ([`drawn_alike`]), the comparisons of
@@ -85,9 +85,9 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECK
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
 pub const MAX_DASH_CHECKS: usize = 256;
-/// The most objects with a Transform that makes copies that one reading of a file's editing data
-/// draws to check against their drawn looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]);
-/// more keep their drawn looks.
+/// The most objects with a Transform that makes copies, of the object or of one of its fills or strokes,
+/// that one reading of a file's editing data draws to check against their drawn looks (apart from
+/// [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]); more keep their drawn looks.
 pub const MAX_COPY_CHECKS: usize = 256;
 /// The most that those objects and their copies may hold in all, in anchors of the outlines they
 /// paint and of their arrowheads and entries of the dash patterns along them ([`painted_parts`]).
@@ -146,13 +146,70 @@ impl CopyChecks {
 /// effect copies what those before it made. One with Transform Objects off counts, though
 /// VectorCraft draws no copy for it: its drawn look may, so it isn't read without a check.
 pub fn copies(appearance: &Appearance) -> usize {
-    let transforms = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    copies_by(&appearance.effects)
+}
+
+/// [`copies`] for the Transforms among `effects`, those of an object or of one fill or stroke.
+fn copies_by(effects: &[Effect]) -> usize {
     // A cast from a float past the range of `usize` gives its end.
-    let made = transforms.filter_map(|e| e.params["copies"].as_f64());
+    let made = effects.iter().filter(|e| transforms(e)).filter_map(|e| e.params["copies"].as_f64());
     made.fold(1usize, |all, n| all.saturating_mul((n as usize).saturating_add(1))) - 1
 }
 
-/// What drawing path, compound path or group `n` once with `appearance` takes: the anchors of each
+/// The fills and strokes of `appearance` that show and paint.
+fn shown_rows(appearance: &Appearance) -> impl Iterator<Item = &AppearanceItem> {
+    appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none())
+}
+
+/// Does a fill or stroke of `appearance` that shows have a Transform of its own that makes copies?
+pub(super) fn copies_rows(appearance: &Appearance) -> bool {
+    shown_rows(appearance).any(|i| copies_by(i.effects()) > 0)
+}
+
+/// Does `drawn`, the drawn look of an object with `appearance`, paint each fill and stroke that
+/// `appearance` shows as often as its own Transforms repeat it, the bottom one first and all its copies
+/// in one paint? Copies less than a pixel apart look alike with one more or one fewer, so they are
+/// counted. An appearance without such copies ([`copies_rows`]) isn't counted.
+pub(super) fn draws_row_copies(appearance: &Appearance, drawn: &Node) -> bool {
+    if !copies_rows(appearance) {
+        return true;
+    }
+    let mut painted = vec![];
+    shown_paints(drawn, &mut painted);
+    let mut left = painted.as_slice();
+    for row in shown_rows(appearance).filter(|i| i.opacity() > 0.0) {
+        let times = copies_by(row.effects()).saturating_add(1);
+        let Some((copies, above)) = left.split_at_checked(times) else { return false };
+        if copies.windows(2).any(|pair| !alike_unplaced(pair[0], pair[1])) {
+            return false;
+        }
+        left = above;
+    }
+    left.is_empty()
+}
+
+/// Are `a` and `b` one paint, wherever each places its gradient, which a Transform can move along?
+fn alike_unplaced(a: &Paint, b: &Paint) -> bool {
+    match (a, b) {
+        (Paint::Gradient(a), Paint::Gradient(b)) => a.gradient == b.gradient && a.swatch == b.swatch,
+        (a, b) => a == b,
+    }
+}
+
+/// The paint of each fill and stroke of the paths and compound paths in `n` that show, at an opacity
+/// above 0, in the order they are drawn, added to `paints`.
+fn shown_paints<'a>(n: &'a Node, paints: &mut Vec<&'a Paint>) {
+    match n.kind {
+        _ if !n.visible || n.opacity <= 0.0 => {}
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            paints.extend(shown_rows(&n.appearance).filter(|i| i.opacity() > 0.0).map(AppearanceItem::paint));
+        }
+        _ => n.children().into_iter().flatten().for_each(|c| shown_paints(c, paints)),
+    }
+}
+
+/// What drawing path, compound path or group `n` once with `appearance` takes, with the copies that the
+/// Transforms of its fills and strokes make: the anchors of each
 /// outline that a fill or stroke paints, the entries of a stroke's dash pattern as often as it
 /// repeats along that outline, and the anchors of its arrowheads on every subpath. A stroke with a
 /// width profile or inside or outside the path counts [`OUTLINED_STROKE`] times, and one with a brush
@@ -176,7 +233,7 @@ fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::D
                 }
                 AppearanceItem::Fill(_) => path.anchor_count(),
             };
-            all.saturating_add(painted)
+            all.saturating_add(painted.saturating_mul(copies_by(i.effects()).saturating_add(1)))
         }),
         NodeKind::Compound { children, .. } => children.iter().fold(0usize, |all, c| all.saturating_add(painted_parts(c, appearance, list))),
         _ => {
@@ -2548,8 +2605,13 @@ fn without_group(g: &Node, text: &Node) -> Option<Node> {
 /// Does `appearance` have a Warp that shows, on the object or on one of its fills or strokes that paint?
 pub fn warps(appearance: &Appearance) -> bool {
     let warp = |e: &Effect| e.visible && e.id.starts_with("warp.");
-    let shows = |i: &&AppearanceItem| i.visible() && !i.paint().is_none();
-    appearance.effects.iter().any(warp) || appearance.items.iter().filter(shows).flat_map(AppearanceItem::effects).any(warp)
+    appearance.effects.iter().any(warp) || shown_rows(appearance).flat_map(AppearanceItem::effects).any(warp)
+}
+
+/// Does `appearance`, on a path or compound path, have a Warp that shows on the object, or an effect that
+/// shows and reshapes one of its fills or strokes that paint: is the path checked against its drawn look?
+pub(super) fn bends_path(appearance: &Appearance) -> bool {
+    warps(appearance) || shown_rows(appearance).any(|i| vectorcraft_effects::has_geometry(i.effects()))
 }
 
 /// Do `live` and `drawn` draw alike? Either neither has any paint ([`paints`]), or few of the
@@ -2904,7 +2966,7 @@ fn paints(n: &Node, depth: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::Color;
     use vectorcraft_doc::{CharStyle, Dash, FillLayer, LineJoin, TextObject};
 
     #[test]
@@ -2957,6 +3019,50 @@ mod tests {
         n
     }
 
+    /// A look holds the copies of a fill's Transform where it paints each fill as often as they repeat it,
+    /// the bottom one first. What doesn't show isn't counted, and copies can place a gradient differently.
+    #[test]
+    fn a_look_holds_as_many_paints_as_a_fills_copies() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let gradient = |x: f64| {
+            let geom = GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None };
+            Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::default()) }))
+        };
+        // A blue fill over `paint` with two copies.
+        let two_copies = |paint: &Paint| {
+            let copies = Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true };
+            let mut appearance = (*square_node(1, None).appearance).clone();
+            appearance.items = [paint, &blue].map(|p| AppearanceItem::Fill(FillLayer::new(p.clone()))).into();
+            appearance.items[0].effects_mut().push(copies);
+            appearance
+        };
+        // A group of squares, each with one paint and an opacity.
+        let look = |paints: &[(&Paint, f32)]| {
+            let square = |&(paint, opacity): &(&Paint, f32)| {
+                let mut n = square_node(2, Some(opacity));
+                let mut appearance = (*n.appearance).clone();
+                appearance.set_fill(paint.clone());
+                n.appearance = appearance.into();
+                Arc::new(n)
+            };
+            Node::group(NodeId(3), paints.iter().map(square).collect())
+        };
+        let placed = [0.0, 10.0, 20.0].map(gradient);
+        for (what, paint, drawn, holds) in [
+            ("each copy", &red, look(&[(&red, 1.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0)]), true),
+            ("a transparent path more", &red, look(&[(&red, 1.0), (&red, 0.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0)]), true),
+            ("a transparent copy", &red, look(&[(&red, 1.0), (&red, 0.0), (&red, 1.0), (&blue, 1.0)]), false),
+            ("a blue one for a copy", &red, look(&[(&red, 1.0), (&red, 1.0), (&blue, 1.0), (&blue, 1.0)]), false),
+            ("a copy too many", &red, look(&[(&red, 1.0), (&red, 1.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0)]), false),
+            ("one more on top", &red, look(&[(&red, 1.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0), (&blue, 1.0)]), false),
+            ("copies of a gradient", &placed[2], look(&[(&placed[0], 1.0), (&placed[1], 1.0), (&placed[2], 1.0), (&blue, 1.0)]), true),
+        ] {
+            assert_eq!(draws_row_copies(&two_copies(paint), &drawn), holds, "{what}");
+        }
+    }
+
     /// A Transform's copies take one check and more parts for more copies, a stroke, finer dashes,
     /// larger arrowheads or more members. An object that needs more than is left takes nothing.
     #[test]
@@ -2999,6 +3105,13 @@ mod tests {
         let small = parts(&copying(1, Some(headed(10))));
         assert!(small > stroked);
         assert!(parts(&copying(1, Some(headed(1000)))) > small);
+        // The copies of the only fill's own Transform, as many as those of the object's.
+        let mut by_fill = copying(7, None);
+        let mut appearance = (*by_fill.appearance).clone();
+        let effects = std::mem::take(&mut appearance.effects);
+        appearance.items[0].effects_mut().extend(effects);
+        by_fill.appearance = appearance.into();
+        assert_eq!(parts(&by_fill), parts(&copying(7, None)));
         // A group's members paint with their own appearances, under the group's effect.
         let mut group = Node::group(NodeId(5), vec![Arc::new(square_node(2, Some(1.0))), Arc::new(square_node(3, Some(1.0)))]);
         group.appearance = Appearance { effects: copying(1, None).appearance.effects.clone(), ..Appearance::default() }.into();

@@ -242,12 +242,13 @@ pub(super) struct ArtStyle {
     /// paints: what a path or compound path is read with when each gradient and pattern is placed as
     /// its drawn look has it (`read::ops`' `styled`).
     pub stacked: bool,
-    /// It has a Warp on the whole object or on a fill or stroke, [`MAX_PATH_WARPS`] of them at most,
-    /// over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
-    /// brush, a gradient, a pattern or [`Self::centered`] widths) that have no other effects of their
-    /// own, with only Warps and the effects any object takes that don't move the outline on the
-    /// object, a blur only where it draws in the file's order ([`blur_in_order`]): what a path or compound path is read with when its live Warps draw as its drawn look and
-    /// each gradient is placed as that look has it (`read::ops`' `styled`).
+    /// It has a Warp on the whole object or an effect on a fill or stroke, [`MAX_PATH_WARPS`] of them at
+    /// most, over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
+    /// brush, a gradient, a pattern or [`Self::centered`] widths). The fills and strokes have only the
+    /// effects [`row_takes`] names; the object has only Warps and the effects any object takes that
+    /// don't move the outline, a blur only where it draws in the file's order ([`blur_in_order`]). It is
+    /// what a path or compound path is read with when these effects draw as its drawn look and each
+    /// gradient is placed as that look has it (`read::ops`' `styled`).
     pub path_warp: bool,
     /// It is one or several Warps and Transforms (with copies too), in any order, on the whole object,
     /// alone or with [`RASTER_EFFECTS`] in an order VectorCraft draws a blur in ([`blur_in_order`]), over
@@ -562,9 +563,9 @@ enum LastPaint {
 
 /// Most filters read in one style.
 const MAX_FILTERS: usize = 4096;
-/// The most Warps, on the object and on its fills and strokes, in a style that a path or compound path
-/// is read with ([`ArtStyle::path_warp`]): each is worked out when the object is compared with its
-/// drawn look.
+/// The most Warps on the object and effects on its fills and strokes, counted together, in a style that
+/// a path or compound path is read with ([`ArtStyle::path_warp`]): each is worked out when the object
+/// is compared with its drawn look.
 pub const MAX_PATH_WARPS: usize = 32;
 
 /// Most entries read from a style list.
@@ -2337,6 +2338,31 @@ fn any_object_takes(e: &Effect) -> bool {
     }
 }
 
+/// Is effect `id` with parameters `params`, on one fill or stroke, one a path or compound path is read
+/// with beside any other such effect ([`ArtStyle::path_warp`])? A Warp, Round Corners, Offset Path,
+/// Outline Object, Outline Stroke, Pucker & Bloat, Twist and Zig Zag are, but no Outline Stroke with a
+/// width of its own, which the file doesn't hold. So are Scribble at seed 0 (the file holds no seed),
+/// Transform without copies or Random, and Free Distort when its corners make a parallelogram. The
+/// object still has to draw as its drawn look (`read::ops`' `styled`).
+fn path_row_takes(id: &str, params: &serde_json::Value) -> bool {
+    match id {
+        "stylize.roundCorners" | "path.offsetPath" | "path.outlineObject" | "distort.puckerBloat" | "distort.twist" | "distort.zigZag" => true,
+        "path.outlineStroke" => params["width"].is_null(),
+        "stylize.scribble" => params["seed"].as_f64().unwrap_or(0.0) == 0.0,
+        "distort.transform" => params["copies"].as_f64() == Some(0.0) && params["random"].as_bool() != Some(true),
+        "distort.freeDistort" => affine(params),
+        id => id.starts_with("warp."),
+    }
+}
+
+/// Are `effects`, those of one fill or stroke, ones a path or compound path is read with
+/// ([`ArtStyle::path_warp`]): each one that [`path_row_takes`], or Offset Path and Transforms alone,
+/// which may then make copies? Another effect beside the copies would reshape or bend each of them.
+fn row_takes(effects: &[Effect]) -> bool {
+    let copied = |e: &Effect| e.id == "path.offsetPath" || (e.id == "distort.transform" && e.params["random"].as_bool() != Some(true));
+    effects.iter().all(|e| path_row_takes(&e.id, &e.params)) || effects.iter().all(copied)
+}
+
 /// The effects that leave an image's pixels and place as they are: an image with only these is read
 /// with them whatever its drawn look, which is drawn without them.
 pub const RASTER_EFFECTS: [&str; 5] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather", "blur.gaussian"];
@@ -2499,10 +2525,10 @@ fn style(filters: &[Filter]) -> ArtStyle {
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| l.effects.is_empty());
     let warp = |e: &&Effect| e.id.starts_with("warp.");
-    let warps = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(warp).count();
+    let counted = st.effects.iter().filter(warp).count() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>();
     st.path_warp = st.plain
         && blur_as_drawn
-        && (1..=MAX_PATH_WARPS).contains(&warps)
+        && (1..=MAX_PATH_WARPS).contains(&counted)
         && !st.centered
         && !st.pathfinder
         && !st.moves_outline()
@@ -2512,7 +2538,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
             .all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Gradient { .. } | StyleItem::Stroke { brush: None, pattern: None, .. }))
         && !st.items.iter().any(gradient_stroke)
         && !st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
-        && st.looks.iter().flat_map(|l| &l.effects).all(|e| warp(&e))
+        && st.looks.iter().all(|l| row_takes(&l.effects))
         && st.effects.iter().all(|e| warp(&e) || any_object_takes(e));
     st
 }
