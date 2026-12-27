@@ -138,7 +138,9 @@ private editing data. VectorCraft:
   clip what is around them is left out, with a note when any of them draws and shows.
   Type from the text document keeps auto leading as auto, each line taking the paragraph's share
   (Auto Leading) of the largest type on it ([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)),
-  and the paragraph's hyphenation options and tab stops, with their leaders and the characters decimal stops align on. It keeps
+  and the paragraph's hyphenation options and tab stops, with their leaders and the characters decimal stops align on. A leader keeps
+  its first eight characters, less any control characters among them: `123456789` becomes `12345678`. Text with a longer leader opens with
+  a warning; a control character is left out without one. It keeps
   underline, strikethrough and its settings of ligatures, alternates, swashes, ordinals, fractions and figures, and type that is only in a named
   character style, with no attributes of its own, takes the style's. Stroked type keeps its stroke's cap, join and miter limit. Type filled or
   stroked with a pattern keeps its pattern, placed in the document as a path's pattern fill would be: a character's paint names
@@ -421,7 +423,7 @@ private editing data. VectorCraft:
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. Other OpenType features, Single Word Justification,
+  and paragraph attributes are left out with a warning. A tab leader's characters past the eighth, control characters in a leader, other OpenType features, Single Word Justification,
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
   written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
   language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the
