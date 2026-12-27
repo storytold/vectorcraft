@@ -685,6 +685,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Value::Null
         }),
         "window.control" => flag(&mut app.ui.control_bar),
+        "window.statusBar" => flag(&mut app.ui.status_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
         "window.documentBar" => {
             let on = !crate::workspaces::document_bar_on(&app.ui);

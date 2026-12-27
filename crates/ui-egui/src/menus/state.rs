@@ -89,6 +89,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Object › Align's Align To items: the choice the Align panel shows.
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
+        "window.statusBar" => app.ui.status_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
         crate::application_frame::FRAME => app.ui.application_frame,

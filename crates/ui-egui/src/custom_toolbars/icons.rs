@@ -784,6 +784,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("window.workspace.manage", "dc-workspace-manage"),
     ("window.workspace.import", "dc-workspace-import"),
     ("window.control", "dc-control-bar"),
+    ("window.statusBar", "dc-document-bar"),
     ("window.helpBar", "dc-help-bar"),
     ("window.documentBar", "dc-document-bar"),
     ("window.taskBar", "dc-task-bar"),
