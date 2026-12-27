@@ -836,7 +836,7 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 /// ramp drag is kept first as its own undo step. The new selection takes precedence over the drag's pending selection.
 /// A preview that a tool drag began or joined stays open and shows this stop until the popover makes an edit, which
 /// keeps the preview and the edit as one undo step.
-/// An error means the preview could not be kept, and the selected stop and the shown one stay as they were.
+/// Returns an error if keeping the preview or selecting the stop fails.
 fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
     let interaction = |app: &VectorcraftApp| app.session.active().and_then(|st| Some((st.uid, st.interaction.as_ref()?.id)));
     let previewed = interaction(app).filter(|_| app.session.previews_stop() || crate::panels::gradient::ramp_owns_open_preview(app));
@@ -856,7 +856,7 @@ fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
     }
     let previewing = app.session.previews_stop();
     if previewed.is_some() || app.session.selected_stop() != Some(index) || app.session.shown_stop() != Some(index) {
-        select_stop(app, Some(index));
+        app.run("gradient.selectStop", json!({ "index": index }))?;
     }
     if previewing {
         // Selecting ended the open preview's choice of a stop. Showing this stop there keeps the popover's edits, which
@@ -867,8 +867,8 @@ fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
 }
 
 /// Opens the popover on the stop at `index` of the active gradient, which it selects, or on a freeform gradient's
-/// selected point. Nothing opens without a window or a stop to edit, or when a preview of the stops could not be kept,
-/// whose error the status line shows.
+/// selected point. A window and a stop to edit are required. If keeping the preview or selecting the stop fails,
+/// the status line shows the error.
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(dialogs) = app.dialogs() else { return };

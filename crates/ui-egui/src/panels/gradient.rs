@@ -1797,7 +1797,7 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 None => s.color.to_hex().to_uppercase(),
             };
             Text::new(caption).shade(Shade::Muted).show(ui);
-            let armed = app.session.tool_id() == "eyedropper";
+            let armed = app.session.tool_id() == "eyedropper" && app.session.tool_options()["stop"].is_string();
             let dropper = DropperButton::new(tl!("Eyedropper: click the art to sample the stop's colour"), Bind::given(armed)).show(ui);
             if dropper.request.is_some() {
                 sample_stop(app, i);

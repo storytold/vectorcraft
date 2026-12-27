@@ -1979,19 +1979,37 @@ fn a_cmyk_documents_freeform_point_shows_its_printable_color() {
 
 #[test]
 fn the_stop_eyedropper_arms_the_eyedropper_for_the_stop() {
+    let dropper = "Eyedropper: click the art to sample the stop's colour";
     let mut app = app(json!({"gradient": {}}));
     app.select_tool("gradient");
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
-    let rig = Rig::new(app);
+    let mut rig = Rig::new(app);
     assert!(rig.fixture.by_label("#FFFFFF").is_some(), "the stop's colour row");
-    stop_eyedropper(&mut rig.app());
+    rig.click(dropper);
     {
         let app = rig.app();
         assert_eq!((app.session.tool_id(), app.session.tool_options()), ("eyedropper", json!({"stop": "gradient", "brushKeyColor": false})));
     }
-    // A second click on the eyedropper while the pick is armed still hands back to the Gradient tool.
-    stop_eyedropper(&mut rig.app());
+    assert_eq!(rig.fixture.tree().toggled_of(rig.target(dropper).node), Some(Mixed::Same(true)));
+    // Clicking the pressed button leaves the stop pick armed.
+    rig.click(dropper);
     assert_eq!(rig.app().session.tool_options()["stop"], "gradient");
+}
+
+#[test]
+fn the_stop_eyedropper_replaces_an_armed_paint_pick() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    arm_eyedropper(&mut app, "paint", None);
+    assert_eq!(app.session.tool_options()["paint"], "selection");
+
+    let mut rig = Rig::new(app);
+    let dropper = "Eyedropper: click the art to sample the stop's colour";
+    assert_eq!(rig.fixture.tree().toggled_of(rig.target(dropper).node), Some(Mixed::Same(false)));
+    rig.click(dropper);
+    let options = rig.app().session.tool_options();
+    assert_eq!(options["stop"], "selection");
+    assert!(options.get("paint").is_none());
 }
 
 /// #8024: Escape ends the stop eyedropper's pick and returns to the Gradient tool. The stop keeps

@@ -1520,7 +1520,7 @@ impl Tool for EyedropperTool {
         self.click_with_source(cx, p, mods, false, &source)?.object().map(|id| HoverTarget { id, arrow: None })
     }
 
-    /// Expose a transient text range alongside gradient-stop and brush-key sampling state.
+    /// Expose a transient text range alongside sampling state for stops, freeform points, paint and brush key colors.
     fn options(&self) -> Value {
         let selected = self.text_selection.options();
         let mut options = if selected.get("editing").is_some_and(|v| !v.is_null()) { selected } else { json!({}) };
@@ -1562,7 +1562,7 @@ impl Tool for EyedropperTool {
         self.text_selection.set_new_type(new_type);
     }
 
-    /// Accept a stop target, or the selection or the mesh points picked, transferred from the
+    /// Accept a stop, freeform point or paint pick, or a text selection or picked mesh points transferred from the
     /// Type tool or a tool that picks mesh points.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {

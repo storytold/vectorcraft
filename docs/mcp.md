@@ -14585,7 +14585,9 @@ With the option `paint` set to the id of a tool (`tool.select {tool: "eyedropper
 `tool.setOption {tool: "eyedropper", values: {paint: "selection"}}`), the next click on art samples only the color there
 into the active fill or stroke through `paint.sampleColor {color}`, also with Shift or Alt held, and switches to that
 tool. A Cmd/Ctrl-click still uses the selection tool and leaves the pick armed. Escape switches to the tool without
-sampling. `stop`, `freeformPoint` and `paint` disarm one another: the last one set takes the click. The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
+sampling. `stop`, `freeformPoint` and `paint` disarm one another when armed, so the last one armed takes the click.
+A single call applies these options in the order `freeformPoint`, `paint`, `stop`.
+The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
 While the Color Mixer view edits a gradient stop or a freeform point, the popover's eyedropper sets `stop` or
 `freeformPoint` instead.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.

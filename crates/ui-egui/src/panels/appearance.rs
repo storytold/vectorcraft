@@ -1819,12 +1819,13 @@ fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey,
 /// Highlighted characters take precedence over object fill and stroke rows when sampling.
 /// Fill and stroke rows also hide the eyedropper when selected objects have different stacks,
 /// because the pick cannot skip objects without a matching row as `appearance.setItem {aligned}` does.
+/// Type path rows hide it because sampling can fall back to the topmost row of the same kind.
 /// The Characters row offers an eyedropper for type selected alone with no fill row of its own.
 /// On selected art, the eyedropper is hidden when the active tool uses the color for its own paint.
 fn sampled_paint(app: &VectorcraftApp, target: Painted) -> Option<bool> {
     let on_art = |fill: &bool| !app.session.tool_paints(!*fill);
     match target {
-        Painted::Item(_) if app.session.proxy_text_selection().is_some() || stacks_differ(app) => None,
+        Painted::Item(_) if type_paths_selected(app) || app.session.proxy_text_selection().is_some() || stacks_differ(app) => None,
         Painted::Item(index) => first_subject(app)?.appearance.items.get(index).map(AppearanceItem::is_fill).filter(on_art),
         Painted::NewArt { fill } => Some(fill),
         Painted::CharactersFill { node, .. } => {

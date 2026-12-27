@@ -340,24 +340,31 @@ fn the_mixers_eyedropper_samples_into_the_gradient_stop_it_edits() {
 }
 
 #[test]
-fn the_mixers_eyedropper_samples_into_the_selected_freeform_point() {
-    let mut app = source_and_target(json!({"color": "#336699"}));
-    let source = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.fill_paint().color().unwrap();
-    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
-    app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#0000ff"})).unwrap();
-    let index = app.session.selected_freeform_point().unwrap();
-    assert!(index > 0);
-    let mut expected = app.session.proxy_freeform(false).unwrap().0.points;
-    assert_ne!(expected[index].color, source);
-    expected[index].color = source;
+fn the_mixers_eyedropper_samples_into_the_selected_or_first_freeform_point() {
+    for clear_selection in [false, true] {
+        let mut app = source_and_target(json!({"color": "#336699"}));
+        let source = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.fill_paint().color().unwrap();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#0000ff"})).unwrap();
+        let mut index = app.session.selected_freeform_point().unwrap();
+        assert!(index > 0);
+        if clear_selection {
+            app.run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+            assert_eq!(app.session.selected_freeform_point(), None);
+            index = 0;
+        }
+        let mut expected = app.session.proxy_freeform(false).unwrap().0.points;
+        assert_ne!(expected[index].color, source);
+        expected[index].color = source;
 
-    let mut panel = Panel::new(app, chips_and_color_panel);
-    open_mixer(&mut panel, "Fill");
-    panel.click("Eyedropper: click the art to sample the point's colour");
-    click_art(&mut panel.app(), 225.0, 225.0);
-    let app = panel.app();
-    assert_eq!(app.session.proxy_freeform(false).unwrap().0.points, expected);
-    assert_eq!(app.session.tool_id(), "selection");
+        let mut panel = Panel::new(app, chips_and_color_panel);
+        open_mixer(&mut panel, "Fill");
+        panel.click("Eyedropper: click the art to sample the point's colour");
+        click_art(&mut panel.app(), 225.0, 225.0);
+        let app = panel.app();
+        assert_eq!(app.session.proxy_freeform(false).unwrap().0.points, expected, "clear selection: {clear_selection}");
+        assert_eq!(app.session.tool_id(), "selection");
+    }
 }
 
 #[test]
