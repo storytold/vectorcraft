@@ -1,6 +1,7 @@
 //! File (document-level) and Edit commands, plus document queries.
 
 use crate::swatch_state::Delivery;
+pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -2353,18 +2354,6 @@ fn limit_pasted(
         *d.children_mut(Some(parent))? = children;
     }
     Ok(())
-}
-
-/// Pair source and pasted area text frames before placement changes their parent.
-pub(super) fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
-    if matches!(source.kind, NodeKind::Text(_)) && matches!(pasted.kind, NodeKind::Text(_)) {
-        frames.insert(source.id, pasted.id);
-    }
-    if let (Some(source), Some(pasted)) = (source.children(), pasted.children()) {
-        for (source, pasted) in source.iter().zip(pasted) {
-            pasted_frame_ids(source, pasted, frames);
-        }
-    }
 }
 
 /// The threads of `threads` whose every frame `frames` maps to a copy, as threads of the copies

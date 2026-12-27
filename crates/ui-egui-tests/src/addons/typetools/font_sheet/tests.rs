@@ -6,7 +6,21 @@ use vectorcraft_doc::{NodeKind, TextObject};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
-include!("../../../../../ui-egui/src/tests/support/addons/typetools/font_sheet/tests.rs");
+/// The entries of the selected font sheet.
+fn sheet(app: &VectorcraftApp) -> Vec<TextObject> {
+    let state = app.session.active().unwrap();
+    let group = state.doc.node(state.selection.objects[0]).unwrap();
+    assert_eq!(group.name.as_deref(), Some("Font Sheet"));
+    group
+        .children()
+        .unwrap()
+        .iter()
+        .map(|node| match &node.kind {
+            NodeKind::Text(text) => (**text).clone(),
+            _ => panic!("a font sheet holds only type"),
+        })
+        .collect()
+}
 
 fn assert_typed_sheet(app: &VectorcraftApp) {
     let entries = sheet(app);
@@ -140,6 +154,17 @@ fn correcting_font_sheet_sizes_clears_only_the_owned_preview_error() {
     }
 }
 
+/// Asserts that every entry of the selected font sheet starts on artboard `index`.
+fn assert_on_artboard(app: &VectorcraftApp, index: usize, case: &str) {
+    let board = app.session.active().unwrap().doc.artboards[index].rect;
+    let entries = sheet(app);
+    assert!(!entries.is_empty(), "{case}");
+    for entry in &entries {
+        let [.., x, _] = entry.xf.as_coeffs();
+        assert!(x >= board.x0 && x <= board.x1, "{case}: entry at {x} lies outside artboard {index} {board:?}");
+    }
+}
+
 /// Preview and OK with Preview off use the artboard picked in the view before the dialog opens.
 #[test]
 fn font_sheet_preview_and_ok_use_the_views_current_artboard() {
@@ -165,6 +190,150 @@ fn font_sheet_preview_and_ok_use_the_views_current_artboard() {
         panel.click("OK");
         assert_on_artboard(&panel.app(), 1, if preview { "OK after Preview" } else { "OK with Preview off" });
     }
+}
+
+#[test]
+fn deleting_the_opening_artboard_refuses_font_sheet_preview_and_ok() {
+    for preview in [false, true] {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400, "artboards": 2})).unwrap();
+        app.sync_views();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(800.0, 700.0));
+        panel.app().view_mut().unwrap().artboard = 1;
+        crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+        panel.frame();
+        panel.click_role("Font Names Containing", Role::TEXT_INPUT);
+        panel.type_text("Source Serif 4");
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.app().session.execute("artboard.delete", &json!({"index": 1})).unwrap();
+        let before = panel.app().session.active().unwrap().doc.clone();
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        if preview {
+            panel.click_role("Preview", Role::CHECK_BOX);
+            panel.frame();
+            assert!(!panel.app().session.in_interaction());
+            assert_eq!(panel.app().session.active().unwrap().doc, before);
+            assert_eq!(panel.app().ui.status, "The opening artboard was deleted. Reopen this dialog to continue.");
+            assert_eq!(panel.app().ui.status, tl!("The opening artboard was deleted. Reopen this dialog to continue."));
+        }
+        panel.click("OK");
+        assert_eq!(panel.app().session.active().unwrap().doc, before, "OK creates no sheet entries after the opening artboard is deleted");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+        assert!(!panel.app().session.in_interaction());
+        assert_eq!(panel.app().ui.status, "The opening artboard was deleted. Reopen this dialog to continue.");
+        assert_eq!(panel.app().ui.status, tl!("The opening artboard was deleted. Reopen this dialog to continue."));
+        assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty());
+    }
+}
+
+#[test]
+fn deleting_the_opening_artboard_is_refused_before_it_changes_a_font_sheet_preview() {
+    for preview in [false, true] {
+        for commit in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 600, "height": 400, "artboards": 3})).unwrap();
+            app.sync_views();
+            let original = app.session.active().unwrap().doc.clone();
+            let undo = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(800.0, 700.0));
+            panel.app().view_mut().unwrap().artboard = 1;
+            crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+            panel.frame();
+            panel.click_role("Font Names Containing", Role::TEXT_INPUT);
+            panel.type_text("Source Serif 4");
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            if preview {
+                panel.click_role("Preview", Role::CHECK_BOX);
+            }
+            let before = panel.app().session.active().unwrap().doc.clone();
+            let selection = panel.app().session.active().unwrap().selection.clone();
+            for params in [json!({"index": 1}), json!({"indices": [2, 1, 1]})] {
+                let (request, _) = craft::automation::ControlRequest::new("engine.execute", json!({"command": "artboard.delete", "params": params}));
+                let craft::automation::Reply::Done(answer) = crate::control::handle(&mut panel.app(), &egui::Context::default(), &request) else {
+                    panic!("the deletion did not finish");
+                };
+                assert_eq!(answer["ok"], false, "{answer}");
+                assert!(answer.to_string().contains(tl!("Close Create Font Sheet before deleting its opening artboard.")), "{answer}");
+                panel.frame();
+                assert_eq!(panel.app().session.active().unwrap().doc, before);
+                assert_eq!(panel.app().session.active().unwrap().selection, selection);
+                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+                assert_eq!(panel.app().session.in_interaction(), preview);
+                assert!(panel.app().session.artboard_deletion_guard.is_none());
+            }
+            panel.click(if commit { "OK" } else { "Cancel" });
+            assert!(!panel.app().session.in_interaction());
+            if commit {
+                assert_on_artboard(&panel.app(), 1, "OK after a refused deletion");
+                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+                panel.app().run("edit.undo", json!({})).unwrap();
+            }
+            assert_eq!(panel.app().session.active().unwrap().doc, original);
+            panel.app().run("artboard.delete", json!({"index": 1})).unwrap();
+            assert_eq!(panel.app().session.active().unwrap().doc.artboards.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_batch_cannot_delete_the_font_sheet_dialogs_opening_artboard() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400, "artboards": 3})).unwrap();
+    app.sync_views();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(800.0, 700.0));
+    panel.app().view_mut().unwrap().artboard = 1;
+    crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+    panel.frame();
+    let before = panel.app().session.active().unwrap().doc.clone();
+    let undo = panel.app().session.active().unwrap().history.undo.len();
+    let error = panel
+        .app()
+        .run(
+            "command.batch",
+            json!({"commands": [
+                {"command": "artboard.delete", "params": {"index": 0}},
+                {"command": "artboard.delete", "params": {"index": 0}}
+            ]}),
+        )
+        .unwrap_err();
+    assert!(error.contains(tl!("Close Create Font Sheet before deleting its opening artboard.")), "{error}");
+    assert_eq!(panel.app().session.active().unwrap().doc, before, "the earlier deletion is rolled back");
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+    assert!(panel.app().session.artboard_deletion_guard.is_none());
+    panel.click("Cancel");
+    assert_eq!(panel.app().session.active().unwrap().doc, before);
+}
+
+#[test]
+fn a_script_slice_cannot_delete_the_font_sheet_dialogs_opening_artboard() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400, "artboards": 2})).unwrap();
+    app.sync_views();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(800.0, 700.0));
+    panel.app().view_mut().unwrap().artboard = 1;
+    crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+    panel.frame();
+    let before = panel.app().session.active().unwrap().doc.clone();
+    panel.app().session.script_frames = true;
+    let started = panel.app().run("script.run", json!({"source": "vc.run('artboard.delete', {index: 1});", "name": "t.js"}));
+    assert_eq!(started.map(|v| v["running"].clone()), Ok(json!(true)), "the run goes on in the frames");
+    for _ in 0..1_000 {
+        if !panel.app().session.script_running() {
+            break;
+        }
+        crate::script_runs::poll(&mut panel.app());
+    }
+    assert!(!panel.app().session.script_running());
+    let status = panel.app().ui.status.clone();
+    assert!(status.contains(tl!("Close Create Font Sheet before deleting its opening artboard.")), "{status}");
+    assert_eq!(panel.app().session.active().unwrap().doc.artboards.len(), 2, "the opening artboard is kept");
+    assert_eq!(panel.app().session.active().unwrap().doc, before);
+    assert!(panel.app().session.artboard_deletion_guard.is_none());
+    panel.click("Cancel");
 }
 
 #[test]

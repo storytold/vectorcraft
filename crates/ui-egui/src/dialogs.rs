@@ -49,7 +49,7 @@ pub mod curvature_circle_options {
 pub mod custom_dictionary;
 pub mod cut;
 pub mod dimension;
-mod document_setup;
+pub(crate) mod document_setup;
 mod duotone;
 pub mod dxf_import;
 pub mod dxf_options;
@@ -74,7 +74,7 @@ pub mod envelope;
 pub mod eps_options;
 pub mod expand;
 pub(crate) mod export_as;
-mod export_for_screens;
+pub(crate) mod export_for_screens;
 pub(crate) mod export_host;
 pub mod eyedropper;
 pub mod failed_plugins;
@@ -315,25 +315,17 @@ mod tests_export_selection;
 #[cfg(test)]
 mod tests_import_pdf;
 #[cfg(test)]
-mod tests_messages;
-#[cfg(test)]
 mod tests_package;
 #[cfg(test)]
 mod tests_plugin_export;
 #[cfg(test)]
 mod tests_plugin_fields;
 #[cfg(test)]
-mod tests_plugin_files;
-#[cfg(test)]
-mod tests_plugin_generate;
-#[cfg(test)]
 mod tests_plugin_import;
 #[cfg(test)]
 mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
-#[cfg(test)]
-mod tests_raster_supplied_options;
 
 #[cfg(test)]
 mod tests_custom_rows;
@@ -348,9 +340,6 @@ mod tests_screens_extended;
 
 #[cfg(test)]
 mod tests_eps;
-
-#[cfg(test)]
-mod tests_metafile;
 
 #[cfg(test)]
 mod tests_hpgl;

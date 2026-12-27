@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
+pub(crate) use vectorcraft_engine_base::LockedFile;
 use vectorcraft_pdf::{APP, PdfPreset, builtin_preset};
 use vectorcraft_plugins::loader::{Job, Loads};
 use vectorcraft_plugins::permissions::GrantToken;
@@ -680,31 +681,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(target_arch = "wasm32")]
 fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system"))
-}
-
-/// A lock file this process locked, unlocked when it is dropped. A child process that any thread
-/// starts holds a copy of the file's handle until it runs its program, and the lock is only freed
-/// by closing every copy or by unlocking.
-pub(crate) struct LockedFile(std::fs::File);
-
-impl LockedFile {
-    /// `file`, which the caller has locked.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(file: std::fs::File) -> Self {
-        LockedFile(file)
-    }
-
-    /// The locked file.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn file(&self) -> &std::fs::File {
-        &self.0
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
 }
 
 /// [`DISABLED_LOCK`] in the plug-in store `dir`, locked until it is dropped, waiting while

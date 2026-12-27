@@ -55,7 +55,7 @@ mod load;
 mod mesh3d;
 pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, fit_in_edited_fonts, fitted_in_story_fonts, has_dcs_identity, image_clip, name_story_fonts, pixels_png,
-    preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_edited_threads,
+    preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, reflow_edited_threads,
     reflow_threads_keeping_file_fonts, size_note,
 };
 pub mod hpgl;

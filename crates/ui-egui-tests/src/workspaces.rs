@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use craft::ui::dialog::dialog_id;
 use serde_json::json;
 use vectorcraft_engine::units::UnitOverrides;
 use vectorcraft_ui_egui::{VectorcraftApp, state::UiState};
@@ -5,6 +8,9 @@ use vectorcraft_ui_egui::{VectorcraftApp, state::UiState};
 pub(crate) use vectorcraft_ui_egui::workspaces::*;
 
 mod tests {
+    use craft::behavior::dock::{Action, Permissions};
+    use vectorcraft_ui_egui::testing::steps::AppSteps;
+
     use super::*;
     use crate::i18n::LangExt;
 
@@ -102,6 +108,28 @@ mod tests {
         assert!(!app.ui.workspaces.edited.contains_key(&id_of(&app.ui, "Essentials Classic")), "Reset forgets how it was left");
     }
 
+    /// A built-in workspace shows the panel it is for, from its collapsed column too: the second
+    /// panel it brings forward (Automation's Actions) as well as the only one (Painting's
+    /// Brushes). A panel closed there stays closed when the workspace is left and switched back
+    /// to, and Reset opens it again.
+    #[test]
+    fn builtin_workspaces_show_their_panel_after_switch_and_reset() {
+        let showing = crate::panel_docking::showing;
+        let mut app = app();
+        for (name, panel) in [("Painting", "brushes"), ("Automation", "actions"), ("Essentials Classic", "color")] {
+            switch(&mut app, name).unwrap();
+            assert!(showing(&app.ui, panel), "{name} shows {panel}");
+        }
+        assert!(crate::panel_docking::layout_of(&app.ui).opens_in_flyout(&"color".to_string()), "Classic's Color opens from its icon");
+        app.ui.open_panel = None;
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert!(!showing(&app.ui, "color"), "Essentials opens no panel");
+        switch(&mut app, "Essentials Classic").unwrap();
+        assert!(!showing(&app.ui, "color"), "Classic comes back as it was left");
+        reset(&mut app);
+        assert!(showing(&app.ui, "color"), "Reset Essentials Classic shows Color again");
+    }
+
     /// A saved workspace keeps the panel open from its icons, through the preferences' JSON too; a
     /// workspace saved without that field opens none, and one naming a panel its layout does not
     /// show from icons opens none either.
@@ -128,6 +156,27 @@ mod tests {
         app.ui.workspaces.records.get_mut(&id).unwrap().open_panel = Some("no-such-panel".into());
         reset(&mut app);
         assert_eq!(app.ui.open_panel, None, "Reset opens no panel the layout's icons lack");
+    }
+
+    #[test]
+    fn save_apply_round_trip() {
+        let mut app = app();
+        app.ui.control_bar = true;
+        for panel in ["layers", "stroke"] {
+            Arc::make_mut(&mut app.ui.dock_workspace).apply(Action::activate(panel.to_string()), false, |_: &String| Permissions::ALL).unwrap();
+        }
+        let layout = crate::panel_docking::layout_of(&app.ui).clone();
+        save_as(&mut app.ui, "Mine").unwrap();
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert!(!app.ui.control_bar);
+        switch(&mut app, "Mine").unwrap();
+        assert!(app.ui.control_bar);
+        assert_eq!(crate::panel_docking::layout_of(&app.ui), &layout);
+        // Survives the UiState JSON round trip.
+        let back: UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        let back = back.sanitized();
+        assert_eq!(back.workspaces, app.ui.workspaces);
+        assert_eq!(current_name(&back), "Mine");
     }
 
     /// With 64 layouts remembered, the oldest goes and the one just left is kept.
@@ -157,6 +206,14 @@ mod tests {
         for n in ["Essentials", "Essentials Classic", "Painting", "Typography", "Layout", "Tracing", "Web", "Automation", TOUCH] {
             assert_eq!(find(&ui, n).map(|w| w.name.as_str()), Some(n));
         }
+    }
+
+    fn units(app: &VectorcraftApp) -> UnitOverrides {
+        app.ui.workspace_units
+    }
+
+    fn mm_type() -> UnitOverrides {
+        UnitOverrides { type_size: Some(vectorcraft_doc::Unit::Millimeters), ..UnitOverrides::default() }
     }
 
     /// A user workspace saves its units: switching away follows Preferences again, switching back
@@ -332,6 +389,28 @@ mod tests {
             panel.click("OK");
             assert_eq!(units(&panel.app()), mm_type(), "a fresh opening can be confirmed");
         }
+    }
+
+    /// Failed transitions and selecting or saving the current workspace leave the opening valid.
+    #[test]
+    fn workspace_options_accepts_without_a_successful_transition() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut app = app();
+        save_as(&mut app.ui, "Custom").unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        assert!(panel.app().run("window.workspace", json!({"name": "Missing"})).is_err());
+        assert!(panel.app().run("window.workspace.new", json!({"name": ""})).is_err());
+        panel.app().run("window.workspace", json!({"name": "Custom"})).unwrap();
+        panel.app().run("window.workspace.new", json!({"name": "Custom"})).unwrap();
+        panel.click("OK");
+        assert_eq!(units(&panel.app()), mm_type());
+        let closed = panel.app().dialogs().unwrap().with(|host| host.open_serial(dialog_id(crate::dialogs::workspace_options::KIND)).is_none());
+        assert!(closed, "the accepted dialog closes");
     }
 
     /// Reloading preferences cannot revive a dialog invalidated by a workspace round trip.

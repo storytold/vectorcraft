@@ -45,37 +45,34 @@
 //! swatches it uses join the document ([`adopt`]). `file.place.queue` loads the place cursor (the
 //! `place` tool) with several files, which emits one `file.place` per click or drag.
 
-pub(crate) mod adopt;
-pub(crate) mod dcs;
-mod doc;
-pub(crate) mod document;
-pub(crate) mod docx;
-mod pictures;
-mod rtf;
-mod stories;
-mod symbols;
-pub(super) mod text;
-
 #[cfg(test)]
-pub(crate) use doc::PRLS_READ;
+mod adopt_tests;
+pub(crate) mod dcs;
+pub(crate) mod document;
+mod pictures;
+mod text_options;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
+use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint, cms};
-use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
+use vectorcraft_color::{BlendMode, cms};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
 pub(crate) use vectorcraft_engine_art::placed;
+pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
+use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
+pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
 use vectorcraft_pdf::CropTo;
+use vectorcraft_text_import::{doc, docx, rtf, text};
 
 use super::clipboard::{layer_has_look, layer_looks};
 pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, RasterImage};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
-    switch_or, unique_name,
+    switch_or,
 };
 use crate::{EngineError, Interaction};
 
@@ -256,7 +253,7 @@ pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {
 fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
     // An Affinity file is recognised by its signature, whatever its name says.
     if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
-        let text = text::import(bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
+        let text = text::import(bytes, text_options::parse(p, cmd)?, cmd)?;
         return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
     }
     // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
@@ -266,13 +263,13 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
-        let (story, warnings) = docx::import(bytes, cmd)?;
+        let (story, warnings) = docx::import(bytes, pictures::READERS, cmd)?;
         return Ok(Some((story, &docx::FORMAT, warnings)));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
     if doc::is_doc(name, bytes) {
-        let (story, warnings) = doc::import(bytes, cmd)?;
+        let (story, warnings) = doc::import(bytes, pictures::READERS, cmd)?;
         return Ok(Some((story, &doc::FORMAT, warnings)));
     }
     Ok(None)
@@ -1214,48 +1211,6 @@ fn holds_objects(n: &Node, painted: bool) -> bool {
     held.iter().enumerate().any(|(i, c)| if Some(i) == path { painted || clip_paints(c) } else { holds_objects(c, painted) })
 }
 
-/// Does clipping path `clip` paint a fill, a stroke or the art along a type path, hidden or not?
-fn clip_paints(clip: &Node) -> bool {
-    let paint = clip.clip_paint();
-    paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
-}
-
-/// Does `n` hold a visible object besides clipping paths that paint nothing, whether or not `n`
-/// itself shows? A clipping path counts as in [`holds_objects`], and `painted` is as there, but a
-/// hidden one paints nothing of its own.
-pub(super) fn holds_art(n: &Node, painted: bool) -> bool {
-    let Some(held) = n.children() else { return true };
-    let painted = painted || n.appearance.paints_members();
-    let path = n.clipping_path_index();
-    held.iter().enumerate().any(|(i, c)| {
-        let clip = Some(i) == path;
-        (clip && painted) || (c.visible && if clip { clip_paints(c) } else { holds_art(c, painted) })
-    })
-}
-
-/// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
-/// group it nests deeper than in the file. Where nothing the group holds can be that deep it stays
-/// as it is, and the edit refuses it. Returns whether anything changed.
-fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<bool> {
-    let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(false) };
-    let changed = d.limit_art_noting(children, depth + 1, warnings);
-    // Placing only empty groups, or the frame that clips the art, is no use, also where a group
-    // around them paints its members.
-    if changed && !holds_art(group, false) {
-        return Err(EngineError::Other(crate::TOO_DEEP.into()));
-    }
-    Ok(changed)
-}
-
-/// A clipping path of rectangle `r`, with id `id`.
-fn clip_path(id: NodeId, r: Rect) -> Node {
-    let mut c = Node::path(id, shapes::rectangle(r), Appearance::basic(Paint::None, Paint::None, 0.0));
-    if let NodeKind::Path { clipping, .. } = &mut c.kind {
-        *clipping = true;
-    }
-    c
-}
-
 /// A visible, non-template layer.
 fn placeable(l: &Node) -> bool {
     l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })
@@ -1373,36 +1328,6 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     Ok(node)
 }
 
-/// Copies of `nodes` with ids of `d`, and the `threads` of their document among the copies. Each run
-/// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
-/// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
-/// installed fonts, which would take the carried font from them and move their text.
-///
-/// A connector among the copies is attached to the copies of its objects, and to nothing at an end
-/// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
-pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
-    let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
-    let mut children = d.reid_connector_parts(&parts);
-    children.iter_mut().for_each(Node::keep_connector_routes);
-    let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();
-    let mut frames = std::collections::HashMap::new();
-    let mut in_file_fonts = std::collections::HashSet::new();
-    if !threads.is_empty() {
-        for (node, copy) in nodes.iter().zip(&children) {
-            super::edit::pasted_frame_ids(node, copy, &mut frames);
-            node.walk(&mut |n| {
-                if matches!(&n.kind, NodeKind::Text(t) if !t.file_fonts_in_use().is_empty()) {
-                    in_file_fonts.insert(n.id);
-                }
-            });
-        }
-    }
-    let runs = threads.iter().flat_map(|thread| thread.split(|id| !frames.contains_key(id)));
-    let runs = runs.filter(|run| run.len() >= 2 && !run.iter().any(|id| in_file_fonts.contains(id)));
-    let copied = runs.map(|run| run.iter().filter_map(|id| frames.get(id).copied()).collect()).collect();
-    (children, copied)
-}
-
 /// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
 /// when given. Its threaded frames are threads of `d` ([`copies`]).
 fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
@@ -1420,7 +1345,7 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
 
 /// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`.
 fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
-    std::mem::take(&mut story.pictures).place(d, &mut story.runs, &story.paras, frame)?;
+    pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
     Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
 }
 
@@ -2641,6 +2566,10 @@ pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::shapes;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
+
     use super::*;
 
     /// In a clip group whose marked clipping path lies above its members, a hidden object or a guide

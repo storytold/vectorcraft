@@ -2,11 +2,44 @@
 //! simulated colors and their names, a gray fill, no solid color, and `ui.colorWheel`.
 
 use serde_json::{Value, json};
+use vectorcraft_color::Color;
+use vectorcraft_color::cms::{self, ProofSetup, ProofTarget};
 use vectorcraft_engine::Session;
 
+use super::tests_color_wheel::Panel;
 use crate::VectorcraftApp;
 
 include!("../../../ui-egui/src/tests/support/panels/tests_color_wheel_vision.rs");
+
+fn fill(app: &VectorcraftApp) -> Color {
+    super::current_paints(app).0.color().expect("a solid fill")
+}
+
+/// The protanopia, deuteranopia and tritanopia cells show the fill as View › Proof Setup's
+/// simulations show it: each reports the simulation's hex value.
+#[test]
+fn the_chips_show_the_proof_setup_simulations_of_the_fill() {
+    let p = Panel::new(app(json!("#3366cc")));
+    let cms = cms::active();
+    let srgb = cms.display_rgb(&fill(&p.app()));
+    for (name, target) in
+        [("Protanopia", ProofTarget::Protanopia), ("Deuteranopia", ProofTarget::Deuteranopia), ("Tritanopia", ProofTarget::Tritanopia)]
+    {
+        let want = hex(cms.proof_srgb(srgb, &ProofSetup { target, ..Default::default() }));
+        assert_eq!(p.value(name).as_deref(), Some(want.as_str()), "{name}");
+    }
+}
+
+/// With a None fill the cells carry only their names, with no color: a swatch reports a clear one.
+#[test]
+fn with_a_none_fill_the_chips_have_no_color() {
+    let mut a = app(json!("#ff0000"));
+    a.run("paint.setFill", json!({"none": true})).unwrap();
+    let p = Panel::new(a);
+    for name in NAMES {
+        assert_eq!(p.value(name).as_deref(), Some("#00000000"), "{name} has no color");
+    }
+}
 
 /// `ui.colorWheel` sets the keys given and reads them with `{}`, and `ui.inspect` reports them as
 /// `ui.color_wheel`. A `vision` value other than true, false or null, params that are not an object

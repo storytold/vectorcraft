@@ -24,6 +24,13 @@ const BLUE: [u8; 3] = [30, 60, 220];
 
 const PICT: (u16, u16) = (0x542, 0xF01C);
 
+/// A metafile 60 by 40 points with one rectangle.
+fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes
+}
+
 /// The properties of a picture character whose picture is at `at` of the `Data` stream.
 fn picture_at(at: i32) -> Vec<u8> {
     prls(&[(0x0855, &[1]), (0x6A03, &at.to_le_bytes())])

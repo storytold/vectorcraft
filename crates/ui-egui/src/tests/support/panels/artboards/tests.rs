@@ -1,3 +1,33 @@
+/// Whether a dialog of type `D` is open.
+fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| d.with(|host| host.is_open::<D>()))
+}
+
+/// The fields of the dialog on top.
+fn dialog_fields(app: &VectorcraftApp) -> Value {
+    app.dialogs().and_then(|d| d.with(|host| host.open_dialogs().pop().and_then(|o| o.fields))).unwrap_or_default()
+}
+
+/// Cancel every open dialog.
+fn cancel_open(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if let Some(d) = app.dialogs() {
+        d.with(|host| {
+            for o in host.open_dialogs() {
+                host.cancel_by_id(ctx, o.id);
+            }
+        });
+    }
+}
+
+/// Set `fields` on the dialog on top and confirm it, as its OK does, then let the app act on the answer.
+fn confirm_open(app: &mut VectorcraftApp, ctx: &egui::Context, fields: &[(&str, Value)]) {
+    let Some(id) = app.dialogs().and_then(|d| d.with(|host| host.open_dialogs().pop().map(|o| o.id))) else {
+        crate::dialogs::host::pump(app, ctx);
+        return;
+    };
+    crate::tests::picks::answer_dialog(app, id, fields, true);
+}
+
 /// A document of `boards` artboards of 100 × 50 pt with the Artboard tool chosen.
 fn menu_app(boards: usize) -> VectorcraftApp {
     menu_app_with(boards, Default::default())
@@ -25,14 +55,6 @@ fn command_of(node: &crate::menus::Node) -> Option<(&str, &Value)> {
     match node {
         crate::menus::Node::Item(item) => Some((&item.command.id, &item.command.params)),
         _ => None,
-    }
-}
-
-/// A menu node's submenu rows.
-fn children_of(node: &crate::menus::Node) -> &[crate::menus::Node] {
-    match node {
-        crate::menus::Node::Submenu { children, .. } => children,
-        _ => &[],
     }
 }
 

@@ -1,7 +1,7 @@
 use serde_json::json;
 use vectorcraft_ui_egui::VectorcraftApp;
 
-pub(crate) use vectorcraft_ui_egui::unsaved::*;
+pub(crate) use vectorcraft_ui_egui::{testing::steps::unsaved::pump, unsaved::*};
 
 mod tests {
     use super::*;

@@ -5,7 +5,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 use crate::tests::panel_harness::Panel as Harness;
-use crate::tests::picks::{answer_dialog, open_dialogs, scripted};
+use crate::tests::picks::{answer_dialog, open_dialogs, poll, scripted};
 
 include!("../../../../ui-egui/src/tests/support/panels/libraries/tests.rs");
 
@@ -209,6 +209,23 @@ fn a_text_item_is_added_and_placed_from_the_panel() {
     assert!(panel.app().session.libraries.all()[0].1.texts.is_empty());
 }
 
+/// Text in the Add Content menu says in the status bar that the item lacks its object's URL.
+#[test]
+fn adding_type_with_a_url_from_the_panel_says_what_the_item_lacks() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = sale(&mut app);
+    app.run("attributes.set", json!({"ids": [id.0], "url": "https://example.com/"})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.click("Add Content");
+    panel.click_menu_item("Text");
+    assert_eq!(panel.app().session.libraries.all()[0].1.texts.len(), 1);
+    let said = "The text item does not keep its object's attributes (such as a URL or note). Add it as a graphic to keep its look and settings.";
+    assert_eq!(panel.app().ui.status, said);
+}
+
 /// The panel with library `Brand` holding text item `Sale`, over a new document without type.
 fn with_sale() -> Harness {
     let mut app = app();
@@ -343,11 +360,26 @@ fn a_long_library_scrolls_with_the_wheel() {
     }
 }
 
+/// The panel on a library whose one graphic, Logo, is on the first document too.
+fn with_logo() -> Harness {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel
+}
+
 /// The title of the front document and how many objects its first layer holds.
 fn front(panel: &Harness) -> (String, usize) {
     let app = panel.app();
     let st = app.session.active().unwrap();
     (st.title(), st.doc.layers[0].children().map_or(0, |c| c.len()))
+}
+
+/// The stored art of the library's graphic.
+fn logo_data(panel: &Harness) -> String {
+    panel.app().session.libraries.get("Brand").unwrap().graphics[0].data.clone()
 }
 
 #[test]
@@ -368,6 +400,196 @@ fn a_double_click_edits_a_graphic_and_save_puts_it_back() {
     assert_ne!(logo_data(&panel), before);
     assert_eq!(panel.app().ui.status, "Saved Logo to its library");
     assert!(!panel.app().session.active().unwrap().is_dirty());
+}
+
+/// The panel's list view with the colors Red, Green and Blue, and the square a click on one fills.
+fn color_rows() -> (Harness, NodeId) {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    for (name, color) in [("Red", "#ff0000"), ("Green", "#00ff00"), ("Blue", "#0000ff")] {
+        app.run("library.add", json!({"kind": "fillColor", "color": color, "name": name})).unwrap();
+    }
+    let id = art(&mut app, 10.0, None)[0];
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.ui.libraries_list_view = true;
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    (panel, id)
+}
+
+/// The fill of `id`, in hex.
+fn fill_of(panel: &Harness, id: NodeId) -> Option<String> {
+    panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color().map(|c| c.to_hex())
+}
+
+/// The keys down at the press decide a click on a row's name and on its picture: one pressed with
+/// Ctrl/Cmd or Shift only selects when the key goes up before the button, and a plain one uses the
+/// item and selects it alone when the key goes down before the release.
+#[test]
+fn the_keys_at_the_press_decide_a_click() {
+    use craft::ui::contract::Role;
+
+    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    for on_picture in [false, true] {
+        let (mut panel, id) = color_rows();
+        let before = fill_of(&panel, id);
+        let at = |panel: &Harness, name: &str| {
+            let picture = panel.part_rect_role(name, Role::LIST_ITEM, ThumbTarget::First.part()).expect("a row has a picture");
+            if on_picture { picture.center() } else { panel.rect_role(name, Role::LIST_ITEM).center() }
+        };
+        for name in ["Red", "Blue"] {
+            let row = at(&panel, name);
+            panel.click_at_changing(row, Modifiers::COMMAND, Modifiers::NONE);
+            panel.frame();
+        }
+        assert_eq!(selected(&panel), ["Red", "Blue"], "on the picture: {on_picture}");
+        assert_eq!(fill_of(&panel, id), before, "none is used, on the picture: {on_picture}");
+        let row = at(&panel, "Green");
+        panel.click_at_changing(row, Modifiers::NONE, Modifiers::SHIFT);
+        panel.frame();
+        assert_eq!(selected(&panel), ["Green"], "on the picture: {on_picture}");
+        assert_eq!(fill_of(&panel, id), Some("#00ff00".to_string()), "on the picture: {on_picture}");
+    }
+}
+
+/// In the list view a click on a row's picture is a click on its row: with Ctrl/Cmd or Shift it
+/// selects the item, without either it uses it.
+#[test]
+fn a_click_on_a_rows_picture_selects_or_uses_the_item() {
+    let (mut panel, id) = color_rows();
+    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    let before = fill_of(&panel, id);
+    panel.click_part("Red", ThumbTarget::First.part(), Modifiers::COMMAND);
+    panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::SHIFT);
+    panel.frame();
+    assert_eq!(selected(&panel), ["Red", "Green", "Blue"]);
+    panel.click_part("Green", ThumbTarget::First.part(), Modifiers::COMMAND);
+    panel.frame();
+    assert_eq!(selected(&panel), ["Red", "Blue"]);
+    panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::COMMAND | Modifiers::SHIFT);
+    panel.frame();
+    assert_eq!(selected(&panel), ["Red", "Green", "Blue"], "the range from Green joins Red");
+    assert_eq!(fill_of(&panel, id), before, "none is used");
+    panel.click_part("Green", ThumbTarget::First.part(), Modifiers::NONE);
+    panel.frame();
+    assert_eq!(selected(&panel), ["Green"]);
+    assert_eq!(fill_of(&panel, id), Some("#00ff00".to_string()));
+}
+
+/// Ctrl/Cmd+Shift adds a range to the picks and keeps its anchor, also when the range is the anchor
+/// alone or the anchor was not selected: the next Shift-click selects from there.
+#[test]
+fn a_range_added_to_the_picks_keeps_its_anchor() {
+    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    // The Ctrl/Cmd clicks, the last of which leaves Green the anchor (selected, then not), the
+    // Ctrl/Cmd+Shift click and what is selected after it.
+    type Row<'a> = (&'a [&'a str], &'a str, &'a [&'a str]);
+    let rows: [Row<'_>; 2] = [(&["Red", "Green"], "Green", &["Red", "Green"]), (&["Red", "Green", "Green"], "Blue", &["Red", "Green", "Blue"])];
+    for (list, on_picture) in [(true, true), (true, false), (false, false)] {
+        let case = format!("list: {list}, on the picture: {on_picture}");
+        let click = |panel: &mut Harness, name: &str, mods: Modifiers| {
+            if on_picture {
+                panel.click_part(name, ThumbTarget::First.part(), mods);
+            } else {
+                panel.click_with(name, mods);
+            }
+            panel.frame();
+        };
+        for (toggled, to, added) in rows {
+            let (mut panel, _) = color_rows();
+            panel.app().ui.libraries_list_view = list;
+            panel.frame();
+            for name in toggled {
+                click(&mut panel, name, Modifiers::COMMAND);
+            }
+            click(&mut panel, to, Modifiers::COMMAND | Modifiers::SHIFT);
+            assert_eq!(selected(&panel), added, "{case}, to {to}");
+            click(&mut panel, "Blue", Modifiers::SHIFT);
+            assert_eq!(selected(&panel), ["Green", "Blue"], "{case}, to {to}");
+        }
+    }
+}
+
+/// An item that a second Ctrl/Cmd click takes out stays the anchor with nothing left selected: the
+/// next Shift-click selects from there. An anchor that a search hides is given up: a Shift-click then
+/// selects from the item clicked last and, when that was hidden too, on a row's picture from the
+/// first item.
+#[test]
+fn a_range_starts_at_the_item_last_taken_out() {
+    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    // The list view, clicks on the pictures, what is searched for in between and what is selected.
+    let cases: [(bool, bool, &str, &[&str]); 4] = [
+        (true, true, "", &["Green", "Blue"]),
+        (true, false, "", &["Green", "Blue"]),
+        (false, false, "", &["Green", "Blue"]),
+        (true, true, "blue", &["Red", "Green", "Blue"]),
+    ];
+    for (list, on_picture, search, want) in cases {
+        let case = format!("list: {list}, on the picture: {on_picture}, search {search:?}");
+        let (mut panel, _) = color_rows();
+        panel.app().ui.libraries_list_view = list;
+        panel.frame();
+        let click = |panel: &mut Harness, name: &str, mods: Modifiers| {
+            if on_picture {
+                panel.click_part(name, ThumbTarget::First.part(), mods);
+            } else {
+                panel.click_with(name, mods);
+            }
+            panel.frame();
+        };
+        for _ in 0..2 {
+            click(&mut panel, "Green", Modifiers::COMMAND);
+        }
+        assert!(selected(&panel).is_empty(), "{case}");
+        for query in [search, ""] {
+            panel.app().ui.library_search = query.to_string();
+            panel.frame();
+        }
+        click(&mut panel, "Blue", Modifiers::SHIFT);
+        assert_eq!(selected(&panel), want, "{case}");
+    }
+    // A search hides the anchor Blue and not Green, which was clicked last: a range starts at Green.
+    for on_picture in [true, false] {
+        let (mut panel, _) = color_rows();
+        panel.click_with("Blue", Modifiers::COMMAND);
+        panel.frame();
+        panel.click_with("Green", Modifiers::SHIFT);
+        panel.frame();
+        for query in ["green", ""] {
+            panel.app().ui.library_search = query.to_string();
+            panel.frame();
+        }
+        assert_eq!(selected(&panel), ["Green"], "on the picture: {on_picture}");
+        if on_picture {
+            panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::SHIFT);
+        } else {
+            panel.click_with("Blue", Modifiers::SHIFT);
+        }
+        panel.frame();
+        assert_eq!(selected(&panel), ["Green", "Blue"], "on the picture: {on_picture}");
+    }
+}
+
+#[test]
+fn save_waits_for_the_open_save_panel_of_a_graphics_document() {
+    let mut panel = with_logo();
+    let before = logo_data(&panel);
+    panel.double_click("Logo");
+    panel.app().run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    let picker = scripted(&mut panel.app());
+    let _ = panel.app().run("file.saveAs", json!({}));
+    assert_eq!(picker.requests().len(), 1);
+    // One save of a document runs at a time: Save neither writes the library nor opens a second panel.
+    let busy = panel.app().run("file.save", json!({})).unwrap_err();
+    assert_eq!(busy, craft::dialogs::save::SAVE_IN_PROGRESS.english);
+    assert_eq!(logo_data(&panel), before);
+    assert!(panel.app().session.active().unwrap().is_dirty());
+    picker.cancel();
+    let ctx = panel.app().ui_ctx().clone().expect("a window context");
+    poll(&mut panel.app(), &ctx);
+    panel.app().run("file.save", json!({})).unwrap();
+    assert_ne!(logo_data(&panel), before);
+    assert_eq!(picker.requests().len(), 1);
 }
 
 #[test]

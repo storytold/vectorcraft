@@ -82,19 +82,6 @@ fn scaled_dimensions_do_not_show_false_mixed_values_from_roundoff() {
     }
 }
 
-/// A final empty paragraph counts: with the object selected, its Auto Leading differing from
-/// the paragraph before it shows Leading as mixed.
-#[test]
-fn leading_field_counts_the_final_empty_paragraph() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "One\n", "size": 10})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    assert!((shared_leading(&app).unwrap() - 12.0).abs() < 1e-9);
-    app.run("text.setFormat", json!({"autoLeading": 200, "start": 4, "end": 4})).unwrap();
-    assert_eq!(shared_leading(&app), None, "the empty last paragraph differs");
-}
-
 /// Auto leading shows the leading the paragraph's Justification › Auto Leading sets.
 #[test]
 fn leading_field_shows_the_paragraph_auto_leading() {
@@ -148,168 +135,6 @@ fn scaled_character_fields_show_document_sizes_and_mixed_group_values() {
     assert_eq!(shared_effective(&app, |s| s.size), Some(10.0));
     app.run("text.setFormat", json!({"hScale": 100})).unwrap();
     assert_eq!(shared_effective(&app, |s| s.h_scale), Some(100.0));
-}
-
-/// The Leading field shows the Auto leading the characters are set with, their paragraph's Auto
-/// Leading share (120% by default) of their em size: 20 pt type measuring a 0.7 em cap height
-/// is set at 20 / 0.7 pt. Paragraphs whose Auto leading differs show a blank field, and an
-/// explicit leading shows as it is.
-#[test]
-fn leading_shows_the_auto_leading_of_the_em_size() {
-    use vectorcraft_text::test_fonts::{HEIGHT_CAP, HEIGHT_FAMILY, height_font};
-    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hx", "size": 20, "font": HEIGHT_FAMILY})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let near = |l: Option<f64>, want: f64| l.is_some_and(|l| (l - want).abs() < 1e-9);
-    assert!(near(shared_leading(&app), 24.0), "{:?}", shared_leading(&app));
-    app.run("text.setFormat", json!({"fontHeightReference": "capHeight"})).unwrap();
-    let cap = f64::from(HEIGHT_CAP) / 1000.0;
-    assert!(near(shared_leading(&app), 1.2 * 20.0 / cap), "{:?}", shared_leading(&app));
-    app.run("text.setFormat", json!({"autoLeading": 150})).unwrap();
-    assert!(near(shared_leading(&app), 1.5 * 20.0 / cap), "{:?}", shared_leading(&app));
-    // The second paragraph ends in a two-byte character.
-    let two = app.run("text.create", json!({"x": 20, "y": 120, "text": "Hx\nHé", "size": 20, "font": HEIGHT_FAMILY})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [two]})).unwrap();
-    assert!(near(shared_leading(&app), 24.0), "{:?}", shared_leading(&app));
-    app.run("text.setFormat", json!({"id": two, "start": 3, "end": 6, "autoLeading": 150})).unwrap();
-    assert_eq!(shared_leading(&app), None, "the second paragraph's Auto leading is 30 pt");
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("text.setStyle", json!({"leading": 30})).unwrap();
-    assert!(near(shared_leading(&app), 30.0), "{:?}", shared_leading(&app));
-}
-
-/// An inline graphic keeps its size whatever the font height reference, so the Leading field
-/// shows 120% of that size for it: blank for 20 pt Cap Height type with a graphic in it, and
-/// 24 pt for the graphic alone.
-#[test]
-fn leading_of_an_inline_graphic_follows_its_own_size() {
-    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
-    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    app.run("shape.ellipse", json!({"x": 200, "y": 150, "width": 10, "height": 10})).unwrap();
-    app.run("symbol.new", json!({"name": "Dot"})).unwrap();
-    app.run("edit.clear", json!({})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hx", "size": 20, "font": HEIGHT_FAMILY})).unwrap()["id"].clone();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.run("text.insertInline", json!({"id": id, "at": 2, "symbol": "Dot"})).unwrap();
-    app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 5, "fontHeightReference": "capHeight"})).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 5}));
-    assert_eq!(shared_leading(&app), None, "the type is set with 34.3 pt Auto leading and the graphic with 24 pt");
-    app.session.set_tool_option("select", &json!({"start": 2, "end": 5}));
-    assert_eq!(text_editing(&app).map(|(_, a, b)| (a, b)), Some((2, 5)));
-    let shown = shared_leading(&app);
-    assert!(shown.is_some_and(|l| (l - 24.0).abs() < 1e-9), "{shown:?}");
-}
-
-/// A selected text object that ends in a line break has an empty last paragraph, which the
-/// Leading field takes in; a Type tool selection of all the text does not.
-#[test]
-fn leading_of_a_whole_object_takes_in_the_empty_last_paragraph() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Ab\n", "size": 20})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let near = |l: Option<f64>, want: f64| l.is_some_and(|l| (l - want).abs() < 1e-9);
-    assert!(near(shared_leading(&app), 24.0), "{:?}", shared_leading(&app));
-    app.run("text.setFormat", json!({"id": id, "start": 3, "end": 3, "autoLeading": 150})).unwrap();
-    assert_eq!(shared_leading(&app), None, "the empty last paragraph's Auto leading is 30 pt");
-    app.session.select_tool("type", Default::default()).unwrap();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 3}));
-    assert_eq!(text_editing(&app).map(|(_, a, b)| (a, b)), Some((0, 3)));
-    assert!(near(shared_leading(&app), 24.0), "a line break belongs to the paragraph it ends: {:?}", shared_leading(&app));
-}
-
-/// With the Type tool, the Leading field shows the Auto leading of the paragraphs the selection
-/// covers (a line break belongs to the paragraph it ends), and at a caret that of the caret's
-/// paragraph.
-#[test]
-fn leading_follows_the_paragraphs_the_type_tool_selection_covers() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    // é is two bytes, 4..6.
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Ab\nCé", "size": 20})).unwrap()["id"].clone();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.run("text.setFormat", json!({"id": id, "start": 3, "end": 6, "autoLeading": 150})).unwrap();
-    let ranges = [((0, 2), Some(24.0)), ((0, 3), Some(24.0)), ((3, 6), Some(30.0)), ((1, 4), None), ((1, 6), None), ((4, 4), Some(30.0))];
-    for ((start, end), want) in ranges {
-        app.session.set_tool_option("select", &json!({"start": start, "end": end}));
-        assert_eq!(text_editing(&app).map(|(_, a, b)| (a, b)), Some((start, end)));
-        let shown = shared_leading(&app);
-        assert_eq!(shown.is_some(), want.is_some(), "{start}..{end}: {shown:?}");
-        assert!(shown.zip(want).is_none_or(|(l, w)| (l - w).abs() < 1e-9), "{start}..{end}: {shown:?}");
-    }
-}
-
-/// Selected area type of two equal lines with Dynamic Text (Block) on and a Line Gap of 7 pt.
-fn block_app() -> (VectorcraftApp, NodeId) {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
-    let id =
-        app.run("text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 300, "height": 2000}, "text": "Hello\nHello"})).unwrap()["id"]
-            .as_u64()
-            .unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("type.dynamicText", json!({"on": true, "lineGap": 7})).unwrap();
-    let leading = shared_leading(&app).expect("both lines share a leading");
-    assert!((leading - block_text(&app, NodeId(id)).runs[0].style.size - 7.0).abs() < 1e-9);
-    (app, NodeId(id))
-}
-
-fn pick_leading(panel: &mut crate::tests::panel_harness::Panel, entry: &str) {
-    panel.focus("Leading");
-    panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
-    panel.click_role(entry, craft::ui::contract::Role::LIST_BOX_OPTION);
-}
-
-/// Area type with Dynamic Text (Block) on: a leading typed into the Leading field moves the
-/// frame's Line Gap, so the field then shows the leading typed and the lines are spaced by it.
-#[test]
-fn leading_typed_with_block_on_moves_the_line_gap() {
-    use crate::tests::panel_harness::Panel;
-    let (app, id) = block_app();
-    let size = block_text(&app, id).runs[0].style.size;
-    let mut panel = Panel::new(app, show);
-    panel.type_into("Leading", "200");
-    let app = panel.app();
-    let t = block_text(&app, id);
-    assert!((t.area.line_gap - (200.0 - size)).abs() < 1e-6, "line gap {} for size {size}", t.area.line_gap);
-    assert!(shared_leading(&app).is_some_and(|l| (l - 200.0).abs() < 1e-6), "the field shows {:?}", shared_leading(&app));
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
-    assert!((lay.lines[1].baseline - lay.lines[0].baseline - 200.0).abs() < 1e-6, "the lines are 200 pt apart");
-}
-
-/// The Properties panel's Leading field does the same on Block text.
-#[test]
-fn leading_typed_in_properties_with_block_on_moves_the_line_gap() {
-    use crate::tests::panel_harness::Panel;
-    let (app, id) = block_app();
-    let size = block_text(&app, id).runs[0].style.size;
-    let mut panel = Panel::new(app, super::super::properties::show);
-    panel.type_into("Leading", "150");
-    let t = block_text(&panel.app(), id);
-    assert!((t.area.line_gap - (150.0 - size)).abs() < 1e-6, "line gap {} for size {size}", t.area.line_gap);
-}
-
-/// A pick from the Leading field's list on Block text: a preset, then Auto, each moves the Line Gap.
-#[test]
-fn leading_picked_from_the_list_with_block_on_moves_the_line_gap() {
-    use crate::tests::panel_harness::Panel;
-    let (app, id) = block_app();
-    let size = block_text(&app, id).runs[0].style.size;
-    let preset = vectorcraft_doc::Unit::Points.format(72.0);
-    let mut panel = Panel::new(app, show);
-    pick_leading(&mut panel, &preset);
-    let gap = block_text(&panel.app(), id).area.line_gap;
-    assert!((gap - (72.0 - size)).abs() < 1e-6, "{preset}: line gap {gap} for size {size}");
-    pick_leading(&mut panel, tl!("Auto"));
-    let gap = block_text(&panel.app(), id).area.line_gap;
-    assert!(gap > 0.0 && gap < size * 0.5, "Auto: line gap {gap} for size {size}");
 }
 
 /// Reset Panel resets the leading to Auto and leaves Block's Line Gap, which belongs to the frame.
@@ -598,35 +423,6 @@ fn opened_type_shows_its_regional_language() {
     }
 }
 
-/// A Type tool range that reaches into the typing in progress is another range than the text it
-/// starts in, with Real-time Drawing off too.
-#[test]
-fn an_unfinished_character_value_does_not_reach_a_range_with_new_typing() {
-    use crate::tests::panel_harness::Panel;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.select_tool("type");
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
-    let mut app = crate::testing::windowed(app);
-    let ctx = app.ui_ctx.clone().unwrap();
-    // The keymap builds in the first pass.
-    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
-    assert_eq!(app.session.tool_options()["typing"], json!(true));
-    let tracking = |s: &CharStyle| s.tracking;
-    assert_eq!(run_values(&app, id, tracking), [("AbCd".to_string(), 0.0)]);
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
-    let mut p = Panel::new(app, show);
-    type_unfinished(&mut p, "Tracking");
-    p.app().session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-    finish_typing(&mut p);
-    assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 1.0)], "the longer range takes 1, not 3+1");
-}
-
 /// Settling typing in progress keeps an unfinished Character value for the Select All range.
 #[test]
 fn an_unfinished_character_value_survives_select_all_typing_settling() {
@@ -781,45 +577,6 @@ fn superscript_and_subscript_decide_from_the_characters_they_change() {
     assert_eq!(values(&mut app).position, Some(BaselinePosition::Superscript), "the field shows superscript");
     assert_eq!(app.run("type.superscript", json!({})).unwrap(), json!("normal"));
     assert!(scripts(&app, &id).iter().all(|(_, p)| *p == "normal"), "{:?}", scripts(&app, &id));
-}
-
-/// Superscript, Subscript and Underline decide from the text with the typing in progress, with
-/// Real-time Drawing off too: after a Backspace takes out the one plain character, the rest is
-/// all superscript (or underlined), so a press turns it off.
-#[test]
-fn superscript_and_underline_decide_from_the_text_with_the_typing() {
-    for (command, set, off) in
-        [("type.superscript", json!({"position": "superscript"}), json!("normal")), ("type.underline", json!({"underline": true}), json!(false))]
-    {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
-        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "x2", "size": 12})).unwrap()["id"].clone();
-        let mut range = set.clone();
-        range["id"] = id.clone();
-        range["start"] = json!(1);
-        range["end"] = json!(2);
-        app.run("text.setRangeStyle", range).unwrap();
-        app.run("select.set", json!({"ids": [id.clone()]})).unwrap();
-        app.select_tool("type");
-        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-        app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
-        let mut app = crate::testing::windowed(app);
-        let ctx = app.ui_ctx.clone().unwrap();
-        let backspace =
-            |pressed| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-        // The keymap builds in the first pass.
-        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![backspace(true), backspace(false)]);
-        assert_eq!(app.session.tool_options()["typing"], json!(true), "{command}");
-        let node = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
-            NodeKind::Text(t) => (t.plain_text(), t.runs.iter().map(|r| (r.style.position.id(), r.style.underline)).collect::<Vec<_>>()),
-            _ => panic!("text"),
-        };
-        assert_eq!(node(&app).0, "2", "{command}: the Backspace takes out the first character");
-        assert_eq!(app.run(command, json!({})).unwrap(), off, "{command}");
-        assert_eq!(node(&app), ("2".to_string(), vec![("normal", false)]), "{command}");
-    }
 }
 
 /// Each change the controls raise runs its commands with the panel's params: the size, Auto leading,
@@ -1295,24 +1052,6 @@ fn ruby_fields_load_the_ruby_under_the_selection() {
     assert!(ruby_in(&t, 0, 3).is_some(), "the selection is only part of the span");
     t.ruby.push(RubySpan::new(3, 6, "じ"));
     assert_eq!(t.ruby_in(0, 6).count(), 2, "two readings under the selection");
-}
-
-/// The Overhang checkbox keeps its whole label in a narrow panel and in a wide one.
-#[test]
-fn ruby_overhang_label_is_whole_at_every_width() {
-    use crate::tests::panel_harness::Panel;
-    for width in [200.0, 300.0, 420.0] {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.session.prefs.show_east_asian_options = true;
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字です", "size": 12})).unwrap()["id"].clone();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        let mut panel = Panel::new(app, show);
-        panel.room(egui::vec2(width, 1200.0));
-        panel.frame();
-        panel.frame();
-        panel.assert_whole(&["Overhang"], width);
-    }
 }
 
 /// #4232: the panel menu's Show Snap to Glyph Options shows the Snap to Glyph section (with no
@@ -3694,42 +3433,4 @@ fn refused_text_keys_and_pastes_show_the_status() {
     }
     assert_eq!(app.session.clipboard, clipboard);
     assert_eq!(app.session.doc().unwrap().doc, shown);
-}
-
-/// The helper a path type for the Ruby tests: a straight line with `text` on it.
-fn path_type(app: &mut VectorcraftApp, id: u64, text: &str) {
-    use vectorcraft_doc::NodeKind as K;
-    let line = {
-        use craft_geom::Shape as _;
-        craft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).into_path(0.1)
-    };
-    let mut t = TextObject::point(craft_geom::Point::ZERO, text, CharStyle::default());
-    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
-    let node = vectorcraft_doc::Node::new(NodeId(id), K::Text(Box::new(t)));
-    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
-    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-}
-
-/// Type on a path with a range of its characters selected by the Type tool: the section checks the
-/// edited text's kind first, so Apply is still disabled with the note, not left enabled.
-#[test]
-fn ruby_section_disables_apply_on_type_on_a_path_with_a_selected_range() {
-    use crate::tests::panel_harness::Panel;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    app.session.prefs.show_east_asian_options = true;
-    path_type(&mut app, 9001, "漢字");
-    let id = NodeId(9001);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    assert!(panel.shows("Ruby is not drawn on type on a path."), "the note is shown");
-    // The Type tool selects the characters 0..1 of the path type.
-    panel.app().session.select_tool("type", Default::default()).unwrap();
-    panel.app().session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 1}));
-    assert_eq!(crate::panels::character::text_editing(&panel.app()), Some((NodeId(9001), 0, 1)), "the Type tool edits the range");
-    panel.frame();
-    assert!(panel.shows("Ruby is not drawn on type on a path."), "the note stays with a range selected");
-    assert!(!panel.shows("applied"), "not shown as applied");
-    panel.type_into("Reading:", "かんじ");
-    assert!(!panel.enabled("Apply"), "Apply is disabled for type on a path even with a range selected");
 }

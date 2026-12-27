@@ -10,6 +10,25 @@ fn undo_steps(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
 }
 
+/// The Tabs panel over a text whose stops are at `positions`, each with its own leader (`a`, `b`, …), with stop `picked`
+/// picked, and the text's id.
+fn stops_panel(positions: &[f64], picked: usize) -> (crate::tests::panel_harness::Panel, u64) {
+    let (mut app, ids) = decimal_stops_app(1, positions);
+    let stops: Vec<_> = positions.iter().zip('a'..).map(|(p, leader)| json!({"position": p, "leader": leader.to_string()})).collect();
+    app.run("text.tabs.set", json!({"stops": stops})).unwrap();
+    app.ui.set_tabs_stop(picked);
+    (crate::tests::panel_harness::Panel::new(app, show), ids[0])
+}
+
+/// Each stop's position and leader in the panel's document.
+fn led_stops(panel: &crate::tests::panel_harness::Panel, id: u64) -> Vec<(f64, String)> {
+    stops_of(&panel.app(), id).into_iter().map(|(position, leader, _)| (position, leader)).collect()
+}
+
+fn led(stops: &[(f64, &str)]) -> Vec<(f64, String)> {
+    stops.iter().map(|(position, leader)| (*position, (*leader).to_string())).collect()
+}
+
 /// An app with area texts that each have decimal stops, aligned on a period with no leader, at
 /// `positions`, and the first text selected. → the app and the texts' ids.
 fn decimal_stops_app(texts: usize, positions: &[f64]) -> (VectorcraftApp, Vec<u64>) {

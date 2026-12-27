@@ -82,7 +82,7 @@ const COMMANDS: [&str; 3] = [CLEAR_ALL, DELETE_TAB, REPEAT_TAB];
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TabsPanel {
     /// The picked stop, clamped to the paragraph's last stop where it is read ([`Self::stop_for`]).
-    stop: usize,
+    pub(crate) stop: usize,
     /// The committed X pick recovered for one paragraph.
     recovered_pick: Option<PositionPick>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
