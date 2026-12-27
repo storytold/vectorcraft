@@ -1158,6 +1158,41 @@ fn an_image_trace_object_in_a_ai_file_is_released_expanded_and_traced_again() {
     assert!(matches!(again[0].children().unwrap()[0].kind, NodeKind::Image(_)), "{again:#?}");
 }
 
+/// A Live Paint group in the editing data is one the Live Paint commands take: a face without
+/// paint is filled, and Release gives the original paths back.
+#[test]
+fn a_live_paint_group_in_a_ai_file_is_painted_and_released() {
+    let hidden = |path: String| path.lines().map(|l| format!("%_{l}\n")).collect::<String>() + "%_s\n";
+    let overlap = ai::rect(40.0, 40.0, 60.0, 60.0);
+    let art = format!(
+        "%_0 Ae\n%_u\n%_0 0 0 1 0 0 0 XA\n%_0.5 w\n{}{}%_U\n%_/ArtDictionary :\n%_/Array :\n%_; (Adobe Planar Map Input 2) ,\n%_;\n%_9 () XW\n\
+         0 Ae\nu\nu\n0 0 0 0 0 0 1 Xa\n{overlap}f\nU\n0 0 Xd\n6 () XW\nU\n9 () XW\n0 Ae\n(Adobe Planar Group) 1 0 0 XP\n9 () XW\n",
+        hidden(ai::rect(20.0, 20.0, 60.0, 60.0)),
+        hidden(ai::rect(40.0, 40.0, 80.0, 80.0))
+    );
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &art));
+    let file = ai::ai(&compressed(data.as_bytes()), "0 0 1 rg 40 40 20 20 re f");
+    let mut s = Session::new();
+    let r = open(&mut s, "paint.ai", &file, json!({})).unwrap();
+    let art = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+    let opened = art(&s);
+    assert_eq!(names(&opened), ["Live Paint Group"], "{r}");
+    let id = opened[0].id.0;
+
+    let info = s.execute("livePaint.info", &json!({"group": id})).unwrap();
+    assert_eq!((info["faces"].as_array().map(Vec::len), &info["sources"]), (Some(3), &json!(2)), "{info}");
+    // In the first square, outside the second; the page is 100 pt high.
+    s.execute("livePaint.fill", &json!({"group": id, "point": [30, 70], "color": "#00ff00"})).unwrap();
+    let info = s.execute("livePaint.info", &json!({"group": id})).unwrap();
+    let painted = info["faces"].as_array().unwrap().iter().filter(|f| f["appearance"][0]["drawn"] == json!(true)).count();
+    assert_eq!(painted, 2, "{info}");
+
+    s.execute("livePaint.release", &json!({"ids": [id]})).unwrap();
+    let released = art(&s);
+    let bounds: Vec<_> = released.iter().filter_map(|n| n.geometric_bounds()).map(|b| (b.x0.round(), b.y0.round())).collect();
+    assert_eq!(bounds, [(20.0, 40.0), (40.0, 20.0)], "{released:#?}");
+}
+
 /// A 1-bit RGB image opens from the editing data in the colors its PDF part shows.
 #[test]
 fn a_one_bit_rgb_image_opens_from_the_editing_data_in_its_colors() {

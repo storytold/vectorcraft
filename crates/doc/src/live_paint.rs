@@ -1,10 +1,23 @@
 //! Live Paint groups' Gap Options (Object › Live Paint › Gap Options): whether paint stops at small
 //! gaps between the group's paths, how wide a gap it stops at, and the color gaps preview in.
-//! A group without options has Gap Detection off.
+//! A group without options has Gap Detection off. The names of a Live Paint group and its parts are
+//! here too.
 
 use serde::{Deserialize, Serialize};
 
 use crate::node::{LAYER_COLORS, Node};
+
+/// Default name of a new Live Paint group.
+pub const LIVE_PAINT_NAME: &str = "Live Paint Group";
+
+/// The hidden child group of a Live Paint group that holds the source paths.
+pub const SOURCES_NAME: &str = "Live Paint Sources";
+
+/// The name of a Live Paint group's faces.
+pub const FACE_NAME: &str = "Face";
+
+/// The name of a Live Paint group's edges.
+pub const EDGE_NAME: &str = "Edge";
 
 /// Paint Stops At: the widest gap Gap Detection closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

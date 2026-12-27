@@ -581,6 +581,9 @@ impl<'a> Reader<'a> {
         let ended = id.is_some() && look_ended == id;
         if name == crate::import::ai::envelope::PLUGIN {
             self.end_envelope();
+        } else if name == super::live_paint::PLUGIN && self.end_live_paint() {
+            // Its faces and edges are read, but the group's own style can't paint them.
+            self.partly_read.extend(id.filter(|_| ended));
         } else {
             // What the plug-in draws from its group isn't read.
             self.skip_if(shows);

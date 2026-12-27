@@ -1621,6 +1621,7 @@ impl<'a> Reader<'a> {
         self.perspective_art(o);
         self.placed_page(o);
         self.trace_dictionary(o);
+        self.live_paint_dictionary(o);
         // A blend's key object or spine.
         if let Some(kind) = o.text("ShapeBlendPathType")
             && let Some(id) = self.last_object().map(|n| n.id)
@@ -2472,6 +2473,10 @@ impl<'a> Reader<'a> {
         // So does an Image Trace object, and its source image stays hidden.
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
+        }
+        // And a Live Paint group, whose source paths stay hidden.
+        if self.live_paint.pending.take().is_some() {
+            self.warn(super::live_paint::DRAWN);
         }
     }
 
