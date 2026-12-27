@@ -2304,6 +2304,12 @@ fn plan(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, Str
     fileio::save_plan(&app.session, mode, p).map_err(|e| e.to_string())
 }
 
+/// The key of a queued Save ([`background::queue_once`]): its kind, the document's reverts and its params.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_request(kind: &str, reverts: u64, params: &Value) -> String {
+    format!("{kind} {reverts} {params}")
+}
+
 /// Queues `save`, a Save of the active document that names no file, behind the document's saves that are
 /// still being written: a Save As among them gives the document the file this one then goes to → the
 /// reply, or an error when `p` plans no save. `None` when the save can start now; for a control client,
@@ -2331,7 +2337,7 @@ fn follow_saves(
     let st = app.session.active()?;
     let label = format!("Saving {}", st.path.as_deref().map_or_else(|| st.doc.title.clone(), fileio::file_name));
     let (reverts, params) = (st.reverts, p.clone());
-    let key = format!("{key} {reverts} {params}");
+    let key = save_request(key, reverts, &params);
     Some(background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
         let r = not_reverted(app, reverts).and_then(|()| save(app, &params));
         left_queue(app, uid, &r);
@@ -2842,7 +2848,8 @@ fn ask_to_replace_files(
 
 /// What the OK of the question about other files runs ([`ask_to_replace_files`]): the save `mode` with `params`, unless
 /// the document was reverted since `reverts`. A save of the version in `compared` writes that file without comparing it
-/// again while it is unchanged. A PDF saved with View PDF after Saving opens once it is written.
+/// again while it is unchanged, unless the same Save waits in the queue: that one then writes for both. A PDF saved
+/// with View PDF after Saving opens once it is written.
 fn save_again(
     mode: SaveMode,
     params: Value,
@@ -2853,8 +2860,15 @@ fn save_again(
 ) -> dialogs::confirm::Then {
     Box::new(move |app: &mut VectorcraftApp| {
         let result = not_reverted(app, reverts).and_then(|()| {
-            if compared.is_none() {
-                return dialogs::confirm::run_again(save_command(mode), params)(app);
+            // The same Save asked for while the question was open and still queued writes the document for both.
+            let command = save_command(mode);
+            #[cfg(not(target_arch = "wasm32"))]
+            let joins = !app.automation_asked()
+                && app.session.active().is_some_and(|st| app.background.queued_once(st.uid, &save_request(command, reverts, &params)));
+            #[cfg(target_arch = "wasm32")]
+            let joins = false;
+            if compared.is_none() || joins {
+                return dialogs::confirm::run_again(command, params)(app);
             }
             let view = params["options"]["viewAfterSaving"] == true;
             remember_view(app);

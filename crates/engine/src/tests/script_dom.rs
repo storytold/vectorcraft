@@ -510,24 +510,27 @@ fn path_type(s: &mut Session, points: usize) -> u64 {
     made["id"].as_u64().unwrap()
 }
 
-/// A run keeps the type path it read last, so reading two of them in turn measures each again and
-/// is charged for its points.
+/// A run keeps the four type paths it read last, so reading five of them in turn measures each again
+/// and is charged for its points. Reading four measures each once.
 #[test]
 fn type_paths_read_in_turn_are_charged_by_their_points() {
-    let read = |points: usize| {
+    let read = |paths: usize, points: usize| {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-        path_type(&mut s, points);
-        path_type(&mut s, points);
+        for _ in 0..paths {
+            path_type(&mut s, points);
+        }
         crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
-        let source = "var f = app.activeDocument.textFrames, p = f[0].textPath, q = f[1].textPath;\
-            for (var i = 0; i < 50; i++) { p.closed; q.closed; }";
+        let source = "var f = app.activeDocument.textFrames, p = [];\
+            for (var i = 0; i < f.length; i++) p.push(f[i].textPath);\
+            for (var i = 0; i < 100; i++) p[i % p.length].closed;";
         let r = run(&mut s, source);
         crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
         r
     };
-    read(2).unwrap();
-    let e = read(400).unwrap_err().to_string();
+    read(5, 2).unwrap();
+    read(4, 100).unwrap();
+    let e = read(5, 100).unwrap_err().to_string();
     assert!(e.contains("passed more data"), "{e}");
 }
 
