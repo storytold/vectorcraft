@@ -1082,7 +1082,7 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
             let symbols = file.doc.symbol_boxes();
             let mut place = |art: &Node, files: &mut VecDeque<_>| {
                 any_placed_document(&symbols, art, &mut |inner| {
-                    let named = inner.within(&q);
+                    let named = inner.within(&q, None);
                     if let Some(blob) = file.doc.images.get(&inner.key)
                         && seen.insert(named.key.clone())
                     {

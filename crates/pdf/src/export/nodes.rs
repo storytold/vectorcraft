@@ -910,7 +910,7 @@ impl Exporter<'_> {
             match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } => symbols.instance_brush_width(n, symbol).is_some(),
                 NodeKind::PlacedDocument(p) => {
-                    let nested = placement.map(|outer| p.within(outer));
+                    let nested = placement.map(|outer| p.within(outer, Some(ex.doc)));
                     let p = nested.as_ref().unwrap_or(p);
                     ex.doc.mounted_placement(p).is_some_and(|read| {
                         // Art that the document shows in place of the file's names the document's symbols.

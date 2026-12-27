@@ -179,7 +179,7 @@ impl PlacedDocument {
             LARGEST_BAKED_USE.set(LARGEST_BAKED_USE.get().map(|most| most.max(Some(baked.count))));
         }
         let unsliced = doc.map(|d| &*d.placed_reads.unsliced_copies);
-        let prefix = doc.map_or_else(|| prefix(&self.key), |d| d.placed_prefix(&self.key));
+        let prefix = shown_prefix(doc, &self.key);
         let baked = baked.map(|b| b.art.as_ref());
         let file = FileArt { placed: self, read: &read, xf, around, baked, scoped_brushes, unsliced, prefix: &prefix };
         if reserve.is_some_and(|charge| !charge(file.source().count_with_masks())) {
@@ -192,8 +192,8 @@ impl PlacedDocument {
 
     /// This object as it is in the art that `outer` shows, which prepared document `doc` keeps
     /// under a key of its own ([`Self::art_read`]).
-    pub fn within(&self, outer: &PlacedDocument, doc: &Document) -> PlacedDocument {
-        PlacedDocument { key: format!("{}{}", doc.placed_prefix(&outer.key), self.key), ..self.clone() }
+    pub fn within(&self, outer: &PlacedDocument, doc: Option<&Document>) -> PlacedDocument {
+        PlacedDocument { key: format!("{}{}", shown_prefix(doc, &outer.key), self.key), ..self.clone() }
     }
 
     /// The effective read used by live expansion, and whether the brushed strokes of its art name
@@ -442,6 +442,12 @@ pub fn place_materialized_art(art: &mut Node, frame: Affine) {
 /// The names the resources of the art stored under `key` take in a prepared document.
 fn prefix(key: &str) -> String {
     format!("{RESOURCE_PREFIX}{key}/")
+}
+
+/// What the names of the resources of the art that placed documents of `key` show start with in
+/// `doc`, the document showing it, or in a document that mounts it.
+fn shown_prefix(doc: Option<&Document>, key: &str) -> String {
+    doc.map_or_else(|| prefix(key), |d| d.placed_prefix(key))
 }
 
 /// `n` and every descendant, opacity-mask art included.
@@ -1964,7 +1970,7 @@ pub(crate) fn held_objects(n: &Node, doc: Option<&Document>, clipping: bool, fil
             let key = format!("{names}{}", p.key);
             let in_file = files.get(&key).copied().unwrap_or_else(|| {
                 let shown = PlacedDocument { key, ..(**p).clone() };
-                let made = shown.art_read(doc).0.map_or(0, |read| held(&read.art, doc, &prefix(&shown.key), false, files));
+                let made = shown.art_read(doc).0.map_or(0, |read| held(&read.art, doc, &shown_prefix(doc, &shown.key), false, files));
                 files.insert(shown.key, made);
                 made
             });
@@ -3013,7 +3019,7 @@ impl Document {
     /// first, for placements that scale.
     pub fn give_placed_art(&mut self, key: String, art: Option<(&ReadDocument, Node)>, resources: &Arc<Document>) {
         let read = art
-            .map(|(read, art)|Arc::new(ReadDocument { art: Arc::new(art), doc: resources.clone(), linked: None, replaced: None, ..read.clone() }));
+            .map(|(read, art)| Arc::new(ReadDocument { art: Arc::new(art), doc: resources.clone(), linked: None, replaced: None, ..read.clone() }));
         Arc::make_mut(&mut self.placed_reads.own_names).insert(key.clone());
         Arc::make_mut(&mut self.placed_reads.files).insert(key, read);
     }
@@ -5035,7 +5041,7 @@ pub(crate) mod tests {
         set_read_scope(|| Arc::new(Caller(CALLER.get())));
         set_read_check(test_read_check);
         let outer = placed("read-scope");
-        let inner = placed("inner").within(&outer);
+        let inner = placed("inner").within(&outer, None);
         let files = [(outer.clone(), Arc::new(b"nest".to_vec())), (inner, Arc::new(b"leaf".to_vec()))];
         let kept = || files.each_ref().map(|(p, bytes)| read_cached_file(p, bytes));
         let first = files.each_ref().map(|(p, bytes)| read(p, bytes).unwrap());
@@ -5352,7 +5358,7 @@ pub(crate) mod tests {
             let inner = placed("inner");
             let source = PlacedDocument {
                 link: LinkInfo::new(if source_allowed { "/art/inner.vectorcraft" } else { "/art/resources-denied.vectorcraft" }),
-                ..inner.within(&outer)
+                ..inner.within(&outer, None)
             };
             let bytes = Arc::new(b"leaf".to_vec());
             let first = read(&source, &bytes).unwrap();

@@ -1479,7 +1479,7 @@ fn on_screen_a_file_placed_in_a_file_that_an_effect_shows_is_read() {
     assert_eq!(placed_document::scheduled(key), 1, "the files are read once");
     // Another read of the inner file takes the place of the one kept, which is let go.
     let mut inner = vec![];
-    d.visit_placed(|_, p| inner.push(PlacedDocument { key: "inner-extent".into(), ..p.clone() }.within(p)));
+    d.visit_placed(|_, p| inner.push(PlacedDocument { key: "inner-extent".into(), ..p.clone() }.within(p, None)));
     let page = blue_page(&inner[0], b"tall").expect("the inner file");
     vectorcraft_doc::placed_document::prime(&inner[0], Arc::new(b"tall".to_vec()), page);
     render(&d, true);
