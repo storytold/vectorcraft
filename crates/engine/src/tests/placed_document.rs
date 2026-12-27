@@ -955,7 +955,7 @@ fn expand_draws_painted_groups_and_placed_documents_as_before() {
     let src = dir.file("blue.vectorcraft");
     source(&src, 60.0, 40.0, BLUE, 2);
     let stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 6.0);
-    for command in ["object.expand", "links.embed"] {
+    for (command, params) in [("object.expand", json!({"fill": false, "stroke": false})), ("links.embed", json!({}))] {
         let mut s = session();
         let id = place(&mut s, &src);
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -971,7 +971,7 @@ fn expand_draws_painted_groups_and_placed_documents_as_before() {
         }
         s.select(|_, sel| sel.set([selected])).unwrap();
         let before = s.doc().unwrap().doc.clone();
-        s.execute(command, &json!({"fill": false, "stroke": false})).unwrap();
+        s.execute(command, &params).unwrap();
         let after = s.doc().unwrap().doc.clone();
         let made = after.node(id).unwrap();
         assert!(matches!(made.kind, NodeKind::Group { .. }) && made.appearance.items.is_empty(), "{command}: {:?}", made.appearance.items);

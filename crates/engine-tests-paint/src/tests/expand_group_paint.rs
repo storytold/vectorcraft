@@ -249,7 +249,9 @@ fn expand_keeps_an_own_stroke_that_shapes_the_faces_of_a_3d_effect() {
             let mut s = holding(vec![with_red_stroke(n.clone(), &effects)], &[100]);
             let before = render(&s);
             assert!(differing(&render(&holding(vec![bare], &[100])), &before, 32) > 100, "{what}: the faces follow the stroke");
-            run(&mut s, command, json!({"fill": false, "stroke": false}));
+            // Expand Blend and Expand Repeat take no parameters.
+            let params = if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) };
+            run(&mut s, command, params);
             let changed = differing(&before, &render(&s), 32);
             assert!(changed < 40, "{what}: {command} changed {changed} pixels");
             assert_eq!(live_objects(&s), (0, 0), "{what}: {command}");
