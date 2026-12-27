@@ -624,7 +624,8 @@ private editing data. VectorCraft:
   them live, or as the saved art. The effects are Offset Path, Outline Object, Outline Stroke, Round Corners, Scribble,
   Pucker & Bloat, Twist, Zig Zag, Transform and Free Distort to a parallelogram, 32 in all with the Warps. Where a
   fill's or stroke's Transform makes copies, it has only Offset Path and Transforms, and the saved art must hold every
-  copy. Warped type
+  copy. With a pattern, a brush, a gradient on a stroke, a freeform gradient or a centered variable width on any fill or
+  stroke, the path opens as the saved art. Warped type
   in an opacity mask is compared the same way, within the same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
   clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
   an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a

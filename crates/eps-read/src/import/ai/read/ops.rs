@@ -1218,8 +1218,8 @@ impl<'a> Reader<'a> {
             Some(ap) if is_reshaped_image(object, &ap) || is_reshaped_path(object, &ap) => {
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
                 let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed);
-                let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
                 let compared = compared.filter(|_| !crate::import::ai::envelope::copies_rows(&ap) || self.copy_checks.take(object, &ap));
+                let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
                 let alike = compared.is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
                     let layer = self.doc.alloc_id();

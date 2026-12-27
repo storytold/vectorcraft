@@ -2,7 +2,8 @@
 
 - The effects are Offset Path, Outline Object, Outline Stroke, Round Corners, Scribble, Pucker & Bloat, Twist, Zig Zag, Transform and Free Distort to a parallelogram (https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html), 32 on one object with its Warps. Convert to Shape, Roughen and Tweak on a fill or stroke still open the saved art.
 - A Transform that makes copies is read on a fill or stroke that has only Offset Path and Transforms. The saved art must paint each fill and stroke as often as the copies repeat it, because copies less than a pixel apart look the same with one missing.
-- The path takes one of the 256 checks that envelopes, images, paths and type share, and a path with copies also takes one of the 256 checks for copies, which hold 1,000,000 outline points in all.
+- A pattern, a brush, a gradient on a stroke, a freeform gradient or a centered variable width on any fill or stroke of the path still opens the saved art.
+- The path takes one of the 256 checks that envelopes, images, paths and type share. A path with copies also takes one of the 256 checks for copies, which share a limit of 1,000,000 on what the copies paint: outline points, dashes and arrowhead points. A compound path whose parts have saved art of their own takes the checks of each part, and more when it paints them together.
 - In a brush's art the saved art stays.
 
 Saving such a path to `.ai` writes its drawn look, as before.

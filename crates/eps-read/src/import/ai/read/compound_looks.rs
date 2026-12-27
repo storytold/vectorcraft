@@ -12,7 +12,7 @@ use vectorcraft_doc::StrokeAlign;
 
 use super::ops::{holds_row_copies, look_alike, path_rule, take_checks, varied_stroke};
 use super::{Appearance, AppearanceItem, Arc, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, StrokeLayer};
-use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, take_place};
+use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, copies_rows, take_place};
 use crate::import::ai::transform_copies;
 
 /// The drawn look of a part of a compound path on the layers, kept until that compound path ends.
@@ -155,7 +155,8 @@ impl Reader<'_> {
         if widths && varied.is_none() && n.appearance.items.iter().any(shows_widths) {
             return false;
         }
-        let stroked = varied.is_some() || aligns_dashes(&n.appearance) || transform_copies(&n.appearance) == 0;
+        let copied = transform_copies(&n.appearance) > 0 || copies_rows(&n.appearance);
+        let stroked = varied.is_some() || aligns_dashes(&n.appearance) || !copied;
         if !take_checks(n, &n.appearance, stroked, &mut self.dash_checks, &mut self.copy_checks) {
             return false;
         }
