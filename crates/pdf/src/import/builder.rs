@@ -130,6 +130,7 @@ impl<'p> Builder<'p> {
             jpeg_keys: HashSet::new(),
             intent_cmyk: None,
             written_here: false,
+            layer_begins: false,
             separation_paints: HashMap::new(),
             mixed_raster_declines: HashSet::new(),
             fill_overprint: (false, 0),
@@ -279,6 +280,7 @@ impl<'p> Builder<'p> {
     pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
+        self.layer_begins = false;
         self.open_groups = Default::default();
         self.plain_groups.clear();
         self.blend = BlendMode::Normal;

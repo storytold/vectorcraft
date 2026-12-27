@@ -82,7 +82,13 @@ fn ai_files_write_their_layers_and_sublayers_as_pdf_layers() {
             .collect()
     }
     let v = s.execute("document.export", &json!({"format": "ai"})).unwrap();
-    let back = vectorcraft_pdf::import(&b64(&v)).unwrap();
+    // Each layer is as large as its art with the 1 pt strokes, y up from the bottom of the page (#15758):
+    // "Layer 1" with its sublayer, "Sketch" and "Notes".
+    let file = b64(&v);
+    for area in ["[9 19 31 71]", "[9 19 31 41]", "[49 49 71 71]"] {
+        assert!(String::from_utf8_lossy(&file).contains(&format!("/BBox{area}")), "{area}");
+    }
+    let back = vectorcraft_pdf::import(&file).unwrap();
     let art = || "art".to_string();
     assert_eq!(rows(&back.layers), [("Layer 1".to_string(), true, vec![art(), "Sketch".into()]), ("Notes".to_string(), false, vec![art()])]);
     let sketch = back.layers.first().and_then(|l| l.children()?.last().cloned()).unwrap();

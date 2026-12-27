@@ -102,11 +102,10 @@ fn gradients_in_forms_keep_their_position_when_read_back() {
     }
 }
 
-/// Layer form bounds stay page-sized after translation, without extra imported clipping groups.
+/// A layer's form keeps the bounds of its art on the page after translation, without extra imported
+/// clipping groups.
 #[test]
-fn translated_layer_forms_cover_the_paper_in_their_new_space() {
-    // The layer-box repair added upstream must move with the gradient fix's form transform.
-    // A local-space paper box would otherwise introduce a clipping group on import.
+fn translated_layer_forms_bound_their_art_in_page_space() {
     for origin in [Point::ORIGIN, Point::new(125.0, -80.0), Point::new(-250.0, 450.0)] {
         let (d, mut opts) = fixture(Form::Layer, GradientKind::Radial, ColorMode::Rgb, origin);
         opts.settings.compression.compress_text = false;
@@ -119,7 +118,7 @@ fn translated_layer_forms_cover_the_paper_in_their_new_space() {
                 form.split("/BBox[").nth(1).unwrap().split(']').next().unwrap().split_ascii_whitespace().map(|v| v.parse().unwrap()).collect()
             })
             .collect();
-        assert_eq!(boxes, [vec![0.0, 0.0, 120.0, 180.0]], "{origin:?}: the layer covers exactly the page");
+        assert_eq!(boxes, [vec![10.0, 110.0, 70.0, 170.0]], "{origin:?}: the box is the art's, y up from the page's bottom");
         let back = import(&bytes).unwrap();
         let children = back.layers[0].children().unwrap();
         assert_eq!(children.len(), 1);

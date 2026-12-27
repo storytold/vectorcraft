@@ -22,14 +22,14 @@ use super::{
 
 /// Which objects the file holds.
 #[derive(Clone, Copy)]
-struct Written<'w> {
+pub(super) struct Written<'w> {
     non_printing: bool,
     layer_index: Option<&'w HashMap<usize, usize>>,
 }
 
 impl Written<'_> {
     /// Whether the object is written, including hidden layers with their optional content off.
-    fn writes(self, n: &Node) -> bool {
+    pub(super) fn writes(self, n: &Node) -> bool {
         if let NodeKind::Layer { template, printable, .. } = n.kind {
             if template || !(printable || self.non_printing) {
                 return false;
@@ -41,6 +41,10 @@ impl Written<'_> {
 }
 
 impl Exporter<'_> {
+    pub(super) fn written(&self) -> Written<'_> {
+        Written { non_printing: self.non_printing, layer_index: self.layers.then_some(&self.layer_index) }
+    }
+
     /// Whether an object on the page that shows `page`, or art it draws, shows transparency, which
     /// CMYK pages put in a group of its own. Art outside [`Self::shown`] does not count. The page may
     /// draw `room` more symbol objects.
@@ -347,10 +351,9 @@ struct Search<'s, 'a> {
 
 impl<'s, 'a> Search<'s, 'a> {
     fn new(ex: &'s Exporter<'a>, sought: Sought, room: u64) -> Self {
-        let written = Written { non_printing: ex.non_printing, layer_index: ex.layers.then_some(&ex.layer_index) };
         Self {
             ex,
-            written,
+            written: ex.written(),
             sought,
             mounted_origin: ex.mounted_origin,
             cropped: false,

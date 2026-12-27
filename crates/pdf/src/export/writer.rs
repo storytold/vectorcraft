@@ -241,7 +241,7 @@ impl Writer {
             }
             if fits {
                 let shown = (sheet.view * place).inverse().transform_rect_bbox(paper);
-                ex.paper = if [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite()) { shown.union(r) } else { r };
+                ex.paper = if shown.is_finite() && !sheet.clip { shown.union(r) } else { r };
                 ex.children(&mut s, &doc.layers, r);
             }
             if page_group || cmyk_page_group {

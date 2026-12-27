@@ -449,6 +449,9 @@ pub(crate) struct Scan<'p> {
     /// Each marked-content sequence: its tag ([`tag_key`]) and the group (index into
     /// [`Ocgs::list`]) it marks.
     pub tags: Vec<(u64, Option<usize>)>,
+    /// The indices in [`Self::tags`] of the optional content that holds the form of a layer this app
+    /// wrote, with no clip before the form.
+    pub layer_forms: HashSet<usize>,
     /// The groups of [`Self::tags`] on hidden layers, in a file read with them off: none of their
     /// art is drawn.
     pub undrawn: HashSet<usize>,
@@ -1169,6 +1172,11 @@ pub(crate) struct Walker<'w, 'p> {
     check_reopen: bool,
     /// The clips and forms open, innermost last ([`Self::open_frame`]).
     frames: Vec<ReopenFrame>,
+    /// Optional content just began: the form drawn next can be a layer's ([`Self::takes_layer_form`]),
+    /// for whose box the builder keeps no group.
+    layer_begins: bool,
+    /// The index in [`Scan::tags`] of the last optional content that began.
+    layer_tag: usize,
     /// The page's transform into the builder's page space and the page there, for the reopen
     /// check ([`Self::frame_clips`]).
     page_frame: Option<(Affine, Rect)>,
@@ -1255,6 +1263,7 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn end(&mut self) {
+        self.layer_begins = false;
         self.visible.pop();
         self.reopen.pop();
     }
@@ -1338,6 +1347,12 @@ impl<'p> Walker<'_, 'p> {
         self.page_frame.map_or(Affine::IDENTITY, |(init, _)| init) * ctm
     }
 
+    /// Whether the form `dict`, drawn next, is that of a layer this app wrote ([`crate::forms::LAYER_FORM`]),
+    /// the first form in its optional content with no clip before it.
+    fn takes_layer_form(&mut self, dict: &Dict<'_>) -> bool {
+        std::mem::take(&mut self.layer_begins) && dict.get::<bool>(crate::forms::LAYER_FORM.as_bytes()) == Some(true) && !dict.contains_key(b"Group")
+    }
+
     /// Whether a form's box (`dict`) drawn with `ctm` covers the page. A form that is a
     /// transparency group can be gathered into a group of its own, so it counts as not covering.
     fn form_covers_page(&self, dict: &Dict<'_>, ctm: Affine) -> bool {
@@ -1412,6 +1427,8 @@ impl<'p> Walker<'_, 'p> {
     fn begin_tagged_content(&mut self, dict: &Dict<'_>, id: ObjectIdentifier) -> Option<usize> {
         let on = self.optional_content_visible(dict, Some(id));
         self.begin(on);
+        self.layer_begins = true;
+        self.layer_tag = self.out.tags.len();
         let group = self.ocgs.group_of(dict, id, self.xref);
         // An all-on copy routes every tag to its first group, which claims an open clip or form
         // even when the tag draws nothing.
@@ -1457,7 +1474,8 @@ impl<'p> Walker<'_, 'p> {
             top.0 &= drawn;
         }
         if self.reopen_level().0 {
-            self.open_frame(self.form_covers_page(dict, ctm));
+            let covers_page = self.takes_layer_form(dict) || self.form_covers_page(dict, ctm);
+            self.open_frame(covers_page);
             let complete = self.walk_hidden_form(form, res, depth, text_mode, ctm * form_matrix(dict));
             self.reopen_unsafe |= !complete;
         }
@@ -1504,6 +1522,7 @@ impl<'p> Walker<'_, 'p> {
                 if sides != [false; 2] {
                     self.reopen_drawn();
                 }
+                self.layer_begins &= !shape.clip;
                 if let Some(covers_page) = self.frame_clips(&mut shape) {
                     self.open_frame(covers_page);
                 }
@@ -1518,6 +1537,7 @@ impl<'p> Walker<'_, 'p> {
                             self.reopen_claim(layer_on);
                         }
                         self.reopen_route(&dict, id, layer_on);
+                        self.layer_begins = true;
                     }
                 }
                 TypedInstruction::BeginMarkedContent(_) => self.begin(true),
@@ -1539,7 +1559,10 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => shape.clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(false),
+                TypedInstruction::EndText(_) if text_clip.end() => {
+                    self.layer_begins = false;
+                    self.open_frame(false);
+                }
                 TypedInstruction::TextRenderingMode(mode) => text_mode = mode.0.as_i64(),
                 TypedInstruction::Shading(_) => self.reopen_drawn(),
                 TypedInstruction::ShowText(_)
@@ -2515,7 +2538,11 @@ impl<'p> Walker<'_, 'p> {
             self.begin(true);
         }
         self.save();
-        let covers_page = self.form_covers_page(d, self.ctm());
+        let layer = self.takes_layer_form(d);
+        if layer {
+            self.out.layer_forms.insert(self.layer_tag);
+        }
+        let covers_page = layer || self.form_covers_page(d, self.ctm());
         self.concat(form_matrix(d));
         self.open_state_frame(covers_page);
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
@@ -2539,6 +2566,7 @@ impl<'p> Walker<'_, 'p> {
             if let Some(sides) = path_paint(&op, &mut self.path.begun) {
                 self.follow_path_paint(sides, res);
                 self.clip_to_path(shape.clip);
+                self.layer_begins &= !shape.clip;
                 if let Some(covers_page) = self.frame_clips(shape) {
                     self.open_state_frame(covers_page);
                 }
@@ -2581,7 +2609,10 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::LineCap(cap) => self.set_round_caps(cap.0.as_i64() == 1),
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(false),
+                TypedInstruction::EndText(_) if text_clip.end() => {
+                    self.layer_begins = false;
+                    self.open_state_frame(false);
+                }
                 TypedInstruction::Transform(t) => self.concat(cm_matrix(&t)),
                 TypedInstruction::SaveState(_) => self.save(),
                 TypedInstruction::RestoreState(_) => self.restore_in_stream(),
@@ -3054,6 +3085,8 @@ pub(crate) fn walk_page<'w, 'p>(
         hidden_content: 0,
         check_reopen: check_reopen.is_some(),
         frames: Vec::new(),
+        layer_begins: false,
+        layer_tag: 0,
         page_frame: check_reopen.map(|crop| crate::pages::frame(page, crop)),
         ops: 0,
         max_ops: max_ops(),

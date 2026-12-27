@@ -552,6 +552,15 @@ impl<'a> Device<'a> for Builder<'_> {
             self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
         }
         let path = &clip_path.path;
+        // The box of a layer that this app wrote ends at the page, where the art in it can go on: it
+        // cuts none of that art.
+        if self.nested == 0 && std::mem::take(&mut self.layer_begins) {
+            self.flush();
+            self.clips.push((self.clipped_view(), false));
+            self.stack.push(Frame::new(FrameKind::Skip));
+            self.clip_pair = Default::default();
+            return;
+        }
         // Clips that contain the whole page do nothing visible; don't create groups for them. Only
         // a polygon that really covers it counts: a diamond touching the page edges has the page
         // as its bounding box but cuts its corners away (#1542). In a `.ai`, whose art past the
@@ -942,12 +951,16 @@ impl<'a> Device<'a> for Builder<'_> {
         self.claim_frame(group);
         let current = group.or_else(|| self.current_group());
         self.marked.push((group, current));
+        // A tagged file marks some layers' forms as artifacts inside the optional content.
+        self.layer_begins |= self.aligned && self.scan.layer_forms.contains(&at);
     }
 
     fn end_marked_content(&mut self) {
         if self.nested > 0 {
             return;
         }
+        // The layer's form was not drawn.
+        self.layer_begins = false;
         // The span's glyphs are all known: its replacement goes to the lines and styles they cover.
         if self.actual.ending() {
             self.place_span();

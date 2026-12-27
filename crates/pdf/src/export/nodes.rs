@@ -204,7 +204,7 @@ pub(super) fn placed_off(to_page: Affine) -> f64 {
 }
 
 /// Whether `b` is a box with an area.
-fn has_area(b: Rect) -> bool {
+pub(super) fn has_area(b: Rect) -> bool {
     b.x0 < b.x1 && b.y0 < b.y1
 }
 
@@ -947,7 +947,13 @@ impl Exporter<'_> {
             let mask_art = self.image_left_out.is_some();
             if !mask_art || rects_overlap(clip, page) {
                 let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
+                let paper = self.paper;
+                let within = paper.intersect(clip);
+                if has_area(within) {
+                    self.paper = within;
+                }
                 self.children(s, &rest, if narrow { page.intersect(clip) } else { page });
+                self.paper = paper;
             }
             self.art_clips.pop();
             s.pop();
@@ -1093,7 +1099,7 @@ impl Exporter<'_> {
             && (printable || self.non_printing)
             && let Some(&i) = self.layer_index.get(&address(n))
         {
-            self.pdf_layer(s, n, i, page);
+            self.pdf_layer(s, n, i, page, measured);
             return;
         }
         if !force && !n.visible {
@@ -1248,11 +1254,86 @@ impl Exporter<'_> {
     /// Draw layer `n` as PDF layer `i`: hidden layers and sublayers are written too (their group
     /// is off).
     #[inline(never)]
-    fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect) {
+    fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect, measured: Option<&Measured>) {
         let enclosing = std::mem::replace(&mut self.in_layer, address(n));
-        let paper = self.paper;
-        crate::forms::layer_form(s, i, paper, |s| self.node(s, n, page, true));
+        let own = measured.is_none().then(|| self.measure(n));
+        let measured = measured.or(own.as_ref());
+        let area = self.layer_area(n, measured);
+        crate::forms::layer_form(s, i, area, |s| self.measured_node(s, n, page, true, measured));
         self.in_layer = enclosing;
+    }
+
+    /// The area the layer paints within the page and open clips. Uses the full available area
+    /// when the layer paints nothing there or its bounds are uncertain.
+    fn layer_area(&self, n: &Node, measured: Option<&Measured>) -> Rect {
+        let mut certain = true;
+        let drawn = measured.and_then(|m| self.drawn_box(n, m, self.paper, &mut certain));
+        drawn.filter(|_| certain).unwrap_or(self.paper)
+    }
+
+    /// The box of what `n` paints within `within`. Hidden PDF layers count too.
+    /// Clears `certain` if the bounds may miss painted art.
+    fn drawn_box(&self, n: &Node, measured: &Measured, within: Rect, certain: &mut bool) -> Option<Rect> {
+        if n.opacity <= 0.0 {
+            return None;
+        }
+        let written = self.written();
+        let bounds = match &n.kind {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+                let members = n.editing_children().iter().zip(&measured.members).filter(|(c, _)| written.writes(c));
+                // Its own fills and strokes go round members that paint nothing too.
+                if n.appearance.items.iter().any(|i| self.item_shows(i)) {
+                    *certain &= !self.brushed(n) && !self.places_document(n);
+                    n.visual_of_members(members.map(|(_, m)| m.bounds))
+                } else {
+                    members.map(|(c, m)| self.drawn_box(c, m, within, certain)).fold(None, craft_geom::union_opt)
+                }
+            }
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                *certain &= !self.brushed(n);
+                let whole = measured.bounds?;
+                let (clip, clipped) = vectorcraft_doc::split_clipping_path(children)?;
+                let paint = clip.clip_paint();
+                let painted = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+                if painted || !whole.is_finite() || n.appearance.items.iter().any(|i| self.item_shows(i)) {
+                    Some(whole)
+                } else {
+                    let within = within.intersect(whole);
+                    let mut inside = true;
+                    let members = clipped.filter(|c| written.writes(c)).map(|c| self.drawn_box(c, &self.measure(c), within, &mut inside));
+                    let art = members.fold(None, craft_geom::union_opt);
+                    if inside { art } else { Some(within) }
+                }
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } if !self.draws_something(n) => None,
+            _ => {
+                *certain &= !self.brushed(n) && !self.places_document(n);
+                measured.bounds
+            }
+        }?;
+        if !bounds.is_finite() {
+            *certain = false;
+            return None;
+        }
+        let bounds = bounds.intersect(within);
+        has_area(bounds).then_some(bounds)
+    }
+
+    /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in a symbol.
+    fn places_document(&self, n: &Node) -> bool {
+        let (mut placed, mut instances) = (false, false);
+        n.walk(&mut |c| {
+            placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
+            instances |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+        });
+        let in_symbols = || {
+            self.doc.symbols.iter().any(|symbol| {
+                let mut placed = false;
+                symbol.art.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+                placed
+            })
+        };
+        placed || (instances && *self.symbols_place.get_or_init(in_symbols))
     }
 
     /// Open opacity mask `m` over what is drawn next, which paints in the box `area` (anywhere on `page`

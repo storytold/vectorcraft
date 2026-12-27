@@ -197,9 +197,13 @@ pub(crate) struct Exporter<'a> {
     layer_index: HashMap<usize, usize>,
     /// The address of the layer whose form is being drawn.
     in_layer: usize,
-    /// The paper of the page being drawn, in its drawing space: the box of each layer's form
-    /// covers it ([`crate::forms::layer_form`]).
+    /// Where art shows on the page being drawn, in its drawing space: its paper, or the bleed box that
+    /// the page is clipped to, within the clips open. No layer's form has a larger box
+    /// ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// Whether the art of a symbol of the document holds a placed document, once looked for
+    /// ([`Exporter::places_document`]).
+    symbols_place: std::sync::OnceLock<bool>,
     /// A box around the parts of the document that the copies on the page being drawn show
     /// ([`writer::Sheet::shown`]). `None`: the page's whole area counts.
     shown: Option<Rect>,
