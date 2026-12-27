@@ -633,18 +633,19 @@ fn arb_input() -> impl Strategy<Value = Input> {
     prop_oneof![5 => (kind, at(), at(), mods).prop_map(|(k, x, y, m)| Input::Pointer(k, x, y, m)), 1 => key.prop_map(Input::Key)]
 }
 
-/// Sends `inputs` to the tool of the plug-in `id`, which answers its events (down, drag, up, key,
-/// double-click) with `texts` and its `hover` and `hoverEnd` events with the texts for the drag and
-/// the release, then moves the pointer off the canvas and chooses the Selection tool: the gesture ends as undo steps of its own or as nothing. → the undo steps it made. Every
-/// session shares the installed plug-ins, so each test has its own `id`.
-fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) -> Result<usize, TestCaseError> {
+/// Sends `inputs` to the tool of plug-in `id`, then chooses Selection and returns the number of undo steps made.
+/// With `hover` enabled, the drag and release texts also answer `hover` and `hoverEnd`, and the pointer leaves the canvas.
+fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input], hover: bool) -> Result<usize, TestCaseError> {
     s.allow_plugin_grants_from_requests();
-    let permissions = json!(["doc.read", "doc.write", "ui.tool", "ui.hover"]);
+    let (api, permissions) =
+        if hover { (10, json!(["doc.read", "doc.write", "ui.tool", "ui.hover"])) } else { (8, json!(["doc.read", "doc.write", "ui.tool"])) };
     let manifest = json!({
-        "id": id, "name": "Fuzz", "version": "1", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        "id": id, "name": "Fuzz", "version": "1", "abi": 1, "api": api, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     });
     let mut events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
-    events.extend([("hover", texts[1].as_str()), ("hoverEnd", texts[2].as_str())]);
+    if hover {
+        events.extend([("hover", texts[1].as_str()), ("hoverEnd", texts[2].as_str())]);
+    }
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());
     s.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
     let view = ViewInfo::default();
@@ -661,8 +662,9 @@ fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) ->
                 return Err(e);
             }
         }
-        // The pointer leaves the canvas.
-        s.tool_hover_ended(view);
+        if hover {
+            s.tool_hover_ended(view);
+        }
         s.select_tool("selection", view)
     });
     match r {
@@ -694,14 +696,14 @@ fn a_lent_selection_drag_without_its_release_is_taken_back_or_one_step() {
         Input::Pointer(PointerKind::Drag, 0.0, 0.0, plain),
         Input::Pointer(PointerKind::Move, 0.0, 0.0, plain),
     ];
-    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &moved_on).unwrap(), 0);
+    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &moved_on, false).unwrap(), 0);
     let pressed_again = [
         Input::Pointer(PointerKind::Down, 351.9753386341207, 243.0471066402857, cmd),
         Input::Pointer(PointerKind::Drag, 15.37913580826255, 0.0, plain),
         Input::Pointer(PointerKind::Down, 0.0, 0.0, plain),
         Input::Pointer(PointerKind::Up, 0.0, 0.0, plain),
     ];
-    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &pressed_again).unwrap(), 1);
+    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &pressed_again, false).unwrap(), 1);
 }
 
 proptest! {
@@ -715,16 +717,18 @@ proptest! {
         junk in prop::option::weighted(0.1, arb_junk()),
         inputs in prop::collection::vec(arb_input(), 1..8),
     ) {
-        let s = rich_session();
-        let paths: Vec<u64> = editable_paths(&s.doc().unwrap().doc, None).into_iter().map(|id| id.0).collect();
-        let texts: Vec<String> = answers.iter().map(|(objects, more)| {
-            let mut out: Value = serde_json::from_str(&output(objects, &paths, junk.clone())).unwrap();
-            if let Some(o) = out.as_object_mut() {
-                o.extend(more.clone());
-            }
-            out.to_string()
-        }).collect();
-        tool_gesture(s, "fuzz.tool", &texts, &inputs)?;
+        for (id, hover) in [("fuzz.tool", false), ("fuzz.tool.hover", true)] {
+            let s = rich_session();
+            let paths: Vec<u64> = editable_paths(&s.doc().unwrap().doc, None).into_iter().map(|id| id.0).collect();
+            let texts: Vec<String> = answers.iter().map(|(objects, more)| {
+                let mut out: Value = serde_json::from_str(&output(objects, &paths, junk.clone())).unwrap();
+                if let Some(o) = out.as_object_mut() {
+                    o.extend(more.clone());
+                }
+                out.to_string()
+            }).collect();
+            tool_gesture(s, id, &texts, &inputs, hover)?;
+        }
     }
 
     #[test]

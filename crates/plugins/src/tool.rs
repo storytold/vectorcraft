@@ -146,7 +146,8 @@ pub enum EventKind {
     /// The pointer moved with no button held, or a modifier key or the view changed under it: only
     /// for a tool with the permission `ui.hover`.
     Hover,
-    /// The pointer left the canvas after a [`EventKind::Hover`], which had the same position.
+    /// After a [`Hover`](EventKind::Hover), the pointer left the canvas or moved over it with a popup open.
+    /// Carries the last hover's position, modifiers and tolerance.
     HoverEnd,
 }
 

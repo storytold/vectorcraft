@@ -623,8 +623,9 @@ its `hoverEnd`; a popup counts from the frame after the one it opens in. A hover
 events of a gesture ([limits](#tools)). A failure, including an `error`, clears the guides and counts toward the three
 failures in a row after which the tool stops. The failure that stops the tool also discards `state` and shows its
 message in the status bar. Other failures keep `state` and show no message. If a `hoverEnd` stops the tool, the message
-shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) is a hover. It has no event for
-the pointer leaving, so it sends no `hoverEnd`.
+shows at the next move or press. A `move` sent by automation always reaches the tool, by design, even in Presentation
+Mode or with a popup open. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) is a hover. It has no event for the
+pointer leaving, so it sends no `hoverEnd`.
 
 ## The sandbox
 

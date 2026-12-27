@@ -279,8 +279,7 @@ fn a_finger_has_one_brush_tip() {
     assert!(shows_tip(&ctx), "the mouse again");
 }
 
-/// A plug-in's tool with `ui.hover` shows its guides while the pointer is over the canvas with no button held. It hears
-/// that the hover ended when the pointer leaves, and when it moves with a popup open somewhere else.
+/// A plug-in's hover guides follow the pointer over the canvas except during Presentation Mode, a held button or a popup.
 #[test]
 fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
@@ -303,14 +302,17 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     let ctx = crate::testing::ui_context();
     let step = |app: &mut VectorcraftApp, popup: bool, events: Vec<egui::Event>| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut control = None;
         crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |app, ui| {
             if popup {
                 Popover::new("Options", Bind::given(true)).at_point(egui::pos2(600.0, 450.0)).show(ui, |ui, _| {
                     Text::new("Elsewhere").show(ui);
                 });
             }
+            control = Some(ui.button("Other control"));
             crate::canvas::show(app, ui);
         });
+        control.unwrap()
     };
     let guides = |app: &mut VectorcraftApp| {
         let view = app.view_info();
@@ -321,8 +323,16 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     }
     let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
     let moved = |by: f32| vec![egui::Event::PointerMoved(at + egui::vec2(by, 0.0))];
-    step(&mut app, false, moved(0.0));
+    let elsewhere = step(&mut app, false, moved(0.0)).rect.center();
     assert_eq!(guides(&mut app), 1, "over the canvas");
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    step(&mut app, false, vec![egui::Event::PointerMoved(elsewhere)]);
+    assert!(step(&mut app, false, vec![button(elsewhere, true)]).is_pointer_button_down_on());
+    step(&mut app, false, moved(1.0));
+    assert_eq!(guides(&mut app), 0, "the button is held after a press on another control");
+    step(&mut app, false, vec![button(at + egui::vec2(1.0, 0.0), false)]);
+    step(&mut app, false, moved(2.0));
+    assert_eq!(guides(&mut app), 1, "hover resumes after release");
     for _ in 0..2 {
         step(&mut app, true, vec![]);
     }

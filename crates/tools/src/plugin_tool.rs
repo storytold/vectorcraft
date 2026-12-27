@@ -39,8 +39,11 @@ pub const COMMAND: &str = "plugin.toolEdit";
 /// host has taken the gesture back and shown why.
 pub const REFUSED: &str = "pluginToolRefused";
 
-/// The message of a press with a tool that failed too often.
+/// The status for a stopped tool when no failure detail is shown.
 const STOPPED: &str = "The tool stopped after it failed several times. Choose it again to use it.";
+
+/// The status suffix when the failure itself is shown.
+const STOPPED_SUFFIX: &str = " The tool stopped. Choose it again to use it.";
 
 /// The tool's one option: its parameters, an object keyed as the manifest keys them.
 pub const PARAMS: &str = "params";
@@ -164,7 +167,7 @@ pub struct PluginTool {
     failures: u32,
     /// Failed hover events in a row since the last gesture that succeeded.
     hover_failures: u32,
-    /// Why the tool stopped as the pointer left the canvas, for the next move or press to show.
+    /// The status deferred by `hoverEnd` or a refused release until the next move or press.
     unsaid: Option<Action>,
     /// The failures before the last release, which the host may still refuse ([`REFUSED`]).
     failures_before: (u32, u32),
@@ -241,7 +244,7 @@ impl PluginTool {
     fn failure(&self, name: &str, why: &str) -> String {
         let mut text = format!("{name}: {why}");
         if self.stopped() {
-            text.push_str(" The tool stopped. Choose it again to use it.");
+            text.push_str(STOPPED_SUFFIX);
         }
         text
     }
@@ -643,6 +646,9 @@ impl Tool for PluginTool {
             let (failures, hover_failures) = std::mem::take(&mut self.failures_before);
             self.failures = self.failures.max(failures).saturating_add(1);
             self.hover_failures = self.hover_failures.max(hover_failures);
+            if self.stopped() {
+                self.unsaid = Some(Action::Status(STOPPED.into()));
+            }
             self.drag = None;
             self.guides.clear();
             self.state = (0, Value::Null);
@@ -822,6 +828,31 @@ mod tests {
         assert_eq!(t.state.1["objects"][0]["id"], json!(id.0), "at the same place");
     }
 
+    /// A hover at the same position and revision sees only the isolated group's paths after entering isolation.
+    #[test]
+    fn a_hover_reads_the_isolated_group() {
+        let mut d = Document::new(100.0, 100.0);
+        let path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0));
+        let (inside, outside, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let child = Node::path(inside, path.clone(), Appearance::default());
+        let layer = d.default_layer();
+        d.insert(layer, 0, Node::group(group, vec![Arc::new(child)])).unwrap();
+        d.insert(layer, 1, Node::path(outside, path, Appearance::default())).unwrap();
+        let id = "tools.hover.isolation";
+        install(&module::tool_keeping_input(&manifest(id, hovering(&[]))));
+        let mut t = PluginTool::new(id, Map::new());
+        let (s, p) = (Selection::default(), Default::default());
+        let mut cx = cx(&d, &s, &p);
+        let at = ev(PointerKind::Move, 12.0, 12.0);
+        t.pointer(&cx, &at);
+        assert_eq!(t.state.1["objects"].as_array().unwrap().len(), 2);
+        cx.isolation = Some(group);
+        t.pointer(&cx, &at);
+        let objects = t.state.1["objects"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["id"], json!(inside.0));
+    }
+
     /// A hover shows guides until the next answer. The last one, as the pointer leaves, clears them
     /// for a tool that returns none. A tool without `ui.hover` is told of neither.
     #[test]
@@ -864,7 +895,7 @@ mod tests {
         let third = t.pointer(&cx, &ev(PointerKind::Move, 3.0, 3.0));
         assert_eq!(names(&third), ["status"]);
         let said = status(&third);
-        assert!(said.starts_with("Ray: ") && said.contains("with no button held") && said.contains("Choose it again"), "{said}");
+        assert!(said.starts_with("Ray: ") && said.contains("with no button held") && said.ends_with(STOPPED_SUFFIX), "{said}");
         assert!(t.pointer(&cx, &ev(PointerKind::Move, 4.0, 4.0)).is_empty(), "it isn't run again");
         assert_eq!(names(&t.pointer(&cx, &ev(PointerKind::Down, 4.0, 4.0))), ["status"]);
         t.chosen_again(&cx);
@@ -914,6 +945,7 @@ mod tests {
         assert_eq!(names(&fail(&mut t, MAX_FAILURES)), ["status"]);
     }
 
+    /// A refused release restores prior hover failures and defers the stop message.
     #[test]
     fn a_refused_release_keeps_hover_failures_separate() {
         use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
@@ -935,18 +967,30 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0));
         assert_eq!(t.overlays(&cx).len(), 1, "the hover succeeded");
         assert!(fail(&mut t, 2.0).is_empty());
-        assert!(status(&fail(&mut t, 3.0)).contains("The tool stopped"));
+        assert!(status(&fail(&mut t, 3.0)).ends_with(STOPPED_SUFFIX));
+
+        t.chosen_again(&cx);
+        for x in 1..MAX_FAILURES {
+            assert!(fail(&mut t, f64::from(x)).is_empty());
+        }
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        assert_eq!(names(&t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0))), ["begin", "preview", "commit"]);
+        t.notify(&cx, REFUSED);
+        assert_eq!(status(&t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0))), STOPPED);
+        assert!(t.pointer(&cx, &ev(PointerKind::Move, 2.0, 1.0)).is_empty());
     }
 
+    /// A hover end clears guides after a change of document or the plug-in's removal or replacement.
     #[test]
-    fn a_hover_end_skips_a_replaced_plugin_or_another_document() {
+    fn a_hover_end_skips_a_removed_or_replaced_plugin_or_another_document() {
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         let at = ev(PointerKind::Move, 1.0, 1.0);
         let guide = r#"{"guides":[{"points":[[0,0],[5,5]]}]}"#;
         let end = r#"{"guides":[{"points":[[0,0],[9,9]]}],"state":"hoverEnd ran"}"#;
         let id = "tools.hover.changed";
         let m = manifest(id, hovering(&[]));
-        install(&module::tool(&m, &[("hover", guide), ("hoverEnd", end)]));
+        let fixture = module::tool(&m, &[("hover", guide), ("hoverEnd", end)]);
+        install(&fixture);
         let mut t = PluginTool::new(id, Map::new());
         let original = cx(&d, &s, &p);
         t.pointer(&original, &at);
@@ -963,6 +1007,13 @@ mod tests {
         install(&module::tool(&m, &[("hoverEnd", end)]));
         t.hover_ended(&original);
         assert!(t.guides.is_empty() && t.state.1.is_null(), "the plug-in was replaced");
+
+        install(&fixture);
+        t.pointer(&original, &at);
+        assert_eq!(t.guides.len(), 1);
+        assert!(registry::remove(id));
+        t.hover_ended(&original);
+        assert!(t.guides.is_empty(), "the plug-in was removed");
     }
 
     /// A press that goes to another tool and a plug-in that was replaced leave no hover guide.
@@ -1097,7 +1148,7 @@ mod tests {
             let failed = t.pointer(&cx, &ev(PointerKind::Drag, 9.0, 9.0));
             assert_eq!(names(&failed), ["cancel", "status"]);
             assert!(status(&failed).starts_with("Ray: "), "{}", status(&failed));
-            assert_eq!(status(&failed).contains("Choose it again"), n == MAX_FAILURES);
+            assert_eq!(status(&failed).ends_with(STOPPED_SUFFIX), n == MAX_FAILURES);
             assert!(t.pointer(&cx, &ev(PointerKind::Up, 9.0, 9.0)).is_empty(), "the rest of the gesture does nothing");
         }
         let stopped = t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));

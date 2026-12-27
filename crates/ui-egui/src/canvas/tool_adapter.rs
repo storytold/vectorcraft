@@ -503,6 +503,7 @@ impl CanvasTool for SessionTool<'_> {
         // tool gets no press, drag or release.
         if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
             let at = pointer_event(PointerKind::Down, pointer, cx).pos;
+            app.session.tool_press_elsewhere();
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));
             return ToolAction::Done;
         }
