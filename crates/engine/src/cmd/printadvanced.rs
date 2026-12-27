@@ -32,6 +32,7 @@ use super::flatten::{
     has_transparent_tile_images, live_instance_warning, mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::menucmds::{MAX_PIXELS, unique_key};
+use super::rasterfx::{contour_counts, contour_warnings};
 use super::{EngineError, Result, bad};
 
 /// The flattener options of `set`'s preset (`None`: transparency prints live); an error naming
@@ -95,13 +96,18 @@ pub(crate) struct PreparedNotes {
     /// [`flatten_plate`], for one [`live_instance_warning`] about all of them.
     pub(crate) live_text: bool,
     pub(crate) live_strokes: bool,
+    /// The contour gradients that the flattener drew with their first stop, and at a lower resolution
+    /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
+    /// notes for those that print.
+    pub(crate) flattened_contours: (usize, usize),
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
 /// ([`vectorcraft_pdf::printed_document_noting`]). It also records decode failures that leave art
 /// missing from an image made by Print as Bitmap or the flattener, the type and strokes the preset's
-/// outline options leave, and what the flattener did to art that nests too deep in placed files.
+/// outline options leave, contour gradients that the flattener draws with their first stop or at a
+/// lower resolution, and what the flattener did to art that nests too deep in placed files.
 /// These notes use the final sheet areas when available. When the sheets cannot be laid out, losses
 /// anywhere in the art count.
 pub(crate) fn prepare_noting(
@@ -161,7 +167,8 @@ pub(crate) fn prepare_noting(
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image, art that stays live and art nested too
     // deep are then checked again on the new sheets.
-    let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
+    let mut pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
+    let contours = contour_counts();
     let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
     if let Some(flat) = &mut flat {
         vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
@@ -185,9 +192,11 @@ pub(crate) fn prepare_noting(
             // Recheck all the losses in one flattening using the new sheet areas.
             notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1;
         }
+        pages = after;
     } else {
         output.losses.extend(notes.lost_inks_warning(pages.as_deref()).map(str::to_owned));
     }
+    note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
     if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
@@ -197,6 +206,29 @@ pub(crate) fn prepare_noting(
     }
     output.losses.extend(notes.nested);
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// Count in `output` the contour gradients drawn with their first stop or at a lower resolution since
+/// [`contour_counts`] stood at `before`, when `doc` was flattened with `o`, and add the notes for those
+/// that show on `pages` to its losses, once each. `None` for `pages`: those anywhere.
+fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>, before: (usize, usize), output: &mut PreparedNotes) {
+    use super::fileio::{HiddenArtwork, flattened_contour_warnings_over};
+
+    let drew_contours = contour_warnings(before).next().is_some();
+    // No sheet means that no artwork is printed.
+    if drew_contours && pages.is_none_or(|pages| !pages.is_empty()) {
+        let areas = super::print::shown_areas(pages.unwrap_or_default(), false);
+        let flattener = (o.line_art_ppi.min(o.gradient_ppi), false);
+        let flatten = |art: &Document| flatten_document_noting_undecoded(art, o, None).ok().and_then(|(flat, _)| flat);
+        for warning in flattened_contour_warnings_over(doc, &areas, flattener, HiddenArtwork::Omitted, flatten) {
+            if !output.losses.iter().any(|loss| loss == warning) {
+                output.losses.push(warning.to_owned());
+            }
+        }
+    }
+    let drawn = contour_counts();
+    output.flattened_contours.0 += drawn.0 - before.0;
+    output.flattened_contours.1 += drawn.1 - before.1;
 }
 
 /// Whether flattening `doc` with `o` (`notes`) expanded pattern fills for the images in their tiles,
@@ -293,7 +325,9 @@ pub(crate) fn flatten_plate(
     // The overprints left on a plate put its ink down, and the art they show is composited here.
     let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
     o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+    let contours = contour_counts();
     let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages))?;
+    note_flattened_contours(plate, &o, Some(pages), contours, output);
     output.images_flattened |= images_flattened(plate, &o, &notes);
     output.live_text |= notes.live_text;
     output.live_strokes |= notes.live_strokes;

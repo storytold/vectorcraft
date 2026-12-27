@@ -1292,26 +1292,22 @@ fn painted_box(doc: &Document, id: NodeId) -> Option<craft_geom::Rect> {
     }
     let path = n.path_data()?;
     let painter = painter(doc, id)?;
-    let a = &painter.appearance;
+    let mut a = painter.appearance.clone();
+    if let Some(place) = MemberPlace::of(painter, id)
+        && a.painted_strokes().any(|s| s.start_arrow.is_some() || s.end_arrow.is_some())
+    {
+        for item in &mut a.items {
+            let crate::AppearanceItem::Stroke(s) = item else { continue };
+            let (start, end) = place.heads_on(s);
+            s.start_arrow = s.start_arrow.take().filter(|_| start);
+            s.end_arrow = s.end_arrow.take().filter(|_| end.is_some());
+            s.end_arrow_subpath = end;
+        }
+    }
     // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
     let dots = a.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
     let b = path.drawn_bounds(dots).or_else(|| n.geometric_bounds())?;
-    let place = MemberPlace::of(painter, id);
-    let mut shape = None;
-    Some(a.stroked_bounds_by(b, |s| {
-        let bp = shape.get_or_insert_with(|| n.stroke_path().unwrap_or_default());
-        match &place {
-            Some(place) if s.start_arrow.is_some() || s.end_arrow.is_some() => {
-                let (start, end) = place.heads_on(s);
-                let mut s = s.clone();
-                s.start_arrow = s.start_arrow.filter(|_| start);
-                s.end_arrow = s.end_arrow.filter(|_| end.is_some());
-                s.end_arrow_subpath = end;
-                s.bounds_on(bp, b)
-            }
-            _ => s.bounds_on(bp, b),
-        }
-    }))
+    Some(a.stroked_bounds(b, || n.stroke_path().unwrap_or_default()))
 }
 
 /// Where the subpaths of a compound path's member are among all of the compound path's, and how

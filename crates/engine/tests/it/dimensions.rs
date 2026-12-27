@@ -657,6 +657,34 @@ fn a_preview_bounds_dimension_of_a_compound_member_measures_only_its_own_arrowhe
     assert!(span(&s) > bare + 1.0, "{}", span(&s));
 }
 
+/// The same for a stroke painted with an outward contour gradient with sharp corners, which runs
+/// farther out from the points of an arrowhead: a member without a head measures as the line alone.
+#[test]
+fn a_preview_bounds_dimension_leaves_out_the_contour_around_the_other_members_arrowheads() {
+    let mut s = session();
+    let line = |s: &mut Session, y: f64| run(s, "shape.line", json!({"x1":100,"y1":y,"x2":200,"y2":y}))["id"].as_u64().unwrap();
+    let lines = [100.0, 200.0, 300.0].map(|y| line(&mut s, y));
+    let contour = json!({"stroke": true, "kind": "contour", "contour": {"direction": "outward", "distance": 10, "corners": "sharp"}});
+    run(&mut s, "select.set", json!({"ids": lines}));
+    run(&mut s, "object.compoundPath.make", json!({}));
+    run(&mut s, "stroke.set", json!({"weight": 4.0, "startArrow": "Triangle", "endArrow": "Triangle"}));
+    run(&mut s, "paint.editGradient", contour.clone());
+    let alone = line(&mut s, 400.0);
+    run(&mut s, "select.set", json!({"ids":[alone]}));
+    run(&mut s, "stroke.set", json!({"weight": 4.0, "startArrow": null, "endArrow": null}));
+    run(&mut s, "paint.editGradient", contour);
+    let across = |s: &mut Session, node: u64| {
+        let source = json!({"kind":"extent","node":node,"preview":true});
+        let id = run(s, "dimension.create", json!({"source":source,"orientation":"vertical","offset":-30}))["id"].as_u64().unwrap();
+        recipe(s, id).b.y - recipe(s, id).a.y
+    };
+    let bare = across(&mut s, alone);
+    assert!(bare > 23.0, "the stroke and the gradient on both sides: {bare}");
+    let [first, middle, last] = lines.map(|id| across(&mut s, id));
+    assert!((middle - bare).abs() < 1e-6, "{middle} against {bare}");
+    assert!(first > bare + 1.0 && last > bare + 1.0, "with a head: {first} and {last} against {bare}");
+}
+
 /// With Use Preview Bounds, a dimension of a compound path's member measures the end arrowhead on
 /// the member that holds the subpath the stroke names for it, not on the last member.
 #[test]

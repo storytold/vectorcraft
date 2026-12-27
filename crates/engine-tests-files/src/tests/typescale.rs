@@ -161,7 +161,7 @@ fn effective_range_query_reports_strokes_and_paints_as_drawn() {
         (style.stroke_width, style.stroke_dash) = (2.0, Some(dash.clone()));
         let mut inline_style = style.clone();
         let mut contour = gradient(GradientKind::Contour);
-        contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward });
+        contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward, ..Default::default() });
         inline_style.fill = Paint::Gradient(Box::new(contour));
         t.runs.push(TextRun::inline(InlineArt { baseline_shift: 1.5, ..InlineArt::new("Star") }, inline_style));
         let stored = text(&s, id).runs;
@@ -770,7 +770,8 @@ fn copied_type_keeps_the_drawn_size_of_paints_and_strokes_as_art() {
         style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let mut contour = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
-        contour.contour = Some(ContourGradient { distance: ContourGradient::MAX_DISTANCE, direction: ContourDirection::Inward });
+        contour.contour =
+            Some(ContourGradient { distance: ContourGradient::MAX_DISTANCE, direction: ContourDirection::Inward, ..Default::default() });
         style.stroke = Paint::Gradient(Box::new(contour));
         style.stroke_width = 2.0;
         s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy, "strokes": false})).unwrap();

@@ -107,7 +107,7 @@ fn pdf13_contour_ignores_transparency_outside_the_sampled_ramp() {
     let vectorcraft_doc::NodeKind::Path { path, .. } = &mut art.kind else { panic!("expected a path") };
     *path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
-    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0 });
+    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0, ..Default::default() });
     g.gradient.stops[1].opacity = 0.25;
     g.gradient.stops.insert(1, GradientStop::new(0.5, Color::BLACK));
     d.insert(d.default_layer(), 0, art).unwrap();
@@ -123,7 +123,7 @@ fn pdf_contour_with_only_clear_samples_exports_without_an_image() {
     let mut d = Document::new(100.0, 100.0);
     let mut art = contour_art(&mut d, 1, 0.0);
     let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
-    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0 });
+    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0, ..Default::default() });
     let mut clear = GradientStop::new(0.5, Color::WHITE);
     clear.opacity = 0.0;
     g.gradient.stops.insert(1, clear);
@@ -164,6 +164,25 @@ fn pdf13_invisible_contours_do_not_require_transparency() {
         assert!(!String::from_utf8_lossy(&result.bytes).contains("/Subtype/Image"));
         assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")));
     }
+}
+
+/// A contour of many parts, whose clip at the full resolution would have too many path elements, is
+/// written with coarser cells and not as its first color.
+#[test]
+fn pdf13_contour_of_many_parts_takes_a_coarser_image() {
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 1200.0;
+    let art = contour_art(&mut d, 600, 1.0);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let width = |compatibility: &str| {
+        let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
+        assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+        assert_eq!(result.warnings.iter().any(|w| w.contains("lower resolution")), compatibility == "1.3", "{:?}", result.warnings);
+        let pdf = String::from_utf8_lossy(&result.bytes).into_owned();
+        pdf.split("/Width ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+    };
+    let (clipped, masked) = (width("1.3").expect("an image"), width("1.4").expect("an image"));
+    assert!(clipped < masked, "{clipped} cells of {masked}");
 }
 
 #[test]

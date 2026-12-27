@@ -204,6 +204,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
         open.push(options);
     }
+    // Until the first frame of a document is drawn, the canvas holds the last one of another.
+    let active = app.session.active().map(|st| st.uid as usize);
+    let own_frame = app.canvas.key.as_ref().is_some_and(|key| Some(key.doc) == active);
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -220,7 +223,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
-        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
+        "contourGradientFallback": own_frame && app.canvas.contour_fallback,
+        "contourGradientReduced": own_frame && app.canvas.contour_reduced,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),

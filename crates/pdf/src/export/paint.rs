@@ -23,6 +23,12 @@ pub(super) enum CellOverprint {
 /// deep), so such a gradient is drawn as an image instead ([`Exporter::area_paint`]).
 pub(super) const MAX_SWEEP_STOPS: usize = 97;
 
+/// The alpha from which a cell of a contour gradient's image is painted in a PDF 1.3 file, which
+/// holds no soft mask.
+const PDF13_COVERAGE: u8 = 128;
+/// Most path elements of the clip around those cells.
+const PDF13_CLIP_ELEMENTS: usize = 65_000;
+
 #[cfg(test)]
 thread_local! {
     /// Components allocated for DeviceN point/stop coverage on this thread.
@@ -1192,6 +1198,36 @@ impl Exporter<'_> {
         }
     }
 
+    /// The image of the contour gradient `shown` along `path` at `scale` pixels per point. A PDF 1.3 file
+    /// clips the image to its covered cells. An image of many parts gets coarser cells until that outline
+    /// fits, as long as they show each part and no translucent stop that the finest image missed.
+    fn contour_raster(
+        &self,
+        shown: &vectorcraft_color::GradientPaint,
+        path: &craft_geom::BezPath,
+        even_odd: bool,
+        scale: f64,
+        fill: bool,
+    ) -> Result<Option<ContourRaster>, vectorcraft_effects::contour::ContourRasterError> {
+        let sampled = |max_side| ContourRaster::within(shown, path, even_odd, scale, fill, max_side, &Color::to_rgb);
+        let fits = |image: &ContourRaster| image.has_stop_transparency || image.coverage_path(PDF13_COVERAGE, PDF13_CLIP_ELEMENTS).is_some();
+        let Some(finest) = sampled(ContourRaster::MAX_SIDE)? else { return Ok(None) };
+        if self.pdf13 && !fits(&finest) {
+            let mut side = finest.coarser_side();
+            while let Some(max_side) = side
+                && let Ok(Some(image)) = sampled(max_side)
+                && !image.has_stop_transparency
+                && image.keeps_parts_of(&finest, PDF13_COVERAGE)
+            {
+                if fits(&image) {
+                    return Ok(Some(image));
+                }
+                side = image.coarser_side();
+            }
+        }
+        Ok(Some(finest))
+    }
+
     /// Draw a contour in its path's space, using the first stop when the image cannot be written.
     /// In an opacity mask, a failed image makes the mask art incomplete.
     #[inline(never)]
@@ -1220,8 +1256,7 @@ impl Exporter<'_> {
         let shown = self.ink_gradient(&shown);
         let mut rasters = Vec::new();
         for scale in (here < on_page).then_some(on_page).into_iter().chain([here]) {
-            let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
-            let Ok(raster) = raster else { continue };
+            let Ok(raster) = self.contour_raster(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill) else { continue };
             let Some(raster) = raster else { return };
             rasters.push(raster);
         }
@@ -1306,7 +1341,7 @@ impl Exporter<'_> {
             return None;
         }
         let clip = if self.pdf13 {
-            let mask = raster.coverage_path(128, 65_000)?;
+            let mask = raster.coverage_path(PDF13_COVERAGE, PDF13_CLIP_ELEMENTS)?;
             let clip = super::exporter::to_path(s, &mask)?;
             for pixel in raster.rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
@@ -1322,6 +1357,9 @@ impl Exporter<'_> {
             self.warn("contour gradients have hard raster edges in PDF 1.3");
         }
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(ContourRaster::REDUCED_WARNING);
+        }
         self.warn_spot_image(g);
         self.draw_contour(s, paint, style, |_, s| {
             if let Some(clip) = &clip {
