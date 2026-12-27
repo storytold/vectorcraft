@@ -41,6 +41,37 @@ fn a_remembered_hue_is_dropped_after_the_paint_changes_while_the_rows_are_hidden
     }
 }
 
+/// On an object with no fill, a click on the wheel's hue ring fills it with the color under the pointer, and the box's
+/// hue strip with the hue it is set to, each as one undo step (#15511).
+#[test]
+fn a_hue_picked_with_no_fill_is_that_color_and_not_black() {
+    let unfilled = |view: &str| {
+        let mut a = app("#808080");
+        a.run("paint.setFill", json!({"none": true})).unwrap();
+        a.run("ui.colorWheel", json!({"view": view, "channel": "hue"})).unwrap();
+        Panel::new(a)
+    };
+    let filled = |p: &Panel| super::current_paints(&p.app()).0.color().map(|c| c.to_hex());
+    let undo_len = |p: &Panel| p.app().session.doc().unwrap().history.undo.len();
+
+    let mut p = unfilled("wheel");
+    let undo = undo_len(&p);
+    let wheel = p.node("Color wheel").rect;
+    // Straight up from the center, a few points inside the ring's outer edge: a yellow green (90°).
+    let up = wheel.center() - vec2(0.0, wheel.width().min(wheel.height()) / 2.0 - 8.0);
+    p.fx.click_at(up).idle(2);
+    let [hue, saturation, brightness] =
+        super::color_wheel::display_hsb(&vectorcraft_color::cms::active(), &super::current_paints(&p.app()).0.color().expect("a solid fill"));
+    assert!((hue - 90.0).abs() < 2.0 && saturation > 0.99 && brightness > 0.99, "{hue}, {saturation}, {brightness}");
+    assert_eq!(undo_len(&p), undo + 1, "one undo step");
+
+    let mut p = unfilled("box");
+    let undo = undo_len(&p);
+    p.set("Hue", 120.0);
+    assert_eq!(filled(&p).as_deref(), Some("#00ff00"));
+    assert_eq!(undo_len(&p), undo + 1, "one undo step");
+}
+
 /// `sliders: "oklch"` follows the active document's RGB space: it is an error in a document assigned
 /// Display P3 while the working RGB space is sRGB, and is taken in a document without a profile.
 #[test]
