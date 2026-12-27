@@ -26,10 +26,12 @@ use vectorcraft_doc::repeater::{
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
-use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name_in};
+use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, reshaped_clip_outline};
+use vectorcraft_render::effects::{
+    appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
+};
 
 use super::textwrap::WrapRefreshBudget;
 
@@ -46,8 +48,9 @@ const NUMBERS: [&str; 12] =
     ["extentW", "extentH", "spaceX", "spaceY", "shiftX", "shiftY", "content", "angle", "copyRotation", "scaleMin", "scaleMax", "toneRotation"];
 
 /// The true-or-false options.
-const SWITCHES: [&str; 9] = [
+const SWITCHES: [&str; 10] = [
     "fixedTileCount",
+    "resizeChangesCount",
     "verticalFirst",
     "flipRowsHorizontal",
     "flipRowsVertical",
@@ -65,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
+            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
             has_selection,
             make
         ),
@@ -74,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, hexGrid?, hexGap?: pt (needs a hex grid that is on or turned on here; without hexGrid, a different space or shift, or fixedTileCount, turns the hex grid off), content?, angle?: deg clockwise, copyRotation?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, hexGrid?, hexGap?: pt (needs a hex grid that is on or turned on here; without hexGrid, a different space or shift, or fixedTileCount, turns the hex grid off), content?, angle?: deg clockwise, copyRotation?: deg clockwise, fixedTileCount?, resizeChangesCount?, resizeChangesCountDefault?: bool (the resizeChangesCount that a Repeater saved before that option existed gets with its first change here; default: prefs repeaterResizeChangesCount; a saved step without it leaves the Repeater without one), verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -83,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Info",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, hexGrid, hexGap (only with a hex grid), content, angle, copyRotation, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
+            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, hexGrid, hexGap (only with a hex grid), content, angle, copyRotation, fixedTileCount, resizeChangesCount (prefs repeaterResizeChangesCount for a Repeater without its own), verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
             has_doc,
             info
         ),
@@ -204,7 +207,7 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
         .iter()
         .filter(|node| node.visible && !node.is_clipping_path())
         .filter_map(|node| {
-            let (name, bounds) = (template_name(node)?, node.geometric_bounds_with(&symbols)?);
+            let (name, bounds) = (template_name_in(node, Some(doc))?, node.geometric_bounds_with(&symbols)?);
             (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| TemplateArea { name: name.to_owned(), bounds })
         })
         .collect();
@@ -262,11 +265,19 @@ struct BackdropSampler<'a> {
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
     /// The inputs that changed, and the document before the refresh that follows them.
     inputs: Option<(RenderInputs, &'a Document)>,
+    /// The document before the edit.
+    before: Option<&'a Document>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, inputs: None }
+        Self { source, isolated: None, brushes: None, inputs: None, before: None }
+    }
+
+    /// Whether Repeater `id` had `boundary` before the edit, wherever in the document it was.
+    fn had_boundary(&self, id: NodeId, boundary: &Arc<Node>) -> bool {
+        let was = self.before.and_then(|before| before.stored_node(id)).map(|(node, _)| &node.kind);
+        matches!(was, Some(NodeKind::Repeat(was)) if was.boundary() == Some(boundary))
     }
 
     fn inputs_affect(&mut self, boundary: &Node) -> bool {
@@ -275,11 +286,13 @@ impl<'a> BackdropSampler<'a> {
         inputs_affect_backdrop(inputs, before, self.source, brushes, boundary)
     }
 
-    fn sample(&mut self, boundary: &Node) -> Option<BackdropSample> {
-        let region = boundary.geometric_bounds()?;
+    /// The colors `boundary` shows, or `None` when it has no area. An error when there isn't enough
+    /// memory for the inks of a CMYK image in it.
+    fn sample(&mut self, boundary: &Node) -> Result<Option<BackdropSample>> {
+        let Some(region) = boundary.geometric_bounds() else { return Ok(None) };
         let side = region.width().max(region.height());
         if !(side.is_finite() && region.area().is_finite() && region.area() > 0.0) {
-            return None;
+            return Ok(None);
         }
         let scale = (BACKDROP_SIDE as f64 / side).min(16.0);
         let w = (region.width() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
@@ -289,7 +302,8 @@ impl<'a> BackdropSampler<'a> {
             Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
         let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
-        layer.children_mut()?.push(Arc::new(boundary.clone()));
+        let Some(children) = layer.children_mut() else { return Ok(None) };
+        children.push(Arc::new(boundary.clone()));
         let layers = vec![Arc::new(layer)];
         // The opacity mask of the boundary holds art of its own, whose appearances can read symbol art
         // that nothing else reads.
@@ -302,11 +316,13 @@ impl<'a> BackdropSampler<'a> {
             art.layers = layers;
             art
         };
+        let failed = vectorcraft_render::decode_failures();
         let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(self.source), || {
             vectorcraft_render::Renderer::new().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
         });
+        super::rasterfx::refuse_without_inks(failed)?;
         let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-        BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
+        Ok(BackdropSample::new(w as usize, h as usize, view.inverse(), pixels))
     }
 }
 
@@ -322,7 +338,8 @@ fn without_read_templates(source: &Document, layers: Vec<Arc<Node>>) -> Document
     filtered.unwrap_or(art)
 }
 
-fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
+/// [`BackdropSampler::sample`] of `boundary` in `doc`.
+pub(crate) fn sample_backdrop(doc: &Document, boundary: &Node) -> Result<Option<BackdropSample>> {
     BackdropSampler::new(doc).sample(boundary)
 }
 
@@ -504,7 +521,9 @@ fn same_backdrop_pattern(old: &PatternDef, current: &PatternDef) -> bool {
 
 fn boundary_distortion(boundary: &Node) -> Option<Box<BoundaryDistortion>> {
     let outline = reshaped_clip_outline(boundary)?.map(|(path, rule)| (PathData::from_bezpath(&path), rule));
-    let effects = boundary.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
+    let mut pinned = boundary.clone();
+    pin_transforms(&mut pinned);
+    let effects = pinned.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
     Some(Box::new(BoundaryDistortion { outline, effects }))
 }
 
@@ -574,6 +593,7 @@ fn refresh_layer_backdrops(
 ) -> Result<bool> {
     let mut sampler = BackdropSampler::new(doc);
     sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
+    sampler.before = Some(before);
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
@@ -602,6 +622,23 @@ fn definition_roots(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
 
 fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
     doc.patterns.iter().chain(doc.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()))
+}
+
+/// Whether any object in the art that [`refresh_stored_inline_wrap`] resolves has text wrap options.
+pub(crate) fn stored_art_has_wrap(doc: &Document) -> bool {
+    let mut found = false;
+    let mut look = |n: &Node| found |= n.extras().wrap.is_some();
+    for root in definition_roots(doc).chain(stored_patterns(doc).flat_map(|tile| tile.art.iter())) {
+        walk_with_masks(root, &mut look);
+    }
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                walk_with_masks(&mask.art, &mut look);
+            }
+        });
+    }
+    found
 }
 
 /// Inline measurement updates placed text children without resolving the text that wraps
@@ -684,7 +721,14 @@ fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRef
     Ok(updated.map(Arc::new))
 }
 
-fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+/// Resolve Text Wrap in stored art `art`, `before` with some of its objects changed. The art stays as
+/// it is when none of those is a wrap object or area type.
+pub(crate) fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    if same_stored_wrap_inputs(before, &art) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+}
+
+/// Does stored art `art` have the very wrap objects and area type that `before` has?
+pub(crate) fn same_stored_wrap_inputs(before: &Arc<Node>, art: &Arc<Node>) -> bool {
     fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
         if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
             root.children().map_or(&[][..], Vec::as_slice)
@@ -692,7 +736,7 @@ fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut Wr
             std::slice::from_ref(root)
         }
     }
-    if vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(&art)) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+    vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(art))
 }
 
 fn refresh_stored_backdrops(
@@ -706,6 +750,7 @@ fn refresh_stored_backdrops(
     // All samples in this pass read the same document. Apply the staged results together.
     let mut sampler = BackdropSampler::new(doc);
     sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
+    sampler.before = Some(before);
     let mut roots = Vec::new();
     let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
     for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
@@ -743,7 +788,7 @@ fn refresh_stored_backdrops(
 }
 
 /// A stored brush's artwork and the fields in its original library entry that carry it.
-fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
+pub(crate) fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
     use vectorcraft_brush::BrushKind;
     match &brush.kind {
         BrushKind::Scatter(scatter) => vec![("art", &scatter.art)],
@@ -869,7 +914,10 @@ fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &m
     })
 }
 
-/// Rebuild only branches that need a new sample, including artwork stored in opacity masks.
+/// Rebuild only branches that need a new sample, including artwork stored in opacity masks. An edit
+/// of a boundary is refused when there isn't enough memory for the inks of a CMYK image to sample, so
+/// that the copies don't keep the colors of the earlier boundary. A Repeater whose boundary the edit
+/// left as it was keeps its sample then, also when the edit put it elsewhere, as grouping it does.
 fn refreshed_backdrop(
     sampler: &mut BackdropSampler<'_>,
     root: &Arc<Node>,
@@ -905,7 +953,16 @@ fn refreshed_backdrop(
                 || grid.backdrop.sample.is_none()
                 || sampler.inputs_affect(boundary))
         {
-            let sample = sampler.sample(boundary).map(Arc::new);
+            let edited =
+                changes.inputs.is_none() && (boundary_changed || (grid.backdrop.sample.is_none() && old.is_none_or(|node| !Arc::ptr_eq(node, root))));
+            let sample = match sampler.sample(boundary) {
+                Ok(sample) => sample.map(Arc::new),
+                Err(e) if edited && !(old.is_none() && grid.backdrop.sample.is_some() && sampler.had_boundary(root.id, boundary)) => return Err(e),
+                Err(e) => {
+                    log::warn!("a Repeater keeps the colors it sampled before: {e}");
+                    grid.backdrop.sample.clone()
+                }
+            };
             if sample != grid.backdrop.sample {
                 let mut new = (**root).clone();
                 if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut new.kind {
@@ -1076,6 +1133,9 @@ fn apply(p: &Value, g: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd
     n.copy_rotation = num("copyRotation", n.copy_rotation)?;
     let flag = |key: &str, v: bool| switch_or(p, key, v, cmd);
     n.fixed_tile_count = flag("fixedTileCount", n.fixed_tile_count)?;
+    if given(p, "resizeChangesCount").is_some() {
+        n.resize_changes_count = Some(flag("resizeChangesCount", false)?);
+    }
     n.vertical_first = flag("verticalFirst", n.vertical_first)?;
     n.flips.rows_horizontal = flag("flipRowsHorizontal", n.flips.rows_horizontal)?;
     n.flips.rows_vertical = flag("flipRowsVertical", n.flips.rows_vertical)?;
@@ -1119,6 +1179,18 @@ fn apply(p: &Value, g: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd
     }
     *g = n;
     Ok(())
+}
+
+/// The param that gives a Repeater without a Resize Changes Copy Count option the one it gets with its first change.
+const FIRST_CHOICE: &str = "resizeChangesCountDefault";
+
+/// The Resize Changes Copy Count option that a Repeater without one gets with its first change: `p`'s
+/// [`FIRST_CHOICE`], else the `repeaterResizeChangesCount` preference. None without the param in a command that
+/// cannot note the preference ([`Session::notes_preferences`]).
+fn first_choice(s: &Session, p: &Value, cmd: &str) -> Result<Option<bool>> {
+    let preferred = s.prefs.repeater_resize_changes_count;
+    let on = switch_or(p, FIRST_CHOICE, preferred, cmd)?;
+    Ok((given(p, FIRST_CHOICE).is_some() || s.notes_preferences()).then_some(on))
 }
 
 /// What Make Repeater (`object.repeater.make`) makes from `p` before it edits the document: the outermost objects it
@@ -1201,7 +1273,7 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     apply(p, &mut grid, &proposed, doc, C)?;
     grid.boundary_distortion = boundary_distortion(boundary_node);
     if grid.needs_backdrop() {
-        grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
+        grid.backdrop.sample = sample_backdrop(doc, boundary_node)?.map(Arc::new);
     }
     proposed.kind = RepeatKind::Repeater(Box::new(grid.clone()));
     validate_template_sources(&proposed, doc, C)?;
@@ -1262,7 +1334,7 @@ pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// Wraps `roots` in the new Repeater `id` laid out by `grid`, its shapes first and `boundary` last, as Make Repeater
-/// does ([`Document::wrap`]).
+/// does ([`Document::wrap`]). It has the text wrap options its shapes share ([`Node::gather_text_wrap`]).
 fn wrap_repeater(
     d: &mut Document,
     id: NodeId,
@@ -1270,17 +1342,25 @@ fn wrap_repeater(
     boundary: NodeId,
     grid: RepeaterGrid,
 ) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
-    d.wrap(roots, |nodes| {
+    super::textwrap::wrap_objects(d, roots, |nodes| {
         let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
         source.extend(last);
-        Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+        let mut repeater = Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }));
+        repeater.gather_text_wrap();
+        repeater
     })
 }
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
-    let (roots, boundary, grid, supplied) = make_plan(s, p)?;
+    let (roots, boundary, mut grid, supplied) = make_plan(s, p)?;
     if let Some(settings) = supplied {
         s.note_journal("data", stores::geometry_packet(&settings));
+    }
+    // Neither the call nor the starting settings say how the Repeater resizes: it starts as the preference says.
+    if grid.resize_changes_count.is_none() && s.notes_preferences() {
+        let on = s.prefs.repeater_resize_changes_count;
+        s.note_journal("resizeChangesCount", json!(on));
+        grid.resize_changes_count = Some(on);
     }
     let id = s.edit("Make Repeater", |d, sel| {
         let id = d.alloc_id();
@@ -1364,6 +1444,8 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     if !all_editable {
         return Err(bad(C, "each Repeater must be editable"));
     }
+    let first = first_choice(s, p, C)?;
+    let mut noted = None;
     let mut staged = (**doc).clone();
     let mut changes = vec![];
     for r in &reps {
@@ -1371,8 +1453,11 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind) else { continue };
         let mut g = old.clone();
         apply(p, &mut g, spec, doc, C)?;
-        if g.needs_backdrop() && g.backdrop.sample.is_none() {
-            g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
+        if g.needs_backdrop()
+            && g.backdrop.sample.is_none()
+            && let Some(boundary) = spec.boundary()
+        {
+            g.backdrop.sample = sample_backdrop(doc, boundary)?.map(Arc::new);
         }
         if g.boundary_distortion.is_none() {
             g.boundary_distortion = spec.boundary().and_then(|n| boundary_distortion(n));
@@ -1381,6 +1466,10 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
         validate_template_sources(&proposed, doc, C)?;
         if g != old {
+            if g.resize_changes_count.is_none() {
+                g.resize_changes_count = first;
+                noted = first;
+            }
             if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {
                 spec.kind = RepeatKind::Repeater(Box::new(g.clone()));
             }
@@ -1396,6 +1485,9 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let changed = changes.len();
     let edited: Vec<NodeId> = changes.iter().map(|(r, _)| *r).collect();
+    if let Some(on) = noted {
+        s.note_journal(FIRST_CHOICE, json!(on));
+    }
     s.edit("Repeater Options", |d, _| {
         for (r, g) in changes {
             if let Some(NodeKind::Repeat(spec)) = d.node_mut(r).map(|n| &mut n.kind) {
@@ -1408,8 +1500,8 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "changed": changed }))
 }
 
-/// The options of `g` as `object.repeater.options` takes them.
-pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
+/// The options of `g` as `object.repeater.options` takes them, with `unset` for a `resizeChangesCount` it has not got.
+fn grid_json(g: &RepeaterGrid, unset: bool) -> Value {
     let mut options = json!({
         "geometry": g.geometry,
         "pathOptions": g.path_options,
@@ -1430,6 +1522,7 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
         "angle": g.angle,
         "copyRotation": g.copy_rotation,
         "fixedTileCount": g.fixed_tile_count,
+        "resizeChangesCount": g.resize_changes_count.unwrap_or(unset),
         "verticalFirst": g.vertical_first,
         "flipRowsHorizontal": g.flips.rows_horizontal,
         "flipRowsVertical": g.flips.rows_vertical,
@@ -1460,7 +1553,7 @@ fn info(s: &mut Session, params: &Value) -> Result<Value> {
         let Some(n) = st.doc.node(r) else { continue };
         let NodeKind::Repeat(spec) = &n.kind else { continue };
         let RepeatKind::Repeater(g) = &spec.kind else { continue };
-        let mut v = grid_json(g);
+        let mut v = grid_json(g, s.prefs.repeater_resize_changes_count);
         v["id"] = json!(r.0);
         v["boundary"] = json!(spec.boundary().map(|b| b.id.0));
         v["shapes"] = json!(spec.repeated().len());

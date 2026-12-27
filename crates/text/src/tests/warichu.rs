@@ -763,6 +763,43 @@ fn warichu_settings_without_the_mark_keep_a_ligature() {
     assert_eq!(glyphs(&fi(breaks)), glyphs(&plain));
 }
 
+/// A Mojikumi set takes no space off a middle dot in a warichu block: the text after the block starts
+/// where it does with None, in horizontal and vertical type, and a block that ends a line needs its
+/// whole width there.
+#[test]
+fn mojikumi_leaves_a_warichu_blocks_middle_dots_alone() {
+    use crate::test_fonts::{FULL_WIDTH_FAMILY, full_width_font};
+    use vectorcraft_doc::{Burasagari, Kinsoku, Mojikumi};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(full_width_font().expect("the test font builds"));
+    let japanese = |warichu: bool| CharStyle { font_family: FULL_WIDTH_FAMILY.into(), warichu, ..style(20.0) };
+    let runs = |block: &str| vec![TextRun::new("一", japanese(false)), TextRun::new(block, japanese(true)), TextRun::new("二", japanese(false))];
+    for vertical in [false, true] {
+        let origins = |m: Mojikumi| {
+            let mut t = point("", japanese(false));
+            t.vertical = vertical;
+            t.para.mojikumi = m;
+            t.runs = runs("・・");
+            layout(&db, &t).glyphs.iter().map(|g| g.origin).collect::<Vec<_>>()
+        };
+        let none = origins(Mojikumi::None);
+        assert_eq!(none.len(), 4);
+        for m in [Mojikumi::YakumonoHankaku, Mojikumi::TsumeGumi] {
+            for (a, b) in origins(m).iter().zip(&none) {
+                assert!((*a - *b).hypot() < 1e-6, "vertical {vertical} {m:?}: {a:?} {b:?}");
+            }
+        }
+    }
+    // 一 is 20 pt wide and the block of one dot 10 pt: a line of 28 pt has no room for both.
+    let mut t = area("", japanese(false), Rect::new(0.0, 0.0, 28.0, 200.0), Justify::Left);
+    t.para.mojikumi = Mojikumi::GyomatsuYakumonoHankaku;
+    t.para.kinsoku = Kinsoku::None;
+    t.para.burasagari = Burasagari::None;
+    t.runs = runs("・");
+    let lines: Vec<usize> = layout(&db, &t).glyphs.iter().map(|g| g.line).collect();
+    assert_eq!(lines, [0, 1, 2]);
+}
+
 /// Insert Kashidas leaves a warichu block alone: a justified line lengthens its other Arabic words
 /// with kashidas, and the block keeps the length its lines set.
 #[test]

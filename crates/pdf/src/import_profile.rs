@@ -184,7 +184,7 @@ struct Nested {
     setting: Option<u64>,
     /// Whether an uncoloured cell takes the stroke's colour.
     stroke: bool,
-    /// Whether stencils in it paint no colour ([`Probe::white_images`]).
+    /// Whether stencils in it paint no colour of their own ([`Probe::white_images`]).
     white_images: bool,
 }
 
@@ -197,7 +197,7 @@ struct Probe {
     /// How many times each art was read for the setting that colours it.
     settings: HashMap<u128, u32>,
     nested: u32,
-    /// Inside an alpha soft mask, where an import reads stencils as white.
+    /// Inside an alpha soft mask, where an import reads stencils as white, and the area of a pattern that paints one.
     white_images: bool,
     found: bool,
 }
@@ -227,7 +227,10 @@ impl Probe {
         if let Some(m) = mask {
             let outer = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
             let key = Nested { art: m.cache_key(), paint: (0, false), setting: None, stroke: false, white_images: self.white_images };
-            self.nested(key, |p| m.interpret(p));
+            self.nested(key, |p| {
+                p.found |= crate::import_mask::gray_backdrop(&m).is_some() && paints_icc_cmyk(&m.background_color());
+                m.interpret(p);
+            });
             self.white_images = outer;
         }
     }
@@ -241,15 +244,18 @@ impl Probe {
             Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => self.found = is_icc_cmyk(&sp.shading.color_space),
                 Pattern::Tiling(t) => {
-                    // A cell keeps its colours in an alpha mask too, as in an import.
-                    let outer = std::mem::take(&mut self.white_images);
                     let setting = setting(paint);
-                    let key = Nested { art: t.cache_key(), paint: (0, false), setting, stroke: stroke && setting.is_some(), white_images: false };
+                    let key = Nested {
+                        art: t.cache_key(),
+                        paint: (0, false),
+                        setting,
+                        stroke: stroke && setting.is_some(),
+                        white_images: self.white_images,
+                    };
                     // A cell whose content can't be decoded is empty.
                     self.nested(key, |p| {
                         let _ = t.interpret(p, Affine::IDENTITY, stroke);
                     });
-                    self.white_images = outer;
                 }
             },
         }
@@ -304,10 +310,16 @@ impl<'a> Device<'a> for Probe {
         }
     }
     fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
-        if let Image::Stencil(s) = image
-            && !self.white_images
-        {
-            s.with_stencil(|_, paint| self.found |= matches!(paint, Paint::Color(c) if paints_icc_cmyk(c)), Some((1, 1)));
+        if let Image::Stencil(s) = image {
+            // Read as white, one painted in a colour takes nothing from it.
+            s.with_stencil(
+                |_, paint| {
+                    if !self.white_images || matches!(paint, Paint::Pattern(_)) {
+                        self.paint(paint, false);
+                    }
+                },
+                Some((1, 1)),
+            );
         }
     }
     fn pop_clip_path(&mut self) {}

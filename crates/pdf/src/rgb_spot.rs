@@ -54,6 +54,15 @@ fn mix_function(inks: &[[u8; 3]]) -> String {
     format!("<</FunctionType 4/Domain[{domain}]/Range[0 1 0 1 0 1]/Length {}>>stream\n{code}\nendstream", code.len())
 }
 
+/// The objects of `pdf` that are Separation or DeviceN spaces; `None` for one that can't be read.
+pub(crate) fn ink_spaces<'a>(pdf: &'a [u8], xref: &Xref) -> impl Iterator<Item = Option<Indirect<'a>>> + use<'a> {
+    let is_space = move |at: usize| {
+        let head = pdf.get(at..pdf.len().min(at + HEAD)).unwrap_or_default();
+        find(head, b"[/Separation", 0).is_some() || find(head, b"[/DeviceN", 0).is_some()
+    };
+    xref.objects(pdf).into_iter().filter(move |&(_, at)| is_space(at)).map(move |(_, at)| indirect(pdf, at))
+}
+
 /// A Separation or DeviceN space of spot inks with RGB alternates.
 enum Space {
     /// A Separation space whose alternate is RGB already: that alternate's reference, or `None`
@@ -139,12 +148,8 @@ pub(crate) fn rgb_alternates(pdf: Vec<u8>, spots: &[RgbSpot], tagged: bool, vers
     let xref = Xref::read(&pdf).ok_or_else(|| failed("no cross-reference table"))?;
     let mut srgb = None;
     let mut found = vec![];
-    for (_, at) in xref.objects(&pdf) {
-        let head = pdf.get(at..pdf.len().min(at + HEAD)).unwrap_or_default();
-        if find(head, b"[/Separation", 0).is_none() && find(head, b"[/DeviceN", 0).is_none() {
-            continue;
-        }
-        let o = indirect(&pdf, at).ok_or_else(|| failed("a color space can't be read"))?;
+    for o in ink_spaces(&pdf, &xref) {
+        let o = o.ok_or_else(|| failed("a color space can't be read"))?;
         match space(&o, spots) {
             Some(Space::Rgb(alternate)) => srgb = srgb.or(alternate),
             Some(other) => found.push((o.value_span, other)),

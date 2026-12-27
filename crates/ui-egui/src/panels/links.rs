@@ -399,12 +399,13 @@ fn is_modified(r: &Value) -> bool {
     status_is(r, "modified") || (r["preview"] == true && !status_is(r, "missing"))
 }
 
+/// The status bar shows the line `done` makes of the reply `r` with the reply's `warnings`, or the
+/// error.
 fn report(app: &mut VectorcraftApp, r: Result<Value, String>, done: impl FnOnce(&Value) -> String) {
-    let msg = match r {
-        Ok(v) => done(&v),
-        Err(e) => e,
-    };
-    app.status(msg);
+    match r {
+        Ok(v) => crate::io::show_with_notes(app, with_warnings(done(&v), &v), crate::io::notes_of(&v)),
+        Err(e) => app.status(e),
+    }
 }
 
 /// The status bar's line for `n` relinked images.
@@ -418,9 +419,26 @@ pub(crate) fn updated_status(n: usize) -> String {
 }
 
 pub(crate) fn update_reply_status(reply: &Value) -> String {
-    let count = updated_status(reply["updated"].as_array().map_or(0, Vec::len));
-    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
-    if warnings.is_empty() { count } else { format!("{count}. {warnings}") }
+    with_warnings(updated_status(reply["updated"].as_array().map_or(0, Vec::len)), reply)
+}
+
+/// The status bar's line `status` with the `warnings` of a command's reply after it.
+pub(crate) fn with_warnings(status: String, reply: &Value) -> String {
+    // Some warnings end with a period of their own, and so do some errors `status` ends with.
+    let bare = |s: &str| s.strip_suffix('.').unwrap_or(s).to_string();
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let warnings = warnings.map(bare).collect::<Vec<_>>().join(". ");
+    if warnings.is_empty() { status } else { format!("{}. {warnings}", bare(&status)) }
+}
+
+/// `links.embed` with `p` from a menu, a shortcut or a toolbar: Embed Image without the counts. The
+/// command shows what it warns of in the status bar.
+pub(crate) fn embed_from_menu(app: &mut VectorcraftApp, p: Value) {
+    crate::placing::embed(app, p, |app, p| {
+        if let Err(e) = app.run("links.embed", p) {
+            app.status(e);
+        }
+    });
 }
 
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
@@ -567,18 +585,26 @@ fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Resul
         // other art back.
         let document = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.reverts, st.history_restores));
         let asked_in = document(app);
+        let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
         // The command gets the name as typed and adds the extension of the stored format itself.
         let r = crate::io::save::replaces_unasked(app, &path.clone(), &written, move |app, confirmed| {
-            if document(app) != asked_in {
-                return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
-            }
-            // An image replaced by one of another format meanwhile would write another file.
-            if vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path).is_some_and(|now| now != confirmed) {
-                return Err("The image changed: choose Unembed again".into());
-            }
-            let r = app.run("links.unembed", json!({ "id": id, "path": path }));
-            report(app, r, |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
-            Ok(Value::Null)
+            let write = move |app: &mut VectorcraftApp, confirmed: &str| {
+                if let Some((uid, reverts, _)) = asked_in {
+                    file_asks::return_to(app, (uid, reverts)).map_err(|why| tl!(&why).to_owned())?;
+                }
+                if document(app) != asked_in {
+                    return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
+                }
+                // An image replaced by one of another format meanwhile would write another file.
+                if vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path).is_some_and(|now| now != confirmed) {
+                    return Err("The image changed: choose Unembed again".into());
+                }
+                app.run("links.unembed", json!({ "id": id, "path": path }))
+            };
+            crate::io::save::write_asking_for_source(app, confirmed, source, write, |app, _, v| {
+                report(app, Ok(v), |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
+                Ok(Value::Null)
+            })
         });
         say_failure(app, r);
     })
@@ -972,7 +998,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Update => {
             let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, update_reply_status);
+            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
@@ -1021,6 +1047,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let row_ids = &cache.row_ids;
     let thumbs = super::layers::link_thumbnails(ui.ctx());
     let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let nodes = crate::ink_retry::InkRetry::new(ui.ctx(), super::layers::LINK_THUMBS, &nodes);
     let (thumbs, nodes) = (&thumbs, &nodes);
     let ppp = ui.ctx().pixels_per_point();
 
@@ -1168,9 +1195,15 @@ fn show_row_menu(ui: &mut Ui, opener: &egui::Response, app: &VectorcraftApp, f: 
 }
 
 /// Break Link (`links.embed`) of `ids`: images keep their files' pixels, placed documents become
-/// editable copies of their art.
+/// editable copies of their art. Images Color Settings' policies change are converted first, off the
+/// UI thread ([`crate::placing::embed`]).
 pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
-    let r = app.run("links.embed", json!({ "ids": ids }));
+    crate::placing::embed(app, json!({ "ids": ids }), break_link_of);
+}
+
+/// Run `links.embed` with `p` and report it as Break Link.
+fn break_link_of(app: &mut VectorcraftApp, p: Value) {
+    let r = app.run("links.embed", p);
     let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
@@ -1203,12 +1236,24 @@ pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
 }
 
 /// Embed images and placed documents `ids` (`links.embed`). The status names them images while
-/// none is a placed document, and linked files otherwise.
+/// none is a placed document, and linked files otherwise. Images Color Settings' policies change are
+/// converted first, off the UI thread ([`crate::placing::embed`]).
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    start_embed(app, ids);
+}
+
+/// [`embed_images`] → `{background: true, status}` while the images are converted off the UI thread,
+/// and null when they were embedded at once.
+fn start_embed(app: &mut VectorcraftApp, ids: Vec<u64>) -> Value {
+    crate::placing::embed(app, json!({ "ids": ids }), move |app, p| embed_images_of(app, &ids, p))
+}
+
+/// Run `links.embed` with `p`, which embeds `ids`, and report it as Embed Image.
+fn embed_images_of(app: &mut VectorcraftApp, ids: &[u64], p: Value) {
     let documents = app.session.active().is_some_and(|st| {
         ids.iter().any(|id| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
     });
-    let r = app.run("links.embed", json!({ "ids": ids }));
+    let r = app.run("links.embed", p);
     let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
@@ -1461,7 +1506,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
         "ui.links.relinkToFolder" => acted(app, Act::RelinkToFolder, None),
         "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
         "ui.links.update" => acted(app, Act::Update, None),
-        "ui.links.embed" => acted(app, Act::Embed, None),
+        "ui.links.embed" => {
+            let cache = Arc::clone(&app.ui.links.cache);
+            let ids = Facts::of(&cache.list, &selected_links(app)).embeddable();
+            return Some(Ok(start_embed(app, ids)));
+        }
         "ui.links.unembed" => return Some(unembed_requested(app, p)),
         "ui.links.show" => choose(p, "show", SHOW.iter().map(|(k, _)| *k)).map(|k| app.ui.links.options.show = k),
         // Choosing the chosen sort again clears it.

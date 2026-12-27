@@ -18,6 +18,11 @@ impl Region {
         Some(Self { rings, rule, bounds })
     }
 
+    /// The part of `r` that the region's box holds; `None` when they do not meet.
+    pub fn cut_box(&self, r: Rect) -> Option<Rect> {
+        overlaps(r, self.bounds).then(|| r.intersect(self.bounds))
+    }
+
     /// The edges this region has, which [`Region::cut`] tests each segment against.
     fn edges(&self) -> u64 {
         self.rings.iter().map(|r| r.len() as u64).sum()

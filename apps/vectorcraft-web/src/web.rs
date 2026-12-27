@@ -510,11 +510,15 @@ impl eframe::App for WebShell {
                 app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
+                let mut reads = Vec::new();
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     // The size the browser reports is checked before any byte is read; the files of a drop and the
                     // reads still running share one cap.
                     let size = f.web_file().map_or(f64::NAN, |file| file.size());
+                    if app.refuse_large_font(&name, size) {
+                        continue;
+                    }
                     let reserved = match self.host.reads.reserve(size) {
                         Ok(reserved) => reserved,
                         Err(why) => {
@@ -523,21 +527,26 @@ impl eframe::App for WebShell {
                         }
                     };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
+                    reads.push((f, name, reserved, target));
+                }
+                if !reads.is_empty() {
                     let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
                     wasm_bindgen_futures::spawn_local(async move {
-                        let read = f.bytes_async().await;
-                        drop(reserved);
-                        match read {
-                            Ok(bytes) => {
-                                match target {
-                                    DropTarget::Place(d) => {
-                                        place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
+                        for (f, name, reserved, target) in reads {
+                            let read = f.bytes_async().await;
+                            drop(reserved);
+                            match read {
+                                Ok(bytes) => {
+                                    match target {
+                                        DropTarget::Place(d) => {
+                                            place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
+                                        }
+                                        DropTarget::Open => inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
                                     }
-                                    DropTarget::Open => inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
+                                    repaint.request_repaint();
                                 }
-                                repaint.request_repaint();
+                                Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
                             }
-                            Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
                         }
                     });
                 }

@@ -10,6 +10,7 @@ use craft_pathops::addons::pathtools::{ExtendMode, extend_length_to, extend_open
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The tool's id.
@@ -175,10 +176,7 @@ impl Tool for ExtendPathTool {
             let total = drag.original_length + drag.length;
             return vec![
                 Overlay::Anchor { p: end.p, color: BLUE, filled: false, size },
-                Overlay::Measure {
-                    p: end.p + kurbo::Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                    text: format!("Length: {}\nΔ: {}", cx.len(total), cx.len(drag.length)),
-                },
+                Overlay::Measure { p: past_mark(cx, end.p), text: format!("Length: {}\nΔ: {}", cx.len(total), cx.len(drag.length)) },
             ];
         }
         let Some(end) = &self.hover else { return vec![] };

@@ -78,6 +78,52 @@ fn contour_art(d: &mut Document, count: u32, opacity: f32) -> Node {
 }
 
 #[test]
+fn pdf13_contour_retries_with_the_whole_image_when_the_page_clip_is_too_complex() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::NodeKind;
+
+    let mut d = Document::new(126.0, 1000.0);
+    d.raster_effects_ppi = 72.0;
+    // A clip takes five elements for each column on a row, and at most 65,000. The page image has
+    // 128 x 1002 samples and needs 14 * 1002 * 5 = 70,140. The 60 edges leave 133,333 samples to the
+    // whole image: its cells are about 4 points a side, narrower than a column, and its 258 rows
+    // need at most 15 * 258 * 5 = 19,350.
+    let mut shape = shapes::rectangle(Rect::new(2036.0, -12.0, 2044.0, 1012.0));
+    for i in 0..14 {
+        let x = 9.0 * f64::from(i) - 4.0;
+        shape.subpaths.extend(shapes::rectangle(Rect::new(x, -12.0, x + 5.0, 1012.0)).subpaths);
+    }
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let node = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, node).unwrap();
+
+    let image_bounds = |bytes: &[u8]| {
+        let imported = import(bytes).unwrap();
+        let images: Vec<_> = super::leaves(&imported).into_iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).collect();
+        assert_eq!(images.len(), 1, "expected one placed image");
+        images[0].geometric_bounds().unwrap()
+    };
+    let tolerance = 3.0;
+
+    // PDF 1.4 has a soft mask and takes the page image.
+    let page = export(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    let bounds = image_bounds(&page);
+    assert!(
+        bounds.x0 <= tolerance && bounds.y0 <= tolerance && bounds.x1 >= 126.0 - tolerance && bounds.y1 >= 1000.0 - tolerance,
+        "PDF 1.4 image should cover the page: {bounds:?}"
+    );
+    assert!(bounds.x1 < 2036.0, "PDF 1.4 image should end before the far rectangle: {bounds:?}");
+
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
+    let text = String::from_utf8_lossy(&result.bytes);
+    assert!(text.contains("/Subtype/Image"), "{:?}", result.warnings);
+    let bounds = image_bounds(&result.bytes);
+    assert!(bounds.x0 <= tolerance && bounds.x1 >= 2036.0 - tolerance, "PDF 1.3 image should reach from the page to the far rectangle: {bounds:?}");
+    assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+}
+
+#[test]
 fn pdf13_contour_raster_refuses_stop_transparency() {
     let o = options(json!({"compatibility": "1.3"}));
     for (first, last) in [(0.25, 1.0), (1.0, 0.25), (1.0, 1.0)] {

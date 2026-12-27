@@ -1059,7 +1059,9 @@ fn saved_guides_follow_folded_destination_wrappers() {
         (r#"<g opacity="0.5"><g id="UnusedBefore" data-vc-layer="sublayer"/>"#, "</g>", true),
         (r#"<g opacity="0.5">"#, r#"<g id="UnusedAfter" data-vc-layer="sublayer"/></g>"#, true),
         (r#"<g opacity="0.5"><g id="UnusedBranch" data-vc-layer="sublayer"><g id="UnusedNested" data-vc-layer="sublayer"/></g>"#, "</g>", true),
-        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", true),
+        (r#"<g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g>", true),
+        // The translucent group limits what the one inside blends with, so it stays.
+        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", false),
         (r#"<g id="Named" opacity="0.5">"#, "</g>", false),
         (r#"<g opacity="0.5" data-owner="wrapper">"#, "</g>", false),
         (r#"<g opacity="0.5" onclick="void(0)">"#, "</g>", false),
@@ -1089,6 +1091,37 @@ fn saved_guides_follow_folded_destination_wrappers() {
             assert!(!found.contains_key("Second"), "the later empty namesake is discarded");
             assert!(vectorcraft_svg::import_within(&svg, &Default::default(), 5).is_ok(), "folded wrappers do not use the guide's budget");
             assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), 4), Err(vectorcraft_svg::SvgError::TooLarge(4))));
+        }
+    }
+}
+
+/// A hidden layer alone in a hidden unnamed group stays in that group, so the guide of that name goes to the
+/// next layer that has it, also when that one is empty.
+#[test]
+fn saved_guides_skip_a_hidden_layer_in_a_hidden_group() {
+    let (hidden, translucent) = (r#"<g display="none">"#, r#"<g opacity="0.5" display="none">"#);
+    for (open, close, own, first) in [
+        (hidden.to_string(), "</g>", "", true),
+        (hidden.to_string(), "</g>", r#"display="none""#, false),
+        (r#"<g opacity="0.5">"#.to_string(), "</g>", r#"display="none""#, true),
+        // The inner group folds into the layer, which it hides.
+        (format!("{hidden}{translucent}"), "</g></g>", "", false),
+        (format!(r#"{hidden}<g opacity="0.5">"#), "</g></g>", r#"display="none""#, false),
+    ] {
+        for art in ["", r#"<rect width="20" height="20"/>"#] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/>{open}<g id="First" data-name="Destination" data-vc-layer="sublayer" {own}>{art}</g>{close}<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#
+            );
+            let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+            let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+            let guides = doc.ruler_guides();
+            assert_eq!(guides.len(), 1, "{open} {own} {art}");
+            let destination = doc.node(guides[0].layer.unwrap()).unwrap();
+            assert!(destination.is_layer());
+            let chosen = if first { "First" } else { "Second" };
+            assert_eq!(found.get(chosen), Some(&destination.id), "{open} {own} {art}: {found:?}");
+            assert_eq!(destination.visible, !first, "{open} {own} {art}");
+            assert_eq!(found.contains_key("Second"), !first, "{open} {own} {art}");
         }
     }
 }

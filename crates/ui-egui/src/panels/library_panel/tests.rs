@@ -8,26 +8,7 @@ use crate::i18n::LangExt as _;
 use crate::panels::swatches::SwatchLibraries;
 use crate::tests::picks::{Picker, answer_dialog, open_dialogs, scripted, scripted_browser};
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app
-}
-
-#[test]
-fn the_swatch_libraries_footer_button_uses_the_interface_language() {
-    use craft::ui::testing::Fixture;
-
-    for (locale, label) in [("en", "Swatch Libraries Menu"), ("de", "Menü „Farbfeldbibliotheken“"), ("ja", "スウォッチライブラリメニュー")]
-    {
-        let mut app = app();
-        app.session.prefs.interface_language = locale.into();
-        crate::i18n::set_current(app.ui_language());
-        let mut fixture = Fixture::new(move |ui| crate::panels::swatches::show(&mut app, ui));
-        fixture.settle();
-        assert!(fixture.by_label(label).is_some(), "missing {locale} Swatch Libraries button name: {label}");
-    }
-}
+include!("../../tests/support/panels/library_panel/tests.rs");
 
 /// A context whose frames report their accessibility tree, so rows are found by their names.
 pub(crate) fn context() -> egui::Context {
@@ -59,20 +40,6 @@ pub(crate) fn click(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str, m
     draw_frame(app, ctx, &draw, vec![button(true)]);
     draw_frame(app, ctx, &draw, vec![button(false)]);
     draw_frame(app, ctx, &draw, vec![Event::ModifiersChanged(Modifiers::NONE)]);
-}
-
-/// Set the fields of the hosted save dialog that `app` shows and press its OK.
-pub(crate) fn confirm_save(app: &mut VectorcraftApp, fields: &[(&str, Value)]) {
-    let id = open_dialogs(app).last().map(|d| d.id).expect("a save dialog is open");
-    answer_dialog(app, id, fields, true);
-}
-
-/// Answers the save pick `app` asked with the name it suggests in `/tmp`, and runs the pick's continuation.
-pub(crate) fn save_to_tmp(app: &mut VectorcraftApp, picker: &Picker) {
-    let name = picker.requests().last().and_then(|r| r.file_name.clone()).expect("a save pick is open");
-    picker.answer_saved(&format!("/tmp/{name}"), None);
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    crate::tests::picks::poll(app, &ctx);
 }
 
 /// The libraries the "Open … Library" rows of a `K` panel menu open, in menu order.
@@ -422,43 +389,57 @@ fn other_library_opens_browser_pick_contents_for_each_panel_kind() {
     assert_eq!(loaded.map(|name| name.unwrap_or_default()), ["Browser Palette", "Browser Studio", "Browser Studio", "Browser Studio"]);
 }
 
+/// An SVG whose HTML content the import leaves out, with a note.
+const NOTED_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="10" height="10"/><foreignObject width="50" height="50"><p xmlns="http://www.w3.org/1999/xhtml">Hi</p></foreignObject></svg>"##;
+
+/// The status bar's line for [`NOTED_SVG`].
+fn noted_status() -> String {
+    crate::io::opened_with_notes(1, "1 object with HTML content (foreignObject) was left out")
+}
+
+/// Loads the noted SVG with Other Library… of `K` → the app and the panel it opened.
+fn noted_library<K: LibraryKind>(path: &std::path::Path) -> (VectorcraftApp, String) {
+    std::fs::write(path, NOTED_SVG).unwrap();
+    let mut app = app();
+    let panel = panel_of(app.run(&format!("{}.other", K::OPEN), json!({ "path": path })).unwrap());
+    (app, panel)
+}
+
+/// The notes show when the file is loaded, and not again when the app starts with the persistent panel.
+fn shows_load_notes_once<K: LibraryKind>(path: &std::path::Path) {
+    let (mut app, panel) = noted_library::<K>(path);
+    assert_eq!(app.ui.status, noted_status(), "{}", K::KIND);
+    app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+    let next = restarted(&app);
+    let (_, id) = parse(&panel).unwrap();
+    assert!(K::get(&next, id).is_some(), "{}: the file is read again", K::KIND);
+    assert_eq!(next.ui.status, "", "{}", K::KIND);
+}
+
 #[test]
-fn the_save_dialog_writes_swatch_exchange_files() {
-    let written = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-    let w = written.clone();
-    let services = crate::Services {
-        write: Some(Box::new(move |p: &str, b: &[u8]| {
-            w.borrow_mut().push((p.to_string(), b.to_vec()));
-            Ok(())
-        })),
-        ..Default::default()
-    };
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    let picker = scripted(&mut app);
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    app.run("ui.saveSwatchLibrary", json!({})).unwrap();
-    confirm_save(&mut app, &[("format", json!("ase")), ("name", json!("Brand Kit"))]);
-    save_to_tmp(&mut app, &picker);
-    let (path, bytes) = written.borrow()[0].clone();
-    assert_eq!(path, "/tmp/Brand Kit.ase", "the save panel suggests the name");
-    let lib = vectorcraft_color::palette_io::read_bytes(&bytes, "x").unwrap();
-    let solid = app.session.doc().unwrap().doc.swatches_iter().filter(|w| w.paint.color().is_some()).count();
-    assert_eq!(lib.len(), solid, "every solid color of the document");
-    // The web downloads the file under that name.
-    let downloads = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-    let dl = downloads.clone();
-    let services = crate::Services {
-        download: Some(Box::new(move |name: &str, _: &[u8]| {
-            dl.borrow_mut().push(name.to_string());
-            Ok(())
-        })),
-        ..Default::default()
-    };
-    let mut web = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
-    web.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    web.run("ui.saveSwatchLibrary", json!({})).unwrap();
-    confirm_save(&mut web, &[("format", json!("ase")), ("name", json!(" Brand: Kit. "))]);
-    assert_eq!(*downloads.borrow(), ["Brand- Kit.ase"], "the name made safe as a file name, as for User Defined");
+fn other_library_shows_a_documents_import_notes_once() {
+    use crate::panels::{brushes::BrushLibraries, graphic_styles::GraphicStyleLibraries, symbols::SymbolLibraries};
+
+    let path = std::env::temp_dir().join(format!("vc-library-notes-{}.svg", std::process::id()));
+    shows_load_notes_once::<SwatchLibraries>(&path);
+    shows_load_notes_once::<BrushLibraries>(&path);
+    shows_load_notes_once::<SymbolLibraries>(&path);
+    shows_load_notes_once::<GraphicStyleLibraries>(&path);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn locate_library_shows_the_import_notes_of_the_document_it_loads() {
+    let path = std::env::temp_dir().join(format!("vc-located-notes-{}.svg", std::process::id()));
+    let (mut app, panel) = noted_library::<SwatchLibraries>(&path);
+    app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut next = restarted(&app);
+    assert!(next.ui.status.contains("not found"), "{}", next.ui.status);
+    std::fs::write(&path, NOTED_SVG).unwrap();
+    next.run("ui.libraryPanel.locate", json!({"panel": panel, "path": path})).unwrap();
+    assert_eq!(next.ui.status, noted_status());
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

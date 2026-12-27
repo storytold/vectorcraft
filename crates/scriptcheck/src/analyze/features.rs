@@ -433,6 +433,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.outside(OutsideId::FilesWritten, line, None);
             } else if catalog::DOM_FILE_READS.contains(&name.as_str()) && self.app_call("[]()", h3, self.h4) {
                 self.acc.feature(FeatureId::FileRead, line);
+            } else if name == catalog::DOM_PRESET_IMPORT {
+                self.acc.feature(FeatureId::FileRead, line);
+                self.acc.outside(OutsideId::Preferences, line, None);
             }
             // `app['open'](f)` and `app.documents['index'](0)` give a document, as `app.open(f)` and
             // `app.documents.index(0)` do.
@@ -474,6 +477,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
+            } else if n == catalog::DOM_PRESET_IMPORT {
+                self.acc.feature(FeatureId::FileRead, line);
+                self.acc.outside(OutsideId::Preferences, line, None);
             } else if n == catalog::EXECUTE {
                 self.acc.feature(FeatureId::FileExecute, line);
                 self.acc.outside(OutsideId::FilesOpened, line, None);

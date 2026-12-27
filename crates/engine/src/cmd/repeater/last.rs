@@ -144,8 +144,9 @@ pub(crate) fn refresh(s: &mut Session) {
 /// Repeater. The interaction's remembered Repeater takes precedence when available during a
 /// preview or a command run directly in the interaction. The make reads its current settings from
 /// the document as it stands during the command, or uses the stored settings if the Repeater is
-/// unavailable. When the preference supplies settings, `make` records them in the journal as `data`.
-/// Saved steps and makes called by a running filter plug-in use defaults without `data`.
+/// unavailable. It leaves out the Resize Changes Copy Count option, which starts as
+/// [`crate::Prefs::repeater_resize_changes_count`] says. When the preference supplies settings,
+/// `make` records them in the journal as `data`. Saved steps and makes called by a running filter plug-in use defaults without `data`.
 pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
     if let Some(packet) = given(p, "data") {
         let mut geometry = copied(packet_geometry(packet, command)?);
@@ -159,13 +160,15 @@ pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<Repe
         return Ok(Some(geometry));
     }
     let Some(last) = preferred(s) else { return Ok(None) };
-    Ok(live_node(s, last).and_then(|node| settings(node)).or_else(|| Some(last.geometry.as_ref().clone())))
+    let mut geometry = live_node(s, last).and_then(|node| settings(node)).unwrap_or_else(|| last.geometry.as_ref().clone());
+    geometry.resize_changes_count = None;
+    Ok(Some(geometry))
 }
 
 /// The Repeater whose settings the preference supplies to a make, or, with no command running, to
 /// the next one. `None` when the make starts from the defaults.
 fn preferred(s: &Session) -> Option<&LastRepeater> {
-    if !s.prefs.repeater_last_settings || s.replaying() || (s.depth > 0 && s.depth != s.note_depth) {
+    if !s.prefs.repeater_last_settings || !s.notes_preferences() {
         return None;
     }
     let tentative = if s.previewing || s.batch_stash.is_none() {

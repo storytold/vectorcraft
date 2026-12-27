@@ -22,6 +22,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
     &[
         t("directSelection", "Direct Selection Tool", Some("A"), "tool-direct"),
         t("groupSelection", "Group Selection Tool", None, "tool-group-select"),
+        t(crate::shared::ID, "Shared Points Tool", Some("Shift+A"), "tool-shared-points"),
         t("selectByPath", "Select by Path Tool", None, "tool-select-by-path"),
     ],
     &[t("magicWand", "Magic Wand Tool", Some("Y"), "tool-magic-wand")],
@@ -192,6 +193,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ("selection", "Selects whole objects and groups to move, resize or rotate them."),
     ("selectByPath", "Selects objects touched along a path you drag across them."),
     ("directSelection", "Selects anchor points and path segments to reshape a path."),
+    (crate::shared::ID, "Moves points and edges that neighboring shapes share, together."),
     ("pen", "Draws paths point by point, with straight segments and smooth curves."),
     ("curvature", "Draws smooth curves through the points you click."),
     ("type", "Adds text at a point, or in a frame you drag."),
@@ -240,15 +242,18 @@ pub fn group_of(id: &str) -> Option<usize> {
     TOOL_GROUPS.iter().position(|g| g.iter().any(|t| t.id == id))
 }
 
-/// Selection, Direct Selection and Group Selection: the tools Cmd held lends the others for a drag.
+/// Selection, Direct Selection, Group Selection and Shared Points: the tools Cmd held lends the others for a drag.
 pub fn is_selection_tool(id: &str) -> bool {
-    matches!(id, "selection" | "directSelection" | "groupSelection")
+    matches!(id, "selection" | "directSelection" | "groupSelection" | crate::shared::ID)
 }
 
 /// The tools that show a selected path's anchors and handles as Direct Selection does, and drag
 /// them: a Cmd drag with one of them is a Direct Selection drag until a selection tool is chosen.
 pub fn edits_anchors(id: &str) -> bool {
-    matches!(id, "directSelection" | "pen" | "addAnchor" | "deleteAnchor" | "anchorPoint" | "curvature" | crate::addons::smart_pen::ID)
+    matches!(
+        id,
+        "directSelection" | crate::shared::ID | "pen" | "addAnchor" | "deleteAnchor" | "anchorPoint" | "curvature" | crate::addons::smart_pen::ID
+    )
 }
 
 #[cfg(test)]
@@ -274,6 +279,7 @@ mod tests {
     fn lookups() {
         assert_eq!(tool_for_shortcut("V").unwrap().id, "selection");
         assert_eq!(tool_for_shortcut("Shift+M").unwrap().id, "shapeBuilder");
+        assert_eq!(tool_for_shortcut("Shift+A").unwrap().id, crate::shared::ID);
         assert_eq!(group_of("star"), group_of("rectangle"));
         assert!(is_selection_tool("groupSelection") && !is_selection_tool("pen"));
         assert!(edits_anchors("pen") && !edits_anchors("rectangle"));

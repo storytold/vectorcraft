@@ -48,6 +48,9 @@ fn a_variable_has_the_value_of_the_nearest_element_that_sets_it() {
         ("", format!(r#"{RECT} style="--C:blue;fill:var(--c,red)"/>"#)),
         // A declaration that isn't one leaves the one before it.
         ("", format!(r#"<g fill="blue">{RECT} style="fill:red;fill:var(c)"/></g>"#)),
+        // An important one overrides the important one before it, and not what a child sets itself.
+        ("", format!(r#"{RECT} style="--c:red;fill:blue!important;fill:var(--c)!important"/>"#)),
+        ("", format!(r#"<g style="--c:blue;fill:var(--c)!important">{RECT} fill="inherit" style="fill:red"/></g>"#)),
         // `currentColor` is the color of the element that is painted.
         ("", format!(r#"<g color="blue" style="--c:currentColor">{RECT} color="red" fill="var(--c)"/></g>"#)),
         ("", format!(r#"<g style="--c:red;color:var(--c)">{RECT} fill="currentColor"/></g>"#)),
@@ -83,6 +86,41 @@ fn a_property_without_a_value_counts_as_not_set() {
     // An empty value is one, so there is no fallback and nothing to name.
     let empty = drawn("", &format!(r#"<g fill="lime">{RECT} style="--e: ;fill:var(--e, red)"/></g>"#));
     assert_eq!(empty, ("lime", vec![]));
+}
+
+/// A color import can't read is passed over when the declaration is read, and a `var()` can only give
+/// one after that: then the property counts as not set.
+#[test]
+fn a_variable_and_a_color_that_cannot_be_read_agree_on_what_is_left() {
+    let inside = |rect: &str| drawn("", &format!(r#"<g fill="lime">{RECT} {rect}/></g>"#));
+    assert_eq!(inside(r#"style="fill:var(--c, red);fill:lab(1 2 3)""#), ("red", vec![]));
+    assert_eq!(inside(r#"style="--c:lab(1 2 3);fill:var(--c);fill:red""#), ("red", vec![]));
+    let named = vec!["colors that can't be read were left out: lab(1 2 3)".to_string()];
+    for rect in [r#"style="--c:lab(1 2 3);fill:red;fill:var(--c)""#, r#"style="--c:lab(1 2 3)" fill="var(--c)""#, r#"fill="var(--no, lab(1 2 3))""#] {
+        assert_eq!(inside(rect), ("lime", named.clone()), "{rect}");
+    }
+    // The colors import reads and usvg doesn't.
+    assert_eq!(inside(r#"style="--c:rgba(255,0,0,50%);fill:var(--c)""#), ("half red", vec![]));
+    let gradient = r#"<linearGradient id="g"><stop stop-color="red"/></linearGradient>"#;
+    assert_eq!(drawn("", &format!(r#"{gradient}{RECT} style="--g:URL(#g);fill:var(--g)"/>"#)), ("red", vec![]));
+    // An attribute that isn't set doesn't bring the parent's importance over the `style`.
+    let important = format!(r#"<g style="fill:lime!important">{RECT} fill="var(--no)" style="fill:red"/></g>"#);
+    assert_eq!(drawn("", &important), ("red", vec![]));
+}
+
+/// The `color` such an element has without one is the initial one, not another of its own.
+#[test]
+fn a_color_without_a_value_is_black_where_no_element_above_has_one() {
+    let named = vec!["colors that can't be read were left out: lab(1 2 3)".to_string()];
+    let missing = vec!["CSS variables without a usable value were left out: --no".to_string()];
+    for (color, warnings) in [("--c:lab(1 2 3);color:var(--c)", named), ("color:var(--no)", missing), ("--c:currentcolor;color:var(--c)", vec![])] {
+        let body = format!(r#"{RECT} color="red" fill="currentColor" style="{color}"/>"#);
+        assert_eq!(drawn("", &body), ("black", warnings.clone()), "{color}");
+        assert_eq!(drawn("", &format!(r#"<g color="lime">{body}</g>"#)), ("lime", warnings.clone()), "{color}");
+        let root = svg("", &format!(r#"{RECT} fill="currentColor"/>"#)).replacen("<svg ", &format!(r#"<svg color="red" style="{color}" "#), 1);
+        let (doc, _) = import_with_report(&root).unwrap();
+        assert_eq!(render_artboard(&doc).pixel(20, 20)[..3], [0, 0, 0], "{color} on the root");
+    }
 }
 
 /// A property in a cycle has no value. One that refers to it, or lies between two cycles, does.
@@ -152,6 +190,8 @@ fn type_svg_images_and_filters_have_the_variables_too() {
     };
     assert_eq!(image(r#"fill="var(--c)""#), ("red", vec![]));
     assert_eq!(image(r#"fill="var(--no)""#).1.len(), 1, "named from inside an image");
+    let named = vec!["colors that can't be read were left out: lab(1 2 3)".to_string()];
+    assert_eq!(image(r#"style="--c:lab(1 2 3);fill:red;fill:var(--c)""#), ("black", named));
 
     let filter = svg(":root{--c:red}", r#"<filter id="f"><feFlood flood-color="var(--c)"/></filter>"#);
     let (filters, _) = svg_filters(&filter, 10, |_| false).unwrap();
@@ -243,6 +283,118 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
     assert_eq!(size("", &format!(r#"style="{plain};font-size:var(--s,30px)""#)), 30.0);
     assert_eq!(size("", &format!(r#"style="font-size:var(--s,30px);{plain}""#)), 10.0);
     assert_eq!(size("", &format!(r#"style="{plain}!important;font-size:20px;fill:var(--c,red)""#)), 10.0);
+    // A keyword too. In a `style` attribute, `revert-layer` leaves what a rule sets.
+    assert_eq!(size("", r#"style="font-size:20px;font:initial;fill:var(--c,red)""#), 12.0);
+    assert_eq!(size("text{font-size:20px}", r#"style="font:revert-layer""#), 20.0);
+    assert_eq!(size("text{font-size:20px}", r#"style="font-size:9px;font:revert-layer;fill:var(--c,red)""#), 20.0);
+    assert_eq!(size("text{font-size:var(--s,20px)}", r#"style="font-size:9px;font-size:revert-layer!important""#), 20.0);
+    assert_eq!(size(&format!("{sheet}text{{font-size:20px}}"), r#"style="font:var(--f);font-size:revert-layer""#), 20.0);
+    // Where the rules are written in the `style` of what they match.
+    let written = "text[style]{stroke:none}text{font-size:20px}";
+    assert_eq!(size(written, r#"style="font-size:9px;font-size:revert-layer;fill:var(--c,red)""#), 20.0);
+    // An `inherit` that is overridden doesn't bring the importance of the size above to a length in `em`.
+    let group = r#"<g style="font-size:1px!important"><rect width="2em" height="2em" style="font:inherit;font-size:20px;fill:var(--c,red)"/></g>"#;
+    assert_eq!(drawn("", group).0, "red");
+    // The initial size is a length in `em` too, not the size above.
+    for style in ["font:initial;fill:var(--c,red)", "font-size:var(--s,initial);fill:red", "font:var(--f,initial);fill:red"] {
+        let group = format!(r#"<g style="font-size:1px"><rect width="2em" height="2em" style="{style}"/></g>"#);
+        assert_eq!(drawn("", &group).0, "red", "{style}");
+    }
+    // So it is in a document without variables, set in a `style` attribute or a style sheet: the square
+    // is 24 units wide. An important one takes no notice of the important sizes of other elements, nor of one
+    // that it overrides.
+    let sheets = [
+        ("", "font:initial"),
+        ("", "font-size:1px;font:Initial"),
+        ("rect{font-size:1px}#a{font:initial}", ""),
+        (".unused{font-size:5px!important}", "font:initial!important"),
+        (".unused{font-size:5px!important}#a{font:initial!important}", "font-size:1px"),
+        ("g{font-size:1px!important}rect{font:initial!important}", ""),
+        ("rect{font:initial!important}#a{font:initial!important}", ""),
+        // Where sizes of the element or of others differ, the one that wins is still read.
+        ("rect{font:initial!important}.unused,g{font:inherit!important}g{font-size:1px!important}", ""),
+        ("rect{font:inherit!important}#a{font:initial!important}", ""),
+        ("rect{font:inherit!important}", "font:initial!important"),
+        ("", "font:inherit!important;font:initial!important"),
+        // A keyword after an important size overrides it, in the same block or another.
+        ("", "font-size:5px!important;font:initial!important"),
+        ("rect{font-size:5px!important;font:initial!important}", ""),
+        ("rect{font-size:5px!important}rect{font:initial!important}", ""),
+        ("#a{font:initial!important}rect{font-size:5px!important}", ""),
+        ("rect{font-size:5px!important}", "font:initial!important"),
+        // A size that isn't important doesn't override one of several that are.
+        ("", "font:inherit!important;font:initial!important;font-size:1px"),
+        ("rect{font:inherit!important}#a{font:initial!important}", "font-size:1px"),
+        ("rect{font:initial!important}.unused,g{font:inherit!important}g{font-size:1px!important}", "font-size:1px"),
+        // `revert-layer` leaves the size of the rule, over a later value that isn't a size.
+        ("rect{font-size:12px}", "font-size:9px;font-size:revert-layer;font-size:bogus"),
+        ("rect{font-size:12px}", "font:inherit!important;font-size:5px!important;font-size:revert-layer!important"),
+        ("rect{font-size:5px!important}rect{font:initial!important}", "font-size:9px!important;font-size:revert-layer!important"),
+        // The one that wins is read where a part of the keyword goes back to the rules.
+        ("", "font:inherit!important;font-weight:revert-layer!important;font-size:12px!important"),
+        // A value that isn't a size leaves the one it follows, in a rule too.
+        ("rect{font-size:12px}", "font-size:bogus"),
+        ("rect{font-size:12px}", "font-size:1bogus"),
+        ("rect{font-size:12px}rect{font-size:1bogus!important}", ""),
+        ("rect:first-child{font-size:5px!important}", "font:initial!important;font-size:1bogus!important"),
+        // An `inherit` in any case that is overridden leaves the size that overrides it.
+        ("", "font-size:INHERIT!important;font-size:12px!important"),
+        ("", "font-size:INHERIT!important;font-size:var(--s,12px)!important"),
+        ("rect{font-size:INHERIT!important;font-size:12px!important}", ""),
+        // A rule with a selector that only usvg reads takes no importance from the size of an element it
+        // doesn't match, and sets the size of one it does.
+        ("rect{font:initial!important}circle:first-child{font:inherit!important}", "font-size:1px"),
+        ("rect{font:initial!important}circle:first-child{font:inherit!important}#a{font-size:1px}", ""),
+        ("rect{font:inherit!important}rect:first-child{font:initial!important}#a{font-size:1px}", ""),
+        ("rect:first-child{font:inherit!important}#a{font:initial!important}", "font-size:1px"),
+    ];
+    for (sheet, style) in sheets {
+        let group = format!(r#"<g style="font-size:1px"><rect id="a" width="2em" height="2em" fill="red" style="{style}"/></g>"#);
+        assert_eq!(drawn(sheet, &group), ("red", vec![]), "{sheet} {style}");
+        let past = group.replace("<rect", r#"<rect x="-4" y="-4""#);
+        assert_eq!(drawn(sheet, &past).0, "nothing", "{sheet} {style}");
+    }
+    // The inherited size, 20 units, counts once: a square 40 units wide.
+    let important = "font:initial!important;font:inherit!important";
+    for (size, style) in [("2em", "font-size:1px;font:inherit"), ("2em!important", "font-size:1px;font:inherit"), ("2em", important)] {
+        let square = |at: i32| {
+            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="{style}"/>"#);
+            drawn("", &format!(r#"<g style="font-size:10px"><g style="font-size:{size}">{rect}</g></g>"#))
+        };
+        assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size} {style}");
+    }
+    // So it does from a rule that usvg doesn't read, alone or beside an element with two important sizes.
+    for other in ["", r#"<rect class="c"/>"#] {
+        let square = |at: i32| {
+            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red"/>"#);
+            let body = format!(r#"{other}<g style="font-size:10px"><g style="font-size:2em">{rect}</g></g>"#);
+            drawn("rect:not(.b){font:inherit!important}.c{font:initial!important}", &body).0
+        };
+        assert_eq!((square(-10), square(-30)), ("red", "nothing"), "{other}");
+    }
+    // So it does where another part of the `font` goes back to the rules.
+    let square = |at: i32| {
+        let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="font:inherit;font-weight:revert-layer"/>"#);
+        drawn("", &format!(r#"<g style="font-size:10px"><g style="font-size:2em">{rect}</g></g>"#)).0
+    };
+    assert_eq!((square(-10), square(-30)), ("red", "nothing"));
+    // It leaves a size from a rule that only usvg matches, and an important one that overrides it.
+    let cases = [
+        ("*{font:inherit}rect:first-child{font-size:20px}", ""),
+        ("rect{font:initial!important}rect{font-size:20px!important}", ""),
+        ("#a{font-size:20px!important}rect{font:initial!important}", ""),
+        ("*{font:initial!important}rect:first-child{font-size:20px!important}", ""),
+        ("rect{font:initial!important}", "font-size:20px!important"),
+        ("", "font:initial!important;font-size:20px!important"),
+        // usvg doesn't read the first size.
+        ("rect:not(.b){font-size:5px!important}#a{font:initial!important}#a{font-size:20px!important}", ""),
+        ("rect{font:5px/1.5 serif!important}#a{font:initial!important}#a{font-size:20px!important}", ""),
+    ];
+    for (rules, style) in cases {
+        let rect = |at: i32| format!(r#"<g><rect id="a" x="{at}" y="{at}" width="2em" height="2em" fill="red" style="{style}"/></g>"#);
+        let square = |at: i32| drawn(rules, &rect(at)).0;
+        assert_eq!((square(-10), square(-30)), ("red", "nothing"), "{rules} {style}");
+    }
     // usvg stops at the line height.
     let group = format!(r#"<g style="fill:red">{RECT}/></g>"#);
     assert_eq!(drawn(&format!("{sheet}g{{font:var(--f)}}"), &group).0, "red");
@@ -269,6 +421,37 @@ fn kerning_mask_type_and_paint_order_read_variables() {
     assert_eq!(order("var(--no)"), "red");
     assert_eq!(order("var(--no, inherit)"), "red");
     assert_eq!(order("var(--no, normal)"), "blue");
+}
+
+/// Where the only text of the SVG with `sheet` and `body` has its baseline.
+fn baseline(sheet: &str, body: &str) -> f64 {
+    let (doc, _) = import_with_report(&svg(sheet, body)).unwrap();
+    let mut found = vec![];
+    doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            found.push(t.xf.translation().y);
+        }
+    });
+    assert_eq!(found.len(), 1, "{body}");
+    found[0]
+}
+
+/// `dominant-baseline` is inherited when its `var()` has no value, and `alignment-baseline` isn't.
+#[test]
+fn type_is_placed_by_a_baseline_a_variable_names() {
+    let text = |attributes: &str| format!(r#"<text y="30" {attributes}>H</text>"#);
+    let plain = baseline("", &text(""));
+    let hanging = baseline("", &text(r#"dominant-baseline="hanging""#));
+    assert!(hanging > plain + 1.0, "{hanging} {plain}");
+    let root = ":root{--b:hanging}";
+    for (name, without) in [("dominant-baseline", hanging), ("alignment-baseline", plain)] {
+        assert_eq!(baseline(&format!("{root}text{{{name}:var(--b)}}"), &text("")), hanging, "{name} in a style sheet");
+        assert_eq!(baseline(root, &text(&format!(r#"style="{name}:var(--b)""#))), hanging, "{name} in a style attribute");
+        assert_eq!(baseline(root, &text(&format!(r#"{name}="var(--b)""#))), hanging, "{name} in an attribute of its own");
+        let inside = |value: &str| format!(r#"<g {name}="hanging">{}</g>"#, text(&format!(r#"style="{name}:{value}""#)));
+        assert_eq!(baseline("", &inside("var(--no)")), without, "{name} without a value");
+        assert_eq!(baseline("", &inside("var(--no, initial)")), plain, "{name} with its initial value");
+    }
 }
 
 #[test]

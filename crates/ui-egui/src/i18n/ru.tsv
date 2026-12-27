@@ -556,7 +556,7 @@ font-technology	Variable	Вариативные
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Цвет CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	Цвета CMYK печатаются со своими значениями; если выключено, они также проходят через настройки цвета.
+	CMYK colors print with their own values; off, they go through the color settings too.	Цвета CMYK печатаются со своими значениями; если выключено, они также проходят через настройки цвета.
 	Collapse Panels to Icons	Свернуть панели до значков
 	Collapse to Icons	Свернуть до значков
 	Collate	Разобрать по копиям
@@ -644,7 +644,7 @@ font-technology	Variable	Вариативные
 	Compatible Gradient and Gradient Mesh Printing	Совместимая печать градиентов и градиентных сеток
 	Complement	Дополнительный
 	Complexity:	Сложность:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Составные цвета преобразуются в него; цветоделения разделяются с ним, если это профиль CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Составные цвета преобразуются в него; цветоделения разделяются с ним, если это профиль CMYK.
 	Compound Path	Составной контур
 	Compound Shape	Составная фигура
 	Compress (RLE)	Сжать (RLE)
@@ -1525,6 +1525,188 @@ file-filter	Templates	Шаблоны
 	Variable Font	Вариативный шрифт
 	Font:	Шрифт:
 	Fonts	Шрифты
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Применить {style}
+	Available to all apps	Доступно всем приложениям
+	Cancel the download	Отменить скачивание
+	Cancel the download of {style}	Отменить скачивание стиля {style}
+	Couldn't save where this family should be available: {error}	Не удалось сохранить, где должно быть доступно это семейство: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Оставлено в системной папке шрифтов, так как копии были изменены: {files}
+	Couldn't copy to your system's fonts folder: {error}	Не удалось скопировать в системную папку шрифтов: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Не скопировано в системную папку шрифтов: мешает файл {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Не скопировано в системную папку шрифтов: в файле {file} уже есть шрифт с именем {name}
+	Couldn't download	Не удалось скачать
+	Couldn't install	Не удалось установить
+	Couldn't remove	Не удалось удалить
+	Couldn't update system fonts	Не удалось обновить системные шрифты
+	Designed by {designer}	Дизайн: {designer}
+	Downloading	Скачивание
+	Install All	Установить все
+	Install for All Apps	Установить для всех приложений
+	More Install All options	Другие варианты команды «Установить все»
+	Install for Craft Apps Only	Установить только для приложений Craft
+	Install {style}	Установить {style}
+	Installed on this system	Установлено в этой системе
+	Installing	Установка
+	Keep in Craft apps only	Оставить только в приложениях Craft
+	Kept in Craft apps only	Только в приложениях Craft
+	Languages · {n}	Языки · {n}
+	{list} and {n} more	{list} и ещё {n}
+	License	Лицензия
+	License text	Текст лицензии
+	Loading…	Загрузка…
+	Make available to all apps	Сделать доступным всем приложениям
+	No styles	Нет стилей
+	Not curated	Не проверено
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Это семейство получено из источника, который добавили вы ({url}). Craft не проверяет его шрифты и их лицензии.
+	Select a font to see its styles.	Выберите шрифт, чтобы увидеть его стили.
+	Notice	Правовое уведомление
+	Only in Craft apps: {reason}	Только в приложениях Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Кнопка «Просмотр» скачивает этот шрифт ({size}) на время сеанса, не устанавливая его.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Удалить все
+	Remove {style}	Удалить {style}
+	Removing	Удаление
+	Retry	Повторить
+	Show License Text	Показать текст лицензии
+	Show Notice	Показать правовое уведомление
+@plural	{n} style|{n} styles	{n} стиль|{n} стиля|{n} стилей
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	Установлен {n} стиль|Установлено {n} стиля|Установлено {n} стилей
+	Some styles haven't been copied to your system's fonts folder yet	Некоторые стили ещё не скопированы в системную папку шрифтов
+	System fonts are removed with your system's own font tools.	Системные шрифты удаляются средствами самой системы.
+	Remove it with your system's font tools	Удалите его средствами системы
+	Updating system fonts	Обновление системных шрифтов
+	Upstream: {url}	Исходный проект: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Не удалось удалить копии из системной папки шрифтов: {error}
+	Preview of {family} unavailable	Просмотр семейства {family} недоступен
+	Unavailable	Недоступно
+	Add a source	Добавить источник
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Добавленные вами источники никто не проверяет: добавляйте только те индексы, которым доверяете. Каждый шрифт всё равно сверяется со своим индексом перед использованием.
+	Added. It downloads once downloads are allowed.	Добавлено. Источник скачается, когда скачивание будет разрешено.
+	Allow downloads to update	Чтобы обновить, разрешите скачивание
+	Changed since added	Изменён после добавления
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Индекс по этому адресу отличается от того, который был скачан отсюда в первый раз. Проверьте источник, прежде чем устанавливать из него шрифты.
+	The source couldn't be added: {error}	Не удалось добавить источник: {error}
+	The source couldn't be removed: {error}	Не удалось удалить источник: {error}
+	Downloading the sources…	Скачивание источников…
+@plural	{n} family|{n} families	{n} семейство|{n} семейства|{n} семейств
+	Index address	Адрес индекса
+	Font list from {date}	Список шрифтов от {date}
+	Remove {source}	Удалить {source}
+	Font sources	Источники шрифтов
+	Update sources	Обновить источники
+	All categories	Все категории
+	All sources	Все источники
+	Allow Downloads	Разрешить скачивание
+	Allow font downloads	Разрешить скачивание шрифтов
+	Alphabet	Алфавит
+	Answer the question about downloads first.	Сначала ответьте на вопрос о скачивании.
+	Any language	Любой язык
+	Any script	Любая письменность
+	Apply {family}	Применить {family}
+	Cancel the download of {family}	Отменить скачивание семейства {family}
+	Families	Семейства шрифтов
+	Clear Filters	Очистить фильтры
+	Clear Search	Очистить поиск
+	Keep fonts in Craft apps only	Хранить шрифты только в приложениях Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Выключено: кнопка «Установить» также копирует шрифты в системную папку шрифтов, для всех приложений. Уже установленные шрифты сохраняют свою настройку.
+	From each font's source, only when you install or preview a font.	Из источника каждого шрифта и только когда вы устанавливаете или просматриваете шрифт.
+	Downloads are off	Скачивание выключено
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Образец неустановленного шрифта появится, когда вы откроете его просмотр. Пока вы не разрешите скачивание, ничего не скачивается.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Фильтры сужают список. Очистите их, чтобы искать среди всех шрифтов.
+@plural	Filters: {n} on|Filters: {n} on	Фильтры: включён {n}|Фильтры: включено {n}|Фильтры: включено {n}
+	Hide installed fonts	Скрыть установленные шрифты
+	The font indexes can't be read: {error}	Не удаётся прочитать индексы шрифтов: {error}
+	Install {family}	Установить {family}
+	Fonts you install from Browse go here, for every Craft app.	Здесь появляются шрифты, установленные на вкладке «Обзор». Они доступны всем приложениям Craft.
+	Installed from {source}	Установлено из источника {source}
+	The {source} family of this name is installed. Install offers to replace it.	Семейство с этим именем установлено из источника {source}. Кнопка «Установить» предложит заменить его.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Шрифты из хранилища шрифтов используют все приложения Craft. Системные шрифты добавляются и удаляются средствами самой системы.
+	Nothing is installed until you allow downloads.	Пока вы не разрешите скачивание, ничего не устанавливается.
+	Can't open the font list	Не удаётся открыть список шрифтов
+	The list on this computer is damaged. Your installed fonts still work.	Список на этом компьютере повреждён. Установленные шрифты по-прежнему работают.
+	A newer font list couldn't be used in full, so the list in use stays.	Более новый список шрифтов не удалось использовать полностью, поэтому остаётся текущий.
+	A newer font list needs an app update.	Для более нового списка шрифтов нужно обновить приложение.
+	A newer font list failed its check, so it wasn't used.	Более новый список шрифтов не прошёл проверку и не используется.
+	The font list offered is older than the one in use, so it wasn't used.	Предложенный список шрифтов старее текущего и поэтому не используется.
+	Couldn't check for a newer font list. Showing the built-in list.	Не удалось проверить, есть ли более новый список шрифтов. Показан встроенный список.
+	Couldn't check for a newer font list. Showing the list from {date}.	Не удалось проверить, есть ли более новый список шрифтов. Показан список от {date}.
+	Loading fonts…	Загрузка шрифтов…
+	Looking for installed fonts…	Поиск установленных шрифтов…
+	More options for {family}	Другие действия для {family}
+	{shown} of {total} families	Семейства: {shown} из {total}
+	No installed fonts match	Нет подходящих установленных шрифтов
+	No fonts match	Нет подходящих шрифтов
+	No fonts match “{text}”	Нет шрифтов по запросу «{text}»
+	This family comes from a source you added. Craft doesn't review it.	Это семейство получено из источника, который добавили вы. Craft его не проверяет.
+	You're offline	Нет подключения к интернету
+	Samples load when you reconnect.	Образцы загрузятся, когда подключение восстановится.
+	Font previews are unavailable	Просмотр шрифтов недоступен
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Нет связи с сервером просмотра {server}: {error}. Проверьте адрес в разделе «Настройки → Дополнительно».
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % из {size}
+	Remove…	Удалить…
+	Try {family} again	Повторить для {family}
+	Same name installed	Установлен шрифт с таким же именем
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Это имя носит шрифт, установленный вне хранилища шрифтов. Чтобы установить этот шрифт, удалите тот средствами системы.
+	Sample Text	Образец текста
+@id	fontsBrowse.script	Письменность
+	Browse	Обзор
+	Category	Категория
+	Install	Установить
+	Installed	Установлено
+@id	fontsBrowse.tabInstalled	Установленные
+	Source	Источник
+	Sample	Образец
+@id	fontsPanel.display	Акцидентные
+@id	fontPicker.scriptFilter	Письменность
+@id	fontPicker.classScript	Каллиграфические
+@id	fontsBrowse.variable	Вариативный
+@id	fontPicker.formatVariable	Вариативный
+	Search fonts	Поиск шрифтов
+	Search installed fonts	Поиск установленных шрифтов
+	Selected text	Выделенный текст
+	Sentence	Предложение
+	Show Details	Показать подробности
+	Show Installed	Показать установленные
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	Не удалось загрузить {n} источник шрифтов|Не удалось загрузить {n} источника шрифтов|Не удалось загрузить {n} источников шрифтов
+	Try Again	Повторить
+	Try another name.	Попробуйте другое название.
+	Your text	Ваш текст
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	Семейство {family} ({size}) будет скачано из источника {source}. Ваш ответ действует для всех приложений ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	Семейство {family} ({size}) будет скачано с {host}, сервера источника {source}, который добавили вы. Ваш ответ действует для всех приложений ArtCraft.
+	Allow font downloads?	Разрешить скачивание шрифтов?
+	Downloads stay allowed until you turn them off.	Скачивание останется разрешённым, пока вы его не выключите.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager скачивает семейство {family} ({size}) из источника {source} и проверяет каждый файл перед использованием.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager скачивает семейство {family} ({size}) с {host}, сервера источника {source}, который добавили вы, и проверяет каждый файл перед использованием.
+	Download from {source}?	Скачать из источника {source}?
+	The Craft apps only setting couldn't be applied: {error}	Не удалось применить настройку «только в приложениях Craft»: {error}
+	Download canceled.	Скачивание отменено.
+	{family} is installed.	Семейство {family} установлено.
+	Font store	Хранилище шрифтов
+	Handwriting	Рукописные
+	Monospace	Моноширинные
+	There are no font files to remove.	Нет файлов шрифтов для удаления.
+	Not Now	Не сейчас
+	Only you can make this change, with your own click or key press. An automation client can't.	Это изменение можете внести только вы сами, щелчком мыши или нажатием клавиши. Клиент автоматизации этого сделать не может.
+	{family} couldn't be removed: {error}	Не удалось удалить семейство {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Приложения Craft перестанут использовать этот шрифт. В документах, где он используется, вместо него будет показан другой шрифт.
+	Remove {family}?	Удалить {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	Семейство {family} уже установлено из источника {installed}. Заменить его версией из источника {source}?
+	Replace {family}?	Заменить {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Семейство {family} из источника {installed} сейчас устанавливается. Когда установка закончится, вы сможете заменить его версией из источника {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Шрифт из источника {installed} сейчас удаляется. Повторите попытку, когда удаление закончится.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Шрифт, установленный вне хранилища шрифтов, уже носит имя семейства {family} или одного из его стилей, и хранилище шрифтов не может его заменить. Чтобы установить версию из источника {source}, сначала удалите тот шрифт средствами системы.
+	{family} can't be installed	Не удаётся установить семейство {family}
+	Sans serif	Без засечек
+	Serif	С засечками
+	The download setting couldn't be saved: {error}	Не удалось сохранить настройку скачивания: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Не удалось обновить в системной папке шрифтов следующие семейства: {families}. Откройте семейство, чтобы узнать причину.
+	Your system's fonts folder couldn't be updated: {error}	Не удалось обновить системную папку шрифтов: {error}
 	Fonts in Document	Шрифты в документе
 	Fonts in Document: {count}	Шрифты в документе: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Шрифты, лицензия которых не допускает внедрение, не копируются.
@@ -1919,7 +2101,7 @@ file-filter	Templates	Шаблоны
 	Horizontal Plane	Горизонтальная плоскость
 	Horizontal Scale %	Масштаб по горизонтали, %
 	Horizontal:	По горизонтали:
-	How colours outside the press's gamut are separated.	Как разделяются цвета за пределами цветового охвата печатной машины.
+	How colors outside the press's gamut are separated.	Как разделяются цвета за пределами цветового охвата печатной машины.
 	Hue	Оттенок
 	Hue/Saturation…	Оттенок/насыщенность…
 	Hyphenate	Расставлять переносы

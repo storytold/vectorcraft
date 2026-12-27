@@ -78,7 +78,7 @@ pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards
             !bp.elements().is_empty() && (b.x0 < edge.x0 || b.y0 < edge.y0 || b.x1 > edge.x1 || b.y1 > edge.y1)
         };
         if art.layers.iter().flat_map(|(_, p)| p).any(|op| match op {
-            Painted::Fill { path, .. } => past(path, 0.0),
+            Painted::Fill { path, .. } | Painted::Nothing { path } => past(path, 0.0),
             Painted::Stroke { path, width, .. } => past(path, width.max(0.0) / 2.0),
         }) {
             note(PAST_PAGE);
@@ -216,6 +216,7 @@ impl Page {
                 Painted::Stroke { path, .. } => {
                     cd::Shape::new(cd::Geometry::Path(self.path(path)), cd::Matrix::IDENTITY, None, outline(swatches, op, note))
                 }
+                Painted::Nothing { path } => cd::Shape::new(cd::Geometry::Path(self.path(path)), cd::Matrix::IDENTITY, None, None),
             };
             if matches!(&shape.geometry, cd::Geometry::Path(p) if p.subpaths.is_empty()) {
                 continue;
