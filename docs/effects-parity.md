@@ -137,7 +137,7 @@ colors.
   dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
   busy areas darken, more with Texture. A shape gets a dark rim where it meets a lighter one, wider with Brush
   Size. A thin dark line on white paper spreads into a gray band, which a brush of 8 or more drops. A tone that fills over four fifths of the object turns black in RGB unless
-  it is white or a pure hue such as red. In a CMYK document that tone stays.
+  its red, green or blue is at full strength, as in white and pure red. In a CMYK document that tone stays.
 - Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
   paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
   wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks

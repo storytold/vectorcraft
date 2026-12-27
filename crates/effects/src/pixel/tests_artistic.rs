@@ -83,6 +83,60 @@ fn fresco_turns_one_tone_black_unless_it_is_white() {
     }
 }
 
+/// Only what the object leaves open within its bounds is white paper.
+#[test]
+fn paper_is_what_shows_within_the_bounds() {
+    // A rectangle 1.05 points wide covers a little of a second column.
+    let (w, h) = (2, 100);
+    let strip = image(w, h, |x, _| if x == 0 { grey(130) } else { [7, 7, 7, 13] });
+    let bounds = PixelSpace { center: Point::new(0.525, 50.0), size: Vec2::new(1.05, 100.0), ..space(w, h) };
+    assert_eq!(applied("artistic.watercolor", json!({}), &strip, w, h, &bounds)[0], 130);
+    // Half of the bounds is clear, however much an earlier effect paints past them.
+    let (w, h) = (60, 60);
+    let bounds = PixelSpace { center: Point::new(30.0, 30.0), size: Vec2::new(20.0, 20.0), ..space(w, h) };
+    let open = |x: usize, y: usize| (20..30).contains(&x) && (20..40).contains(&y);
+    let halo = image(w, h, |x, y| if open(x, y) { [0; 4] } else { grey(130) });
+    let out = applied("artistic.watercolor", json!({}), &halo, w, h, &bounds);
+    assert_eq!(tone(&out, w, 50), 0);
+    // Bounds of no finite size count none, and vast ones nearly all.
+    for (size, want) in [(f64::NAN, 130), (f64::INFINITY, 130), (1e200, 0)] {
+        let bounds = PixelSpace { size: Vec2::new(size, size), ..space(w, h) };
+        let out = applied("artistic.watercolor", json!({}), &image(w, h, |_, _| grey(130)), w, h, &bounds);
+        assert_eq!(tone(&out, w, 30), want, "{size}");
+    }
+}
+
+/// A light stroke narrower than Watercolor's brush stays where it is, at any resolution.
+#[test]
+fn watercolor_paints_narrow_light_strokes_in_place() {
+    for per_point in [1, 2, 3] {
+        let (w, h) = (96 * per_point, 48 * per_point);
+        let src = image(w, h, |x, _| match x / per_point {
+            0..12 => grey(0),
+            84.. => grey(255),
+            47..50 => grey(230),
+            _ => grey(60),
+        });
+        let px = 1.0 / per_point as f64;
+        let fine = PixelSpace { px, to_doc: Affine::scale(px), ..space(96, 48) };
+        let out = applied("artistic.watercolor", json!({}), &src, w, h, &fine);
+        let at = |x: usize| out[((h / 2) * w + x * per_point + per_point / 2) * 4];
+        assert!(at(48) > 150 && at(43) < 90 && at(53) < 90, "{per_point}: {} {} {}", at(43), at(48), at(53));
+    }
+}
+
+/// The black plate of a CMYK object has no lift, and none of it is drawn where there is no black.
+#[test]
+fn smudge_stick_only_smudges_a_black_plate() {
+    let (w, h) = (64, 24);
+    let plate = PixelSpace { channels: Channels::KPlane, ..space(w, h) };
+    let ramp = image(w, h, |x, _| grey((x * 4) as u8));
+    let with = |intensity: i32| applied("artistic.smudgeStick", json!({ "intensity": intensity }), &ramp, w, h, &plate);
+    assert_eq!(with(0), with(10));
+    let blank = image(w, h, |_, _| grey(255));
+    assert_eq!(applied("artistic.smudgeStick", json!({}), &blank, w, h, &plate), blank);
+}
+
 #[test]
 fn fresco_keeps_one_tone_in_the_screen_colors_of_a_cmyk_document() {
     let (w, h) = (40, 30);
@@ -243,8 +297,10 @@ fn strokes_of_any_length_find_the_darkest_covered_value() {
         .collect();
     let art = Canvas::new(&px, w, h, &space(w, h)).unwrap();
     let plane = art.tone();
-    // A stroke of no length changes nothing.
-    assert_eq!(art.darkest_along(&plane, (0.0, 0.0), Point::ZERO), plane);
+    // A stroke of no length changes nothing, and neither does one of no finite direction.
+    for half in [(0.0, 0.0), (4.0, f64::NAN), (f64::NAN, 4.0), (f64::INFINITY, 4.0)] {
+        assert_eq!(art.darkest_along(&plane, half, Point::ZERO), plane, "{half:?}");
+    }
     let solid = Canvas::new(&vec![grey(9); w * h], w, h, &space(w, h)).unwrap();
     for n in [1isize, 2, 3, 6, 12, 40] {
         let found = solid.darkest_along(&plane, (n as f64, n as f64), Point::ZERO);

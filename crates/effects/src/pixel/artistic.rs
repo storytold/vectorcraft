@@ -83,6 +83,9 @@ pub(super) fn film_grain(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
         if bare[k] {
             return own;
         }
+        if grain == 0.0 {
+            return own + lift(own) * intensity;
+        }
         let random = 255.0 * (0.5 + place.evened(k % w, k / w, |i, j| rand(SALT_FILM, i, j, 0) - 0.5)) as f32;
         let grained = own + (random - own) * grain;
         let grained = if black_ink { grained.max(own) } else { grained };

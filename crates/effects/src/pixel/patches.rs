@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 
 use craft_geom::Point;
 
+use super::pixelate::Place;
 use super::texture::{premultiply, straight};
 use super::{Channels, PixelSpace};
 
@@ -69,9 +70,20 @@ impl Canvas {
         // Measured from the bounds in the document: the raster around the object can be any size,
         // and turned.
         let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
-        let painted = alpha.iter().filter(|a| **a >= FAINT).count();
-        // Any count far above the raster's own means that nearly all of the object is clear.
-        let paper = if inside.is_finite() { (inside - painted as f64).clamp(0.0, 1e15) as u64 } else { 0 };
+        // What an earlier effect painted past the bounds covers none of them. A pixel that the
+        // bounds' sides cut across counts, and a faint one as much as it covers.
+        let place = Place::new(space, w, h);
+        let (half, slack) = (0.5 * space.size, 0.5 * space.px);
+        let counts = |k: usize| {
+            let Some(place) = &place else { return true };
+            let q = place.at(k % w, k / w);
+            q.x.abs() <= half.x + slack && q.y.abs() <= half.y + slack
+        };
+        let part = |a: u8| if a >= FAINT { 1.0 } else { f64::from(a) / 255.0 };
+        let painted: f64 = alpha.iter().enumerate().filter(|(k, a)| **a > 0 && counts(*k)).map(|(_, a)| part(*a)).sum();
+        // Any count far above the raster's own means that nearly all of the object is clear. Bounds
+        // without a finite size tell nothing.
+        let paper = if space.size.is_finite() { (inside - painted).clamp(0.0, 1e15) as u64 } else { 0 };
         let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels, paper };
         // An outline runs where the coverage falls steeply around a pixel that covers less than a
         // neighbour does.
@@ -527,7 +539,7 @@ impl Canvas {
 
     /// A table that turns the darkest `dark` (0..1) of the object's tones black and the lightest
     /// `light` white, and spreads those between. A tone that fills all between is among the darkest,
-    /// unless it is white or a pure hue such as red. One plate of a CMYK object doesn't tell whether
+    /// unless one of its color's channels is at full strength, as in white and red. One plate of a CMYK object doesn't tell whether
     /// its tone is dark beside the rest, so there it stays (see [`Self::stretch`]), and in the
     /// object's screen colours too, which show what the plates print.
     pub(super) fn crush(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {

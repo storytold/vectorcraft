@@ -122,8 +122,9 @@ impl Place {
     }
 
     /// What pixel (`x`, `y`) shows of `field`, random values around 0 for the cells of a grid of
-    /// points. A pixel up to a point in size shows the cell at its centre. A larger one shows the
-    /// mean of the cells it covers, or of 16 of them, as faint as the mean of them all is.
+    /// points. A pixel up to a point in size shows the cell at its centre. A larger one shows about
+    /// the mean of the cells it covers: that of up to 25 samples spread over it, made fainter past
+    /// four points as the mean of more cells would be.
     pub(super) fn evened(&self, x: usize, y: usize, field: impl Fn(i64, i64) -> f64) -> f64 {
         let at = |dx: f64, dy: f64| {
             let q = self.to_rel * Point::new(x as f64 + dx, y as f64 + dy);
