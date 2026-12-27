@@ -3753,7 +3753,7 @@ mod stroke_placement_tests {
         use std::sync::Arc;
         use vectorcraft_doc::{Appearance, CharStyle, ImageBlob, InlineArt, LinkInfo, PlacedDocument, Symbol, TextObject, TextRun};
 
-        fn load(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+        fn load(_: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
             let mut doc = Document::new(300.0, 300.0);
             let arc = BezPath::from_svg(std::str::from_utf8(bytes).ok()?).ok()?;
             let ap = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 150.0);

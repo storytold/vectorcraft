@@ -338,7 +338,8 @@ const UNREADABLE: &[u8] = b"counted failures";
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
 /// `blue_page`).
-fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+fn gated_blue_page(p: &PlacedDocument, bytes: &std::sync::Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
+    let bytes = bytes.as_slice();
     let here = std::thread::current().id();
     let holder = *GATE_HOLDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if bytes == ONE_READ || bytes == UNREADABLE {

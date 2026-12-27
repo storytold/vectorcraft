@@ -4370,7 +4370,7 @@ mod mask_tests {
         }
         // The nested read uses a qualified key. Teach the loader about the fixture bytes so the
         // export can read them under that key instead of relying on the locally primed read.
-        vectorcraft_doc::placed_document::set_loader(|_, bytes| (bytes == b"scatter-tip").then(tip_art));
+        vectorcraft_doc::placed_document::set_loader(|_, bytes| (bytes.as_slice() == b"scatter-tip").then(tip_art));
         let mut linked = Document::new(100.0, 100.0);
         let tip = place_brush_file(&mut linked, "scatter-tip", Affine::IDENTITY, tip_art());
         let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art: tip, spacing: (160.0, 160.0), ..Default::default() }) };

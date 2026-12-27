@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::{Document, LinkInfo};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::EngineError;
 
-use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, shown_link, shown_path, write_file};
+use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file};
 use super::links::LinkBase;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
@@ -32,8 +33,9 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-/// A file of the package: its path in the package folder (`/` separators) and bytes.
-type Entry = (String, Vec<u8>);
+/// A file of the package: its path in the package folder (`/` separators) and bytes. A linked file
+/// copied as it is keeps the buffer it was read into.
+type Entry = (String, Arc<Vec<u8>>);
 
 /// `name`, else the first free `stem 2.ext`, `stem 3.ext`… (compared without case, as most
 /// desktop file systems do); the name is taken.
@@ -133,14 +135,14 @@ enum Carried {
 
 /// The native document that the linked file `name` (`bytes`) is, or carries as the editing data of
 /// a PDF, `.ai` or EPS file.
-fn carried_document(name: &str, bytes: &[u8]) -> Carried {
+fn carried_document(name: &str, bytes: &Arc<Vec<u8>>) -> Carried {
     let read = |data: &[u8]| vectorcraft_format::load(data).map_or(Carried::Unreadable, |d| Carried::Readable(Box::new(d)));
     if super::place::document::is_native(name, bytes) {
         return vectorcraft_format::load_file(bytes).map_or(Carried::Unreadable, |f| Carried::Readable(Box::new(f.doc)));
     }
     if super::place::document::is_pdf(name, bytes) {
         // A PDF that can't be opened may carry editing data all the same.
-        return match vectorcraft_pdf::open_pdf(bytes, None) {
+        return match vectorcraft_pdf::open_shared_pdf(bytes, None) {
             // Attachments left unsearched may list another editing file, which can't be checked.
             Ok(opened) if opened.editing_search_cut() => Carried::Unreadable,
             // An editing file listed whose data can't be resolved can't be checked either.
@@ -167,7 +169,7 @@ const UNREADABLE: &str = "a linked file's editing data can't be read to check it
 /// outside them (a relative path taken from the file's folder): the copy would name it. A file
 /// whose native document can't be read is refused, as its links can't be checked. The error names
 /// no file or folder.
-fn check_carried_scripts(name: &str, bytes: &[u8], path: &str) -> Result<()> {
+fn check_carried_scripts(name: &str, bytes: &Arc<Vec<u8>>, path: &str) -> Result<()> {
     if crate::file_access::current().is_none() {
         return Ok(());
     }
@@ -186,7 +188,7 @@ const FOLDER_OUTSIDE: &str = "a linked file's export folder is outside the read 
 /// the native document it is or carries ([`carried_document`]) keeps no Export for Screens folder
 /// outside them: a file copied as it is, a PDF, `.ai` or EPS file or a native document not
 /// rewritten, would name it. The error names no file or folder.
-fn check_carried_folder(name: &str, bytes: &[u8]) -> Result<()> {
+fn check_carried_folder(name: &str, bytes: &Arc<Vec<u8>>) -> Result<()> {
     if crate::file_access::current().is_none() {
         return Ok(());
     }
@@ -201,8 +203,9 @@ fn check_carried_folder(name: &str, bytes: &[u8]) -> Result<()> {
 
 /// The fonts of the type on `pages` of the PDF, `.ai` or EPS file `name` (`bytes`, found at
 /// `path`), and on the placed documents that art holds (an EPS file whose bytes a legacy `.ai` or
-/// EPS file includes), [`MAX_NESTED_PAGES`] deep; none for other files.
-fn page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages) -> Result<BTreeSet<super::fonts::UsedFont>> {
+/// EPS file includes), [`MAX_NESTED_PAGES`] deep; none for other files. A PDF is read without a copy
+/// of it.
+fn page_fonts(name: &str, bytes: &Arc<Vec<u8>>, path: &str, pages: &PlacedPages) -> Result<BTreeSet<super::fonts::UsedFont>> {
     nested_page_fonts(name, bytes, path, pages, 0)
 }
 
@@ -210,7 +213,7 @@ fn page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages) -> Resu
 const MAX_NESTED_PAGES: usize = 8;
 
 /// [`page_fonts`], `depth` placed documents in.
-fn nested_page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages, depth: usize) -> Result<BTreeSet<super::fonts::UsedFont>> {
+fn nested_page_fonts(name: &str, bytes: &Arc<Vec<u8>>, path: &str, pages: &PlacedPages, depth: usize) -> Result<BTreeSet<super::fonts::UsedFont>> {
     let mut fonts = BTreeSet::new();
     if super::place::document::is_pdf(name, bytes) || super::place::document::is_postscript(bytes) {
         for &(page, bounding, page_box) in pages {
@@ -248,7 +251,7 @@ fn nested_page_fonts(name: &str, bytes: &[u8], path: &str, pages: &PlacedPages, 
 /// as it is: a `.ai` file's editing data ([`super::place::document::editing_data`]), or the native
 /// document an EPS or PostScript file carries, which placing it reads. `None` for other files and
 /// for data that can't be read.
-fn editing_data(name: &str, bytes: &[u8]) -> Result<Option<Document>> {
+fn editing_data(name: &str, bytes: &Arc<Vec<u8>>) -> Result<Option<Document>> {
     let doc = crate::cancel::quiet(|| super::place::document::editing_data(name, bytes));
     crate::cancel::check()?;
     if doc.is_some() || !super::place::document::is_postscript(bytes) {
@@ -341,7 +344,7 @@ impl<'a> Collector<'a> {
                 let file = packaged_name(f.path(), &f.family, &f.style, data);
                 let file = free_name(&file, &mut self.font_names);
                 let i = self.entries.len();
-                self.entries.push((format!("Fonts/{file}"), data.to_vec()));
+                self.entries.push((format!("Fonts/{file}"), Arc::new(data.to_vec())));
                 copies.push(i);
                 self.fonts += 1;
                 i
@@ -488,7 +491,7 @@ impl<'a> Collector<'a> {
                                     options.include_linked = include_linked;
                                     let nested = super::fileio::with_readable_settings_folder(&nested);
                                     match vectorcraft_format::save_with(&nested, &options) {
-                                        Ok(rewritten) => bytes = rewritten,
+                                        Ok(rewritten) => bytes = share_file(rewritten),
                                         Err(e) => self.warn(
                                             &mut lines,
                                             format!(
@@ -767,7 +770,7 @@ fn collect_and_write(
     // The files are looked for where the links name them before the rebasing above.
     collector.collect(&mut doc, &doc_path, &doc_name, 0, false, Some((looked, base)))?;
     let mut entries = std::mem::take(&mut collector.entries);
-    entries.insert(0, (doc_name.clone(), vectorcraft_format::save_file(&doc)));
+    entries.insert(0, (doc_name.clone(), share_file(vectorcraft_format::save_file(&doc))));
     let mut taken = std::mem::take(&mut collector.taken);
     let lines = collector.sections.concat();
     let missing = std::mem::take(&mut collector.missing);
@@ -783,7 +786,7 @@ fn collect_and_write(
         let mut text = format!("Package: {doc_name}\nFrom: {}\n\n", shown_path(&doc_path));
         lines.iter().for_each(|l| text.push_str(&format!("{l}\n")));
         text.push_str(&info);
-        entries.push((report_name, text.into_bytes()));
+        entries.push((report_name, Arc::new(text.into_bytes())));
     }
 
     let files: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();

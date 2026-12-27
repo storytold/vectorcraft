@@ -43,7 +43,7 @@ pub(crate) use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
 pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
-use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
+use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, ids_param, object_param, str_param, switch_or, text_param};
 
@@ -395,7 +395,7 @@ struct Found {
     /// were read.
     settled: Option<u64>,
     /// Read when telling whether it changed needed them.
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<Vec<u8>>>,
     /// `path` relative to the folder of [`LinkBase::relative`], when [`locate`] had that file.
     relative: Option<Option<String>>,
 }
@@ -436,11 +436,12 @@ impl<'a> LinkBase<'a> {
 }
 
 impl Found {
-    /// The file's bytes (read now unless already read).
-    fn read(&mut self) -> Result<Vec<u8>> {
+    /// The file's bytes (read now unless already read), in a buffer that what is read from them can
+    /// keep.
+    fn read(&mut self) -> Result<Arc<Vec<u8>>> {
         match self.bytes.take() {
             Some(b) => Ok(b),
-            None => read_file(&self.path),
+            None => read_file(&self.path).map(fileio::share_file),
         }
     }
 
@@ -836,8 +837,8 @@ pub(crate) struct LinkedFile {
     /// Nested links must be resolved against this folder, not the obsolete original path.
     pub found_path: Option<String>,
     /// Read from where the file is found, else the pixels the document holds when they are the
-    /// file's own; `None` when neither.
-    pub bytes: Option<Vec<u8>>,
+    /// file's own (the buffer the document holds); `None` when neither.
+    pub bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// Every file the linked images of `d` (looking from `base`) show, in the layers, symbols and
@@ -861,7 +862,7 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
             let own = |b: &&ImageBlob| !b.is_proxy() && (named.is_some_and(|f| f.mime == b.mime) || postscript(b));
             let found = locate(&g.link, base);
             let found_path = found.as_ref().map(|f| f.path.clone());
-            let bytes = found.and_then(|mut f| f.read().ok()).or_else(|| d.images.get(&g.key).filter(own).map(|b| b.bytes.to_vec()));
+            let bytes = found.and_then(|mut f| f.read().ok()).or_else(|| d.images.get(&g.key).filter(own).map(|b| b.bytes.clone()));
             LinkedFile { path: g.link.path.clone(), name: g.link.name().to_string(), found_path, bytes }
         })
         .collect()
@@ -1554,9 +1555,10 @@ impl OutputImageCache {
         if self.svg_reads.is_some() {
             self.svg_dcs_sources.insert(file.path.clone(), Some(is_dcs));
         }
-        let mut image = if is_dcs { dcs::read(&bytes, Some(&file.path)).map(|art| art.img) } else { fileio::raster_image(&bytes) }.ok()?;
+        let mut image =
+            if is_dcs { dcs::read(&bytes, Some(&file.path)).map(|art| art.img) } else { FileBytes::Shared(&bytes).raster_image() }.ok()?;
         image.blob = readable(image.blob, kept_unread(&bytes), false).ok()?;
-        let bytes = if bytes.as_slice() == image.blob.bytes.as_slice() { image.blob.bytes.clone() } else { Arc::new(bytes) };
+        let bytes = if bytes == image.blob.bytes { image.blob.bytes.clone() } else { bytes };
         Some(DecodedOutputImage { bytes, image, hash })
     }
 }
@@ -1827,8 +1829,9 @@ impl ShownInks {
 /// image ([`super::place::dcs::raster`]); an error when its pixels can't be read ([`readable`]). With
 /// `inks`, it has its preview, a CMYK image's in the colors they show ([`ShownInks::preview`]); an
 /// image read to be embedded needs none. A PNG or TIFF that Unembed wrote from a PSD or PSB file's
-/// image is read with the clipping path it keeps ([`fileio::raster_image`]).
-fn linked_image(bytes: &[u8], path: Option<&str>, inks: Option<&ShownInks>) -> Result<RasterImage> {
+/// image is read with the clipping path it keeps ([`fileio::raster_image`]). An image that keeps its
+/// file's bytes holds `bytes` itself.
+fn linked_image(bytes: &Arc<Vec<u8>>, path: Option<&str>, inks: Option<&ShownInks>) -> Result<RasterImage> {
     let mut img = super::place::dcs::raster(bytes, path)?;
     if let Some(inks) = inks {
         img.blob = inks.preview(img.blob);
@@ -2468,7 +2471,7 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
     // are: on this computer or the document's own share only, so choosing a data set can't make
     // the app connect to another computer.
     let path = fileio::document_path(path, doc_path).map_err(|r| EngineError::Other(format!("the image `{path}` isn't followed: {r}")))?;
-    let bytes = read_file(&path)?;
+    let bytes = fileio::share_file(read_file(&path)?);
     let policies = fileio::ImagePolicies::of(d);
     let mut img = linked_image(&bytes, Some(&path), Some(&ShownInks::taken_in(&policies)))?;
     let note = policies.choose_shown_profile(&mut img);
@@ -2528,8 +2531,8 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let data = text_param(p, "dataBase64", C)?.ok_or_else(|| bad(C, "give dataBase64"))?;
-    let bytes = vectorcraft_format::base64_decode(data).ok_or_else(|| bad(C, "bad dataBase64"))?;
-    let (mut img, kept_colors) = fileio::ImagePolicies::of(doc).embedded(fileio::raster_image(&bytes)?)?;
+    let bytes = fileio::share_file(vectorcraft_format::base64_decode(data).ok_or_else(|| bad(C, "bad dataBase64"))?);
+    let (mut img, kept_colors) = fileio::ImagePolicies::of(doc).embedded(FileBytes::Shared(&bytes).raster_image()?)?;
     img.blob = readable_and_kept(img.blob, kept_unread(&bytes), false)?;
     let kept_colors = kept_colors.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
     let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).collect();
@@ -3343,7 +3346,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let bytes = if (preview && !eps_preview) || f.bytes.is_some() { f.read().ok() } else { None };
                 if preview && !eps_preview {
                     let inks = ShownInks::in_document(d, g.own_profile);
-                    let Some((b, img)) = bytes.as_deref().and_then(|b| Some((b, linked_image(b, Some(&f.path), Some(&inks)).ok()?))) else {
+                    let Some((b, img)) = bytes.as_ref().and_then(|b| Some((b, linked_image(b, Some(&f.path), Some(&inks)).ok()?))) else {
                         out.missing.extend(row);
                         continue;
                     };
@@ -4103,7 +4106,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut profile_notes = ProfileNotes::default();
     let mut checked = vec![];
     for (ids, path) in files {
-        let bytes = read_file(&path)?;
+        let bytes = fileio::share_file(read_file(&path)?);
         // Images show the file; placed documents each show their artboard or page of it.
         let mut images = RelinkImageGroups::new();
         let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
@@ -5382,11 +5385,11 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
     fileio::FORMATS.iter().find(|f| f.raster && f.mime == blob.mime).map_or("png", |f| f.extensions.first().copied().unwrap_or("png"))
 }
 
-/// The bytes of embedded image `blob` in the format of extension `ext`: its own bytes when it is
+/// The bytes of embedded image `blob` in the format of extension `ext`: its own buffer when it is
 /// stored in that format, else converted ([`convert_image`]).
-fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Vec<u8>, String> {
+fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Arc<Vec<u8>>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.to_vec()) } else { convert_image(blob, ext, colorized, cmyk_profile) }
+    if same { Ok(blob.bytes.clone()) } else { convert_image(blob, ext, colorized, cmyk_profile).map(fileio::share_file) }
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -6446,6 +6449,78 @@ mod tests {
         write(&path, &png(40, 20, [1, 2, 3]));
         let c = read();
         assert!(!Arc::ptr_eq(&a.blob.bytes, &c.blob.bytes));
+    }
+
+    /// The image or placed document read for a link keeps the buffer its file was read into.
+    #[test]
+    fn what_is_read_for_a_link_keeps_the_files_buffer() {
+        let dir = Folder::new("kept-buffer");
+        let (picture, card) = (dir.file("pic.png"), dir.file("card.vectorcraft"));
+        write(&picture, &png(40, 20, RED));
+        write(&card, &vectorcraft_format::save_file(&Document::new(40.0, 20.0)));
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 20,
+            xf: Affine::IDENTITY,
+            link: Some(LinkInfo::new(picture)),
+            placement: PlacementOptions::default(),
+            pixels: None,
+        };
+        let placed = PlacedDocument {
+            link: LinkInfo { page: Some(1), ..LinkInfo::new(card) },
+            key: "card".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        for kind in [NodeKind::Image(Box::new(image)), NodeKind::PlacedDocument(Box::new(placed))] {
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, kind)).unwrap();
+        }
+        let groups = groups(&d, None);
+        assert_eq!(groups.len(), 2);
+        for g in groups {
+            let mut found = found_at(g.link.path.clone()).unwrap();
+            let bytes = found.read().unwrap();
+            found.bytes = Some(bytes.clone());
+            let kept = match read_for(&d, &mut found, &g, "links.update", &mut ImageReads::new()).unwrap() {
+                Read::Image((_, img)) => img.blob.bytes,
+                Read::Document(_, source) => source.blob.bytes,
+            };
+            assert!(Arc::ptr_eq(&kept, &bytes), "{}", g.link.path);
+        }
+    }
+
+    /// The pixels the document holds stand for a missing file in a package, and an embedded image is
+    /// written in its own format, without a copy of them.
+    #[test]
+    fn a_document_shares_the_pixels_it_holds() {
+        let dir = Folder::new("held-pixels");
+        let mut d = Document::new(100.0, 100.0);
+        let (id, layer) = (d.alloc_id(), d.default_layer());
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 20,
+            xf: Affine::IDENTITY,
+            link: Some(LinkInfo::new(dir.file("gone.png"))),
+            placement: PlacementOptions::default(),
+            pixels: None,
+        };
+        d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+        d.images.insert("pic".into(), ImageBlob::png(png(40, 20, RED)));
+        let blob = &d.images["pic"];
+        let files = linked_files(&d, LinkBase::default());
+        let [file] = files.as_slice() else { panic!("one linked file") };
+        assert_eq!(file.found_path, None);
+        assert!(file.bytes.as_ref().is_some_and(|bytes| Arc::ptr_eq(bytes, &blob.bytes)));
+        assert!(Arc::ptr_eq(&unembed_bytes(blob, "png", false, false).unwrap(), &blob.bytes));
     }
 
     /// The colors of inks that became RGB are those of the content they were read from: groups that show

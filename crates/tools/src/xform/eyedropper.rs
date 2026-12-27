@@ -2562,6 +2562,7 @@ mod tests {
         use craft_geom::shapes::rectangle;
         use vectorcraft_doc::Appearance;
         placed::set_loader(|pd, bytes| {
+            let bytes = bytes.as_slice();
             if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
                 LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
             }
