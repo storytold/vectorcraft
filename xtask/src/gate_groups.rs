@@ -31,7 +31,13 @@ pub struct GateGroup {
 /// the build, and that of vectorcraft-ui-egui 8 minutes later. Every group waits for the first when a
 /// change reaches it, and `interface` and `rest` also for the second.
 pub const GATE_GROUPS: &[GateGroup] = &[
-    GateGroup { name: "interface", group: Group::Targets(&[(Targets::All, &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests"])]) },
+    GateGroup {
+        name: "interface",
+        group: Group::Targets(&[(
+            Targets::All,
+            &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"],
+        )]),
+    },
     GateGroup {
         name: "engine",
         group: Group::Targets(&[(

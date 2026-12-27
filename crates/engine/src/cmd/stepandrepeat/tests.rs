@@ -557,24 +557,6 @@ fn cut_bridges_with_an_extreme_count_leave_room_for_the_cuts() {
 }
 
 #[test]
-fn cut_bridges_respect_micropoint_spacing_maxima() {
-    use craft_geom::kurbo::{BezPath, ParamCurveArclen as _};
-
-    let square = PathData::from_bezpath(&BezPath::from_svg("M0 0H0.00001V0.00001H0Z").unwrap());
-    for (placement, expected_count) in [("even", 10), ("extremes", 12)] {
-        let (spacing, width) = (4.1e-6, 1.9e-6);
-        // Stroke checks refuse gaps this small, so measure the spacing without a stroke.
-        let bridges = bridges::Bridges { width, frequency: bridges::Frequency::Spacing(spacing), at_extremes: placement == "extremes" };
-        let path = bridges.cut(&square, &[], |_| Ok(())).unwrap();
-        assert_eq!(path.subpaths.len(), expected_count, "{placement}");
-        for span in &path.subpaths {
-            let length: f64 = PathData::single(span.clone()).to_bezpath().segments().map(|seg| seg.arclen(1e-12)).sum();
-            assert!(!span.closed && length + width <= spacing + 1e-12, "{placement} must leave open spans within the requested spacing");
-        }
-    }
-}
-
-#[test]
 fn cut_bridges_keep_clear_of_corners_between_extremes() {
     use craft_geom::kurbo::ParamCurveArclen as _;
     use vectorcraft_doc::LineCap;

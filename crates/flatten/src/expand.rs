@@ -1,0 +1,993 @@
+//! Pattern fills as the tiles they paint, and live art with what it draws baked in.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use craft_geom::{Affine, PathData, Rect};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
+use vectorcraft_doc::pattern::{MAX_TILE_WORK, PatternDef, art_size, place_art};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
+use vectorcraft_engine_base::{EngineError, Result};
+use vectorcraft_render::effects::is_id_seeded as seeded;
+
+use crate::clipping::as_clipping_path;
+use crate::outline::{assemble, node_path, replace_leaves, stroke_brush, styled_copy, try_outline_strokes, with_transparency};
+
+/// The definition and placement of a visible pattern fill whose pattern `d` defines.
+pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a FillLayer, &'d PatternDef, Affine)> {
+    match i {
+        AppearanceItem::Fill(f) if f.visible => match &f.paint {
+            Paint::Pattern { pattern, xf } => Some((f, d.pattern(pattern)?, *xf)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Makes the live shapes in `n` plain paths, and the flares and generated art objects plain groups
+/// of their parts.
+pub fn drop_live(n: &mut Node) {
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = None;
+    }
+    if n.extras().flare.is_some() {
+        n.extras_mut().flare = None;
+    }
+    if n.extras().generated.is_some() {
+        n.extras_mut().generated = None;
+    }
+    if let Some(ch) = n.children_mut() {
+        for c in ch.iter_mut() {
+            drop_live(Arc::make_mut(c));
+        }
+    }
+}
+
+/// Path `l`, which live-effect plug-ins paint, as the art the canvas draws
+/// ([`reshape`](vectorcraft_render::effects::reshape)) with ids of its own, each piece of the art
+/// replaced by what `expand` makes of it (`expand` gets the piece and how many objects it may become;
+/// `None` keeps the piece with its own paints). `None` when the art would hold more than `budget`
+/// objects or no piece expands.
+pub fn expand_pieces(d: &mut Document, l: &Node, budget: usize, mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>) -> Option<Node> {
+    let art = vectorcraft_render::effects::reshape(Some(d), l, None)?;
+    let mut art = d.reid(&art);
+    art.locked = l.locked;
+    let mut left = budget.checked_sub(art.count_with_masks())?;
+    let mut expanded = false;
+    expand_piece_leaves(d, &mut art, &mut left, &mut expanded, &mut expand);
+    expanded.then_some(art)
+}
+
+/// Replace each path and compound path under `n` (`n` included) by what `expand` makes of it, in
+/// paint order. `left` is how many more objects the art may hold, and `expanded` is set when a path
+/// is replaced.
+fn expand_piece_leaves(
+    d: &mut Document,
+    n: &mut Node,
+    left: &mut usize,
+    expanded: &mut bool,
+    expand: &mut impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
+) {
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        let room = *left + n.count_with_masks();
+        if let Some(new) = expand(d, n, room) {
+            *left = room.saturating_sub(new.count_with_masks());
+            *n = new;
+            *expanded = true;
+        }
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
+        expand_piece_leaves(d, Arc::make_mut(c), left, expanded, expand);
+    }
+}
+
+/// Path `l` as the canvas paints its fills and strokes: its visible geometry effects applied to its
+/// path (a plain path then), and every geometry effect of its own removed, with each raster effect
+/// following the Transform effects after it
+/// ([`without_geometry`](vectorcraft_render::effects::without_geometry)) and those of its fills and
+/// strokes following its Transform effects
+/// ([`follow_items`](vectorcraft_render::effects::follow_items)). `None` when it has no
+/// visible geometry effect. The swatches and patterns that live-effect plug-ins painting their
+/// pieces name are looked up in `doc`. This merges the pieces of such a plug-in into one path, so a
+/// path that one paints goes through [`expand_pieces`] instead.
+pub fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
+    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, without_geometry};
+    if !has_geometry(&l.appearance.effects) {
+        return None;
+    }
+    let (path, _) = node_path(l)?;
+    let (g, carry) = apply_geometry_carrying(&l.appearance.effects, &path, path.bounds()?, &GeomContext { doc: Some(doc), ..GeomContext::of(l) });
+    let mut m = with_path(l, g);
+    // Its gradients move with the outline, as the canvas paints them.
+    if carry.moves(&m.appearance) {
+        carry.apply(&mut m.appearance);
+    }
+    // So do the raster effects of it and of its fills and strokes, by the Transform effects that
+    // moved it.
+    carry.hide_skipped(&mut m.appearance.effects);
+    vectorcraft_render::effects::follow_items(&mut m);
+    m.appearance.effects = without_geometry(&m.appearance.effects, l.id.0);
+    Some(m)
+}
+
+/// Path `l` (outline `path`, box `bounds`) as its fill `item` paints it on the canvas, with its
+/// outline, box and fill: when the fill has visible geometry effects, `l` with the outline they
+/// make of `path` as a plain path, that outline's box, and the fill with its gradient moved along
+/// with the outline.
+pub fn fill_shape(doc: &Document, l: &Node, item: &AppearanceItem, path: &PathData, bounds: Rect) -> Option<(Node, PathData, Rect, AppearanceItem)> {
+    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry};
+    if !has_geometry(item.effects()) {
+        return Some((l.clone(), path.clone(), bounds, item.clone()));
+    }
+    // In the fill's context, as drawing runs them: a plug-in effect is told which fill it is on.
+    let (outline, carry) = apply_geometry_carrying(item.effects(), path, bounds, &GeomContext { doc: Some(doc), ..GeomContext::of(l) }.item(item));
+    let b = outline.bounds()?;
+    let mut one = Appearance { items: vec![item.clone()], ..Default::default() };
+    if carry.moves(&one) {
+        carry.apply(&mut one);
+    }
+    let mut moved = one.items.pop().unwrap_or_else(|| item.clone());
+    carry.hide_skipped(moved.effects_mut());
+    Some((with_path(l, outline.clone()), outline, b, moved))
+}
+
+/// Path or compound path `l` with `path` as its path, a plain path.
+fn with_path(l: &Node, path: PathData) -> Node {
+    let mut m = l.clone();
+    m.kind = match &l.kind {
+        NodeKind::Path { rule, clipping, guide, .. } => NodeKind::Path { path, rule: *rule, live: None, clipping: *clipping, guide: *guide },
+        NodeKind::Compound { rule, .. } => NodeKind::Path { path, rule: *rule, live: None, clipping: false, guide: false },
+        k => k.clone(),
+    };
+    m.set_clipping_path(l.is_clipping_path());
+    m
+}
+
+/// Fills and strokes `items` of path `l` that stay beside its expanded fills, on a copy of the path
+/// ([`styled_copy`]). When a Transform effect of theirs has Random on, their geometry effects are
+/// applied first: the effect takes its shares from the id of `l`, and the copy gets a new one.
+/// Strokes stay strokes, those of no weight too: their effects can still draw. The pieces of a path
+/// do not knock each other out: Knockout Group acts on a group's members.
+pub fn unexpanded_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
+    let random = items.iter().any(|i| i.effects().iter().any(seeded));
+    let copy = styled_copy(d, l, items);
+    if !random {
+        return copy;
+    }
+    let mut own = copy.clone();
+    own.id = l.id;
+    match vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own) {
+        Some(baked) => d.reid(&Node { knockout: vectorcraft_doc::Knockout::Off, ..baked }),
+        None => copy,
+    }
+}
+
+/// The effects of fill `f` of path `l` that stay on its expanded art: all but its geometry effects,
+/// which shape the outline it paints ([`fill_shape`]), with each raster effect following the
+/// Transform effects after it ([`without_geometry`](vectorcraft_render::effects::without_geometry)).
+pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
+    vectorcraft_render::effects::without_geometry(&f.effects, l.id.0)
+}
+
+/// Expand the pattern fills under `root` that paint a transparent or colorized image into the tiles they paint
+/// ([`expand_patterns_where`]), so each tile image becomes an object of its own; the other
+/// pattern fills stay. A tile image counts when its key is in `see_through` (it has see-through
+/// pixels), when it has a colorize paint that `colorize` counts, or when it, a group
+/// in the tile art, the fill, the shape or a group the shape is in has opacity or a blending
+/// mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are expanded
+/// first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
+/// groups or layers and in template layers stay as they are. A pattern fill in tile art counts
+/// too, down to the [`PATTERN_LEVELS`] the canvas draws, and the tile art the expansion makes is
+/// expanded again for it. A pattern fill stays, and a live object stays live, when its art would
+/// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects.
+/// Returns how many objects changed.
+pub fn expand_transparent_image_patterns(
+    d: &mut Document,
+    root: NodeId,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+) -> Result<usize> {
+    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::MAX_GENERATED)
+}
+
+/// [`expand_transparent_image_patterns`] with the expanded art held to `budget` objects.
+pub fn expand_transparent_image_patterns_within(
+    d: &mut Document,
+    root: NodeId,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    budget: usize,
+) -> Result<usize> {
+    let mut changed = 0;
+    let made = std::cell::Cell::new(0usize);
+    // Each pass brings the patterns in the expanded tiles' art up one level.
+    for levels in (1..=PATTERN_LEVELS).rev() {
+        let live = expand_live_with_transparent_image_patterns(d, root, see_through, colorize, levels, &made, budget)?;
+        let (_, n) = replace_leaves(d, root, |d, l| {
+            // Past the budget, and for most leaves, which have no pattern fill, skip the ancestry walk.
+            if made.get() >= budget || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()) {
+                return Ok(None);
+            }
+            // The expanded art would be shown.
+            if !d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).all(drawn) {
+                return Ok(None);
+            }
+            let which = |d: &Document, i: &AppearanceItem| transparent_pattern_paint(d, l, i, see_through, colorize, levels, false);
+            let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
+            // The copies of the shape's other items count too.
+            let count = art.count_with_masks();
+            if count > budget - made.get() {
+                return Ok(None);
+            }
+            made.set(made.get() + count);
+            Ok(Some(art))
+        })?;
+        if live + n == 0 {
+            break;
+        }
+        changed += live + n;
+    }
+    Ok(changed)
+}
+
+/// How many levels of patterns the canvas draws: a pattern fill in the art of a pattern, and so
+/// on, as [`vectorcraft_render`] draws them.
+const PATTERN_LEVELS: u32 = 3;
+
+/// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
+/// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
+pub fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
+    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize, false))
+}
+
+/// Whether `n`, art of `d`, is or holds a shown path or compound path (in groups, blends,
+/// envelopes, repeats and Intertwine groups) with a pattern fill that
+/// [`transparent_pattern_paint`] counts. With `painted_clips`, include patterns painted by clipping
+/// paths when checking entire groups for flattening. Guides and template layers do not count.
+pub fn holds_transparent_image_patterns(
+    d: &Document,
+    n: &Node,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    painted_clips: bool,
+) -> bool {
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS, painted_clips, false)
+}
+
+/// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
+fn holds_transparent_image_patterns_within(
+    d: &Document,
+    n: &Node,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    levels: u32,
+    painted_clips: bool,
+    clip_child: bool,
+) -> bool {
+    if !drawn(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } => false,
+        NodeKind::Path { clipping: true, .. } if !painted_clips => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
+            n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
+        }
+        _ => n.children().is_some_and(|children| {
+            children.iter().enumerate().any(|(index, child)| {
+                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, index == 0 && n.clips())
+            })
+        }),
+    }
+}
+
+/// Whether `n` is shown and isn't a template layer.
+fn drawn(n: &Node) -> bool {
+    n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+}
+
+/// Fresh ids for everything under `n`: copies of the same art share theirs.
+pub fn fresh_ids(d: &mut Document, n: &mut Node) {
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            let c = Arc::make_mut(c);
+            d.set_fresh_id(c);
+            fresh_ids(d, c);
+        }
+    });
+}
+
+/// Expand the shown blends, envelopes, repeats and Intertwine groups under `root` that hold a
+/// pattern fill [`holds_transparent_image_patterns_within`] counts with `levels` into the art the exporters write for
+/// them ([`expand_live_deep`](vectorcraft_render::effects::expand_live_deep), under one budget for
+/// everything nested in each), so the shapes they draw are leaves. The objects that art holds count
+/// in `made`, and an object whose art would take `made` past `budget` stays live. Returns how many
+/// were expanded.
+fn expand_live_with_transparent_image_patterns(
+    d: &mut Document,
+    root: NodeId,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    levels: u32,
+    made: &std::cell::Cell<usize>,
+    budget: usize,
+) -> Result<usize> {
+    fn outermost(
+        d: &Document,
+        n: &Node,
+        see_through: &BTreeSet<String>,
+        colorize: &dyn Fn(&Document, &Node) -> bool,
+        levels: u32,
+        out: &mut Vec<NodeId>,
+    ) {
+        if !drawn(n) {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels, false, false) {
+                    out.push(n.id);
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                children.iter().for_each(|c| outermost(d, c, see_through, colorize, levels, out));
+            }
+            _ => {}
+        }
+    }
+    let mut live = vec![];
+    if let Some(n) = d.node(root) {
+        outermost(d, n, see_through, colorize, levels, &mut live);
+    }
+    let mut count = 0;
+    for id in &live {
+        if made.get() >= budget {
+            break;
+        }
+        let Some(n) = d.node(*id) else { continue };
+        let _marks = crate::intertwine::marks_around(d, *id);
+        // Random Transform effects take their seed from the ids: bake them first ([`bake_seeded`]),
+        // and leave the object live when that can't be done.
+        let art = crate::intertwine::evaluated_for(d, *id, || Ok(vectorcraft_render::effects::expand_live_deep(Some(d), n)))?;
+        let Some(mut g) = bake_seeded(d, &art) else { continue };
+        // An object whose art would take the expanded art past the budget stays live.
+        let size = g.count_with_masks();
+        if size > budget - made.get() {
+            continue;
+        }
+        made.set(made.get() + size);
+        g.id = *id;
+        if vectorcraft_doc::live::draws_as_one_element(n) {
+            g.knockout = vectorcraft_doc::live::group_knockout(n, crate::envelope::in_knockout_group(d, *id));
+        }
+        vectorcraft_render::effects::settle_object_pieces(d, &mut g, crate::analysis::in_clipping_path(d, *id));
+        fresh_ids(d, &mut g);
+        *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Whether a pattern painted by `i` holds transparency, including the paint and shape opacity
+/// and blending mode. With `include_stroke`, also check a clipping path's painted stroke.
+fn transparent_pattern_paint(
+    d: &Document,
+    l: &Node,
+    i: &AppearanceItem,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    levels: u32,
+    include_stroke: bool,
+) -> bool {
+    let shape = d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).any(blended);
+    pattern_paint_holds_transparent_image(d, i, see_through, colorize, shape, levels, include_stroke)
+}
+
+/// Whether `i` paints pattern tiles with transparency down to `levels` patterns.
+fn pattern_paint_holds_transparent_image(
+    d: &Document,
+    i: &AppearanceItem,
+    keys: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    on: bool,
+    levels: u32,
+    include_stroke: bool,
+) -> bool {
+    if levels == 0 || !i.visible() || matches!(i, AppearanceItem::Stroke(stroke) if !include_stroke || stroke.width <= 0.0) {
+        return false;
+    }
+    let Paint::Pattern { pattern, .. } = i.paint() else { return false };
+    let Some(def) = d.pattern(pattern) else { return false };
+    let on = on || i.opacity() < 1.0 || i.blend() != BlendMode::Normal;
+    def.art.iter().any(|a| transparent_image(d, a, keys, colorize, on, levels - 1))
+}
+
+/// Whether `n` has opacity or a blending mode of its own.
+fn blended(n: &Node) -> bool {
+    n.opacity < 1.0 || n.blend != BlendMode::Normal
+}
+
+/// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
+/// painted shapes, or pattern fills containing such art down to `levels` patterns. `on` carries
+/// object and group opacity, blending and opacity masks into the art they contain. Hidden art
+/// doesn't count.
+fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
+    if !n.visible {
+        return false;
+    }
+    let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
+    match &n.kind {
+        NodeKind::Image(im) => {
+            let shown = d.shown_image(n, im);
+            let colorized = n.extras().colorize.is_some() && d.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize);
+            let counted = n.extras().colorize.is_some() && colorize(d, n);
+            // A colorized image that `colorize` leaves out is written in its color.
+            on || counted || (!colorized && (keys.contains(&im.key) || keys.contains(&shown.key)))
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
+                || n.appearance.items.iter().any(|i| pattern_paint_holds_transparent_image(d, i, keys, colorize, on, levels, false))
+        }
+        NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
+        _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
+    }
+}
+
+/// The engine's `expand_patterns` for only the pattern fills `which` picks: the others stay like the other
+/// items, as does a pattern fill whose tiles would take the tiles of `l` past `budget` objects or
+/// whose tiles have a stroke that cannot be outlined for placement. A
+/// path that live-effect plug-ins paint is expanded piece by piece ([`expand_pieces`]).
+pub fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
+    if vectorcraft_render::effects::has_painted_effects(l) {
+        return expand_pieces(d, l, budget, |d, piece, room| expand_piece_patterns(d, piece, &which, room));
+    }
+    expand_piece_patterns(d, l, which, budget)
+}
+
+/// [`expand_patterns_where`] of a path with no live-effect plug-in that paints what it returns.
+fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
+    if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some() && which(d, i))
+    {
+        return None;
+    }
+    let reshaped = reshaped(d, l);
+    let l = reshaped.as_ref().unwrap_or(l);
+    let (path, _) = node_path(l)?;
+    let bounds = path.bounds()?;
+    let mut parts = vec![];
+    let mut rest = vec![];
+    let mut expanded = false;
+    // What `assemble` adds around the tiles when every picked fill expands: a copy of the path for
+    // each run of other items, a group around the parts and one for the path's transparency, and
+    // the path's opacity mask.
+    let (mut copies, mut run, mut picked) = (0usize, false, vec![]);
+    for i in &l.appearance.items {
+        if let Some((f, _, _)) = pattern_fill(d, i).filter(|_| which(d, i)) {
+            run = false;
+            picked.push(f.opacity < 1.0 || f.blend != BlendMode::Normal);
+        } else if i.visible() && !i.paint().is_none() && !run {
+            (copies, run) = (copies + 1, true);
+        }
+    }
+    let group = copies + picked.len() > 1 || !l.appearance.effects.is_empty();
+    // A lone tile group with transparency of its own goes in a group for the path's.
+    let transparency = blended(l) && !group && picked.first().is_some_and(|b| *b);
+    let around = copies.saturating_mul(l.count()) + usize::from(group) + usize::from(transparency) + l.count_with_masks().saturating_sub(l.count());
+    let mut left = budget.saturating_sub(around);
+    // A fill that expands while others follow leaves room for the copy and group that those take
+    // if they don't fit, and once one doesn't fit, the ones after it stay too.
+    let (mut later, mut full) = (picked.len(), false);
+    for item in &l.appearance.items {
+        let fill = pattern_fill(d, item).filter(|_| which(d, item)).map(|(f, def, xf)| (f, def.clone(), xf));
+        later -= usize::from(fill.is_some());
+        let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
+        let tiles = fill.filter(|_| !full).and_then(|(f, def, xf)| {
+            let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
+            let Some(t) = pattern_tiles(d, &def, xf, bounds, room) else {
+                full = true;
+                return None;
+            };
+            (!t.is_empty()).then_some((f, fl, t, def))
+        });
+        let art = tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def));
+        full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
+        let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
+            if item.visible() && !item.paint().is_none() {
+                rest.push(item.clone());
+            }
+            continue;
+        };
+        left -= art.count_with_masks();
+        if !rest.is_empty() {
+            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
+        }
+        parts.push(art);
+        expanded = true;
+    }
+    if !expanded {
+        return None;
+    }
+    if !rest.is_empty() {
+        parts.push(unexpanded_copy(d, l, rest));
+    }
+    assemble(d, l, parts)
+}
+
+/// The tiles pattern `def` placed by `xf` lays over `bounds` in document `d`, as the canvas draws
+/// them: their stroke weights and effects scale with the pattern, and when it also turns, flips,
+/// stretches or shears them, the strokes (brushed ones included) and geometry effects of their
+/// paths and opacity masks become filled art and their live shapes become plain paths first. The
+/// same happens when it scales art with geometry effects (Roughen's detail, for one, is per inch
+/// and does not scale). No tiles when it turns, flips, stretches or shears art with raster or 3D
+/// effects or with a geometry effect on a group or type, or scales art with a geometry effect on a
+/// group or type, which the canvas draws turned or scaled with the tile and live effects would
+/// not, and when it does more than move art that holds a symbol instance, whose strokes the canvas
+/// draws scaled with the tile and an instance does not scale. Random Transform effects and brushes
+/// that vary at random in the art are baked first ([`seeds_baked`], [`random_brushes_baked`]).
+/// A stroke that cannot be outlined for placement also yields no tiles, and so do tiles that would
+/// hold more than [`MAX_TILE_WORK`] objects and points.
+/// `None` when the tiles would hold more than `budget` objects.
+fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Vec<Node>> {
+    if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
+        return Some(vec![]);
+    }
+    let Some(def) = seeds_baked(d, def) else {
+        return Some(vec![]);
+    };
+    let brushes = vectorcraft_brush::library(d);
+    let Some(def) = random_brushes_baked(d, &brushes, def) else {
+        return Some(vec![]);
+    };
+    let def = &*def;
+    let per_tile = def.art.iter().map(|a| a.count_with_masks()).sum::<usize>();
+    let count = def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).len();
+    if count.saturating_mul(per_tile) > budget {
+        return None;
+    }
+    if !def.copies_fit(count) {
+        return Some(vec![]);
+    }
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() };
+    if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
+        return Some(def.instances_in_with(xf, bounds, scaling));
+    }
+    if def.art.iter().any(|a| has_unbakeable_effects(a)) {
+        return Some(vec![]);
+    }
+    let placed = Scaling { patterns: true, ..Scaling::default() };
+    let mut tiles = def.instances_in_with(Affine::IDENTITY, xf.inverse().transform_rect_bbox(bounds), placed);
+    // Outlined strokes and effects can make more objects than the art had.
+    let (mut left, mut work) = (budget, MAX_TILE_WORK);
+    for t in &mut tiles {
+        let Some(art) = prepared(d, &brushes, t) else {
+            return Some(vec![]);
+        };
+        *t = art;
+        left = left.checked_sub(t.count_with_masks())?;
+        let Some(rest) = work.checked_sub(art_size(t)) else {
+            return Some(vec![]);
+        };
+        work = rest;
+        place_art(t, xf, scaling);
+    }
+    Some(tiles)
+}
+
+/// Pattern `def` with each path in its art (opacity masks included) that has a random Transform
+/// effect baked into filled art ([`try_bake_appearance`](vectorcraft_render::effects::try_bake_appearance))
+/// while it keeps its own id: the effect takes its seed from the id, and the canvas draws the art
+/// with those ids for every tile, while the tiles get ids of their own. `None` when something
+/// other than a path has such an effect or a stroke cannot be outlined. The swatches and patterns
+/// that live-effect plug-ins painting their pieces name are looked up in `d`.
+fn seeds_baked<'a>(d: &Document, def: &'a PatternDef) -> Option<std::borrow::Cow<'a, PatternDef>> {
+    if !def.art.iter().any(|a| has_seeded(a)) {
+        return Some(std::borrow::Cow::Borrowed(def));
+    }
+    let mut def = def.clone();
+    def.art = def.art.iter().map(|a| bake_seeded(d, a).map(Arc::new)).collect::<Option<_>>()?;
+    Some(std::borrow::Cow::Owned(def))
+}
+
+/// Pattern `def` with each path in its art (opacity masks included) whose stroke has a brush that
+/// varies at random ([`draws_random_art`]) [`prepared`] where the pattern defines it: the brush
+/// takes its seed from the path's points, and the canvas draws the art there for every tile.
+/// `None` when a stroke cannot be outlined.
+fn random_brushes_baked<'a>(
+    d: &mut Document,
+    brushes: &[vectorcraft_brush::Brush],
+    def: std::borrow::Cow<'a, PatternDef>,
+) -> Option<std::borrow::Cow<'a, PatternDef>> {
+    if !def.art.iter().any(|a| has_random_brush(d, brushes, a)) {
+        return Some(def);
+    }
+    let mut def = def.into_owned();
+    def.art = def.art.iter().map(|a| bake_random_brushes(d, brushes, a).map(Arc::new)).collect::<Option<_>>()?;
+    Some(std::borrow::Cow::Owned(def))
+}
+
+/// Does the brush of `st` ([`stroke_brush`]), with the stroke's own brush settings, draw different
+/// art for different points: a calligraphic or scatter brush with Random variation, or a bristle
+/// brush?
+fn draws_random_art(d: &Document, brushes: &[vectorcraft_brush::Brush], st: &StrokeLayer) -> bool {
+    use vectorcraft_brush::{BrushKind, Variation};
+    let Some(brush) = stroke_brush(d, brushes, st) else { return false };
+    let edited = if st.brush_options.is_empty() { None } else { brush.with_stroke_options(&st.brush_options).ok() };
+    let b = edited.as_ref().unwrap_or(&brush);
+    match &b.kind {
+        BrushKind::Calligraphic(c) => c.modes().contains(&Variation::Random),
+        BrushKind::Scatter(s) => s.modes().contains(&Variation::Random),
+        BrushKind::Bristle(_) => true,
+        BrushKind::Art(_) | BrushKind::Pattern(_) => false,
+    }
+}
+
+/// Is `n` a path with a visible stroke whose brush varies at random ([`draws_random_art`])?
+fn random_brushed(d: &Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
+    let random = |st: &StrokeLayer| st.visible && draws_random_art(d, brushes, st);
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if random(st)))
+}
+
+/// Does `n`, something in it or one of their opacity masks have a stroke whose brush varies at
+/// random ([`random_brushed`])?
+fn has_random_brush(d: &Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
+    random_brushed(d, brushes, n)
+        || n.extras().mask.as_ref().is_some_and(|m| has_random_brush(d, brushes, &m.art))
+        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|c| c.iter().any(|c| has_random_brush(d, brushes, c))))
+}
+
+/// `n` with the paths in it whose brush varies at random [`prepared`] ([`random_brushes_baked`]).
+/// `None` when a stroke cannot be outlined.
+fn bake_random_brushes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> Option<Node> {
+    if !has_random_brush(d, brushes, n) {
+        return Some(n.clone());
+    }
+    if random_brushed(d, brushes, n) {
+        return prepared(d, brushes, n);
+    }
+    let mut n = n.clone();
+    if !matches!(n.kind, NodeKind::Compound { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(bake_random_brushes(d, brushes, c)?);
+        }
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        m.art = Arc::new(bake_random_brushes(d, brushes, &m.art)?);
+    }
+    Some(n)
+}
+
+/// Does `n`, something in it or one of their opacity masks have a visible geometry effect?
+fn has_geometry_effects(n: &Node) -> bool {
+    let geometry = |e: &vectorcraft_doc::Effect| e.visible && vectorcraft_render::effects::is_geometry(&e.id);
+    n.appearance.effects.iter().any(geometry)
+        || n.appearance.items.iter().any(|i| i.effects().iter().any(geometry))
+        || n.extras().mask.as_ref().is_some_and(|m| has_geometry_effects(&m.art))
+        || n.children().is_some_and(|c| c.iter().any(|c| has_geometry_effects(c)))
+}
+
+/// Does `n`, something in it or one of their opacity masks hold a symbol instance?
+fn has_instances(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || n.extras().mask.as_ref().is_some_and(|m| has_instances(&m.art))
+        || n.children().is_some_and(|c| c.iter().any(|c| has_instances(c)))
+}
+
+/// Does `a` only move (no scale, turn, flip, stretch or shear)?
+fn moves_only(a: Affine) -> bool {
+    let [m0, m1, m2, m3, _, _] = a.as_coeffs();
+    let eps = 1e-9;
+    (m0 - 1.0).abs() <= eps && m1.abs() <= eps && m2.abs() <= eps && (m3 - 1.0).abs() <= eps
+}
+
+/// Does `n` have a visible Transform effect with Random on, its own or a fill's or stroke's?
+fn seeded_here(n: &Node) -> bool {
+    n.appearance.effects.iter().any(seeded) || n.appearance.items.iter().any(|i| i.effects().iter().any(seeded))
+}
+
+/// Does `n`, something in it or one of their opacity masks have a random Transform effect
+/// ([`seeded_here`])?
+pub fn has_seeded(n: &Node) -> bool {
+    seeded_here(n)
+        || n.extras().mask.as_ref().is_some_and(|m| has_seeded(&m.art))
+        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|c| c.iter().any(|c| has_seeded(c))))
+}
+
+/// `n` with the paths in it that have a random Transform effect baked ([`seeds_baked`]). `None`
+/// when something else has one or a stroke cannot be outlined. The swatches and patterns that
+/// live-effect plug-ins painting their pieces name are looked up in `d`.
+pub fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
+    if !has_seeded(n) {
+        return Some(n.clone());
+    }
+    let mut n = if seeded_here(n) {
+        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return None;
+        }
+        vectorcraft_render::effects::try_bake_appearance(Some(d), n).ok()??
+    } else {
+        n.clone()
+    };
+    if !matches!(n.kind, NodeKind::Compound { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(bake_seeded(d, c)?);
+        }
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        m.art = Arc::new(bake_seeded(d, &m.art)?);
+    }
+    Some(n)
+}
+
+/// Does `n`, something in it or one of their opacity masks have a visible effect that [`prepared`]
+/// cannot bake: a raster or 3D effect, or a geometry effect on something other than a path?
+fn has_unbakeable_effects(n: &Node) -> bool {
+    use vectorcraft_render::effects::{is_geometry, is_raster, is_three_d};
+    let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let unbakeable = |e: &vectorcraft_doc::Effect| e.visible && (is_raster(&e.id) || is_three_d(&e.id) || (!path && is_geometry(&e.id)));
+    n.appearance.effects.iter().any(unbakeable)
+        || n.appearance.items.iter().any(|i| i.effects().iter().any(unbakeable))
+        || n.extras().mask.as_ref().is_some_and(|m| has_unbakeable_effects(&m.art))
+        || n.children().is_some_and(|c| c.iter().any(|c| has_unbakeable_effects(c)))
+}
+
+/// Tile art `n` ready for a turn, flip, stretch or shear: the strokes and geometry effects of its
+/// paths baked ([`baked`], [`outline_brushed`]) and its live shapes turned into plain paths (a
+/// stretch would rebuild their corners round), in its opacity masks too.
+/// `None` when a stroke cannot be outlined.
+fn prepared(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node) -> Option<Node> {
+    let mut t = baked(d, n)?;
+    outline_brushed(d, brushes, &mut t)?;
+    drop_live(&mut t);
+    prepare_masks(d, brushes, &mut t)?;
+    Some(t)
+}
+
+/// Prepare the opacity masks of `n` and of everything in it ([`prepared`]).
+/// Returns `None` when a stroke in a mask cannot be outlined. Earlier masks are already
+/// prepared, and the caller drops the copy.
+fn prepare_masks(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Option<()> {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        m.art = Arc::new(prepared(d, brushes, &m.art)?);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        prepare_masks(d, brushes, Arc::make_mut(c))?;
+    }
+    Some(())
+}
+
+/// `n` with each path in it that has a brushed stroke turned into filled art and brush art
+/// ([`try_outline_strokes`]). Returns `None` if outlining fails.
+fn outline_brushed(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Option<()> {
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        let brushed = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()));
+        if brushed && let Some(o) = try_outline_strokes(d, brushes, n).ok()? {
+            *n = o;
+        }
+        return Some(());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        outline_brushed(d, brushes, Arc::make_mut(c))?;
+    }
+    Some(())
+}
+
+/// Is `a` a move and a positive uniform scale (which brush nibs, strokes and effects follow by
+/// scaling alone)?
+fn scales_evenly(a: Affine) -> bool {
+    let [m0, m1, m2, m3, _, _] = a.as_coeffs();
+    let eps = 1e-9 * m0.abs().max(m3.abs());
+    m0 > 0.0 && m1.abs() <= eps && m2.abs() <= eps && (m0 - m3).abs() <= eps
+}
+
+/// `n` with the strokes and geometry effects of each path in it baked into filled art
+/// ([`try_bake_appearance`](vectorcraft_render::effects::try_bake_appearance)), with the swatches and
+/// patterns that live-effect plug-ins painting their pieces name looked up in `d`. `None` if outlining fails.
+fn baked(d: &Document, n: &Node) -> Option<Node> {
+    if let Some(b) = vectorcraft_render::effects::try_bake_appearance(Some(d), n).ok()? {
+        return Some(b);
+    }
+    let mut n = n.clone();
+    for c in n.children_mut().into_iter().flatten() {
+        *c = Arc::new(baked(d, c)?);
+    }
+    Some(n)
+}
+
+/// Pattern tiles `tiles` of fill `f` of path `l` as a clip group shaped like `l` that isolates
+/// their blending (as the canvas draws a tile on its own), with the fill's opacity, blend mode and
+/// effects other than geometry effects ([`fill_effects`]). `def`: their pattern. The tiles of an
+/// overprinting fill overprint in a group that is not isolated, as an isolated group knocks out
+/// ([`overprint_tiles`]), unless art in them could blend with what is under the object.
+fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node], def: &PatternDef) -> Option<Node> {
+    let mut clip = styled_copy(d, l, vec![]);
+    as_clipping_path(&mut clip).ok()?;
+    let mut tiles: Vec<Node> = tiles.iter().map(|t| d.reid(t)).collect();
+    let overprints = f.overprint && f.blend == BlendMode::Normal && !tiles.iter().take(def.art.len()).any(may_blend_through);
+    if overprints {
+        overprint_tiles(&mut tiles, def);
+    }
+    let children = std::iter::once(clip).chain(tiles).map(Arc::new).collect();
+    let mut art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    art.isolate = !overprints;
+    let mut art = with_transparency(d, art, f.opacity, f.blend);
+    art.appearance.effects = fill_effects(l, f);
+    Some(art)
+}
+
+/// Can tile art `n` blend with the art under the object: with a blend mode of its own, or one that
+/// a symbol, a placed document, a brush or a visible effect in it can have?
+fn may_blend_through(n: &Node) -> bool {
+    if !n.visible {
+        return false;
+    }
+    let mut may = false;
+    n.walk(&mut |c| {
+        let shown = |e: &[vectorcraft_doc::Effect]| e.iter().any(|e| e.visible);
+        let frame = match &c.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        };
+        let mut items = c.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items)).filter(|i| i.visible());
+        may = may
+            || matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+            || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+            || shown(&c.appearance.effects)
+            || frame.is_some_and(|a| shown(&a.effects))
+            || items.any(|i| {
+                let brushed = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+                shown(i.effects()) || (!i.paint().is_none() && (brushed || i.blend() != BlendMode::Normal))
+            });
+    });
+    may || n.blend != BlendMode::Normal || (!n.isolate && n.blends_through())
+}
+
+/// Make `tiles`, the placed art of pattern `def`, overprint what is under them as the pattern fill
+/// does. A fill overprints as one, so the colors of the tiles don't mix with each other: a paint
+/// over a different paint of its tile keeps knocking out, unless it would look the same ([`hides`]).
+/// Where the art of a tile can reach the next tile, so does each paint that differs from another one
+/// of the tile. Every tile gets the same overprints.
+fn overprint_tiles(tiles: &mut [Node], def: &PatternDef) {
+    let (first, others) = tiles.split_at_mut(def.art.len().min(tiles.len()));
+    if first.is_empty() {
+        return;
+    }
+    let mut under = vec![];
+    // The instance at no offset draws the art moved by the tile's origin. Brushes and effects, which
+    // can be plain art in `tiles` already, reach past the box of what they are on.
+    let art = def.art.iter().filter_map(|a| a.visual_bounds()).reduce(|a, b| a.union(b)).map(|b| b - def.tile.origin().to_vec2());
+    if def.art.iter().any(|a| may_blend_through(a)) || art.is_none_or(|art| def.offsets_covering(art).len() != 1) {
+        for n in first.iter() {
+            overprint_art(&mut n.clone(), &mut under);
+        }
+        let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        under.iter_mut().for_each(|(b, _)| *b = anywhere);
+    }
+    for n in first.iter_mut() {
+        overprint_art(n, &mut under);
+    }
+    for tile in others.chunks_mut(first.len()) {
+        tile.iter_mut().zip(first.iter()).for_each(|(n, marked)| copy_overprints(marked, n));
+    }
+}
+
+/// [`overprint_tiles`] for `n`, art over the paints `under`, to which its own are added: the box of
+/// each and its color, `None` for one that is not a flat opaque color.
+fn overprint_art(n: &mut Node, under: &mut Vec<(Rect, Option<Paint>)>) {
+    if !n.visible {
+        return;
+    }
+    let Some(b) = n.visual_bounds() else { return };
+    if !n.has_default_transparency() {
+        under.push((b, None));
+        return;
+    }
+    let below = n.appearance.contents_at();
+    overprint_items(&mut n.appearance.items[..below], b, under);
+    match &mut n.kind {
+        // A compound path paints its outline with its own fills and strokes alone.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for c in children {
+                overprint_art(Arc::make_mut(c), under);
+            }
+        }
+        NodeKind::Text(t) => {
+            if let Some(frame) = t.type_path_paint.as_deref_mut() {
+                overprint_items(&mut frame.items, b, under);
+            }
+            let mut own = vec![];
+            for style in t.runs.iter_mut().map(|r| &mut r.style) {
+                let (fills, strokes) = (!style.fill.is_none(), style.has_stroke());
+                style.overprint_fill |= fills && overprints_over(&style.fill, b, under);
+                style.overprint_stroke |= strokes && overprints_over(&style.stroke, b, under) && (!fills || hides(&style.stroke, &style.fill));
+                for paint in [fills.then_some(&style.fill), strokes.then_some(&style.stroke)].into_iter().flatten() {
+                    if !own.contains(paint) {
+                        own.push(paint.clone());
+                    }
+                }
+            }
+            under.extend(own.into_iter().map(|p| (b, flat_color(&p))));
+        }
+        NodeKind::Image(_) => {
+            // The color fades with the pixels: it hides nothing, and no color over it is known to hide it.
+            if n.extras().colorize.as_deref().is_some_and(|p| !p.is_none()) && !under.iter().any(|(r, _)| overlap(*r, b)) {
+                n.extras_mut().colorize_overprint = true;
+            }
+            under.push((b, None));
+        }
+        _ => under.push((b, None)),
+    }
+    overprint_items(&mut n.appearance.items[below..], b, under);
+}
+
+/// `paint` when it is one color everywhere.
+fn flat_color(paint: &Paint) -> Option<Paint> {
+    matches!(paint, Paint::Solid { .. }).then(|| paint.clone())
+}
+
+/// [`overprint_art`] for the fills and strokes `items` of an object that paints inside `b`.
+fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<(Rect, Option<Paint>)>) {
+    for i in items {
+        if !i.visible() || i.paint().is_none() || matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) {
+            continue;
+        }
+        if overprints_over(i.paint(), b, under) {
+            *i.overprint_mut() = true;
+        }
+        under.push((b, flat_color(i.paint()).filter(|_| i.opacity() >= 1.0)));
+    }
+}
+
+/// Does `paint`, drawn inside `b`, look the same over the paints `under` when it overprints them?
+fn overprints_over(paint: &Paint, b: Rect, under: &[(Rect, Option<Paint>)]) -> bool {
+    under.iter().all(|(r, p)| !overlap(*r, b) || p.as_ref().is_some_and(|p| hides(paint, p)))
+}
+
+/// Do `a` and `b` share an area?
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+/// Does flat color `top` cover all of flat color `under` when it overprints it: the same paint, or
+/// colors without a swatch of which `top` has at least as much of every ink? The inks of different
+/// RGB colors depend on the color settings.
+fn hides(top: &Paint, under: &Paint) -> bool {
+    if top == under {
+        return true;
+    }
+    let (Paint::Solid { color: top, swatch: None, .. }, Paint::Solid { color: under, swatch: None, .. }) = (top, under) else { return false };
+    match (*top, *under) {
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => c >= c2 && m >= m2 && y >= y2 && k >= k2,
+        (Color::Gray { k }, Color::Gray { k: k2 }) => k >= k2,
+        _ => false,
+    }
+}
+
+/// Give the paints of `to` and of the art in it the overprint of those of `from`, another copy of
+/// the same art.
+fn copy_overprints(from: &Node, to: &mut Node) {
+    for (i, marked) in to.appearance.items.iter_mut().zip(&from.appearance.items) {
+        *i.overprint_mut() = marked.overprint();
+    }
+    if from.extras().colorize_overprint && !to.extras().colorize_overprint {
+        to.extras_mut().colorize_overprint = true;
+    }
+    if let (NodeKind::Text(marked), NodeKind::Text(t)) = (&from.kind, &mut to.kind) {
+        if let (Some(marked), Some(frame)) = (&marked.type_path_paint, t.type_path_paint.as_deref_mut()) {
+            for (i, marked) in frame.items.iter_mut().zip(&marked.items) {
+                *i.overprint_mut() = marked.overprint();
+            }
+        }
+        for (r, marked) in t.runs.iter_mut().zip(&marked.runs) {
+            (r.style.overprint_fill, r.style.overprint_stroke) = (marked.style.overprint_fill, marked.style.overprint_stroke);
+        }
+    }
+    for (c, marked) in to.children_mut().into_iter().flatten().zip(from.children().into_iter().flatten()) {
+        copy_overprints(marked, Arc::make_mut(c));
+    }
+}

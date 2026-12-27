@@ -50,13 +50,13 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod text_highlight;
-mod tool_adapter;
+pub(crate) mod tool_adapter;
 pub(crate) mod value_box;
 mod widgets;
 
 pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
-pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
+pub use cursor::{HOVER_STILL_SECS, INKS_RETRY_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
@@ -707,7 +707,9 @@ fn show_body(
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
+    let bitmaps = vectorcraft_render::placed_document::generation();
     raster::picture(app, ui, space, win, kind);
+    raster::show_bitmaps_made(ui.ctx(), bitmaps, vectorcraft_render::placed_document::generation());
     out
 }
 
@@ -836,9 +838,5 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_edge_scroll;
-#[cfg(test)]
-mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;

@@ -7,7 +7,7 @@ use serde_json::Value;
 use vectorcraft_engine::Session;
 
 use crate::host::{HeldHost, Record, window_dialogs};
-use crate::{indexed_color, live_paint_gaps, option_form, simplify_slider};
+use crate::{indexed_color, live_paint_gaps, option_form, simplify_slider, tool_options};
 
 /// The app as the dialogs of this crate see it. `vectorcraft-ui-egui` implements it for its app.
 pub trait HostApp: HeldHost {
@@ -96,4 +96,6 @@ pub struct OpenDialogs {
     pub gaps: Option<live_paint_gaps::Open>,
     /// The pending color pick for Live Paint's Properties controls.
     pub live_paint_color: Option<option_form::ToolColorPick>,
+    /// The preferences that switches of the tools' dialogs follow.
+    pub kept: tool_options::KeptPreferences,
 }

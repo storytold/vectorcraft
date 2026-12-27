@@ -11,18 +11,6 @@ use crate::{VectorcraftApp, dialogs, io, menus};
 
 include!("../tests/support/tests/plugins.rs");
 
-/// Draws a frame of `h` at `time` seconds.
-pub(super) fn at(h: &mut Window, time: f64) {
-    h.input_mut().time = Some(time);
-    app_step(h);
-}
-
-/// Draws a frame a tenth of a second after the one before.
-fn step(h: &mut Window) {
-    let time = h.input_mut().time.unwrap_or(0.0) + 0.1;
-    at(h, time);
-}
-
 /// Whether the approval's OK is enabled, as a screen reader reads it.
 pub(super) fn ok_enabled(h: &Window) -> bool {
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -60,133 +48,6 @@ fn prompt_open(app: &VectorcraftApp) -> bool {
 /// The approval is open and plug-in `id` neither installed nor granted.
 pub(super) fn waiting(app: &VectorcraftApp, id: &str) -> bool {
     prompt_open(app) && vectorcraft_plugins::registry::get(id).is_none() && vectorcraft_plugins::registry::granted(id).is_none()
-}
-
-/// The id of the dialog on top of the host.
-fn top(app: &VectorcraftApp) -> Option<egui::Id> {
-    app.dialogs()?.with(|host| host.open_dialogs().last().map(|d| d.id))
-}
-
-/// The values of the dialog on top of the host, as automation lists them.
-fn fields(app: &VectorcraftApp) -> Value {
-    app.dialogs().and_then(|d| d.with(|host| host.open_dialogs().last().and_then(|d| d.fields.clone()))).unwrap_or(Value::Null)
-}
-
-/// Sets `field` of the top dialog as `ui.dialog.set` does.
-fn set_field(h: &mut Window, field: &str, value: Value) -> Result<(), String> {
-    let (ctx, id) = (h.ctx.clone(), top(h.state()).ok_or("no dialog is open")?);
-    h.state().dialogs().ok_or("no dialog host")?.with(|host| host.set_json_field(&ctx, id, field, value))
-}
-
-/// Answers the top dialog with OK (`ok`) or Cancel and draws the frame that takes the answer.
-fn answer(h: &mut Window, ok: bool) {
-    let (ctx, id) = (h.ctx.clone(), top(h.state()).expect("a dialog is open"));
-    let host = h.state().dialogs().expect("the dialog host");
-    // A held OK (the effect dialog's) is filed for the app, which applies it and then closes the dialog.
-    let done = host.with(|host| if ok { host.confirm_by_id(&ctx, id) || host.held_state(id).is_some() } else { host.cancel_by_id(&ctx, id) });
-    assert!(done, "the dialog took the answer");
-    step(h);
-    for _ in 0..2 {
-        if top(h.state()) != Some(id) {
-            return;
-        }
-        step(h);
-    }
-    assert_ne!(top(h.state()), Some(id), "the answered dialog closed");
-}
-
-fn red_rect(app: &mut VectorcraftApp) -> vectorcraft_doc::NodeId {
-    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-    vectorcraft_doc::NodeId(id)
-}
-
-fn fill_rgb(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> [f32; 3] {
-    app.session.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated()
-}
-
-#[test]
-fn filter_dialog_previews_and_commits_one_undo_step() {
-    let mut app = app();
-    app.canvas.worker_started = true; // Canvas uploads finish within the frame being asserted.
-    let mut h = window(app);
-    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(DESATURATE)})).unwrap();
-    let id = red_rect(h.state_mut());
-    let undo = h.state().session.doc().unwrap().history.undo.len();
-    menus::invoke(h.state_mut(), "plugin.dialog", json!({"id": DESATURATE_ID}));
-    step(&mut h);
-    assert!(top(h.state()).is_some(), "dialog open");
-    assert_eq!(fields(h.state())["amount"], json!(100.0));
-    // A click in the visible slider must reach the same values the live preview reads.
-    use egui_kittest::kittest::Queryable as _;
-    // Let the modal finish its opening placement before reading a widget's screen bounds.
-    for _ in 0..3 {
-        step(&mut h);
-    }
-    let at = h.get_by_role(egui::accesskit::Role::Dialog).get_by_role(egui::accesskit::Role::Slider).rect().center();
-    h.input_mut().events.push(egui::Event::PointerMoved(at));
-    step(&mut h);
-    for pressed in [true, false] {
-        h.input_mut().events.push(egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        });
-        step(&mut h);
-    }
-    let clicked = fields(h.state());
-    assert!(clicked["amount"].as_f64().is_some_and(|amount| amount > 0.0 && amount < 100.0), "slider at {at:?}: {clicked}");
-    // Agents set fields like `ui.dialog.set` does; the frame previews them.
-    set_field(&mut h, "amount", json!(50)).unwrap();
-    step(&mut h);
-    assert!(h.state().session.in_interaction(), "previewing");
-    let [r, g, b] = fill_rgb(h.state(), id);
-    for (got, want) in [(r, 0.6063), (g, 0.1063), (b, 0.1063)] {
-        assert!((got - want).abs() < 1e-4, "half desaturated on the canvas: {r} {g} {b}");
-    }
-    step(&mut h);
-    let (shown, _) = h.state().canvas.shown.as_ref().expect("a rendered canvas frame");
-    let shown_fill = shown.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
-    assert_eq!(shown_fill, fill_rgb(h.state(), id), "the canvas showed the preview before OK");
-    answer(&mut h, true);
-    assert!(top(h.state()).is_none());
-    let st = h.state().session.doc().unwrap();
-    assert_eq!(st.history.undo.len(), undo + 1);
-    assert_eq!(st.history.undo.last().unwrap().label, "Desaturate");
-    // Cancel rolls the preview back.
-    menus::invoke(h.state_mut(), "plugin.dialog", json!({"id": DESATURATE_ID}));
-    step(&mut h);
-    let previewed = fill_rgb(h.state(), id);
-    answer(&mut h, false);
-    assert_ne!(fill_rgb(h.state(), id), previewed);
-    assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
-    // With params, the menu command runs at once.
-    h.state_mut().run("plugin.dialog", json!({"id": DESATURATE_ID, "params": {"amount": 100}})).unwrap();
-    let [r, g, b] = fill_rgb(h.state(), id);
-    assert!((r - g).abs() < 1e-6 && (g - b).abs() < 1e-6);
-    assert!(h.state_mut().run("plugin.dialog", json!({"id": "test.ui.missing"})).is_err());
-}
-
-#[test]
-fn plugin_effects_open_the_effect_dialog_with_their_schema() {
-    let mut h = window(app());
-    let src =
-        tpl::module(&tpl::manifest("test.ui.fx", "effect", r#"{"mode":{"type":"choice","options":["a","b"],"default":"b"}}"#), tpl::ECHO, "", 1);
-    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
-    let id = red_rect(h.state_mut());
-    h.state_mut().run("effect.dialog", json!({"effect": "plugin.test.ui.fx"})).unwrap();
-    step(&mut h);
-    assert_eq!(fields(h.state())["mode"], json!("b"));
-    answer(&mut h, true);
-    let fx = &h.state().session.doc().unwrap().doc.node(id).unwrap().appearance.effects;
-    assert_eq!((fx[0].id.as_str(), &fx[0].params), ("plugin.test.ui.fx", &json!({"mode": "b"})));
-    assert_eq!(crate::panels::appearance::effect_label("plugin.test.ui.fx"), "Test test.ui.fx");
-    // Editing it again starts from its values.
-    h.state_mut().run("effect.dialog", json!({"effect": "plugin.test.ui.fx", "index": 0})).unwrap();
-    step(&mut h);
-    assert_eq!(fields(h.state())["mode"], json!("b"));
-    answer(&mut h, false);
 }
 
 /// A filter `id` named `name` whose manifest lists `permissions` (a JSON list), at a version with
@@ -674,21 +535,6 @@ fn a_plugin_command_given_other_params_opens_no_dialog() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
-/// One control request to the app `h` draws, answered once its frames have run it.
-fn control(h: &mut Window, tx: &std::sync::mpsc::Sender<craft::automation::ControlRequest>, method: &str, params: Value) -> Value {
-    let ctx = h.ctx.clone();
-    let (req, reply) = craft::automation::ControlRequest::new(method, params);
-    tx.send(req).unwrap();
-    for _ in 0..8 {
-        h.state_mut().run_control(&ctx);
-        step(h);
-        if let Ok(r) = reply.try_recv() {
-            return r;
-        }
-    }
-    reply.try_recv().unwrap()
-}
-
 /// `ui.menu.invoke` on a plug-in command with parameters opens its dialog, as a click on its menu
 /// item does, and so does `ui.paramDialog` given no params: the manifest's rows at their defaults,
 /// and OK runs the command as one undo step. `engine.execute` runs it at once.
@@ -723,45 +569,6 @@ fn control_requests_open_a_plugin_commands_dialog() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.state().plugin_dialog.is_none(), "engine.execute opens no dialog");
     assert_eq!(undos(&h), undo + 1, "engine.execute runs the command");
-    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
-}
-
-#[test]
-fn control_plugin_confirmation_reports_failure_and_keeps_fields() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut h = window(app().with_control(rx));
-    let id = "test.ui.cmds.control.failure";
-    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
-    let manifest = format!(
-        r#"{{"id":"{id}","name":"Retry","kind":"filter","commands":[{{"id":"size","label":"Size","params":{{"by":{{"type":"number","min":0,"max":10,"default":2}}}}}}]}}"#
-    );
-    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
-    let wasm =
-        wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""by":2"#, r#"{"error":"Choose another size"}"#, triangle)).unwrap();
-    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
-    red_rect(h.state_mut());
-    for (method, params) in [
-        ("ui.menu.invoke", json!({"command": size, "params": {}})),
-        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "params": {}}})),
-    ] {
-        let undo = h.state().session.doc().unwrap().history.undo.len();
-        assert_eq!(control(&mut h, &tx, method, params)["ok"], true);
-        let dialog = top(h.state()).unwrap();
-        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
-        assert_eq!(r["ok"], false, "{method}: {r}");
-        assert!(r.to_string().contains("Choose another size"), "{r}");
-        assert_eq!(top(h.state()), Some(dialog));
-        assert_eq!(fields(h.state())["by"], json!(2.0));
-        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo);
-        set_field(&mut h, "by", json!(3)).unwrap();
-        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
-        assert_eq!(r["ok"], true, "{r}");
-        answer(&mut h, true);
-        assert!(top(h.state()).is_none());
-        assert!(!h.state().session.in_interaction());
-        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
-        h.state_mut().run("edit.undo", json!({})).unwrap();
-    }
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
@@ -804,28 +611,6 @@ fn ui_install_plugin_takes_no_grant_or_heavy_budget_from_its_params() {
     assert!(vectorcraft_plugins::registry::get(plain_id).is_some());
     assert!(vectorcraft_plugins::registry::granted(plain_id).is_none(), "the grant it was given isn't recorded");
     h.state_mut().run("plugin.remove", json!({"id": plain_id})).unwrap();
-}
-
-/// An action's step can't grant what only a person approves: a played `plugin.install` with `grant`
-/// is refused at Accelerated and at Step by Step, and nothing is installed.
-#[test]
-fn an_action_step_cannot_grant_a_plugin_its_permissions() {
-    use crate::panels::actions::tests_support::{action, push_set};
-    use crate::panels::actions::{PlaybackSpeed, play};
-    let mut app = app();
-    let id = "test.ui.approval.action";
-    let manifest = format!(r#"{{"id":"{id}","name":"Asks","kind":"filter","permissions":["doc.read"]}}"#);
-    let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
-    let step = json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read"]});
-    push_set(&mut app, "Test", vec![action("Install", &[("plugin.install", step)])]);
-    // The set added after the Default Actions.
-    let set = (0..).find(|&i| crate::panels::actions::model::set_name(&app.ui.actions, i).is_none_or(|name| name == "Test")).unwrap_or(0);
-    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
-        app.ui.action_playback.speed = speed;
-        let e = play(&mut app, set, 0).unwrap_err();
-        assert!(e.contains("take effect only in a session started with --allow-plugin-grants"), "{e}");
-        assert!(vectorcraft_plugins::registry::get(id).is_none() && vectorcraft_plugins::registry::granted(id).is_none());
-    }
 }
 
 /// A plug-in of API level 2 that lists `progress` names it in plain words when it asks.

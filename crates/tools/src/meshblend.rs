@@ -1029,7 +1029,9 @@ mod tests {
             let layer = d.layers[0].id;
             let (group, blend) = (d.alloc_id(), d.alloc_id());
             let mut leaf = |r| Arc::new(Node::path(d.alloc_id(), rectangle(r), Appearance::default_art()));
-            let mask = leaf(Rect::new(0.0, 300.0, 100.0, 400.0));
+            let mut mask = leaf(Rect::new(0.0, 300.0, 100.0, 400.0));
+            // A stroke of the mask would be drawn over the art and take the clicks on it.
+            Arc::make_mut(&mut mask).appearance = Appearance::default().into();
             let art = leaf(Rect::new(50.0, 350.0, 100.0, 400.0));
             let other = leaf(Rect::new(200.0, 350.0, 250.0, 400.0));
             let node = if internal {
@@ -1113,7 +1115,9 @@ mod tests {
         let layer = d.layers[0].id;
         let (group, blend) = (d.alloc_id(), d.alloc_id());
         let mut leaf = |rect| Arc::new(Node::path(d.alloc_id(), rectangle(rect), Appearance::default_art()));
-        let mask = leaf(Rect::new(0.0, 290.0, 100.0, 400.0));
+        let mut mask = leaf(Rect::new(0.0, 290.0, 100.0, 400.0));
+        // A stroke of the mask would be drawn over the art and take the clicks on it.
+        Arc::make_mut(&mut mask).appearance = Appearance::default().into();
         let keys = vec![leaf(Rect::new(-2.0, 300.0, 20.0, 350.0)), leaf(Rect::new(45.0, 300.0, 85.0, 350.0))];
         let art = Arc::new(Node::new(blend, NodeKind::Blend { children: keys, spec: Default::default() }));
         d.insert(Some(layer), 1, Node::new(group, NodeKind::Group { children: vec![mask, art], clip: true })).unwrap();

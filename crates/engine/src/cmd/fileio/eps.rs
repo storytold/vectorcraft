@@ -15,8 +15,8 @@ use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
-    live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_transparent_tile_images,
+    flatten_expanded_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -163,6 +163,7 @@ fn parse(p: &Value) -> Result<Settings> {
     let d = EpsOptions::default();
     let overprint = choice("overprints", q.overprints.clone(), Overprint::from_id, d.overprint, "preserve or discard")?;
     let mut flatten = flattener(&q, &[])?;
+    flatten.discards_overprints = flatten.preserve_overprints && overprint == Overprint::Discard;
     flatten.preserve_overprints &= overprint == Overprint::Preserve;
     // The writer draws colorized images in their ink.
     flatten.keeps_colorize = true;
@@ -263,7 +264,7 @@ fn pages(doc: &Document, set: &Settings, saving: bool) -> Result<(Vec<Page>, boo
     let corner = |r: Rect| Point::new(r.x0, r.y1);
     let art = |art: Rect| (None, art, doc.artboards.first().map_or(corner(art), |a| corner(a.rect)));
     // The visible art's bounds; for Save with no visible art, the first artboard (true).
-    let visible = || match vectorcraft_render::encode::output_bounds(doc) {
+    let visible = || match vectorcraft_render::encode::read_output_bounds(doc) {
         Some(bounds) => Some((bounds, false)),
         None if saving => doc.artboards.first().map(|a| (a.rect, true)),
         None => None,
@@ -431,6 +432,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
     // over other art they are flattened with it.
     set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
+    set.flatten.ink_images = true;
+    set.flatten.process_images = set.eps.level != Level::Three;
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     // Template layers are not written, so transparency in them does not count.
@@ -456,7 +459,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         &shown,
         super::export::HiddenArtwork::Omitted,
         || flatten_expanded_noting_in(source, &set.flatten, &regions),
-        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
     let (flat, flat_notes) = flat?;
@@ -470,12 +473,17 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if flat_notes.gradients {
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
     }
+    if flat_notes.spots {
+        enc.warnings.push(SPOTS_IN_PROCESS.into());
+    }
     // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
     if flat_notes.undecoded {
         enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
     // The file's type is always written as outlines, so only strokes can stay.
     enc.warnings.extend(live_instance_warning(false, flat_notes.live_strokes));
+    enc.warnings.extend(flat_notes.lost_inks_warning(Some(&regions)).map(str::to_owned));
+    enc.warnings.extend(flat_notes.nested);
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();

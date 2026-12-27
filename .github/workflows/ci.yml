@@ -95,7 +95,7 @@ jobs:
           # One line for each group, in the order of `groups` in the next step, with the crates that
           # xtask/src/gate_groups.rs › GATE_GROUPS gives it. `cargo xtask shards` compares them.
           shard-members: |
-            vectorcraft-ui-egui vectorcraft-ui-egui-tests
+            vectorcraft-ui-egui vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
             vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
             (rest)
       - name: Is this group needed
@@ -269,7 +269,7 @@ jobs:
           select-os: "[]"
           select-tests: "true"
           shard-members: |
-            vectorcraft-ui-egui vectorcraft-ui-egui-tests
+            vectorcraft-ui-egui vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
             vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
             (rest)
       - name: Is this group needed
@@ -415,7 +415,7 @@ jobs:
           select-os: "[]"
           select-tests: "true"
           shard-members: |
-            vectorcraft-ui-egui vectorcraft-ui-egui-tests
+            vectorcraft-ui-egui vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
             vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
             (rest)
       - name: Is this group needed

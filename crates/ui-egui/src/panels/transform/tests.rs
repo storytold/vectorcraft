@@ -61,33 +61,6 @@ fn measure_type_by_glyph_bounds_is_checked_and_resizes_the_box() {
     assert_eq!(app.selection_box().unwrap().rect, em);
 }
 
-/// Object › Transform › Rotate Bounding Box… asks for an angle and turns the box, not the art, in
-/// one undo step: the panel then shows the box's angle.
-#[test]
-fn rotate_bounding_box_menu_item_turns_the_box_by_the_dialog_angle() {
-    let mut app = new_app();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
-    // The menu item as a click runs it: its params ask for the angle in a dialog.
-    let entry = crate::menus::menu_entries(&app)
-        .into_iter()
-        .find(|e| e.path == ["Object", "Transform"] && e.label == "Rotate Bounding Box…")
-        .expect("menu item");
-    let (id, p) = crate::menus::click_target(&entry.label, entry.command.as_deref().unwrap(), &entry.params);
-    app.adopt_context(&crate::testing::ui_context());
-    crate::menus::invoke(&mut app, &id, p);
-    set_dialog_field(&mut app, "angle", json!(90));
-    let bounds = |app: &VectorcraftApp| {
-        let st = app.session.doc().unwrap();
-        st.doc.bounds_of(&st.selection.objects, false)
-    };
-    let art = bounds(&app);
-    let undo = app.session.doc().unwrap().history.undo.len();
-    confirm_dialog(&mut app);
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-    assert_eq!(bounds(&app), art, "the art stays where it is");
-    assert_eq!(degrees(&panel(app), "Rotate"), Some(90.0));
-}
-
 /// With the Corner Tool active and its Use Last Corner Radius on, a radius or kind set on a live
 /// rectangle, linked or per corner, on a live polygon or in the Corners pop-up becomes the tool's.
 /// An edit canceled with Escape does not.
@@ -979,6 +952,103 @@ fn the_size_fields_scale_a_straight_segment_along_the_side_it_has() {
     }
 }
 
+/// The Keep Bounding Box Square to the Page button beside the flips of the Transform and Properties panels
+/// turns the preference on and off, follows a change made elsewhere, and leaves the art and the undo steps alone.
+#[test]
+fn the_square_box_button_shows_and_sets_the_preference() {
+    let name = "Keep Bounding Box Square to the Page";
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut p = Panel::new(turned_triangle(30.0), draw);
+        let state = |p: &Panel| {
+            let app = p.app();
+            let st = app.session.active().unwrap();
+            (st.doc.clone(), st.history.undo.len())
+        };
+        let before = state(&p);
+        assert!(!p.selected(name), "off by default");
+        for on in [true, false] {
+            p.click(name);
+            p.frame();
+            assert_eq!((p.app().session.prefs.bounding_box_stays_square, p.selected(name)), (on, on));
+            let turned = p.app().selection_box().unwrap().angle;
+            assert!((turned - if on { 0.0 } else { 30.0 }).abs() < 1e-6, "on {on}: the box stands at {turned}°");
+        }
+        set_pref(&mut p.app(), "boundingBoxStaysSquare", true);
+        p.frame();
+        assert!(p.selected(name), "it follows the preference");
+        assert!(state(&p) == before, "no edit and no undo step");
+    }
+}
+
+/// The panel's flip buttons mirror a turned selection along the page's axes about the reference point of
+/// the box square to the page, which X and Y show, with its bounding box still turned and after Reset
+/// Bounding Box. A turned box flips with the selection.
+#[test]
+fn the_flips_of_a_turned_selection_follow_the_page() {
+    for (reset, angle) in [(false, -30.0), (true, 0.0)] {
+        for (button, left_right) in [("Flip Horizontal", true), ("Flip Vertical", false)] {
+            for reference in [0, 4] {
+                let case = format!("{button}, reset {reset}, reference point {reference}");
+                let mut app = turned_triangle(30.0);
+                if reset {
+                    app.run("object.resetBoundingBox", json!({})).unwrap();
+                }
+                app.ui.transform_panel.reference_point = reference;
+                let id = app.session.active().unwrap().selection.objects[0];
+                let at = app.selection_page_box().unwrap().reference_point(reference);
+                let mirrored = |p: Point| if left_right { Point::new(2.0 * at.x - p.x, p.y) } else { Point::new(p.x, 2.0 * at.y - p.y) };
+                let want: Vec<Point> = anchor_places(&app, id).into_iter().map(mirrored).collect();
+                let mut p = panel(app);
+                p.click(button);
+                let got = anchor_places(&p.app(), id);
+                let same = got.len() == want.len() && want.iter().all(|w| got.iter().any(|g| g.distance(*w) < 1e-6));
+                assert!(same, "{case}: {got:?}, want {want:?}");
+                let turned = p.app().selection_box().unwrap().angle;
+                assert!((turned - angle).abs() < 1e-6, "{case}: the box stands at {turned}°");
+            }
+        }
+    }
+}
+
+/// `basis` on the flip commands: `"box"` mirrors along the turned bounding box about its reference point, so
+/// the box keeps its angle and that point stays; none and null are the page; another value is an error that
+/// changes nothing.
+#[test]
+fn the_flip_commands_take_a_basis() {
+    for flip in [FLIP_HORIZONTAL, FLIP_VERTICAL] {
+        let turned = || {
+            let mut app = turned_triangle(30.0);
+            app.ui.transform_panel.reference_point = 0;
+            app
+        };
+        for params in [json!({}), json!({"basis": null}), json!({"basis": "page"})] {
+            let mut app = turned();
+            app.run(flip, params.clone()).unwrap();
+            let angle = app.selection_box().unwrap().angle;
+            assert!((angle + 30.0).abs() < 1e-6, "{flip} {params}: the box stands at {angle}°");
+        }
+        let mut app = turned();
+        let before = app.selection_box().unwrap();
+        app.run(flip, json!({"basis": "box"})).unwrap();
+        let after = app.selection_box().unwrap();
+        assert!((after.angle - 30.0).abs() < 1e-6, "{flip}: {after:?}");
+        // The box's top-left corner is now its top-right one (left-right) or its bottom-left one.
+        let corner = if flip == FLIP_HORIZONTAL { 2 } else { 6 };
+        assert!(after.reference_point(corner).distance(before.reference_point(0)) < 1e-6, "{flip}: {before:?} became {after:?}");
+        // The same while the canvas shows the box square to the page.
+        let mut app = turned();
+        set_pref(&mut app, "boundingBoxStaysSquare", true);
+        app.run(flip, json!({"basis": "box"})).unwrap();
+        set_pref(&mut app, "boundingBoxStaysSquare", false);
+        assert_eq!(app.selection_box(), Some(after), "{flip} with the box kept square");
+
+        let mut app = turned();
+        let (before, depth) = (app.session.active().unwrap().revision, undo_depth(&app));
+        assert!(app.run(flip, json!({"basis": "turned"})).is_err(), "{flip} with an unknown basis");
+        assert_eq!((app.session.active().unwrap().revision, undo_depth(&app)), (before, depth), "{flip} with an unknown basis");
+    }
+}
+
 #[test]
 fn panel_percentage_scaling_uses_the_panel_reference_and_one_undo_step() {
     let mut app = new_app();
@@ -1055,6 +1125,26 @@ fn percentage_scaling_uses_the_reference_point_before_the_replaced_preview() {
     assert_eq!(scaled.width(), 1.5 * original.width());
 }
 
+/// Scale by Percentage of a turned selection scales along the page's axes about the reference point of
+/// the box square to the page, which X and Y show.
+#[test]
+fn percentage_scaling_of_a_turned_selection_keeps_the_page_reference_point() {
+    let mut app = new_app();
+    app.adopt_context(&crate::testing::ui_context());
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    let before = app.selection_page_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "uniform", json!(false));
+    set_dialog_field(&mut app, "sx", json!(200));
+    confirm_dialog(&mut app);
+    let after = app.selection_page_box().unwrap().rect;
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((after.width() - 2.0 * before.width()).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((after.height() - before.height()).abs() < 1e-6, "{before:?} became {after:?}");
+}
+
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
 /// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
 /// flip is undone afterwards.
@@ -1083,31 +1173,24 @@ fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
     }
 }
 
-/// A triangle turned by `angle` degrees, selected, and the flip buttons' icons for it.
-fn turned_triangle(angle: f64) -> (VectorcraftApp, [IconId; 2]) {
+/// A triangle turned by `angle` degrees, selected.
+fn turned_triangle(angle: f64) -> VectorcraftApp {
     let mut app = new_app();
     app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
     app.run("object.rotate", json!({"angle": angle})).unwrap();
-    let icons = flip_icons(&mut app);
-    (app, icons)
+    app
 }
 
-/// #11207: the flips mirror along the selection's turned box, so each flip button shows the icon of
-/// the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box turned
-/// in between shows the icons of the nearer of those. The Properties panel's flip buttons read the
-/// same [`flip_icons`].
+/// #11207: each flip button of the Transform and Properties panels shows the icon of the mirror it makes
+/// on the page, whatever the angle of the selection's bounding box.
 #[test]
 fn flip_icons_show_the_mirror_on_the_page() {
-    for angle in [0.0, -90.0, 90.0, 180.0] {
-        let (mut app, icons) = turned_triangle(angle);
-        for (i, cmd) in [FLIP_HORIZONTAL, FLIP_VERTICAL].into_iter().enumerate() {
-            assert_eq!(icons[i], mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
+    for angle in [0.0, 30.0, -90.0] {
+        let mut app = turned_triangle(angle);
+        for (cmd, icon) in FLIP_BUTTONS {
+            assert_eq!(IconId::new(icon), mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
         }
     }
-    let (upright, quarter) = (turned_triangle(0.0).1, turned_triangle(-90.0).1);
-    assert_ne!(upright, quarter);
-    assert_eq!(turned_triangle(30.0).1, upright, "30°");
-    assert_eq!(turned_triangle(-60.0).1, quarter, "-60°");
 }
 
 /// The Transform Object Only, Transform Pattern Only and Transform Both commands, one checked: a new
@@ -1552,99 +1635,6 @@ fn align_new_objects_menu_item_toggles_the_active_document() {
     app.session.set_active(1);
     app.run(ID, json!({})).unwrap();
     assert_eq!((on(&app, 0), on(&app, 1)), (true, false));
-}
-
-/// An app with a document and the Transform panel closed.
-fn app_without_transform_panel() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    if crate::panel_docking::visible(&app, "transform") {
-        app.run("window.panel.close", json!({"panel": "transform"})).unwrap();
-    }
-    assert!(!crate::panel_docking::visible(&app, "transform"));
-    app.session.take_shape_drawn();
-    app
-}
-
-/// With Show on Shape Creation on, a shape drawn by a command or with OK in a shape tool's dialog
-/// shows the closed Transform panel; with it off, after a canceled dialog, for other edits, for
-/// saved steps and in Presentation Mode the panel stays closed.
-#[test]
-fn show_on_shape_creation_shows_the_transform_panel_after_a_shape() {
-    let ctx = crate::testing::ui_context();
-    let visible = |app: &VectorcraftApp| crate::panel_docking::visible(app, "transform");
-    let rect = json!({"x": 10, "y": 10, "width": 40, "height": 30});
-
-    let mut app = app_without_transform_panel();
-    app.run("shape.rectangle", rect.clone()).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "off: the panel stays closed");
-
-    let mut app = app_without_transform_panel();
-    // A selected rectangle to move, drawn while the preference is off.
-    let id = app.run("shape.rectangle", rect.clone()).unwrap()["id"].as_u64().unwrap();
-    app.session.take_shape_drawn();
-    set_pref(&mut app, "showOnShapeCreation", true);
-    let x0 = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
-    let before = x0(&app);
-    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
-    assert_eq!(x0(&app), before + 5.0, "the move moved the rectangle");
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "an edit that draws no shape");
-    app.replay("shape.rectangle", rect.clone()).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "saved steps");
-    // A dialog that is canceled draws nothing; OK draws the shape. The dialogs open in the window.
-    app.adopt_context(&ctx);
-    app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
-    crate::dialogs::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 10.0}));
-    cancel_dialog(&mut app);
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "a canceled dialog");
-    crate::dialogs::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 10.0}));
-    confirm_dialog(&mut app);
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(visible(&app), "OK in the Ellipse dialog");
-    // Shown already: another shape leaves it showing.
-    app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30})).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(visible(&app), "a shape with the panel showing");
-
-    // Presentation Mode keeps the panels hidden, also once it ends.
-    let mut app = app_without_transform_panel();
-    set_pref(&mut app, "showOnShapeCreation", true);
-    app.ui.screen_mode = 3;
-    app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "radius2": 15, "points": 5})).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    app.ui.screen_mode = 0;
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "Presentation Mode");
-
-    // A floating Transform panel in front stays showing (Window › Transform would close it).
-    let mut app = app_without_transform_panel();
-    set_pref(&mut app, "showOnShapeCreation", true);
-    app.run("window.panel.float", json!({"panel": "transform"})).unwrap();
-    assert!(visible(&app));
-    app.run("shape.line", json!({"x1": 0, "y1": 0, "x2": 50, "y2": 50})).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(visible(&app), "a floating panel");
-}
-
-/// The app's frame shows the Transform panel after a shape is drawn, with Show on Shape Creation
-/// on, and leaves it closed with it off.
-#[test]
-fn a_frame_after_a_shape_shows_the_transform_panel() {
-    let ctx = crate::testing::ui_context();
-    let rect = json!({"x": 10, "y": 10, "width": 40, "height": 30});
-    for on in [false, true] {
-        let mut app = app_without_transform_panel();
-        set_pref(&mut app, "showOnShapeCreation", on);
-        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-        assert!(!crate::panel_docking::visible(&app, "transform"));
-        app.run("shape.rectangle", rect.clone()).unwrap();
-        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-        assert_eq!(crate::panel_docking::visible(&app, "transform"), on, "on: {on}");
-    }
 }
 
 /// The selected live polygon's side count.

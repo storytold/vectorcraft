@@ -10,7 +10,7 @@ use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask, cancel};
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace, SolidFaces,
-    SolidSurface, View,
+    SolidSurface, View, spend_boolean_work, spend_face_work, spend_geometry_work,
 };
 
 #[cfg(test)]
@@ -24,7 +24,8 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 
 pub(crate) mod bent_type;
 mod source;
-pub(crate) use source::{resolve, resolve_for, resolves_live, without_instance_pathfinder};
+pub use source::{any_placed_document, shows_placed_document, three_d_document};
+pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, spend_sliced_anchors, spend_symbol_anchors, without_instance_pathfinder};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -55,7 +56,7 @@ pub mod rendered;
 pub(crate) mod material;
 pub use material::MATERIAL;
 mod map_cells;
-pub use map_cells::divide_mapped;
+pub use map_cells::{MappedFacets, divide_mapped, mapped_facets, mapped_spare, spend_mapped};
 mod material_textures;
 mod mesh_paint;
 pub use mesh_paint::MeshPaint;
@@ -326,6 +327,7 @@ pub(crate) fn profile(n: &Node) -> Option<(PathData, FillRule)> {
         }
         // Type extrudes as its glyph outlines and stays type: editing it reshapes the solid (#4715).
         NodeKind::Text(_) => {
+            let _paths = crate::reshape::PathShapes::enter();
             let mut subpaths = vec![];
             crate::outline_text(n)?.walk(&mut |c| subpaths.extend(c.path_data().into_iter().flat_map(|p| p.subpaths.iter().cloned())));
             (!subpaths.is_empty()).then(|| (PathData::new(subpaths), FillRule::NonZero))
@@ -487,8 +489,8 @@ pub fn validate_solid(n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_in(None, n, id, p)
 }
 
-/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group build from the art they show ([`resolve`]).
+/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a live object and a clipping
+/// group build from the art they show ([`resolve`]).
 pub fn validate_solid_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_for(doc, n, id, p, (None, None))
 }
@@ -672,9 +674,8 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
     profile(n).ok_or_else(|| match n.kind {
         NodeKind::Text(_) => format!("{label} requires a shape with at least two anchors"),
         NodeKind::Image(_) => source::image_refusal(label),
-        NodeKind::PlacedDocument(_) => format!("{label} can't build a solid from a placed document: expand it first with Object › Expand."),
         _ => format!(
-            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat, gradient mesh, Intertwine or symbol instance. Expand other objects first."
+            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat, gradient mesh, Intertwine, placed document or symbol instance. Expand other objects first."
         ),
     })
 }
@@ -888,11 +889,10 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
                 let what = match &c.kind {
                     NodeKind::Image(_) => return Err(source::image_refusal(label)),
                     NodeKind::Path { clipping: true, .. } => "clipping paths",
-                    NodeKind::PlacedDocument(_) => "placed documents",
                     _ => "other objects",
                 };
                 return Err(format!(
-                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances: release or expand its {what} first."
+                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, placed documents and symbol instances: release or expand its {what} first."
                 ));
             };
             if w.objects >= MAX_MEMBERS {
@@ -1125,13 +1125,32 @@ fn facet_copies(facets: &[Facet], paint: &Paint, colored: bool) -> usize {
     facets.len().saturating_mul(per_facet)
 }
 
+/// The steps of 3D geometry ([`spend_geometry_work`]) comparing two faces that overlap on the
+/// drawing counts as.
+const OVERLAP_WORK: usize = 16;
+
 /// The area `item` paints on `path`, and the rule that fills it: the path itself for a fill, the
-/// stroke's outline (whose contours nest as its holes do) for a stroke.
+/// stroke's outline (whose contours nest as its holes do) for a stroke. A stroke whose outline takes
+/// more steps than are left ([`crate::geometry::spend_stroke_work`]) gives no area.
 fn region(path: &PathData, rule: FillRule, item: &AppearanceItem) -> (PathData, FillRule) {
     match item {
-        AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite() => (crate::stroke::outline_region(path, rule, s), FillRule::EvenOdd),
+        AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite() => {
+            let fits = crate::geometry::spend_stroke_work(path, s);
+            (if fits { crate::stroke::outline_region(path, rule, s) } else { PathData::default() }, FillRule::EvenOdd)
+        }
         _ => (path.clone(), rule),
     }
+}
+
+/// An opaque path covering the region the item's paint occupies on the flat art.
+fn paint_area(shape: &Profile, item: &AppearanceItem) -> Arc<Node> {
+    let (path, fill_rule) = region(&shape.path, shape.rule, item);
+    let white = Paint::solid(vectorcraft_doc::color::Color::rgb(1.0, 1.0, 1.0));
+    let mut area = Node::path(NodeId(0), path, Appearance::basic(white, Paint::None, 0.0));
+    if let NodeKind::Path { rule, .. } = &mut area.kind {
+        *rule = fill_rule;
+    }
+    Arc::new(area)
 }
 
 /// One part of [`solid_parts`]: a fill or stroke, its shape's opacity, the region it paints and its
@@ -1454,7 +1473,7 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
         let mut extent = stroke.get(k).and_then(convex_face).map(|(c, _)| polygon_bounds(c));
         for &(wall, outline, turn, bounds) in &walls {
             let Some(at) = extent.filter(|e| bounds.x0 < e.x1) else { break };
-            if *checks >= MAX_LOCAL_CHECKS || *room == 0 {
+            if *checks >= MAX_LOCAL_CHECKS || *room == 0 || !spend_geometry_work(1) {
                 return;
             }
             *checks += 1;
@@ -1465,6 +1484,8 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
             let Some((c, _)) = convex_face(s) else { break };
             if let Some((near, far)) = cut(s, c, wall, outline, turn) {
                 *room -= 1;
+                // Two pieces, each cut out of the face's outline.
+                spend_face_work(2);
                 extent = convex_face(&near).map(|(c, _)| polygon_bounds(c));
                 stroke[k] = near;
                 stroke.push(far);
@@ -1477,8 +1498,12 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
 /// Face `s` (polygon `c`) cut where its depth meets that of face `wall` (convex polygon `outline`,
 /// turning with sign `turn`): its piece nearer the viewer than the wall's plane and its piece
 /// farther. `None` when the two do not overlap on the drawing or `s` is on one side of the wall's
-/// plane wherever they do.
+/// plane wherever they do, and when comparing them takes more steps than are left for 3D geometry
+/// ([`spend_geometry_work`]).
 fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Option<(Facet, Facet)> {
+    if !spend_geometry_work(OVERLAP_WORK) {
+        return None;
+    }
     let ahead = |p: Point| Some(s.depth_at(p)? - wall.depth_at(p)?);
     let overlap = clip_convex(c, outline, turn);
     centroid(&overlap)?;
@@ -1526,7 +1551,8 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
 
 /// Curved outline `outline` of a face with polygon `c`, cut along the line where `values` (one per
 /// point of `c`, varying linearly along each edge) is 0, keeping the side where `sign` times them is
-/// at least 0. `None` when the line does not cross `c` at two points or nothing is left.
+/// at least 0. `None` when the line does not cross `c` at two points, nothing is left, or the cut
+/// takes more steps than are left for 3D geometry ([`spend_boolean_work`]).
 fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> Option<PathData> {
     let mut crossings = vec![];
     for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
@@ -1556,7 +1582,11 @@ fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> O
     side.line_to(q0 + along * reach + across * reach);
     side.line_to(q0 - along * reach + across * reach);
     side.close_path();
-    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &PathData::from_bezpath(&side), FillRule::NonZero, BoolOp::Intersect);
+    let side = PathData::from_bezpath(&side);
+    if !spend_boolean_work([outline, &side]) {
+        return None;
+    }
+    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, BoolOp::Intersect);
     kept.bounds().is_some().then_some(kept)
 }
 
@@ -1609,7 +1639,7 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     'probe: for (i, &f) in sweep.iter().enumerate() {
         let a = &faces[f];
         for &s in sweep.iter().skip(i + 1).take_while(|&&s| faces[s].bounds.x0 < a.bounds.x1) {
-            if checks >= MAX_LOCAL_CHECKS {
+            if checks >= MAX_LOCAL_CHECKS || !spend_geometry_work(1) {
                 break 'probe;
             }
             checks += 1;
@@ -1634,7 +1664,7 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     'pairs: for (i, &k) in sweep.iter().enumerate() {
         let a = &faces[k];
         for &j in sweep.iter().skip(i + 1).take_while(|&&j| faces[j].bounds.x0 < a.bounds.x1) {
-            if checks >= MAX_LOCAL_CHECKS {
+            if checks >= MAX_LOCAL_CHECKS || !spend_geometry_work(1) {
                 break 'pairs;
             }
             checks += 1;
@@ -1653,8 +1683,11 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     }
     // Breaking rings has what is left of the limit.
     let last: Vec<bool> = faces.iter().map(|f| f.depth >= f64::MAX).collect();
-    let mut room = MAX_LOCAL_CHECKS.saturating_sub(checks);
-    drawn_in_pairs_order(order, &position, &last, pairs, &mut room)
+    let most = MAX_LOCAL_CHECKS.saturating_sub(checks);
+    let mut room = most;
+    let order = drawn_in_pairs_order(order, &position, &last, pairs, &mut room);
+    spend_geometry_work(most.saturating_sub(room));
+    order
 }
 
 /// `order` with each face after the faces that go before it: each of `pairs` is a face and a face
@@ -1994,8 +2027,12 @@ impl RingFinder {
 
 /// Whether face `a` is nearer the viewer than face `b` where their polygons overlap on the drawing,
 /// measured at the middle of the overlap. `None` when they do not overlap, when either polygon is
-/// not convex, or when they are at the same depth there.
+/// not convex, when they are at the same depth there, or when comparing them takes more steps than are
+/// left for 3D geometry ([`spend_geometry_work`]).
 fn nearer_where_overlapping(a: &Placed, b: &Placed) -> Option<bool> {
+    if !spend_geometry_work(OVERLAP_WORK) {
+        return None;
+    }
     let (pa, pb) = (a.plane?, b.plane?);
     let turn = convex(&b.outline)?;
     convex(&a.outline)?;
@@ -2101,7 +2138,7 @@ fn draw_order(faces: &[Placed], sealed: bool) -> Vec<usize> {
             }
             let Some(list) = strokes.get(f.member).filter(|l| !l.is_empty()) else { continue };
             for s in list.iter().take_while(|s| s.depth <= f.depth) {
-                if checks >= MAX_OVERLAP_CHECKS {
+                if checks >= MAX_OVERLAP_CHECKS || !spend_geometry_work(1) {
                     break;
                 }
                 checks += 1;
@@ -2656,7 +2693,8 @@ fn surfaces_with(
             Err(_) => return None,
         }
     }
-    if solids.is_empty() {
+    // Every face becomes art of its own next.
+    if solids.is_empty() || !spend_face_work(solids.iter().map(|(.., f, _)| f.len()).sum()) {
         return None;
     }
     let opaque = solids.iter().all(|(item, member, _, _, _)| {
@@ -3003,8 +3041,8 @@ pub fn solid_art(n: &Node) -> Option<Node> {
     solid_art_in(None, n)
 }
 
-/// [`solid_art`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group, alone or in a group, build from the art they show ([`resolve`]).
+/// [`solid_art`] with the symbols of `doc`: a symbol instance, a live object and a clipping group,
+/// alone or in a group, build from the art they show ([`resolve`]).
 /// `None` too when that art can't be resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Vector, &mut None)
@@ -3498,8 +3536,8 @@ pub struct SolidMesh {
     /// for a pattern.
     pub color: [f32; 4],
     /// The gradient or pattern the mesh is painted with, over the art it is built from; `None` for
-    /// a solid color or a library surface. A side that shows graphics takes one color instead
-    /// ([`MeshGraphics::unrolled`]).
+    /// a solid color or a library surface. On a side with graphics its points are of the art's plane,
+    /// and those of the graphics are of the side unrolled ([`MeshGraphics::unrolled`]).
     pub paint: Option<MeshPaint>,
     /// Is the mesh painted with a gradient or pattern that it shows as its [`Self::color`] because
     /// it has no place on the mesh ([`MeshPaint`])?
@@ -3808,11 +3846,15 @@ fn meshes_for(
             (LaidMesh::Side(mesh), _) => split_graphics(&fx.id, &p, bounds, mesh, (color, opacity)),
         };
         let traced = if surface.is_none() { MeshPaint::outline_art(item, shape) } else { None };
+        let mut area = None;
         parts.into_iter().try_for_each(|mut part| {
+            let unrolled = part.graphics.as_ref().is_some_and(|g| g.unrolled);
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
-            let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
+            let bare = maps.as_ref().is_some_and(|m| m.bare) && unrolled;
             let shown = surface.is_none() && !bare;
-            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let area = unrolled.then_some(&mut area);
+            let at = |mesh: &Mesh| art_of(mesh, bounds);
+            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), area, opacity, &part.mesh, at) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {
@@ -3894,9 +3936,9 @@ pub fn three_d_meshes(n: &Node) -> Result<Vec<SolidMesh>, String> {
     three_d_meshes_in(None, n)
 }
 
-/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group build from the art they show ([`resolve`]), and each surface that
-/// Map Art maps a symbol onto is a mesh of its own ([`MeshGraphics::map`]).
+/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a live object and a clipping
+/// group build from the art they show ([`resolve`]), and each surface that Map Art maps a symbol onto
+/// is a mesh of its own ([`MeshGraphics::map`]).
 pub fn three_d_meshes_in(doc: Option<&Document>, n: &Node) -> Result<Vec<SolidMesh>, String> {
     meshes_within(doc.map(MapSource::new).as_ref(), n, &mut 0, MAX_MESH_TRIANGLES)
 }

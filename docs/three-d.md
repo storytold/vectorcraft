@@ -99,7 +99,7 @@ pages describe it.
   become black in its image where one image on white could make it white, and that image's opacity
   and blending mode then apply to it. RGB is shown in every document because the image
   is made in RGB: in a CMYK document, PDF
-  export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
+  export keeps it in RGB or converts it to CMYK by the export's color
   conversion, and Expand Appearance embeds it in RGB. Grayscale and Bitmap images are stored as 8-bit gray PNGs,
   with an 8-bit alpha channel unless every pixel is opaque. OK sets the objects selected when the dialog opened in
   one undo step.
@@ -170,8 +170,8 @@ pages describe it.
   effect, on the object or on a fill or stroke, reshape the edges as they reshape the drawn art. Shadows are not
   part of the wireframe. The paths have a 0.5 pt black stroke with round joins and no fill, which is VectorCraft's
   own choice. Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or
-  extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own preference
-  General › Expand as Wireframes Traces Strokes as Single Lines (`wireframesTraceStrokesAsLines`, off by default),
+  extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own option Trace
+  Strokes as Single Lines beside the button (`wireframesTraceStrokesAsLines`, off by default),
   Rotate gives a stroked shape's own path, once and without arrowheads, and Extrude & Bevel and Inflate give the edges
   of the solid inside the path, so a stroked box gives the same nine edges as a filled one. An Extrude & Bevel or
   Inflate shape keeps both sides of its stroke when it has an open or a straight subpath, which encloses no area, or
@@ -227,8 +227,9 @@ The exported files write the normals and the texture coordinates of every corner
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
-point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
-that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The texture of the side of an
+Extrude & Bevel or a Revolve that shows graphics has the paint under them, where each point of the side shows the same
+point of the art. Some paints are exported in one color
 wherever they lie, such as a freeform gradient that an effect before the 3D effect moves; mcp.md lists them all. On the canvas, a gradient that was not placed
 by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
@@ -421,22 +422,23 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a placed document is refused with a message saying to
-  release or expand it. A group with more than 4,096 shapes, counting the pieces of its gradient meshes, is refused too.
+- Hidden members and guides are left out. A group with more than 4,096 shapes, counting the pieces of its gradient
+  meshes and the art of its placed documents, is refused.
 - An object with a 3D effect in a group or layer with geometry effects of its own draws its 3D art first, with its
   other effects in their listed order, and the effects of the group then reshape that art, its depth included. The
   order is VectorCraft's own rule. The effects of the group run before the 3D effect when the group has a fill or
-  stroke of its own that paints, a Pathfinder effect, crop marks, a Vector Halftone or a 3D effect of its own, when it
-  is a compound shape, when the 3D art of its members would pass 262,144 objects, and when an effect of the group or
-  of an object in it cannot be applied in full. They also run before the 3D effects in the linked opacity mask of an
-  image in the group, and in that of a symbol instance without a 3D effect of its own.
+  stroke of its own that paints, a Pathfinder effect, crop marks around its whole art (rather than around each copy
+  that its Transform effect makes), a Vector Halftone or a 3D effect of its own, when it is a compound shape, when the
+  3D art of its members would pass 262,144 objects, and when an effect of the group or of an object in it cannot be
+  applied in full. They also run before the 3D effects in the linked opacity mask of an image in the group, and in that
+  of a symbol instance without a 3D effect of its own.
 
 <a id="clipping-groups-blends-and-symbol-instances"></a>
 
 ## Clipping groups, live objects and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine, a placed document or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -465,17 +467,28 @@ solids are ([Groups](#groups)), turned about one shared axis.
   clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - The solids of a blend, an envelope or a repeat never knock each other out, whatever its Knockout Group setting.
   The group that Expand or Release puts the 3D effect on has Knockout Group off, so Expand does not change the
-  drawing. Without a visible 3D effect that group keeps the setting. This is VectorCraft's own rule.
+  drawing. Without a visible 3D effect the steps of a blend knock each other out as the setting says, and the art of an
+  envelope or a repeat never does. This is VectorCraft's own rule.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
 - Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
+- A placed document builds from the art of its file inside its crop, with the symbols and patterns of that file, also
+  where the document has others of the same names, and with the art of the files placed in that file. Expanding it
+  leaves the effect on a group of that art, which draws the same solids. Expand Appearance brings the symbols, patterns,
+  brushes, images and swatches that the faces use into the document. A placed document whose file is missing is
+  refused by name: relink or update it in the Links panel. So is one nested in more files than drawing reads: place
+  fewer files inside one another. So is a group or an envelope that holds one, also where a clipping path hides it,
+  unless it is hidden itself or is the clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not
+  read yet, as after opening a document that stores only its preview: the solid shows once the file is read, which an
+  export does. In Outline mode it shows its crossed box.
 - Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
-  hidden objects, and a symbol's art once for each instance that shows it) is refused.
+  hidden objects, and a symbol's art once for each instance that shows it) is refused. The art of a placed document
+  counts before it is copied.
 - The objects stay live: editing the clipping path, the blend's keys, the mesh's points or the symbol reshapes the solid.
-- A placed document is refused, alone or in a group: expand it first with Object › Expand.
-- An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
+- An image is refused, alone, in a group or in the art of a placed document: trace it first with Object › Image Trace › Make.
+  The error for one in a placed document, alone or in a group, names the file to trace it in. The help page routes
   images to 3D through Image Trace ([Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)).
   A hidden image in a group is left out like any hidden member. An image in a clipping group is left out when its
   frame, as its transform places it, lies wholly outside the area that every clipping path around it fills together
@@ -799,9 +812,11 @@ warning: its surfaces show the material's own maps.
   In OBJ, USDA and USDZ, materials with equal maps share their pictures, and a shared picture counts once. There the
   PNG maps prepared for the pictures also take at most 128 MiB, and the pictures hold at most 536,870,912 pixels; an OBJ
   has a base color picture for each color of the art. Drawing the pictures takes at most 2,147,483,648 pixels, which
-  count a picture again when another color or factor gives an equal one. When an asset passes these limits, which are
-  VectorCraft's own, an export that drew gradients or patterns without graphics is made again with them in one color and
-  a warning. It is refused when it still passes a limit, and so is any other export past these limits.
+  count a picture again when another color or factor gives an equal one. These limits are VectorCraft's own. When an
+  asset passes one, an export that drew gradients or patterns without graphics, or laid them out under the graphics or
+  the mapped art of a side, is made again with those in one color and a warning. A gradient or pattern under the
+  graphics of a flat face is part of that face's picture, and the second export does not force it to one color. The export
+  is refused when it still passes a limit, and so is any other export past these limits.
 
 Wireframe retains the editable effect and shows its edges.
 
@@ -914,12 +929,20 @@ These rules are VectorCraft's own:
 - The symbol's fills and strokes are drawn as filled areas, a stroke as its outline, and their gradients and
   patterns are placed with the graphic. Images, hidden objects,
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
-  of other symbols in it are drawn. Symbols may nest in its art up to 8 levels deep, and its objects may be nested
-  up to 128 levels deep; commands refuse a graphic past either limit, and a loaded file draws the object without it.
-  Reading the art of one 3D effect's graphics and maps visits, copies or measures for 9-slice guides up to 262,144
-  objects together, hidden objects included, and each symbol is read and measured once however many graphics,
-  members or exported textures use it. Commands refuse a graphic past that limit, and a loaded file draws the
-  object without that graphic and the graphics read after it.
+  of other symbols in it are drawn, and so are the inline graphics in its type, except those that show a symbol
+  whose art shows itself, and those in type that is only a clipping path, without a fill or stroke. Symbols may nest
+  in its art up to 8 levels deep, and its objects may be nested up to 128 levels deep, counting the art of the
+  symbols and inline graphics it places and the outlines of its type; commands refuse a graphic past either limit,
+  and a loaded file draws the object without it. Inline graphics have a limit of their own and do not count as
+  symbol levels: they draw up to 4 deep, one in the type of another, and a deeper one is left out while the type
+  around it still draws, without an error.
+  Reading the art of one 3D effect's graphics and maps visits, copies or measures (for 9-slice guides and for the
+  layout of inline graphics, drawn or left out) up to 262,144 objects together, hidden objects included. Finding the
+  symbols whose art shows itself does not count toward that limit. Each symbol is read and measured once however many
+  graphics, members or exported textures use it, except that the layout of inline graphics of different symbols
+  measures the art they share again when it holds instances of symbols with 9-slice guides, and each time counts.
+  Commands refuse a graphic past the limit, and a loaded file draws the object without that graphic and the graphics
+  read after it.
 - Without perspective, the graphic maps exactly. With perspective, straight lines stay straight and each curve is
   cut into 8 cubic pieces before it is mapped. The part of a graphic at or behind the eye is left out.
 - An object takes up to 64 graphics. One graphic draws up to 4,096 fills and strokes, and the graphics of one 3D
@@ -1051,10 +1074,10 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, symbol
-  instances and groups or layers of them (see
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, placed
+  documents, symbol instances and groups or layers of them (see
   [Groups](#groups) and [Clipping groups, live objects and symbol instances](#clipping-groups-blends-and-symbol-instances));
-  images have to be traced first, and placed documents expanded. Revolve on a group sweeps its members about one
+  images have to be traced first. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points
   and a large one up to 32. Extrude & Bevel and Inflate take up to 65,536 outline points and 163,840 faces for each

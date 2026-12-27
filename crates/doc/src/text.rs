@@ -29,7 +29,7 @@ pub use attr_ranges::{
 use char_style::yes;
 pub use char_style::{
     CharAlign, CharPosition, CharStyle, Digits, FontHeightReference, GlyphChoice, GlyphForm, MAX_AKI, MAX_DIACRITIC_POSITION, MAX_TSUME,
-    MAX_WARICHU_GAP, ScriptMetrics, WARICHU_BREAK_CHARS, WARICHU_LINES, WARICHU_SCALE, WarichuAlign,
+    MAX_WARICHU_GAP, NewTypeDefaults, ScriptMetrics, WARICHU_BREAK_CHARS, WARICHU_LINES, WARICHU_SCALE, WarichuAlign,
 };
 pub use composite::{
     COMPOSITE_BASELINE, COMPOSITE_FONTS_MAX, COMPOSITE_NAME_MAX, COMPOSITE_SCALE, COMPOSITE_SIZE, CUSTOM_CHARS_MAX, CUSTOM_SETS_MAX, CharClass,
@@ -48,16 +48,28 @@ pub use para_style::{
 pub use runs::PATH_LEAD_MAX;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
 pub use source_lines::SourceLines;
-pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, font_change, keep_file_font, same_attr, same_attrs};
+pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
 pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
+pub(crate) use wrap::outline_units_together;
 pub use wrap::{
     MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap,
-    resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_outline_units,
-    wrap_source_objects, wrap_sources, wrap_work,
+    resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources, wrap_copy_units, wrap_members, wrap_outline,
+    wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
 };
+
+/// Whether the first and the last paragraph of a frame of threaded text are in polytonic Greek
+/// ([`TextObject::polytonic_ends`]): such a paragraph hyphenates its Greek words by the polytonic
+/// patterns, in every frame it runs through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolytonicEnds {
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub first: bool,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub last: bool,
+}
 
 /// A text object. `runs` split into paragraphs at `\n`.
 ///
@@ -95,6 +107,13 @@ pub struct TextObject {
     /// reads it only while `first_para_continues` is on. Not saved.
     #[serde(skip)]
     pub first_para_lead: Option<char>,
+    /// Threaded text: which of this frame's first and last paragraphs are in polytonic Greek,
+    /// counting the parts of them that other frames hold. The engine sets it for every frame of a
+    /// thread when the story flows through them and when a file opens. The engine clears it on
+    /// document frames outside a thread, including copies. A copy in a symbol's art keeps it, so
+    /// the file saves it when either paragraph is marked.
+    #[serde(default, rename = "polytonicEnds", skip_serializing_if = "crate::skip::is_default")]
+    pub polytonic_ends: PolytonicEnds,
     /// Area Type Options (area type only).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub area: AreaOptions,

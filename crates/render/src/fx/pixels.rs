@@ -542,6 +542,10 @@ impl Renderer {
             (None, None) => (k, w, h, key),
         };
         let (wu, hu) = (w as u16, h as u16);
+        // Rasterize alone is charged on its own grid, or on the output grid if it falls back.
+        if !matches!(&chain[..], [RasterFx::Rasterize(_)]) && !self.take_effect_image(Some(content.node.id), u64::from(wu) * u64::from(hu)) {
+            return;
+        }
         let view = Affine::scale(k) * Affine::translate((-x0, -y0)) * f.view;
         let to_doc = view.inverse();
         let px = f.px / k;
@@ -570,7 +574,11 @@ impl Renderer {
             })
         });
         // The art is drawn on the same grid, so the effects in it take the same scale.
-        let art = charged.and_then(|charged| self.feather_art(&frame, content, &chain, (&pm, &grid, charged), paint));
+        let art = if effects::render_allowance::refused() {
+            None
+        } else {
+            charged.and_then(|charged| self.feather_art(&frame, content, &chain, (&pm, &grid, charged), paint))
+        };
         self.tile_side = tile;
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
@@ -578,6 +586,9 @@ impl Renderer {
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
+        if effects::render_allowance::refused() {
+            return;
+        }
         // Content drawn over moved rasters makes a moved raster, as does a drag.
         let moved = drag_keep || self.stats.moved > before;
         // What the raster is made from, for its object once it moves (`move_pixel_content`): of
@@ -638,6 +649,7 @@ impl Renderer {
         if !vectorcraft_doc::cancel::is_cancelled()
             && (x0.fract(), y0.fract()) == (0.0, 0.0)
             && !work_fallback
+            && !effects::render_allowance::refused()
             && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
         {
@@ -853,6 +865,10 @@ impl Renderer {
             self.stats.contour_fallbacks += contour_fallbacks;
             return Some(image);
         }
+        let (w, h) = image_size(r, rect, 72.0 / doc_raster_ppi(f.doc))?;
+        if !self.take_effect_image(Some(content.node.id), u64::from(w) * u64::from(h)) {
+            return None;
+        }
         let failures = crate::paint::decode_failures();
         let band_fallbacks = rasterize_band_fallbacks();
         let fallbacks = self.stats.contour_fallbacks;
@@ -863,7 +879,9 @@ impl Renderer {
             with_nesting(|| with_lobe_fallback(|| self.rasterize_image(f, r, rect, None, paint).map(std::rc::Rc::new)));
         let left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
-        if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
+        if !effects::render_allowance::refused()
+            && let (Some(k), Some(image)) = (content.kept, image.as_ref())
+        {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(KeptMode::of(f.opts)).borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
@@ -1044,7 +1062,7 @@ impl Renderer {
         off.render(&mut pm, &mut self.resources);
         drop(off);
         let failed = failed.in_raster(raster_room);
-        if self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice()) {
+        if effects::render_allowance::refused() || self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice()) {
             return;
         }
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1175,6 +1193,8 @@ impl Renderer {
             if hashed.patterns && !f.doc.patterns.is_empty() {
                 vectorcraft_doc::placed_document::reads_revision().hash(&mut h);
             }
+            // Art kept while a file that a placed one links to was missing was replaced.
+            vectorcraft_doc::placed_document::stand_ins_revision().hash(&mut h);
         }
         if hashed.text {
             let o = f.opts;
@@ -1206,9 +1226,7 @@ impl Renderer {
     /// in it, such as a placed document's own), and kept while they stay the same.
     pub(crate) fn doc_inputs(&mut self, doc: &Document) -> Arc<DocInputs> {
         let at = (self.stamp, std::ptr::from_ref(doc) as usize);
-        if let Some((seen, d)) = &self.doc_inputs
-            && *seen == at
-        {
+        if let Some((_, d)) = self.doc_inputs.iter().flatten().find(|(seen, _)| *seen == at) {
             return d.clone();
         }
         let cms = vectorcraft_color::cms::active();
@@ -1235,9 +1253,11 @@ impl Renderer {
         let names = paint_names(doc);
         let raster_ppi = doc.raster_ppi().to_bits();
         let found = (patterns, symbols, images, names, Arc::as_ptr(&cms) as usize, raster_ppi);
-        let d = match &self.doc_inputs {
-            Some((_, d)) if (d.patterns, d.symbols, d.images, d.names, d.cms, d.raster_ppi) == found => d.clone(),
-            _ => {
+        let same = |d: &DocInputs| (d.patterns, d.symbols, d.images, d.names, d.cms, d.raster_ppi) == found;
+        let place = self.doc_inputs.iter().position(|e| e.as_ref().is_some_and(|(_, d)| same(d)));
+        let d = match place.and_then(|i| self.doc_inputs[i].as_ref()) {
+            Some((_, d)) => d.clone(),
+            None => {
                 let doc_art = || doc.patterns.iter().flat_map(|p| &p.art).chain(doc.symbols.iter().map(|s| &s.art));
                 let art = doc_art().map(Arc::downgrade).collect();
                 let pixels = doc.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy)).map(Arc::downgrade).collect();
@@ -1252,12 +1272,17 @@ impl Renderer {
                     raster_ppi,
                     plugins,
                     placed_documents,
+                    three_d: OnceLock::new(),
                     unmeasured_symbols: OnceLock::new(),
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }
         };
-        self.doc_inputs = Some((at, d.clone()));
+        // Reuse the first slot for matching inputs unless its entry still serves address lookups this frame.
+        if place != Some(0) || self.doc_inputs[0].as_ref().is_some_and(|(seen, _)| seen.0 == self.stamp && seen.1 != 0) {
+            self.doc_inputs.swap(0, 1);
+        }
+        self.doc_inputs[0] = Some((at, d.clone()));
         d
     }
 
@@ -1480,7 +1505,13 @@ impl Renderer {
         match last_bitmap {
             Some(last) if last > 0 => (self.bitmap_pixel_chain(draw, content, chain, last, paint), SourceGrid::Filtered),
             bitmap => self.pixel_source_image(draw, content, chain, paint).unwrap_or_else(|| {
-                if bitmap.is_some() {
+                let (w, h) = draw.size;
+                if effects::render_allowance::refused()
+                    || matches!(chain, [RasterFx::Rasterize(_)]) && !self.take_effect_image(Some(content.node.id), u64::from(w) * u64::from(h))
+                {
+                    // The caller restores its draw state and discards the refused result.
+                    (Pixmap::new(1, 1), SourceGrid::Filtered)
+                } else if bitmap.is_some() {
                     (self.bitmap_pixel_chain(draw, content, chain, 0, paint), SourceGrid::Filtered)
                 } else {
                     (self.content_raster(draw.output, chain, draw.size, paint), SourceGrid::Output)
@@ -1688,6 +1719,9 @@ impl Renderer {
         if let Some(image) = self.rasterize_kept_image(f, content, r, rect, paint) {
             return Some((Pixmap::new(wu, hu), SourceGrid::Image(image, rect)));
         }
+        if effects::render_allowance::refused() {
+            return None;
+        }
         if self.rasterize_band.is_some() {
             // The nested image uses its band's grid, which can differ from another frame's grid.
             note_band_work_fallback(true);
@@ -1712,6 +1746,9 @@ impl Renderer {
         {
             note_band_work_fallback(true);
             add_rasterize_band_fallbacks(1);
+            return None;
+        }
+        if !bands.is_empty() && !self.take_effect_bands(content.node.id, band_pixels) {
             return None;
         }
         // The frame reserves the full plan even when the draw discards its bands.
@@ -1923,7 +1960,10 @@ impl Renderer {
         // Rasterize band draws in the expanded region before compositing onto the band.
         let band_source = self.rasterize_band.is_some() && device_reach.union(screen) != screen;
         if !f.mt && k == 1.0 && !band_source {
-            return self.inside_layer(|r| draw(r, ctx, f, composite));
+            if self.take_effect_image(self.filter_effect_owner, u64::from(size.0) * u64::from(size.1)) {
+                self.inside_layer(|r| draw(r, ctx, f, composite));
+            }
+            return;
         }
         self.stats.view_sized += usize::from(k < 1.0);
         // During a drag, the region holds at most `DRAG_PIXEL_BUDGET` pixels (#2558).
@@ -1951,7 +1991,7 @@ impl Renderer {
             }
             None => (x0, y0, w, h, k),
         };
-        if self.rejects_reduced_band_effect(k) {
+        if self.rejects_reduced_band_effect(k) || !self.take_effect_image(self.filter_effect_owner, u64::from(w) * u64::from(h)) {
             return;
         }
         let mut off = f.offscreen_context(w, h);
@@ -2100,8 +2140,19 @@ impl Renderer {
                 kept: None,
                 split: None,
             };
+            // Effects that change the item's pixels draw it apart from the art below, so what they make
+            // blends with that art in the item's mode. Shadows and outer glows have modes of their own.
+            let blend = crate::renderer::coverage_item(f, item).blend();
+            let blends = blend != Default::default() && rfx.iter().any(|fx| content_changing(&fx)) && !rfx.iter().any(RasterFx::is_below);
+            if blends {
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(blend_mode(blend)), None, None, None);
+            }
             self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
+            if blends {
+                ctx.pop_layer();
+            }
             if last {
                 break;
             }

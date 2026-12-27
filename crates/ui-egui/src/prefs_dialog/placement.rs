@@ -43,15 +43,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &[
-                    "disableAutoAddDelete",
-                    "interpolateControlPoints",
-                    "deleteKeepsPathsJoined",
-                    "doubleClickAddsAnchorPoints",
-                    "easeArcEnds",
-                    "keepEllipseAnchorsLive",
-                    "paintbrushClickDrawsDot",
-                ],
+                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
             ),
             section(
                 "Objects and Transform",
@@ -66,7 +58,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "scaleSymbolArtStrokes",
                     "trimInnerStrokeLobes",
                     "transformAgainFollowsHistory",
-                    "wireframesTraceStrokesAsLines",
                     "doubleClickToIsolate",
                     "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",
@@ -76,16 +67,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section(
-                "Repeat",
-                &[
-                    "radialRepeatCenterHandle",
-                    "repeatOptionsOnMake",
-                    "repeaterLastSettings",
-                    "repeatPreviewRadialMirror",
-                    "repeaterReleaseSelectsShapes",
-                ],
-            ),
+            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeaterLastSettings", "repeaterReleaseSelectsShapes"]),
             section(
                 "Artboards",
                 &[
@@ -103,6 +85,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreciseCursors",
                     "displayPrintSize",
                     "boundingBoxWhileMovingAndDrawing",
+                    "boundingBoxStaysSquare",
                     "wholeInkPercents",
                     "showSelectionCountInControlBar",
                     "showToolTips",
@@ -148,7 +131,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
                     "selectWidthEditedPaths",
-                    "widthToolStartArrow",
                     "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
@@ -280,7 +262,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "pluginZipArchives", "showCenterlineCommand"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "pluginZipArchives"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
@@ -302,7 +284,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "taskBarPaintPopover",
                     "hideStatusBarSnapping",
                     "hidePropertiesSnapOptions",
-                    "swatchGroupFolders",
                 ],
             ),
             section("Menus", &["menuToggleCheckmarks"]),
@@ -329,7 +310,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "backgroundSave",
                     "backgroundExport",
                     "exportAsRasterOptions",
-                    "exportForScreensExtended",
                     "warnTypeOverArtboardEdge",
                     "useCompression",
                     "hostSaveInPlace",

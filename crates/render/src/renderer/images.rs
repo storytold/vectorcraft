@@ -287,7 +287,7 @@ impl Renderer {
                 if let Some(window) = in_view(f, im, shows, &key, level, outline, tint.clone()) {
                     return Some(window_pixmap(f, &key, &pm, window, outline, tint.clone(), blob));
                 }
-                Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
+                Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob)?, level, at: (0, 0) })
             })
         };
         let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
@@ -618,7 +618,8 @@ impl Renderer {
     /// recoloured one named by [`Self::adjusted_image`]), or a greyscale copy of them, with their
     /// key in the shared store. With `embedded` ([`vectorcraft_doc::NodeExtras::embedded_profile`])
     /// a CMYK blob's inks, or those of a recoloured image's source, show through the profile it
-    /// embeds ([`blob_key_with`]). `touch` marks them used there.
+    /// embeds ([`blob_key_with`]). `touch` marks them used there. An image that can't be decoded, or
+    /// whose pixels `doc` doesn't hold, gives `None` and is counted in [`crate::decode_failures`].
     pub(crate) fn image_pixmap(
         &mut self,
         doc: &Document,
@@ -631,12 +632,18 @@ impl Renderer {
         let (key, colour) = match own.or_else(|| doc.images.get(key)) {
             Some(blob) => blob_pixmap_with(blob, embedded, touch, self.threads)?,
             None => {
-                let (src, hash, map) = self.adjusts.get(key)?.clone();
+                let Some((src, hash, map)) = self.adjusts.get(key).cloned() else {
+                    crate::paint::add_decode_failures(1);
+                    return None;
+                };
                 let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;
                 let key = images::ImageKey { adjust: Some(hash), ..src_key };
                 match lookup(&key, touch) {
                     Some(pm) => (key, pm),
                     None => {
+                        if !vectorcraft_effects::render_allowance::take_image(u64::from(src.width()) * u64::from(src.height())) {
+                            return None;
+                        }
                         let mut pm = (*src).clone();
                         let mut memo: HashMap<[u8; 4], [u8; 3]> = HashMap::new();
                         for px in pm.data_mut().iter_mut().filter(|p| p.a > 0) {
@@ -905,7 +912,8 @@ fn kept_level(
 /// Image pixels `pm` (kept as `key`) as [`Renderer::draw_image_in`] draws them: in greyscale with
 /// `grey` (the outline view's) or colorized with `tint` as they are, else painted with the frame's
 /// ink and shown through its Separations Preview plates. Kept with the images under
-/// [`shown_key`], and marked used there.
+/// [`shown_key`], and marked used there. `None` when there isn't enough memory for the inks behind
+/// them ([`ink::ink_image`], [`proof::plate_image`]).
 fn shown_pixmap(
     f: &Frame,
     key: images::ImageKey,
@@ -913,7 +921,7 @@ fn shown_pixmap(
     grey: bool,
     tint: Option<images::Tint>,
     blob: Option<&vectorcraft_doc::ImageBlob>,
-) -> Arc<Pixmap> {
+) -> Option<Arc<Pixmap>> {
     let (key, pm) = match tint.clone() {
         Some(tint) => colorized_pixmap(key, &pm, tint),
         None => (key, pm),
@@ -921,12 +929,12 @@ fn shown_pixmap(
     // A colorized image is already in the frame's ink ([`image_tint`]), and with Separations
     // Preview each opaque sample has already been mapped to the visible plates.
     if grey || tint.is_some() {
-        return pm;
+        return Some(pm);
     }
-    let (key, pm) = ink::ink_image(&key, &pm, f.ink, blob, true);
+    let (key, pm) = ink::ink_image(&key, &pm, f.ink, blob, true)?;
     match f.plates {
-        Some(lut) => proof::plate_image(lut, &key, &pm, blob, true).1,
-        None => pm,
+        Some(lut) => proof::plate_image(lut, &key, &pm, blob, true).map(|(_, pm)| pm),
+        None => Some(pm),
     }
 }
 
@@ -1064,7 +1072,7 @@ fn window_pixmap(
         let (x, y) = (col * t, row * t);
         let made = lookup(&shown_key(f, tile_key.clone(), grey, tint.clone()), true).or_else(|| {
             let part = images::crop(pm, x, y, t.min(w - x), t.min(h - y))?;
-            Some(shown_pixmap(f, tile_key, Arc::new(part), grey, tint.clone(), blob))
+            shown_pixmap(f, tile_key, Arc::new(part), grey, tint.clone(), blob)
         });
         if let Some(made) = made {
             window.paste(&mut out, &made, (col, row));

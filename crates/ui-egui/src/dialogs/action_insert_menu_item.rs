@@ -97,17 +97,7 @@ pub(crate) fn build(lang: Lang, english_names: bool, listed: &menus::Listed) -> 
         .into_iter()
         .map(|item| {
             let english = item.path.iter().chain(std::iter::once(&item.label)).map(String::as_str).collect::<Vec<_>>().join(" › ");
-            // A saved proof setup keeps its file's name.
-            let own_name = item.command == crate::dialogs::proof_setup::LOAD;
-            let path = item.path.iter().map(|s| crate::i18n::tr(lang, s));
-            // The item is named by its command or effect id first, as its menu names it.
-            let effect = menus::effect_item_label(&item.command, &item.params, lang);
-            let name = match &effect {
-                Some(label) => label.as_str(),
-                None if own_name => item.label.as_str(),
-                None => crate::i18n::tr_id(lang, &item.command, &item.label),
-            };
-            let shown = path.chain(std::iter::once(name)).collect::<Vec<_>>().join(" › ");
+            let shown = item.shown(lang);
             let haystack = format!("{}\n{}\n{}", english.to_lowercase(), shown.to_lowercase(), item.command.to_lowercase());
             Row { command: item.command, params: item.params, shown, haystack }
         })
@@ -331,7 +321,7 @@ impl StackDialog for InsertMenuItemDialog {
                 Field::new(label("Menu Item:")).show(ui, |ui, _| {
                     Text::new(current.clone()).show(ui);
                 });
-                Text::new(label("Items that open a dialog, and File, Window and Help menu items, are not listed.")).shade(Shade::Muted).show(ui);
+                Text::new(label("Items that open a dialog, and File and Help menu items, are not listed.")).shade(Shade::Muted).show(ui);
             });
         })
     }
@@ -538,6 +528,30 @@ mod tests {
         }
         let shared = rows.iter().any(|r| rows.iter().any(|o| o.command == r.command && o.params != r.params));
         assert!(shared, "items that share a command are listed apart, by their params");
+    }
+
+    /// A workspace or toolbar that the user saved is listed by its own name in every language, one
+    /// named like a panel too; the built-in items of the same menus are translated, and Reset
+    /// names no workspace.
+    #[test]
+    fn saved_workspaces_and_toolbars_keep_their_names() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        crate::workspaces::save_as(&mut app.ui, "Layers").unwrap();
+        crate::custom_toolbars::create(&mut app, "Swatches").unwrap();
+        crate::custom_toolbars::create(&mut app, "Pens…").unwrap();
+        let de = Lang::from_code("de").unwrap();
+        let tr = |s: &str| crate::i18n::tr(de, s).to_string();
+        let rows = build(de, true, &menus::Listed::of(&app));
+        let shown = |command: &str, params: Value| rows.iter().find(|r| r.command == command && r.params == params).unwrap().shown.clone();
+        let workspaces = format!("{} › {}", tr("Window"), tr("Workspace"));
+        assert_ne!(tr("Layers"), "Layers", "the test needs a translated name");
+        assert_eq!(shown("window.workspace", json!({"name": "Layers"})), format!("{workspaces} › Layers"));
+        assert_eq!(shown("window.workspace", json!({"name": "Painting"})), format!("{workspaces} › {}", tr("Painting")));
+        assert_eq!(shown("window.toolbar.custom", json!({"name": "Swatches"})), format!("{} › {} › Swatches", tr("Window"), tr("Toolbars")));
+        assert_eq!(shown("window.toolbar.custom", json!({"name": "Pens…"})), format!("{} › {} › Pens…", tr("Window"), tr("Toolbars")));
+        assert_eq!(shown("window.panel", json!({"panel": "layers", "toggle": true})), format!("{} › {}", tr("Window"), tr("Layers")));
+        let reset = crate::i18n::fmt(&tr("Reset {name}"), &[("name", &tr("Workspace"))]);
+        assert_eq!(shown("window.workspace.reset", json!({})), format!("{workspaces} › {reset}"));
     }
 
     /// A row has the name its menu gives the item: a command or an effect whose id has its own

@@ -1,4 +1,4 @@
-//! General › Ease Arc Ends Toward the Chord (`easeArcEnds`). With it on, an arc whose slope lies
+//! Arc Segment Tool Options › Ease Arc Ends Toward the Chord (`easeArcEnds`). With it on, an arc whose slope lies
 //! between 0 and ±100 is its quarter-ellipse arc blended with the straight chord between its ends,
 //! so an end no longer leaves along its base axis and turns sharply when the arc is shallow or its
 //! box is narrow. Off (the default), each end leaves along its base axis.

@@ -397,30 +397,6 @@ fn the_rows_of_images_in_the_layer_tree_have_thumbnails() {
     }
 }
 
-#[test]
-fn a_long_link_location_fits_the_minimum_width_float() {
-    use crate::panel_docking::PANEL_MIN_WIDTH;
-    use crate::tests::panel_harness::{Place, floated};
-
-    let folder = Folder::new("location-width");
-    let subfolder = folder.0.join("Überlagerung".repeat(5));
-    std::fs::create_dir_all(&subfolder).unwrap();
-    let path = subfolder.join("Éléments.png");
-    std::fs::write(&path, png(30, 20)).unwrap();
-    for locale in ["en", "fr", "de"] {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        let placed = app.run("file.place", json!({"path": path, "at": [100, 100]})).unwrap();
-        let info = app.run("links.info", json!({"id": placed["ids"][0]})).unwrap();
-        let location = info["location"].as_str().unwrap();
-        let names = ["Location", location, "Show in Folder"];
-        app.services.reveal = Some(Box::new(|_| Ok(())));
-        let panel = floated(app, "links", locale, Place::Floating(PANEL_MIN_WIDTH), &names);
-        let past = panel.past_named(&names);
-        assert!(past.is_empty(), "{locale} location row outside {:?}: {past:?}", panel.body);
-    }
-}
-
 /// #5236: with Preferences › File Handling › Use System Defaults for Edit Original off, Edit
 /// Original opens a raster image in the app that made it, PhotoCraft, and falls back to the
 /// system's default app when PhotoCraft isn't installed or the file isn't a raster image.
@@ -637,82 +613,6 @@ fn a_selection_change_drops_a_picked_symbol_image_with_the_panel_closed() {
 }
 
 #[test]
-fn placement_options_dialog_changes_nothing_when_a_link_it_opened_on_is_deleted() {
-    use craft::ui::dialog::HeldOk;
-
-    use crate::tests::picks::{answer_dialog, open_dialogs};
-    let dir = Folder::new("dialog-deleted");
-    let (mut app, first, second) = two_links(&dir);
-    app.run("select.set", json!({"ids": [first]})).unwrap();
-    app.run("ui.placementOptionsDialog", json!({})).unwrap();
-    let open = open_dialogs(&app);
-    app.run("edit.clear", json!({})).unwrap();
-    app.run("select.set", json!({"ids": [second]})).unwrap();
-    let undo = app.session.active().unwrap().history.undo.len();
-    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
-    let refused = app.dialogs().unwrap().with(|h| matches!(h.held_state(open[0].id), Some(HeldOk::Refused(_))));
-    assert!(refused, "OK is refused and the dialog stays open");
-    assert_eq!(preserve_of(&mut app, second), json!("bounds"), "the selected image keeps its options");
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "no undo step");
-}
-
-/// Placement Options opened on images whose options differ: OK sets only the fields picked in the dialog, and each
-/// image keeps its own values for the others. Bounds, which has nothing to align or clip, keeps each image's alignment
-/// and clip, and OK with nothing picked changes nothing.
-#[test]
-fn placement_options_dialog_keeps_the_options_that_differ() {
-    use crate::tests::picks::{answer_dialog, open_dialogs};
-    let dir = Folder::new("dialog-mixed");
-    let (mut app, first, second) = two_links(&dir);
-    app.run("links.placementOptions", json!({"ids": [first], "align": "topLeft"})).unwrap();
-    app.run("links.placementOptions", json!({"ids": [second], "align": "bottomRight", "clip": true})).unwrap();
-    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
-    let undo = steps(&app);
-    let answer = |app: &mut VectorcraftApp, fields: &[(&str, serde_json::Value)]| {
-        app.run("ui.placementOptionsDialog", json!({"ids": [first, second]})).unwrap();
-        let open = open_dialogs(app);
-        assert_eq!(open.len(), 1, "the dialog is open");
-        let journal = app.session.journal.len();
-        answer_dialog(app, open[0].id, fields, true);
-        assert!(open_dialogs(app).is_empty(), "OK closes the dialog");
-        if fields.is_empty() {
-            assert_eq!(app.session.journal.len(), journal, "no command runs, so none is recorded");
-        }
-        [first, second].map(|id| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone())
-    };
-
-    let own = [json!({"preserve": "fill", "align": "topLeft", "clip": false}), json!({"preserve": "bounds", "align": "bottomRight", "clip": true})];
-    assert_eq!(answer(&mut app, &[]), own, "nothing was picked");
-    assert_eq!(steps(&app), undo, "nothing to undo");
-
-    let bounds = [json!({"preserve": "bounds", "align": "topLeft", "clip": false}), own[1].clone()];
-    assert_eq!(answer(&mut app, &[("preserve", json!("bounds"))]), bounds, "Bounds keeps each alignment and clip");
-    assert_eq!(steps(&app), undo + 1, "one undo step");
-
-    app.run("edit.undo", json!({})).unwrap();
-    let top = [json!({"preserve": "fill", "align": "top", "clip": false}), json!({"preserve": "bounds", "align": "top", "clip": true})];
-    assert_eq!(answer(&mut app, &[("align", json!(1))]), top, "only the alignment was picked");
-
-    app.run("ui.placementOptionsDialog", json!({"ids": [first, second]})).unwrap();
-    let fields = json!([{"field": "preserve", "value": "bounds"}, {"field": "align", "value": 0}]);
-    let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"fields": fields}));
-    assert_eq!(r["ok"], false, "`align` takes no input with Bounds set in the same request: {r}");
-}
-
-/// An alignment and a clip picked before Bounds are not saved: the two fields take no input with it.
-#[test]
-fn placement_options_dialog_with_bounds_keeps_the_alignment_and_the_clip() {
-    use crate::tests::picks::{answer_dialog, open_dialogs};
-    let dir = Folder::new("dialog-bounds");
-    let (mut app, first, _) = two_links(&dir);
-    app.run("ui.placementOptionsDialog", json!({"ids": [first]})).unwrap();
-    let open = open_dialogs(&app);
-    answer_dialog(&mut app, open[0].id, &[("align", json!(0)), ("clip", json!(true)), ("preserve", json!("bounds"))], true);
-    let placement = app.run("links.placementOptions", json!({"ids": [first]})).unwrap()["placement"].clone();
-    assert_eq!(placement, json!({"preserve": "bounds", "align": "center", "clip": false}));
-}
-
-#[test]
 fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
     use crate::tests::picks::{poll, scripted_browser};
     use craft_geom::Rect;
@@ -848,34 +748,6 @@ fn unembed_writes_several_images_to_one_picked_folder() {
         assert_eq!(info["path"], out.join(name).to_string_lossy().as_ref(), "{info}");
     }
     assert_eq!(app.ui.status, format!("Unembedded 2 images to {picked}"));
-}
-
-/// An Unembed shortcut asks for a file or folder with the Links panel closed.
-#[test]
-fn a_key_on_unembed_asks_for_the_file_with_the_panel_closed() {
-    use crate::tests::picks::{poll, scripted};
-    use craft::host::PickKind;
-    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
-    let dir = Folder::new("unembed-key");
-    let (mut app, linked, embedded) = app(&dir);
-    let picker = scripted(&mut app);
-    let ctx = crate::testing::ui_context();
-    let fired = Fired::new(craft::keymap::CommandRef::new("links.unembed"), FireSource::Key, FirePhase::Press, 0.0);
-    app.run("select.set", json!({"ids": [linked]})).unwrap();
-    crate::shortcuts::run_fired(&mut app, &ctx, &fired);
-    assert_eq!((picker.requests().len(), app.ui.status.as_str()), (0, "select an embedded image to unembed"));
-    app.run("select.set", json!({"ids": [embedded]})).unwrap();
-    crate::shortcuts::run_fired(&mut app, &ctx, &fired);
-    assert_eq!(picker.requests().len(), 1, "{}", app.ui.status);
-    assert_eq!(picker.requests()[0].file_name.as_deref(), Some("embedded.png"));
-    picker.cancel();
-    poll(&mut app, &ctx);
-
-    let path = dir.file("other.png", &png(30, 10));
-    let other = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [embedded, other]})).unwrap();
-    crate::shortcuts::run_fired(&mut app, &ctx, &fired);
-    assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save, PickKind::Folder]);
 }
 
 /// The menu command carries the embedded rows it was built for and acts on those IDs.

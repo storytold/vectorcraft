@@ -23,14 +23,15 @@ use crate::{VectorcraftApp, brand, menus};
 mod control_bar;
 mod document_bar;
 mod hints;
-mod status_bar;
+pub(crate) mod status_bar;
 mod tabs;
 
 pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
 pub(crate) use control_bar::{
-    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, note_popover_opener, rank, set_control_bar_place,
+    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, note_popover_opener, preference_switch, rank,
+    set_control_bar_place,
 };
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
