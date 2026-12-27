@@ -91,8 +91,8 @@ fn too_large_note_within(bytes: &[u8], allowance: u64) -> Option<String> {
 
 /// What Open, Place and the Links panel say of encoded image `bytes`: that the image is shown at
 /// reduced size when the renderer decodes it smaller ([`vectorcraft_render::reduced_size`]),
-/// nothing when the renderer reads it at its own size a row at a time, otherwise
-/// [`too_large_note`], which is `None` for an image within the allowance.
+/// nothing when the renderer reads it at its own size a row at a time, otherwise a note if the
+/// image exceeds the allowance.
 pub fn size_note(bytes: &[u8]) -> Option<String> {
     let Some(drawn) = vectorcraft_render::reduced_size(bytes) else { return too_large_note(bytes) };
     let (w, h) = vectorcraft_doc::header_size(bytes)?;
@@ -176,18 +176,18 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
     if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(bytes) {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
+    let allowance = raster_allowance(bytes).min(most);
     if psdread::is_psd(bytes) {
         return match psd_spot_image(bytes, ppi, &cms::active()) {
             Ok(Some(img)) => Ok(img),
-            Ok(None) => psd_composite(bytes, ppi),
-            Err(error) => psd_composite(bytes, ppi).map(|mut img| {
+            Ok(None) => psd_composite_within(bytes, ppi, allowance),
+            Err(error) => psd_composite_within(bytes, ppi, allowance).map(|mut img| {
                 // The composite can have a note about its profile.
                 img.note = Some(std::iter::once(error.note()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
                 img
             }),
         };
     }
-    let allowance = raster_allowance(bytes).min(most);
     if jxlread::is_jxl(bytes) {
         let (img, icc, orientation) = jxlread::decode(bytes, allowance).map_err(err)?;
         return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
@@ -579,6 +579,10 @@ pub fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> 
 
 /// A PSD's merged process or RGB image without extra channels.
 pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    psd_composite_within(bytes, ppi, u64::MAX)
+}
+
+fn psd_composite_within(bytes: &[u8], ppi: Option<(f64, f64)>, most: u64) -> Result<RasterImage> {
     if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
         native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
         let clip = psdread::clipping_path(bytes).and_then(|path| {
@@ -593,7 +597,7 @@ pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImag
         img.note = note;
         return Ok(img);
     }
-    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, raster_allowance(bytes)).map_err(err)?;
+    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, raster_allowance(bytes).min(most)).map_err(err)?;
     let mut img = samples_png(img, icc, ppi)?;
     img.note = if psdread::is_multichannel(bytes) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
     Ok(png_with_clip(img, psdread::clipping_path(bytes)))
