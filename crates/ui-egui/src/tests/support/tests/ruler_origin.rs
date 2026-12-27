@@ -10,16 +10,21 @@ fn context() -> egui::Context {
     crate::testing::ui_context()
 }
 
-/// One frame of `draw` with `events`: the texts it painted and where. The window is wide enough for the Control bar to
-/// keep its inline X/Y/W/H fields beside the align strip.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<(String, Rect)> {
+/// One frame of `draw` with `events`. The window is wide enough for the Control bar to keep its inline X/Y/W/H fields
+/// beside the align strip.
+fn output(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> egui::FullOutput {
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2200.0, 900.0))),
         time: Some(ctx.input(|i| i.time) + 0.05),
         events,
         ..Default::default()
     };
-    let out = crate::testing::part_frame(app, ctx, raw, draw);
+    crate::testing::part_frame(app, ctx, raw, draw)
+}
+
+/// The texts one frame of `draw` with `events` painted ([`output`]), and where.
+fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<(String, Rect)> {
+    let out = output(app, ctx, events, draw);
     crate::tests_labels::text_shapes(&out)
         .into_iter()
         .map(|(t, transform)| (t.galley.text().to_string(), transform * Rect::from_min_size(t.pos, t.galley.size())))
