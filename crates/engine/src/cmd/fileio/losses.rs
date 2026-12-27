@@ -138,6 +138,20 @@ impl LossySource {
         Some(FileLosses { file: real_path(listed.unwrap_or(target)), losses: losses.to_vec() })
     }
 
+    /// Adds what writing the file `target` would lose of `other`, the files of another document, so
+    /// that one question names the losses of both.
+    pub fn add_losses(&mut self, target: &str, other: &Self) {
+        let Some(added) = other.losses(target) else { return };
+        let mut losses = self.losses(target).unwrap_or_default().to_vec();
+        for loss in added {
+            if !losses.contains(loss) {
+                losses.push(loss.clone());
+            }
+        }
+        // The first entry with the real path of the file is the one that `lost_in` finds.
+        self.files.insert(0, FileLosses { file: real_path(target), losses });
+    }
+
     fn lost_in(&self, target: &str) -> Option<(Option<&str>, &[String])> {
         let files = self.files.iter().map(|f| (f.file.as_str(), f.losses.as_slice()));
         lost_in(files, &self.unlisted, &self.replaced, &self.acknowledged, target)
@@ -168,8 +182,9 @@ fn lossy_files(st: &DocState) -> impl Iterator<Item = (&str, &[String])> {
         .chain(st.other_losses.files.iter().map(|f| (f.file.as_str(), f.losses.as_slice())))
 }
 
-/// The one of `files` that is the file `target`, and its losses. With `unlisted` not empty, any other
-/// file that is there may be one no longer listed (then the first part is none), except those of
+/// The one of `files` that is the file `target`, and its losses. A file in a folder of `files` has the
+/// losses of that folder (then the first part is none). With `unlisted` not empty, any other
+/// file that is there may be one no longer listed (the first part is none too), except those of
 /// `replaced`, which are real paths. Nothing for a file of `acknowledged`, or with that list for a
 /// file that is gone since: its real path, which the list may name, can't be found any more.
 ///
@@ -190,8 +205,12 @@ fn lost_in<'a>(
     let names_it = |files: &[String]| real.is_some_and(|real| files.iter().any(|file| file == real));
     // Prefer a source's own losses when another source path links to it.
     let mut linked = None;
+    let mut folder = None;
     let listed = files.find(|entry| {
         if !target.is(entry.0) {
+            if folder.is_none() && target.is_inside(entry.0) {
+                folder = Some(entry.1);
+            }
             return false;
         }
         if std::fs::symlink_metadata(entry.0).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -202,6 +221,7 @@ fn lost_in<'a>(
     });
     let lost = match listed.or(linked) {
         Some((file, losses)) => (Some(file), losses),
+        None if let Some(losses) = folder => (None, losses),
         None if unlisted.is_empty() || target.real().is_none() || names_it(replaced) => return None,
         None => (None, unlisted),
     };

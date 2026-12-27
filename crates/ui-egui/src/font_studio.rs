@@ -25,10 +25,12 @@ use craft::ui::table::Table;
 use craft::ui::text::{NumberField, TextField};
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
 use vectorcraft_engine::font_export::GlyphFilter;
+#[cfg(test)]
+use vectorcraft_engine::font_export::GlyphMetrics;
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_FONT_FEATURE_FILE_BYTES, MAX_IMPORT_GLYPHS, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set,
-    character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs,
+    character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, proof_font,
     require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_metric_guides::GuideSettings;
@@ -44,7 +46,9 @@ mod letter_grid;
 mod live_preview;
 mod localized_names;
 mod master_view;
+mod optical_masters;
 mod preview_well;
+mod vertical_writing;
 mod window;
 
 pub(crate) use window::View;
@@ -240,6 +244,10 @@ pub(crate) struct Studio {
     #[serde(skip)]
     localized_names: localized_names::State,
     #[serde(skip)]
+    optical_masters: optical_masters::State,
+    #[serde(skip)]
+    vertical_writing: vertical_writing::State,
+    #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
     palette_focus: Option<(char, usize, bool)>,
@@ -349,10 +357,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
         let notice = &mut studio.palette_notice;
         let focus = &mut studio.palette_focus;
         if let Some(error) = &cache.error {
-            let (key, detail) = error.split_once('\n').unwrap_or((error.as_str(), ""));
-            let translated = crate::i18n::tr(lang, key);
-            let message = if detail.is_empty() { translated.to_owned() } else { format!("{translated} {detail}") };
-            Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            Notice::new(Tone::Bad, error_text(lang, error)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
         let mut reorder = None;
         control_list(ui, "font-layers-order", 160., |ui, view| {
@@ -378,7 +383,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                                 if let Some(to) = index.checked_sub(1) {
                                     reorder = Some((ch, index, to));
                                 } else {
-                                    *notice = Some((true, format!("This is the first layer for\n{ch}")));
+                                    *notice = Some((true, format!("{}\n{ch}", tl_later!("This is the first layer for"))));
                                 }
                             }
                             let down = Button::new(down).id_salt("down").show(ui);
@@ -391,7 +396,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                                 if index + 1 < layers.len() {
                                     reorder = Some((ch, index, index + 1));
                                 } else {
-                                    *notice = Some((true, format!("This is the last layer for\n{ch}")));
+                                    *notice = Some((true, format!("{}\n{ch}", tl_later!("This is the last layer for"))));
                                 }
                             }
                         })
@@ -404,7 +409,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                 Ok(true) => {
                     changed = true;
                     *focus = Some((ch, to, to < from));
-                    *notice = Some((true, format!("Layer moved to position\n{ch} {}", to + 1)));
+                    *notice = Some((true, format!("{}\n{ch} {}", tl_later!("Layer moved to position"), to + 1)));
                     ui.ctx().request_repaint();
                 }
                 Ok(false) => {}
@@ -413,10 +418,9 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
         }
         if let Some((success, message)) = notice {
             let tone = if *success { Tone::Good } else { Tone::Bad };
-            let (key, detail) = message.split_once('\n').unwrap_or((message.as_str(), ""));
-            let message = format!("{} {detail}", crate::i18n::tr(lang, key));
-            Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            Notice::new(tone, error_text(lang, message)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
+        changed |= captioned_check(ui, tr("Add SVG color glyphs to the font"), true, &mut features.svg_glyphs);
         let count = features.palettes.len();
         let mut entries = vec![Entry::new(0, tr("Original colors"))];
         entries.extend((1..=count).map(|index| Entry::new(index, format!("{} {index}", tr("Palette")))));
@@ -458,7 +462,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                         Text::new(format!("#{key}")).show(ui);
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
-                        for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
+                        for (component, name) in color.iter_mut().zip([tl_later!("Red"), tl_later!("Green"), tl_later!("Blue")]) {
                             updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
                         }
                         if updated {
@@ -501,9 +505,9 @@ fn palette_rows(
 
 fn metric_label(metric: Metric) -> &'static str {
     match metric {
-        Metric::Advance => "Advance",
-        Metric::Left => "Left bearing",
-        Metric::Right => "Right bearing",
+        Metric::Advance => tl_later!("Advance"),
+        Metric::Left => tl_later!("Left bearing"),
+        Metric::Right => tl_later!("Right bearing"),
     }
 }
 
@@ -625,7 +629,8 @@ impl Studio {
         let params = self.feature_file_params();
         let document = app.session.active().map(|st| (st.uid, st.revision));
         let uid = self.uid;
-        let request = PickRequest::open("OpenType features").filter("OpenType Features", &["fea"]);
+        let name = file_asks::filter_name(crate::i18n::current(), "OpenType Features");
+        let request = PickRequest::open("OpenType features").filter(name, &["fea"]);
         let pending = file_asks::ask_reading_at_most(app, request, MAX_FONT_FEATURE_FILE_BYTES, Owner::Free, move |app, picked| {
             let result = (|| {
                 if let Picked::Failed(error) = &picked {
@@ -667,11 +672,11 @@ impl Studio {
     fn export_feature_file(&self, app: &mut VectorcraftApp) -> Result<(), String> {
         const COMMAND: &str = "document.exportFontFeatures";
         clear_panel_error(app);
-        let mut params = self.feature_file_params();
+        let params = self.feature_file_params();
         let result = app.run(COMMAND, params.clone())?;
         let source = result["source"].as_str().ok_or("Missing feature file text.")?;
-        let request =
-            PickRequest::save("OpenType features").file_name("features.fea").suggested_extension("fea").filter("OpenType Features", &["fea"]);
+        let name = file_asks::filter_name(crate::i18n::current(), "OpenType Features");
+        let request = PickRequest::save("OpenType features").file_name("features.fea").suggested_extension("fea").filter(name, &["fea"]);
         if app.files_host().files().browser_saves() {
             file_asks::save_with_failures(app, request, source.as_bytes().to_vec(), Owner::Free, |app, picked| {
                 if let Picked::Failed(error) = picked {
@@ -690,15 +695,34 @@ impl Studio {
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, export_name("fea"), error)),
                 move |app, path| {
-                    let source = app.session.active().map(|st| (st.uid, st.reverts));
-                    let write = move |app: &mut VectorcraftApp, path: &str| {
-                        if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
-                            return Err("The font project changed. Export the feature file again.".into());
-                        }
-                        params["path"] = path.into();
-                        app.run(COMMAND, params.clone())
+                    use vectorcraft_engine::cmd::fileio;
+
+                    let drawing = app.session.active().map(|st| (st.uid, st.reverts));
+                    let writing = move |mut params: serde_json::Value| {
+                        let write = move |app: &mut VectorcraftApp, path: &str| {
+                            if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                                return Err("The font project changed. Export the feature file again.".into());
+                            }
+                            params["path"] = path.into();
+                            app.run(COMMAND, params.clone())
+                        };
+                        telling(write, drawing, COMMAND, export_name("fea"))
                     };
-                    crate::io::save::write_asking(app, path, telling(write, source, COMMAND, export_name("fea")), |_, _, result| Ok(result))
+                    // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
+                    if let Some(source) = imports_replaced(app, &path, &params) {
+                        let mut params = params.clone();
+                        params["acknowledgeLoss"] = true.into();
+                        let (mut write, target) = (writing(params), path.clone());
+                        let replace = Box::new(move |app: &mut VectorcraftApp| {
+                            // This question was about the file that is there, so the writer does not ask again.
+                            fileio::settle_new(&target);
+                            write(app, &target)
+                        });
+                        if let Some(asked) = crate::io::save::ask_before_losing_then(app, Some(&source), &path, replace) {
+                            return Ok(asked);
+                        }
+                    }
+                    crate::io::save::write_asking(app, path, writing(params), |_, _, result| Ok(result))
                 },
             );
         }
@@ -812,7 +836,7 @@ impl Studio {
 
     /// The font of `letters` as TTF bytes and the picture of the sample set in it.
     fn proof_picture(&self, letters: &Letters) -> Result<(Vec<u8>, live_preview::Picture), String> {
-        let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+        let bytes = proof_font(letters, &self.family, &self.pairs)?;
         let art = vectorcraft_engine::font_sample::SampleArt::new(&bytes, self.sample_text(), letters, &self.features)?;
         Ok((bytes, live_preview::Picture::new(art, letters)))
     }
@@ -892,6 +916,9 @@ impl Studio {
     /// Shows `error` below the settings and scrolls it into view.
     fn fail(&mut self, error: String) {
         self.error = error;
+        // A field that took a value back removes only its own error, also when another one has the same text.
+        self.kerning_classes.refused.clear();
+        self.optical_masters.refused.clear();
         self.show_message = Some(Message::Error);
     }
 
@@ -947,15 +974,15 @@ impl Studio {
         }
         let glyphs =
             collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ch)?;
-        let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+        let (outline, _) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
         if outline.is_empty() {
             return Err("Draw the glyph before setting custom metrics.".into());
         }
-        let left_bearing = self.features.default_bearing(&glyphs, ch)?;
-        if !(-16000..=16000).contains(&left_bearing) {
+        let metrics = self.features.default_metrics(&glyphs, ch)?;
+        if !(-16000..=16000).contains(&metrics.left_bearing) {
             return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
         }
-        self.features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+        self.features.glyph_metrics.insert(ch, metrics);
         Ok(())
     }
 
@@ -1035,11 +1062,15 @@ impl Studio {
                 "features": {
                     "weightMasters": self.features.weight_masters,
                     "intermediateMasters": self.features.intermediate_masters,
+                    "opticalSize": self.features.optical_size,
+                    "locationMasters": self.features.location_masters,
                     "glyphMetrics": self.features.glyph_metrics,
                     "components": self.features.components,
                     "baseAnchors": self.features.base_anchors,
                     "markAnchors": self.features.mark_anchors,
                     "trueTypeBearings": self.features.true_type_bearings,
+                    "widthAxis": self.features.width_axis,
+                    "slantAxis": self.features.slant_axis,
                     "variationSequences": self.features.variation_sequences
                 }
             });
@@ -1087,20 +1118,23 @@ impl Studio {
     fn save_font(&self, app: &mut VectorcraftApp, ext: &str, letters: &Letters) -> Result<(), String> {
         letters.check_format(ext)?;
         let request = if ext == "png" {
-            PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
+            let name = file_asks::filter_name(crate::i18n::current(), "PNG Image");
+            PickRequest::save("font proof").file_name("font-proof.png").filter(name, &["png"])
         } else if ext == "pdf" {
             PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
         } else if ext == "csv" {
             spacing_csv_request()
         } else if ext == "web" {
             let style = self.features.style.label().replace(' ', "");
+            let name = file_asks::filter_name(crate::i18n::current(), "ZIP Archive");
             PickRequest::save("web font package")
                 .file_name(format!("{}-{style}-web.zip", self.family.trim()))
                 .suggested_extension("zip")
-                .filter("ZIP Archive", &["zip"])
+                .filter(name, &["zip"])
         } else {
             let style = self.features.style.label().replace(' ', "");
-            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter("Font", &[ext])
+            let name = file_asks::filter_name(crate::i18n::current(), "Font");
+            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter(name, &[ext])
         };
         clear_panel_error(app);
         let command = if ext == "pdf" { SPECIMEN_COMMAND } else { "document.exportFont" };
@@ -1110,7 +1144,7 @@ impl Studio {
         if app.files_host().files().browser_saves() {
             let mut specimen_sizes = None;
             let (bytes, warnings) = if ext == "png" {
-                let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+                let bytes = proof_font(letters, &self.family, &self.pairs)?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 (image.encode_png().map_err(|e| e.to_string())?, Vec::new())
@@ -1223,10 +1257,11 @@ impl Studio {
                 return Err(format!("Save Settings before exporting a family collection.\n{}", face_detail(style)));
             }
         }
+        let name = file_asks::filter_name(crate::i18n::current(), "Font Collection");
         let request = PickRequest::save("font collection")
             .file_name(format!("{}.{ext}", vectorcraft_engine::cmd::library::file_stem_for(&self.family)))
             .suggested_extension(ext)
-            .filter("Font Collection", &[ext]);
+            .filter(name, &[ext]);
         clear_panel_error(app);
         let command = "document.exportFontCollection";
         let export = export_name(ext);
@@ -1294,6 +1329,23 @@ fn export_name(ext: &str) -> &'static str {
         "fea" => tl_later!("OpenType features"),
         _ => tl_later!("Font"),
     }
+}
+
+/// What the imports of all open drawings left out that writing `path` takes away for good, because the drawings were
+/// imported from that file or from the folder around it. One answer counts for them all.
+fn imports_replaced(app: &VectorcraftApp, path: &str, params: &serde_json::Value) -> Option<vectorcraft_engine::cmd::fileio::LossySource> {
+    use vectorcraft_engine::cmd::fileio;
+
+    let mut sources = app.session.documents().iter().filter_map(|st| {
+        let source = fileio::lossy_source(st, params)?;
+        fileio::source_overwrite_losses(&source, path)?;
+        Some(source)
+    });
+    let mut all = sources.next()?;
+    for source in sources {
+        all.add_losses(path, &source);
+    }
+    Some(all)
 }
 
 /// Shows the error of the save named `export` in the open Create Font panel.
@@ -1499,12 +1551,14 @@ fn captioned_number<N: egui::emath::Numeric>(ui: &mut egui::Ui, caption: &str, v
 
 /// A list of controls that scrolls once its rows are taller than `height`. It takes the same height wherever it lies in the
 /// dialog's view, so a list of a few wrapped rows never cuts one off. `rows` gets the part of the screen the list shows
-/// its rows in, for [`reveal_in_list`].
+/// its rows in, for [`reveal_in_list`]. The rows get their ids under `salt`, so two lists can use the same row keys.
 fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&mut egui::Ui, egui::Rect)) {
-    let list = egui::ScrollArea::vertical().id_salt(salt).max_height(height).min_scrolled_height(height);
-    list.show_viewport(ui, |ui, view| {
-        let view = view.translate(ui.max_rect().min.to_vec2());
-        rows(ui, view);
+    let list = egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height);
+    ui.push_id(salt, |ui| {
+        list.show_viewport(ui, |ui, view| {
+            let view = view.translate(ui.max_rect().min.to_vec2());
+            rows(ui, view);
+        });
     });
 }
 
@@ -1629,15 +1683,15 @@ fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
     }
 }
 
-/// The text of a panel error in `lang`. The family collection's drawing label at the end of a
-/// detail line, such as "(Bold drawing)", is translated when the catalog has it. The rest of a
-/// detail line quotes the user's input and is shown as is.
-fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
-    let tr = |text: &str| crate::i18n::tr(lang, text).to_owned();
-    let Some((key, detail)) = error.split_once('\n') else { return tr(error) };
+/// The text of a panel error or notice in `lang`: its first line, by its message row or its plain row, then its detail
+/// line. The family collection's drawing label at the end of a detail line, such as "(Bold drawing)", is translated
+/// when the catalog has it. The rest of a detail line quotes the user's input and is shown as is.
+pub(crate) fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
+    let Some((key, detail)) = error.split_once('\n') else { return crate::i18n::note(lang, error) };
+    let key = crate::i18n::note(lang, key);
     match STYLES.iter().map(|&style| face_detail(style)).find(|label| detail.ends_with(label.as_str())) {
-        Some(label) => format!("{} {}{}", tr(key), &detail[..detail.len() - label.len()], tr(&label)),
-        None => format!("{} {detail}", tr(key)),
+        Some(label) => format!("{key} {}{}", &detail[..detail.len() - label.len()], crate::i18n::tr(lang, &label)),
+        None => format!("{key} {detail}"),
     }
 }
 
@@ -1680,8 +1734,7 @@ fn coverage_ui(
         let glyphs = match mapping.get_or_init(|| glyph_artboards(doc, &studio.sequence)) {
             Ok(glyphs) => glyphs,
             Err(error) => {
-                let (message, detail) = error.split_once('\n').unwrap_or((error, ""));
-                Text::new(format!("{} {detail}", crate::i18n::tr(ui_language, message))).show(ui);
+                Text::new(error_text(ui_language, error)).show(ui);
                 return;
             }
         };
@@ -1700,7 +1753,7 @@ fn coverage_ui(
         if !missing.is_empty() {
             let unavailable = add_refusal(doc, &studio.sequence, glyphs.len());
             if let Some(reason) = unavailable {
-                Notice::new(Tone::Neutral, tr(reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                Notice::new(Tone::Neutral, error_text(ui_language, reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
             let mut too_many = missing.len() > MAX_ADDED_GLYPH_ARTBOARDS;
             if too_many {
@@ -1748,16 +1801,16 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         studio.coverage_page = 0;
     }
     let entries = [
-        (GlyphFilter::All, "All glyph artboards"),
-        (GlyphFilter::EmptyOutline, "Empty outlines"),
-        (GlyphFilter::AuditFindings, "Outline audit findings"),
-        (GlyphFilter::ComponentSources, "Component sources"),
-        (GlyphFilter::ComposedGlyphs, "Composed glyphs"),
-        (GlyphFilter::CustomMetrics, "Custom metrics"),
-        (GlyphFilter::AttachedMarks, "Attached marks"),
-        (GlyphFilter::WeightMasters, "Weight master families"),
-        (GlyphFilter::WeightMasterFindings, "Weight master families with findings"),
-        (GlyphFilter::WeightMastersClear, "Weight master families without findings"),
+        (GlyphFilter::All, tl_later!("All glyph artboards")),
+        (GlyphFilter::EmptyOutline, tl_later!("Empty outlines")),
+        (GlyphFilter::AuditFindings, tl_later!("Outline audit findings")),
+        (GlyphFilter::ComponentSources, tl_later!("Component sources")),
+        (GlyphFilter::ComposedGlyphs, tl_later!("Composed glyphs")),
+        (GlyphFilter::CustomMetrics, tl_later!("Custom metrics")),
+        (GlyphFilter::AttachedMarks, tl_later!("Attached marks")),
+        (GlyphFilter::WeightMasters, tl_later!("Weight master families")),
+        (GlyphFilter::WeightMasterFindings, tl_later!("Weight master families with findings")),
+        (GlyphFilter::WeightMastersClear, tl_later!("Weight master families without findings")),
     ]
     .map(|(filter, label)| Entry::new(filter, tr(label)));
     let filters = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries);
@@ -1771,9 +1824,7 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
     let characters = match studio.glyph_filter.characters(glyphs, &studio.features, audit) {
         Ok(characters) => characters,
         Err(error) => {
-            let (message, detail) = error.split_once('\n').unwrap_or((&error, ""));
-            let message = format!("{} {detail}", crate::i18n::tr(ui_language, message));
-            Notice::new(Tone::Neutral, message.trim().to_owned()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            Notice::new(Tone::Neutral, error_text(ui_language, &error)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             return Vec::new();
         }
     };
@@ -1819,7 +1870,7 @@ fn save_character_set(studio: &mut Studio) {
     let replaced = studio.character_sets.insert(name.clone(), studio.coverage.clone()).is_some();
     let position = studio.character_sets.keys().position(|key| *key == name).unwrap_or_default();
     studio.character_set = CHARACTER_SETS.len() + 1 + position;
-    let message = if replaced { "Character set replaced." } else { "Character set saved." };
+    let message = if replaced { tl_later!("Character set replaced.") } else { tl_later!("Character set saved.") };
     studio.character_set_notice = Some((message, studio.coverage.clone()));
     studio.character_set_announce = true;
 }
@@ -1828,7 +1879,7 @@ fn save_character_set(studio: &mut Studio) {
 fn remove_character_set(studio: &mut Studio) {
     if let Some(key) = studio.character_set.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned() {
         studio.character_sets.remove(&key);
-        studio.character_set_notice = Some(("Character set removed.", studio.coverage.clone()));
+        studio.character_set_notice = Some((tl_later!("Character set removed."), studio.coverage.clone()));
         studio.character_set_announce = true;
     }
     studio.character_set = 0;
@@ -1861,8 +1912,7 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     let exists = studio.character_sets.contains_key(name);
     let checked = validate_character_set(name, &studio.coverage);
     if let (Err(error), false) = (&checked, name.is_empty()) {
-        let (message, detail) = error.split_once('\n').unwrap_or((error.as_str(), ""));
-        Text::new(format!("{} {detail}", crate::i18n::tr(lang, message))).show(ui);
+        Text::new(error_text(lang, error)).show(ui);
     }
     let valid = (exists || studio.character_sets.len() < MAX_CUSTOM_CHARACTER_SETS) && checked.is_ok();
     let custom = studio.character_set > CHARACTER_SETS.len();
@@ -2376,14 +2426,13 @@ fn show_outline_audit(
     };
     let mut notices: Vec<_> = summary.into_iter().collect();
     for (error, heading) in [
-        (&audit.weight_error, "Correct the weight master rules to compare master contours."),
-        (&audit.variation_error, "Correct the Unicode variation sequence mappings."),
+        (&audit.weight_error, tl_later!("Correct the weight master rules to compare master contours.")),
+        (&audit.variation_error, tl_later!("Correct the Unicode variation sequence mappings.")),
         // The error can come from a recipe, an anchor or custom glyph metrics, and says what to correct.
-        (&audit.component_error, "Some checks of the font settings did not finish."),
+        (&audit.component_error, tl_later!("Some checks of the font settings did not finish.")),
     ] {
         if let Some(error) = error {
-            let (key, detail) = error.split_once('\n').unwrap_or((error, ""));
-            notices.push((Tone::Bad, format!("{} {} {detail}", tr(heading), crate::i18n::tr(lang, key)).trim_end().to_owned()));
+            notices.push((Tone::Bad, format!("{} {}", tr(heading), error_text(lang, error))));
         }
     }
     // As with the character set notice, each check is announced once by the pass that shows it.
@@ -2407,8 +2456,8 @@ fn show_outline_audit(
                     let text: Vec<_> = issues
                         .iter()
                         .map(|issue| {
-                            let message = crate::i18n::tr(lang, &issue.message);
-                            if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                            let message = crate::i18n::note(lang, &issue.message);
+                            if issue.detail.is_empty() { message } else { format!("{message} {}", issue.detail) }
                         })
                         .collect();
                     Text::new(text.join(" ")).show(ui);
@@ -2421,8 +2470,8 @@ fn show_outline_audit(
                     let text: Vec<_> = issues
                         .iter()
                         .map(|issue| {
-                            let message = crate::i18n::tr(lang, &issue.message);
-                            if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                            let message = crate::i18n::note(lang, &issue.message);
+                            if issue.detail.is_empty() { message } else { format!("{message} {}", issue.detail) }
                         })
                         .collect();
                     Text::new(text.join(" ")).show(ui);
@@ -2436,15 +2485,15 @@ fn show_outline_audit(
 fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export::SpacingGlyph], lang: crate::i18n::Lang) {
     let tr = |text| crate::i18n::tr(lang, text);
     let headings = [
-        ("line", "Line", "Line"),
-        ("text", "Text", "Sample text"),
-        ("gid", "Glyph", "Glyph ID"),
-        ("origin", "Origin", "Draw origin"),
-        ("advance", "Advance", "Original advance"),
-        ("shaped", "Shaped", "Shaped advance"),
-        ("gap", "Before", "Gap before"),
-        ("left", "Left", "Left bearing"),
-        ("right", "Right", "Right bearing"),
+        ("line", tl_later!("Line"), tl_later!("Line")),
+        ("text", tl_later!("Text"), tl_later!("Sample text")),
+        ("gid", tl_later!("Glyph"), tl_later!("Glyph ID")),
+        ("origin", tl_later!("Origin"), tl_later!("Draw origin")),
+        ("advance", tl_later!("Advance"), tl_later!("Original advance")),
+        ("shaped", tl_later!("Shaped"), tl_later!("Shaped advance")),
+        ("gap", tl_later!("Before"), tl_later!("Gap before")),
+        ("left", tl_later!("Left"), tl_later!("Left bearing")),
+        ("right", tl_later!("Right"), tl_later!("Right bearing")),
     ];
     let columns = headings.map(|(key, label, tip)| ColumnSpec::new(ColumnKey::new(key), tr(label), ColumnWidth::fill(1.0)).tip(tr(tip)));
     let keys: Vec<_> = (0..rows.len()).collect();
@@ -2493,7 +2542,7 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Artboard, Document, Node};
-    use vectorcraft_engine::font_export::collect;
+    use vectorcraft_engine::font_export::{LocationInstance, LocationMaster, collect};
 
     include!("tests/support/font_studio/tests.rs");
 
@@ -2666,6 +2715,24 @@ mod tests {
         assert!(app.ui.font_import_error.as_deref().unwrap().contains("font project changed"));
     }
 
+    /// The picker of a feature file export names its file type in the interface language.
+    #[test]
+    fn feature_file_export_localizes_the_picker_filter() {
+        use crate::i18n::LangExt;
+        let de = crate::i18n::Lang::from_code("de").unwrap();
+        let mut app = app_with_artboards(&[Rect::new(350., 0., 625., 275.)]);
+        let uid = app.session.active().map(|st| st.uid);
+        let picker = crate::tests::picks::scripted_browser(&mut app);
+        let mut studio = Studio { open: true, uid, sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+
+        crate::i18n::in_language(de, || studio.perform_action(&mut app, "fea-export"));
+        assert!(studio.error.is_empty(), "{}", studio.error);
+        let requests = picker.requests();
+        let name = requests[0].filters[0].name.as_str();
+        assert_eq!(name, file_asks::filter_name(de, "OpenType Features"));
+        assert_ne!(name, "OpenType Features");
+    }
+
     /// A failed feature file export names itself in the panel, an import failure after it names no export, and a
     /// canceled picker shows nothing.
     #[test]
@@ -2747,6 +2814,72 @@ mod tests {
                 assert_eq!(app.ui.font_import_error.is_some(), changed, "{action}");
             }
         }
+        Ok(())
+    }
+
+    /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question.
+    #[test]
+    fn a_feature_file_of_the_imported_folder_is_replaced_after_a_question() -> Result<(), String> {
+        use crate::tests::picks;
+
+        let folder = crate::tests_folder::Folder::new("font-feature-source");
+        let [source, path] = ["Test.ufo", "Test.ufo/features.fea"].map(|name| folder.join(name).to_string_lossy().into_owned());
+        std::fs::create_dir_all(&source).map_err(|error| error.to_string())?;
+        for proceed in [false, true] {
+            std::fs::write(&path, "# source\n").map_err(|error| error.to_string())?;
+            let mut app = app_with_artboards(&[Rect::new(350., 0., 625., 275.)]);
+            let state = app.session.active_mut().ok_or("Missing drawing")?;
+            state.imported_from = Some(source.clone());
+            state.import_losses = vec!["OpenType features".into()];
+            let uid = state.uid;
+            let picker = picks::scripted(&mut app);
+            let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+            app.ui.font_studio = Some(Studio { open: true, uid: Some(uid), ..Default::default() });
+            studio.perform_action(&mut app, "fea-export");
+            // A save of the drawing that is being written meanwhile goes on.
+            let saving = (!proceed).then(|| {
+                crate::io::save::start_unfinished_write(&mut app, uid, &folder.join("Drawing.vcraft"));
+                crate::io::save::running_write(&app, uid)
+            });
+            picker.answer_saved(&path, None);
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error, None);
+            let question = picks::open_dialogs(&app).last().map(|dialog| dialog.id).ok_or("No question")?;
+            if proceed {
+                picks::answer_dialog(&mut app, question, &[], true);
+            } else {
+                picks::cancel_dialog(&mut app, question);
+            }
+            if let Some(saving) = saving {
+                assert!(saving.is_some());
+                assert_eq!(crate::io::save::running_write(&app, uid), saving);
+            }
+            let written = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+            assert_eq!(written.contains("-20"), proceed, "{written}");
+        }
+        Ok(())
+    }
+
+    /// One answer replaces a file that two drawings were imported from, so the question names the losses of both.
+    #[test]
+    fn a_file_that_two_drawings_came_from_names_the_losses_of_both() -> Result<(), String> {
+        let folder = crate::tests_folder::Folder::new("font-feature-sources");
+        let [source, path, other] = ["Test.ufo", "Test.ufo/features.fea", "Other.fea"].map(|name| folder.join(name).to_string_lossy().into_owned());
+        std::fs::create_dir_all(&source).map_err(|error| error.to_string())?;
+        std::fs::write(&path, "# source\n").map_err(|error| error.to_string())?;
+        let mut app = app_with_artboards(&[]);
+        app.session.add_document(Document::new(275., 275.), None);
+        for (index, losses) in [["OpenType features", "Anchors"], ["Images", "Anchors"]].into_iter().enumerate() {
+            app.session.set_active(index);
+            let state = app.session.active_mut().ok_or("Missing drawing")?;
+            state.imported_from = Some(source.clone());
+            state.import_losses = losses.map(String::from).to_vec();
+        }
+        let params = serde_json::json!({});
+        let found = imports_replaced(&app, &path, &params).ok_or("No losses")?;
+        let losses = vectorcraft_engine::cmd::fileio::source_overwrite_losses(&found, &path).ok_or("No losses of the file")?;
+        assert_eq!(losses, ["OpenType features", "Anchors", "Images"]);
+        assert!(imports_replaced(&app, &other, &params).is_none());
         Ok(())
     }
 
@@ -3322,6 +3455,22 @@ mod tests {
         assert_eq!(error_text(de, "Cancel\n(Bold drawing)"), "Abbrechen (Bold drawing)");
         assert_eq!(error_text(de, "Cancel\nCancel (Bold drawing)"), "Abbrechen Cancel (Bold drawing)");
         assert_eq!(error_text(de, "Cancel"), "Abbrechen");
+    }
+
+    /// Errors have message rows, which the plain lookup of a label does not read. A detail stays as entered, also when it
+    /// reads like a message.
+    #[test]
+    fn panel_errors_use_the_message_rows() -> Result<(), String> {
+        use crate::i18n::LangExt;
+        let de = crate::i18n::Lang::from_code("de").ok_or("German is offered")?;
+        let error = "an inline graphic has no glyphs";
+        let translated = crate::i18n::tr_ctx_row(de, "@msg", error).ok_or("The error has a message row")?;
+        assert_ne!(translated, error);
+        assert!(!crate::i18n::has(de, error), "only a message row translates the error");
+        assert_eq!(error_text(de, error), translated);
+        assert_eq!(error_text(de, &format!("{error}\nA")), format!("{translated} A"));
+        assert_eq!(error_text(de, &format!("{error}\n{error}")), format!("{translated} {error}"));
+        Ok(())
     }
 
     #[test]
@@ -4074,6 +4223,27 @@ mod tests {
         studio.set_custom_metrics(&doc)?;
         assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 16_000, left_bearing: 20 });
         studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 600;
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        studio.store(&mut session)?;
+        Ok(())
+    }
+
+    /// Save Settings takes the metrics that Set custom metrics gives a combining mark, which has no advance once the font
+    /// positions it.
+    #[test]
+    fn custom_metrics_of_a_positioned_mark_can_be_saved() -> Result<(), String> {
+        let mut doc = linked_metrics_document()?;
+        doc.artboards[1].name = "U+0301".into();
+        let mut studio = Studio { family: "Mark Proof".into(), metric_character: "\u{301}".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'\u{301}'], GlyphMetrics { advance: 600, left_bearing: 30 });
+
+        studio.features.glyph_metrics.clear();
+        studio.features.base_anchors = "A=top:120:700".into();
+        studio.features.mark_anchors = "\u{301}=top:130:0".into();
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'\u{301}'], GlyphMetrics { advance: 0, left_bearing: 30 });
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         studio.store(&mut session)?;
@@ -5068,7 +5238,18 @@ mod tests {
         studio.features.width_axis = true;
         studio.features.preview_width = 90;
         studio.features.slant_axis = true;
+        let master = LocationMaster { weight: 400, optical_size: 72, rules: "A=B".into() };
+        studio.features.set_location_master(master).unwrap();
+        // Set master takes the focus once there are rules to set.
+        studio.optical_masters.master.rules = "A=C".into();
+        let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
+        studio.features.set_location_instance(instance).unwrap();
+        // Set named instance takes the focus once there is a name to set.
+        studio.optical_masters.instance.name = "Poster".into();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        let vertical = &mut studio.features.vertical_writing;
+        vertical.enabled = true;
+        vertical.glyph_metrics.insert('A', vectorcraft_engine::font_export::VerticalGlyphMetrics { advance: 900, top_bearing: 20 });
         let classes = &mut studio.features.kerning_classes;
         classes.add_class(true, "Round", "A").unwrap();
         classes.add_class(false, "Flat", "A").unwrap();
@@ -5098,7 +5279,7 @@ mod tests {
             ),
             (
                 "Spacing",
-                &["Font metrics", "Glyph metrics", "Linked glyph metrics"],
+                &["Font metrics", "Glyph metrics", "Linked glyph metrics", "Vertical writing"],
                 &[],
                 &[
                     "Baseline from top (1,000 units)",
@@ -5118,6 +5299,18 @@ mod tests {
                     "Scale",
                     "Offset",
                     "Set metric link",
+                    "Add vertical metrics to the font",
+                    "Preview vertical lines",
+                    "Vertical advance",
+                    "Vertical origin",
+                    "Vertical line gap",
+                    "Vertical space advance",
+                    "Vertical forms (A=B)",
+                    "Character for vertical metrics",
+                    "Set vertical metrics",
+                    "Vertical advance A",
+                    "Top bearing A",
+                    "Reset vertical metrics A",
                 ],
                 &["Baseline from top (1,000 units)", "Margin on each side"],
             ),
@@ -5150,7 +5343,7 @@ mod tests {
             ),
             (
                 "Style",
-                &["Color palettes"],
+                &["Optical size", "Color palettes"],
                 &["Family style"],
                 &[
                     "Style",
@@ -5164,8 +5357,22 @@ mod tests {
                     "Preview slant (degrees)",
                     "Weight masters (A=B)",
                     "Preview weight",
+                    "Size of the regular drawings (pt)",
+                    "Master weight",
+                    "Master size (pt)",
+                    "Master rules at this weight and size (A=B)",
+                    "Set master",
+                    "Edit master 400, 72 pt",
+                    "Remove master 400, 72 pt",
+                    "Instance weight",
+                    "Instance size (pt)",
+                    "Instance name",
+                    "Set named instance",
+                    "Remove instance 400, 72 pt Display",
+                    "Preview size (pt)",
                     "Move A layer 1 up",
                     "Move A layer 1 down",
+                    "Add SVG color glyphs to the font",
                     "Preview palette",
                     "Add palette",
                     "Remove palette",
@@ -5175,7 +5382,7 @@ mod tests {
                     "Regular glyph",
                     "Compare masters",
                 ],
-                &["Preview width (%)", "Preview slant (degrees)", "Preview weight"],
+                &["Preview width (%)", "Preview slant (degrees)", "Preview weight", "Preview size (pt)"],
             ),
             (
                 "Features",
@@ -5282,6 +5489,37 @@ mod tests {
         let name = panel.rect_role_with_value(Role::TEXT_INPUT, "Semibold");
         // The caption beside a field can take a little of the width.
         assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
+    }
+
+    /// The check box of Color palettes turns the SVG glyphs on and off, and reports each change.
+    #[test]
+    fn color_palettes_set_the_svg_glyphs() {
+        use crate::tests::panel_harness::Panel;
+
+        const LABEL: &str = "Add SVG color glyphs to the font";
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
+        let doc = app.session.active().unwrap().doc.clone();
+        let features = Features { layers: "A=B#FF0000".into(), ..Default::default() };
+        app.ui.font_studio = Some(Studio { sequence: "AB".into(), features, ..Default::default() });
+        let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reported = changed.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut()
+                && edit_palettes(ui, studio, &doc, crate::i18n::Lang::EN)
+            {
+                reported.set(true);
+            }
+        });
+        panel.room(egui::vec2(800., 1000.)).frame();
+        open_section(&mut panel, "Color palettes");
+        assert!(!changed.take(), "showing the section changes no setting");
+        for on in [true, false] {
+            panel.click(LABEL);
+            panel.frame();
+            assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().features.svg_glyphs, on);
+            assert!(changed.take(), "a click reports the change to {on}");
+        }
     }
 
     /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog, and the section shows their

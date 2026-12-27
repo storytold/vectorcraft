@@ -30,7 +30,7 @@ pub fn colors(paint: &GradientPaint) -> impl Iterator<Item = [u8; 3]> + '_ {
     paint.gradient.stops.iter().map(stop_rgb)
 }
 
-fn stop_rgb(stop: &GradientStop) -> [u8; 3] {
+pub(crate) fn stop_rgb(stop: &GradientStop) -> [u8; 3] {
     stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8)
 }
 
