@@ -5497,17 +5497,31 @@ fn a_hidden_repeater_in_symbol_art_that_the_export_writes_is_charged() {
     }
 }
 
-/// An instance's effect leaves a distorted Repeater that is placed right in its symbol's art live
-/// until the art is baked, so the Repeater takes no more of the allowance than on its own.
+/// An instance's Offset Path reshapes the 10 pt copies of a distorted Repeater that is placed right in its
+/// symbol's art, by 1 pt on each side, and they are not charged again when the art is baked. With room for
+/// one object fewer, the Repeater stays live.
 #[test]
-fn a_repeater_that_an_instance_leaves_live_is_charged_once() {
+fn a_repeater_that_an_instance_reshapes_is_charged_once() {
     let mut d = doc_with(offset_instance(900, "Copies"));
     d.symbols.push(symbol("Copies", distorted_repeater(701)));
     let alone = repeater_cost(&d, &distorted_repeater(701));
     let cost = repeater_cost(&d, &offset_instance(900, "Copies"));
-    assert!(cost > 0 && cost <= alone, "{cost} in the instance, {alone} on its own");
-    let out = with_repeater_allowance(alone, || bake(&d, None)).unwrap();
-    assert!(!holds_live(out.node(NodeId(900)).unwrap()));
+    assert!(cost > 0 && cost < 2 * alone, "{cost} in the instance, {alone} on its own");
+    for (limit, live) in [(cost, false), (cost - 1, true)] {
+        let out = with_repeater_allowance(limit, || bake(&d, None)).unwrap();
+        let n = out.node(NodeId(900)).unwrap();
+        assert_eq!(holds_live(n), live, "room for {limit} of {cost}");
+        if !live {
+            let mut widths = vec![];
+            n.walk(&mut |c| {
+                if c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke() {
+                    widths.extend(c.path_data().and_then(|p| p.bounds()).map(|b| b.width()));
+                }
+            });
+            let count = |width: f64| widths.iter().filter(|w| (**w - width).abs() < 1e-6).count();
+            assert!(count(12.0) > 1 && count(10.0) == 0, "{widths:?}");
+        }
+    }
 }
 
 /// A Pathfinder group whose only distorted Repeater is in the art of an instance takes from the

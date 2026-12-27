@@ -3712,10 +3712,12 @@ fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
 /// through the groups and layers it walks and the art it evaluates (symbol art, Pathfinder members and
 /// mask art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members, those in the art of a symbol instance counted apart
-/// ([`counting_own_members`]): past either limit, members stay as they are. Once a placement limit
-/// ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members left stay as they are
-/// too. The art of the images and symbol instances among them keeps to a total of its own
-/// ([`DrawnPlaced`]), and one it has no room for keeps its effects and those in its mask. A member that
+/// ([`counting_own_members`]): past either limit, members stay as they are. A group or layer with live
+/// objects stays whole if applying its own effects exceeds the generation budget, and its siblings
+/// still draw. Once a placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art,
+/// the members left stay as they are too. The art of the images and symbol instances among them
+/// keeps to a total of its own ([`DrawnPlaced`]), and one it has no room for keeps its effects and those
+/// in its mask. A member that
 /// a limit leaves with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
 /// incomplete ([`crate::reshape::note_inline_art_left`]). An image or symbol instance that stays by
 /// rule, without `doc` or for a mask or the effects of an instance around it ([`DrawnPlaced::stays`],
@@ -3734,6 +3736,43 @@ pub(crate) fn members_as_drawn_beside_masks(doc: Option<&Document>, n: &mut Node
     draw_members(doc, n, false);
 }
 
+/// The art `make` gives in place of `was`, if the placement budget allows it.
+fn replaced(was: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    if !vectorcraft_doc::live::counts_work() {
+        return make();
+    }
+    let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
+    vectorcraft_doc::live::charging_unreserved(make, added).flatten()
+}
+
+fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
+    use vectorcraft_doc::live::{generation_refusals, subtree_has_live};
+
+    let container = is_container(c);
+    let refusals = generation_refusals();
+    let art = replaced(c, || {
+        if !container {
+            crate::reshape::own_effects_art(doc, c)
+        } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
+            compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
+        } else {
+            None
+        }
+    });
+    if container && generation_refusals() != refusals && subtree_has_live(c) {
+        crate::reshape::note_unexpanded_live_art();
+        return;
+    }
+    match art {
+        Some(a) => *c = Arc::new(a),
+        None if container && !three_d::reshapes_three_d_members(c) => {
+            three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
+        }
+        None if container => draw_members(doc, Arc::make_mut(c), masks),
+        None => {}
+    }
+}
+
 /// [`members_as_drawn`], or with `masks` off [`members_as_drawn_beside_masks`].
 fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let _refused = RefusedScope::enter_drawing(doc);
@@ -3746,17 +3785,9 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     };
     let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
-    // The art `make` gives in place of `was`; `None` as well when the placement limit refuses it.
-    let replaced = |was: &Node, make: &dyn Fn() -> Option<Node>| {
-        if !vectorcraft_doc::live::counts_work() {
-            return make();
-        }
-        let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
-        vectorcraft_doc::live::charging_unreserved(make, added).flatten()
-    };
     // The clipping path's own geometry effects shape it before the effects around it do.
     if let Some(path) = clip.and_then(|k| ch.get_mut(k))
-        && let Some(applied) = replaced(path, &|| crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member))
+        && let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member))
     {
         *path = Arc::new(applied);
     }
@@ -3777,19 +3808,19 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         }
         if instance {
             let around = c.extras().inside_symbols.clone().unwrap_or_default();
-            if let Some(art) = replaced(c, &|| in_symbols(&around, || drawn_instance(doc?, c, masks))) {
+            if let Some(art) = replaced(c, || in_symbols(&around, || drawn_instance(doc?, c, masks))) {
                 *c = Arc::new(art);
             }
             continue;
         }
         if image {
-            if let Some(art) = replaced(c, &|| drawn_image(doc, c, masks)) {
+            if let Some(art) = replaced(c, || drawn_image(doc, c, masks)) {
                 *c = Arc::new(art);
             }
             continue;
         }
         if masks && has_undrawn_mask(c) {
-            let art = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, m)));
+            let art = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, || drawn_mask(doc, m)));
             // Refused: the members left stay as they are, this one included.
             let Some(art) = art else {
                 crate::reshape::note_inline_art_left(|| true);
@@ -3805,23 +3836,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         if is_container(c) && (crate::has_solid(c) || crate::has_revolve(c)) {
             continue;
         }
-        let art = replaced(c, &|| {
-            if !is_container(c) {
-                crate::reshape::own_effects_art(doc, c)
-            } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-                compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
-            } else {
-                None
-            }
-        });
-        match art {
-            Some(a) => *c = Arc::new(a),
-            None if is_container(c) && !three_d::reshapes_three_d_members(c) => {
-                three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
-            }
-            None if is_container(c) => draw_members(doc, Arc::make_mut(c), masks),
-            None => {}
-        }
+        draw_member_art(doc, c, masks);
     }
 }
 
