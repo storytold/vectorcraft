@@ -3325,8 +3325,9 @@ mod tests {
             n.appearance.effects = vec![Effect { id: id.into(), params: serde_json::json!({"radius": radius}), visible: true }];
             let source = effects_source(&n, page, (page, page), grid);
             assert_eq!(source, page.inflate(reach, reach), "{id} with radius {radius} on {px} pt pixels");
+            // Feather takes no colors from there.
             let carries = effects_carry(&effects::raster_effects(&n.appearance.effects), page, grid);
-            assert!(carries[0] < reach, "{id} carries colors {} pt", carries[0]);
+            assert_eq!(carries, [if id == "stylize.feather" { 0.0 } else { reach }], "{id} with radius {radius} on {px} pt pixels");
         }
     }
 

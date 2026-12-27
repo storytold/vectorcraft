@@ -134,7 +134,7 @@ impl RasterFx {
         }
     }
     /// How far (document units) an effect that blurs what it reads looks. In a raster with wider
-    /// pixels the blur reads the adjacent pixel instead. `None` for the other effects, and for those
+    /// pixels it reads farther ([`Self::narrow_blur_extra`]). `None` for the other effects, and for those
     /// that read anywhere in the object. The Brush Strokes filters and Glowing Edges count the
     /// pixels they blur in [`Self::pixels_around`].
     pub fn blur_reach(&self) -> Option<f64> {
@@ -161,24 +161,33 @@ impl RasterFx {
         };
         (reach > 0.0).then_some(reach)
     }
-    /// How far beyond [`Self::blur_reach`] the adjacent pixel lies, in document units, when pixels
-    /// are `px` units wide. Returns zero when the effect has no applicable blur or its reach
-    /// already includes the adjacent pixel.
-    pub fn narrow_blur_extra(&self, px: f64) -> f64 {
-        self.blur_reach().map_or(0.0, |reach| (px - reach).max(0.0))
+    /// How far (document units) each step looks that an effect blurs with, one after another
+    /// ([`PixelFx::steps`]): [`Self::blur_reach`] alone when there is one. In a raster with wider
+    /// pixels each step reads its adjacent pixel instead.
+    pub fn blur_steps(&self) -> Vec<f64> {
+        let Some(reach) = self.blur_reach() else { return vec![] };
+        let steps = if let RasterFx::Pixel(p) = self { p.steps() } else { vec![] };
+        if steps.is_empty() { vec![reach] } else { steps }
     }
-    /// [`Self::carries`] on `grid`, plus any extra reach from a narrow blur. For effects that look
-    /// across a fixed number of pixels, also adds those pixels and one more for partial coverage
-    /// at the art's edge.
+    /// How far beyond [`Self::blur_reach`] the effect reads, in document units, when pixels are `px`
+    /// units wide: from each of its [`Self::blur_steps`] to the adjacent pixel. Returns zero when the
+    /// effect has no applicable blur or each step already includes the adjacent pixel.
+    pub fn narrow_blur_extra(&self, px: f64) -> f64 {
+        self.blur_steps().iter().map(|step| (px - step).max(0.0)).sum()
+    }
+    /// [`Self::carries`] on `grid`, plus any extra reach from a narrow blur of an effect that carries
+    /// colors. For effects that look across a fixed number of pixels, also adds those pixels and one
+    /// more for partial coverage at the art's edge.
     pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
-        let pixels = self.pixels_around();
-        self.carries(bounds) + self.narrow_blur_extra(grid.px) + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
+        let (carries, pixels) = (self.carries(bounds), self.pixels_around());
+        let narrow = if carries > 0.0 { self.narrow_blur_extra(grid.px) } else { 0.0 };
+        carries + narrow + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
     }
     /// How far (document units) from what it paints this effect reads on `grid`: as far as it
     /// carries colors ([`Self::carries_on`]), or farther when it reads content whose colors it does
-    /// not carry, as Feather and Unsharp Mask do.
+    /// not carry, as Feather does.
     pub fn reads_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
-        self.carries_on(bounds, grid).max(self.blur_reach().map_or(0.0, |reach| reach.max(grid.px)))
+        self.carries_on(bounds, grid).max(self.blur_reach().map_or(0.0, |reach| reach + self.narrow_blur_extra(grid.px)))
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {

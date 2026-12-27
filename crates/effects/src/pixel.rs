@@ -744,7 +744,8 @@ impl PixelFx {
     /// How far (document units) the effect carries the colors of content that covers `bounds`:
     /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Neon Glow,
     /// Plastic Wrap, Poster Edges, Rough Pastels, Underpainting, the Sketch filters that smear or
-    /// soften, Diffuse Glow, Glass, Ocean Ripple and Glowing Edges, within the object's shape.
+    /// soften, Diffuse Glow, Glass, Ocean Ripple, Glowing Edges, Unsharp Mask, Pointillize, Patchwork,
+    /// Stained Glass and Craquelure, within the object's shape.
     pub fn carries(&self, bounds: Rect) -> f64 {
         match *self {
             PixelFx::ChalkCharcoal { .. } => sketch::chalk_carry(),
@@ -759,6 +760,8 @@ impl PixelFx {
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
             PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
+            // Without depth there are neither cracks nor relief.
+            PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
             | PixelFx::ColoredPencil { .. }
@@ -772,7 +775,12 @@ impl PixelFx {
             | PixelFx::DiffuseGlow { .. }
             | PixelFx::Glass { .. }
             | PixelFx::OceanRipple { .. }
-            | PixelFx::GlowingEdges { .. } => self.reach(1.0).unwrap_or(0.0),
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::UnsharpMask { .. }
+            | PixelFx::Pointillize { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::StainedGlass { .. }
+            | PixelFx::Craquelure { .. } => self.reach(1.0).unwrap_or(0.0),
             _ => self.outset(bounds),
         }
     }
@@ -859,6 +867,21 @@ impl PixelFx {
             PixelFx::NtscColors => Some(0.0),
             // A filter's object bounding box is the whole object's.
             PixelFx::Svg(_) => None,
+        }
+    }
+
+    /// How far (document units) each step looks where the effect blurs what an earlier step made, or
+    /// reads its blurred colors some way off. [`Self::reach`] holds them all, for pixels narrower than
+    /// each. Empty for the other effects.
+    pub(crate) fn steps(&self) -> Vec<f64> {
+        match *self {
+            PixelFx::Craquelure { spacing, .. } => plaster::craquelure_steps(spacing).to_vec(),
+            PixelFx::ColoredPencil { width, .. } => drawn::colored_pencil_steps(width).to_vec(),
+            PixelFx::RoughPastels { .. } => drawn::rough_pastels_steps().to_vec(),
+            PixelFx::Underpainting { brush_size, .. } => drawn::underpainting_steps(brush_size).to_vec(),
+            PixelFx::Pointillize { .. } => vec![pixelate::POINTILLIZE_SOFT],
+            PixelFx::StainedGlass { cell, .. } => vec![0.75 * cell],
+            _ => vec![],
         }
     }
 

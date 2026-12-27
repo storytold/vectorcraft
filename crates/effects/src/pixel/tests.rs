@@ -1150,6 +1150,51 @@ fn a_narrow_blur_handles_the_edges_of_its_raster() {
     assert_eq!((&partial[..8], &partial[8..]), (&whole[..], &[[0u16; 4]; 2][..]));
 }
 
+/// In pixels wider than its blurs, an effect that blurs what it has blurred reads a pixel for each,
+/// and no farther than it says.
+#[test]
+fn effects_with_several_narrow_blurs_read_a_pixel_for_each() {
+    let (side, px) = (41, 12.0);
+    let coarse = PixelSpace { to_doc: Affine::scale(px), px, ..space(side, side) };
+    let grid = crate::PixelGrid { px, line: 1.0 };
+    let bounds = Rect::new(0.0, 0.0, side as f64 * px, side as f64 * px);
+    for (id, params, blurs) in [
+        ("texture.craquelure", json!({"crackSpacing": 5}), 3.0),
+        ("artistic.roughPastels", json!({}), 2.0),
+        ("artistic.underpainting", json!({}), 2.0),
+        ("artistic.coloredPencil", json!({}), 2.0),
+    ] {
+        let effect = fx(id, params);
+        let reads = RasterFx::Pixel(effect.clone()).reads_on(bounds, grid);
+        assert!(reads >= blurs * px, "{id} reads {reads} pt around a pixel {px} pt wide");
+        let far = (reads / px).ceil() as usize;
+        let middle = side / 2;
+        assert!(far < middle, "{id} reads {far} pixels");
+        let near = |v: usize| v.abs_diff(middle) <= far;
+        let art = |x: usize, y: usize| grey(if (x / 2 + y / 3) % 2 == 0 { 40 } else { 210 });
+        let (mut one, mut other) = (image(side, side, art), image(side, side, |x, y| if near(x) && near(y) { art(x, y) } else { grey(120) }));
+        effect.apply(&mut one, side, side, &coarse);
+        effect.apply(&mut other, side, side, &coarse);
+        let (a, b) = (at(&one, side, middle, middle), at(&other, side, middle, middle));
+        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1), "{id}: {a:?} with the art around it, {b:?} without");
+    }
+}
+
+/// A single blur narrower than a pixel reads one pixel; the pixels of a fine raster add nothing.
+#[test]
+fn a_narrow_blur_reads_one_pixel_and_a_wide_one_its_reach() {
+    let extra = |id: &str, params: serde_json::Value, px: f64| RasterFx::Pixel(fx(id, params)).narrow_blur_extra(px);
+    assert_eq!(extra("sharpen.unsharpMask", json!({"radius": 1}), 12.0), 9.0);
+    for id in ["texture.craquelure", "artistic.roughPastels", "artistic.underpainting", "pixelate.pointillize", "texture.stainedGlass"] {
+        assert_eq!(extra(id, json!({}), 1.0), 0.0, "{id}");
+        let effect = fx(id, json!({}));
+        assert!(effect.steps().iter().sum::<f64>() <= effect.reach(1.0).unwrap() + 1e-9, "{id}");
+    }
+    // The dots and panes read blurred colors some way off.
+    assert_eq!(extra("pixelate.pointillize", json!({"cellSize": 10}), 4.0), 2.5);
+    assert_eq!(extra("texture.stainedGlass", json!({"cellSize": 4}), 5.0), 2.0);
+}
+
 /// A blur too narrow to show, or of no finite width, leaves the values as they are.
 #[test]
 fn a_blur_of_no_width_changes_nothing() {

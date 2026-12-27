@@ -401,7 +401,7 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
             let lost = (tone[k] - own[k]).abs();
             if lost < 24.0 { lost.min(8.0) } else { 0.0 }
         });
-        let busy = art.soft(&busy, 4.5 + 0.35 * width);
+        let busy = art.soft(&busy, pencil_softness(width));
         for k in 0..len {
             let edge = (lightest[k] - own[k] - 5.0) / 8.0;
             let shown = (edge + (busy[k] - 1.5) / 1.2).clamp(0.0, 1.0);
@@ -450,7 +450,18 @@ fn grown_reach(far: f64) -> f64 {
 
 /// How far (document units) around a pixel Colored Pencil looks at pencil width `width` (1..24).
 fn pencil_far(width: f64) -> f64 {
-    PICK + (4.5 + 0.7 * width).max(3.0 * (4.5 + 0.35 * width)) + 2.0
+    PICK + (4.5 + 0.7 * width).max(3.0 * pencil_softness(width)) + 2.0
+}
+
+/// The softness (document units) of Colored Pencil's busy areas at pencil width `width` (1..24).
+fn pencil_softness(width: f64) -> f64 {
+    4.5 + 0.35 * width
+}
+
+/// How far (document units) Colored Pencil's steps look at pencil width `width`: the busy areas
+/// around a pixel, and the neighbors the lines are sharpened against.
+pub(super) fn colored_pencil_steps(width: f64) -> [f64; 2] {
+    [3.0 * pencil_softness(width.clamp(1.0, 24.0)), 1.0]
 }
 
 /// How widely (document units) Colored Pencil reads around a pixel at pencil width `width`.
@@ -646,6 +657,17 @@ pub(super) fn rough_pastels_reach(length: f64) -> f64 {
     2.0 * drag_length(length) + AROUND + 2.0
 }
 
+/// The softness (document units) of Rough Pastels' windows: the mean over [`AROUND`], in the blur's terms.
+fn pastel_window() -> f64 {
+    AROUND / 12f64.sqrt()
+}
+
+/// How far (document units) Rough Pastels' steps look: the mean colors, and how much the art strays
+/// from them.
+pub(super) fn rough_pastels_steps() -> [f64; 2] {
+    [3.0 * pastel_window(); 2]
+}
+
 /// Rough Pastels: strokes `length` (0..40) long that drag the colors up to the right, those of the
 /// white paper around the object included, on a `surface` whose raised parts take more of its own colors and whose hollows more of the dragged
 /// ones. A higher `detail` (1..20) makes the strokes contrast more. Coverage is kept.
@@ -670,8 +692,7 @@ pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     // The most (0..255) that a streak stands out.
     let most = 40.0 + 2.5 * length as f32;
     let own = (1.0 - (0.45 + length as f32 / 60.0)).max(0.15);
-    // The mean of a window 9 points wide, in the blur's terms.
-    let window = AROUND / 12f64.sqrt();
+    let window = pastel_window();
     // The surface throws hardly any shade where the color is flat.
     let level = if art.black_ink() { 0.0 } else { 0.0012 * relief };
     let mut rough = vec![0.0f32; w * h];
@@ -742,6 +763,20 @@ pub(super) fn underpainting_reach(size: f64) -> f64 {
     0.5 * FORGET + 1.7 * brush_width(size) + 2.0
 }
 
+/// The softness (document units) of Underpainting's brush at Brush Size `size`, and of the places
+/// where one color runs into another.
+fn brush_softness(size: f64) -> (f64, f64) {
+    let brush = brush_width(size) / 12f64.sqrt();
+    (brush * std::f64::consts::SQRT_2, 0.45 * brush)
+}
+
+/// How far (document units) Underpainting's steps look at Brush Size `size`, each at what the one
+/// before it made: the median colors, the brush, and where one color runs into another.
+pub(super) fn underpainting_steps(size: f64) -> [f64; 3] {
+    let (wide, turning) = brush_softness(size);
+    [0.5 * FORGET, 3.0 * wide, 3.0 * turning]
+}
+
 /// Underpainting: the object laid in with a brush as wide as `brush_size` (0..40) says, which
 /// leaves out narrow marks and softens its edges. The `surface` shows where one color runs into
 /// another, as strongly as `texture_coverage` (0..40) and its relief say, and not in flat areas.
@@ -752,9 +787,8 @@ pub(super) fn underpainting(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     }
     // Only what the object covers counts, so a thin line keeps its color.
     let (Some(mut art), Some(sheet)) = (Art::new(px, w, h, space), Canvas::new(px, w, h, space)) else { return };
-    let brush = brush_width(brush_size) / 12f64.sqrt();
+    let (wide, turn) = brush_softness(brush_size);
     let plain = sheet.ranked((FORGET, FORGET), 0.5).map(|plane| plane.into_iter().map(f32::from).collect::<Plane>());
-    let wide = brush * std::f64::consts::SQRT_2;
     let cover = art.map(|_, _, k| f32::from(px[k][3]) / 255.0);
     let whole = art.soft(&cover, wide);
     let soft = [0, 1, 2].map(|c| {
@@ -762,7 +796,7 @@ pub(super) fn underpainting(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
         art.map(|_, _, k| if cover[k] > 0.0 { sum[k] / whole[k].max(1e-6) } else { plain[c][k] })
     });
     let turning = art.map(|_, _, k| (0..3).map(|c| (plain[c][k] - soft[c][k]).abs()).fold(0.0, f32::max));
-    let turning = art.soft(&turning, 0.45 * brush);
+    let turning = art.soft(&turning, turn);
     let strength = (0.13 * (texture_coverage.clamp(0.0, 40.0) / 16.0).powf(0.42) * surface.relief.clamp(0.0, 50.0).powf(0.75)) as f32;
     let shades = surface.shades(&art.place);
     art.color = [0, 1, 2].map(|c| {

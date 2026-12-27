@@ -1116,9 +1116,9 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
 /// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
 /// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
 /// lines `line` apart. The margin includes two spare device pixels, and a whole pixel of the raster
-/// for each blur narrower than that pixel. Also returns the raster's maximum pixel width in device
-/// pixels (1 when no effect looks across pixels whatever their size and no blur is narrower than
-/// them). `None` when an effect looks anywhere in the object, or when no raster within `budget`
+/// for each step of a blur ([`RasterFx::blur_steps`]) narrower than that pixel. Also returns the
+/// raster's maximum pixel width in device pixels (1 when no effect looks across pixels whatever
+/// their size and no blur is narrower than them). `None` when an effect looks anywhere in the object, or when no raster within `budget`
 /// holds the pixels the effects look across.
 pub(super) fn view_margin<'a>(
     effects: impl IntoIterator<Item = &'a RasterFx>,
@@ -1128,15 +1128,13 @@ pub(super) fn view_margin<'a>(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let (mut margin, mut pixels) = (2.0, 0.0);
-    // Each blur's reach, and how much of it the margin holds, in device pixels.
+    // How far each step of each blur looks, and how much of that the margin holds, in device pixels.
     let mut blurs = Vec::new();
     for fx in effects {
         let looks = looks_around(fx, line)? / px;
         margin += looks;
         pixels += fx.pixels_around();
-        if let Some(reach) = fx.blur_reach() {
-            blurs.push((reach / px, looks.min(reach / px)));
-        }
+        blurs.extend(fx.blur_steps().into_iter().map(|step| (step / px, looks.min(step / px))));
     }
     let widest = |margin: f64, pixels: f64| widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget);
     let Some(mut wide) = widest(margin, pixels) else { return (pixels <= 0.0).then_some((margin, 1.0)) };

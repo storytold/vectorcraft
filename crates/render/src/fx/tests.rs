@@ -8716,6 +8716,9 @@ fn the_window_before_a_narrow_blur_reaches_the_adjacent_pixel() {
     assert!(around > 0.0);
     let past = window(&glow, 40.0).x1 - view.x1;
     assert!((past - 40.0 * (1.0 + around)).abs() < 1e-9, "{past} pt around the view, for {around} pixels 40 pt wide");
+    // Craquelure softens tones that it has softened, and reads its surface a pixel farther.
+    let past = window(&fx("texture.craquelure", json!({"crackSpacing": 5})), 12.0).x1 - view.x1;
+    assert!(past >= 3.0 * 12.0 - 1e-9, "{past} pt around the view, for pixels 12 pt wide");
 }
 
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
@@ -8819,6 +8822,12 @@ fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_blur() {
     let (view, whole) = (Rect::new(0.0, 0.0, side, side), Rect::new(-1e6, -1e6, 1e6, 1e6));
     let past = split_window(view, whole, std::slice::from_ref(&blur), 1.0, 1.0, (side, side), budget).x1 - view.x1;
     assert!(past >= wide - 1e-6, "{past} px kept around the view for a pixel {wide} px wide");
+
+    // Craquelure blurs what it has blurred, and reads its surface a pixel farther.
+    let cracks = Effect { id: "texture.craquelure".into(), params: json!({"crackSpacing": 2}), visible: true };
+    let (margin, _) = view_margin(&vectorcraft_effects::raster_effects(&[cracks]), 1.0, 1.0, (side, side), budget).unwrap();
+    let wide = drawn(side, margin, budget);
+    assert!(wide > 4.0 && margin >= 3.0 * wide, "{margin} px around the view for pixels {wide} px wide");
 
     // The pixels that Crosshatch looks across make the raster's wider than the reach of the blur.
     let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };

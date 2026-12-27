@@ -248,9 +248,19 @@ const CRACK_SOFT: f64 = 0.3;
 const CRACK_FOLLOW: f64 = 90.0;
 const CRACK_SHIFT: f64 = 4.5;
 
+/// How far (points) Craquelure softens the tones whose detail bends its cracks.
+const CRACK_NEAR: f64 = 0.8;
+
 /// How far (points) from a pixel the content that decides Craquelure's lies.
 pub(super) fn craquelure_reach(spacing: f64) -> f64 {
-    3.0 * CRACK_SOFT * spacing.max(0.0) + 3.0 * 0.8 + FILLED + RELIEF_REACH
+    craquelure_steps(spacing).iter().sum()
+}
+
+/// How far (points) Craquelure's steps look, each at what the one before it made: the specks it
+/// fills in, the two softenings, and the slope of the surface. In pixels wider than 4 points no
+/// specks are filled in, so there these count a pixel too many.
+pub(super) fn craquelure_steps(spacing: f64) -> [f64; 4] {
+    [FILLED, 3.0 * CRACK_NEAR, 3.0 * CRACK_SOFT * spacing.max(0.0), RELIEF_REACH]
 }
 
 /// Craquelure: the object painted on plaster as high as its colours are bright, lit from the top of
@@ -275,7 +285,7 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
         blur_plane(&mut a, w, h, sigma / place.px);
         v.iter().zip(a).map(|(v, a)| if a > 0.02 { v / a } else { 0.0 }).collect::<Vec<f32>>()
     };
-    let near = soften(&filled, 0.8);
+    let near = soften(&filled, CRACK_NEAR);
     let far = soften(&near, CRACK_SOFT * spacing);
     // Broken lines leave plates larger than the lines' distance, wide spacings most of all.
     let step = (0.72 * spacing).min(6.0 + 0.4 * spacing);
