@@ -296,6 +296,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "showHandlesMultipleAnchors",
         "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
     ),
+    (
+        "hideAnchorsWithSelectionAndShapeTools",
+        "With the Selection, Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show.",
+    ),
     ("hideCornerWidgetAbove", "Corner widgets hide on corners whose angle is greater than this many degrees."),
     ("penRubberBand", "The Pen tool previews the next segment from the last anchor to the pointer before you click."),
     ("curvatureRubberBand", "The Curvature tool previews the curve to the pointer before you place the next point."),

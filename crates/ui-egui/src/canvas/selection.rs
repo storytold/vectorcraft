@@ -2,6 +2,7 @@
 //! centre point, point type's origin, the key anchor). Each rule is a function of the app that returns what to draw;
 //! `show` hands the results to the framework's controls, which keep what they stroke between passes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::{DefaultHasher, Entry};
 use std::hash::{Hash, Hasher};
@@ -18,7 +19,7 @@ use craft::ui::canvas::{CanvasSpace, canvas_space};
 use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
-use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
+use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
@@ -371,14 +372,41 @@ fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> E
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
 }
 
+/// The subpaths of `path` whose points are all in one place, such as a single anchor: their outline has no length, so
+/// only an anchor mark shows where they are.
+fn points_only(path: &PathData) -> PathData {
+    let in_one_place = |sp: &&SubPath| {
+        sp.anchors.first().is_some_and(|first| {
+            let at = first.p;
+            // An open path's outline does not use the outer handles of its ends.
+            sp.anchors.len() == 1
+                || sp
+                    .anchors
+                    .iter()
+                    .enumerate()
+                    .all(|(i, a)| a.p == at && !(a.has_in() && sp.has_segment(i, false)) && !(a.has_out() && sp.has_segment(i, true)))
+        })
+    };
+    PathData::new(path.subpaths.iter().filter(in_one_place).cloned().collect())
+}
+
+/// Whether `tool` leaves out the anchors of objects selected whole: the Selection tool and the shape tools that show the
+/// selection's bounding box ([`vectorcraft_tools::shape::shows_shape_widgets`]), with Selection & Anchor Display › Hide
+/// Anchor Points with the Selection and Shape Tools on.
+fn hides_whole_anchors(prefs: &Prefs, tool: &str) -> bool {
+    prefs.hide_anchors_with_selection_and_shape_tools && (tool == "selection" || vectorcraft_tools::shape::shows_shape_widgets(tool))
+}
+
 /// The anchors and handles of the selection. An object selected whole has every anchor selected, and so do the
 /// paths inside a group, compound path or clip group selected whole; with Direct Selection's partial selection only
 /// the chosen anchors are, and a selected segment hollows the others. Direction handles show for a partial selection's
 /// anchors, for a selected segment, and for a path selected whole when `tool` drags handles
 /// ([`vectorcraft_tools::catalog::edits_anchors`]); every other path goes to [`Anchors::plain`], whose anchors show
-/// without handles. `tool_points` is whether the tool draws its own points (the Curvature tool while it draws), which
-/// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing when the selection has
-/// too many points to mark ([`too_many_to_mark`]), and nothing during Halftone Preview.
+/// without handles. Where `tool` hides them ([`hides_whole_anchors`]), an object selected whole shows no anchors except
+/// those of [`points_only`], and a blend's spine shows none. `tool_points` is whether the tool draws its own points
+/// (the Curvature tool while it draws), which leaves nothing here. `tool` is the tool whose marks show
+/// ([`super::shown_tool`]). Nothing when the selection has too many points to mark ([`too_many_to_mark`]), and nothing
+/// during Halftone Preview.
 pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> Anchors {
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
@@ -403,6 +431,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         return out;
     }
     let (sel, hides) = (&st.selection, ViewHides::of(app));
+    let hides_whole = hides_whole_anchors(prefs, tool);
     // The selected anchors by path, and the selected segment with its path.
     let mut chosen: Vec<(u64, Vec<KnotRef>)> = vec![];
     let mut plain: Vec<(u64, Vec<KnotRef>)> = vec![];
@@ -417,13 +446,22 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
                 NodeKind::Mesh(m) => Some(m),
                 _ => envelope.as_ref(),
             };
+            let unmarked = hides_whole && partial.is_none();
             if let Some(grid) = grid {
-                out.paths.push(grid_path(c.id.0, grid.points.iter().map(|q| q.p), color));
+                // Lines between points that are all in one place have no length, so the points stay.
+                let first = grid.points.first().map(|q| q.p);
+                let in_one_place = || grid.points.iter().all(|q| first.is_some_and(|at| q.p.distance(at) <= craft_geom::EPS));
+                if !unmarked || in_one_place() {
+                    out.paths.push(grid_path(c.id.0, grid.points.iter().map(|q| q.p), color));
+                }
                 return;
             }
             // A top object envelope's points are the anchors of its outline.
             if let Some(path) = vectorcraft_doc::live::envelope_outline(c) {
-                out.paths.push(grid_path(c.id.0, path.anchors().map(|(.., a)| a.p), color));
+                let points = if unmarked { Cow::Owned(points_only(path)) } else { Cow::Borrowed(path) };
+                if !points.subpaths.is_empty() {
+                    out.paths.push(grid_path(c.id.0, points.anchors().map(|(.., a)| a.p), color));
+                }
                 return;
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };
@@ -431,8 +469,11 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             // The handles the tools drag ([`vectorcraft_tools::direct`]'s `handle_anchors`): a partial selection's, a
             // selected segment's, and those of a path selected itself under a tool that edits anchors.
             if partial.is_none() && segments.is_none() && !(drags_handles && c.id == *id) {
-                out.plain.push(edit_path(c.id.0, path, color));
-                plain.push((c.id.0, path.anchors().map(|(si, ai, _)| KnotRef::new(si, ai)).collect()));
+                let points = if unmarked { Cow::Owned(points_only(path)) } else { Cow::Borrowed(path) };
+                if !unmarked || !points.subpaths.is_empty() {
+                    out.plain.push(edit_path(c.id.0, &points, color));
+                    plain.push((c.id.0, points.anchors().map(|(si, ai, _)| KnotRef::new(si, ai)).collect()));
+                }
                 return;
             }
             let edit = edit_path(c.id.0, path, color);
@@ -471,8 +512,10 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             }
         });
     }
-    for (key, spine) in blend_spines(st) {
-        out.paths.push(edit_path(key.0, &spine, c32(st.doc.layer_color(key))));
+    if !hides_whole {
+        for (key, spine) in blend_spines(st) {
+            out.paths.push(edit_path(key.0, &spine, c32(st.doc.layer_color(key))));
+        }
     }
     // The path the overlay edits is the segment's, else the first with selected anchors; the rest draw selected.
     let primary = segment.map(|(key, _)| key).or_else(|| chosen.first().map(|(key, _)| *key));
@@ -1671,7 +1714,7 @@ fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) 
     let hides = ViewHides::of(app);
     (st.uid, hides.templates, hides.guides, hidden(app, st), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
-    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
+    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str(), hides_whole_anchors(prefs, tool)).hash(&mut h);
     h.finish()
 }
 

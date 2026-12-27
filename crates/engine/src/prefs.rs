@@ -328,6 +328,10 @@ pub struct Prefs {
     /// while the pointer is not on it.
     pub highlight_nearest_scissors_cut: bool,
     pub show_handles_multiple_anchors: bool,
+    /// Selection & Anchor Display › Hide Anchor Points with the Selection and Shape Tools (on by default): with the
+    /// Selection tool and the tools that draw rectangles, ellipses, polygons and stars, objects selected whole show their
+    /// outline and bounding box without anchor points.
+    pub hide_anchors_with_selection_and_shape_tools: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
     pub curvature_rubber_band: bool,
@@ -1119,6 +1123,7 @@ impl Default for Prefs {
             highlight_anchors_on_hover: true,
             highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: true,
+            hide_anchors_with_selection_and_shape_tools: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,

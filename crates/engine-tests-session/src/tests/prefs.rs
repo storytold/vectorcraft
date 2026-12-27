@@ -22,6 +22,24 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
 }
 
+/// Hide Anchor Points with the Selection and Shape Tools is on in new preferences and in saved preferences from before
+/// it, and stays off once it is turned off and saved.
+#[test]
+fn hiding_anchors_with_the_selection_and_shape_tools_defaults_on_and_round_trips() {
+    let key = "hideAnchorsWithSelectionAndShapeTools";
+    let mut older = Prefs::default().to_json();
+    assert_eq!(older.as_object_mut().unwrap().remove(key), Some(json!(true)));
+    let older: Prefs = serde_json::from_value(older).unwrap();
+    assert!(older.hide_anchors_with_selection_and_shape_tools);
+
+    let mut s = Session::new();
+    set_pref(&mut s, key, json!(false));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(!saved.hide_anchors_with_selection_and_shape_tools);
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert!(s.prefs.hide_anchors_with_selection_and_shape_tools);
+}
+
 /// The Convert to Artboards Offset is 0 in new and older saved preferences, takes a length on either side of 0 and is
 /// saved. A value out of range or that is no length is refused.
 #[test]

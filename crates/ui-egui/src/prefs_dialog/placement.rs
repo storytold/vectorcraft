@@ -151,6 +151,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "highlightAnchorsOnHover",
                     "highlightNearestScissorsCut",
                     "showHandlesMultipleAnchors",
+                    "hideAnchorsWithSelectionAndShapeTools",
                     "hideCornerWidgetAbove",
                 ],
             ),
