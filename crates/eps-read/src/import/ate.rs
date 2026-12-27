@@ -1736,12 +1736,33 @@ fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
     out
 }
 
-/// The ASCII85 data of the text document in the editing copy `data`, its `~>` included, and what follows it.
+/// The ASCII85 data of the text document in the editing copy `data`, its `~>` included, and what follows it in its
+/// section. The first section with such data has the document: one with only text that was never updated
+/// (`/ArtLegacyText`) can come before it. A section ends at its end marker or where another one starts, and data
+/// with no `~>` in its section isn't read. Each part of `data` is searched once, however many sections it has.
 fn packed_document(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    use super::lex::find;
+    const BEGIN: &[u8] = b"%AI11_BeginTextDocument";
+    const END: &[u8] = b"%AI11_EndTextDocument";
     const KEY: &[u8] = b"/ASCII85Decode";
-    let section = data.get(super::lex::find(data, b"%AI11_BeginTextDocument")?..)?;
-    let packed = section.get(super::lex::find(section, KEY)? + KEY.len()..)?;
-    packed.split_at_checked(super::lex::ascii85_end(packed)?.end)
+    // A marker is a comment of its own: it starts its line, and its name ends there or at a `:` or a space.
+    let marker = |hay: &[u8], marker: &[u8]| {
+        memchr::memmem::find_iter(hay, marker).find(|at| {
+            let starts = at.checked_sub(1).is_none_or(|i| matches!(hay.get(i), Some(b'\r' | b'\n')));
+            starts && hay.get(at + marker.len()).is_none_or(|b| *b == b':' || b.is_ascii_whitespace())
+        })
+    };
+    let mut rest = data;
+    loop {
+        let from = rest.get(marker(rest, BEGIN)? + BEGIN.len()..)?;
+        let (section, later) = from.split_at_checked(marker(from, BEGIN).unwrap_or(from.len()))?;
+        let section = section.get(..marker(section, END).unwrap_or(section.len()))?;
+        if let Some(key) = find(section, KEY) {
+            let packed = section.get(key + KEY.len()..)?;
+            return packed.split_at_checked(super::lex::ascii85_end(packed)?.end);
+        }
+        rest = later;
+    }
 }
 
 /// The canvas's centre in the units of the art, as the text document in the editing copy `data` is laid out: its
@@ -1762,7 +1783,7 @@ pub(super) fn box_center([x0, y0, x1, y1]: [f64; 4]) -> (f64, f64) {
 }
 
 /// The `x y /RulerOrigin` entry in the text document's own dictionary. Scan what follows its characters in `rest`
-/// up to the `;` that ends that dictionary, the end of its section or the start of another one.
+/// up to the `;` that ends that dictionary, or to the end of `rest`, which stops with its section.
 fn ruler_origin(rest: &[u8]) -> Option<(f64, f64)> {
     let mut lex = Lexer::new(rest);
     let mut depth = 0usize;
@@ -1792,7 +1813,6 @@ fn ruler_origin(rest: &[u8]) -> Option<(f64, f64)> {
                 entry.clear();
                 invalid = false;
             }
-            Tok::Comment(c) if c.starts_with(b"AI11_EndTextDocument") || c.starts_with(b"AI11_BeginTextDocument") => return None,
             Tok::Comment(_) => {}
             tok if !invalid && entry.len() < 3 => entry.push(tok),
             _ => invalid = true,
@@ -5096,6 +5116,43 @@ mod tests {
             assert_eq!(center(&bad), Some((100.0, 50.0)), "{bad}");
         }
         assert_eq!(type_center(b"", None), None);
+    }
+
+    /// The text document's data and what follows it come from one section: not from data between two sections, and
+    /// not from the next section when the data has no end in its own.
+    #[test]
+    fn the_text_documents_data_stays_in_its_section() {
+        let legacy = "%AI11_BeginTextDocument\r/ArtLegacyText : /Data ,\r%yy~>\r;\r%AI11_EndTextDocument\r";
+        let between = "/Binary : /ASCII85Decode ,\r%xx~>\r;\r";
+        let unended = "%AI11_BeginTextDocument\r/AI11TextDocument : /ASCII85Decode ,\r%yy\r;\r%AI11_EndTextDocument\r";
+        let own = "%AI11_BeginTextDocument\r/AI11TextDocument : /ASCII85Decode ,\r%zz~>\r7591 8251.25 /RulerOrigin ,\r;\r%AI11_EndTextDocument\r";
+        let template = Some([90.0, 40.0, 110.0, 60.0]);
+        let not_closed = |section: &str| section.replace("%AI11_EndTextDocument\r", "");
+        for (data, reads) in [
+            (own.to_string(), true),
+            (format!("{legacy}{own}"), true),
+            (format!("{}{own}", not_closed(legacy)), true),
+            (format!("{legacy}{between}{own}"), true),
+            (format!("{legacy}{between}"), false),
+            (format!("{unended}{own}"), false),
+            (format!("{}{own}", not_closed(unended)), false),
+        ] {
+            let packed = packed_document(data.as_bytes()).map(|(packed, _)| packed);
+            assert_eq!(packed, reads.then_some(&b" ,\r%zz~>"[..]), "{data}");
+            let center = if reads { (600.5, 59.75) } else { (100.0, 50.0) };
+            assert_eq!(type_center(data.as_bytes(), template), Some(center), "{data}");
+        }
+        // A marker's name further along a line, in a comment or a string, ends no section. Nor does a longer name.
+        for (place, with) in [
+            ("/AI11TextDocument", "%AI11_EndTextDocumentExtra\r/AI11TextDocument"),
+            ("/AI11TextDocument", "%AI11_BeginTextDocumentExtra\r/AI11TextDocument"),
+            ("/AI11TextDocument", "% See %AI11_EndTextDocument\r/AI11TextDocument"),
+            ("/AI11TextDocument", "% See %AI11_BeginTextDocument\r/AI11TextDocument"),
+            ("7591", "(%AI11_EndTextDocument) /Name ,\r7591"),
+        ] {
+            let data = own.replacen(place, with, 1);
+            assert_eq!(type_center(data.as_bytes(), template), Some((600.5, 59.75)), "{data}");
+        }
     }
 
     #[test]
