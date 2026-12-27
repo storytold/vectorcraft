@@ -65,6 +65,9 @@ pub(super) struct Outlined {
 /// The selected segments of each path, by the path's key.
 type SelectedSegments = BTreeMap<u64, Vec<KnotRef>>;
 
+/// A path's anchors to show by (subpath, anchor), in order, with whether each is selected.
+type MarkedAnchors = BTreeMap<(usize, usize), (Knot, bool)>;
+
 /// What the anchors layer draws: the paths with their anchors, which are selected, and how they look.
 pub(super) struct Anchors {
     /// The paths whose anchors show, keyed by node id.
@@ -418,8 +421,7 @@ fn hides_whole_anchors(prefs: &Prefs, tool: &str) -> bool {
 /// tools draw its handles, but its anchors count.
 fn dense_anchors(st: &DocState, edits_anchors: bool, of_anchors: bool, segment_handles: bool) -> (Vec<EditPath>, PathSelection) {
     use vectorcraft_tools::direct::{handles_shown, marked_anchors};
-    // Each path's anchors in order, with whether each is selected.
-    let mut marked: HashMap<NodeId, BTreeMap<(usize, usize), (Knot, bool)>> = HashMap::new();
+    let mut marked: HashMap<NodeId, MarkedAnchors> = HashMap::new();
     for (id, si, ai, a) in marked_anchors(&st.doc, &st.selection) {
         marked.entry(id).or_default().insert((si, ai), (Knot::corner(a.p), true));
     }

@@ -2675,6 +2675,21 @@ fn keep_intertwine_areas(out: &mut Node, n: &Node) {
     }
 }
 
+/// `m`, the group of object `n` at `place` and its crop marks ([`crop_marks_art`]), baked.
+fn bake_crop_marks(d: &mut Document, n: &Node, mut m: Node, place: Place) -> Node {
+    // The export group holds the slice options that describe its link.
+    if let Some(slice) = n.slice_for_art()
+        && let Some(object) = m.children_mut().and_then(|children| children.first_mut())
+    {
+        Arc::make_mut(object).extras_mut().slice = None;
+        m.extras_mut().slice = Some(slice);
+    }
+    // The group of the two takes the place of the object.
+    let _around = AtPlace::at(place);
+    let _members = AtPlace::enter(&m);
+    bake_pieces(d, m)
+}
+
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`].
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
@@ -2755,18 +2770,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
     // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
-    if let Some(mut m) = crop_marks_art(Some(d), n) {
-        // The export group holds the slice options that describe its link.
-        if let Some(slice) = n.slice_for_art()
-            && let Some(object) = m.children_mut().and_then(|children| children.first_mut())
-        {
-            Arc::make_mut(object).extras_mut().slice = None;
-            m.extras_mut().slice = Some(slice);
-        }
-        // The group of the two takes the place of the object.
-        let _around = AtPlace::at(place.0);
-        let _members = AtPlace::enter(&m);
-        return Some(bake_pieces(d, m));
+    if let Some(m) = crop_marks_art(Some(d), n) {
+        return Some(bake_crop_marks(d, n, m, place.0));
     }
     // Vector Bevel or Vector Halftone: the object as generated vector art.
     if let Some(m) = crate::vector_bevel_art(d, n).or_else(|| crate::addons::halftone::halftone_art(d, n)) {
