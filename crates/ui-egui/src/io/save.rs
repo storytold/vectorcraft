@@ -926,7 +926,7 @@ fn finish(
             });
             if let (Some(own), Some((stamp, digest))) = (own.map(Path::new), wrote) {
                 match digest {
-                    Some(digest) if may_read(scope, own) => app.saves.watch.known_as_digest(save_key(uid), own, Some(stamp), digest),
+                    Some(digest) if may_read(scope.clone(), own) => app.saves.watch.known_as_digest(save_key(uid), own, Some(stamp), digest),
                     _ => app.saves.watch.known_stamp_only_as(save_key(uid), own, Some(stamp)),
                 }
             }

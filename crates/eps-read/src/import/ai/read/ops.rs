@@ -5976,7 +5976,7 @@ mod tests {
         for effects in others {
             let st = effects_style(effects, "0 0");
             assert_eq!((st.effects.len(), st.plain, st.image_shape), (effects.len(), true, false), "{effects:?}");
-            assert!(styled(&image, &look, &st, &paints).is_none(), "{effects:?}");
+            assert!(styled(&image, &look, &st, &paints, &mut OutlineChecks::new()).is_none(), "{effects:?}");
         }
     }
 

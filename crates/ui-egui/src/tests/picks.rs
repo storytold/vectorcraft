@@ -17,6 +17,7 @@ use egui::{Pos2, Rect, vec2};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access;
 
+use crate::dialogs::confirm::REPLACE_FILES;
 use crate::{VectorcraftApp, file_asks};
 
 /// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
