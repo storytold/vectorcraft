@@ -1045,7 +1045,8 @@ fn pdf_format(name: &str, bytes: &[u8]) -> Option<&'static str> {
 /// Maximum bytes to scan for a PDF or PostScript header.
 const FORMAT_HEAD: usize = 4096;
 
-const NOT_A_PDF: &str = "the file is not a PDF or .ai file";
+/// The refusal of a file that is not a PDF or `.ai` file.
+pub(super) const NOT_A_PDF: &str = "the file is not a PDF or .ai file";
 
 /// How `document.open` opens the file the dialog's `path` was set to.
 #[derive(Debug, Default, PartialEq)]

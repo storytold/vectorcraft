@@ -938,7 +938,7 @@ fn ok_refuses_an_svg_its_path_was_set_to() {
     let dialog = dialog_id(&app);
     set(&mut app, "path", json!(other));
     let refusal = confirm(&mut app).unwrap_err();
-    assert!(refusal.contains("the file is not a PDF or .ai file"), "{refusal}");
+    assert!(refusal.contains(super::import_pdf::NOT_A_PDF), "{refusal}");
     assert_eq!(dialog_id(&app), dialog);
     assert_eq!(app.session.documents().len(), documents);
 }
