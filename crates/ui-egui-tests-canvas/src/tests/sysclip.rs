@@ -1,24 +1,19 @@
 //! The system clipboard's formats through a headless fake service (M4.57): what Copy publishes,
 //! what Paste takes from other apps (bitmaps, PDF, text), the Paste menu and keyboard paste.
 
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
-use craft::platform::clipboard::{
-    ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, FlavorWithText, RGBA8, TryLaterRead, TryLaterReadWithText,
-};
+use craft::platform::clipboard::ClipboardBackend;
 use craft_geom::Point;
-use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeKind};
+use serde_json::json;
+use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{AICB, BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{AICB, EMF, Flavour, OBJECTS, PDF, PNG, PRIVATE, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::sysclip::engine_flavour;
-use crate::{Services, VectorcraftApp, background};
-
-include!("../../../ui-egui/src/tests/support/tests/sysclip.rs");
+pub(crate) use crate::testing::clipboard::*;
+use crate::{VectorcraftApp, background};
 
 /// A clipboard that holds the text `held` until a write empties it and fails.
 pub(crate) fn write_emptying_clipboard(held: &str) -> impl ClipboardBackend {

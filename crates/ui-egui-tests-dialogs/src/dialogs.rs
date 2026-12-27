@@ -69,7 +69,6 @@ pub(crate) mod screen_formats;
 pub(crate) mod shapes;
 pub(crate) mod svg_filter;
 pub(crate) mod svg_options;
-pub(crate) mod swatch_conflict;
 pub(crate) mod swatch_options;
 pub(crate) mod symbol_options;
 pub(crate) mod tate_chu_yoko;

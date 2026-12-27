@@ -1,62 +1,80 @@
+//! A system clipboard in memory that a test looks at and changes as another app would, and what tests copy and paste
+//! through it.
+
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use craft::platform::clipboard::{
+    ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, FlavorWithText, RGBA8, TryLaterRead, TryLaterReadWithText,
+};
+use craft_geom::Point;
+use serde_json::{Value, json};
+use vectorcraft_doc::Node;
+use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, OBJECTS, PASTE_ORDER, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+
+use crate::sysclip::engine_flavour;
+use crate::{Services, VectorcraftApp, background};
+
 /// The fake clipboard's contents: what the app wrote, or what "another app" copied.
 #[derive(Default)]
-pub(super) struct Board {
-    flavours: Vec<Flavour>,
+pub struct Board {
+    pub flavours: Vec<Flavour>,
     /// The app wrote what the clipboard holds (the platform's owner marker): nothing was copied since.
-    ours: bool,
+    pub ours: bool,
     /// How many times the app wrote it.
-    writes: usize,
+    pub writes: usize,
     /// Another app has the clipboard open: the app's writes fail and change nothing, and reads
     /// find nothing.
-    locked: bool,
+    pub locked: bool,
     /// The app's writes empty the clipboard and then fail.
-    partial: bool,
+    pub partial: bool,
     /// With `partial`, the formats other than text are written before the failure.
-    partial_keeps_others: bool,
+    pub partial_keeps_others: bool,
     /// Another app copies this while the app's write tries to open the clipboard, and the write
     /// fails.
-    race: Option<Flavour>,
+    pub race: Option<Flavour>,
     /// With `race`, the other app's copy also carries the app's formats other than text.
-    race_with_our_formats: bool,
+    pub race_with_our_formats: bool,
     /// The app's writes fail and change nothing; reads still work.
-    refuse: bool,
+    pub refuse: bool,
     /// `has` finds text only, as the Linux clipboard's does.
-    text_only_has: bool,
+    pub text_only_has: bool,
     /// How many times `has` was asked.
-    has_calls: usize,
+    pub has_calls: usize,
     /// The types of each read, in order.
-    reads: Vec<Vec<String>>,
+    pub reads: Vec<Vec<String>>,
     /// How many times the text alone was read.
-    text_reads: usize,
+    pub text_reads: usize,
     /// The clipboard's change counter: every copy and every write moves it.
-    changes: u64,
+    pub changes: u64,
     /// Another app copies this right after the app's next read of the paste order.
-    copy_after_first_read: Option<Vec<Flavour>>,
+    pub copy_after_first_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of a bitmap alone.
-    copy_before_bitmap_read: Option<Vec<Flavour>>,
+    pub copy_before_bitmap_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of text alone.
-    copy_before_text_read: Option<Vec<Flavour>>,
+    pub copy_before_text_read: Option<Vec<Flavour>>,
     /// Another app copies this right after the app's next read that gives this type.
-    copy_after_type: Option<(&'static str, Vec<Flavour>)>,
+    pub copy_after_type: Option<(&'static str, Vec<Flavour>)>,
     /// The work of every read prepared for later reads what the clipboard holds when it runs.
-    defer_reads: bool,
+    pub defer_reads: bool,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
-    render_on_bitmap_read: bool,
+    pub render_on_bitmap_read: bool,
     /// Start the bitmap transfer only when the returned work runs.
-    defer_bitmap_read: bool,
+    pub defer_bitmap_read: bool,
     /// The other apps' formats and the text are read only when the returned work runs, as the
     /// clipboards of macOS and Linux read them.
-    defer_public_reads: bool,
+    pub defer_public_reads: bool,
     /// Once the app has read the text, asking for these formats finds the clipboard busy.
-    busy_after_text_read: Option<&'static [&'static str]>,
+    pub busy_after_text_read: Option<&'static [&'static str]>,
     /// The file-list transfer started by the deferred paste still occupies the text reader.
-    busy_text_probe: bool,
+    pub busy_text_probe: bool,
     /// Text observation made after a deferred bitmap transfer fails.
-    fail_bitmap_observation: bool,
+    pub fail_bitmap_observation: bool,
     /// The backend returns a bitmap without observing its accompanying text.
-    omit_bitmap_observation: bool,
+    pub omit_bitmap_observation: bool,
 }
 
 impl Board {
@@ -70,7 +88,7 @@ impl Board {
 
 /// A [`ClipboardBackend`] over a shared [`Board`]. It is `Send`, so the board is shared through a
 /// mutex: the test keeps the other end to look at what the app wrote and to copy "elsewhere".
-pub(super) struct Fake(Arc<Mutex<Board>>);
+pub struct Fake(Arc<Mutex<Board>>);
 
 impl Fake {
     fn board(&self) -> MutexGuard<'_, Board> {
@@ -89,7 +107,7 @@ impl Fake {
 
 /// `png` as the raw bitmap a backend reads a bitmap as ([`RGBA8`]): width and height as little-endian
 /// `u32`s, then straight RGBA8 pixels.
-fn raw_bitmap(png: &[u8]) -> Option<Vec<u8>> {
+pub fn raw_bitmap(png: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(png).ok()?.to_rgba8();
     let mut raw = [img.width().to_le_bytes(), img.height().to_le_bytes()].concat();
     raw.extend_from_slice(img.as_raw());
@@ -233,18 +251,18 @@ impl ClipboardBackend for Fake {
 
 /// A fake clipboard and the board the test looks at it through. A test that builds its own app
 /// installs the fake with `Services::clipboard`.
-pub(super) fn fake() -> (Fake, Arc<Mutex<Board>>) {
+pub fn fake() -> (Fake, Arc<Mutex<Board>>) {
     let board = Arc::new(Mutex::new(Board::default()));
     (Fake(board.clone()), board)
 }
 
 /// Services with a fake system clipboard, for a test elsewhere that reads what a Copy wrote
 /// through [`VectorcraftApp::written_clipboard_text`].
-pub(crate) fn fake_clipboard_services() -> Services {
+pub fn fake_clipboard_services() -> Services {
     Services { clipboard: Some(Box::new(fake().0)), ..Default::default() }
 }
 
-pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
+pub fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
     let (fake, board) = fake();
     copy_elsewhere(&board, vec![(TEXT, held.as_bytes().to_vec())]);
     refuse_writes(&board, true);
@@ -254,7 +272,7 @@ pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
 /// An app with a document and a fake system clipboard, the view centred on (250, 180). On Copy:
 /// PDF is off: a PDF is dated to the second it is made in, so the formats a test compares byte for
 /// byte would differ when the clock moves between two copies.
-pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
+pub fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let (fake, board) = fake();
     let changes = Arc::clone(&board);
     let services = Services {
@@ -272,39 +290,39 @@ pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
 }
 
 /// Another app copies `flavours`.
-pub(super) fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
+pub fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
     let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
     board.lock().unwrap().copy_elsewhere(flavours);
 }
 
 /// Another app opens the clipboard (`true`) or closes it.
-pub(super) fn lock(board: &Arc<Mutex<Board>>, locked: bool) {
+pub fn lock(board: &Arc<Mutex<Board>>, locked: bool) {
     board.lock().unwrap().locked = locked;
 }
 
 /// The app's writes fail (`true`) and change nothing, while reads still work.
-pub(super) fn refuse_writes(board: &Arc<Mutex<Board>>, refuse: bool) {
+pub fn refuse_writes(board: &Arc<Mutex<Board>>, refuse: bool) {
     board.lock().unwrap().refuse = refuse;
 }
 
 /// Another app holds the clipboard open (`true`), so a read of its text is busy, or closes it.
-pub(super) fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
+pub fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
     board.lock().unwrap().busy_text_probe = busy;
 }
 
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with
 /// `keep_others`, the formats other than text are written.
-pub(super) fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others: bool) {
+pub fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others: bool) {
     let mut b = board.lock().unwrap();
     b.partial = true;
     b.partial_keeps_others = keep_others;
 }
 
-pub(super) fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
+pub fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
     app.run(id, p).unwrap_or_else(|e| panic!("{id}: {e}"))
 }
 
-pub(super) fn copy_rect(app: &mut VectorcraftApp) {
+pub fn copy_rect(app: &mut VectorcraftApp) {
     let id = run(app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
     run(app, "paint.setFill", json!({"color": "#ff0000"}));
     run(app, "select.set", json!({"ids": [id]}));
@@ -312,34 +330,34 @@ pub(super) fn copy_rect(app: &mut VectorcraftApp) {
 }
 
 /// How many times the app wrote the clipboard.
-pub(super) fn writes(board: &Arc<Mutex<Board>>) -> usize {
+pub fn writes(board: &Arc<Mutex<Board>>) -> usize {
     board.lock().unwrap().writes
 }
 
 /// The formats the app wrote for other apps (not its own copy or the Craft apps' objects), by type.
-pub(super) fn published(board: &Arc<Mutex<Board>>) -> Vec<Flavour> {
+pub fn published(board: &Arc<Mutex<Board>>) -> Vec<Flavour> {
     let mut formats: Vec<Flavour> = board.lock().unwrap().flavours.iter().filter(|f| ![PRIVATE, OBJECTS].contains(&f.mime)).cloned().collect();
     formats.sort_by_key(|f| f.mime);
     formats
 }
 
-pub(super) fn written(board: &Arc<Mutex<Board>>) -> Vec<&'static str> {
+pub fn written(board: &Arc<Mutex<Board>>) -> Vec<&'static str> {
     board.lock().unwrap().flavours.iter().map(|f| f.mime).collect()
 }
 
 /// The objects the last paste selected.
-pub(super) fn pasted(app: &VectorcraftApp) -> Vec<Node> {
+pub fn pasted(app: &VectorcraftApp) -> Vec<Node> {
     let st = app.session.active().unwrap();
     st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().clone()).collect()
 }
 
 /// The objects on the first layer (its ruler guides left out).
-pub(super) fn count(app: &VectorcraftApp) -> usize {
+pub fn count(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().doc.layers[0].children().unwrap().iter().filter(|c| !c.is_ruler_guide()).count()
 }
 
 /// A 4 × 2 px blue PNG.
-pub(crate) fn blue_png() -> Vec<u8> {
+pub fn blue_png() -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 255, 255]));
     let mut png = vec![];
     {
@@ -383,7 +401,7 @@ pub(crate) fn blue_png() -> Vec<u8> {
 /// One headless frame of the app delivering `events` (its tick, then its pass: shortcuts too, from
 /// the second frame on), then the commands the frame fired, which the window runs before its next
 /// frame; in the test's one context (in a new one the app starts its fonts over).
-pub(super) fn frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::FullOutput {
+pub fn frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::FullOutput {
     thread_local! {
         static CTX: egui::Context = crate::testing::ui_context();
     }
@@ -392,7 +410,7 @@ pub(super) fn frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui:
 }
 
 /// [`app`] with the background worker of a host that writes from any thread, as the desktop app's.
-fn app_with_worker() -> (VectorcraftApp, Arc<Mutex<Board>>) {
+pub fn app_with_worker() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let (mut app, board) = app();
     app.services.write_shared = Some(Arc::new(|_: &str, _: &[u8]| Err("no files are written here".into())));
     (app, board)
@@ -400,7 +418,7 @@ fn app_with_worker() -> (VectorcraftApp, Arc<Mutex<Board>>) {
 
 /// [`app_with_worker`], its worker busy with a job labeled `label` (none: another Copy's formats)
 /// until the sender is dropped.
-pub(super) fn app_with_busy_worker(label: &str) -> (VectorcraftApp, Arc<Mutex<Board>>, Sender<()>) {
+pub fn app_with_busy_worker(label: &str) -> (VectorcraftApp, Arc<Mutex<Board>>, Sender<()>) {
     let (mut app, board) = app_with_worker();
     let hold = hold_worker(&mut app, label);
     (app, board, hold)
@@ -409,7 +427,7 @@ pub(super) fn app_with_busy_worker(label: &str) -> (VectorcraftApp, Arc<Mutex<Bo
 /// Start a job labeled `label` that holds the worker until the sender is dropped (also when the
 /// test panics). No time limit: a test slowed past one by a loaded machine would see the held
 /// work run early.
-fn hold_worker(app: &mut VectorcraftApp, label: &str) -> Sender<()> {
+pub fn hold_worker(app: &mut VectorcraftApp, label: &str) -> Sender<()> {
     let (hold, held) = channel::<()>();
     let work = move |_: background::Writer| {
         let _ = held.recv();
@@ -421,7 +439,7 @@ fn hold_worker(app: &mut VectorcraftApp, label: &str) -> Sender<()> {
 
 /// SVG markup of three closed paths, a group of two more and a compound path with a hole: five
 /// objects.
-fn closed_paths_svg() -> String {
+pub fn closed_paths_svg() -> String {
     let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">"#);
     for x in [10, 20, 30] {
         svg.push_str(&format!(r##"<path d="M{x} 10h4v4h-4z" fill="#336699"/>"##));
@@ -432,7 +450,7 @@ fn closed_paths_svg() -> String {
 }
 
 /// Paste the objects of [`closed_paths_svg`] from another app and select them all → their count.
-fn paste_closed_paths(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) -> usize {
+pub fn paste_closed_paths(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) -> usize {
     copy_elsewhere(board, vec![(SVG, closed_paths_svg().into_bytes())]);
     run(app, "edit.paste", json!({}));
     run(app, "select.all", json!({}));
@@ -442,7 +460,7 @@ fn paste_closed_paths(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) -> us
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
-pub(super) fn cut_short_png() -> Vec<u8> {
+pub fn cut_short_png() -> Vec<u8> {
     let mut png = Vec::new();
     {
         let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))).into();
@@ -484,7 +502,7 @@ pub(super) fn cut_short_png() -> Vec<u8> {
 
 /// Puts the Type tool's caret after the fifth character of `text`, in frames on `ctx`: its editor appears and takes the
 /// keys.
-fn edit_type(app: &mut VectorcraftApp, ctx: &egui::Context, text: u64) {
+pub fn edit_type(app: &mut VectorcraftApp, ctx: &egui::Context, text: u64) {
     app.select_tool("type");
     app.session.set_tool_option("textSelection", &json!({"id": text, "start": 5, "end": 5}));
     for _ in 0..2 {
@@ -493,7 +511,7 @@ fn edit_type(app: &mut VectorcraftApp, ctx: &egui::Context, text: u64) {
 }
 
 /// An app on a host that reads its clipboard only inside a paste event (the web).
-fn web_app() -> VectorcraftApp {
+pub fn web_app() -> VectorcraftApp {
     let clipboard = EventClipboard::new(|| 0, |_| Ok(0));
     VectorcraftApp::new(Session::new(), Services { clipboard: Some(Box::new(clipboard)), ..Default::default() })
 }

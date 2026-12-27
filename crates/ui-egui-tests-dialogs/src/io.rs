@@ -4,8 +4,6 @@ use vectorcraft_ui_egui::{VectorcraftApp, background};
 
 pub(crate) use vectorcraft_ui_egui::io::*;
 
-pub(crate) mod export;
-
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;

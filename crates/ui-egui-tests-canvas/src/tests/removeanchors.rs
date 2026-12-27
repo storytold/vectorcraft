@@ -3,7 +3,7 @@
 //! the Properties panel's other anchor buttons: convert to corner or smooth, connect, cut.
 
 use craft_geom::Point;
-use egui::{Event, PointerButton, Pos2, Rect, Shape, vec2};
+use egui::{Event, PointerButton, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
@@ -11,9 +11,8 @@ use vectorcraft_engine::Session;
 use craft::menu::Node;
 
 use crate::menus;
-use crate::{VectorcraftApp, canvas, chrome};
-
-include!("../../../ui-egui/src/tests/support/tests/removeanchors.rs");
+pub(crate) use crate::testing::control_bar::*;
+use crate::{VectorcraftApp, canvas};
 
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

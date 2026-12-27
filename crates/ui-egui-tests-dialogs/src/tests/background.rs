@@ -1,8 +1,7 @@
 //! Background Save and Background Export: the file is written from a snapshot off the UI thread,
 //! and the document counts as saved as of that snapshot.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use craft::automation::ControlRequest;
@@ -12,9 +11,8 @@ use vectorcraft_doc::{Appearance, Document, Node};
 use vectorcraft_engine::Session;
 
 use super::nativeoptions::{answer, host, pass, replace_files};
+pub(crate) use crate::testing::background::*;
 use crate::{Services, VectorcraftApp, background, io};
-
-include!("../../../ui-egui/src/tests/support/tests/background.rs");
 
 /// A document of `n` paths.
 fn paths(n: usize) -> Document {
@@ -338,14 +336,6 @@ fn a_line_set_after_cancel_save_stays() {
     let st = app.session.documents().iter().find(|d| d.uid == first).unwrap();
     assert_eq!(st.path.as_deref(), Some("/docs/first.vectorcraft"), "the first save still finished");
     assert_eq!(app.ui.status, "Another command's line");
-}
-
-/// The status bar's texts in one headless frame.
-pub(super) fn status_bar_texts(app: &mut VectorcraftApp) -> Vec<String> {
-    let ctx = crate::testing::ui_context();
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::chrome::status_bar(app, ui));
-    out.textures_delta.clear();
-    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
 }
 
 #[test]

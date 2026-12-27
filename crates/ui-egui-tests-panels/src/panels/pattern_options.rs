@@ -5,7 +5,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_ui_egui::VectorcraftApp;
 
-pub(crate) use vectorcraft_ui_egui::{panels::pattern_options::*, testing::steps::panels::pattern_options::repeat_fields};
+pub(crate) use vectorcraft_ui_egui::panels::pattern_options::*;
 
 mod tests {
     use super::*;

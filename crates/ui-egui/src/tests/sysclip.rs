@@ -1,23 +1,18 @@
 //! The system clipboard's formats through a headless fake service (M4.57): what Copy publishes,
 //! what Paste takes from other apps (bitmaps, PDF, text), the Paste menu and keyboard paste.
 
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
-use craft::platform::clipboard::{
-    ClipboardBackend, ClipboardError, ClipboardImage, CopyPart, EventClipboard, Flavor, FlavorWithText, RGBA8, TryLaterRead, TryLaterReadWithText,
-};
+use craft::platform::clipboard::{ClipboardError, CopyPart, RGBA8};
 use craft_geom::Point;
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
-use vectorcraft_engine::cmd::clipboard::{AICB, BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{AICB, EMF, Flavour, OBJECTS, PDF, PNG, PRIVATE, SVG, TEXT};
 
-use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
-use crate::{Services, VectorcraftApp, background};
-
-include!("../tests/support/tests/sysclip.rs");
+use crate::sysclip::{SystemPaste, UNREADABLE};
+pub(crate) use crate::testing::clipboard::*;
+use crate::{VectorcraftApp, background};
 
 /// How many times the app asked the fake clipboard's `has`.
 pub(super) fn has_calls(board: &Arc<Mutex<Board>>) -> usize {

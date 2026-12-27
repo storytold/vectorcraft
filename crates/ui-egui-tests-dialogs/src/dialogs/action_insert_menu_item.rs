@@ -1,7 +1,5 @@
 use crate::menus;
 
-pub(crate) use vectorcraft_ui_egui::dialogs::action_insert_menu_item::*;
-
 mod tests {
     use super::*;
 
