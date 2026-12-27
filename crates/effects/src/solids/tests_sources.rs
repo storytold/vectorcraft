@@ -2726,7 +2726,7 @@ fn the_files_placed_in_a_placed_file_build_solids() {
         inner.xf = Affine::scale(0.5);
         let mut file = Document::new(40.0, 30.0);
         // Read under the name it has in the document that shows the outer file.
-        let held = inner.within(&placement(key));
+        let held = inner.within(&placement(key), None);
         let small = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]);
         place(&mut Document::new(0.0, 0.0), &held, 0, (Document::new(40.0, 30.0), small));
         file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", held.key.as_bytes().to_vec()));
@@ -2766,9 +2766,9 @@ fn a_placed_document_past_the_work_limit_is_refused_before_its_art_is_copied() {
     assert!(full.count_with_masks() > source::MAX_WORK);
     let outer = placement("solid-past-limit-outer");
     let inner = placement("solid-past-limit-inner");
-    place(&mut Document::new(0.0, 0.0), &inner.within(&outer), 0, (Document::new(40.0, 30.0), full.clone()));
+    place(&mut Document::new(0.0, 0.0), &inner.within(&outer, None), 0, (Document::new(40.0, 30.0), full.clone()));
     let mut file = Document::new(40.0, 30.0);
-    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer, None).key.into_bytes()));
     let holds = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner))))]);
     let nested = place(&mut d, &outer, 21, (file, holds));
     let alone = place(&mut d, &placement("solid-past-limit"), 20, (Document::new(40.0, 30.0), full));
@@ -2794,9 +2794,9 @@ fn a_placed_document_with_an_image_or_no_file_is_refused_by_name() {
     let mut d = document();
     let pictured = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(image(0))]);
     let (outer, inner) = (placement("solid-image-outer"), placement("solid-image-inner"));
-    place(&mut document(), &inner.within(&outer), 0, (Document::new(40.0, 30.0), pictured.clone()));
+    place(&mut document(), &inner.within(&outer, None), 0, (Document::new(40.0, 30.0), pictured.clone()));
     let mut file = Document::new(40.0, 30.0);
-    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer, None).key.into_bytes()));
     let holds = plain_group(0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner)))]);
     let nested = place(&mut d, &outer, 42, (file, holds));
     let pictured = place(&mut d, &placement("solid-image"), 42, (Document::new(40.0, 30.0), pictured));

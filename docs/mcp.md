@@ -13678,7 +13678,8 @@ named Symbol Set with one symbol instance per copy of each shape, where Expand p
 VectorCraft's own. Each shape becomes a new symbol of the document with the shape's name, or New Symbol for an unnamed
 shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol as it is, with any Repeat in it live, and one without bounds, such as an empty group, is left out. A
 Repeat in a shape, a Repeater included, becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps,
-and an envelope with one in its content becomes the art it draws; these are no longer live. The steps and that art are made from the
+and an envelope with one in its content becomes the art it draws; these are no longer live. The resources of placed documents in such
+an envelope join the document as they do for `object.envelope.expand`. The steps and that art are made from the
 shape's own colors, before a sampled color goes on the instance, and at the shape's own size: a larger or smaller copy of
 a blend with Specified Distance has the same number of steps, and one of a Repeater with `scaledPath` off has the same
 number of copies. As after Expand, a Transform effect with
@@ -20813,6 +20814,11 @@ symbols that show it, for instances turned or sized differently. It is refused w
 file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
+The designs that the copy's graphs name for their columns, bars and markers join the document too, with what their art
+uses. A design that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. So
+does one whose name a graph of the document gives for a design that the document does not hold. A graph that names a
+design its file does not hold keeps its marks as they are drawn, and drops the name when the document has a design under
+it.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
@@ -22346,9 +22352,13 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   multiple files. A write that the operating system refuses later can still leave some of the files written.
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
-  brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed
-  documents in a brush's art as groups of the art they show. In a graph design that this art takes past 2,000 objects,
-  each placed document is saved as an instance of a new symbol that holds its art with the fills, strokes and effects
+  brush's art shows embedded keeps its pixels either way.
+- A `version` below 4 saves every placed document, those in the art of the stored brushes included, as a group of the
+  art it shows. The designs that the art's graphs name for their columns, bars and markers are saved with it. A design
+  that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops
+  the name of a design that its file does not hold, or that would pass the 1,000 designs a document keeps, when the
+  document has a design under that name. In a graph design that this art takes past 2,000 objects, the most a design can
+  have, each placed document is saved as an instance of a new symbol that holds its art with the fills, strokes and effects
   of the placed document, so the design has as many objects as before the save. The fills and strokes of a group around
   the placed document then no longer paint its art. A placed document that is a clipping path is saved as the rectangle
   it clips to. A blend of placed documents in a clipping path is saved with its steps as objects of their own. It keeps
@@ -22356,7 +22366,18 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   share. Each blend counts there with its own objects and the most that its steps can hold. In a graph design it also
   keeps them when its steps could take the design past 2,000 objects or when one of its objects also shows a placed
   document's art, in an opacity mask or clipped by another object. The region it clips to then changes when its objects
-  are turned to different angles.
+  are turned to different angles. When a design would hold more than 2,000 objects all the same, opening the saved file
+  drops it. The symbols, patterns and images that the art uses are saved under names that start with `placed:`. Later
+  saves of the opened file keep them, in every version. A color of the art that links to a swatch the document defines
+  differently is saved without the link. The objects of the
+  art keep the ids of their file, except those without an id (0) and those whose id another object has: these get new
+  ids, and the document's own objects, its ruler guides included, keep theirs. An object with a new id can show another
+  result of a Transform effect with Random on, which its id seeds. A connector or dimension in the art that is linked to
+  an object of its file outside the art is unlinked. Opening a file in which objects have the same id, or no id, does the
+  same: one object keeps the id, the document's own before one in placed art, and the others and those without an id get
+  new ones. A connector or dimension of the document in the layers stays linked to the first of the document's own
+  objects there that had the id, also when placed art with that id comes before it. One in placed art stays linked to the
+  object of that art. Placed art saved by an earlier version is unlinked from objects outside it.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one
@@ -28348,6 +28369,26 @@ also inside another envelope, and for the clipping path of a clip group in an en
 In a clipping path, `object.envelope.expand` clips the art of placed documents in the envelope to their distorted frames,
 by which the path keeps clipping. A clip group in the envelope keeps its own clipping path, and the art of the placed
 documents that it clips gets no clip group of its own.
+A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
+gives its preview, and `object.expand` fails and changes nothing. A file placed inside the placed one becomes its art
+too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
+can fail instead, changing nothing, when it also expands symbol instances. When neither the file nor the preview of a
+document placed directly in the envelope can be read, both commands fail and change nothing. `object.expand` also fails
+for one placed in that document, and `object.envelope.expand` leaves the art of that one out.
+The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the document.
+Where the document has a different image, symbol, pattern, brush, graph design or composite font of the same name, the
+new one gets a free name (`Star 2`). A swatch that the document defines differently is not copied, and a color linked to it keeps its color
+without the link. The spot swatch of an embedded image's plate is the exception: the plate and the colors linked to that
+swatch use a swatch with a numbered name, which is added when the document has no matching one. Both commands fail and
+change nothing when these resources can't join the document, when placed documents in the envelope contain each other or
+are placed in one another more than 8 files deep, or when more than 256 nested placed documents need to be read.
+`object.expand` replaces the placed documents directly in the envelope first, and when it also expands symbol instances,
+then those that are in the envelope after that. It counts the 8 files from the ones placed directly in the art that
+replaces them, and those files do not count toward the 256. Transform effects that stay live on the art have the move of
+the placed art in their `moveH` and `moveV`. A move over 10,000,000 pt on either axis is shortened to that limit in the
+same direction, and with `random` on the effect takes new random shares of these values. In art placed
+at an angle other than a quarter turn, or skewed, an effect that turns, scales or reflects also keeps its `referenceMap`,
+which holds its reference point on the same point of the art.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 Type and symbol instances in perspective are drawn on their plane first, and the envelope distorts the result. Those with

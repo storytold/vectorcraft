@@ -176,9 +176,11 @@ fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Ren
 }
 
 /// The pixels of a `w`×`h` render through `view` that drawing `area` again covers, as x0, y0, x1,
-/// y1: its box in the view, grown by a pixel for the anti-aliased edges. None when it covers none.
+/// y1: its box in the view, grown by two pixels: for the anti-aliased edges, and for the pieces of a
+/// mesh-warped image, which are drawn up to 2^(1/4) pixels wider along both axes of the page
+/// (`Renderer::widened_piece`). None when it covers none.
 pub fn view_pixels(area: Rect, view: Affine, w: u32, h: u32) -> Option<[u32; 4]> {
-    let r = view.transform_rect_bbox(area).inflate(1.0, 1.0);
+    let r = view.transform_rect_bbox(area).inflate(2.0, 2.0);
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|c| c.is_finite()) {
         return None;
     }
@@ -1176,11 +1178,12 @@ enum Side {
 }
 
 /// The members of a group or layer whose members draw each on their own: no clipping mask, no
-/// effects of its own and no Pathfinder effect.
+/// effects of its own, no Pathfinder effect and no pieces of a mesh-warped image, which draw past
+/// their own bounds ([`crate::Renderer::draw_warp_pieces`]).
 pub(crate) fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
-            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && !children.iter().any(|c| c.extras().warp_piece) =>
         {
             Some(children)
         }

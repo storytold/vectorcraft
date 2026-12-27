@@ -68,6 +68,7 @@ mod type_reach;
 mod util;
 pub mod vector_bevel;
 mod warp;
+mod warp_pieces;
 
 #[cfg(test)]
 mod tests;
@@ -124,7 +125,7 @@ pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks
 pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
-pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
+pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, below_only_from, blend_mode, color_param, effect_mode,
@@ -189,6 +190,9 @@ pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use vectorcraft_three_d::{geometry_work, whole_geometry_work, within_geometry_work};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, takes_map_version, warp_point, warp_version};
+pub use warp_pieces::{
+    Sides, collapsed_warp_piece, spread_warp_piece, warp_piece_images, warp_pieces_edge_over, warp_pieces_outline, widened_warp_piece,
+};
 
 mod catalog;
 mod geometry;

@@ -2625,6 +2625,7 @@ impl Writer<'_> {
                 self.drawn_art(plain, Xy::PLAIN, None, false);
                 self.flat_gradients = flat;
             }
+            (NodeKind::Group { children, clip: false }, _) if super::opaque_warp_pieces(self.doc, n) => self.warp_pieces(children),
             (NodeKind::Group { children, clip: false }, _) => {
                 for c in children {
                     self.node(c);

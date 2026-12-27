@@ -93,8 +93,8 @@ pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRI
 pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 
 /// How deep symbols, live objects and pattern tiles may nest in one another (deeper art is left
-/// out). Groups and layers need no limit of their own: a document is never deeper than
-/// [`vectorcraft_doc::MAX_DEPTH`].
+/// out). The document's groups and layers need no limit of their own: a document is never deeper than
+/// [`vectorcraft_doc::MAX_DEPTH`]. [`Writer::warp_pieces`] checks it for the groups it adds.
 pub(super) const MAX_NEST: u32 = 8;
 
 pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
@@ -363,6 +363,9 @@ pub(super) struct Writer<'a> {
     knocks_out: bool,
     /// Pattern tiles being written inside one another, a pattern's definition counted as its tiles.
     pattern_depth: u32,
+    /// How many objects the one being written is inside, itself included: at least as deep as it is
+    /// read back ([`vectorcraft_doc::MAX_DEPTH`]).
+    depth: usize,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,
     /// The number the next object named after each XML id tries first.
@@ -586,6 +589,9 @@ pub(super) struct Writer<'a> {
     /// The objects in a group that their Crop Marks, a Transform or the effects of their frame make,
     /// each with the id the group took from it ([`variables::marked_objects`]).
     pub(super) marked: HashMap<NodeId, NodeId>,
+    /// The changed copies of the widened pieces being written ([`Self::warp_pieces`]: each piece and
+    /// its clipping path), each with the object it is written in place of.
+    widened: HashMap<*const Node, *const Node>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
@@ -863,6 +869,7 @@ impl<'a> Writer<'a> {
             sublayers_grouped: None,
             bound: vec![],
             marked: HashMap::new(),
+            widened: HashMap::new(),
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
             asset_order: vec![],
@@ -882,6 +889,7 @@ impl<'a> Writer<'a> {
             nest: 0,
             knocks_out: false,
             pattern_depth: 0,
+            depth: 0,
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
@@ -1462,6 +1470,7 @@ impl<'a> Writer<'a> {
     /// document's object that `n` is written for: its variables are bound to the layer.
     fn write_layer(&mut self, n: &Node, whole: &Node, after: &[Arc<Node>]) {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
+        self.depth += 1;
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
         let flag = |b: bool| u8::from(b);
@@ -1514,7 +1523,9 @@ impl<'a> Writer<'a> {
         } else if *clip && !children.is_empty() {
             // The added art lies outside the clipping path, or the clipping object isn't a path:
             // the clipped art is a clipping group, or a group of the art cut to the object.
+            self.depth += 1;
             self.clip_group(children, Xy::PLAIN);
+            self.depth -= 1;
         } else {
             for c in children {
                 self.node(c);
@@ -1524,6 +1535,7 @@ impl<'a> Writer<'a> {
             self.node(c);
         }
         self.knocks_out = around;
+        self.depth -= 1;
         let xy = Xy::of(n);
         if xy != Xy::PLAIN {
             // Always written: the layer takes the `Xy` its own state block has.
@@ -1579,6 +1591,7 @@ impl<'a> Writer<'a> {
         self.state(held.locked, !held.visible);
         let start = self.body.len();
         let xy = Xy::of(held);
+        self.depth += 1;
         if clip && !children.is_empty() {
             self.clip_group(children, xy);
         } else if self.open_group("u") {
@@ -1587,6 +1600,7 @@ impl<'a> Writer<'a> {
             }
             self.end_group("U", xy);
         }
+        self.depth -= 1;
         if self.body.len() == start {
             return;
         }
@@ -1687,11 +1701,14 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The members `children` of group `n`: of an Objects on Path group with their part in it
-    /// ([`on_path`]), or of a graph written with the records `graph`, each series' group with its tag.
+    /// The members `children` of group `n`: of an opaque mesh-warped image with its pieces joined
+    /// ([`Self::warp_pieces`]), of an Objects on Path group with their part in it ([`on_path`]), or of
+    /// a graph written with the records `graph`, each series' group with its tag.
     fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
         self.in_graph |= graph.is_some();
-        if !self.on_path_members(n, children) {
+        if opaque_warp_pieces(self.doc, n) {
+            self.warp_pieces(children);
+        } else if !self.on_path_members(n, children) {
             for c in children {
                 self.series_tag = graph.and_then(|g| g.tags.get(&c.id).cloned());
                 self.node(c);
@@ -1700,14 +1717,88 @@ impl<'a> Writer<'a> {
         self.in_graph &= graph.is_none();
     }
 
-    /// One object ([`Self::object`]). An object that baking made of a symbol instance is a copy of the
-    /// symbol's art ([`Self::copied`]) with the instance's own name and opacity mask, which are no
-    /// part of the copy. When the art is left out, they stay on an empty group, as an instance's that
-    /// is written as its art do.
+    /// The members `children` of a group, the pieces of an opaque mesh-warped image
+    /// ([`opaque_warp_pieces`]), each reaching [`PIECE_REACH`] past its triangle. The pieces that
+    /// follow each other are in a clipping group cut by the image's outline, so its outer edge is
+    /// drawn once however many pieces meet there. A piece that can't be drawn so
+    /// ([`vectorcraft_render::joined_warp_pieces`]) is a member of its own, inside its image's own
+    /// frame, as are all of them in art cut to a clipping object. So is a piece in which the
+    /// clipping group would put anything past [`vectorcraft_doc::MAX_DEPTH`]: its clipping path, or
+    /// hidden art in a piece that shows nothing.
+    fn warp_pieces(&mut self, children: &[Arc<Node>]) {
+        if self.clip.is_some() || self.depth + 3 > vectorcraft_doc::MAX_DEPTH {
+            return children.iter().for_each(|c| self.wide_piece(c));
+        }
+        let joined = vectorcraft_render::joined_warp_pieces(children, PIECE_REACH);
+        // One contour around what the pieces show, not one for each piece.
+        let outlines: Vec<Option<PathData>> = joined
+            .outlines
+            .iter()
+            .map(|o| craft_pathops::try_normalize(&PathData::from_bezpath(o), FillRule::NonZero).ok().filter(|o| !o.is_empty()))
+            .collect();
+        // The image of the pieces in `run`, and each of them with the piece it is written in place of.
+        let mut run: (usize, Vec<(&Arc<Node>, Node)>) = (0, vec![]);
+        for (c, piece) in children.iter().zip(joined.pieces) {
+            let piece = piece.filter(|(image, _)| {
+                outlines.get(*image).is_some_and(Option::is_some) && !vectorcraft_doc::depth::nested_deeper(std::slice::from_ref(c), self.depth + 2)
+            });
+            if piece.as_ref().is_none_or(|(image, _)| *image != run.0) {
+                self.joined_pieces(outlines.get(run.0).and_then(Option::as_ref), std::mem::take(&mut run.1));
+            }
+            match piece {
+                Some((image, wide)) => {
+                    run.0 = image;
+                    run.1.push((c, wide));
+                }
+                None => self.wide_piece(c),
+            }
+        }
+        self.joined_pieces(outlines.get(run.0).and_then(Option::as_ref), run.1);
+    }
+
+    /// Pieces of a mesh-warped image that follow each other, as a clipping group cut by `outline`:
+    /// each with the piece it is written in place of.
+    fn joined_pieces(&mut self, outline: Option<&PathData>, pieces: Vec<(&Arc<Node>, Node)>) {
+        let (Some(outline), Some((first, _))) = (outline, pieces.first()) else { return };
+        let mut clip = Node::path(first.id, outline.clone(), Default::default());
+        clip.set_clipping_path(true);
+        let mut children = vec![Arc::new(clip)];
+        let mut copies = HashMap::new();
+        for (c, wide) in pieces {
+            let wide = Arc::new(wide);
+            copies.extend(piece_copies(&wide, c));
+            children.push(wide);
+        }
+        let outer = std::mem::replace(&mut self.widened, copies);
+        self.state(false, false);
+        // The pieces are a level deeper than the clipping group.
+        self.depth += 1;
+        self.clip_group(&children, Xy::PLAIN);
+        self.depth -= 1;
+        self.widened = outer;
+    }
+
+    /// Piece `c` of an opaque mesh-warped image reaching [`PIECE_REACH`] past its triangle, inside
+    /// its image's own frame, with the variables `c` and its clipping path are bound to.
+    fn wide_piece(&mut self, c: &Node) {
+        let Some(wide) = vectorcraft_effects::widened_warp_piece(c, PIECE_REACH) else { return self.node(c) };
+        let outer = std::mem::replace(&mut self.widened, piece_copies(&wide, c).collect());
+        self.node(&wide);
+        self.widened = outer;
+    }
+
+    /// One object or sublayer ([`Self::object`]), a level deeper than what holds it. An object that
+    /// baking made of a symbol instance is a copy of the symbol's art ([`Self::copied`]) with the
+    /// instance's own name and opacity mask, which are no part of the copy. When the art is left out,
+    /// they stay on an empty group, as an instance's that is written as its art do.
     fn node(&mut self, n: &Node) {
+        // A sublayer counts itself ([`Self::write_layer`], [`Self::layer_group`]).
+        let level = usize::from(!n.is_layer());
         let knocks_out = self.knocks_out;
         self.knocks_out = n.knockout.resolve(knocks_out);
+        self.depth += level;
         self.node_in(n, knocks_out);
+        self.depth -= level;
         self.knocks_out = knocks_out;
     }
 
@@ -2485,9 +2576,12 @@ impl<'a> Writer<'a> {
         let level = self.mask_level.replace((self.hidden, self.nest));
         // The art takes no part in a knockout group around the object, as on the canvas.
         let (rebound, knocks_out) = (self.on_path.rebound, std::mem::take(&mut self.knocks_out));
+        // The reader groups several objects again.
+        self.depth += 1;
         for c in members {
             self.node(c);
         }
+        self.depth -= 1;
         (self.on_path.rebound, self.knocks_out) = (rebound, knocks_out);
         self.mask_level = level;
         self.hidden -= 1;
@@ -3906,6 +4000,28 @@ fn masked_warp_pieces(n: &Node) -> bool {
     n.knockout == Knockout::On
         && matches!(&n.kind, NodeKind::Group { children, clip: false }
             if !children.is_empty() && children.iter().all(|c| c.extras().warp_piece && c.extras().mask.is_some()))
+}
+
+/// Piece `wide` and its parts, each with the piece `c` or the part of it that it is a copy of.
+fn piece_copies(wide: &Node, c: &Node) -> impl Iterator<Item = (*const Node, *const Node)> {
+    let parts = |n: &Node| n.children().into_iter().flatten().map(Arc::as_ptr).collect::<Vec<_>>();
+    std::iter::once((std::ptr::from_ref(wide), std::ptr::from_ref(c))).chain(parts(wide).into_iter().zip(parts(c)))
+}
+
+/// How far (in points) each piece of an opaque mesh-warped image is written past its triangle: no
+/// seams show between them in the file drawn at a pixel a point or larger.
+const PIECE_REACH: f64 = vectorcraft_doc::image_quad::Density::PAGE.overlap;
+
+/// Is `n` a knockout group of the pieces of a mesh-warped image that is opaque in `doc`? What is
+/// read from the data draws each piece over the ones below it, so a wider overlap of partly
+/// transparent pieces would show.
+fn opaque_warp_pieces(doc: &Document, n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    if n.knockout != Knockout::On || children.is_empty() || !children.iter().all(|c| c.extras().warp_piece) {
+        return false;
+    }
+    let pieces: Vec<&Node> = children.iter().map(|c| &**c).collect();
+    !vectorcraft_effects::warp_pieces_translucent(doc, &pieces)
 }
 
 /// `text`'s lines on `%_` lines, as a part of the data that readers of the printed form skip (an

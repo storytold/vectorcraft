@@ -551,7 +551,7 @@ pub fn graph_paints(n: &Node) -> impl Iterator<Item = &Paint> {
 }
 
 /// Mutable [`graph_paints`] of graph `g`, in the same order.
-fn graph_paints_mut(g: &mut crate::graph::GraphSpec) -> impl Iterator<Item = &mut Paint> {
+pub fn graph_paints_mut(g: &mut crate::graph::GraphSpec) -> impl Iterator<Item = &mut Paint> {
     let series = g.series_paints.iter_mut().flat_map(|s| [s.fill.as_mut(), s.stroke.as_mut(), s.band_fill.as_mut()]).flatten();
     let l = &mut g.label_styles;
     let labels = [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten();
@@ -729,7 +729,7 @@ pub fn map_shared_paints(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     map_tree(n, f)
 }
 
-fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+pub(crate) fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
             *n = Arc::new(new);
