@@ -15,9 +15,15 @@
 //! - The replacement stays whole with one glyph where neither applies, as with fewer clusters than
 //!   lines: the first that shows something. A baseline whose glyphs go back along it, or that holds
 //!   right-to-left text, takes its part whole.
+//! - A part that an invisible glyph would take goes to the first visible one after it that no other part
+//!   goes to, and an invisible glyph at the origin of a visible one has none. Where the visible glyphs are
+//!   in a font kept with the document and don't draw the whole replacement, the invisible ones keep it.
 //! - A stroke over filled glyphs is of their style: those under different strokes, or of which only
 //!   some are stroked, are in different ones. A part that stays whole over several styles has the fill
-//!   and the stroke of the glyph that takes it, and none of the others' strokes.
+//!   and the stroke of the glyph that takes it. The others' strokes that are unlike that one are over
+//!   the type as outlines.
+//! - Glyphs on the same baseline in different clips, transparency groups, blend modes or soft masks
+//!   are on different lines.
 //! - Whitespace the replacement starts with goes to the spaces drawn before the first glyph that shows
 //!   something, if there are any ([`give_leading_spaces`]).
 //! - A space its font draws with an outline takes the space it draws, in a style of its own too. It

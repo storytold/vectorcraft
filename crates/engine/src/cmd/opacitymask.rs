@@ -300,7 +300,13 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
         let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
             let mask_art = match mask_id {
-                Some(m) => (*d.remove(m)?).clone(),
+                Some(m) => {
+                    // Type wraps around the masked object and not around the mask. The mask art holds its
+                    // text wrap options, those of a live object it leaves among them, for Release.
+                    let mask_art = super::textwrap::taken_to(d, m, None).ok_or(EngineError::NoNode(m))?.into_owned();
+                    d.remove(m)?;
+                    mask_art
+                }
                 None => mask_group(vec![]),
             };
             // Several objects are grouped so they share one mask.
@@ -308,7 +314,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
                 *one
             } else if separate(d, art) {
                 let gid = d.alloc_id();
-                d.wrap(art, |children| Node::group(gid, children))?
+                super::textwrap::wrap_objects(d, art, |children| Node::group(gid, children))?
             } else {
                 let last = art[art.len() - 1];
                 let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;

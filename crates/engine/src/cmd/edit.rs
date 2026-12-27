@@ -1,6 +1,7 @@
 //! File (document-level) and Edit commands, plus document queries.
 
 use crate::swatch_state::Delivery;
+pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -1151,6 +1152,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let mut doc = Document::clone(chosen.as_ref().unwrap_or(&st.doc));
     let (imported_from, import_losses, opened_by) = (st.imported_from.clone(), st.import_losses.clone(), st.opened_by.clone());
+    let (also_imported_from, other_losses) = (st.also_imported_from.clone(), st.other_losses.clone());
     let base = super::links::LinkBase::of(st);
     if base.doc.is_some() {
         // Files are looked for within the asking caller's roots, else within those of the caller that opened the source.
@@ -1174,7 +1176,9 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     let i = s.add_document(doc, None);
     let st = s.doc_mut()?;
     st.imported_from = imported_from;
+    st.also_imported_from = also_imported_from;
     st.import_losses = import_losses;
+    st.other_losses = other_losses;
     st.links_from = links_from;
     st.opened_by = st.opened_by.take().or(opened_by);
     st.mark_unsaved();
@@ -1891,22 +1895,22 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     };
     let mut r = paste_clip(s, p, mode, converted.as_ref().unwrap_or(pasted), &choices);
     // What reading another app's art left out, and what its bitmap leaves out here.
-    let mut notes: Vec<String> = clip.read_warnings.iter().cloned().chain(notes).collect();
+    let notes: Vec<String> = clip.read_warnings.iter().cloned().chain(notes).collect();
     s.clipboard = clip;
     if let Ok(v) = &mut r {
         report_paste_profiles(v, report);
-        // The read and the paste both bind the fonts a file carries, and warn alike.
-        if let Some(own) = v["warnings"].as_array() {
-            notes.retain(|note| !own.iter().any(|w| w == note));
-        }
-        if !notes.is_empty() {
-            match v["warnings"].as_array_mut() {
-                Some(warnings) => warnings.extend(notes.into_iter().map(Value::from)),
-                None => v["warnings"] = json!(notes),
-            }
-        }
+        append_read_warnings(v, notes);
     }
     r
+}
+
+/// Adds `notes`, the warnings of reading the art, to the `warnings` of a paste's `reply`, but for those
+/// it has already: the read and the paste both bind the fonts a file carries, and warn alike.
+fn append_read_warnings(reply: &mut Value, notes: Vec<String>) {
+    if let Some(warnings) = reply["warnings"].as_array_mut() {
+        let new: Vec<Value> = notes.into_iter().map(Value::from).filter(|note| !warnings.contains(note)).collect();
+        warnings.extend(new);
+    }
 }
 
 /// Adds what [`super::colormgmt::paste_profiles`] reported to a paste's `reply`.
@@ -1927,7 +1931,9 @@ pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
-    paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)
+    let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
+    append_read_warnings(&mut reply, clip.read_warnings.clone());
+    Ok(reply)
 }
 
 /// The artboards Paste in Place, in Front or in Back puts a copy on, in artboard order: `artboard`
@@ -2157,7 +2163,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     // A cross-document drag carries the graphic's appearance with it,
                     // including the pattern phase, independently of transform-tool settings.
                     // So does art read from another app's data.
-                    c.transform(xf, sc);
+                    move_pasted(&mut c, xf, sc, clip.foreign);
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
@@ -2231,18 +2237,21 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }
-            d.text_threads
-                .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
+            d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
+        limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         for id in &new_ids {
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
-        // in the pasted objects and in the art of the symbols the paste added.
+        // as those in the art of the symbols the paste added do already. The pasted instances'
+        // changes to parts that were drawn again there are dropped.
         if !imported.kept_designs.is_empty() {
             super::graph::redraw_with_designs(d, &new_ids, &imported.kept_designs)?;
-            super::graph::redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
+        }
+        for (name, old) in &imported.redrawn_symbols {
+            super::symboledit::follow_art_change(d, name, old);
         }
         // The graphs already in the document that draw with a design the paste added are drawn
         // again with it; the pasted ones already draw with it.
@@ -2287,16 +2296,76 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     }))
 }
 
-/// Pair source and pasted area text frames before placement changes their parent.
-pub(super) fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
-    if matches!(source.kind, NodeKind::Text(_)) && matches!(pasted.kind, NodeKind::Text(_)) {
-        frames.insert(source.id, pasted.id);
+/// Moves pasted object `node` by `xf`. The unlinked opacity masks of art read from another app's data
+/// (`foreign`) move with it, as those of placed art do.
+fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, foreign: bool) {
+    if foreign {
+        vectorcraft_doc::pattern::place_art(node, xf, scaling);
+    } else {
+        node.transform(xf, scaling);
     }
-    if let (Some(source), Some(pasted)) = (source.children(), pasted.children()) {
-        for (source, pasted) in source.iter().zip(pasted) {
-            pasted_frame_ids(source, pasted, frames);
+}
+
+/// Brings the objects `ids`, pasted from `clip` into `parents`, within the caps for nesting when they
+/// were read from another app's data. That art fits in a layer, 2 deep, as it was read. What nests
+/// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
+/// becomes what is left of the objects. A path whose pattern paint is left out stays, as Place keeps
+/// it. An error when no object is left, or only hidden ones of art that showed. A clipping path counts
+/// as an object when it paints, or when a group or layer around it paints its members.
+fn limit_pasted(
+    d: &mut Document,
+    clip: &Clipboard,
+    parents: impl Iterator<Item = NodeId>,
+    ids: &mut Vec<NodeId>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    if !clip.foreign {
+        return Ok(());
+    }
+    for parent in parents {
+        let up = d.ancestry(parent).unwrap_or_default();
+        let depth = up.len() + 1;
+        if !(3..=vectorcraft_doc::MAX_DEPTH).contains(&depth) {
+            continue;
         }
+        let painted = up.iter().filter_map(|id| d.node(*id)).any(|n| n.appearance.paints_members());
+        let all: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        // Nothing an object holds fits at the cap: the edit refuses a group there. A compound path
+        // becomes one path.
+        let group =
+            |c: &Arc<Node>| all.contains(&c.id) && !matches!(c.kind, NodeKind::Compound { .. }) && c.children().is_some_and(|held| !held.is_empty());
+        if depth == vectorcraft_doc::MAX_DEPTH && d.node(parent).and_then(Node::children).is_some_and(|held| held.iter().any(group)) {
+            continue;
+        }
+        let held = std::mem::take(d.children_mut(Some(parent))?);
+        let shown = held.iter().any(|c| all.contains(&c.id) && c.visible);
+        let (mut children, mut left, mut changed) = (Vec::with_capacity(held.len()), vec![], false);
+        // Only the pasted objects are limited: the edit refuses a paste that would draw others too deep.
+        for run in held.chunk_by(|a, b| all.contains(&a.id) == all.contains(&b.id)) {
+            let mut run = run.to_vec();
+            if run.first().is_some_and(|c| all.contains(&c.id)) {
+                changed |= d.limit_art_noting(&mut run, depth, notes);
+                left.extend(run.iter().cloned());
+            }
+            children.extend(run);
+        }
+        if changed {
+            if !left.iter().any(|n| (n.visible || !shown) && super::place::holds_art(n, painted)) {
+                return Err(EngineError::Other(crate::TOO_DEEP.into()));
+            }
+            let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
+            ids.retain(|id| !pasted.contains(id));
+            ids.extend(left.iter().map(|c| c.id));
+        }
+        *d.children_mut(Some(parent))? = children;
     }
+    Ok(())
+}
+
+/// The threads of `threads` whose every frame `frames` maps to a copy, as threads of the copies
+/// in the same order. A thread with a frame left behind has no copy: its copied frames stand alone.
+fn copied_threads(threads: &[Vec<NodeId>], frames: &HashMap<NodeId, NodeId>) -> Vec<Vec<NodeId>> {
+    threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect()).collect()
 }
 
 /// What pasted art goes beside: `id`, or the compound path holding it when the art cannot enter
@@ -2494,9 +2563,10 @@ pub(crate) fn duplicate_beside(
 
 /// Copy `roots` directly above each original and return the copies' ids. `change` gets the
 /// document, each original and its copy before the copy goes in, and must leave the document's
-/// tree as it is. The copies take new ids in the order of `roots`. Roots listed twice, or inside
-/// another root, are copied one at a time: each copy is made from the document as the copies
-/// before it left it. Copied type whose layout caches [`Document::reid`] dropped has them again.
+/// tree as it is. The copies take new ids in the order of `roots`, the first copies of every root
+/// before the second copies of roots listed twice. Roots inside another root are copied one at a
+/// time: each copy is made from the document as the copies before it left it. Copied type whose
+/// layout caches [`Document::reid`] dropped has them again.
 pub(crate) fn copy_above(d: &mut Document, roots: &[NodeId], change: impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
     copy_beside(d, roots, false, change)
 }
@@ -2513,20 +2583,56 @@ pub(crate) fn copy_beside(
     let paths = d.index_paths(roots.iter().copied());
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
+    let twice = found.windows(2).any(|w| w[1] == w[0]);
+    if !twice || found.windows(2).any(|w| w[1] != w[0] && w[1].starts_with(w[0])) {
+        return copy_round(d, roots, below, &mut change);
+    }
+    // Every root once, then the roots listed again, and so on: each round is a whole set of copies,
+    // with its own threads and connectors.
+    let mut seen: HashMap<NodeId, usize> = HashMap::new();
+    let mut rounds: Vec<Vec<(usize, NodeId)>> = vec![];
+    for (at, id) in roots.iter().enumerate().filter(|(_, id)| paths.contains_key(id)) {
+        let n = seen.entry(*id).or_default();
+        if rounds.len() == *n {
+            rounds.push(vec![]);
+        }
+        rounds[*n].push((at, *id));
+        *n += 1;
+    }
+    let mut out = vec![];
+    for round in rounds {
+        let ids: Vec<NodeId> = round.iter().map(|(_, id)| *id).collect();
+        out.extend(round.iter().map(|(at, _)| *at).zip(copy_round(d, &ids, below, &mut change)?));
+    }
+    out.sort_unstable_by_key(|(at, _)| *at);
+    Ok(out.into_iter().map(|(_, id)| id).collect())
+}
+
+/// One set of [`copy_beside`]'s copies, in which a thread or a connector can only join copies of
+/// the same set.
+fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
+    let paths = d.index_paths(roots.iter().copied());
+    let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
+    found.sort_unstable();
     // The bottom child of a parent that clips is its clipping path.
     let clips_at = |d: &Document, up: &[usize], i: usize| i == 0 && !up.is_empty() && d.node_at(up).is_some_and(Node::clips);
+    // The copies of the text frames, by original: a thread whose every frame is copied is copied too.
+    let mut frames = HashMap::new();
     let out = if found.windows(2).all(|w| !w[1].starts_with(w[0])) {
         let (mut copies, mut above) = (Vec::with_capacity(roots.len()), vec![]);
         let mut out = Vec::with_capacity(roots.len());
-        for id in roots {
-            let Some(p) = paths.get(id) else { continue };
-            let Some(n) = d.node_at(p).cloned() else { continue };
-            let mut c = d.reid(&n);
+        let sources: Vec<(NodeId, &Vec<usize>, Arc<Node>)> =
+            roots.iter().filter_map(|id| paths.get(id).and_then(|p| Some((*id, p, Arc::new(d.node_at(p)?.clone()))))).collect();
+        // Copied together, so a connector stays bound to the objects copied with it.
+        let parts: Vec<Arc<Node>> = sources.iter().map(|(.., n)| Arc::clone(n)).collect();
+        let made = d.reid_connector_parts(&parts);
+        for ((id, p, n), mut c) in sources.into_iter().zip(made) {
+            pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
             out.push(c.id);
             let on_floor = below && p.split_last().is_some_and(|(i, up)| clips_at(d, up, *i));
-            if !below || on_floor { above.push((*id, vec![c])) } else { copies.push((*id, vec![c])) }
+            if !below || on_floor { above.push((id, vec![c])) } else { copies.push((id, vec![c])) }
         }
         if !copies.is_empty() {
             d.insert_below(copies)?;
@@ -2540,7 +2646,8 @@ pub(crate) fn copy_beside(
         for id in roots {
             let Some((par, idx, _)) = d.position(*id) else { continue };
             let Some(n) = d.node(*id).cloned() else { continue };
-            let mut c = d.reid(&n);
+            let mut c = d.reid_with_connectors(&n);
+            pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
             let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
@@ -2548,6 +2655,9 @@ pub(crate) fn copy_beside(
         }
         out
     };
+    // The edit re-flows the new thread, which marks the copied frames that continue a paragraph.
+    let threads = copied_threads(&d.text_threads, &frames);
+    d.text_threads.extend(threads);
     super::typecmd::refresh_bounds_of(d, &out);
     Ok(out)
 }

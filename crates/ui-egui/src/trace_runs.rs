@@ -56,8 +56,13 @@ pub struct Running {
     asked: Option<(String, Value)>,
     /// AI Enlarge is on in its settings.
     enlarge: bool,
+    /// That was set elsewhere than where the trace was started ([`set_enlarge`]), and the panel has no newer choice
+    /// ([`keep_enlarge_of_panel`]).
+    enlarge_set: bool,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
+    /// The warnings of the place that put the image in ([`start_placed`]), which show once the trace ends.
+    placed: Vec<String>,
     done: Receiver<Done>,
 }
 
@@ -166,7 +171,9 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         from_panel,
         asked,
         enlarge,
+        enlarge_set: false,
         hidden: false,
+        placed: vec![],
         done,
     });
     // This frame may have asked for its next one before the trace started (`tick`): ask now.
@@ -176,6 +183,52 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     let status = format!("{}…", crate::i18n::msg(LABEL));
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+fn forget_old_notes(app: &mut VectorcraftApp) {
+    if app.ui.script_print_failure_notes.is_empty() && app.ui.status_notes.as_ref().is_some_and(|(shown, _)| *shown != app.ui.status) {
+        app.ui.status_notes = None;
+    }
+}
+
+/// [`start`] for an image that was just placed with the warnings `placed`: they show once the trace ends, with what the
+/// trace says. An error when the trace doesn't start, and `placed` doesn't show then.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) fn start_placed(app: &mut VectorcraftApp, command: &str, p: Value, placed: Vec<String>) -> Result<(), String> {
+    if !placed.is_empty() {
+        // What the status bar says once the trace ends came after the place.
+        app.status("");
+        forget_old_notes(app);
+    }
+    let reply = start(app, command, p, false)?;
+    if reply["background"] == true
+        && let Some(run) = app.trace_runs.running.last_mut()
+    {
+        run.placed = placed;
+    } else {
+        show_placed(app, placed);
+    }
+    Ok(())
+}
+
+/// Shows the warnings `placed` of the place that put a traced image in, once the trace has ended. The trace's notes are
+/// counted after them. Any other message that came since the place stays, with `placed` in its hover.
+/// Traces that end in the same frame share a message with all their warnings.
+fn show_placed(app: &mut VectorcraftApp, mut placed: Vec<String>) {
+    if placed.is_empty() {
+        return;
+    }
+    let status = app.ui.status.clone();
+    let notes = app.ui.status_notes.as_ref().filter(|(shown, _)| *shown == status).map(|(_, notes)| notes.as_slice()).unwrap_or_default();
+    let counted = notes.first().is_some_and(|first| status == traced_with_notes(notes.len(), first));
+    if !status.is_empty() && !counted {
+        for note in placed.into_iter().rev() {
+            crate::background::add_note(app, note);
+        }
+    } else {
+        placed.extend_from_slice(notes);
+        crate::placing::Placed::with_warnings(placed).report(app);
+    }
 }
 
 /// The latest trace running for the object `target` of the document `doc`.
@@ -202,6 +255,27 @@ pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on
     }
     if let Err(e) = start(app, &command, p, from_panel) {
         app.status(e);
+        return;
+    }
+    // The warnings of the place show once the new trace ends, beside its notes, and not when the one before it stops.
+    let mut runs = app.trace_runs.running.iter_mut().rev().filter(|r| r.doc == doc && r.target == target);
+    if let Some(new) = runs.next() {
+        new.enlarge_set = true;
+        if let Some(before) = runs.next() {
+            new.placed = std::mem::take(&mut before.placed);
+        }
+    }
+}
+
+/// The person chose a preset or AI Enlarge in the Image Trace panel, for `object` (its document and id): the panel keeps
+/// that when a trace of it that runs now is done. With `shared`, the choice is for every picture that is not traced yet.
+pub(crate) fn keep_enlarge_of_panel(app: &mut VectorcraftApp, object: Option<(u64, NodeId)>, shared: bool) {
+    let documents = app.session.documents();
+    for r in &mut app.trace_runs.running {
+        let node = || documents.iter().find(|st| st.uid == r.doc).and_then(|st| st.doc.node(r.target));
+        if object == Some((r.doc, r.target)) || (shared && node().is_some_and(|n| !crate::panels::image_trace::is_trace(n))) {
+            r.enlarge_set = false;
+        }
     }
 }
 
@@ -212,7 +286,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
         return;
     }
-    let mut i = 0;
+    let (mut i, mut placed) = (0, vec![]);
     while let Some(r) = app.trace_runs.running.get(i) {
         let done = match r.done.try_recv() {
             Ok(done) => Some(done),
@@ -222,7 +296,7 @@ pub fn poll(app: &mut VectorcraftApp) {
             }
             Err(TryRecvError::Disconnected) => None,
         };
-        land(app, i, done);
+        land(app, i, done, &mut placed);
     }
 }
 
@@ -252,20 +326,38 @@ pub fn wait_until_done(app: &mut VectorcraftApp, limit: std::time::Duration) -> 
 /// [`poll`] does once it is done.
 #[cfg(test)]
 pub(crate) fn finish_all(app: &mut VectorcraftApp) {
-    while let Some(r) = app.trace_runs.running.first() {
-        let done = r.done.recv().ok();
-        land(app, 0, done);
-    }
+    while finish_first(app) {}
 }
 
-/// Takes trace `i`, which has ended with `done`, off the list and applies it.
-fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
-    let r = app.trace_runs.running.remove(i);
-    // The status bar no longer says it is tracing.
-    if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
+/// Waits for the trace that started first and applies it → whether there was one.
+#[cfg(test)]
+pub(crate) fn finish_first(app: &mut VectorcraftApp) -> bool {
+    let Some(r) = app.trace_runs.running.first() else { return false };
+    let done = r.done.recv().ok();
+    land(app, 0, done, &mut vec![]);
+    true
+}
+
+/// Takes trace `i`, which has ended with `done`, off the list and applies it. `earlier` holds the warnings that the
+/// traces before it in this frame showed, and gets the ones of this trace.
+fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>, earlier: &mut Vec<String>) {
+    let mut r = app.trace_runs.running.remove(i);
+    // The status bar no longer says it is tracing, unless the trace that took its place still runs.
+    if !(r.superseded && r.placed.is_empty() && app.trace_runs.running.iter().any(|other| !other.token.is_cancelled()))
+        && app.ui.status == format!("{}…", crate::i18n::msg(LABEL))
+    {
         app.ui.status.clear();
     }
+    forget_old_notes(app);
+    let placed = std::mem::take(&mut r.placed);
     finish(app, r, done);
+    // The message of this trace can have replaced the earlier warnings, which no frame has shown yet.
+    forget_old_notes(app);
+    let notes = app.ui.status_notes.as_ref().map(|(_, notes)| notes.as_slice()).unwrap_or_default();
+    let mut shown: Vec<String> = earlier.iter().filter(|warning| !notes.contains(warning)).cloned().collect();
+    shown.extend(placed.iter().cloned());
+    earlier.extend(placed);
+    show_placed(app, shown);
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command
@@ -305,7 +397,12 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     }
     traced.hand_in(&mut app.session);
     match app.run(run.command(), run.params().clone()) {
-        Ok(_) if r.from_panel => crate::panels::image_trace::traced(app),
+        Ok(_) if r.from_panel => {
+            if r.enlarge_set {
+                crate::panels::image_trace::enlarge_was_set(app, r.doc, r.target, r.enlarge);
+            }
+            crate::panels::image_trace::traced(app);
+        }
         Ok(_) => {}
         Err(e) => app.status(format!("Image Trace failed: {e}")),
     }

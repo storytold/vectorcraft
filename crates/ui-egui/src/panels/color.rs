@@ -485,8 +485,9 @@ pub fn deserialize_lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Resul
     Ok(v.as_bool().unwrap_or_default())
 }
 
-/// Serde reader for the saved Show Recent Colors of the Swatches panel: `false` hides the row and
-/// any other value shows it, so an unknown value doesn't lose the rest of the preferences.
+/// Serde reader for the saved Show Recent Colors of the Swatches panel and the Color Guide's Show
+/// None, Black and White: `false` hides the row or the swatches and any other value shows them, so
+/// an unknown value doesn't lose the rest of the preferences.
 pub fn deserialize_show_recent_colors<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     Ok(v.as_bool().unwrap_or(true))
@@ -609,7 +610,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
         // to edit (`paint.freeform.setPoint` refuses it), so its stops are edited below.
         Paint::Gradient(g) if super::gradient::edits_points(app, g) => {
             // Like stops: without a selected point, the first.
-            let f = super::gradient::shown_points(g);
+            let f = super::gradient::shown_proxy_points(app, g);
             let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
         }

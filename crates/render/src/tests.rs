@@ -51,6 +51,7 @@ mod symbolartstrokes;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
+mod typeitemfx;
 mod viewraster;
 mod widelayer;
 mod widenedcull;
@@ -2497,6 +2498,35 @@ fn an_undecodable_image_is_tried_once_and_marked_on_screen() {
     assert_eq!((attempts() - tried, decode_failures() - failed), (1, 3), "and counts it without decoding it again");
 }
 
+/// An image whose pixels the document doesn't hold is counted in `decode_failures` each time it is
+/// drawn, also in the raster of an effect, which later renders draw from the cache.
+#[test]
+fn an_image_without_pixels_is_counted_for_exports() {
+    use vectorcraft_doc::{Effect, ImageObject, NodeKind};
+    for effect in [None, Some(serde_json::json!({"radius": 2.0}))] {
+        let mut d = Document::new(80.0, 60.0);
+        let im = ImageObject {
+            key: "none".into(),
+            width: 61,
+            height: 47,
+            xf: Affine::translate((10.0, 5.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let blurred = effect.is_some();
+        n.appearance.effects.extend(effect.map(|params| Effect { id: "blur.gaussian".into(), params, visible: true }));
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let mut r = Renderer::new();
+        for render in 1..=2 {
+            let failed = decode_failures();
+            r.render(&d, 80, 60, Affine::IDENTITY, &RenderOptions::default());
+            assert!(decode_failures() > failed, "render {render}, blurred {blurred}");
+        }
+    }
+}
+
 #[test]
 fn pattern_tile_follows_undecoded_image_mark_in_both_cache_orders() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
@@ -2580,6 +2610,41 @@ fn a_gray_image_draws_its_gray_levels() {
     d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
     let r = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { smooth_images: false, ..Default::default() });
     assert_eq!((r.pixel(5, 10), r.pixel(35, 10)), ([40, 40, 40, 255], [200, 200, 200, 255]));
+}
+
+/// With smoothing off and `smooth_shrunk_images` on, an enlarged checker keeps its two grays, and
+/// one drawn smaller than its pixels is the same as with smoothing on.
+#[test]
+fn only_enlarged_images_keep_hard_pixels_with_smooth_shrunk_images() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let img = image::GrayImage::from_fn(32, 32, |x, y| image::Luma([if (x + y) % 2 == 0 { 40 } else { 200 }]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let draw = |scale: f64, smooth_images: bool, smooth_shrunk_images: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("checker".into(), ImageBlob::new("image/png", png.clone()));
+        let id = d.alloc_id();
+        let im = ImageObject {
+            key: "checker".into(),
+            width: 32,
+            height: 32,
+            xf: Affine::scale(scale),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        let opts = RenderOptions { smooth_images, smooth_shrunk_images, ..Default::default() };
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let side = (32.0 * scale) as u32 - 1;
+        (1..side).flat_map(|y| (1..side).map(move |x| (x, y))).map(|(x, y)| r.pixel(x, y)[0]).collect::<Vec<u8>>()
+    };
+    let hard = |pixels: &[u8]| pixels.iter().all(|v| [40, 200].contains(v));
+    assert!(hard(&draw(3.0, false, true)), "enlarged");
+    assert!(!hard(&draw(3.0, true, true)), "enlarged, smoothing on");
+    assert!(hard(&draw(0.75, false, false)), "shrunk, without smooth_shrunk_images");
+    assert_eq!(draw(0.75, false, true), draw(0.75, true, false), "shrunk");
+    assert!(!hard(&draw(0.75, false, true)), "shrunk");
 }
 
 /// Runs `f` with the decode allowance of one image on this thread set to `bytes`.

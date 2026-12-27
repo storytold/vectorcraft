@@ -189,6 +189,9 @@ struct Sampler<'a> {
     initial_hit: bool,
     /// The work ran out: the sample gives no color.
     exhausted: bool,
+    /// There wasn't enough memory for the inks of a CMYK image: the sample gives no color. Holds the
+    /// work that was left then.
+    no_memory: Option<usize>,
     /// Artwork was encountered whose coverage could not be established.
     coverage_unknown: bool,
     /// Coverage of the last color returned by nested art sampling.
@@ -233,9 +236,23 @@ pub(crate) fn sample_source(cx: &ToolContext, p: Point) -> Option<(vectorcraft_d
     Some((paint_owner(cx.doc, h.leaf), h.kind))
 }
 
-/// The visible color under `p`, including image pixels, pattern tiles, mesh colors, intermediate
-/// gradient colors, the steps a blend draws and an envelope's distorted contents.
-pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
+/// The status of a click that sampled nothing because of [`PointSample::NoMemory`].
+pub(crate) const NO_MEMORY: &str = "No color was sampled: there isn't enough memory for the CMYK image's inks";
+
+/// What `acts` does with the visible color under `p`: nothing where nothing shows, and only the
+/// status [`NO_MEMORY`] without the memory for the inks of a CMYK image there. The color includes
+/// image pixels, pattern tiles, mesh colors, intermediate gradient colors, the steps a blend draws
+/// and an envelope's distorted contents.
+pub(crate) fn sample_into(cx: &ToolContext, p: Point, acts: impl FnOnce(Color) -> Vec<Action>) -> Vec<Action> {
+    match sample_under(cx, p, true, MAX_WORK) {
+        PointSample::Color(color, _) => acts(color),
+        PointSample::Empty | PointSample::Unavailable => vec![],
+        PointSample::NoMemory => vec![Action::Status(NO_MEMORY.into())],
+    }
+}
+
+#[cfg(test)]
+fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
     sample_at(cx, p, true).map(|(c, _)| c)
 }
 
@@ -324,6 +341,7 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
             work: MAX_WORK,
             initial_hit: false,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -336,11 +354,7 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
     vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
 }
 
-/// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
-/// blend or envelope whose art is sampled, or an object below them that was passed over to.
-/// Each sample records newly reached placed documents. Resolve them and sample again within one
-/// shared work budget, using cached art on hover or reading linked files on a click.
-/// Failed lookups are retained within their source document and effective read mode.
+#[cfg(test)]
 fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
     sample_under(cx, p, read_files, MAX_WORK).color()
 }
@@ -350,21 +364,30 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, work: usize) -
     sample_under(cx, p, read_files, work).color()
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum PointSample {
     Color(Color, NodeId),
     Empty,
     Unavailable,
+    /// The sample reached a CMYK image there isn't enough memory for the inks of.
+    NoMemory,
 }
 
+#[cfg(test)]
 impl PointSample {
     fn color(self) -> Option<(Color, NodeId)> {
         match self {
             Self::Color(color, source) => Some((color, source)),
-            Self::Empty | Self::Unavailable => None,
+            Self::Empty | Self::Unavailable | Self::NoMemory => None,
         }
     }
 }
 
+/// The color [`sample_into`] samples with the object of the document that gives it: the object hit, the
+/// blend or envelope whose art is sampled, or an object below them that was passed over to.
+/// Each sample records newly reached placed documents. Resolve them and sample again within one
+/// shared work budget, using cached art on hover or reading linked files on a click.
+/// Failed lookups are retained within their source document and effective read mode.
 fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> PointSample {
     // The colors on the canvas, where Don't Fill Open Paths hides some fills.
     let drawn = cx.doc.with_open_fills_hidden();
@@ -395,6 +418,7 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
                 work,
                 initial_hit,
                 exhausted: false,
+                no_memory: None,
                 coverage_unknown: false,
                 alpha: 1.0,
                 patterns: 0,
@@ -407,22 +431,30 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
                 let paper = if doc.color_mode == ColorMode::Cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
                 (mix_sample(doc_inks(doc).as_deref(), (paper, 1.0), (c, s.alpha)).0, id)
             });
-            let left = s.work;
+            let (left, exhausted) = (s.no_memory.unwrap_or(s.work), s.exhausted);
             let result = match c.filter(|_| !s.exhausted) {
+                _ if s.no_memory.is_some() => PointSample::NoMemory,
                 Some((c, id)) => PointSample::Color(c, id),
                 None if !s.exhausted && !s.coverage_unknown => PointSample::Empty,
                 None => PointSample::Unavailable,
             };
-            (result, unread.into_inner(), left)
+            (result, unread.into_inner(), left, exhausted)
         };
         vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
     let mut reads = HashMap::new();
     let mut initial_hit = true;
+    // Whether the pass before found a CMYK image there isn't enough memory for.
+    let mut refused = false;
     loop {
-        let (color, unread, left) = sample(&reads, work, initial_hit);
+        let (mut color, unread, left, exhausted) = sample(&reads, work, initial_hit);
         initial_hit = false;
         work = left;
+        // A replay that runs out of work doesn't tell whether a file read since covers that image.
+        if refused && exhausted {
+            color = PointSample::NoMemory;
+        }
+        refused = matches!(color, PointSample::NoMemory);
         if unread.is_empty() {
             return color;
         }
@@ -434,7 +466,9 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
         let mut resolved = false;
         let mut loaded = HashSet::new();
         for (key, (pd, blob, root)) in pending {
-            let Some(remaining) = work.checked_sub(1) else { return PointSample::Unavailable };
+            let Some(remaining) = work.checked_sub(1) else {
+                return if refused { color } else { PointSample::Unavailable };
+            };
             work = remaining;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
@@ -467,6 +501,8 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
     let mut passed: HashSet<NodeId> = HashSet::new();
     let mut front = Vec::new();
     let mut size = None;
+    // The clipping paths sampled on a stroke, with the object that each clips the members of.
+    let mut clips: Vec<(NodeId, NodeId)> = Vec::new();
     loop {
         // Only the initial root test is the one a click makes anyway. Replays and tests
         // inside art may visit every object again and measure the symbols' art.
@@ -479,7 +515,21 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
         s.spend(cost)?;
         #[cfg(test)]
         VISITED.with(|v| v.set(v.get() + s.symbol_nodes + doc.layers.iter().map(|l| l.count()).sum::<usize>()));
-        let Some(h) = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id)) else {
+        let hit = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id));
+        // Past the art that a clipping path clips comes the path's own fill, drawn behind that art.
+        while let Some((clip, _)) = clips.pop_if(|(_, holder)| !hit.as_ref().is_some_and(|h| h.ancestry.contains(holder))) {
+            let Some(fill) = doc.node(clip).and_then(|n| n.clip_paint().fill) else { continue };
+            if let Some((c, alpha)) = clip_part_sample(s, levels, &fill, HitKind::Fill, p) {
+                if alpha >= 1.0 {
+                    s.alpha = 1.0;
+                    return composite_sample(s, &front, Some((c, clip)));
+                }
+                if alpha > 0.0 {
+                    front.push((c, alpha, clip));
+                }
+            }
+        }
+        let Some(h) = hit else {
             return composite_sample(s, &front, None);
         };
         let live = drawn_live(s, doc, &h.ancestry, opts);
@@ -507,6 +557,27 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
         let n = doc.node(id)?;
         let paints = |id: &NodeId| doc.node(*id).is_some_and(paints_besides_contents);
         let on_stroke = h.kind == HitKind::Stroke;
+        // A clipping path's strokes are drawn over the art it clips, and its fill behind that art.
+        if on_stroke
+            && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && let Some(holder) = h.ancestry.iter().position(|a| *a == id).and_then(|i| h.ancestry.get(i.checked_sub(1)?))
+            && doc.node(*holder).and_then(|g| g.clipping_path()).is_some_and(|c| c.id == id)
+        {
+            clips.push((id, *holder));
+            passed.insert(id);
+            let sample = n.clip_paint().stroke.and_then(|strokes| clip_part_sample(s, levels, &strokes, HitKind::Stroke, p));
+            match sample {
+                Some((c, alpha)) if alpha >= 1.0 => {
+                    s.alpha = 1.0;
+                    return composite_sample(s, &front, Some((c, id)));
+                }
+                Some((c, alpha)) if alpha > 0.0 => front.push((c, alpha, id)),
+                // The paint of its containers is not sampled.
+                _ if h.ancestry.iter().any(|a| *a != id && *a != h.leaf && paints(a)) => s.coverage_unknown = true,
+                _ => {}
+            }
+            continue;
+        }
         if let Some((c, alpha)) = path_paint_sample(s, levels, n, h.kind, p) {
             if alpha >= 1.0 {
                 s.alpha = 1.0;
@@ -550,6 +621,46 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             return None;
         }
     }
+}
+
+/// The color and opacity at `p` of `part`, the fills or the strokes of a clipping path
+/// ([`Node::clip_paint`]), as `kind` says. `None` where they don't cover `p`, and where they could
+/// not be sampled, which sets [`Sampler::coverage_unknown`].
+fn clip_part_sample(s: &mut Sampler, levels: &mut [Option<Document>], part: &Node, kind: HitKind, p: Point) -> Option<(Color, f32)> {
+    let sample = effected_paint_sample(s, levels, part, p).map(|(color, alpha)| (color.unwrap_or(Color::BLACK), alpha));
+    if sample.is_none() && kind == HitKind::Fill && !fill_covers(part, p) {
+        return None;
+    }
+    let sample = sample.or_else(|| path_paint_sample(s, levels, part, kind, p)).or_else(|| {
+        s.alpha = 1.0;
+        let color = node_color_at(s, levels, part, kind == HitKind::Stroke, p)?;
+        Some((color, s.alpha))
+    });
+    // Effects other than geometry effects are not sampled and may paint where the paint is empty.
+    let paints = |effect: &vectorcraft_doc::Effect| !vectorcraft_effects::is_geometry_only(&effect.id);
+    let effect_may_paint = |alpha: f32| alpha <= 0.0 && part.opacity > 0.0 && has_live_effect(part, paints);
+    s.coverage_unknown |= sample.is_none_or(|(_, alpha)| effect_may_paint(alpha));
+    sample
+}
+
+/// The color and opacity at `p` of path or compound path `n` where geometry effects, its own or
+/// those of its fills and strokes, draw it: no color and an opacity of 0 where that art leaves the
+/// point empty. `None` without such effects.
+fn effected_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<(Option<Color>, f32)> {
+    if !vectorcraft_effects::has_geometry(&n.appearance.effects)
+        && !n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects()))
+    {
+        return None;
+    }
+    s.spend(n.count())?;
+    let mut art = path_paint_art(s.doc, n)?;
+    s.spend(art.count())?;
+    // Apply object opacity once after composing its paints.
+    art.opacity = 1.0;
+    s.alpha = 1.0;
+    let color = art_color_at(s, levels, [art], p);
+    let alpha = color.map_or(0.0, |_| s.alpha * n.opacity.clamp(0.0, 1.0));
+    Some((color, alpha))
 }
 
 /// Does sampling `n` tell a point its contents leave empty from one it can't establish?
@@ -605,25 +716,24 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.extras().colorize.is_some() {
         return None;
     }
+    // A fill or stroke with a geometry effect of its own is drawn away from the object's path, so
+    // which paint shows at the point takes the art, whatever the opacity.
+    let own_geometry =
+        kind != HitKind::Outline && n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects()));
     // Nested pattern art can leave partial coverage even when its paint is opaque.
-    if n.opacity >= 1.0 && n.appearance.items.iter().all(|it| !it.visible() || (it.opacity() >= 1.0 && !matches!(it.paint(), Paint::Pattern { .. })))
-    {
+    let opaque = n.opacity >= 1.0
+        && n.appearance.items.iter().all(|it| !it.visible() || (it.opacity() >= 1.0 && !matches!(it.paint(), Paint::Pattern { .. })));
+    if opaque && !own_geometry {
         return None;
     }
     if kind != HitKind::Outline
-        && (vectorcraft_effects::has_geometry(&n.appearance.effects)
-            || n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects())))
+        && let Some((color, alpha)) = effected_paint_sample(s, levels, n, p)
     {
-        s.spend(n.count())?;
-        if let Some(mut art) = path_paint_art(n) {
-            s.spend(art.count())?;
-            // Apply object opacity once after composing its paints.
-            art.opacity = 1.0;
-            s.alpha = 1.0;
-            let color = art_color_at(s, levels, [art], p);
-            let alpha = color.map_or(0.0, |_| s.alpha * n.opacity.clamp(0.0, 1.0));
-            return Some((color.unwrap_or(Color::BLACK), alpha));
+        if opaque && color.is_none() {
+            // A hit beside the art, within the click's tolerance: the object's own paint.
+            return None;
         }
+        return Some((color.unwrap_or(Color::BLACK), alpha));
     }
     let inks = doc_inks(s.doc);
     let mut sample = (Color::BLACK, 0.0);
@@ -673,8 +783,32 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 }
 
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
-/// preview groups plain paints together, which can move them below effected paints.
-fn path_paint_art(n: &Node) -> Option<Node> {
+/// preview groups plain paints together, which can move them below effected paints. A path that is
+/// drawn through the art its Transform effects make of it (scaled strokes, moved patterns, copies
+/// painted apart) is sampled in that art, as the canvas draws it: each copy has its own arrowheads,
+/// and its paints lie under those of the copy above.
+fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
+    if vectorcraft_effects::has_transform_art(n)
+        && let Some(mut art) = vectorcraft_effects::reshape(Some(doc), n, None)
+    {
+        // Past a budget an object keeps its effects: its art would be made again without end.
+        let mut left = false;
+        art.walk(&mut |c| left |= vectorcraft_effects::has_transform_art(c));
+        if !left {
+            // Before the raster effects go: a Transform effect of a paint measures those before it.
+            split_paints(&mut art);
+            paints_alone(&mut art);
+            // The hit on the object already took these into account.
+            (art.locked, art.blend) = (false, Default::default());
+            return Some(art);
+        }
+    }
+    paint_paths(n)
+}
+
+/// Path or compound path `n` as a group of one path per paint in appearance order, reshaped by the
+/// geometry effects of `n` and of that paint. The paths clip nothing. `None` for other objects.
+fn paint_paths(n: &Node) -> Option<Node> {
     use vectorcraft_effects::{GeomContext, apply_geometry_carrying, apply_geometry_with};
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
@@ -704,6 +838,38 @@ fn path_paint_art(n: &Node) -> Option<Node> {
         pieces.push(Arc::new(piece));
     }
     Some(Node::group(n.id, pieces))
+}
+
+/// Each opaque path and compound path in groups of `art` as its [`paint_paths`], so that a fill over
+/// a stroke is sampled over it, and a paint that effects of its own move where they draw it (random
+/// effects go by the path's id, which the sampler changes). The clipping paths of clip groups in the
+/// art stay as they are.
+fn split_paints(art: &mut Node) {
+    let clipping = art.clipping_path_index().filter(|_| art.clips());
+    if let NodeKind::Group { children, .. } = &mut art.kind {
+        children.iter_mut().enumerate().filter(|(i, _)| Some(*i) != clipping).for_each(|(_, c)| split_paints(Arc::make_mut(c)));
+    } else if art.opacity >= 1.0
+        && let Some(paints) = paint_paths(art)
+    {
+        *art = paints;
+    }
+}
+
+/// Leave only the paints of `n` and the objects in it, and the geometry effects of their fills
+/// and strokes: samples take no color from shadows and other raster effects, nor from masks.
+fn paints_alone(n: &mut Node) {
+    n.appearance.effects.clear();
+    for item in &mut n.appearance.items {
+        item.effects_mut().retain(|e| vectorcraft_effects::is_geometry(&e.id));
+    }
+    if n.extras().mask.is_some() {
+        n.extras_mut().mask = None;
+    }
+    if matches!(n.kind, NodeKind::Group { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            paints_alone(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Source-over composition in document inks for CMYK, or display RGB otherwise.
@@ -884,6 +1050,7 @@ fn color_in(
         work: s.work,
         initial_hit: false,
         exhausted: false,
+        no_memory: None,
         coverage_unknown: false,
         alpha: 1.0,
         patterns: s.patterns,
@@ -894,6 +1061,7 @@ fn color_in(
     s.alpha = inner.alpha;
     s.work = inner.work;
     s.exhausted |= inner.exhausted;
+    s.no_memory = s.no_memory.or(inner.no_memory);
     s.coverage_unknown |= inner.coverage_unknown;
     c
 }
@@ -1181,7 +1349,8 @@ fn renumber(doc: &mut Document, n: &mut Node) {
 
 /// The color of image `n`'s pixels at `p`, averaged over the raster sample size: a CMYK image's ink
 /// amounts as they are, other images' sRGB pixels in the working RGB space (the color that shows
-/// as that pixel).
+/// as that pixel). An image in the art that a blend or an envelope makes of a placed file, the file's
+/// saved preview included, is looked up in that file.
 fn image_color_at(s: &mut Sampler, n: &Node, p: Point) -> Option<Color> {
     let NodeKind::Image(im) = &n.kind else { return None };
     // A distorted image's pixel under `p` is found through its projective map.
@@ -1194,14 +1363,22 @@ fn image_color_at(s: &mut Sampler, n: &Node, p: Point) -> Option<Color> {
         }
         im.xf.inverse() * p
     };
-    let blob = s.require_coverage(s.doc.images.get(&im.key))?;
-    sample_image_blob(s, blob, px, (im.width, im.height))
+    let blob = s.require_coverage(s.doc.placed_blob(&im.key))?;
+    sample_image_blob(s, &blob, px, (im.width, im.height))
 }
 
 /// The color of `blob`'s pixels at `px`, in the pixel space of an image object `object` pixels in
-/// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it.
+/// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it. Without the memory
+/// for a CMYK image's ink amounts it ends the whole sample, so that neither the image's RGB nor the
+/// art below it is taken for its color.
 fn sample_image_blob(s: &mut Sampler, blob: &ImageBlob, px: Point, object: (u32, u32)) -> Option<Color> {
-    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, s.raster_sample) {
+    let Ok(inks) = blob.try_sample_cmyk_object(px.x, px.y, object, s.raster_sample) else {
+        s.no_memory.get_or_insert(s.work);
+        s.work = 0;
+        s.exhausted = true;
+        return None;
+    };
+    if let Some(inks) = inks {
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
@@ -1258,6 +1435,7 @@ impl Tool for EyedropperTool {
                 // and restores the previous tool only after accepting a color, not on a miss.
                 vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "point": [ev.pos.x, ev.pos.y] }))]
             }
+            Click::NoMemory => vec![Action::Status(NO_MEMORY.into())],
             Click::BrushKeyColor(c, _) => {
                 let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
                 self.brush_key_color = false;
@@ -1465,6 +1643,8 @@ impl Tool for EyedropperTool {
 enum Click {
     /// Image Trace's Ignore Color pick: the panel samples the image with this binding.
     ImageTrace(Value),
+    /// Nothing: there isn't enough memory to sample the CMYK image there. An armed pick stays armed.
+    NoMemory,
     /// Brush Options › Key Color: this color, sampled from this object.
     BrushKeyColor(Color, NodeId),
     /// The pick's target is no longer valid. Return to the previous tool without sampling.
@@ -1487,7 +1667,7 @@ impl Click {
     /// The object of the document the click reads from or writes to.
     fn object(&self) -> Option<NodeId> {
         match self {
-            Click::ImageTrace(_) | Click::Back(_) | Click::Paper(_) => None,
+            Click::ImageTrace(_) | Click::NoMemory | Click::Back(_) | Click::Paper(_) => None,
             Click::BrushKeyColor(_, id)
             | Click::SamplePoint(_, id, ..)
             | Click::MeshPoints(id, ..)
@@ -1554,17 +1734,21 @@ impl EyedropperTool {
         read_files: bool,
         source: &std::cell::OnceCell<Option<(NodeId, HitKind)>>,
     ) -> Option<Click> {
+        // The click `with` makes of the color shown at `p` and its object.
+        let sampled = |with: &dyn Fn(Color, NodeId) -> Click| match sample_under(cx, p, read_files, MAX_WORK) {
+            PointSample::Color(color, source) => Some(with(color, source)),
+            PointSample::Empty | PointSample::Unavailable => None,
+            PointSample::NoMemory => Some(Click::NoMemory),
+        };
         if let Some(back) = &self.point {
             let Some(index) = cx.freeform_point else { return Some(Click::Back(back.clone())) };
-            let (color, source) = sample_at(cx, p, read_files)?;
-            return Some(Click::SamplePoint(color, source, index, back.clone()));
+            return sampled(&|color, source| Click::SamplePoint(color, source, index, back.clone()));
         }
         if let Some(binding) = &self.image_trace_ignore_color {
             return Some(Click::ImageTrace(binding.clone()));
         }
         if self.brush_key_color {
-            let (c, source) = sample_at(cx, p, read_files)?;
-            return Some(Click::BrushKeyColor(c, source));
+            return sampled(&Click::BrushKeyColor);
         }
         // A pick for a stop of the gradient of a tool that paints with the chosen colors (the
         // default paint's: the Live Paint Bucket's, or the Shape Builder's fill) ends without
@@ -1620,6 +1804,7 @@ impl EyedropperTool {
             // of a path with a live effect can miss what the effect draws, so it gives no paper.
             PointSample::Empty if !cx.outline && (reports_empty(n) || !has_live_effect(n, |_| true)) => self.artboard_paper(cx, p, mods),
             PointSample::Empty | PointSample::Unavailable => None,
+            PointSample::NoMemory => Some(Click::NoMemory),
         }
     }
 }
@@ -2232,6 +2417,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                no_memory: None,
                 coverage_unknown: false,
                 alpha: 1.0,
                 patterns: 0,
@@ -2371,6 +2557,14 @@ mod tests {
             Some(pd.key.as_bytes().to_vec())
         });
         placed::set_read_check(|path| !path.contains("denied") && !DENY_LINKED_READS.with(std::cell::Cell::get));
+        placed::set_scope_capture(|| {
+            let deny = DENY_LINKED_READS.with(std::cell::Cell::get);
+            Box::new(move |f| {
+                let before = DENY_LINKED_READS.with(|d| d.replace(deny));
+                f();
+                DENY_LINKED_READS.with(|d| d.set(before));
+            })
+        });
     }
 
     fn linked_page_test_loader() {
@@ -2688,6 +2882,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                no_memory: None,
                 coverage_unknown: false,
                 alpha: 1.0,
                 patterns: 0,
@@ -3313,6 +3508,9 @@ mod tests {
         assert!(placed::full_bytes_cached(&denied, &proxy).is_none());
         file.images.insert(denied.key.clone(), proxy);
         let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(denied)));
+        // As other contents of the parent: art read from the same bytes that found its links would stand in.
+        let bytes = Arc::new(b"nested-cached-parent, changed".to_vec());
+        d.images.get_mut(&parent.key).unwrap().bytes = bytes.clone();
         placed::prime(&parent, bytes, (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
         assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
         assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());
@@ -3384,6 +3582,52 @@ mod tests {
         assert!(sample_at(&cx, Point::new(80.0, 80.0), true).is_none());
     }
 
+    /// A sample over an envelope or a blend that holds a placed file stored as just its preview takes
+    /// the file's color only where the caller may read the file, and the preview's elsewhere.
+    #[test]
+    fn live_art_of_a_linked_page_keeps_the_callers_read_scope() {
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        linked_page_test_reader();
+        // The file shows blue and its preview red, over 120 × 20 pt at (300, 300).
+        let mut page = test_page("live-scope-page");
+        page.xf = Affine::translate((300.0, 300.0)) * Affine::scale_non_uniform(6.0, 1.0);
+        let mut proxy = test_page_art(&page, Some(Color::rgb8(0, 0, 255)));
+        proxy.mime = "image/png".into();
+        proxy.bytes = proxy.proxy.clone().unwrap();
+        assert!(proxy.is_proxy() && placed::full_bytes(&page, &proxy).is_some(), "the file is read and kept");
+        let envelope = |content: Node| {
+            let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let (content, options) = (vec![Arc::new(content)], Default::default());
+            NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 50.0, editing: false, options, frame: Box::new(Affine::IDENTITY) }
+        };
+        let blend = |key: Node| {
+            let mut below = key.clone();
+            below.id = NodeId(key.id.0 + 1);
+            below.transform(Affine::translate((0.0, 100.0)), false);
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            NodeKind::Blend { children: vec![Arc::new(key), Arc::new(below)], spec: Box::new(spec) }
+        };
+        for (name, live) in [("envelope", &envelope as &dyn Fn(Node) -> NodeKind), ("blend", &blend)] {
+            let mut d = Document::new(500.0, 500.0);
+            d.images.insert(page.key.clone(), proxy.clone());
+            let [content, _second_key, id] = std::array::from_fn(|_| d.alloc_id());
+            let live = Node::new(id, live(Node::new(content, NodeKind::PlacedDocument(Box::new(page.clone())))));
+            d.insert(Some(d.layers[0].id), 0, live).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let cx = cx(&d, &selection, &paint);
+            let at = Point::new(364.3, 309.1);
+            for read_files in [false, true] {
+                assert_eq!(sample_at(&cx, at, read_files), Some((Color::rgb8(0, 0, 255), id)), "{name}: the file");
+                let access = placed::ReadAccess::some_files();
+                DENY_LINKED_READS.with(|deny| deny.set(true));
+                let denied = sample_at(&cx, at, read_files);
+                DENY_LINKED_READS.with(|deny| deny.set(false));
+                drop(access);
+                assert_eq!(denied, Some((Color::rgb8(255, 0, 0), id)), "{name}: the preview of a refused file");
+            }
+        }
+    }
+
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.
     #[test]
     fn clicking_a_cmyk_image_samples_its_inks() {
@@ -3419,6 +3663,101 @@ mod tests {
             vec![Action::Exec("paint.sampleColor".into(), ink([13, 26, 39, 179]))],
             "3 x 3 average of both pixels"
         );
+    }
+
+    /// [`doc_with_rect`] with a CMYK image of two pixels, 100 pt each, over it: `ink`, then K100. The
+    /// rectangle's id, then the image's.
+    fn doc_with_cmyk_image(ink: [u8; 4]) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
+        let (mut d, rect) = doc_with_rect();
+        let layer = Some(d.layers[0].id);
+        let inks = vectorcraft_doc::cmyk::Inks::new(2, 1, [ink, [0, 0, 0, 255]].concat()).unwrap();
+        d.images.insert("ink".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+        let im = vectorcraft_doc::ImageObject {
+            key: "ink".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((100.0, 100.0)) * Affine::scale(100.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let id = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        (d, rect, id)
+    }
+
+    /// Without the memory for its inks, a CMYK image gives no color, nor does the art below it: a
+    /// click says so, in the Eyedropper and in the Live Paint Bucket's Alt pick, and an armed pick
+    /// stays armed for the next click.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_samples_nothing() {
+        use vectorcraft_doc::cmyk::with_image_room;
+        // The inks of the last image sampled are kept, and sampling them again takes no memory: each
+        // image is one that nothing has sampled.
+        let (d, rect, id) = doc_with_cmyk_image([26, 51, 77, 103]);
+        // The image lies over the rectangle, but not over the outer half of its stroke.
+        let below = Point::new(150.0, 150.0);
+        let beside = Point::new(99.75, 150.0);
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        assert_eq!(sample_source(&cx, below).map(|(id, _)| id), Some(id));
+        assert_eq!(sample_source(&cx, beside).map(|(id, _)| id), Some(id), "within reach of the image");
+        let sampled = with_image_room(7, || sample_under(&cx, beside, true, MAX_WORK));
+        assert!(matches!(sampled, PointSample::Color(_, source) if source == rect), "the image isn't at the point: {sampled:?}");
+        let click = PointerEvent::new(PointerKind::Down, below.x, below.y);
+        let refused = vec![Action::Status(NO_MEMORY.into())];
+        let color = |k: u8| color_json(&Color::cmyk(26.0 / 255.0, 51.0 / 255.0, 77.0 / 255.0, f32::from(k) / 255.0));
+
+        let mut tool = EyedropperTool::default();
+        assert_eq!(with_image_room(7, || tool.pointer(&cx, &click)), refused);
+        assert!(with_image_room(7, || tool.hover_object(&cx, below, Mods::default())).is_none());
+        tool.set_option("brushKeyColor", &json!(true));
+        assert_eq!(with_image_room(7, || tool.pointer(&cx, &click)), refused);
+        assert_eq!(tool.options()["brushKeyColor"], true, "the pick stays armed");
+        let picked = with_image_room(8, || tool.pointer(&cx, &click));
+        assert_eq!(picked.first(), Some(&Action::Dialog("brushKeyColor".into(), json!({ "color": color(103) }))));
+
+        for (shift, k) in [(false, 104), (true, 105)] {
+            let (d, ..) = doc_with_cmyk_image([26, 51, 77, k]);
+            let cx = self::cx(&d, &s, &p);
+            let alt = click.with_mods(Mods { alt: true, shift, ..Default::default() });
+            let mut bucket = crate::builder::LivePaintBucketTool::default();
+            assert_eq!(with_image_room(7, || bucket.pointer(&cx, &alt)), refused, "shift: {shift}");
+            let sampled = with_image_room(8, || bucket.pointer(&cx, &alt));
+            assert!(matches!(&sampled[..], [Action::Exec(cmd, params)] if cmd == "paint.sampleColor" && params["color"] == color(k)), "{sampled:?}");
+        }
+    }
+
+    /// A placed file without a preview, read only once a sample reaches it, gives its color over a
+    /// CMYK image there isn't the memory to read. Where the file paints nothing, the image refuses.
+    #[test]
+    fn a_placed_file_is_read_before_the_cmyk_image_below_it_refuses() {
+        use vectorcraft_doc::cmyk::with_image_room;
+        let blue = Color::rgb8(0, 0, 255);
+        for (key, art) in [("over-cmyk-page", Some(blue)), ("over-cmyk-empty-page", None)] {
+            // An image that no other test samples, so that its inks are never kept.
+            let (mut d, ..) = doc_with_cmyk_image([26, 51, 77, 106]);
+            let layer = Some(d.layers[0].id);
+            let mut page = test_page(key);
+            page.xf = Affine::translate((140.0, 140.0));
+            let mut blob = test_page_art(&page, art);
+            blob.proxy = None;
+            d.images.insert(page.key.clone(), blob);
+            let id = d.alloc_id();
+            d.insert(layer, usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page)))).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            let sampled = with_image_room(7, || sample_under(&cx(&d, &s, &p), Point::new(150.0, 150.0), false, MAX_WORK));
+            assert_eq!(sampled, art.map_or(PointSample::NoMemory, |color| PointSample::Color(color, id)), "{key}");
+            if art.is_none() {
+                // Once there is work enough to reach the image, too little to sample again after
+                // the file is read doesn't hide the reason.
+                let short = |work| with_image_room(7, || sample_under(&cx(&d, &s, &p), Point::new(150.0, 150.0), false, work));
+                let first = (0..100).find(|work| short(*work) == PointSample::NoMemory).expect("the image is reached");
+                for work in first..first + 100 {
+                    assert_eq!(short(work), PointSample::NoMemory, "work {work}, first {first}");
+                }
+            }
+        }
     }
 
     /// An unstroked rectangle filled with `fill`, with id 0 (as pattern and symbol art is).
@@ -3826,6 +4165,7 @@ mod tests {
                 work,
                 initial_hit: false,
                 exhausted: false,
+                no_memory: None,
                 coverage_unknown: false,
                 alpha: 1.0,
                 patterns: vectorcraft_doc::pattern::MAX_TILE_DEPTH,
@@ -3980,6 +4320,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                no_memory: None,
                 coverage_unknown: false,
                 alpha: 1.0,
                 patterns: 0,
@@ -4033,6 +4374,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -4067,6 +4409,286 @@ mod tests {
         d.node_mut(id).unwrap().appearance.fill_mut().unwrap().visible = false;
         let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.0)).map(|c| c.to_hex());
         assert_eq!(at(125.0), Some("#0000ff".to_string()));
+    }
+
+    /// A clipping path's translucent stroke is sampled over the art it clips, not over the path's
+    /// own fill, which is drawn behind that art and shows only where the art leaves the point empty.
+    #[test]
+    fn a_clipping_paths_stroke_samples_over_the_art_it_clips() {
+        use vectorcraft_doc::AppearanceItem;
+        let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for last in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let layer = d.layers[0].id;
+            // A red clipping path with a 40 pt green stroke at 50%, over art in the left half only.
+            let mut clip = (*filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(red))).clone();
+            clip.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(red), Paint::solid(green), 40.0).into();
+            for item in &mut clip.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.opacity = 0.5;
+                }
+            }
+            clip.set_clipping_path(true);
+            let art = (*filled_rect(Rect::new(0.0, 0.0, 50.0, 100.0), Paint::solid(blue))).clone();
+            let members = if last { vec![art, clip] } else { vec![clip, art] };
+            let mut group = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
+            group.set_clips(true);
+            renumber(&mut d, &mut group);
+            d.insert(Some(layer), usize::MAX, group).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let at = |x: f64| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 50.0)).unwrap().to_rgb();
+            let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01);
+            assert!(near(at(10.0), [0.0, 0.5, 0.5]), "last {last}: over the art {:?}", at(10.0));
+            assert!(near(at(90.0), [0.5, 0.5, 0.0]), "last {last}: over the path's fill {:?}", at(90.0));
+        }
+    }
+
+    /// Where only the moved stroke of a clipping path covers the point, its fill gives no color.
+    #[test]
+    fn a_clipping_paths_moved_stroke_samples_without_the_fill_it_left() {
+        use vectorcraft_doc::{AppearanceItem, Effect};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_clip_region(vectorcraft_effects::reshaped_clip_outline);
+        let mut d = Document::new(300.0, 200.0);
+        let layer = d.layers[0].id;
+        let mut clip = (*filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::None)).clone();
+        let (red, green) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        clip.appearance = vectorcraft_doc::Appearance::basic(red, green, 40.0).into();
+        for item in &mut clip.appearance.items {
+            if let AppearanceItem::Stroke(stroke) = item {
+                stroke.opacity = 0.5;
+                stroke.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 150}), visible: true });
+            }
+        }
+        clip.set_clipping_path(true);
+        let art = (*filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::BLACK))).clone();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        renumber(&mut d, &mut group);
+        d.insert(Some(layer), usize::MAX, group).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(160.0, 50.0)).unwrap().to_rgb();
+        assert_eq!(got.map(|v| (v * 50.0).round()), [25.0, 50.0, 25.0], "green over paper: {got:?}");
+    }
+
+    /// A stroke that a Transform effect widens with Scale Strokes & Effects is sampled as wide as it
+    /// is drawn, on a clipping path and on a path of its own.
+    #[test]
+    fn a_stroke_widened_by_its_transform_samples_where_it_is_drawn() {
+        use vectorcraft_doc::Effect;
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_clip_region(vectorcraft_effects::reshaped_clip_outline);
+        let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for clips in [true, false] {
+            let mut d = Document::new(300.0, 300.0);
+            let layer = d.layers[0].id;
+            // The square is drawn from 50 to 250 and its 20 pt stroke 40 pt wide: from 30 to 70 on
+            // the left. A 20 pt stroke would end at 60.
+            let square = filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None);
+            let mut stroked = Node::new(NodeId(0), NodeKind::Compound { children: vec![square], rule: Default::default() });
+            stroked.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(green), 20.0).into();
+            stroked.appearance.effects.push(Effect {
+                id: "distort.transform".into(),
+                params: json!({"scaleH": 200, "scaleV": 200, "strokes": true}),
+                visible: true,
+            });
+            stroked.opacity = 0.5;
+            stroked.set_clipping_path(clips);
+            let art = (*filled_rect(Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(blue))).clone();
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(stroked)]);
+            group.set_clips(clips);
+            renumber(&mut d, &mut group);
+            d.insert(Some(layer), usize::MAX, group).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(65.0, 150.0)).unwrap().to_rgb();
+            assert_eq!(got.map(|v| (v * 50.0).round()), [0.0, 25.0, 25.0], "clips {clips}: {got:?}");
+        }
+    }
+
+    /// A fill over a stroke that a Transform effect widens is sampled over it, and the stroke where
+    /// it shows outside the fill.
+    #[test]
+    fn a_fill_over_a_stroke_widened_by_its_transform_samples_over_it() {
+        let (red, green) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.layers[0].id;
+        // Drawn from 50 to 250, with a 40 pt stroke from 30 to 70 on the left under the fill. A 20 pt
+        // stroke would start at 40.
+        let mut square = (*filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None)).clone();
+        square.id = d.alloc_id();
+        square.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(red), Paint::solid(green), 20.0).into();
+        square.appearance.items.sort_by_key(|item| item.is_fill());
+        square.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"scaleH": 200, "scaleV": 200, "strokes": true}),
+            visible: true,
+        });
+        square.opacity = 0.5;
+        d.insert(Some(layer), usize::MAX, square).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let sample = |x| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 150.0)).unwrap().to_rgb();
+        for (x, want) in [(60.0, [50.0, 25.0, 25.0]), (35.0, [25.0, 50.0, 25.0])] {
+            let got = sample(x);
+            assert_eq!(got.map(|v| (v * 50.0).round()), want, "at {x} over paper: {got:?}");
+        }
+    }
+
+    /// A gradient that an effect of its own fill moves is sampled along the moved fill when a
+    /// Transform effect of the path scales strokes.
+    #[test]
+    fn a_moved_gradient_fill_of_a_path_with_scaled_strokes_samples_where_it_is_drawn() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let transform = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut d = Document::new(500.0, 300.0);
+        let layer = d.layers[0].id;
+        // Scaled to 50 to 250, and the fill moved to 200 to 400: its distance is scaled too.
+        let mut square = (*filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), gradient)).clone();
+        square.id = d.alloc_id();
+        square.appearance.items[0].effects_mut().push(transform(json!({"moveH": 75})));
+        square.appearance.effects.push(transform(json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
+        square.opacity = 0.5;
+        d.insert(Some(layer), usize::MAX, square).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(210.0, 150.0)).unwrap().to_rgb();
+        // Near the red end. Along the unmoved fill it would be near the blue end.
+        assert!(got[0] > 0.9 && got[2] < 0.65, "red over paper: {got:?}");
+    }
+
+    /// The upper stroke of a compound clipping path is sampled where an effect of its own draws it
+    /// over a wider one, when a Transform effect of the path scales strokes.
+    #[test]
+    fn the_upper_stroke_of_a_transformed_clipping_path_samples_over_the_lower_one() {
+        use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_clip_region(vectorcraft_effects::reshaped_clip_outline);
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let (red, green) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.layers[0].id;
+        // Drawn from 50 to 250: the green stroke from 30 to 70 on the left, and the red one, 4 pt
+        // wide, 8 pt inside the edge. The clip region starts at the edge.
+        let square = filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None);
+        let mut clipping = Node::new(NodeId(0), NodeKind::Compound { children: vec![square], rule: Default::default() });
+        let mut upper = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red), 2.0));
+        upper.effects_mut().push(effect("path.offsetPath", json!({"offset": -4})));
+        clipping.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(green), 20.0)), upper];
+        clipping.appearance.effects.push(effect("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
+        clipping.set_clipping_path(true);
+        let art = (*filled_rect(Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)))).clone();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(clipping)]);
+        group.set_clips(true);
+        renumber(&mut d, &mut group);
+        d.insert(Some(layer), usize::MAX, group).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let sample = |x| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 150.0)).unwrap().to_rgb();
+        assert_eq!((sample(58.0), sample(64.0)), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    }
+
+    /// A fill or stroke with a Transform effect of its own is sampled where it is drawn, and the
+    /// fill under it where it is not: on an opaque and a translucent object, and on its copies.
+    #[test]
+    fn a_paint_moved_by_its_own_effect_is_sampled_where_it_is_drawn() {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let moved = |params: Value| Effect { id: "distort.transform".into(), params, visible: true };
+        let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(blue)));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(blue), 10.0));
+        // Where the blue paint would be without its effect, and where the effect moves it.
+        for (top, from, to) in [(fill, 150.0, 250.0), (stroke, 103.0, 302.0)] {
+            for (opacity, copies) in [(1.0, 0), (1.0, 1), (0.5, 0), (0.5, 1)] {
+                // The square (100, 100)–(200, 200), green under the blue paint, and its copy 120 pt below.
+                let (mut d, id) = doc_with_rect();
+                let n = d.node_mut(id).unwrap();
+                n.opacity = opacity;
+                let mut top = top.clone();
+                top.effects_mut().push(moved(json!({"moveH": 100})));
+                n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(green))), top];
+                if copies > 0 {
+                    n.appearance.effects.push(moved(json!({"moveV": 120, "copies": copies})));
+                }
+                let (selection, paint) = (Selection::default(), paint());
+                for copy in 0..=copies {
+                    let y = 150.0 + 120.0 * f64::from(copy);
+                    for (x, color) in [(from, green), (to, blue)] {
+                        let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(x, y)).unwrap().to_rgb();
+                        // Over white paper.
+                        let want = color.to_rgb().map(|c| c * opacity + 1.0 - opacity);
+                        assert!((0..3).map(|i| (got[i] - want[i]).abs()).sum::<f32>() < 0.01, "{opacity} {copies} ({x}, {y}): {got:?}, not {want:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy's fill that its own effects move is sampled where the canvas draws it: by a random
+    /// Transform, which goes by the object's id, and by one that measures the shadow before it.
+    #[test]
+    fn a_copys_fill_moved_by_its_own_effects_is_sampled_where_it_is_drawn() {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let fx = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let random = vec![fx("distort.transform", json!({"moveH": 3000, "random": true}))];
+        let shadow = vec![fx("stylize.dropShadow", json!({"x": 1000, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
+        for own in [random, shadow] {
+            let (mut d, id) = doc_with_rect();
+            let n = d.node_mut(id).unwrap();
+            n.opacity = 0.5;
+            let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(blue)));
+            *top.effects_mut() = own.clone();
+            n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))), top];
+            n.appearance.effects.push(fx("distort.transform", json!({"moveV": 120, "copies": 1})));
+            let art = vectorcraft_effects::preview::drawn_art(&d.symbol_boxes(), d.node(id).unwrap()).unwrap();
+            let mut centers = vec![];
+            art.walk(&mut |c| {
+                if c.path_data().is_some() && c.appearance.fill_paint() == Paint::solid(blue) {
+                    centers.push(c.geometric_bounds().unwrap().center());
+                }
+            });
+            assert_eq!(centers.len(), 2, "the original and its copy: {own:?}");
+            let (selection, paint) = (Selection::default(), paint());
+            for at in centers {
+                assert!((at.x - 150.0).abs() > 100.0, "{own:?} moves the fill off the square: {at:?}");
+                // The blue fill at 50% over white paper.
+                let got = sample_color_at(&cx(&d, &selection, &paint), at).unwrap_or_else(|| panic!("{own:?}: no color at {at:?}")).to_rgb();
+                assert!((got[0] - 0.5).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01 && got[2] > 0.99, "{own:?} {at:?}: {got:?}");
+            }
+        }
+    }
+
+    /// Each copy that a Transform effect makes of a line has an arrowhead to sample, and the
+    /// object's opacity counts once where copies overlap.
+    #[test]
+    fn the_arrowheads_of_translucent_copies_are_sampled() {
+        use craft_geom::{PathData, SubPath};
+        use vectorcraft_doc::{Appearance, Arrowhead, Effect};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        for step in [20.0, 6.0] {
+            // A blue 4 pt line from (110, 110) to (150, 110) and three copies of it below one
+            // another, over the red square (100, 100)–(200, 200).
+            let (mut d, below) = doc_with_rect();
+            d.node_mut(below).unwrap().appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+            let line = PathData::single(SubPath::polyline(&[Point::new(110.0, 110.0), Point::new(150.0, 110.0)], false));
+            let id = d.alloc_id();
+            let mut n = Node::path(id, line, Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0));
+            n.opacity = 0.5;
+            n.appearance.stroke_mut().unwrap().end_arrow = Some(Arrowhead::Triangle);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": step, "copies": 3}), visible: true });
+            d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let at = |x: f64, y: f64| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, y)).unwrap().to_rgb();
+            for copy in 0..4 {
+                // On the head, beside the line.
+                let got = at(145.0, 114.5 + step * f64::from(copy));
+                assert!((got[0] - 0.5).abs() < 0.01 && got[1] < 0.01 && (got[2] - 0.5).abs() < 0.01, "step {step}, copy {copy}: {got:?}");
+            }
+            assert_eq!(at(180.0, 114.5), [1.0, 0.0, 0.0], "beside the copies");
+        }
     }
 
     #[test]
@@ -4107,6 +4729,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: false,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -4258,6 +4881,7 @@ mod tests {
                                     work: MAX_WORK,
                                     initial_hit: true,
                                     exhausted: false,
+                                    no_memory: None,
                                     coverage_unknown: false,
                                     alpha: 1.0,
                                     patterns: 0,
@@ -4618,6 +5242,7 @@ mod tests {
             work: 1_000,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -4997,6 +5622,7 @@ mod tests {
             work: 900,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -5013,6 +5639,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -5060,6 +5687,7 @@ mod tests {
             work: 1_000,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -5076,6 +5704,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
@@ -5264,9 +5893,9 @@ mod tests {
         let mut n = Node::path(NodeId(1), wavy, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
         *n.appearance.items[0].effects_mut() =
             vec![fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
-        let drawn = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        let drawn = path_paint_art(&Document::new(100.0, 100.0), &n).unwrap().geometric_bounds().unwrap();
         n.appearance.effects = vec![fx("distort.transform", json!({"scaleH": 100_000, "scaleV": 100_000}))];
-        let sampled = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        let sampled = path_paint_art(&Document::new(100.0, 100.0), &n).unwrap().geometric_bounds().unwrap();
         assert!((sampled.x0 - drawn.x0).abs() < 1e-6 && (sampled.x1 - drawn.x1).abs() < 1e-6, "{sampled:?}, not {drawn:?}");
     }
 

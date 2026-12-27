@@ -1,0 +1,1 @@
+A fill or stroke with a Gaussian Blur, Feather, Rasterize or pixel effect of its own blends with the art below in its blending mode, on the canvas and in PDF: a blurred Multiply fill over a blue square darkens the blue, where it covered it in Normal before. A fill or stroke that also has a drop shadow or an outer glow is drawn as before.

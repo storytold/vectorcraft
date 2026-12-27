@@ -3,10 +3,11 @@
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html>
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::text::INLINE_CHAR;
+use vectorcraft_doc::text::{INLINE_CHAR, TypeStyles};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ParaStyle, TextObject, TextRun,
 };
@@ -49,42 +50,111 @@ fn paint_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     appearances(n).flat_map(|a| a.items.iter())
 }
 
-/// Whether removing resolved wrap shapes moves the lines of area type.
-fn has_wrapped_lines(n: &Node) -> bool {
-    let NodeKind::Text(t) = &n.kind else { return false };
-    if !matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) || t.wrap.is_empty() {
+/// The type of `n` when it is area type with wrap shapes.
+fn wrapped_type(n: &Node) -> Option<&TextObject> {
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) && !t.wrap.is_empty() => Some(t),
+        _ => None,
+    }
+}
+
+/// Whether wrap shapes move the lines of the text in `frames` (its type object, or the frames of the
+/// threaded text in order) in a frame, or its words from one frame to another.
+fn flows_around(doc: &Document, frames: &[&Node]) -> bool {
+    frames.iter().any(|n| has_wrapped_lines(n)) || moves_words_between(doc, frames)
+}
+
+/// Whether the wrap shapes of the frames of a threaded text push some of its words into other frames.
+/// The whole text flows again without the shapes, in the fonts reflow measures it in. When that moves
+/// words, it flows again with them, and only a split that comes out as the document has it counts: a
+/// file can bring a text split where no wrap shape splits it.
+fn moves_words_between(doc: &Document, frames: &[&Node]) -> bool {
+    if frames.len() < 2 || !frames.iter().any(|n| wrapped_type(n).is_some()) {
         return false;
     }
+    // Where each frame's part of the text ends in it.
+    let split = |d: &Document| -> Vec<usize> {
+        let mut end = 0;
+        let parts = frames.iter().filter_map(|n| text_in(d, n.id).ok().flatten());
+        parts
+            .map(|t| {
+                end += edit::runs_len(&t.runs);
+                end
+            })
+            .collect()
+    };
+    let flowed = |keep_wrap: bool| {
+        let mut again = doc.clone();
+        for n in frames {
+            // A frame reached for a change counts as changed, so its text flows again.
+            if let Some(NodeKind::Text(t)) = again.node_mut(n.id).map(|n| &mut n.kind)
+                && !keep_wrap
+            {
+                t.wrap.clear();
+            }
+        }
+        super::super::fileio::reflow_threads_keeping_file_fonts(doc, &mut again);
+        split(&again)
+    };
+    let (held, plain) = (split(doc), flowed(false));
+    held != plain && held.iter().zip(&plain).zip(flowed(true)).any(|((held, plain), wrapped)| *held == wrapped && held != plain)
+}
+
+/// Whether removing resolved wrap shapes moves the lines of area type.
+fn has_wrapped_lines(n: &Node) -> bool {
+    let Some(t) = wrapped_type(n) else { return false };
     let lines = |t: &TextObject| {
         vectorcraft_text::layout(FontDb::global(), t).lines.iter().map(|l| (l.start, l.end, l.x0, l.x1, l.baseline, l.region)).collect::<Vec<_>>()
     };
     let wrapped = lines(t);
-    let mut plain = (**t).clone();
+    let mut plain = t.clone();
     plain.wrap.clear();
     wrapped != lines(&plain)
 }
 
-/// Something a text item does not keep, in the words of a message, and whether a type object, or a
-/// group or layer around one, has it.
-type Loss = (&'static str, fn(&Node) -> bool);
+/// How to tell whether a text has something a text item does not keep.
+enum Has {
+    /// From one of its type objects, or a group or layer around one.
+    Object(fn(&Node) -> bool),
+    /// From all of its frames in the document, in order.
+    Text(fn(&Document, &[&Node]) -> bool),
+}
 
-/// All that a text item does not keep. Attributes are a URL, a note, an image map, SVG events and the like.
-const LOSSES: [Loss; 9] = [
-    ("effects", |n| appearances(n).any(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty()))),
-    ("transparency", has_transparency),
-    ("fills", |n| paint_rows(n).any(AppearanceItem::is_fill)),
-    ("strokes", |n| paint_rows(n).any(|i| !i.is_fill())),
-    ("perspective", |n| n.extras().perspective.is_some()),
-    ("flow around wrap objects", has_wrapped_lines),
-    ("text wrap", |n| n.extras().wrap.is_some()),
-    ("slice options", |n| n.extras().slice.is_some()),
-    ("attributes (such as a URL or note)", |n| n.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default())),
+/// All that a text item does not keep, in the words of a message. Attributes are a URL, a note, an
+/// image map, SVG events and the like.
+const LOSSES: [(&str, Has); 9] = [
+    ("effects", Has::Object(|n| appearances(n).any(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty())))),
+    ("transparency", Has::Object(has_transparency)),
+    ("fills", Has::Object(|n| paint_rows(n).any(AppearanceItem::is_fill))),
+    ("strokes", Has::Object(|n| paint_rows(n).any(|i| !i.is_fill()))),
+    ("perspective", Has::Object(|n| n.extras().perspective.is_some())),
+    ("flow around wrap objects", Has::Text(flows_around)),
+    ("text wrap", Has::Object(|n| n.extras().wrap.is_some())),
+    ("slice options", Has::Object(|n| n.extras().slice.is_some())),
+    ("attributes (such as a URL or note)", Has::Object(|n| n.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default()))),
 ];
 
-/// Which of the [`LOSSES`] `nodes` have, the type objects of a text or the groups and layers around them too.
+/// The names of all that a text item does not keep, as `library.add` and Save list them.
+pub const TEXT_ITEM_LOSSES: [&str; LOSSES.len()] = {
+    let mut names = [""; LOSSES.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = LOSSES[i].0;
+        i += 1;
+    }
+    names
+};
+
+/// Which of the [`LOSSES`] `nodes` have: the type objects of a text, in the order of its frames, with
+/// or without the groups and layers around them.
 fn left_behind(doc: &Document, nodes: &[&Node]) -> Vec<&'static str> {
     let _fonts = (!doc.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));
-    LOSSES.iter().filter(|(_, has)| nodes.iter().any(|n| has(n))).map(|(name, _)| *name).collect()
+    let frames: Vec<&Node> = nodes.iter().copied().filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+    let lost = |has: &Has| match has {
+        Has::Object(has) => nodes.iter().any(|n| has(n)),
+        Has::Text(has) => has(doc, &frames),
+    };
+    LOSSES.iter().filter(|(_, has)| lost(has)).map(|(name, _)| *name).collect()
 }
 
 /// `parts` as a list in a sentence: "a", "a and b", "a, b and c".
@@ -206,13 +276,14 @@ fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
 fn stored_text(doc: &Document, mut t: TextObject, name: String, cmd: &str) -> Result<LibraryText> {
     t.first_para_continues = false;
     t.first_para_lead = None;
+    t.polytonic_ends = Default::default();
     t.list_count = 0;
     t.list_level_counts.clear();
     t.wrap.clear();
     t.type_path_paint = None;
     measure(doc, &mut t);
     let kept = Clipboard::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-    let art = stored_art(&kept, doc.color_mode, "the type draws nothing", cmd)?;
+    let art = stored_art(&kept, &[], doc.color_mode, "the type draws nothing", cmd)?;
     Ok(LibraryText { name, data: art.data, thumbnail: art.thumbnail })
 }
 
@@ -277,7 +348,8 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
     let mut doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the text can't be read: {e}")))?;
-    measure_all(&mut doc);
+    let mut rewrapped_designs = BTreeSet::new();
+    let read_warnings = measure_all(&mut doc, Some(&mut rewrapped_designs));
     let mut t = only_text(Clipboard::from_document(&doc).nodes).ok_or_else(damaged)?;
     if t.runs.iter().all(|r| r.text.is_empty()) {
         return Err(damaged());
@@ -291,6 +363,8 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
         measure(&doc, &mut t);
     }
     let mut kept = Clipboard::gather(&doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
+    kept.rewrapped_designs = rewrapped_designs;
+    kept.read_warnings = read_warnings;
     kept.unformatted = plain;
     let mut r = if place == "inline" {
         place_inline(s, p, &kept)?
@@ -358,9 +432,10 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     let frames = super::super::panelcmds::story_frames(s, id);
     let story_start: usize = frames.iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
     let elsewhere = if a == b && clear.is_empty() { editing_elsewhere(s, id, &frames) } else { None };
-    let at = s.edit(INLINE_LABEL, |d, _| {
-        let mut imported = kept.import_into(d, &choices, false)?;
+    let (at, warnings) = s.edit(INLINE_LABEL, |d, _| {
+        let mut imported = kept.try_import_into(d, &choices, false)?;
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        imported.lay_out_added(d, &mut super::super::textwrap::AddedWrap::new());
         let mut node = kept.nodes.first().cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
         imported.apply(&mut node, d);
         let NodeKind::Text(text) = &node.kind else { return Err(bad(C, "the library item is damaged")) };
@@ -377,12 +452,21 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
             _ => None,
         });
         let continues = vectorcraft_text::thread::joins_later(later);
+        let styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
+        let around = edit::ParagraphEdit::of(t, a, b);
         let at = edit::paste_range(t, a, b, &copied, continues);
+        around.follow(t, at, false, &styles);
         refresh_bounds(t);
-        Ok(at)
+        let mut warnings = Vec::new();
+        for warning in kept.read_warnings.iter().cloned().chain(imported.warnings) {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        Ok((at, warnings))
     })?;
     if let Some(editing) = elsewhere {
         keep_editing_place(s, id, editing, &frames, (story_start + a, at.saturating_sub(a)));
@@ -396,7 +480,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         // A replay selects the frame the caret went to.
         super::super::panelcmds::keep_changed_selection(s, id, at.saturating_sub(1), 1, false)?;
     }
-    Ok(json!({ "id": frame.0, "caret": local }))
+    let mut out = json!({ "id": frame.0, "caret": local });
+    super::Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 /// The frame the Type tool edits, its anchor and its caret, when that is another of the `frames` of the story of `id`.
@@ -469,11 +555,11 @@ fn only_text(nodes: Vec<Node>) -> Option<TextObject> {
 }
 
 /// Measure all the type of `d`, the document of a library item, in the fonts `d` holds: a file does
-/// not keep its measurements.
-pub(super) fn measure_all(d: &mut Document) {
+/// not keep its measurements. Return warnings and optionally record designs whose wrap changed.
+pub(super) fn measure_all(d: &mut Document, rewrapped_designs: Option<&mut BTreeSet<String>>) -> Vec<String> {
     let fonts = d.composite_fonts.clone();
     let _fonts = FontDb::global().lend_document_composite_fonts(&fonts);
-    Session::refresh_text_bounds(d);
+    Session::measure_and_wrap_text(d, false, rewrapped_designs)
 }
 
 /// Lay out `t`, type of `d`, in the composite fonts `d` holds.

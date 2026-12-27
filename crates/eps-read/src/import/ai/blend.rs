@@ -25,12 +25,25 @@
 //! straight between its keys' centers. A blend whose parts don't agree, whose spacing isn't one of
 //! these, or that doesn't come out as drawn, keeps its drawn steps.
 //!
+//! A key object can hold a blend, or be one: that blend's own art, steps and record come before the
+//! key object's dictionary, among the key objects on `%_` lines, so it is live before the blend
+//! around it is read. The steps drawn hold the inner blend's steps as groups, and each is compared
+//! with the steps that the inner blend lays out there ([`draw_blends`]).
+//!
+//! A large canvas file holds its art at a fraction of its size, and a record's distance with it. The
+//! distance is read in the units the art is read in. Where the art is read at that fraction and drawn
+//! larger once it is read, a blend that would then make another number of steps is its drawn steps
+//! again ([`DrawnSteps`]): VectorCraft counts Smooth Color's steps from the keys' sizes in points
+//! too, so a small blend can make more steps at its own size. A blend in a symbol is read live too: its
+//! drawn steps are kept under the ids its art has in the document, and put back in the same way.
+//!
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
 //! steps in the same way, with the characters, font, size and paint of its type ([`same_type`]) and
 //! the place, outline, transparency, fills and strokes of each part of a step ([`same_parts`]) compared too. It
 //! is only live where its steps also have the sizes and turns drawn, and keeps its steps where one has
-//! paint the check can't compare (a gradient, a pattern).
+//! paint the check can't compare (a gradient, a pattern) or holds an object it can't (an envelope, a
+//! repeat).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -38,8 +51,10 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{Lerp, blend_expand, blend_steps, depends_on_start, member_pairs_of};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh};
+use vectorcraft_doc::blend::{
+    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, depends_on_start, member_pairs_of,
+};
+use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
     SymbolOverride, TextKind, TextObject,
@@ -57,6 +72,10 @@ const MAX_STEPS: usize = 1000;
 /// The most objects (keys and steps) one blend may lay out to be read live; more keep their
 /// drawn steps.
 pub const MAX_BLEND_OBJECTS: usize = 5_000;
+
+/// How many objects one pass over the symbols or layers of a document lays out for the steps blends
+/// make themselves ([`keep_rescaled_steps`], [`DrawnSteps::put_back`]); a blend past it stays live.
+pub(crate) const MAX_RESCALED_OBJECTS: usize = 500_000;
 /// How far (pt) a step laid out here may be from where the file draws it.
 const PLACE_TOLERANCE: f64 = 0.5;
 /// How far a step's colour (each channel, 0 to 1) may be from the drawn one.
@@ -147,6 +166,243 @@ fn distance(bits: u32) -> Option<f64> {
     (d.is_finite() && d > 0.0).then_some(d)
 }
 
+/// A Specified Distance of `d` points in units `k` times as small, as a record would hold it
+/// ([`distance`]): 0.3 is 3 in units ten times as small and 3 is 0.3 in units ten times as large.
+/// One that a 32-bit float can't hold is the plain product.
+pub(crate) fn scaled_distance(d: f64, k: f64) -> f64 {
+    distance(((d * k) as f32).to_bits()).unwrap_or(d * k)
+}
+
+/// Does `blend` make as many steps between each pair of its keys when it is drawn `k` times as large,
+/// its keys, their strokes and its Specified Distance with it ([`crate::import::scale_art`])? Smooth
+/// Color counts from the keys' sizes in points as well as from their colors, and Specified Distance
+/// has a least distance in points, so either count can change. The steps are counted, not laid out.
+pub fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
+    let NodeKind::Blend { children: keys, spec } = blend else { return true };
+    if k == 1.0 || matches!(spec.spacing, BlendSpacing::Steps(_)) {
+        return true;
+    }
+    steps_scaled(blend, k) == blend_steps(keys, spec)
+}
+
+/// The steps `blend` makes between each pair of its keys when it is drawn `k` times as large; none
+/// for another kind of object.
+fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
+    let mut scaled = Node::new(NodeId(0), blend.clone());
+    crate::import::scale_art(&mut scaled, k, false);
+    if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
+}
+
+/// Does `blend` make as many steps between each pair of its keys as `before` makes at its size, both at
+/// its own size and drawn `k` times as large?
+fn makes_steps_of(blend: &NodeKind, before: &NodeKind, k: f64) -> bool {
+    let counts = steps_scaled(before, 1.0);
+    steps_scaled(blend, 1.0) == counts && steps_scaled(blend, k) == counts
+}
+
+/// How many more objects a pass over a document's art may lay out for the steps blends make themselves,
+/// and the copies made of objects of their keys for those steps.
+#[derive(Debug)]
+pub(crate) struct StepRoom {
+    left: usize,
+    /// How many more objects may be laid out in all, those of blends that stay live after all too.
+    work: usize,
+    copies: Vec<(NodeId, NodeId)>,
+}
+
+/// Where a [`StepRoom`] was before the blends in a blend's keys were laid out.
+struct StepMark {
+    left: usize,
+    copies: usize,
+}
+
+impl Default for StepRoom {
+    fn default() -> Self {
+        Self::new(MAX_RESCALED_OBJECTS)
+    }
+}
+
+impl StepRoom {
+    /// Room for the steps of `left` objects, keys included. Blends that stay live after all can lay out as
+    /// many objects again.
+    pub(crate) fn new(left: usize) -> Self {
+        Self { left, work: left.saturating_mul(2), copies: vec![] }
+    }
+
+    /// The objects of the steps, each as the id of the key's object it is made from and its own, a copy
+    /// of a copy after it.
+    pub(crate) fn copies(&self) -> &[(NodeId, NodeId)] {
+        &self.copies
+    }
+
+    /// [`Self::copies`], taken.
+    pub(crate) fn into_copies(self) -> Vec<(NodeId, NodeId)> {
+        self.copies
+    }
+
+    /// Room for another pass; the copies made so far are kept.
+    pub(crate) fn refill(&mut self) {
+        let copies = std::mem::take(&mut self.copies);
+        *self = Self { copies, ..Self::default() };
+    }
+
+    /// How many objects are left.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The keys and steps of a blend of `keys`, with the steps between each pair of keys, where there is
+    /// room for the objects they hold ([`blend_expand_within`]). The steps' objects have the ids of the
+    /// keys' objects they are made from.
+    fn lay_out(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(Vec<Node>, Vec<usize>)> {
+        let most = self.left.min(self.work);
+        let mut rest = most;
+        let laid = blend_expand_within(keys, spec, &mut rest, true)?;
+        let cost = most - rest;
+        (self.left, self.work) = (self.left - cost, self.work - cost);
+        Some(laid)
+    }
+
+    fn mark(&self) -> StepMark {
+        StepMark { left: self.left, copies: self.copies.len() }
+    }
+
+    /// What was laid out since `mark` isn't in the art: its room is free again, though not its work.
+    fn undo(&mut self, mark: &StepMark) {
+        self.left = mark.left;
+        self.copies.truncate(mark.copies);
+    }
+
+    /// `step`, whose objects have the ids of the keys' objects they are made from, copied by `reid`. The
+    /// copy has no link to a graphic style: the caller links it, where it has that style's look
+    /// ([`super::link_copies`]).
+    fn copy(&mut self, step: &Node, reid: &mut dyn FnMut(&Node) -> Node) -> Node {
+        let mut copy = reid(step);
+        self.pair(step, &mut copy);
+        copy
+    }
+
+    fn pair(&mut self, from: &Node, copy: &mut Node) {
+        if from.id != NodeId(0) && from.id != copy.id {
+            self.copies.push((from.id, copy.id));
+        }
+        if let Some(extras) = copy.extras_if_any() {
+            extras.graphic_style = None;
+            if let (Some(from), Some(mask)) = (from.extras().mask.as_ref(), extras.mask.as_mut()) {
+                self.pair(&from.art, Arc::make_mut(&mut mask.art));
+            }
+        }
+        if let (Some(from), Some(children)) = (from.children(), copy.children_mut()) {
+            for (from, c) in from.iter().zip(children) {
+                self.pair(from, Arc::make_mut(c));
+            }
+        }
+    }
+}
+
+/// What `known` says of the objects that `copies` ([`StepRoom::copies`]) are made from, for each copy of
+/// one, in the order of `copies`.
+pub(crate) fn for_copies<T: Clone>(copies: &[(NodeId, NodeId)], known: &HashMap<NodeId, T>) -> Vec<(NodeId, T)> {
+    // The object of the file that a copy of a copy is made from.
+    let mut first: HashMap<NodeId, NodeId> = HashMap::new();
+    copies
+        .iter()
+        .filter_map(|(from, copy)| {
+            let from = first.get(from).copied().unwrap_or(*from);
+            let of = known.get(&from)?.clone();
+            first.insert(*copy, from);
+            Some((*copy, of))
+        })
+        .collect()
+}
+
+/// The objects a blend of `keys` lays out, each with whether it is a key; the steps are copied by
+/// `reid`. `ends`: what the keys have become, placed as the keys are. `None` when it would lay out more
+/// objects than there is `room` for.
+fn laid_out(
+    keys: &[Arc<Node>],
+    ends: Option<&[Arc<Node>]>,
+    spec: &BlendSpec,
+    room: &mut StepRoom,
+    reid: &mut dyn FnMut(&Node) -> Node,
+) -> Option<Vec<(bool, Arc<Node>)>> {
+    let (laid, counts) = room.lay_out(keys, spec)?;
+    let places = if ends.is_some() { blend_key_transforms(keys, spec) } else { vec![] };
+    let mut laid = laid.into_iter();
+    let mut children = Vec::with_capacity(laid.len());
+    for i in 0..keys.len() {
+        let Some(key) = laid.next() else { break };
+        let end = ends.and_then(|ends| ends.get(i)).map(|end| {
+            let mut end = Node::clone(end);
+            if let Some(place) = places.get(i).filter(|place| **place != kurbo::Affine::IDENTITY) {
+                end.transform(*place, false);
+            }
+            end
+        });
+        children.push((true, Arc::new(end.unwrap_or(key))));
+        let steps = laid.by_ref().take(counts.get(i).copied().unwrap_or(0));
+        children.extend(steps.map(|step| (false, Arc::new(room.copy(&step, reid)))));
+    }
+    Some(children)
+}
+
+/// Make each live blend in `n` (opacity masks included) that would make another number of steps when
+/// it is drawn `k` times as large ([`same_steps_scaled`]) a group of the steps it makes now, each
+/// copied by `reid`; its keys keep their ids. So is a blend that would make another number of them once
+/// blends in its keys are their steps. Whether there is one. A blend that would lay out more
+/// objects than there is `room` for stays live, with all it holds: the steps of blends in keys are blends
+/// again, and their room is free again. Only the objects on the way to a blend are copied.
+pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, room: &mut StepRoom, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+    fn keep_children(n: &mut Node, k: f64, room: &mut StepRoom, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+        let mut kept = false;
+        for c in n.children_mut().into_iter().flatten() {
+            kept |= keep_rescaled_steps(c, k, room, reid);
+        }
+        kept
+    }
+    let mut blends = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| blends |= matches!(c.kind, NodeKind::Blend { .. }));
+    if !blends || !(k.is_finite() && k > 0.0) {
+        return false;
+    }
+    let n = Arc::make_mut(n);
+    let mut kept = false;
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        kept |= keep_rescaled_steps(&mut mask.art, k, room, reid);
+    }
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return keep_children(n, k, room, reid) || kept;
+    }
+    let live = n.kind.clone();
+    let NodeKind::Blend { children: keys, spec } = &live else { return kept };
+    let same = same_steps_scaled(&live, k);
+    let mark = room.mark();
+    if same {
+        if !keep_children(n, k, room, reid) {
+            return kept;
+        }
+        if makes_steps_of(&n.kind, &live, k) {
+            return true;
+        }
+    }
+    let ends = n.children().filter(|_| same).map(|keys| keys.as_slice());
+    let Some(laid) = laid_out(keys, ends, spec, room, reid) else {
+        n.kind = live;
+        room.undo(&mark);
+        return kept;
+    };
+    let mut children = Vec::with_capacity(laid.len());
+    for (key, mut c) in laid {
+        if !(key && same) {
+            keep_rescaled_steps(&mut c, k, room, reid);
+        }
+        children.push(c);
+    }
+    n.kind = NodeKind::Group { children, clip: false };
+    true
+}
+
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
 fn record_ids(words: &[u32]) -> Option<Vec<String>> {
     let count = usize::try_from(*words.get(10)?).ok().filter(|c| (2..=MAX_KEYS).contains(c))?;
@@ -170,8 +426,10 @@ fn record_ids(words: &[u32]) -> Option<Vec<String>> {
 ///
 /// `budget`: how many more objects blends may lay out in this import; a blend that would lay out
 /// more isn't made live (each blend is laid out twice, once per orientation, and checked against
-/// its drawn steps, so a file of huge blends mustn't stall the import). In a blend of type an object
-/// counts as more than one by the type, members and anchors in it ([`blend_cost`]), and in other blends
+/// its drawn steps, so a file of huge blends mustn't stall the import). In a blend of type, or one
+/// whose key objects hold blends, an object counts as more than one by the type, members and anchors
+/// in it ([`blend_cost`]), and the steps of the blends in each of its steps count the same way
+/// ([`nested_cost`]) before any of them is laid out. In other blends it counts as more than one
 /// by the members and anchors past those drawn ([`paths_cost`]). Once a blend without type matches
 /// the drawn step count, it spends at least two units per drawn object, capped by the remaining
 /// budget. This pays for counting the steps even if the drawn steps cannot be compared. A budget
@@ -256,7 +514,8 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         *budget -= cost;
         return None;
     };
-    if keys.iter().chain(&drawn).any(|n| holds_type(n)) {
+    let nested = keys.iter().any(|k| holds_blend(k));
+    if nested || keys.iter().chain(&drawn).any(|n| holds_type(n)) {
         *budget -= cost;
     } else {
         paths_cost(&keys, &steps, &drawn, budget)?;
@@ -268,18 +527,32 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     // of them all, but for a blend of type, whose steps stay as drawn: it takes their place after
     // the layers are compared with the page.
     let typed = drawn.iter().any(|d| !d.texts.is_empty());
-    let fits: Vec<(f64, BlendSpec, Vec<Node>)> = [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath]
-        .into_iter()
-        .filter_map(|orientation| {
-            let spec = BlendSpec { orientation, ..spec.clone() };
-            let mut laid = blend_expand(&keys, &spec);
-            laid.iter_mut().for_each(measure_type_in);
-            #[cfg(any(test, feature = "work-count"))]
-            BLEND_WORK.with(|w| w.set((w.get().0.saturating_add(laid.len()), w.get().1)));
-            let off = how_far(&laid, &drawn, false)?;
-            Some((off, spec, laid))
-        })
-        .collect();
+    let mut layouts: Vec<(BlendSpec, Vec<Node>)> = Vec::with_capacity(2);
+    // Every step holds the blends of the key it copies: their steps are counted, by what is in them,
+    // for both layouts before any of them is laid out, as a turned step can hold another number of
+    // them. A blend without room for those of both takes nothing for them.
+    let mut inner = 0;
+    for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+        let spec = BlendSpec { orientation, ..spec.clone() };
+        let mut laid = blend_expand(&keys, &spec);
+        laid.iter_mut().for_each(measure_type_in);
+        count_laid(laid.len());
+        if nested {
+            inner += nested_cost(&laid, budget.saturating_sub(inner))?;
+        }
+        layouts.push((spec, laid));
+    }
+    *budget -= inner;
+    let mut fits: Vec<(f64, BlendSpec, Vec<Node>)> = Vec::with_capacity(2);
+    for (spec, mut laid) in layouts {
+        // The inner steps are compared with the drawn ones.
+        if nested {
+            laid.iter_mut().for_each(draw_blends);
+        }
+        if let Some(off) = how_far(&laid, &drawn, false) {
+            fits.push((off, spec, laid));
+        }
+    }
     let as_drawn: Vec<&(f64, BlendSpec, Vec<Node>)> = fits.iter().filter(|(_, _, laid)| how_far(laid, &drawn, true).is_some()).collect();
     as_drawn
         .iter()
@@ -317,12 +590,187 @@ pub(crate) struct TypedBlend {
 pub struct TypedBlends {
     pub(super) blends: Vec<TypedBlend>,
     pub(super) budget: usize,
+    /// How many times as large the layers are drawn once they are read ([`Self::drawn_at`]);
+    /// `None`: they are read at their size.
+    pub(super) grown: Option<f64>,
+}
+
+/// The live blends whose step count can change with their size (every spacing but Specified Steps),
+/// by id, each with its steps as the file draws them, in the units they were read in.
+#[derive(Debug, Default)]
+pub struct DrawnSteps(HashMap<NodeId, Vec<Arc<Node>>>);
+
+impl DrawnSteps {
+    /// Remember the group `steps`, the drawn steps that live blend `blend` takes the place of.
+    pub(super) fn remember(&mut self, blend: &Node, steps: NodeKind) {
+        if let (NodeKind::Blend { spec, .. }, NodeKind::Group { children, .. }) = (&blend.kind, steps)
+            && !matches!(spec.spacing, BlendSpacing::Steps(_))
+        {
+            self.0.insert(blend.id, children);
+        }
+    }
+
+    /// Are there none?
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Remember `steps` for the live blend `blend`.
+    pub(super) fn insert(&mut self, blend: NodeId, steps: Vec<Arc<Node>>) {
+        self.0.insert(blend, steps);
+    }
+
+    /// The blends with their steps, the last one read first: a blend that is in the steps of another
+    /// was read before it, so it comes after it.
+    pub(super) fn into_last_read_first(self) -> Vec<(NodeId, Vec<Arc<Node>>)> {
+        let mut all: Vec<_> = self.0.into_iter().collect();
+        all.sort_unstable_by_key(|(blend, _)| std::cmp::Reverse(*blend));
+        all
+    }
+
+    /// Forget the steps of the blends that `keep` turns down.
+    pub(super) fn retain(&mut self, keep: impl Fn(&[Arc<Node>]) -> bool) {
+        self.0.retain(|_, steps| keep(steps));
+    }
+
+    /// The remembered steps: what is done to the document's objects once they are all read is done to
+    /// these too.
+    pub(crate) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
+        self.0.values().flatten()
+    }
+
+    /// [`Self::objects`], to change.
+    pub(super) fn objects_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
+        self.0.values_mut().flatten()
+    }
+
+    /// `n`, art of a symbol, with the drawn steps its blends become when it is drawn `k` times as large
+    /// ([`Self::put_back`], with no steps laid out); `None` when none does.
+    pub(super) fn at_scale(&self, n: &Node, k: f64) -> Option<Arc<Node>> {
+        if self.0.is_empty() || k == 1.0 {
+            return None;
+        }
+        let mut art = Arc::new(n.clone());
+        self.put_back([&mut art], k, false, &mut StepRoom::new(0), &mut Node::clone).then_some(art)
+    }
+
+    /// The blends of `art` that would make another number of steps when it is drawn `k` times as
+    /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
+    /// before it is drawn so. So is a blend whose count changes with its keys, when a blend among them
+    /// is its steps again. One of those without remembered steps is the steps it makes itself, copied by
+    /// `reid`, with its keys as they are then; where it would lay out more objects than there is `room`
+    /// for, it stays live, with all it holds. With `own_size` (the layers of data VectorCraft wrote), the art of
+    /// a mask that doesn't move with its object is at its size already, unless it is marked as compact.
+    /// Is there one? The steps are as the file nests them: the caller holds the document to its caps
+    /// after.
+    pub(crate) fn put_back<'a>(
+        &self,
+        art: impl IntoIterator<Item = &'a mut Arc<Node>>,
+        k: f64,
+        own_size: bool,
+        room: &mut StepRoom,
+        reid: &mut dyn FnMut(&Node) -> Node,
+    ) -> bool {
+        if self.0.is_empty() || k == 1.0 || !(k.is_finite() && k > 0.0) {
+            return false;
+        }
+        let mut put = PutBack { steps: &self.0, k, own_size, room, reid };
+        let mut back = false;
+        for n in art {
+            back |= put.walk(n, k);
+        }
+        back
+    }
+}
+
+/// What [`DrawnSteps::put_back`] puts back, and into what.
+struct PutBack<'a> {
+    steps: &'a HashMap<NodeId, Vec<Arc<Node>>>,
+    /// How many times as large the art, and the masks that scale, are drawn.
+    k: f64,
+    own_size: bool,
+    room: &'a mut StepRoom,
+    reid: &'a mut dyn FnMut(&Node) -> Node,
+}
+
+impl PutBack<'_> {
+    fn walk_children(&mut self, n: &mut Node, at: f64) -> bool {
+        let mut back = false;
+        for c in n.children_mut().into_iter().flatten() {
+            back |= self.walk(c, at);
+        }
+        back
+    }
+
+    /// `at`: how many times as large `n` is drawn.
+    fn walk(&mut self, n: &mut Arc<Node>, at: f64) -> bool {
+        let n = Arc::make_mut(n);
+        let mut back = false;
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let at = match mask.linked {
+                true => at,
+                false if self.own_size && !mask.art.extras().compact_unlinked_mask => 1.0,
+                false => self.k,
+            };
+            back |= self.walk(&mut mask.art, at);
+        }
+        if !matches!(n.kind, NodeKind::Blend { .. }) {
+            return self.walk_children(n, at) || back;
+        }
+        let live = n.kind.clone();
+        let drawn = self.steps.get(&n.id);
+        let mark = self.room.mark();
+        if drawn.is_none() || same_steps_scaled(&live, at) {
+            if !self.walk_children(n, at) {
+                return back;
+            }
+            // With its new keys it still makes the steps drawn, between each pair and at both sizes.
+            if makes_steps_of(&n.kind, &live, at) {
+                return true;
+            }
+        }
+        if let Some(drawn) = drawn {
+            // The keys leave with the steps laid out in them.
+            n.kind = NodeKind::Group { children: drawn.clone(), clip: false };
+            self.room.undo(&mark);
+            self.walk_children(n, at);
+            return true;
+        }
+        let laid = match &live {
+            NodeKind::Blend { children: keys, spec } => laid_out(keys, n.children().map(|keys| keys.as_slice()), spec, self.room, self.reid),
+            _ => None,
+        };
+        let Some(laid) = laid else {
+            n.kind = live;
+            self.room.undo(&mark);
+            return back;
+        };
+        let mut children = Vec::with_capacity(laid.len());
+        for (key, mut c) in laid {
+            if !key {
+                keep_rescaled_steps(&mut c, at, self.room, self.reid);
+            }
+            children.push(c);
+        }
+        n.kind = NodeKind::Group { children, clip: false };
+        true
+    }
 }
 
 impl TypedBlends {
+    /// The layers are drawn `k` times as large once they are read.
+    pub(crate) fn drawn_at(&mut self, k: f64) {
+        self.grown = Some(k);
+    }
+
     /// The text slots of the waiting blends' key objects.
     pub(crate) fn slots(&self) -> HashSet<NodeId> {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
+    }
+
+    /// The ids of the groups [`Self::own_art`] gives.
+    pub(crate) fn own_groups(&self) -> HashSet<NodeId> {
+        self.blends.iter().map(|b| b.edit).collect()
     }
 
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
@@ -349,7 +797,7 @@ impl TypedBlends {
     pub(crate) fn take_as_drawn(&mut self, slots: &HashSet<NodeId>) -> Self {
         let (taken, waiting) = std::mem::take(&mut self.blends).into_iter().partition(|b| b.slots.iter().any(|s| slots.contains(s)));
         self.blends = waiting;
-        Self { blends: taken, budget: 0 }
+        Self { blends: taken, budget: 0, grown: self.grown }
     }
 
     /// Does no blend wait?
@@ -363,14 +811,15 @@ impl TypedBlends {
     }
 
     /// Make each blend live where it comes out as its drawn steps ([`live_blend`]), now that its text
-    /// slots hold their type: `part_of` gives the one object that a part of a blend became (a part
+    /// slots hold their type, and makes as many steps at the size the layers are then drawn at
+    /// ([`same_steps_scaled`]): `part_of` gives the one object that a part of a blend became (a part
     /// that isn't a text slot is itself), if it is one. The live blend takes the place of the drawn
     /// steps under their id, with all they carry. A blend keeps its drawn steps where its keys or its
     /// steps hold threaded type, its steps an object bound to a variable or held by an Asset Export
     /// asset, or area type wraps around it ([`wrapped_around`]). The blend's own art leaves the document
     /// either way. Returns how many kept their drawn steps.
     pub(crate) fn settle(self, doc: &mut Document, part_of: impl Fn(NodeId) -> Option<NodeId>) -> usize {
-        let Self { blends, mut budget } = self;
+        let Self { blends, mut budget, grown } = self;
         if blends.is_empty() {
             return 0;
         }
@@ -399,7 +848,7 @@ impl TypedBlends {
                     return None;
                 }
                 let roles = roles.into_iter().filter_map(|(id, role)| Some((part_of(id)?, role))).collect();
-                live_blend(own, steps, &record, &roles, &mut budget)
+                live_blend(own, steps, &record, &roles, &mut budget).filter(|kind| same_steps_scaled(kind, grown.unwrap_or(1.0)))
             });
             if let Some(own) = &own {
                 own.walk(&mut |n| {
@@ -424,20 +873,42 @@ impl TypedBlends {
 }
 
 /// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
-/// that has, when the layers also hold area type to wrap around them. Area type keeps out of the
-/// outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+/// that has, when the layers also hold area type to wrap around them: any outside the innermost
+/// object with options around the picked one, also in another group with options. Area type keeps out
+/// of the outline of each step of a blend read as drawn, and out of the bounds of a live blend.
 pub fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
-    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut (HashSet<NodeId>, bool)) {
-        let wrapped = wrapped || (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }));
-        if wrapped && is(n) {
-            out.0.insert(n.id);
-        }
-        out.1 |= !wrapped && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
-        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
+    #[derive(Default)]
+    struct Found {
+        /// How many area type objects that have no text wrap options themselves were met.
+        texts: usize,
+        /// How many of them are in each object with options.
+        held: Vec<usize>,
+        /// The picked objects, each with the place in `held` of the innermost object with options.
+        picked: Vec<(NodeId, usize)>,
     }
-    let mut out = (HashSet::new(), false);
-    doc.layers.iter().for_each(|l| find(l, false, is, &mut out));
-    if out.1 { out.0 } else { HashSet::new() }
+    fn find(n: &Node, around: Option<usize>, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
+        let own = (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. })).then_some(out.held.len());
+        if own.is_some() {
+            out.held.push(0);
+        }
+        let around = own.or(around);
+        if let Some(at) = around
+            && is(n)
+        {
+            out.picked.push((n.id, at));
+        }
+        let before = out.texts;
+        out.texts += usize::from(own.is_none() && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+        n.children().into_iter().flatten().for_each(|c| find(c, around, is, out));
+        let inside = out.texts - before;
+        if let Some(held) = own.and_then(|at| out.held.get_mut(at)) {
+            *held = inside;
+        }
+    }
+    let mut out = Found::default();
+    doc.layers.iter().for_each(|l| find(l, None, is, &mut out));
+    let Found { texts, held, picked } = out;
+    picked.into_iter().filter(|(_, at)| held.get(*at).is_some_and(|held| texts > *held)).map(|(id, _)| id).collect()
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -652,23 +1123,28 @@ fn step_work(a: &Node, b: &Node) -> usize {
 /// of it is laid out or measured: once per orientation, each key and as many steps as are drawn, each
 /// as the heaviest step between two keys ([`step_work`]), and the drawn steps that hold type, which
 /// is measured. An object counts as one and more by what is in it ([`OBJECT_WORK`]); in a blend
-/// without type, as one ([`paths_cost`] counts what is in it once its steps are counted). `None` when it
-/// is more than `budget`.
+/// without type or a blend in its keys, as one ([`paths_cost`] counts what is in it once its steps are
+/// counted). `None` when it is more than `budget`.
 fn blend_cost(keys: &[Arc<Node>], drawn: &[Arc<Node>], budget: usize) -> Option<usize> {
     // Each drawn step counts as one object at least: past the budget, none is gone through.
     let least = Some(drawn.len().saturating_mul(2)).filter(|cost| *cost <= budget)?;
-    if !keys.iter().chain(drawn).any(|n| holds_type(n)) {
+    if !keys.iter().chain(drawn).any(|n| holds_type(n)) && !keys.iter().any(|k| holds_blend(k)) {
         return Some(least);
     }
-    let add = usize::saturating_add;
+    let type_drawn = drawn.iter().filter(|d| holds_type(d)).map(|d| object_work(d)).fold(0, usize::saturating_add);
+    laid_cost(keys, drawn.len(), type_drawn, budget)
+}
+
+/// [`blend_cost`] of a blend of `keys` drawn as `drawn` objects, by what is in its keys, with the
+/// work `type_drawn` of the drawn steps that hold type.
+pub fn laid_cost(keys: &[Arc<Node>], drawn: usize, type_drawn: usize, budget: usize) -> Option<usize> {
     let laid = |work: usize| work.max(OBJECT_WORK);
     let within = |work: usize| Some(work.div_ceil(OBJECT_WORK)).filter(|cost| *cost <= budget);
-    let own = keys.iter().map(|k| laid(object_work(k))).fold(0, add).saturating_mul(2);
-    let type_drawn = drawn.iter().filter(|d| holds_type(d)).map(|d| object_work(d)).fold(own, add);
+    let own = keys.iter().map(|k| laid(object_work(k))).fold(0, usize::saturating_add).saturating_mul(2).saturating_add(type_drawn);
     // The pairs of heavy keys aren't gone through when the keys alone take too much.
-    within(type_drawn)?;
+    within(own)?;
     let step = keys.windows(2).filter_map(|w| <&[Arc<Node>; 2]>::try_from(w).ok()).map(|[a, b]| laid(step_work(a, b))).max().unwrap_or(0);
-    within(type_drawn.saturating_add(step.saturating_mul(drawn.len().saturating_sub(keys.len())).saturating_mul(2)))
+    within(own.saturating_add(step.saturating_mul(drawn.saturating_sub(keys.len())).saturating_mul(2)))
 }
 
 /// The contours of a path without a live shape or of a compound path, in pairing order.
@@ -792,14 +1268,98 @@ pub fn holds_type(n: &Node) -> bool {
     any_node(n, &|n| matches!(n.kind, NodeKind::Text(_)))
 }
 
+/// Is `n` a blend, or does it hold one?
+pub fn holds_blend(n: &Node) -> bool {
+    any_node(n, &|n| matches!(n.kind, NodeKind::Blend { .. }))
+}
+
+/// How many objects the steps of the blends in the steps `laid` of a blend count as, once, by what is
+/// in them ([`InnerSteps`], in units of [`OBJECT_WORK`]), without laying one out. `None` when it is
+/// more than `budget`. The objects of `laid` are counted already, but a blend that holds others goes
+/// through theirs too, so its objects count again for each level of blends in it. That is counted
+/// first: past the budget, no step is.
+pub fn nested_cost(laid: &[Node], budget: usize) -> Option<usize> {
+    let within = |work: usize| Some(work.div_ceil(OBJECT_WORK)).filter(|cost| *cost <= budget);
+    let again = laid.iter().map(|n| object_work(n).saturating_mul(blend_levels(n).saturating_sub(1))).fold(0, usize::saturating_add);
+    within(again)?;
+    within(laid.iter().map(|n| InnerSteps::of(n).work).fold(again, usize::saturating_add))
+}
+
+/// How many blends deep `n` is: 0 without one.
+fn blend_levels(n: &Node) -> usize {
+    let inside = n.children().into_iter().flatten().map(|c| blend_levels(c)).max().unwrap_or(0);
+    inside.saturating_add(usize::from(matches!(n.kind, NodeKind::Blend { .. })))
+}
+
+/// The steps that the blends in an object lay out, at any depth.
+struct InnerSteps {
+    /// How many blends deep the object is ([`blend_levels`]).
+    levels: usize,
+    /// How many steps they are. A blend in a step makes the most it can at any size
+    /// ([`blend_steps_made`]).
+    made: usize,
+    /// The work of the heaviest one, at least [`OBJECT_WORK`]: what it draws ([`step_work`]), once
+    /// more for each level of blends in the key objects it is made of.
+    step: usize,
+    /// The work of all of them: each step between two key objects as the heaviest there, and each
+    /// step of a blend in a step as the heaviest of the blends in the key objects.
+    work: usize,
+}
+
+impl InnerSteps {
+    fn of(n: &Node) -> Self {
+        let none = Self { levels: 0, made: 0, step: OBJECT_WORK, work: 0 };
+        let inside = n.children().into_iter().flatten().map(|c| Self::of(c)).fold(none, |a, b| Self {
+            levels: a.levels.max(b.levels),
+            made: a.made.saturating_add(b.made),
+            step: a.step.max(b.step),
+            work: a.work.saturating_add(b.work),
+        });
+        let NodeKind::Blend { children: keys, spec } = &n.kind else { return inside };
+        let levels = inside.levels.saturating_add(1);
+        let made = blend_steps_made(n);
+        let (mut step, mut work, mut copied) = (inside.step, inside.work, made.saturating_sub(inside.made));
+        for ((a, b), steps) in keys.iter().zip(keys.iter().skip(1)).zip(blend_steps(keys, spec)) {
+            let each = step_work(a, b).saturating_mul(levels).max(OBJECT_WORK);
+            step = step.max(each);
+            work = work.saturating_add(each.saturating_mul(steps));
+            copied = copied.saturating_sub(steps);
+        }
+        Self { levels, made, step, work: work.saturating_add(copied.saturating_mul(inside.step)) }
+    }
+}
+
+/// Make each blend in `n`, at any depth, the group of its steps, as a file draws it: without fills or
+/// strokes of its own, which a step between a blend and a painted object can have.
+fn draw_blends(n: &mut Node) {
+    if let NodeKind::Blend { children, spec } = &n.kind {
+        let laid = blend_expand(children, spec);
+        count_laid(laid.len().saturating_sub(children.len()));
+        *n = expanded_group_with_children(n, laid);
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| holds_blend(c)) {
+        draw_blends(Arc::make_mut(c));
+    }
+}
+
+/// Count `objects` as laid out by blends ([`blend_work`], tests).
+fn count_laid(objects: usize) {
+    #[cfg(any(test, feature = "work-count"))]
+    BLEND_WORK.with(|w| w.set((w.get().0.saturating_add(objects), w.get().1)));
+    #[cfg(not(any(test, feature = "work-count")))]
+    let _ = objects;
+}
+
 /// Does `n` hold what is the same as no other in the check of a blend with type: a gradient or a pattern
 /// ([`same_fill`]) of an object, of the frame or path of type, of its characters, of a change to a
 /// symbol's art or of an image mask, an opacity mask ([`same_state`]), type that wraps around other
-/// objects ([`same_type`]), or live art ([`same_shown`])? The members of a compound path aren't looked
-/// at: the check compares their outlines alone.
+/// objects ([`same_type`]), or live art other than a blend ([`same_shown`])? The members of a compound
+/// path aren't looked at: the check compares their outlines alone. Nor are a blend's own fills and
+/// strokes, which its steps are drawn without ([`draw_blends`]).
 fn holds_uncompared(n: &Node) -> bool {
     let other = |p: &Paint| matches!(paint(p), Fill::Other);
     let any = |items: &[AppearanceItem]| items.iter().any(|i| other(i.paint()));
+    let blend = matches!(n.kind, NodeKind::Blend { .. });
     let own = match &n.kind {
         NodeKind::Text(t) => {
             !t.wrap.is_empty()
@@ -809,9 +1369,11 @@ fn holds_uncompared(n: &Node) -> bool {
         NodeKind::SymbolInstance { .. } => n.extras().symbol_overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(other)),
         NodeKind::Image(_) => n.extras().colorize.as_deref().is_some_and(other),
         NodeKind::PlacedDocument(_) | NodeKind::Mesh(_) => false,
-        _ => !is_group(n) && !is_shape(n),
+        _ => !is_group(n) && !is_shape(n) && !blend,
     };
-    own || any(&n.appearance.items) || n.extras().mask.is_some() || (is_group(n) && n.children().into_iter().flatten().any(|c| holds_uncompared(c)))
+    own || (!blend && any(&n.appearance.items))
+        || n.extras().mask.is_some()
+        || ((is_group(n) || blend) && n.children().into_iter().flatten().any(|c| holds_uncompared(c)))
 }
 
 /// [`measure_type_in`] for a shared object, copied only when it holds type.
@@ -948,15 +1510,17 @@ fn moved_by(from: &PathData, to: &PathData) -> Option<kurbo::Vec2> {
 }
 
 /// What the reader makes of a blend written as the key objects `keys`, named by `ids` in their
-/// order, the spine `spine` (`None`: no spine part), the record `bytes` and the drawn steps `drawn`:
-/// the live blend's settings, or `None` where it keeps the drawn steps. Takes from `budget` as
-/// [`live_blend`] does.
+/// order, the spine `spine` (`None`: no spine part), the record `bytes` and the drawn steps `drawn`,
+/// in data whose layers draw `grown` times as large: the live blend's settings as read, or `None`
+/// where it keeps the drawn steps, read as written or `grown` times as large. Takes from `budget` as
+/// [`live_blend`] does for one reading.
 pub fn blend_reads(
     keys: &[Arc<Node>],
     ids: &[String],
     spine: Option<&PathData>,
     bytes: &[u8],
     drawn: &[Node],
+    grown: f64,
     budget: &mut usize,
 ) -> Option<BlendSpec> {
     let record = record(bytes)?;
@@ -973,10 +1537,20 @@ pub fn blend_reads(
     }
     let edit = Node::new(NodeId(u64::MAX - 1), NodeKind::Group { children: parts, clip: false });
     let drawn = Node::new(NodeId(u64::MAX - 2), NodeKind::Group { children: drawn.iter().cloned().map(Arc::new).collect(), clip: false });
-    match live_blend(&edit, &drawn, &record, &roles, budget)? {
-        NodeKind::Blend { spec, .. } => Some(*spec),
-        _ => None,
+    let mut left = *budget;
+    let NodeKind::Blend { spec, .. } = live_blend(&edit, &drawn, &record, &roles, budget)? else { return None };
+    if grown != 1.0 {
+        let grow = |mut n: Node| {
+            crate::import::scale_art(&mut n, grown, false);
+            n
+        };
+        let mut record = record;
+        if let Some(BlendSpacing::Distance(d)) = &mut record.spacing {
+            *d = scaled_distance(*d, grown);
+        }
+        live_blend(&grow(edit), &grow(drawn), &record, &roles, &mut left)?;
     }
+    Some(*spec)
 }
 
 /// The anchor of `spine`'s first subpath each key's centre sits on (within a point), each a
@@ -1357,12 +1931,16 @@ struct Marks {
     dots: bool,
     /// Where its subpaths start and which way and in which order they run ([`draws_from_start`]).
     starts: bool,
+    /// Where its open subpaths end, as a stroke does: with a cap, or with a join where a closed one
+    /// closes.
+    ends: bool,
 }
 
 impl Marks {
     /// These, with what `n` draws.
     fn with(self, n: &Node) -> Self {
-        Self { dots: self.dots || draws_dots(n), starts: self.starts || draws_from_start(n) }
+        let ends = self.ends || n.appearance.items.iter().any(|i| drawn_stroke(i).is_some());
+        Self { dots: self.dots || draws_dots(n), starts: self.starts || draws_from_start(n), ends }
     }
 }
 
@@ -1379,10 +1957,11 @@ fn max_anchor_pairs(steps: usize) -> usize {
 /// subpath ([`is_convex`]). Every anchor is compared, however many there are. Subpaths of no extent
 /// don't count where one of the two has more subpaths than the other, except those that a stroke draws
 /// as dots. Where `marks` depend on where the subpaths start, there are as many in the same order,
-/// each run from the same place in the same direction. `pairs` is how many more pairs of anchors the
-/// check may go through.
+/// each run from the same place in the same direction. Where they show where the subpaths end, an open
+/// one isn't the same as a closed one. `pairs` is how many more pairs of anchors the check may go
+/// through.
 fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
-    let Marks { dots, starts } = marks;
+    let Marks { dots, starts, ends } = marks;
     let rule = area_rule(a);
     let [mut s, mut t] = [a, b].map(|n| {
         let mut subpaths = vec![];
@@ -1415,7 +1994,9 @@ fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
             if (j != i && !spend(pairs, 1)) || used.get(j).copied().unwrap_or(true) {
                 return false;
             }
-            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, starts, pairs))
+            t.get(j).is_some_and(|t| {
+                (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && (!ends || s.closed == t.closed) && same_subpath(s, t, starts, pairs)
+            })
         });
         let Some(j) = found else { return false };
         if let Some(used) = used.get_mut(j) {
@@ -1640,21 +2221,27 @@ fn same_state(a: &Node, b: &Node) -> bool {
             || !is_group(b)
             || (a.isolate == b.isolate
                 && (a.knockout == Knockout::On) == (b.knockout == Knockout::On)
-                && same_items(&a.appearance.items, &b.appearance.items)))
+                && same_items(&a.appearance.items, &b.appearance.items)
+                && painted_below(a) == painted_below(b)))
+}
+
+/// How many fills and strokes object `n` shows below its contents. Contents without a paint count as
+/// others do: color glyphs and inline graphics show without one.
+fn painted_below(n: &Node) -> usize {
+    n.appearance.split_contents().0.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).count()
 }
 
 /// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
-/// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, paths
-/// of one outline ([`same_shape`], within `pairs`), and other objects that show the same
-/// ([`same_shown`])? What type says and how it is set is compared by [`same_type`].
+/// tolerance, with the same transparency, fills and strokes, as many of them below its contents, those
+/// that aren't type of one size, paths of one outline ([`same_shape`], within `pairs`), and other
+/// objects that show the same ([`same_shown`])? What type says and how it is set is compared by
+/// [`same_type`].
 fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
     let place = |a: Option<Point>, b: Option<Point>| match (a, b) {
         (Some(x), Some(y)) => near(x, y),
         (x, y) => x.is_none() && y.is_none(),
     };
-    // A path of several subpaths is read back as a compound path.
-    let kind = |a: &Node, b: &Node| (is_shape(a) && is_shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
     // What the strokes and effects of each object that is open, and of those round it, draw of a path: a
     // group's go along the paths in it.
     let mut open: Vec<Marks> = vec![];
@@ -1670,10 +2257,11 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
                 true
             }
             (Part::Leaf(x, at, size), Part::Leaf(y, other_at, other_size)) => {
-                kind(x, y)
-                    && place(*at, *other_at)
+                place(*at, *other_at)
                     && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
                     && same_items(&x.appearance.items, &y.appearance.items)
+                    // A path has no contents, and the place it can store for them draws nothing.
+                    && (is_shape(x) || painted_below(x) == painted_below(y))
                     && same_shown(x, y)
                     && (!is_shape(x) || same_shape(x, y, round(&open).with(x), pairs))
             }
@@ -2043,12 +2631,18 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
 }
 
 /// Are the objects `laid` that overlap painted in the order of their numbers in `order`? Each pair
-/// painted the other way takes one from `pairs`; past them, the order isn't kept.
+/// painted the other way takes one from `pairs`; past them, the order isn't kept. An object that holds
+/// a symbol instance counts as over every other: the symbol's art isn't at hand to measure.
 fn keeps_order(laid: &[Drawn], order: &[usize], pairs: &Cell<usize>) -> bool {
     if order.is_sorted() {
         return true;
     }
-    let placed: Vec<(usize, Option<craft_geom::Rect>)> = order.iter().map(|&i| (i, laid.get(i).and_then(|l| l.node.visual_bounds()))).collect();
+    let bounds = |n: &Node| {
+        let mut instances = false;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        if instances { None } else { n.visual_bounds() }
+    };
+    let placed: Vec<(usize, Option<craft_geom::Rect>)> = order.iter().map(|&i| (i, laid.get(i).and_then(|l| bounds(l.node)))).collect();
     let apart = |a: Option<craft_geom::Rect>, b: Option<craft_geom::Rect>| {
         a.zip(b).is_some_and(|(a, b)| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
     };
@@ -2114,6 +2708,45 @@ mod tests {
         assert_eq!(hex_bytes(b"4a4B"), Some(vec![0x4a, 0x4b]));
     }
 
+    /// A distance at another scale is the one a record at that scale holds, and comes back the same
+    /// at the first scale; one too small for a 32-bit float is the plain product.
+    #[test]
+    fn a_distance_is_scaled_as_a_record_holds_it() {
+        for (d, tenth) in [(3.0, 0.3), (25.0, 2.5), (0.7, 0.07), (28.346457, 2.8346457)] {
+            assert_eq!(scaled_distance(d, 0.1), tenth);
+            assert_eq!(scaled_distance(tenth, 10.0), d);
+        }
+        assert_eq!(scaled_distance(1e-60, 0.1), 1e-60 * 0.1);
+        assert_eq!(scaled_distance(0.0, 10.0), 0.0);
+    }
+
+    /// Whether a blend makes as many steps at a tenth of its size: Specified Steps always, Smooth
+    /// Color where its colors set the count at both sizes (squares 800 pt apart) and not where the
+    /// tenth is too short for them (20 pt apart), Specified Distance where the tenth of it is at
+    /// least the smallest distance.
+    #[test]
+    fn steps_are_compared_at_another_scale() {
+        let blend = |apart: f64, spacing: BlendSpacing| {
+            let key = |id: u64, x: f64, c: Color| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+                Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
+            };
+            let children = vec![key(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), key(2, apart, Color::rgb(0.0, 0.0, 1.0))];
+            NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..BlendSpec::default() }) }
+        };
+        for (what, apart, spacing, same) in [
+            ("steps", 20.0, BlendSpacing::Steps(3), true),
+            ("smooth, far", 800.0, BlendSpacing::SmoothColor, true),
+            ("smooth, near", 20.0, BlendSpacing::SmoothColor, false),
+            ("distance", 20.0, BlendSpacing::Distance(3.0), true),
+            ("smallest distance", 4.0, BlendSpacing::Distance(0.05), false),
+        ] {
+            let kind = blend(apart, spacing);
+            assert_eq!(same_steps_scaled(&kind, 0.1), same, "{what}");
+            assert!(same_steps_scaled(&kind, 1.0), "{what}");
+        }
+    }
+
     /// An edit group without keys takes nothing from the budget.
     #[test]
     fn a_blend_without_keys_takes_nothing_from_the_budget() {
@@ -2166,6 +2799,240 @@ mod tests {
         let before = STEP_PAIRS_PREPARED.get();
         assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none());
         assert_eq!((budget, STEP_PAIRS_PREPARED.get()), (0, before), "a step without bounds is charged without preparing a pair");
+    }
+
+    /// A file can hold the steps between two compound shapes as plain groups of the same members. The
+    /// blend still comes in live, and its steps are compound shapes.
+    #[test]
+    fn plain_groups_drawn_between_compound_shapes_come_in_as_a_live_blend() {
+        let black = || vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        // A 20 pt square with a 10 pt square in its middle, which cuts a hole in a compound shape.
+        let squares = |id: u64, x: f64, compound: bool| {
+            let square = |id: u64, inset: f64| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x + inset, 40.0 + inset, x + 20.0 - inset, 60.0 - inset));
+                Node::path(NodeId(id), path, black())
+            };
+            let mut inner = square(id * 100 + 1, 5.0);
+            if compound {
+                inner.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Exclude;
+            }
+            let mut n = Node::group(NodeId(id), vec![Arc::new(square(id * 100, 0.0)), Arc::new(inner)]);
+            n.extras_mut().compound_shape = compound;
+            n.appearance = black().into();
+            Arc::new(n)
+        };
+        let (mut edit, mut drawn, roles) = two_keys();
+        let NodeKind::Group { children, .. } = &mut edit.kind else { panic!("a group") };
+        (children[0], children[1]) = (squares(1, 0.0, true), squares(2, 100.0, true));
+        let steps = (0..5u32).map(|i| squares(20 + u64::from(i), f64::from(i) * 25.0, i == 0 || i == 4)).collect();
+        drawn.kind = NodeKind::Group { children: steps, clip: false };
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let mut budget = MAX_BLEND_OBJECTS;
+        let Some(NodeKind::Blend { children: keys, spec }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
+        assert_eq!(spec.spacing, BlendSpacing::Steps(3));
+        let laid = blend_expand(&keys, &spec);
+        assert_eq!(laid.iter().map(Node::is_compound_shape).collect::<Vec<_>>(), [true; 5]);
+    }
+
+    /// A 20 pt square at `x`, or a group of as many as `members` there.
+    fn square_or_group(id: u64, x: f64, members: Option<u64>) -> Arc<Node> {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
+        let square = |id: u64| Arc::new(Node::path(NodeId(id), path.clone(), Default::default()));
+        members.map_or_else(|| square(id), |n| Arc::new(Node::group(NodeId(id), (1..=n).map(|i| square(id * 1_000 + i)).collect())))
+    }
+
+    /// [`two_keys`] with a blend in place of each key, of two squares or groups of squares
+    /// ([`square_or_group`]) 60 pt apart with four steps, no spine, and the steps between them drawn
+    /// as groups of the inner blends' steps.
+    fn two_blend_keys(members: Option<u64>) -> (Node, Node, Roles) {
+        let inner = |id: u64, x: f64| {
+            let keys = [(0, x), (1, x + 60.0)].map(|(i, x)| square_or_group(id * 100 + i, x, members));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..BlendSpec::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
+        };
+        let keys = vec![inner(1, 0.0), inner(2, 200.0)];
+        let mut laid = blend_expand(&keys, &BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        laid.iter_mut().for_each(draw_blends);
+        let (_, _, mut roles) = two_keys();
+        roles.remove(&NodeId(3));
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: keys, clip: false });
+        let drawn = Node::new(NodeId(11), NodeKind::Group { children: laid.into_iter().map(Arc::new).collect(), clip: false });
+        (edit, drawn, roles)
+    }
+
+    /// The steps of the blends in each step of a blend count against the budget before any is laid
+    /// out: five objects with four steps in each, in two layouts, take 50. With less, the blend isn't
+    /// made live: with room for fewer than the ten objects nothing is laid out, with room for fewer than
+    /// the 40 inner steps of both layouts only the five objects of each are, and with room for fewer than
+    /// the 20 of the first only its five are. No inner step is taken from the budget.
+    #[test]
+    fn the_steps_of_nested_blends_count_before_they_are_laid_out() {
+        let (edit, drawn, roles) = two_blend_keys(None);
+        assert_eq!(drawn.children().unwrap().iter().map(|c| c.children().map(Vec::len)).collect::<Vec<_>>(), [Some(6); 5]);
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        for (room, live, left, laid) in [(50, true, 0, 50), (49, false, 39, 10), (29, false, 19, 5), (9, false, 9, 0)] {
+            let (mut budget, before) = (room, blend_work().0);
+            let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
+            assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
+            assert_eq!((budget, blend_work().0 - before), (left, laid), "room for {room}");
+        }
+    }
+
+    /// The inner steps of both layouts are counted before any is taken from the budget, also where a
+    /// turned step holds more or fewer of them. The key objects are Smooth Color blends of two diamonds
+    /// a diagonal apart: one inner step each, and three when they are turned 45 degrees into squares above
+    /// each other. The spine's bend turns three of the five objects aligned to the path by that much. From
+    /// level key objects, the layout aligned to the page holds five inner steps and the other eleven; from
+    /// turned ones, 15 and nine. With room for one fewer, no inner step is laid out or taken from the
+    /// budget.
+    #[test]
+    fn the_inner_steps_of_both_orientations_count_before_any_is_taken() {
+        let centers = [Point::new(40.0, 50.0), Point::new(240.0, 150.0)];
+        for (degrees, counts, room) in [(0.0_f64, [5, 11], 26), (45.0, [15, 9], 34)] {
+            let turn = kurbo::Affine::rotate(degrees.to_radians());
+            let inner = |id: u64, at: Point| {
+                let keys = [(0, -30.0), (1, 30.0)].map(|(i, by)| {
+                    let corners = [(14.0, 0.0), (0.0, 14.0), (-14.0, 0.0), (0.0, -14.0)];
+                    let corners = corners.map(|(x, y)| at + (turn * Point::new(by + x, by + y)).to_vec2());
+                    let path = PathData::single(SubPath::polyline(&corners, true));
+                    Arc::new(Node::path(NodeId(id * 100 + i), path, Default::default()))
+                });
+                let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+                Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
+            };
+            let keys = vec![inner(1, centers[0]), inner(2, centers[1])];
+            let spine = PathData::single(SubPath::polyline(&[centers[0], Point::new(140.0, 50.0), centers[1]], false));
+            let laid = |orientation: BlendOrientation| {
+                let spec = BlendSpec {
+                    spacing: BlendSpacing::Steps(3),
+                    orientation,
+                    spine: Some(spine.clone()),
+                    key_anchors: vec![0, 2],
+                    ..BlendSpec::default()
+                };
+                blend_expand(&keys, &spec)
+            };
+            let mut steps = laid(BlendOrientation::AlignToPage);
+            let counted = [&steps, &laid(BlendOrientation::AlignToPath)].map(|l| nested_cost(l, usize::MAX));
+            assert_eq!(counted, counts.map(Some), "{degrees} degrees");
+            steps.iter_mut().for_each(draw_blends);
+            let drawn = Node::new(NodeId(11), NodeKind::Group { children: steps.into_iter().map(Arc::new).collect(), clip: false });
+            let mut parts = keys;
+            parts.push(Arc::new(Node::path(NodeId(3), spine, Default::default())));
+            let edit = Node::new(NodeId(10), NodeKind::Group { children: parts, clip: false });
+            let (_, _, roles) = two_keys();
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            // Ten objects for the two layouts of five, then the inner steps.
+            for (room, live, left, laid) in [(room, true, 0, room), (room - 1, false, room - 11, 10)] {
+                let what = format!("{degrees} degrees, room for {room}");
+                let (mut budget, before) = (room, blend_work().0);
+                let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
+                assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "{what}");
+                assert_eq!((budget, blend_work().0 - before), (left, laid), "{what}");
+            }
+        }
+    }
+
+    /// A step of a blend in a step counts by what is in it, before it is laid out: between two groups
+    /// of 40 squares it takes 4,900 (100 for the group and 120 for each square, in thousandths of an
+    /// object). The five objects of two layouts, each a blend of two such groups, take 99, and the 20
+    /// inner steps of each layout 98. With room for one object too few for both layouts, or for one, no
+    /// inner step is laid out or taken from the budget.
+    #[test]
+    fn the_steps_of_nested_blends_count_by_what_is_in_them() {
+        let (edit, drawn, roles) = two_blend_keys(Some(40));
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        for (room, live, left, laid) in [(295, true, 0, 50), (294, false, 195, 10), (196, false, 97, 5), (98, false, 98, 0)] {
+            let (mut budget, before) = (room, blend_work().0);
+            let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
+            assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
+            assert_eq!((budget, blend_work().0 - before), (left, laid), "room for {room}");
+        }
+    }
+
+    /// The steps of the blends in an object count as at least as much as they hold when they are
+    /// drawn: of squares and of groups, heavy ones beside light ones, blends in groups, and blends of
+    /// blends, whose steps are blends themselves. Light steps in the steps of a heavy blend count as
+    /// light: of a blend with five steps between two groups of 40 squares and a blend with 100 steps
+    /// between two squares, the 700 inner steps count as one object each, the five as 5.24 (100 for the
+    /// group, 4,800 for its squares and 340 for its blend, in thousandths) for each of the two levels,
+    /// and the 10.58 objects of the blend once more.
+    #[test]
+    fn nested_steps_count_as_all_that_is_drawn() {
+        let blend = |id: u64, keys: Vec<Arc<Node>>, steps: u32| {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) }))
+        };
+        let pair = |id: u64, x: f64, members: Option<u64>, steps: u32| {
+            blend(id, vec![square_or_group(id * 10 + 1, x, members), square_or_group(id * 10 + 2, x + 60.0, members)], steps)
+        };
+        let cases = [
+            ("squares", pair(1, 0.0, None, 4)),
+            ("groups", pair(1, 0.0, Some(40), 4)),
+            ("a group beside a square", blend(1, vec![square_or_group(11, 0.0, Some(40)), square_or_group(12, 60.0, None)], 4)),
+            ("blends in a group", Arc::new(Node::group(NodeId(1), vec![pair(2, 0.0, Some(40), 3), pair(3, 200.0, None, 5)]))),
+            ("a blend of blends", blend(1, vec![pair(2, 0.0, Some(40), 3), pair(3, 200.0, Some(40), 3)], 2)),
+        ];
+        for (what, n) in cases {
+            let counted = nested_cost(std::slice::from_ref(&*n), usize::MAX).unwrap();
+            let mut drawn = (*n).clone();
+            draw_blends(&mut drawn);
+            let work = object_work(&drawn).saturating_sub(object_work(&n));
+            assert!(work > 0 && work <= counted * OBJECT_WORK, "{what}: {work} of {counted} objects");
+        }
+        let mixed = [(1, 0.0), (2, 200.0)].map(|(id, x)| {
+            let mut group = square_or_group(id, x, Some(40));
+            Arc::make_mut(&mut group).children_mut().unwrap().push(pair(id * 10, x, None, 100));
+            group
+        });
+        let n = blend(3, mixed.to_vec(), 5);
+        assert_eq!(blend_steps_made(&n), 2 * 100 + 5 * (1 + 100));
+        let work = 700 * OBJECT_WORK + 5 * 2 * 5_240 + 10_580;
+        let count = |budget: usize| nested_cost(std::slice::from_ref(&*n), budget);
+        assert_eq!(count(763), Some(work.div_ceil(OBJECT_WORK)));
+        assert_eq!(count(762), None);
+    }
+
+    /// The objects of blends inside one another count again for each blend around them, also where
+    /// no blend lays out a step: ten levels of a blend and a square at a distance past them.
+    #[test]
+    fn blends_deep_in_others_count_for_each_level() {
+        let around = |inner: Arc<Node>, level: u64| {
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(1e6), ..BlendSpec::default() };
+            let keys = vec![inner, square_or_group(level * 10, 60.0, None)];
+            Arc::new(Node::new(NodeId(level), NodeKind::Blend { children: keys, spec: Box::new(spec) }))
+        };
+        let deep = |levels: u64| (1..=levels).fold(square_or_group(1_000, 0.0, None), around);
+        let square = MEMBER_WORK + 4 * ANCHOR_WORK;
+        for levels in [1, 2, 10] {
+            let n = deep(levels as u64);
+            assert_eq!(blend_steps_made(&n), 0, "{levels} levels");
+            let objects = levels * (MEMBER_WORK + square) + square;
+            assert_eq!(object_work(&n), objects, "{levels} levels");
+            let again = (objects * (levels - 1)).div_ceil(OBJECT_WORK);
+            assert_eq!(nested_cost(std::slice::from_ref(&*n), again), Some(again), "{levels} levels");
+        }
+        // Ten levels hold 2,320 thousandths of an object, counted nine times more.
+        assert_eq!(nested_cost(std::slice::from_ref(&*deep(10)), 20), None);
+    }
+
+    /// The key objects of a blend that each step copies count too, before a copy is made: a blend of
+    /// 50 squares counts as 6.1 objects (100 for itself and 120 for each square, in thousandths), in
+    /// each of the five objects of two layouts.
+    #[test]
+    fn the_keys_of_nested_blends_count_before_they_are_copied() {
+        let (mut edit, drawn, roles) = two_blend_keys(None);
+        for key in edit.children_mut().unwrap() {
+            let NodeKind::Blend { children, .. } = &mut Arc::make_mut(key).kind else { panic!("a blend") };
+            let square = children[0].clone();
+            children.resize(50, square);
+        }
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        for (room, laid) in [(60, 0), (61, 5)] {
+            let (mut budget, before) = (room, blend_work().0);
+            assert!(live_blend(&edit, &drawn, &record, &roles, &mut budget).is_none(), "room for {room}");
+            assert_eq!(blend_work().0 - before, laid, "room for {room}");
+        }
     }
 
     /// [`two_keys`] with its keys and steps as point type "Word", and one step reading `odd`.
@@ -2480,6 +3347,71 @@ mod tests {
         how_far(&laid, &drawn, true).is_some()
     }
 
+    /// In a blend with type, a closed path isn't the open path that comes back to where it started when
+    /// a stroke draws its caps there, its own or that of a group round it; filled alone, it is.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_where_their_strokes_end() {
+        let square = |closed: bool, stroked: bool, grouped: bool| {
+            let mut corners = vec![(1_000.0, 40.0), (1_020.0, 40.0), (1_020.0, 60.0), (1_000.0, 60.0)];
+            if !closed {
+                corners.push((1_000.0, 40.0));
+            }
+            let points: Vec<Point> = corners.into_iter().map(Point::from).collect();
+            let path = PathData::single(SubPath::polyline(&points, closed));
+            let stroke = if stroked { Paint::solid(Color::BLACK) } else { Paint::None };
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), stroke, 4.0);
+            if !grouped {
+                return Node::path(NodeId(100), path, look);
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(Node::path(NodeId(101), path, Default::default()))]);
+            group.appearance = look.into();
+            group
+        };
+        for grouped in [false, true] {
+            for stroked in [false, true] {
+                let laid = [square(true, stroked, grouped)];
+                assert!(drawn_alike(&laid, &laid), "stroked {stroked}, grouped {grouped}");
+                let open = [square(false, stroked, grouped)];
+                assert_eq!(drawn_alike(&laid, &open), !stroked, "stroked {stroked}, grouped {grouped}");
+            }
+        }
+    }
+
+    /// In a blend with type, a group or type with a fill below its contents isn't the one with that fill
+    /// above them. A path has no contents, so the place it stores for them doesn't count, nor does a fill
+    /// at 0% opacity.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_where_their_contents_paint() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let look = |fill: &Paint| vectorcraft_doc::Appearance::basic(fill.clone(), Paint::None, 0.0);
+        let square = |fill: &Paint| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(1_000.0, 40.0, 1_020.0, 60.0));
+            Node::path(NodeId(100), path, look(fill))
+        };
+        let group = Node::group(NodeId(101), vec![Arc::new(square(&red))]);
+        let mut word = TextObject::point((1_000.0, 60.0).into(), "Word", CharStyle::default());
+        crate::import::file_fonts::remeasure(&mut word);
+        let word = Node::new(NodeId(102), NodeKind::Text(Box::new(word)));
+        for (what, n, opacity, alike) in [
+            ("a group", &group, 1.0, false),
+            ("type", &word, 1.0, false),
+            ("a path", &square(&red), 1.0, true),
+            ("a group with a clear fill", &group, 0.0, true),
+        ] {
+            let steps = [0, usize::MAX].map(|k| {
+                let mut n = n.clone();
+                n.appearance = look(&blue).into();
+                n.appearance.fill_mut().expect("a fill").opacity = opacity;
+                n.appearance.set_contents_at(k);
+                n
+            });
+            let [above, below] = &steps;
+            assert_ne!(above.appearance.contents_at(), below.appearance.contents_at(), "{what}");
+            assert!(drawn_alike(std::slice::from_ref(below), std::slice::from_ref(below)), "{what}");
+            assert_eq!(drawn_alike(std::slice::from_ref(above), std::slice::from_ref(below)), alike, "{what}");
+        }
+    }
+
     /// In a blend with type, steps that overlap are the steps laid out only when they are painted in the
     /// same order; steps apart, and steps alike and close, are whichever is painted first.
     #[test]
@@ -2501,6 +3433,160 @@ mod tests {
             drawn.reverse();
             assert_eq!(drawn_alike(&laid, &drawn), alike, "{what}, the other way");
         }
+        // The art of a symbol can reach farther than the box its instance has without it.
+        let instance = |x: f64| {
+            let xf = kurbo::Affine::translate((1_000.0 + x, 50.0));
+            Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "Wide".into(), xf })
+        };
+        let laid = [instance(0.0), instance(300.0)];
+        let mut drawn = laid.clone();
+        assert!(drawn_alike(&laid, &drawn), "instances");
+        drawn.reverse();
+        assert!(!drawn_alike(&laid, &drawn), "instances, the other way");
+    }
+
+    /// The steps a blend keeps have its keys under their ids, and are laid out only while the objects
+    /// they hold are left: the blend in a key is laid out again in each step.
+    #[test]
+    fn rescaled_steps_keep_their_keys_and_a_limit() {
+        let blend = |id: u64, spacing: BlendSpacing, keys: [Arc<Node>; 2]| {
+            let spec = BlendSpec { spacing, ..BlendSpec::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
+        };
+        let key = |id: u64, x: f64, c: Color| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+            Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
+        };
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let simple = blend(10, BlendSpacing::SmoothColor, [key(1, 0.0, red), key(2, 20.0, blue)]);
+        let NodeKind::Blend { children, spec } = &simple.kind else { panic!("a blend") };
+        let steps = blend_steps(children, spec)[0];
+        assert!(steps > 0 && !same_steps_scaled(&simple.kind, 0.1), "{steps}");
+        let run = |n: &Arc<Node>, left: usize| {
+            let (mut n, mut next, mut room) = (n.clone(), 1_000u64, StepRoom::new(left));
+            let kept = keep_rescaled_steps(&mut n, 0.1, &mut room, &mut |s| {
+                next += 1;
+                Node { id: NodeId(next), ..s.clone() }
+            });
+            (n, kept, room.left())
+        };
+        // The keys and the steps, each one path.
+        let cost = 2 + steps;
+        let (n, kept, left) = run(&simple, cost);
+        let ids: Vec<u64> = n.children().expect("steps").iter().map(|s| s.id.0).collect();
+        assert_eq!((ids.len(), ids[0], ids[steps + 1]), (steps + 2, 1, 2), "{ids:?}");
+        assert!(ids[1..=steps].iter().all(|id| *id > 1_000), "{ids:?}");
+        assert_eq!((kept, left), (true, 0));
+        let (n, kept, left) = run(&simple, cost - 1);
+        assert!(matches!(n.kind, NodeKind::Blend { .. }) && !kept, "one object short");
+        assert_eq!(left, cost - 1);
+
+        // Blends in the keys of a blend, laid out while there is room.
+        let inner = |id: u64, x: f64| {
+            let keys = [key(id, x, red), key(id + 1, x + 20.0, blue)];
+            Arc::new(Node::group(NodeId(id + 3), vec![blend(id + 2, BlendSpacing::SmoothColor, keys)]))
+        };
+        let nested = blend(10, BlendSpacing::Distance(0.05), [inner(20, 0.0), inner(30, 4.0)]);
+        assert!(!same_steps_scaled(&nested.kind, 0.1));
+        let limit = 2_000;
+        let (n, kept, left) = run(&nested, limit);
+        assert!(kept && matches!(n.kind, NodeKind::Group { .. }), "the outer blend has room");
+        assert!(n.count_with_masks() <= limit + nested.count_with_masks(), "{left} left");
+    }
+
+    /// A step can hold more objects than both keys do: between compound paths whose members don't have as
+    /// many subpaths as it has, and between groups with a member that is paired with several. Those objects
+    /// need room too.
+    #[test]
+    fn steps_with_more_objects_than_their_keys_need_room_for_them() {
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        // A compound path with a member for each of `members`, of that many bars.
+        let compound = |id: u64, x: f64, members: &[usize], c: Color| {
+            let mut left = (0..).map(|i| x + 2.0 * f64::from(i));
+            let mut bar = || {
+                let x = left.next().expect("a place");
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 1.0, 20.0)).subpaths
+            };
+            let member = |(id, &bars): (u64, &usize)| {
+                let path = PathData::new((0..bars).flat_map(|_| bar()).collect());
+                Arc::new(Node::path(NodeId(id), path, Default::default()))
+            };
+            let children = (id + 1..).zip(members).map(member).collect();
+            let mut n = Node::new(NodeId(id), NodeKind::Compound { children, rule: FillRule::NonZero });
+            n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0).into();
+            Arc::new(n)
+        };
+        let five = (0..5u32).map(|i| compound(100 + 10 * u64::from(i), 20.0 + 4.0 * f64::from(i), &[1], blue)).collect();
+        let five = Arc::new(Node::group(NodeId(200), five));
+        for (what, keys, of_keys, of_step) in [
+            ("more subpaths than members", [compound(20, 0.0, &[10], red), compound(40, 20.0, &[11], blue)], 4, 12),
+            ("one compound path to five", [compound(20, 0.0, &[1; 10], red), five], 22, 56),
+        ] {
+            assert_eq!(keys.iter().map(|key| key.count_with_masks()).sum::<usize>(), of_keys, "{what}");
+            let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+            let steps = blend_steps(&keys, &spec)[0];
+            let blend = Arc::new(Node::new(NodeId(10), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }));
+            assert!(steps > 1 && !same_steps_scaled(&blend.kind, 0.1), "{what}: {steps}");
+            let run = |left: usize| {
+                let (mut n, mut room) = (blend.clone(), StepRoom::new(left));
+                let kept = keep_rescaled_steps(&mut n, 0.1, &mut room, &mut Node::clone);
+                (n, kept, room.left())
+            };
+            let (n, kept, left) = run(MAX_RESCALED_OBJECTS);
+            assert!(kept, "{what}");
+            let made: Vec<usize> = n.children().expect("steps").iter().map(|c| c.count_with_masks()).collect();
+            assert_eq!((made.len(), made[1]), (steps + 2, of_step), "{what}: the step beside the first key");
+            let cost: usize = made.iter().sum();
+            assert!(cost > of_keys * (steps + 1), "{what}: {cost} objects of {steps} steps");
+            assert_eq!(MAX_RESCALED_OBJECTS - left, cost, "{what}");
+            let (_, kept, left) = run(cost);
+            assert_eq!((kept, left), (true, 0), "{what}");
+            let (n, kept, left) = run(cost - 1);
+            assert!(n == blend && !kept, "{what}: one object short");
+            assert_eq!(left, cost - 1, "{what}");
+        }
+    }
+
+    /// The room of steps that leave the art is free again, with no copy of theirs left, until twice the
+    /// room was laid out in all.
+    #[test]
+    fn steps_that_leave_the_art_give_their_room_back() {
+        let keys = [(1, 0.0), (2, 50.0)].map(|(id, x)| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::default_art()))
+        });
+        let [eight, one] = [8, 1].map(|steps| BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() });
+        let mut room = StepRoom::new(10);
+        for _ in 0..2 {
+            let mark = room.mark();
+            let (laid, steps) = room.lay_out(&keys, &eight).expect("room for the keys and eight steps");
+            assert_eq!((laid.len(), steps), (10, vec![8]));
+            assert!(room.lay_out(&keys, &one).is_none(), "no room");
+            room.copies.push((NodeId(1), NodeId(2)));
+            room.undo(&mark);
+            assert_eq!((room.left(), room.copies()), (10, &[][..]));
+        }
+        assert!(room.lay_out(&keys, &one).is_none(), "twice the room was laid out");
+    }
+
+    /// What is known of an object goes to its copies and to theirs.
+    #[test]
+    fn copies_of_copies_have_what_the_first_object_has() {
+        let copies = [(1, 10), (10, 20), (2, 30), (40, 50)].map(|(from, copy)| (NodeId(from), NodeId(copy)));
+        let known = HashMap::from([(NodeId(1), 'a'), (NodeId(2), 'b')]);
+        assert_eq!(for_copies(&copies, &known), [(NodeId(10), 'a'), (NodeId(20), 'a'), (NodeId(30), 'b')]);
+    }
+
+    /// The blends of remembered steps come out in the order of their ids, the last first, so that a blend
+    /// in the steps of another comes after it.
+    #[test]
+    fn remembered_steps_come_out_last_read_first() {
+        let mut steps = DrawnSteps::default();
+        for id in [3, 1, 4, 2] {
+            steps.insert(NodeId(id), vec![]);
+        }
+        let order: Vec<u64> = steps.into_last_read_first().into_iter().map(|(blend, _)| blend.0).collect();
+        assert_eq!(order, [4, 3, 2, 1]);
     }
 
     /// In a blend with type, the outline of every step is compared, however many steps there are and
@@ -2582,6 +3668,130 @@ mod tests {
             let one = [(10.0, false, 0)];
             assert!(drawn_alike(&[ring(nonzero, false, &one)], &[ring(even_odd, compound, &one)]), "a square, compound {compound}");
         }
+    }
+
+    /// In a blend with type, a path whose stroke shows where it starts and which way it runs (its own
+    /// stroke, or that of a group round it) isn't the step laid out when it starts at another anchor,
+    /// runs the other way or has its subpaths in another order. With a plain stroke it is, beside a
+    /// dashed group too.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_where_their_dashes_start() {
+        type Change = fn(&mut vectorcraft_doc::StrokeLayer);
+        // Squares side by side, 20 pt wide, each from the corner `from` and the other way with `reversed`.
+        let squares = |change: Change, grouped: bool, order: [f64; 2], from: usize, reversed: bool| {
+            let square = |x: f64| {
+                let mut corners =
+                    [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)].map(|(dx, dy)| Point::new(1_000.0 + x + dx, 50.0 + dy));
+                corners.rotate_left(from);
+                if reversed {
+                    corners.reverse();
+                }
+                SubPath::polyline(&corners, true)
+            };
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            change(look.stroke_mut().expect("a stroke"));
+            let path = PathData::new(order.map(square).to_vec());
+            if !grouped {
+                return Node::path(NodeId(100), path, look);
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(Node::path(NodeId(101), path, Default::default()))]);
+            group.appearance = look.into();
+            group
+        };
+        let looks: [(&str, bool, Change); 6] = [
+            ("plain", false, |_| {}),
+            ("dashed", true, |s| s.dash = dash(7.0)),
+            ("dashed to corners", true, |s| s.dash = dash(7.0).map(|d| Dash { align_corners: true, ..d })),
+            ("tapered", true, |s| s.profile = Some(vectorcraft_doc::WidthProfile::taper_end())),
+            ("with a brush", true, |s| s.brush = Some("Brush".into())),
+            ("with a rough stroke", true, |s| {
+                s.effects = vec![vectorcraft_doc::Effect { id: "distort.roughen".into(), params: Default::default(), visible: true }];
+            }),
+        ];
+        let order = [0.0, 40.0];
+        for (what, shows, change) in looks {
+            for grouped in [false, true] {
+                let laid = [squares(change, grouped, order, 0, false)];
+                assert!(drawn_alike(&laid, &laid), "{what}, grouped {grouped}");
+                for (how, drawn) in [
+                    ("from another corner", squares(change, grouped, order, 1, false)),
+                    ("the other way", squares(change, grouped, order, 0, true)),
+                    ("in the other order", squares(change, grouped, [40.0, 0.0], 0, false)),
+                ] {
+                    assert_eq!(drawn_alike(&laid, &[drawn]), !shows, "{what}, {how}, grouped {grouped}");
+                }
+            }
+        }
+        // A plain path beside a dashed group, before it or after it, can still start elsewhere.
+        for first in [false, true] {
+            let step = |from: usize| {
+                let mut parts = vec![squares(|s| s.dash = dash(7.0), true, order, 0, false), squares(|_| {}, false, order, from, false)];
+                if first {
+                    parts.reverse();
+                }
+                [Node::group(NodeId(99), parts.into_iter().map(Arc::new).collect())]
+            };
+            assert!(drawn_alike(&step(0), &step(1)), "the plain path first: {first}");
+        }
+    }
+
+    /// In a blend with type, a step that holds an image of other pixels, or turned over in its place,
+    /// another symbol's instance or a mesh of other colors isn't the step laid out, though its box is the
+    /// same. An object whose art the check can't compare is the same as no other.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_what_they_hold() {
+        use kurbo::{Affine, Vec2};
+        let image = |key: &str, xf: Affine| {
+            let im = vectorcraft_doc::ImageObject {
+                key: key.into(),
+                width: 20,
+                height: 20,
+                xf: Affine::translate((1_000.0, 50.0)) * xf,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(100), NodeKind::Image(Box::new(im)))
+        };
+        let colored = |c: Color| {
+            let mut n = image("a", Affine::IDENTITY);
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(c)));
+            n
+        };
+        let instance = |symbol: &str, turn: f64| {
+            let xf = Affine::translate((1_000.0, 50.0)) * Affine::rotate(turn);
+            Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+        };
+        let mesh = |c: Color| {
+            let at = [(0.0, 0.0), (20.0, 0.0), (0.0, 20.0), (20.0, 20.0)].map(|(x, y)| Point::new(1_000.0 + x, 50.0 + y));
+            let points = at.map(|p| vectorcraft_doc::live::MeshPoint::new(p, c, 1.0, [Vec2::ZERO; 4])).to_vec();
+            Node::new(NodeId(100), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }))
+        };
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let over = Affine::new([-1.0, 0.0, 0.0, 1.0, 20.0, 0.0]);
+        for (what, laid, drawn) in [
+            ("an image of other pixels", image("a", Affine::IDENTITY), image("b", Affine::IDENTITY)),
+            ("an image turned over", image("a", Affine::IDENTITY), image("a", over)),
+            ("an image in another color", colored(red), colored(blue)),
+            ("another symbol", instance("A", 0.0), instance("B", 0.0)),
+            ("a symbol turned round", instance("A", 0.0), instance("A", std::f64::consts::PI)),
+            ("a mesh of other colors", mesh(red), mesh(blue)),
+        ] {
+            assert!(drawn_alike(std::slice::from_ref(&laid), std::slice::from_ref(&laid)), "{what}: the same step");
+            let boxes = [&laid, &drawn].map(|n| n.geometric_bounds().expect("a box"));
+            assert!(
+                (boxes[0].center() - boxes[1].center()).hypot() < 1e-6 && (boxes[0].width() - boxes[1].width()).abs() < 1e-6,
+                "{what}: {boxes:?}"
+            );
+            assert!(!drawn_alike(&[laid], &[drawn]), "{what}");
+        }
+        let square = |x: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(1_000.0 + x, 50.0, 1_020.0 + x, 70.0));
+            Arc::new(Node::path(NodeId(101 + x as u64), path, vectorcraft_doc::Appearance::default_art()))
+        };
+        let blend = Node::new(NodeId(100), NodeKind::Blend { children: vec![square(0.0), square(60.0)], spec: Default::default() });
+        let blend = std::slice::from_ref(&blend);
+        assert!(!drawn_alike(blend, blend), "a live object in a step");
     }
 
     /// In a blend with type, a step with a subpath of no extent that the step laid out hasn't, or the
@@ -3160,9 +4370,10 @@ mod tests {
     }
 
     /// A blend with type and what the check can't compare, a gradient or a pattern of its characters, of
-    /// the frame of type or of what is beside it, an opacity mask or live art, never comes out as drawn: it
-    /// lays out nothing and takes nothing from the budget, which the blends after it need. With a gradient
-    /// that isn't drawn, of a stroke without a width or of characters that aren't there, it is compared.
+    /// the frame of type or of what is beside it, an opacity mask or live art that isn't a blend, never
+    /// comes out as drawn: it lays out nothing and takes nothing from the budget, which the blends after it
+    /// need. With a gradient that isn't drawn, of a stroke without a width, of characters that aren't there
+    /// or of a blend itself, it is compared.
     #[test]
     fn a_blend_of_type_that_cant_be_compared_takes_nothing_from_the_budget() {
         fn text(n: &mut Node) -> &mut TextObject {
@@ -3187,6 +4398,10 @@ mod tests {
             let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "a".into(), xf: kurbo::Affine::IDENTITY });
             n.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(fill), ..Default::default() }];
             n
+        }
+        fn blend(fills: [Paint; 2]) -> Node {
+            let keys = fills.map(|fill| Arc::new(square(fill)));
+            Node::new(NodeId(901), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() })
         }
         type Change = fn(&mut Node);
         let cases: [(&str, bool, Change); _] = [
@@ -3230,9 +4445,19 @@ mod tests {
                 masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(Paint::solid(Color::WHITE)), true)));
                 beside(n, masked);
             }),
-            ("a blend beside it", false, |n| {
-                let keys = [Paint::solid(Color::BLACK), Paint::solid(Color::WHITE)].map(|fill| Arc::new(square(fill)));
-                beside(n, Node::new(NodeId(900), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() }));
+            ("a blend beside it", true, |n| beside(n, blend([Paint::solid(Color::BLACK), Paint::solid(Color::WHITE)]))),
+            ("a blend of a gradient beside it", false, |n| beside(n, blend([Paint::solid(Color::BLACK), many_stops(2, 0.0, false)]))),
+            ("a blend with a gradient of its own beside it", true, |n| {
+                let mut painted = blend([Paint::solid(Color::BLACK), Paint::solid(Color::WHITE)]);
+                painted.appearance = vectorcraft_doc::Appearance::basic(many_stops(2, 0.0, false), Paint::None, 0.0).into();
+                beside(n, painted);
+            }),
+            ("an envelope beside it", false, |n| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+                let kind = Box::new(vectorcraft_doc::EnvelopeKind::TopObject { path, corners: None });
+                let content = vec![Arc::new(square(Paint::solid(Color::BLACK)))];
+                let (options, frame) = Default::default();
+                beside(n, Node::new(NodeId(900), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame }));
             }),
         ];
         for (what, compared, change) in cases {
@@ -3468,11 +4693,21 @@ mod tests {
     }
 
     /// A blend that waited for its type takes the place of its drawn steps, under their id and
-    /// name, when they agree; when they don't, the steps stay. Its own hidden art goes either way,
-    /// and so do the bindings of its key objects.
+    /// name, when they agree; when they don't, the steps stay, as they do when it would make another
+    /// number of steps at the size it is then drawn at (3 at a distance of 25 points, and none once
+    /// the distance is less than the least one). Its own hidden art goes either way, and so do the
+    /// bindings of its key objects.
     #[test]
     fn a_waiting_blend_settles_without_its_own_art() {
-        for (odd, live) in [("Word", true), ("Drow", false)] {
+        let far = Some(BlendSpacing::Distance(25.0));
+        for (odd, spacing, grown, live) in [
+            ("Word", None, None, true),
+            ("Drow", None, None, false),
+            ("Word", None, Some(1e-4), true),
+            ("Word", far, None, true),
+            ("Word", far, Some(10.0), true),
+            ("Word", far, Some(1e-4), false),
+        ] {
             let (mut edit, mut drawn, roles) = two_type_keys(odd);
             edit.visible = false;
             drawn.name = Some("Words".into());
@@ -3482,10 +4717,10 @@ mod tests {
             let [edit, drawn] = [edit, drawn].map(|n| doc.insert(Some(layer), usize::MAX, n).map(|_| ()));
             assert_eq!((edit.is_ok(), drawn.is_ok()), (true, true));
             doc.variables.bindings.insert(NodeId(1), Default::default());
-            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing, orientation: None };
             let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
-            let kept = TypedBlends { blends: vec![waiting], budget: 1000 }.settle(&mut doc, Some);
-            assert_eq!(kept, usize::from(!live), "{odd}");
+            let kept = TypedBlends { blends: vec![waiting], budget: 1000, grown }.settle(&mut doc, Some);
+            assert_eq!(kept, usize::from(!live), "{odd} {spacing:?} {grown:?}");
             let art = doc.layers[0].children().cloned().unwrap_or_default();
             let [only] = art.as_slice() else { panic!("{odd}: {art:#?}") };
             assert_eq!((only.id, only.name.as_deref(), only.visible), (NodeId(11), Some("Words"), true), "{odd}");
@@ -3527,12 +4762,37 @@ mod tests {
                 }
                 let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
                 let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
-                let waiting = TypedBlends { blends: vec![waiting], budget: 1000 };
+                let waiting = TypedBlends { blends: vec![waiting], budget: 1000, grown: None };
                 let waiting = if as_drawn { waiting.left_as_drawn() } else { waiting };
                 assert_eq!(waiting.settle(&mut doc, Some), usize::from(!live), "{what}");
                 assert!(doc.node(NodeId(10)).is_none(), "{what}");
                 assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{what}");
             }
+        }
+    }
+
+    /// Area type wraps around an object with text wrap options when it is outside that object, also in a
+    /// group with options that holds both. It does not wrap around the group that holds it, nor around an
+    /// object with no options but the group's.
+    #[test]
+    fn area_type_in_a_group_with_text_wrap_wraps_around_the_objects_there() {
+        let wrap = |mut n: Node| {
+            n.extras_mut().wrap = Some(Default::default());
+            n
+        };
+        for (own, in_text, wrapped) in [(true, true, vec![NodeId(41)]), (false, true, vec![]), (true, false, vec![])] {
+            let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            let mut art = vec![Arc::new(if own { wrap(square) } else { square })];
+            if in_text {
+                let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)) };
+                art.insert(0, Arc::new(Node::new(NodeId(40), NodeKind::Text(Box::new(t)))));
+            }
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, wrap(Node::group(NodeId(42), art))).unwrap();
+            let found = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. }));
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), wrapped, "own options {own}, type in the group {in_text}");
         }
     }
 
@@ -3552,7 +4812,7 @@ mod tests {
             doc.assets.push(vectorcraft_doc::ExportAsset { id: 50, name: "Asset 1".into(), nodes: vec![held], format_3d: None });
             let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
             let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
-            assert_eq!(TypedBlends { blends: vec![waiting], budget: 1000 }.settle(&mut doc, Some), usize::from(!live), "{held:?}");
+            assert_eq!(TypedBlends { blends: vec![waiting], budget: 1000, grown: None }.settle(&mut doc, Some), usize::from(!live), "{held:?}");
             assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{held:?}");
             doc.prune_assets();
             assert_eq!(doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![held]]);
@@ -3591,7 +4851,7 @@ mod tests {
         let entries = doc.text_threads.iter().map(Vec::len).sum::<usize>() + doc.variables.bindings.len();
         assert_eq!(entries, 73);
         let before = FORGET_LOOKUPS.get();
-        assert_eq!(TypedBlends { blends, budget: 1_000 }.settle(&mut doc, Some), 8);
+        assert_eq!(TypedBlends { blends, budget: 1_000, grown: None }.settle(&mut doc, Some), 8);
         assert_eq!(FORGET_LOOKUPS.get() - before, entries);
         assert_eq!(doc.layers[0].children().map(Vec::len), Some(8), "the drawn steps alone");
         assert_eq!(doc.text_threads, [others, vec![vec![NodeId(70_001), NodeId(70_002)]]].concat());

@@ -26,6 +26,7 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
 
 use crate::file_asks::Owner;
+use crate::font_studio::import_fonts;
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -734,7 +735,31 @@ fn queue_files(app: &mut VectorcraftApp, p: &Value, read: Read, asks: bool) -> R
     }
     let r = engine(app, "file.place.queue", &p)?;
     show_thumbnails(app, &r, asks);
+    if matches!(read, Read::ForUser { .. }) {
+        report_thumbnails(app, &r);
+    }
     Ok(r)
+}
+
+/// Say in the status bar what the thumbnails of `file.place.queue`'s reply `r` lack: the first
+/// file's warning with its name and how many there are, and all of them in the status bar's hover.
+/// Without warnings the status bar stays as it is.
+pub(crate) fn report_thumbnails(app: &mut VectorcraftApp, r: &Value) {
+    let files = r["files"].as_array().into_iter().flatten();
+    let notes: Vec<String> = files
+        .flat_map(|f| {
+            let name = f["name"].as_str().unwrap_or_default();
+            crate::placing::warnings(f).into_iter().map(move |w| format!("{name}: {w}"))
+        })
+        .collect();
+    let Some(first) = notes.first() else { return };
+    let status = crate::i18n::msg_n(
+        notes.len() as u64,
+        "Loaded the place cursor with {n} note on its thumbnails: {first}",
+        "Loaded the place cursor with {n} notes on its thumbnails: {first}",
+        &[("first", first)],
+    );
+    crate::io::show_with_notes(app, status, notes);
 }
 
 /// The file a click or drag of the place cursor places (`file.place` with `p`, its `rect` set):
@@ -954,9 +979,10 @@ impl VectorcraftApp {
     /// opens as a tab of its own and a picture or text is placed in the middle of the view. A
     /// library, a presets file, a plug-in, a shortcut set, a script or a file only an importer
     /// plug-in reads opens wherever it is dropped, as File → Open opens it ([`io::opens_as`],
-    /// [`fileio::opens_with_importer`]).
+    /// [`fileio::opens_with_importer`]). A font opens too while Create Font shows, which adds it to
+    /// its import.
     pub fn drop_target(&self, name: &str, spot: DropSpot, shift: bool) -> DropTarget {
-        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) {
+        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) || import_fonts::takes(self, name) {
             return DropTarget::Open;
         }
         let (st, at) = match spot {
@@ -1180,6 +1206,10 @@ pub type DropFile = (String, Option<String>, Vec<u8>);
 pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile)>) {
     files.sort_by_key(|(target, _)| *target == DropTarget::Open);
     for (target, (name, path, bytes)) in files {
+        if target == DropTarget::Open && import_fonts::takes(app, &name) {
+            import_fonts::add_file(app, name, path, bytes);
+            continue;
+        }
         let r = match target {
             DropTarget::Place(DropAt { doc, reverts, at, embed }) => {
                 let mut p = match &path {
@@ -1387,7 +1417,7 @@ impl LinkAction {
 pub(crate) fn is_dcs_image(app: &VectorcraftApp, id: u64) -> bool {
     let Some(st) = app.session.active() else { return false };
     let Some(NodeKind::Image(im)) = st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind) else { return false };
-    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated)
+    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated())
 }
 
 /// Several selected objects that are all images or placed documents: the ids of the linked ones
@@ -1421,7 +1451,7 @@ impl SeveralImages {
             };
             match &im.link {
                 None => out.embedded.push(id.0),
-                Some(_) if st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) => {}
+                Some(_) if st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {}
                 Some(_) => out.linked.push(id.0),
             }
         }

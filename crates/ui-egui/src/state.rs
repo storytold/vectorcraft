@@ -384,18 +384,22 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
     #[cfg(not(target_arch = "wasm32"))]
     (crate::panels::FONTS_ID, "Fonts", "type"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (crate::panels::ARTCRAFT_LIBRARY_ID, "ArtCraft Library", "image"),
     ("charStyles", "Character Styles", "type"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
     ("tabs", "Tabs", "align-horizontal-justify-start"),
     ("history", "History", "history"),
     ("actions", "Actions", "dc-actions"),
+    (crate::panels::action_studio::ID, "Action Studio", "dc-action-studio"),
     ("info", "Info", "info"),
     ("docInfo", "Document Info", "dc-list-view"),
     ("navigator", "Navigator", "map"),
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
+    (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -436,7 +440,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],
-    &["history", "actions", "info", "navigator"],
+    &["history", "actions", "actionStudio", "info", "navigator"],
     &["variables"],
 ];
 
@@ -480,6 +484,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
     #[serde(default)]
     pub curvature_comb: bool,
+    /// View → Show/Hide Font Metric Guides: draw the font metrics of Create Font on the glyph artboards.
+    #[serde(default)]
+    pub font_metric_guides: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -514,6 +521,7 @@ impl Default for ViewFlags {
             gradient_annotator: true,
             live_paint_gaps: false,
             curvature_comb: false,
+            font_metric_guides: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -660,6 +668,9 @@ pub struct UiState {
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]
     pub library_groups_closed: HashSet<(String, String)>,
+    /// The library whose items are selected in the Libraries panel, and the selected ones. Not saved.
+    #[serde(skip)]
+    pub(crate) library_picks: (String, Selection<crate::panels::libraries::ItemKey>),
     /// The Libraries panel's search text.
     #[serde(skip)]
     pub library_search: String,
@@ -684,12 +695,9 @@ pub struct UiState {
     /// The name of the export that `font_import_error` comes from, in English; `None` for an import error.
     #[serde(skip)]
     pub(crate) font_import_error_export: Option<&'static str>,
-    /// A font collection picked for the Create Font window, awaiting explicit face selection.
+    /// The fonts added to Import Fonts in the Create Font window, with the glyphs chosen, before a drawing is made.
     #[serde(skip)]
-    pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
-    /// A picked font's immutable coverage browser, before any drawing is created.
-    #[serde(skip)]
-    pub(crate) font_import_coverage: Option<crate::font_studio::PendingFontCoverage>,
+    pub(crate) font_import: Option<crate::font_studio::import_fonts::Import>,
     /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
     #[serde(skip)]
     pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
@@ -1129,6 +1137,10 @@ pub struct UiState {
     /// swatches) or "" (none) (`ui.colorGuideLimit`).
     #[serde(default)]
     pub color_guide_limit: String,
+    /// Color Guide panel: Show None, Black and White in its panel menu, which draws the three
+    /// swatches beside the harmony rule (`colorGuide.plain_colors`).
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub color_guide_plain_colors: bool,
     /// Color Guide panel: the base color, set by a color chosen in the Color panel, the Swatches
     /// panel or the Color Picker and by the panel's base chip (none: the current color). Not
     /// saved.
@@ -1308,6 +1320,9 @@ pub struct UiState {
     /// The History panel's Show Bookmarks Only and the bookmark it shows for editing. Not saved.
     #[serde(skip)]
     pub history_ui: crate::panels::history::HistoryUi,
+    /// The Action Studio panel's selection and stepped playback. Not saved.
+    #[serde(skip)]
+    pub action_studio_ui: crate::panels::action_studio::ActionStudioUi,
     /// The Info panel's Hide Options. Not saved.
     #[serde(skip)]
     pub info_hide_options: bool,
@@ -1834,6 +1849,7 @@ impl Default for UiState {
             library_selection: HashMap::new(),
             libraries_list_view: false,
             library_groups_closed: HashSet::new(),
+            library_picks: Default::default(),
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),
@@ -1842,8 +1858,7 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_error_export: None,
-            font_import_collection: None,
-            font_import_coverage: None,
+            font_import: None,
             font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
@@ -1967,6 +1982,7 @@ impl Default for UiState {
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
+            color_guide_plain_colors: true,
             color_guide_base: None,
             color_guide_spot: None,
             align_to: Default::default(),
@@ -2016,6 +2032,7 @@ impl Default for UiState {
             layers_ui: Default::default(),
             artboards_ui: Default::default(),
             history_ui: Default::default(),
+            action_studio_ui: Default::default(),
             info_hide_options: false,
             doc_info: Default::default(),
             links: Default::default(),

@@ -9,12 +9,12 @@ use image::ImageEncoder;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
-    Appearance, CharStyle, ColorMode, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, Symbol, TextKind,
-    TextObject,
+    Appearance, Arrowhead, CharStyle, ColorMode, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, Symbol,
+    TextKind, TextObject,
 };
 
 use super::add;
-use crate::export::TILES_KNOCK_OUT;
+use crate::export::{OPACITY_KNOCKS_OUT, TILES_KNOCK_OUT};
 use crate::patch::Xref;
 use crate::{Compatibility, ExportReport, Overprint, PdfOptions, Standard, export_with_report};
 
@@ -22,11 +22,11 @@ use crate::{Compatibility, ExportReport, Overprint, PdfOptions, Standard, export
 const SET: &str = "/VCop gs\n";
 /// How a cell or its content form starts when it disables inherited overprinting.
 const RESET: &str = "/VCko gs\n";
-const CYAN: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
-const MAGENTA: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
+pub(super) const CYAN: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+pub(super) const MAGENTA: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 
 /// A rectangle 10 high from `x0` to `x1`, filled with `inks`.
-fn square(x0: f64, x1: f64, [c, m, y, k]: [f32; 4]) -> Node {
+pub(super) fn square(x0: f64, x1: f64, [c, m, y, k]: [f32; 4]) -> Node {
     let look = Appearance::basic(Paint::solid(Color::cmyk(c, m, y, k)), Paint::None, 0.0);
     Node::path(NodeId(0), shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), look)
 }
@@ -55,7 +55,7 @@ fn overprinting(art: Vec<Node>) -> Document {
     d
 }
 
-fn options() -> PdfOptions {
+pub(super) fn options() -> PdfOptions {
     PdfOptions { created: Some(0), ..PdfOptions::uncompressed() }
 }
 
@@ -81,7 +81,8 @@ fn cell_states(d: &Document, o: &PdfOptions) -> Vec<Option<&'static str>> {
     states
 }
 
-fn text(r: &ExportReport) -> String {
+/// The file as text without its spaces.
+pub(super) fn text(r: &ExportReport) -> String {
     String::from_utf8_lossy(&r.bytes).replace(' ', "")
 }
 
@@ -282,15 +283,7 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
     let framed = overprinting(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(framed)))]);
 
     let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
-    let gradient = Gradient { dither: false, method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
-    let stroke = Paint::Gradient(Box::new(GradientPaint::new(gradient.clone())));
-    let mut sliced = Node::path(NodeId(0), shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Appearance::basic(Paint::None, stroke, 1.0));
-    let stroke = sliced.appearance.stroke_mut().unwrap();
-    stroke.gradient_mode = StrokeGradientMode::Along;
-    stroke.opacity = 0.5;
-    let sliced = overprinting(vec![sliced]);
-
-    let gradient = Gradient { dither: true, ..gradient };
+    let gradient = Gradient { dither: true, method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
     let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
     let mut dithered = square(0.0, 5.0, CYAN);
     dithered.appearance.fill_mut().unwrap().paint = fill.clone();
@@ -322,7 +315,6 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
         ("a blend mode", &screened, &new),
         ("a clip's stroke", &stroked, &new),
         ("a painted text frame", &framed, &new),
-        ("a translucent gradient along a stroke", &sliced, &new),
         ("a dithered path fill", &dithered, &new),
         ("a dithered glyph fill", &glyphs, &new),
         ("a color glyph with no fill", &color_glyph, &new),
@@ -339,6 +331,36 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
     assert_eq!(cell_states(&overprinting(vec![square(0.0, 5.0, CYAN)]), &old), [Some(SET)], "tiles without overlaps need no group");
 }
 
+/// The opacity of a see-through paint of several objects in a tile is a mask, which lets it overprint.
+#[test]
+fn see_through_paints_of_several_objects_in_a_tile_overprint() {
+    let line = |paint: Paint| {
+        let mut n = Node::path(NodeId(0), shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Appearance::basic(Paint::None, paint, 1.0));
+        n.appearance.stroke_mut().unwrap().opacity = 0.5;
+        n
+    };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
+    let gradient = Gradient { method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
+    let mut sliced = line(Paint::Gradient(Box::new(GradientPaint::new(gradient))));
+    sliced.appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+    let mut arrow = line(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    arrow.appearance.stroke_mut().unwrap().end_arrow = Some(Arrowhead::Triangle);
+    let mut nested = square(0.0, 8.0, CYAN);
+    let fill = nested.appearance.fill_mut().unwrap();
+    (fill.paint, fill.opacity) = (pattern_paint("Inner"), 0.5);
+
+    for (case, art, count) in [("a gradient along a stroke", sliced, 1), ("a line with an arrowhead", arrow, 1), ("a pattern", nested, 2)] {
+        let mut d = overprinting(vec![art]);
+        d.page_isolate = true;
+        let tile = Rect::new(0.0, 0.0, 2.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(square(0.0, 1.0, CYAN))]) });
+        assert_eq!(cell_states(&d, &options()), vec![Some(SET); count], "{case}");
+        let r = export_with_report(&d, &options()).unwrap();
+        assert!(!knocks_out(&r) && !r.warnings.iter().any(|w| w == OPACITY_KNOCKS_OUT), "{case}: {:?}", r.warnings);
+        assert_eq!(isolated_groups(&r), 1, "{case}: only the page's group is isolated");
+    }
+}
+
 /// The opacity of an overprinting fill is a mask around it: the cell itself isn't drawn in a group,
 /// where it would find no inks to leave.
 #[test]
@@ -350,6 +372,173 @@ fn a_translucent_overprinting_fill_keeps_its_cell_out_of_an_isolated_group() {
     let cells = cells(&r);
     assert!(cells.len() == 1 && cells[0].starts_with(SET) && !cells[0].contains(" Do"), "{cells:?}");
     assert!(text(&r).contains("/SMask"), "the opacity is a mask");
+}
+
+/// [`overprinting`] over a yellow page, with the pattern placed too far away for a tiling pattern: its
+/// tiles are drawn one by one.
+fn inline(art: Vec<Node>, overprint: bool) -> Document {
+    let mut d = tiled(art);
+    let page = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0);
+    add(&mut d, Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), page));
+    let id = add_painted(&mut d, false, overprint);
+    let far = Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((2e9, 0.0)) };
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().paint = far;
+    d
+}
+
+/// The fill of [`inline`], the last object of the document.
+fn far_fill(d: &mut Document) -> &mut vectorcraft_doc::FillLayer {
+    let id = d.layers[0].children().unwrap().last().unwrap().id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap()
+}
+
+/// `d` written with its tiles one by one, without a pattern cell.
+fn written_inline(d: &Document, o: &PdfOptions) -> ExportReport {
+    let r = export_with_report(d, o).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("written as their tiles")) && cells(&r).is_empty(), "{:?}", r.warnings);
+    r
+}
+
+fn knocks_out(r: &ExportReport) -> bool {
+    r.warnings.iter().any(|w| w == TILES_KNOCK_OUT)
+}
+
+#[test]
+fn tiles_drawn_one_by_one_overprint_when_the_fill_misses_the_overlap() {
+    let mut old = options();
+    old.settings.compatibility = Compatibility::Pdf13;
+    let mut d = inline(vec![square(0.0, 8.0, CYAN), square(8.0, 12.0, MAGENTA)], true);
+    let id = d.layers[0].children().unwrap().last().unwrap().id;
+    for (area, overlaps) in [(Rect::new(24.0, 22.0, 26.0, 28.0), false), (Rect::new(20.0, 22.0, 26.0, 28.0), true)] {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("fill is a path") };
+        *path = shapes::rectangle(area);
+        let r = written_inline(&d, &old);
+        assert_eq!((text(&r).contains("/VCkogs"), knocks_out(&r)), (overlaps, overlaps), "{area:?}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn objects_that_overlap_in_tiles_drawn_one_by_one_cover_each_other() {
+    let mut inked = square(0.0, 5.0, MAGENTA);
+    inked.appearance.fill_mut().unwrap().overprint = true;
+    let cases = [
+        ("apart", vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)], false),
+        ("one color", vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, CYAN)], false),
+        ("overprinting on its own", vec![square(0.0, 10.0, CYAN), inked], false),
+        ("covered", vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA)], true),
+        ("covered by the next tile", vec![square(0.0, 5.0, CYAN), square(5.0, 12.0, MAGENTA)], true),
+    ];
+    for (case, art, grouped) in cases {
+        let r = written_inline(&inline(art, true), &options());
+        let pdf = text(&r);
+        assert!(pdf.contains("/VCopgs") && !pdf.contains("/VCkogs"), "{case}: the tiles overprint");
+        assert_eq!(pdf.contains("/Ktrue"), grouped, "{case}");
+        assert!(!knocks_out(&r), "{case}: {:?}", r.warnings);
+    }
+}
+
+/// Side by side objects meet at one line whatever the scale, and an overlap too thin to show counts once
+/// the pattern's placement enlarges it.
+#[test]
+fn a_placement_that_enlarges_a_thin_overlap_covers_it() {
+    let thin = |scale: f64, overlap: f64| {
+        let mut d = inline(vec![square(0.0, 5.0, CYAN), square(5.0 - overlap, 10.0, MAGENTA)], true);
+        far_fill(&mut d).paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::new([scale, 0.0, 0.0, scale, 2e9, 0.0]) };
+        text(&written_inline(&d, &options())).contains("/Ktrue")
+    };
+    assert_eq!([thin(1.0, 0.0), thin(1.0, 5e-10), thin(1e3, 0.0), thin(1e3, 5e-10)], [false, false, false, true]);
+}
+
+#[test]
+fn tiles_drawn_one_by_one_that_cannot_overprint_with_their_colors_knock_out() {
+    let covered = || vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA)];
+    let mut old = options();
+    old.settings.compatibility = Compatibility::Pdf13;
+    let mut glass = square(0.0, 5.0, MAGENTA);
+    glass.appearance.fill_mut().unwrap().opacity = 0.5;
+    let mut blended = inline(covered(), true);
+    far_fill(&mut blended).blend = BlendMode::Multiply;
+    let mut apart = inline(vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)], true);
+    far_fill(&mut apart).blend = BlendMode::Multiply;
+    let cases = [
+        ("no groups", inline(covered(), true), old, true),
+        ("translucent art", inline(vec![square(0.0, 10.0, CYAN), glass], true), options(), true),
+        ("a blending fill", blended, options(), false),
+        ("a blending fill without overlaps", apart, options(), false),
+    ];
+    for (case, d, o, warns) in cases {
+        let r = written_inline(&d, &o);
+        assert!(text(&r).contains("/VCkogs") && !text(&r).contains("/Ktrue"), "{case}");
+        assert_eq!(knocks_out(&r), warns, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A group at the fill's opacity would leave the tiles nothing to overprint.
+#[test]
+fn the_opacity_of_covered_tiles_drawn_one_by_one_is_a_mask() {
+    let mut d = inline(vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA)], true);
+    far_fill(&mut d).opacity = 0.5;
+    let r = written_inline(&d, &options());
+    assert!(text(&r).contains("/SMask") && text(&r).contains("/Ktrue"));
+    assert!(!knocks_out(&r), "{:?}", r.warnings);
+}
+
+/// How many isolated groups the file holds. A page with a see-through object is one.
+pub(super) fn isolated_groups(r: &ExportReport) -> usize {
+    text(r).matches("/Itrue").count()
+}
+
+#[test]
+fn see_through_tiles_drawn_one_by_one_that_lie_apart_overprint_without_an_isolated_group() {
+    let apart = || vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)];
+    for (overprint, groups) in [(true, 1), (false, 2)] {
+        let mut filled = inline(apart(), overprint);
+        far_fill(&mut filled).opacity = 0.5;
+        let mut stroked = tiled(apart());
+        let id = add_painted(&mut stroked, true, overprint);
+        let stroke = stroked.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((2e9, 0.0)) };
+        stroke.opacity = 0.5;
+        for (case, d) in [("a fill", filled), ("a stroke", stroked)] {
+            let r = written_inline(&d, &options());
+            let pdf = text(&r);
+            assert_eq!((pdf.contains("/VCopgs"), pdf.contains("/SMask")), (overprint, overprint), "{case}, overprint {overprint}");
+            assert_eq!(isolated_groups(&r), groups, "{case}, overprint {overprint}");
+            assert!(!pdf.contains("/VCkogs") && !pdf.contains("/Ktrue") && !knocks_out(&r), "{case}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A pattern in the tiles that blends would blend with the art below a see-through fill that no group
+/// isolates.
+#[test]
+fn see_through_tiles_drawn_one_by_one_with_a_blending_pattern_knock_out_in_a_group() {
+    let mut outer = square(0.0, 8.0, CYAN);
+    outer.appearance.fill_mut().unwrap().paint = pattern_paint("Inner");
+    let mut blending = square(0.0, 1.0, CYAN);
+    blending.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    let mut d = inline(vec![outer], true);
+    let tile = Rect::new(0.0, 0.0, 2.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(blending)]) });
+    far_fill(&mut d).opacity = 0.5;
+
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("written as their tiles")) && knocks_out(&r), "{:?}", r.warnings);
+    let xref = Xref::read(&r.bytes).unwrap();
+    let objects = crate::forms::objects(&r.bytes, &xref);
+    let mut forms = objects.values().filter(|o| o.dict.name(b"Subtype") == Some(b"Form")).filter_map(|o| o.data(&r.bytes, u64::MAX));
+    assert!(forms.any(|data| data.starts_with(RESET.as_bytes())), "the tiles knock out");
+    assert_eq!((isolated_groups(&r), text(&r).contains("/SMask")), (2, false));
+}
+
+#[test]
+fn tiles_drawn_one_by_one_without_overprint_have_no_group() {
+    let covered = || vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA)];
+    let plain = written_inline(&inline(covered(), false), &options());
+    assert!(!text(&plain).contains("/Ktrue") && !text(&plain).contains("/VCko") && !text(&plain).contains("/VCop"));
+    let mut discard = options();
+    discard.settings.advanced.overprint = Overprint::Discard;
+    assert_eq!(written_inline(&inline(covered(), true), &discard).bytes, plain.bytes);
 }
 
 /// The canvas draws a fill with a blend mode of its own in that mode only.

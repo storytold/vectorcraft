@@ -484,7 +484,7 @@ fn a_package_holding_earlier_artwork_keeps_its_fonts() {
     s.execute("edit.clear", &json!({})).unwrap();
     let now = s.prepare_package(&json!({"report": false})).unwrap();
     assert!(now.document_fonts().is_none(), "the document as it is now uses none");
-    let reply = now.holding(earlier).write(&mut |_, _| Ok(())).unwrap();
+    let reply = earlier.refresh(&mut s, &json!({"report": false})).unwrap().write(&mut |_, _| Ok(())).unwrap();
     assert_eq!((&reply["fonts"], &reply["skippedFonts"]), (&json!(1), &json!([])), "{reply}");
 }
 

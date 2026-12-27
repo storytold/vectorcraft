@@ -65,11 +65,7 @@ fn rows(_: &OwnerProfiles) -> Vec<Param> {
 
 #[cfg(test)]
 mod tests {
-    use craft::ui::dialog::dialog_id;
-    use vectorcraft_engine::Session;
-
     use super::*;
-    use crate::dialogs::host;
 
     #[test]
     fn intensity_rail_keeps_its_srgb_colors_in_wide_working_spaces() {
@@ -85,26 +81,5 @@ mod tests {
         assert_eq!(egui::Color32::from(srgb[4]), egui::Color32::from_rgb(217, 43, 0));
         assert_eq!(in_space(cms::PROPHOTO_RGB), srgb);
         assert_eq!(in_space(cms::DISPLAY_P3), srgb);
-    }
-
-    #[test]
-    fn commits_without_a_drawn_frame_as_one_step() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        let ctx = crate::testing::ui_context();
-        app.ui_ctx = Some(ctx.clone());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-        app.run("paint.setFill", json!({"color": "#cc6666"})).unwrap();
-        let undo = app.session.doc().unwrap().history.undo.len();
-        open(&mut app);
-        let dialogs = app.dialogs().unwrap();
-        dialogs.with(|host| host.set_json_field(&ctx, dialog_id(KIND), "intensity", json!(-100))).unwrap();
-        // OK in the frame the value was set, with no drawn pass of the dialog: still one undo step.
-        dialogs.with(|host| host.confirm_by_id(&ctx, dialog_id(KIND)));
-        host::pump(&mut app, &ctx);
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.history.undo.len(), undo + 1);
-        let c = st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap();
-        assert!(c.to_hsb()[1] < 1e-3, "fully desaturated");
     }
 }

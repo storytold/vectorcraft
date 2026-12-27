@@ -48,6 +48,22 @@ fn assets(app: &mut VectorcraftApp) -> Vec<Value> {
     app.run("assets.list", json!({})).unwrap()["assets"].as_array().unwrap().clone()
 }
 
+/// Draws a row carrying the selected artwork's payload above the Asset Export panel.
+fn art_and_assets(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    use craft::ui::contract::{ListDrag, ShowCollection as _};
+    use craft::ui::list::{List, ListRow};
+
+    let st = app.session.active().unwrap();
+    let payload = crate::panel_drag::PanelDrag::Art { document: st.uid, reverts: st.reverts, ids: st.selection.objects.clone() };
+    ui.allocate_ui(egui::vec2(ui.available_width(), 80.0), |ui| {
+        let keys = craft::behavior::keyed(&[0_usize], |key: &usize| *key);
+        List::<usize>::new("Artwork")
+            .drag_payload(move |_: &ListDrag<usize>| Some(payload.clone()))
+            .show_items(ui, &keys, &mut |_, _| ListRow::new("Dragged artwork"));
+    });
+    super::asset_export::show(app, ui);
+}
+
 /// The document's export settings, which the panel and Export for Screens share.
 fn settings(p: &Panel) -> Value {
     run(p, "document.exportSettings", json!({}))["settings"].clone()
@@ -133,6 +149,23 @@ fn tiff_photometric(bytes: &[u8]) -> u16 {
     short(entry + 8)
 }
 
+/// Collects object `a` as the 3D asset Box, whose OBJ export has one warning, and `b` as the picture
+/// asset Flat.
+#[cfg(not(target_arch = "wasm32"))]
+fn a_mesh_with_a_warning_and_a_picture(app: &mut VectorcraftApp, [a, b]: [u64; 2]) -> Vec<u64> {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let map = vectorcraft_format::base64_encode(&png.into_inner());
+    app.run("material.new", json!({"name": "Brick"})).unwrap();
+    // An OBJ has no place for this map, which the export warns of.
+    app.run("material.setMap", json!({"name": "Brick", "role": "ambientOcclusion", "dataBase64": map})).unwrap();
+    app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    asset_ids(app)
+}
+
 /// The panel over `app`'s assets, with the tiles `picked` picked by clicks (Cmd adding after the first).
 fn picking(app: VectorcraftApp, picked: &[&str]) -> Panel {
     let mut p = panel(app);
@@ -140,4 +173,62 @@ fn picking(app: VectorcraftApp, picked: &[&str]) -> Panel {
         p.click_with(name, if i == 0 { egui::Modifiers::NONE } else { egui::Modifiers::COMMAND });
     }
     p
+}
+
+fn asset_ids(app: &mut VectorcraftApp) -> Vec<u64> {
+    assets(app).iter().map(|v| v["id"].as_u64().unwrap()).collect()
+}
+
+type HeldJob = Box<dyn FnOnce() + Send>;
+
+/// Background jobs that wait until the test runs them.
+#[derive(Default)]
+struct HeldJobs(std::sync::Mutex<Vec<HeldJob>>);
+
+impl craft::host::Jobs for HeldJobs {
+    fn spawn(&self, _: &str, job: HeldJob) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+impl HeldJobs {
+    /// Runs the work queued so far, whose results wait for the app.
+    fn work(&self) {
+        let jobs = std::mem::take(&mut *self.0.lock().unwrap());
+        assert!(!jobs.is_empty(), "work is queued");
+        for job in jobs {
+            job();
+        }
+    }
+
+    /// Runs the work queued so far, then applies its results.
+    fn run(&self, app: &mut VectorcraftApp) {
+        self.work();
+        crate::background::wait_all(app);
+    }
+}
+
+/// An app that exports in the background, on jobs the test runs, with the 3D assets Box and Crate →
+/// the app, its jobs, and the ids of the two objects and the two assets.
+fn held_meshes() -> (VectorcraftApp, std::sync::Arc<HeldJobs>, [u64; 2], Vec<u64>) {
+    let (mut app, _, nodes) = app(false);
+    let jobs = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, jobs.clone());
+    app.services.write_shared = Some(std::sync::Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+    app.services.exists = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+    for (node, name) in nodes.iter().zip(["Box", "Crate"]) {
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": node, "name": name})).unwrap();
+        app.run("assets.add3D", json!({"ids": [node]})).unwrap();
+    }
+    let ids = asset_ids(&mut app);
+    (app, jobs, nodes, ids)
+}
+
+/// `(name, bytes)` of each file that `assets.export3D` returns now.
+fn meshes_now(app: &mut VectorcraftApp, ids: &[u64]) -> Vec<(String, Vec<u8>)> {
+    let reply = app.session.execute("assets.export3D", &json!({"assets": ids})).unwrap();
+    let files = reply["files"].as_array().unwrap().iter();
+    files.map(|f| (f["name"].as_str().unwrap().into(), vectorcraft_format::base64_decode(f["dataBase64"].as_str().unwrap()).unwrap())).collect()
 }

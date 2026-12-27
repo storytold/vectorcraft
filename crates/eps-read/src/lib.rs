@@ -16,6 +16,7 @@
 //! - [`ai_ops`]: the path and line style operators the two `.ai` writers write.
 //! - [`ai_graph`]: the records of a live graph those two write around its group, and what the reader
 //!   checks a graph's art against.
+//! - [`gradient_key`]: the key those two find gradient definitions by.
 //! - [`ai_editing`] and [`legacy_ai`]: the names and marks by which the reader knows the writers' data.
 //! - [`symbol_guides`]: symbols' 9-slice guides as `.ai` files hold them.
 #![doc(test(attr(deny(unsafe_code))))]
@@ -24,6 +25,7 @@ pub mod ai_editing;
 pub mod ai_graph;
 pub mod ai_ops;
 pub mod dcs;
+pub mod gradient_key;
 pub mod import;
 pub mod latin;
 pub mod legacy_ai;
@@ -34,11 +36,11 @@ pub mod tiff;
 #[cfg(any(test, feature = "work-count"))]
 pub use import::blend_work;
 pub use import::{
-    AiLayers, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD, ai_alone, ai_alone_decoded,
-    ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
-    ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import, import_ai,
-    import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, page,
-    page_widths_note,
+    AiLayers, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD,
+    ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
+    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
+    decode_ai_private, family_style, import, import_ai, import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss,
+    is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page, page_picture_key, page_widths_note,
 };
 
 #[cfg(any(test, feature = "work-count"))]

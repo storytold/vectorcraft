@@ -243,13 +243,22 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = shown.as_ref().unwrap_or(doc);
+    // The strokes in placed files find their brushes in those files, as a brush with art of its own
+    // draws under a clear gradient ([`top_stroke`]). A plot draws no brush art, so the files placed in
+    // that art are not read.
+    let scoped = doc.has_placed().then(|| {
+        let mut d = doc.clone();
+        d.scope_placed_brushes(|_, _| vec![]);
+        d
+    });
+    let doc = scoped.as_ref().unwrap_or(doc);
     let outlined = with_outlines(doc, &Default::default(), &doc.layers).map(|layers| {
         let mut d = doc.clone();
         d.layers = layers;
         d
     });
     let doc = outlined.as_ref().unwrap_or(doc);
-    let baked = vectorcraft_effects::bake_document(doc);
+    let baked = vectorcraft_effects::bake_document_without_masks(doc);
     let doc = baked.as_ref().unwrap_or(doc);
     // Each plot's lines in plotter units, with the points a move doesn't change dropped, and its
     // warnings.
@@ -713,11 +722,7 @@ impl<'a> Walk<'a> {
             self.warn(TOO_MANY_POINTS);
             return;
         }
-        if !force && !n.visible {
-            return;
-        }
-        // Art at no opacity shows nothing, and nor does anything inside it.
-        if n.opacity <= 0.0 {
+        if skips_plot_paint(n, force) {
             return;
         }
         // Bounds don't measure the effects in symbol art, which apply only once an instance is
@@ -859,12 +864,12 @@ impl<'a> Walk<'a> {
             }
         };
         let brush = match &n.kind {
-            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(&self.symbols, n),
             // The room the renderer leaves for the brush art in a symbol.
-            NodeKind::SymbolInstance { symbol, .. } => {
-                self.symbols.instance_brush_width(n, symbol).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0).max(vectorcraft_brush::reach(n))
+            NodeKind::SymbolInstance { symbol, xf } => {
+                vectorcraft_brush::instance_reach(&self.symbols, n, symbol, *xf, Default::default()).max(vectorcraft_brush::reach(&self.symbols, n))
             }
-            _ => vectorcraft_brush::reach_within(n),
+            _ => vectorcraft_brush::reach_within(&self.symbols, n),
         };
         let b = b.inflate(brush, brush);
         let past = if own { self.effects_reach(n, b, true) } else { 0.0 };
@@ -895,7 +900,8 @@ impl<'a> Walk<'a> {
         if self.copies_left.get() == 0 {
             return vec![];
         }
-        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(&read.art)) {
+        let baked = self.doc.baked_placed_art(&placed.key);
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(baked.unwrap_or_else(|| read.shown_art()))) {
             return vec![];
         }
         placed.art_in(n, Some(self.doc))
@@ -1099,26 +1105,39 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let art = vectorcraft_effects::expand_live(Some(self.doc), n);
-                let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
-                if self.generated.saturating_add(count) > MAX_GENERATED {
+                let left = MAX_GENERATED - self.generated;
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
+                let ((mut art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
+                if count > left {
                     self.generated = MAX_GENERATED;
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
                 self.generated += count;
+                self.paint_groups(&mut art);
                 self.nest += 1;
                 let art: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
                 let art = with_outlines(self.doc, &self.brushes, &art).unwrap_or(art);
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
-                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
-                if (!unsure || self.runs.len() > before) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                if undistorted && (!unsure || self.runs.len() > before) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// Convert group fills and strokes in evaluated live art to paths within the export budget.
+    fn paint_groups(&mut self, art: &mut [Node]) {
+        let mut left = usize::try_from(MAX_GENERATED.saturating_sub(self.generated)).unwrap_or(usize::MAX);
+        for c in art {
+            if !vectorcraft_effects::paint_groups_charged_where(self.doc, c, &mut left, |n| !skips_plot_paint(n, false)) {
+                self.warn(LIVE_LEFT_OUT);
+            }
+        }
+        self.generated = MAX_GENERATED - left as u64;
     }
 
     /// A symbol instance's art, placed (clip groups included), within the budget for the export.
@@ -1180,21 +1199,22 @@ impl<'a> Walk<'a> {
             d
         });
         scratch.layers = vec![art];
-        let baked = vectorcraft_effects::bake_document(scratch).and_then(|b| b.layers.into_iter().next());
+        // The document's bake has baked the art of the placed files already.
+        let baked = vectorcraft_effects::bake_document_leaving_files(scratch).and_then(|b| b.layers.into_iter().next());
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }
 
-    /// A container's children. A clipping container's first child cuts the rest; it is drawn
+    /// A container's children. A clipping container's clipping path cuts the rest; it is drawn
     /// itself, once and whole, when it paints: where its stroke paints (over the clipped art) when
     /// it has one, else where its fill paints (below it). Nothing to clip by hides the clipped art,
     /// as on the canvas.
     fn children(&mut self, children: &[Arc<Node>], clip: bool) {
-        let Some((first, rest)) = children.split_first().filter(|_| clip) else {
+        let Some((clip_path, rest)) = clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() else {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        let mut paint = first.clip_paint();
+        let mut paint = clip_path.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
@@ -1205,7 +1225,7 @@ impl<'a> Walk<'a> {
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
-        let outline = vectorcraft_effects::clip_outline(first);
+        let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
         if let Some(fill) = &paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
@@ -1213,7 +1233,7 @@ impl<'a> Walk<'a> {
             let outer = std::mem::replace(&mut self.fill_clip, clip);
             if paint.stroke.is_none() {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !matches!(first.kind, NodeKind::Text(_)) && first.visible && first.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !matches!(clip_path.kind, NodeKind::Text(_)) && clip_path.visible && clip_path.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1226,7 +1246,7 @@ impl<'a> Walk<'a> {
                 if let Some(region) = Region::new(rings, rule) {
                     self.mask_points += held;
                     self.clips.push(region);
-                    rest.iter().for_each(|c| self.node(c, false));
+                    rest.for_each(|c| self.node(c, false));
                     self.clips.pop();
                     self.mask_points -= held;
                 }
@@ -1234,7 +1254,7 @@ impl<'a> Walk<'a> {
             // A mask past the budget isn't built: the art it would clip is drawn unclipped by it.
             Some((None, _)) => {
                 self.warn(MASK_POINTS);
-                rest.iter().for_each(|c| self.node(c, false));
+                rest.for_each(|c| self.node(c, false));
             }
             None => {}
         }
@@ -1242,12 +1262,12 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if first.extras().clip_pieces {
+            if clip_path.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
-            } else if matches!(first.kind, NodeKind::Text(_)) {
-                let mut foreground = (**first).clone();
+            } else if matches!(clip_path.kind, NodeKind::Text(_)) {
+                let mut foreground = (**clip_path).clone();
                 if let NodeKind::Text(t) = &mut foreground.kind {
                     t.type_path_paint = None;
                 }
@@ -1257,7 +1277,7 @@ impl<'a> Walk<'a> {
                     self.spread_warning(stroke, true);
                 }
                 let asked = std::mem::replace(&mut self.spread_asked, spread_asked);
-                self.node(first, false);
+                self.node(clip_path, false);
                 self.spread_asked = asked;
             }
         }
@@ -1465,6 +1485,11 @@ fn common(a: Rect, b: Rect) -> Option<Rect> {
     overlaps(a, b).then(|| a.intersect(b))
 }
 
+/// Is `n` left out of a plot with all that is in it: hidden, unless `force`, or at no opacity?
+fn skips_plot_paint(n: &Node, force: bool) -> bool {
+    (!force && !n.visible) || n.opacity <= 0.0
+}
+
 /// Has `n` an opacity mask that applies?
 fn has_mask(n: &Node) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
@@ -1554,6 +1579,7 @@ pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
 fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
     let mut changed = false;
     let mut out = Vec::with_capacity(nodes.len());
+    let clip = clipping.then(|| vectorcraft_doc::clipping_path_in(nodes)).flatten();
     for (i, n) in nodes.iter().enumerate() {
         match &n.kind {
             NodeKind::Layer { printable, template, .. } if !(n.visible && n.opacity > 0.0 && *printable && !*template) => {
@@ -1562,7 +1588,7 @@ fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
             }
             NodeKind::Path { guide: true, .. } => {
                 changed = true;
-                if clipping && i == 0 {
+                if Some(i) == clip {
                     let mut g = (**n).clone();
                     g.appearance.effects.clear();
                     out.push(Arc::new(g));

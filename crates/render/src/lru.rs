@@ -33,6 +33,8 @@ pub(crate) const EFFECT_STROKE_BUDGET: usize = 32 << 20;
 /// Clip regions per clipping path (`Renderer::clip_of`), and separately what clipping paths
 /// paint (`Renderer::clip_paint_of`).
 pub(crate) const CLIP_BUDGET: usize = 32 << 20;
+/// Where the rasters of objects with raster effects put their type (`Renderer::keep_letters_grid`).
+pub(crate) const LETTERS_GRID_BUDGET: usize = 8 << 20;
 /// The art drawn for objects with effects that apply through it (`Renderer::fx_art`).
 pub(crate) const FX_ART_BUDGET: usize = 64 << 20;
 /// Art made to measure objects and held until the frame ends, for the objects drawn to keep
@@ -111,6 +113,15 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         let s = self.map.get_mut(k)?;
         (s.stamp, s.used) = (stamp, self.clock);
         Some(&s.value)
+    }
+
+    /// Mutate an entry without changing when it was last used.
+    pub(crate) fn peek_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get_mut(k).map(|s| &mut s.value)
     }
 
     /// Read an entry only when it matches `accept`; rejected entries keep their previous age so
@@ -224,7 +235,6 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.map.values().filter(move |s| s.stamp == stamp).map(|s| &s.value)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

@@ -1,8 +1,13 @@
+use super::paint::Ends;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY,
     FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES,
-    Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
+    NEAR_CMAP, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH,
+    UNMAPPED_CMAP, Unsure, Vec2, coarse,
 };
+
+/// The maximum number of clips whose character uncertainty is tracked.
+const MAX_UNSURE_CLIPS: usize = 4096;
 
 /// A colour space.
 #[derive(Clone, Debug)]
@@ -118,6 +123,8 @@ pub(crate) struct GState {
     pub dash_offset: f64,
     /// The current path, in document space.
     pub path: BezPath,
+    /// Which of the characters whose outlines are in the current path may differ from the file's.
+    pub path_unsure: Unsure,
     pub cur: Option<Point>,
     pub start: Option<Point>,
     pub clips: Vec<Arc<Clip>>,
@@ -130,8 +137,8 @@ pub(crate) struct GState {
     /// The colour is a shading pattern whose shading is a mesh: a fill paints it (the shading
     /// and pattern space → the document).
     pub mesh: Option<(DictRef, Affine)>,
-    /// The colour is a shading pattern whose shading is a gradient (`paint`): the shading, and
-    /// pattern space → the document.
+    /// The colour is a shading pattern whose shading is a gradient (`paint`) that may stop at its
+    /// ends: what tells them in the shading, and pattern space → the document.
     pub shading: Option<(DictRef, Affine)>,
     /// In a saved graphics state, the number of the `save` that saved it (`gsave` gives none).
     pub save: Option<u64>,
@@ -153,6 +160,7 @@ impl Default for GState {
             dash: Rc::from([]),
             dash_offset: 0.0,
             path: BezPath::new(),
+            path_unsure: Unsure::default(),
             cur: None,
             start: None,
             clips: vec![],
@@ -205,6 +213,8 @@ pub(super) struct LastClip {
     /// How many clips were in force with it, and the innermost one.
     depth: usize,
     clip: Option<Arc<Clip>>,
+    /// Which of the characters whose outlines are in the path may differ from the file's.
+    unsure: Unsure,
 }
 
 impl LastClip {
@@ -235,6 +245,10 @@ pub(crate) struct Out {
     pub frame: Rect,
     /// Clip and group ids are given in the order they open, so a chain of both sorts by id.
     next_clip: u32,
+    /// The clips made of the outlines of characters that may differ from the file's, by id.
+    unsure_clips: HashMap<u32, Unsure>,
+    /// The same of the clips made once that map was full, together.
+    untracked_clips: Unsure,
     /// The groups open (outermost first), and how many more opened past [`MAX_NEST`] (their art
     /// goes in the innermost group kept).
     pub(super) groups: Vec<Arc<Clip>>,
@@ -272,6 +286,8 @@ pub(crate) struct Out {
     /// Rectangles painted with a shading (`shfill`): a clipping group of one is the clip path
     /// filled with it.
     pub shadings: HashSet<NodeId>,
+    /// What the shading pattern last painted with paints.
+    pub(super) ends: Option<Ends>,
     /// What is left of [`CURVE_BUDGET`].
     pub(super) curve_budget: Spare,
     /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
@@ -306,6 +322,7 @@ pub(super) struct OutMark {
     listed: usize,
     spots: usize,
     gstates_made: u64,
+    untracked_clips: Unsure,
 }
 
 /// What art warned of ([`Out::swap_warnings`]).
@@ -476,6 +493,8 @@ impl Out {
             page,
             frame,
             next_clip: 0,
+            unsure_clips: HashMap::new(),
+            untracked_clips: Unsure::default(),
             groups: vec![],
             too_deep: 0,
             elements: 0,
@@ -493,6 +512,7 @@ impl Out {
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
+            ends: None,
             curve_budget: CURVE_BUDGET,
             tilings: HashMap::new(),
             listed: vec![],
@@ -521,6 +541,7 @@ impl Out {
             listed: self.listed.len(),
             spots: self.spots.len(),
             gstates_made: self.gstates_made,
+            untracked_clips: self.untracked_clips,
         }
     }
 
@@ -571,8 +592,11 @@ impl Out {
             self.in_swatches = mark.in_swatches;
             self.swatch_colors = mark.swatch_colors;
             self.doc.patterns.truncate(mark.patterns);
+            self.untracked_clips = mark.untracked_clips;
         } else {
             self.warn_in_swatches(&warned.swatches);
+            // A graphics state kept from the art can still have a clip that isn't tracked.
+            self.warn_unsure(self.untracked_clips);
         }
         self.count_colors_once(mark);
         self.elements = mark.elements + self.in_swatches.saturating_sub(mark.in_swatches);
@@ -616,6 +640,35 @@ impl Out {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
+    }
+
+    /// Warn that characters in the document may differ from the file's, as `unsure` says.
+    pub fn warn_unsure(&mut self, unsure: Unsure) {
+        if unsure.near {
+            self.warn(NEAR_CMAP);
+        }
+        if unsure.unmapped {
+            self.warn(UNMAPPED_CMAP);
+        }
+    }
+
+    /// Clip `c` is made of the outlines of characters that may differ from the file's, as `unsure`
+    /// says. Art drawn in it warns ([`Self::push`]). Once the map reaches its limit, warn
+    /// immediately instead of tracking the clip.
+    pub(super) fn unsure_clip(&mut self, c: &Clip, unsure: Unsure) {
+        if unsure != Unsure::default() {
+            if self.unsure_clips.len() >= MAX_UNSURE_CLIPS {
+                self.untracked_clips.include(unsure);
+                self.warn_unsure(unsure);
+            } else {
+                self.unsure_clips.insert(c.id, unsure);
+            }
+        }
+    }
+
+    /// Which of the characters whose outlines clip `c` is made of may differ from the file's.
+    pub(super) fn unsure_of(&self, c: &Clip) -> Unsure {
+        self.unsure_clips.get(&c.id).copied().unwrap_or_default()
     }
 
     /// Open a group: what is drawn until it ends ([`Self::end_group`]) goes in it.
@@ -670,8 +723,17 @@ impl Out {
         }
         node.id = self.doc.alloc_id();
         let id = node.id;
+        if !self.unsure_clips.is_empty() {
+            let each: Vec<Unsure> = chain.iter().map(|c| self.unsure_of(c)).collect();
+            self.warn_unsure(Unsure::together(&each));
+        }
         self.drawn.push((chain, node));
         Some(id)
+    }
+
+    /// The clip around what the current shading pattern paints ([`Interp::painted_clips`]).
+    pub fn ends_clip(&self) -> Option<Arc<Clip>> {
+        self.ends.as_ref().and_then(|e| e.clip.as_ref()).map(|(c, _)| c.clone())
     }
 
     /// Count a paint's colour model.
@@ -748,21 +810,32 @@ impl Out {
     /// drawn between? The writer holds an open path that is not painted this way
     /// ([`crate::ps::push_unpainted`]): it is one when the graphics state is restored
     /// ([`Self::unpainted`]) with nothing drawn in the clips. `saves` and `clips`: how many graphics
-    /// states are saved and the clips in force, among which the last clip must still be.
-    pub(super) fn repeats_clip(&mut self, path: &BezPath, rule: FillRule, saves: usize, clips: &[Arc<Clip>]) -> bool {
+    /// states are saved and the clips in force, among which the last clip must still be. `unsure`: of
+    /// the characters whose outlines are in the path.
+    pub(super) fn repeats_clip(&mut self, path: &BezPath, rule: FillRule, saves: usize, clips: &[Arc<Clip>], unsure: Unsure) -> bool {
         let drawn = self.drawn.len();
         self.repeated = None;
-        if let Some(last) = self.last_clip.take()
+        if let Some(mut last) = self.last_clip.take()
             && last.drawn == drawn
             && last.rule == rule
             && last.path == *path
             && last.in_force(saves, clips)
         {
+            last.unsure.include(unsure);
+            if let Some(clip) = &last.clip
+                && unsure != Unsure::default()
+            {
+                if let Some(tracked) = self.unsure_clips.get_mut(&clip.id) {
+                    tracked.include(unsure);
+                } else {
+                    self.unsure_clip(clip, unsure);
+                }
+            }
             self.repeated = Some(last);
             return true;
         }
         if PathData::from_bezpath(path).subpaths.iter().any(|sp| !sp.closed) {
-            self.last_clip = Some(LastClip { path: path.clone(), rule, drawn, saves, depth: 0, clip: None });
+            self.last_clip = Some(LastClip { path: path.clone(), rule, drawn, saves, depth: 0, clip: None, unsure });
         }
         false
     }
@@ -788,6 +861,7 @@ impl Out {
             return None;
         }
         last.in_force(saves, clips).then(|| {
+            self.warn_unsure(last.unsure);
             let kind = NodeKind::Path { path: PathData::from_bezpath(&last.path), rule: last.rule, live: None, clipping: false, guide: false };
             Node::new(NodeId(0), kind)
         })
@@ -801,8 +875,13 @@ impl Out {
         if path.elements().len() <= 6 && craft_geom::hit::polygon_covers_rect(&path, self.frame, 0.5) {
             return None;
         }
+        Some(self.new_clip(path, rule))
+    }
+
+    /// A new clip of `path`, one around the whole page too: art can reach past the page.
+    pub(super) fn new_clip(&mut self, path: BezPath, rule: FillRule) -> Arc<Clip> {
         self.next_clip += 1;
-        Some(Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) }))
+        Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) })
     }
 }
 

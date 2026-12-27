@@ -248,7 +248,8 @@ fn pickable(cx: &ToolContext) -> bool {
 
 /// The user or object slice under `p` (the smallest one where several overlap).
 fn slice_at(cx: &ToolContext, p: Point) -> Option<NodeId> {
-    let lay = cx.doc.slice_layout();
+    // The art's size places only auto slices, which can't be picked.
+    let lay = cx.doc.slice_layout(|_| None);
     let hit = lay.iter().filter(|a| a.source != SliceSource::Auto && a.rect.contains(p));
     hit.min_by(|a, b| a.rect.area().total_cmp(&b.rect.area())).and_then(|a| a.id)
 }

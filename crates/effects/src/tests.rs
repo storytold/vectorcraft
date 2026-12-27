@@ -10,6 +10,7 @@ mod envelopeimages;
 mod imageoutline;
 mod loneanchor;
 mod maskart;
+mod offsetfx;
 mod painted;
 mod placedfx;
 mod rasterfollow;
@@ -17,8 +18,26 @@ mod scale;
 mod solidcontext;
 mod tilework;
 mod transformfx;
+mod typecombine;
 mod typereach;
 mod typestroke;
+
+/// Store an empty file in `d` for each placed document in it without one. A document shows a kept
+/// read only when it holds the bytes that read was made from, and these tests keep reads of no bytes.
+pub(crate) fn store_empty_files(d: &mut vectorcraft_doc::Document) {
+    let mut keys = vec![];
+    d.visit_placed(|_, p| keys.push(p.key.clone()));
+    for key in keys {
+        d.images.entry(key).or_insert_with(empty_file);
+    }
+}
+
+/// The empty file of [`store_empty_files`], in one buffer: a document prepared for output finds a kept
+/// read only when it was made from the very buffer the document holds.
+pub(crate) fn empty_file() -> vectorcraft_doc::ImageBlob {
+    static EMPTY: std::sync::OnceLock<vectorcraft_doc::ImageBlob> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| vectorcraft_doc::ImageBlob::new("application/json", vec![])).clone()
+}
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -733,13 +752,13 @@ fn warped_images_keep_document_keys_and_hidden_images_apart() {
     let mut warped = crate::reshape::WarpedImages::new();
     warped.reserve(&layer);
     crate::reshape::mark_warped_images(&mut layer, &lift, &none, false, &mut 0, &mut warped);
-    assert_eq!(warped.bounds(&layer), before);
+    assert_eq!(warped.bounds(None, &layer), before);
     // A shown image is measured by the pieces it is cut into.
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2)]);
     let mut warped = crate::reshape::WarpedImages::new();
     warped.reserve(&art);
     crate::reshape::mark_warped_images(&mut art, &lift, &none, false, &mut 0, &mut warped);
-    let measured = warped.bounds(&art);
+    let measured = warped.bounds(None, &art);
     crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
     assert_eq!(measured, art.geometric_bounds());
     assert!(measured.is_some_and(|b| b.y0 < -3.9), "{measured:?}");
@@ -1168,6 +1187,41 @@ fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
     assert_eq!(outer, Ok(()));
     assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
     assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
+}
+
+/// An effect that the steps left for 3D geometry refuse is reported as incomplete, whichever of its
+/// counts is refused, and one that takes no steps is whole.
+#[test]
+fn an_effect_past_the_steps_left_is_incomplete() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let offset = |by: f64| [fx("path.offsetPath", json!({"offset": by}))];
+    let steps = |effects: &[Effect]| {
+        let before = vectorcraft_three_d::geometry_work();
+        within(effects, &square, Budget::EFFECTS);
+        vectorcraft_three_d::geometry_work() - before
+    };
+    let limited = |effects: &[Effect], left: u64| {
+        vectorcraft_three_d::within_geometry_work(left, || crate::try_whole_effects(|| within(effects, &square, Budget::EFFECTS)))
+    };
+    let (wide, none) = (offset(5.0), offset(0.0));
+    // An offset of 0 counts the anchors read before it and made after it, and outlines nothing.
+    let (all, read) = (steps(&wide), steps(&none) / 2);
+    assert!(read > 0 && all > 2 * read);
+    let drawn = within(&wide, &square, Budget::EFFECTS);
+    assert_ne!(drawn, square);
+    assert_eq!(limited(&wide, all), Ok(drawn));
+    // Refused before the effect runs, and as Offset Path outlines the square.
+    for left in [read - 1, read] {
+        assert_eq!(limited(&wide, left), Err(crate::IncompleteEffect), "{left} steps");
+    }
+    assert_eq!(limited(&none, 2 * read), Ok(square.clone()), "an offset of 0 is whole");
+    let trial = || crate::trial_effects(|| within(&wide, &square, Budget::EFFECTS));
+    let reported = vectorcraft_three_d::within_geometry_work(read, || crate::try_whole_effects(|| assert_eq!(trial(), (square.clone(), true))));
+    assert_eq!(reported, Err(crate::IncompleteEffect), "the steps stay taken after a trial");
+    let empty = PathData::default();
+    let of_empty = || apply_geometry_within(&wide, &empty, Rect::ZERO, &GeomContext::default(), Budget::EFFECTS);
+    let whole = vectorcraft_three_d::within_geometry_work(0, || crate::try_whole_effects(of_empty));
+    assert_eq!(whole, Ok(empty.clone()), "an empty path takes no steps");
 }
 
 /// #3578: stacked Roughens multiply their points (up to 2000 a segment); the anchors they make
@@ -2609,6 +2663,34 @@ fn scribble_does_not_cross_holes() {
     assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
 }
 
+/// Scribble stops at the count that passes the steps left for 3D geometry, in the middle of a row
+/// too: the spans after it look for no line to join.
+#[test]
+fn scribble_stops_at_the_steps_left() {
+    const COLUMNS: u32 = 40;
+    let column = |i: u32| {
+        let x = f64::from(i) * 10.0;
+        SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 5.0, 0.0), Point::new(x + 5.0, 100.0), Point::new(x, 100.0)], true)
+    };
+    let columns = PathData::new((0..COLUMNS).map(column).collect());
+    let bounds = columns.bounds().unwrap();
+    let params = json!({"angle": 0, "curviness": 0, "strokeWidth": 1, "spacing": 5});
+    let within = |limit: u64| {
+        let before = vectorcraft_three_d::geometry_work();
+        let out = vectorcraft_three_d::within_geometry_work(limit, || crate::stylize::scribble(&columns, bounds, &params));
+        (out.is_empty(), vectorcraft_three_d::geometry_work() - before)
+    };
+    assert!(!within(u64::MAX).0, "drawn without a limit");
+    // The first row looks at every edge once, and its spans join nothing.
+    let (nothing, row) = within(0);
+    assert!(nothing && row >= u64::from(COLUMNS) * 4, "{row}");
+    // The first span of the second row looks at the lines of the first row, then at every edge for
+    // each of them. Refused at either count, it is the last span that counts.
+    let lines = u64::from(COLUMNS);
+    assert_eq!(within(2 * row + lines - 1), (true, 2 * row + lines));
+    assert_eq!(within(2 * row + lines), (true, 3 * row + lines));
+}
+
 #[test]
 fn scribble_join_coverage_survives_either_fill_rule() {
     let params = json!({
@@ -3375,6 +3457,34 @@ fn projecting_a_linked_mask_charges_a_clipping_region_apart_from_outlined_type()
         let (few, many) = (charged(2, grouped), charged(8, grouped));
         assert!(many >= few + 6, "in a group: {grouped}, {few} with 2 steps and {many} with 8");
     }
+}
+
+/// Print artwork draws a symbol instance left in it on the plane with its linked mask, and the effects of
+/// a gradient mesh run before the plane.
+#[test]
+fn projecting_print_artwork_takes_an_instances_mask_and_a_meshs_effects_along() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]);
+    let mut dot = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    let shown = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    dot.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+    let square = shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0));
+    let mesh = vectorcraft_doc::GradientMesh::for_path_with(&square, 1, 1, &|_| (vectorcraft_doc::color::Color::BLACK, 1.0)).unwrap();
+    let mut mesh = Node::new(NodeId(3), NodeKind::Mesh(mesh));
+    mesh.appearance.effects.push(crate::new_effect("distort.transform", &json!({"moveH": 50})).unwrap());
+    let mut art = Node::group(NodeId(4), vec![Arc::new(dot), Arc::new(mesh)]);
+    assert!(project_leaves_reserving(&mut art, &h, None, &|_| true));
+
+    let right = |n: &Node| n.geometric_bounds().unwrap().x1;
+    let [dot, mesh] = art.children().unwrap().as_slice() else { panic!("two objects") };
+    assert!(dot.projection().is_some());
+    let mask = right(&dot.extras().mask.as_ref().unwrap().art);
+    assert!((mask - 20.0 / 1.1).abs() < 0.05, "the mask: {mask}");
+    // The effect moves the right side to 110 first.
+    assert!((right(mesh) - 110.0 / 1.55).abs() < 0.05, "the mesh: {}", right(mesh));
 }
 
 /// A Repeat with an effect of its own in a linked mask is charged as one without, and generating

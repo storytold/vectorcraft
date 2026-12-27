@@ -3727,6 +3727,8 @@ mod tests {
     use super::*;
     use vectorcraft_engine::Session;
 
+    include!("../tests/support/dialogs/recolor/tests.rs");
+
     /// In a row too narrow for both tabs, the More tabs menu opens the tab that does not fit.
     #[test]
     fn the_more_tabs_menu_opens_the_edit_tab() {
@@ -4118,20 +4120,6 @@ mod tests {
         ]
     }
 
-    /// An app with a new `width` by 100 document.
-    fn app(width: u32) -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": width, "height": 100})).unwrap();
-        app
-    }
-
-    /// Recolor Artwork opened on `app` with `params`.
-    fn opened(app: VectorcraftApp, params: Value) -> Recolor {
-        let rc = Recolor::new(app);
-        rc.app().run("ui.recolorDialog", params).unwrap();
-        rc
-    }
-
     /// A refused batch leaves out a choice that the dialog did not have yet.
     #[test]
     fn a_refused_batch_adds_no_slider_mode() {
@@ -4144,21 +4132,6 @@ mod tests {
         let batch = [("sliderMode", json!("cmyk")), ("noSuchField", json!(1))];
         rc.with_dialog(|_, dialog| crate::dialogs::batch::refused(dialog, &batch)).unwrap();
         assert_eq!(rc.fields().fields, before);
-    }
-
-    fn two_red_drawings() -> (Recolor, u64, u64) {
-        let mut app = app(120);
-        let opening = square(&mut app, 10.0, "#ff0000");
-        app.run("select.set", json!({"ids": [opening]})).unwrap();
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        let other = square(&mut app, 60.0, "#ff0000");
-        app.run("select.set", json!({"ids": [other]})).unwrap();
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        let mut rc = opened(app, json!({}));
-        rc.set("method", json!(Method::Exact.id())).unwrap();
-        rc.frame();
-        rc.set("rows", json!([{"from": ["rgb 255 0 0"], "to": "rgb 0 255 0"}])).unwrap();
-        (rc, opening, other)
     }
 
     #[test]
@@ -4217,26 +4190,6 @@ mod tests {
         assert_eq!(fill_hex(&rc, opening), "#ff0000");
         rc.confirm().unwrap();
         assert_eq!(fill_hex(&rc, opening), "#00ff00");
-    }
-
-    #[test]
-    fn recolor_cancel_leaves_the_other_drawings_pending_edit() {
-        let (mut rc, opening, other) = two_red_drawings();
-        rc.frame();
-        assert_eq!(fill_hex(&rc, opening), "#00ff00");
-        {
-            let mut app = rc.app();
-            app.run("document.activate", json!({"index": 1})).unwrap();
-            app.session.begin_interaction("Other edit").unwrap();
-            app.session.preview("paint.setFill", &json!({"ids": [other], "color": "#0000ff"})).unwrap();
-        }
-        rc.cancel();
-
-        assert!(rc.app().session.in_interaction(), "Cancel preserves the other drawing's pending edit");
-        assert_eq!(fill_hex(&rc, other), "#0000ff");
-        rc.app().session.commit_interaction().unwrap();
-        rc.app().run("document.activate", json!({"index": 0})).unwrap();
-        assert_eq!(fill_hex(&rc, opening), "#ff0000");
     }
 
     #[test]
@@ -5703,21 +5656,6 @@ mod tests {
         }
     }
 
-    /// A 15 pt square at (`x`, 10) filled with `fill`, without a stroke.
-    fn square(app: &mut VectorcraftApp, x: f64, fill: &str) -> u64 {
-        let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 15, "height": 15})).unwrap()["id"].as_u64().unwrap();
-        app.run("paint.setFill", json!({"ids": [id], "color": fill})).unwrap();
-        app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
-        id
-    }
-
-    /// The fill of object `id`, as hex.
-    fn fill_hex(rc: &Recolor, id: u64) -> String {
-        let app = rc.app();
-        let doc = &app.session.doc().unwrap().doc;
-        doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill().and_then(|f| f.paint.color()).unwrap().to_hex()
-    }
-
     /// Red and blue squares selected, and green and yellow squares beside them; Recolor Artwork
     /// open on the selection with the Exact method, one frame drawn.
     fn theme_setup() -> (Recolor, [u64; 2]) {
@@ -7007,22 +6945,5 @@ mod tests {
         rc.set(GROUP_STORAGE, json!(false)).unwrap();
         rc.settled();
         assert!(rc.by_label(tl!("Color Groups")).is_none(), "and hides with `groupStorage`");
-    }
-
-    /// `ui.recolorDialog` opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
-    #[test]
-    fn params_text_names_the_dialog_key_ui_inspect_lists() {
-        const COMMAND: &str = "ui.recolorDialog";
-        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
-        let mut app = app(120);
-        let red = square(&mut app, 10.0, "#ff0000");
-        app.run("select.set", json!({"ids": [red]})).unwrap();
-        let rc = opened(app, json!({}));
-        let app = rc.app();
-        let ctx = app.ui_ctx.clone().unwrap();
-        let ui = crate::control::inspect(&app, &ctx);
-        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
-        assert_eq!(key, KIND);
-        assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
     }
 }

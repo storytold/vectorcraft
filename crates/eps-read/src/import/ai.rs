@@ -20,6 +20,7 @@
 mod arrowhead;
 mod blend;
 mod brush;
+mod brushed_type;
 mod envelope;
 mod frames;
 mod image_look;
@@ -29,8 +30,10 @@ mod mesh;
 mod obj;
 mod paint;
 mod palette;
+pub(crate) mod plates;
 mod read;
 mod style;
+mod type_paint;
 
 use std::io::Read as _;
 
@@ -40,40 +43,49 @@ use crate::ps;
 pub use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
-pub(crate) use blend::{DRAWN as BLEND_DRAWN, TypedBlends};
+pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
-    MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_type, texts_in,
-    type_as_read, wrapped_around,
+    MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, holds_type,
+    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
 };
 pub(crate) use brush::art_weight;
 pub use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
-pub use brush::{PAINTED_VISITS, use_test_look_comparisons};
-#[cfg(test)]
-pub(crate) use envelope::DASH_CHECKS_MADE;
+pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
+#[cfg(any(test, feature = "work-count"))]
+pub use brushed_type::BRUSH_CHECKS_MADE;
+pub use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
+#[cfg(any(test, feature = "work-count"))]
+pub use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::MAX_COPY_CHECKS;
-pub(crate) use envelope::MAX_DASH_CHECKS;
+pub use envelope::MAX_DASH_CHECKS;
+pub(crate) use envelope::MAX_MOVE_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
-pub use envelope::{
-    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
-    outline as envelope_outline, upright as envelope_upright,
+pub(crate) use envelope::{
+    ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
 };
-pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
+pub use envelope::{
+    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
+    last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
+};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
+pub use envelope::{aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub use image_look::image_draws_as;
-pub use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
-pub use obj::{NameEncoding, Names};
-pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
-pub use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
+pub use image_look::{blurs_follow, checks_needed as image_checks, image_draws_as};
+pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
+pub(crate) use obj::SWATCH_NAMES_SHORTENED;
+pub use obj::{NameEncoding, Names, short_swatch_name};
+pub(crate) use paint::principal_axes;
+pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
+pub use read::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
 #[cfg(test)]
@@ -83,20 +95,34 @@ pub(crate) use read::with_image_limits;
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list, symbol_art_member,
+    parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style,
+    read_style_list, reshapes_whole, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
-    Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,
+    STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside,
+    read_in, symbols, variables,
 };
+pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
-pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane};
+pub(crate) use read::{
+    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, read_locks, read_over_page,
+    read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
+};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
-pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
-pub use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
+pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, linked_content_key, settle_label_styles, with_parts};
+pub use style::{
+    MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
+    warp_number,
+};
+#[cfg(test)]
+pub(crate) use type_paint::MAX_TYPE_PAINT;
+#[cfg(any(test, feature = "work-count"))]
+pub use type_paint::with_type_paint_limit;
+pub use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};
 
 #[cfg(test)]
 pub(super) mod tests;

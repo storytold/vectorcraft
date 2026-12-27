@@ -98,15 +98,16 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_js::{
-    ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
-};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts};
+
+pub use vectorcraft_script::dom::MAX_TEXT_BYTES;
+use vectorcraft_script::dom::{Answer, arg, boolean, class, colors, coordinate, float, given, named, num, number, pair, point, text, whole};
+pub(super) use vectorcraft_script::dom::{Described, returns, typed};
 
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
-mod colors;
 mod defaults;
 mod gradients;
 mod images;
@@ -114,6 +115,7 @@ mod item_settings;
 pub(super) mod layers;
 mod matrix;
 mod paths;
+mod patterns;
 mod perspective;
 pub mod preferences;
 mod print;
@@ -129,7 +131,6 @@ mod transform;
 mod variables;
 mod workspaces;
 
-pub(super) use colors::of_color as color_data;
 #[cfg(test)]
 pub(crate) use paths::index_builds;
 #[cfg(test)]
@@ -193,8 +194,6 @@ const NAME_TOO_LONG: &str = "the name is too long";
 pub const STALE_VIEW: &str = "Stale view";
 /// The most objects one read of a selection gives, and the most a selection assignment takes.
 pub const MAX_LISTED: usize = 10_000;
-/// The longest name an object or a path query may have, in bytes.
-pub const MAX_TEXT_BYTES: usize = 4096;
 /// The most artboards `Documents.add` makes.
 pub const MAX_ARTBOARDS: f64 = 100.0;
 /// The largest width or height `Documents.add` takes, in points, as `file.new` takes them.
@@ -242,7 +241,7 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// points, the swatches, patterns, symbols, styles and brushes the run's objects name, whether a call's own
 /// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
@@ -263,6 +262,8 @@ pub(super) struct State {
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
+    /// The paths of the type whose `TextPath`s the run read last ([`paths::text_path`]).
+    text_outlines: RefCell<Vec<paths::text_path::Outline>>,
     /// How many times the points the run read of each path went stale, by document uid and path id
     /// ([`paths`]).
     point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
@@ -279,7 +280,7 @@ pub(super) struct State {
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
     /// steps compared, which [`charge_scanned`] charges when the command ends.
     resources_gone: RefCell<GoneResources>,
-    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    /// The swatches, patterns, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
@@ -492,8 +493,6 @@ fn on_locked_artboard(h: &Host, st: &DocState, id: NodeId) -> bool {
     }
 }
 
-type Answer = std::result::Result<Data, HostError>;
-
 /// A member function: the run's host and the call's arguments, `this` first.
 type Member = fn(&Host, &[Data]) -> Answer;
 
@@ -557,22 +556,9 @@ fn point_method(link: &Link, f: Member) -> HostMember {
     HostMember::Method(point_function(link, f))
 }
 
-/// A member of a class with what `reflect` tells of it.
-pub(super) type Described = (String, HostMember, MemberInfo);
-
-/// A property's or a method's result's type for `reflect`.
-pub(super) fn typed(data_type: &str) -> MemberInfo {
-    MemberInfo { data_type: data_type.into(), ..MemberInfo::default() }
-}
-
-/// A method's result's type and its arguments' names and types, for `reflect`.
-pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
-    let arguments = arguments.iter().map(|(n, t)| ArgInfo { name: (*n).into(), data_type: (*t).into(), ..ArgInfo::default() }).collect();
-    MemberInfo { arguments, ..typed(data_type) }
-}
-
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point, text path, text range or `GroupItems` collection
+/// `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -594,6 +580,7 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             "PathPoint" => {
                 paths::this_point(&h, &a)?;
             }
+            "TextPath" => paths::text_path::check(&h, &a)?,
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
             }
@@ -602,33 +589,6 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
         Err(HostError::Error(message.clone()))
     });
     (name.to_string(), HostMember::Unavailable(f), MemberInfo { unavailable: true, ..MemberInfo::default() })
-}
-
-fn text(s: impl Into<String>) -> Data {
-    Data::String(s.into())
-}
-
-fn num(n: f64) -> Data {
-    Data::Number(n)
-}
-
-fn pair(p: [f64; 2]) -> Data {
-    Data::Array(vec![num(p[0]), num(p[1])])
-}
-
-fn arg(a: &[Data], i: usize) -> &Data {
-    a.get(i).unwrap_or(&Data::Undefined)
-}
-
-/// A whole number from a handle or an argument, within 0 and 2^53.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn whole(n: f64) -> Option<u64> {
-    (n.is_finite() && n.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(&n)).then_some(n as u64)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn float(n: u64) -> f64 {
-    n as f64
 }
 
 /// A node id in a handle: its high and low 32 bits, each exact as a number.
@@ -640,39 +600,6 @@ fn id_parts(id: NodeId) -> [f64; 2] {
 fn id_of(high: f64, low: f64) -> Option<NodeId> {
     let (high, low) = (whole(high)?, whole(low)?);
     (high <= 0xffff_ffff && low <= 0xffff_ffff).then_some(NodeId((high << 32) | low))
-}
-
-/// A finite number argument, or a `TypeError` naming `what`.
-fn number(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
-    match d {
-        Data::Number(n) if n.is_finite() => Ok(*n),
-        _ => Err(HostError::Type(format!("{what} must be a finite number"))),
-    }
-}
-
-/// A coordinate argument: a finite number within the largest canvas, an infinite one (twice its
-/// limit, for a distance across it). The edit it leads to checks the document's own limit.
-fn coordinate(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
-    let n = number(d, what)?;
-    if n.abs() > vectorcraft_doc::MAX_COORD_INFINITE * 2.0 {
-        return Err(HostError::Range(format!("{what} is outside the canvas")));
-    }
-    Ok(n)
-}
-
-/// A point argument `[x, y]`.
-fn point(d: &Data, what: &str) -> std::result::Result<[f64; 2], HostError> {
-    match d {
-        Data::Array(a) if a.len() == 2 => Ok([coordinate(&a[0], what)?, coordinate(&a[1], what)?]),
-        _ => Err(HostError::Type(format!("{what} must be an array of two numbers"))),
-    }
-}
-
-fn boolean(d: &Data, what: &str) -> std::result::Result<bool, HostError> {
-    match d {
-        Data::Bool(b) => Ok(*b),
-        _ => Err(HostError::Type(format!("{what} must be true or false"))),
-    }
 }
 
 /// The handle of `d` when it is an object of `class` (or of a page item class, for `"PageItem"`).
@@ -929,9 +856,9 @@ fn coords_of(d: &Data) -> std::result::Result<Coords, HostError> {
 
 /// Selects `before` again in the active document `doc` with the selection commands, so that the
 /// journal holds the change: a Layers panel target, a dynamic symbol instance's object or an Objects
-/// on Path group's object with its own command, else the objects in their order with their
-/// direct-selected anchors, then the segments, the ruler guides and the key object, guide or anchor.
-/// Objects that are now deleted, hidden or locked are left out.
+/// on Path group's object with its own command, else type paths as type paths or the objects in
+/// their order with their direct-selected anchors, then the segments, the ruler guides and the key
+/// object, guide or anchor. Objects that are now deleted, hidden or locked are left out.
 fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -> std::result::Result<(), HostError> {
     // Slices selected with the Slice Selection tool are the whole selection when there are any.
     let slices: Vec<u64> = before.slices.iter().filter(|i| doc.is_slice(**i)).map(|i| i.0).collect();
@@ -966,10 +893,13 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
     let segment_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| sp.has_segment(k, true));
     let kept: Vec<NodeId> = before.objects.iter().copied().filter(keep).collect();
+    let ids = || json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()});
     if kept.is_empty() {
         command(h, "select.none", &json!({}))?;
+    } else if before.is_type_paths() && done_unless_refused(command(h, "select.typePath", &ids()))? {
+        // Refused when one of them has no type path now; they are then selected as objects below.
     } else if !kept.iter().any(partial) {
-        command(h, "select.set", &json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+        command(h, "select.set", &ids())?;
     } else {
         // One `select.anchorsMany` selects every object in its order: a partly selected path with
         // its anchors, a whole path with all of them and any other object with none. A path with
@@ -1558,11 +1488,6 @@ struct NewDoc<'a> {
     title: Option<&'a Data>,
     preview: Option<&'a Data>,
     resolution: Option<&'a Data>,
-}
-
-/// `d`, unless it is `undefined`.
-fn given(d: &Data) -> Option<&Data> {
-    (!matches!(d, Data::Undefined)).then_some(d)
 }
 
 impl NewDoc<'_> {
@@ -2393,7 +2318,8 @@ fn assign_selection(h: &Host, doc: Doc, v: &Data) -> Answer {
 
 /// Makes `ids` the selection of `doc`, with no command when it already is: the same objects, each
 /// selected as a whole (no dynamic symbol instance's object or Objects on Path group's object
-/// chosen in it), and no ruler guide, slice, key or Layers panel target.
+/// chosen in it, and no type by its type path alone), and no ruler guide, slice, key or Layers
+/// panel target.
 fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
     let same = with_doc(h, doc, |_, st| {
         let sel = &st.selection;
@@ -2408,6 +2334,7 @@ fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
             && sel.key.is_none()
             && sel.key_guide.is_none()
             && sel.key_anchor.is_none()
+            && sel.type_paths.is_empty()
     });
     if same {
         return Ok(Data::Undefined);
@@ -2864,10 +2791,30 @@ fn item_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id))))
 }
 
+/// `selected = true` selects the object whole, as an assignment to the document's `selection` does,
+/// next to what is selected already; `false` deselects it with its direct-selected anchors and
+/// segments. A value that would change nothing runs no command.
 fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "selected")?;
-    if with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id)) == on {
+    // A selected object may be selected only in part: a path by its anchors or segments, a group by
+    // a path in it that is, type by its type path. `true` selects type itself, and with it any
+    // other type selected by its type path: a selection holds type paths only when every selected
+    // object is one.
+    let same = with_doc(h, item.doc, |_, st| {
+        let sel = &st.selection;
+        if sel.objects.contains(&item.id) != on || (on && sel.is_part_selected(item.id)) {
+            return Ok::<_, HostError>(false);
+        }
+        let picked = sel.anchors.len().max(sel.segments.len());
+        if !on || picked == 0 || !st.doc.node(item.id).is_some_and(|n| n.is_container()) {
+            return Ok(true);
+        }
+        // Looking for picked paths inside the object is charged by the number of picked paths.
+        h.charge_call(picked as u64)?;
+        Ok(!sel.with_picked_paths(&st.doc).contains(&item.id))
+    })?;
+    if same {
         if on {
             text::selection::end_in(h, item.doc.uid);
         }
@@ -2876,10 +2823,17 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     // Adding or removing the one object keeps how the others are selected (their direct-selected
     // anchors and segments, and the key object).
     let ids = if on { selection_ids(h, item.doc, arg(a, 0))? } else { vec![item.id] };
-    let id = if on { "select.add" } else { "select.toggle" };
-    on_doc(h, item.doc.uid, false, |h| command(h, id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    let (id, params) = selected_command(&ids, on);
+    on_doc(h, item.doc.uid, false, |h| command(h, id, &params))?;
     text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
+}
+
+/// The command and its params that add the objects `ids` to the selection, each selected whole
+/// (`on`), or deselect them, which are all selected.
+fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
 /// Whether the object or layer `n` is an object slice.
@@ -3609,16 +3563,6 @@ fn typename_of(name: &'static str) -> HostMember {
     HostMember::Get(Rc::new(move |_| Ok(text(name))))
 }
 
-fn class(name: &str, parent: Option<&str>, members: Vec<Described>, index: Option<HostFunction>) -> HostClass {
-    let info = members.iter().map(|(n, _, i)| (n.clone(), i.clone())).collect();
-    let members = members.into_iter().map(|(n, m, _)| (n, m)).collect();
-    HostClass { name: name.into(), parent: parent.map(Into::into), members, info, index, construct: None }
-}
-
-fn named(items: Vec<(&str, HostMember, MemberInfo)>) -> Vec<Described> {
-    items.into_iter().map(|(n, m, i)| (n.to_string(), m, i)).collect()
-}
-
 /// The type of a `DocumentPreset` field's value.
 fn preset_type(field: &str) -> &'static str {
     match field {
@@ -3977,7 +3921,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         class(c, Some("PageItem"), members, None)
     }));
     classes.extend(paths::classes(l));
-    classes.extend(colors::classes(l));
+    classes.extend(colors::classes(&l.run));
     classes.extend(resources::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));

@@ -59,6 +59,39 @@ fn groups_with_different_member_counts_interpolate_member_by_member() {
     }
 }
 
+/// A step between two compound shapes with a Subtract member shows the background through its hole,
+/// live and expanded, and Expand gives it as a compound shape.
+#[test]
+fn the_step_between_compound_shapes_keeps_its_hole() {
+    let mut s = session();
+    let ring = |s: &mut Session, x: f64| {
+        let outer = rect(s, x, 0.0, 100.0, 100.0);
+        let inner = rect(s, x + 30.0, 30.0, 40.0, 40.0);
+        s.execute("paint.setFill", &json!({"ids": [outer.0, inner.0], "color": "#0000ff"})).unwrap();
+        let shape = id_of(&s.execute("object.compoundShape.make", &json!({"ids": [outer.0, inner.0], "mode": "subtract"})).unwrap());
+        s.execute("select.set", &json!({"ids": [shape.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        shape
+    };
+    let (a, b) = (ring(&mut s, 0.0), ring(&mut s, 400.0));
+    let g = make(&mut s, &[a, b], 1);
+    let check = |s: &Session, what: &str| {
+        let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 500.0, 100.0), 1.0, true);
+        // The step's square goes from 200 to 300 across, and its hole from 230 to 270.
+        let [r, g, b, _] = img.pixel(215, 50);
+        assert!(r > 200 && g < 60 && b < 60, "{what}: the step is painted red, not {r} {g} {b}");
+        assert_eq!(img.pixel(250, 50), [255; 4], "{what}: the hole shows the white background");
+    };
+    check(&s, "live");
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    let expanded = node(&s, g);
+    let parts = expanded.children().unwrap();
+    assert_eq!(parts.iter().map(|n| n.is_compound_shape()).collect::<Vec<_>>(), [true; 3]);
+    assert_eq!(parts[1].children().unwrap()[1].extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract);
+    check(&s, "expanded");
+}
+
 #[test]
 fn compound_steps_stay_compound_paths() {
     let mut s = session();
