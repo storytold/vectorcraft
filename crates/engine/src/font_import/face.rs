@@ -1,5 +1,6 @@
-//! The outlines and horizontal metrics of one TrueType or OpenType face for `document.importFontOutlines`.
+//! The outlines and metrics of one TrueType or OpenType face for `document.importFontOutlines`.
 
+use super::vertical::{self, Vertical};
 use super::{
     GlyphSheet, MAX_FONT_IMPORT_BYTES, MAX_IMPORT_ELEMENTS, MAX_OUTLINE_ELEMENTS, check_character, common_baseline, family_name, visible_contours,
     woff2,
@@ -112,6 +113,8 @@ struct FaceGlyph {
     bounds: Rect,
     advance: f64,
     left: f64,
+    /// The metrics for vertical lines, in a font that has them.
+    vertical: Option<Vertical>,
 }
 
 /// The chosen glyphs of one face.
@@ -121,6 +124,8 @@ pub(super) struct FacePart {
     pub ascender: f64,
     pub true_type: bool,
     scale: f64,
+    /// The gap between two vertical lines and the advance of the space in them, at 1,000 units per em.
+    pub vertical_lines: Option<(f64, Option<f64>)>,
     glyphs: std::vec::IntoIter<FaceGlyph>,
 }
 
@@ -187,7 +192,13 @@ impl<'a> Face<'a> {
         let drawn = || -> Result<(), String> {
             let mut part = self.read(ch.encode_utf8(&mut [0; 4]), &mut 0)?;
             let baseline = common_baseline(part.heights().map(|(low, high)| f64::midpoint(low, high)), part.ascender)?;
-            part.place(&mut GlyphSheet::new(baseline, 0.)?, self.true_type, &mut BTreeMap::new())
+            let mut vertical = vertical::Import::default();
+            part.place(&mut GlyphSheet::new(baseline, 0.)?, self.true_type, &mut BTreeMap::new(), &mut vertical)?;
+            if let Some((gap, space)) = part.vertical_lines {
+                vertical.set_lines(gap, space)?;
+            }
+            vertical.settings(baseline, None).map_err(|(_, error)| error)?;
+            Ok(())
         };
         drawn().is_ok()
     }
@@ -249,15 +260,45 @@ impl<'a> Face<'a> {
                 let bearing_shift = if self.true_type && removed_contour { path.control_box().x0 - outline.path.control_box().x0 } else { 0. };
                 (f64::from(raw_advance), f64::from(raw_bearing) + bearing_shift)
             };
-            glyphs.push(FaceGlyph { character: ch, path, bounds, advance, left });
+            let vertical = self.vertical(id, &outline.path);
+            glyphs.push(FaceGlyph { character: ch, path, bounds, advance, left, vertical });
         }
+        let vertical_lines =
+            self.face.tables().vmtx.zip(self.face.tables().vhea).filter(|_| glyphs.iter().any(|glyph| glyph.vertical.is_some())).map(
+                |(table, vhea)| {
+                    let space = self.mappings().find_map(|table| mapped_glyph(&table, ' ')).and_then(|id| table.advance(id));
+                    let gap = f64::from(vhea.line_gap);
+                    let gap = if (vhea.ascender, vhea.descender) == (0, 0) {
+                        gap * self.scale
+                    } else {
+                        (f64::from(vhea.ascender) - f64::from(vhea.descender) + gap) * self.scale - 1000.
+                    };
+                    (gap, space.map(|advance| f64::from(advance) * self.scale))
+                },
+            );
         Ok(FacePart {
             family: family_name(&self.name(ttf_parser::name_id::FAMILY).unwrap_or_default()),
             ascender: f64::from(self.face.ascender()) * self.scale,
             true_type: self.true_type,
             scale: self.scale,
+            vertical_lines,
             glyphs: glyphs.into_iter(),
         })
+    }
+
+    /// The vertical metrics of a glyph with this `outline`, when the font has them.
+    fn vertical(&self, id: ttf_parser::GlyphId, outline: &BezPath) -> Option<Vertical> {
+        let tables = self.face.tables();
+        let metrics = tables.vmtx?;
+        let origin = match tables.vorg {
+            Some(origins) => f64::from(origins.glyph_y_origin(id)),
+            None => {
+                let measured_top = || if self.true_type { outline.control_box().y1 } else { outline.bounding_box().y1 };
+                let top = tables.glyf.and_then(|glyf| glyf.bbox(id)).map_or_else(measured_top, |bounds| f64::from(bounds.y_max));
+                top + f64::from(metrics.side_bearing(id)?)
+            }
+        };
+        Some(Vertical { advance: f64::from(metrics.advance(id)?), origin })
     }
 }
 
@@ -268,8 +309,14 @@ impl FacePart {
     }
 
     /// Draws the next glyph and saves its metrics. `true_type` tells how the drawing exports its bearings.
-    pub(super) fn place(&mut self, sheet: &mut GlyphSheet, true_type: bool, metrics: &mut BTreeMap<char, GlyphMetrics>) -> Result<(), String> {
-        let Some(FaceGlyph { character: ch, mut path, bounds, advance, left }) = self.glyphs.next() else { return Ok(()) };
+    pub(super) fn place(
+        &mut self,
+        sheet: &mut GlyphSheet,
+        true_type: bool,
+        metrics: &mut BTreeMap<char, GlyphMetrics>,
+        vertical_metrics: &mut vertical::Import,
+    ) -> Result<(), String> {
+        let Some(FaceGlyph { character: ch, mut path, bounds, advance, left, vertical }) = self.glyphs.next() else { return Ok(()) };
         let scale = self.scale;
         let advance = (advance * scale).round();
         // A TrueType bearing is to the leftmost point, which can be a control point outside the curve. The bearings of
@@ -283,6 +330,10 @@ impl FacePart {
         let rect = sheet.board(format!("U+{:04X}", u32::from(ch)), width, 0., 0.);
         path.apply_affine(sheet.font_to_artboard(rect, 20. - bounds.x0 * scale) * Affine::scale(scale));
         let normalized = sheet.draw(rect, path)?;
+        if let Some(Vertical { advance: height, origin }) = vertical {
+            let scaled = Vertical { advance: height * scale, origin: origin * scale };
+            vertical_metrics.add(ch, advance as u16, scaled, Some(&normalized)).map_err(|error| format!("{error}\n{ch}"))?;
+        }
         let bearing = left as i16;
         let positioned = if true_type {
             crate::font_design::outline(&normalized).and_then(|glyph| {
