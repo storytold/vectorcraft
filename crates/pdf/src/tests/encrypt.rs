@@ -83,6 +83,8 @@ fn a_shared_file_opens_without_a_copy_of_it() {
     for password in ["open sesame", "owner"] {
         let opened = open_shared_pdf(&bytes, Some(password)).unwrap();
         assert!(Arc::strong_count(&bytes) > 1, "{password}: the reader holds the file itself");
+        let read_from: &[u8] = opened.pdf.data().as_ref();
+        assert_eq!(read_from.as_ptr_range(), bytes.as_ptr_range(), "{password}: the reader reads the file itself, not a copy beside it");
         assert_eq!(opened.info(), info(&bytes, Some(password)).unwrap(), "{password}: the pages of a copied file");
         let options = ImportOptions { password: Some(password.into()), ..Default::default() };
         let read = import_opened(&bytes, &opened, &options).unwrap().document;
