@@ -1100,6 +1100,31 @@ fn batch_trace_folder_traces_and_saves_each_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn batch_trace_folder_numbers_its_output_when_a_link_leads_out_of_the_write_root() {
+    let dir = folder("batch-trace-link");
+    let (src, out) = (dir.join("in"), dir.join("out"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let image = src.join("logo.png");
+    png(&image, true);
+    let elsewhere = dir.join("elsewhere.svg");
+    std::fs::write(&elsewhere, b"kept").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, out.join("logo.svg")).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[&src], &[&out]).unwrap();
+    let mut s = Session::new();
+    let r = crate::file_access::confine(roots.as_ref(), || {
+        s.execute("addon.document.batchTraceFolder", &json!({"folder": src, "destinationFolder": out, "format": "svg"}))
+    })
+    .unwrap();
+    assert_eq!(r["traced"], json!([{"path": image, "output": out.join("logo-2.svg")}]), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(out.join("logo-2.svg").is_file());
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// JPEG files named `.jfif`, `.jfi`, `.jif` or `.jpe`, in any case, are traced like `.jpg` files.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

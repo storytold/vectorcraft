@@ -451,6 +451,9 @@ mod tests {
         let (path, never_noted) = (file.to_str().unwrap(), other.to_str().unwrap());
         let bytes = b"image";
         let roots = AutomationRoots::new(&[], &[file.parent().unwrap()]).unwrap();
+        let other_root = dir.join("allowed");
+        std::fs::create_dir(&other_root).unwrap();
+        let other_roots = AutomationRoots::new(&[], &[&other_root]).unwrap();
         with_written_contents(|| {
             std::fs::write(path, bytes).unwrap();
             std::fs::write(never_noted, bytes).unwrap();
@@ -461,6 +464,9 @@ mod tests {
                 assert!(!write_image_again(never_noted, bytes, is_writing_again), "a file the batch did not note");
             });
             assert!(!write_image_again(path, bytes, is_writing_again), "a file it can read");
+            confine(other_roots.as_ref(), || {
+                assert!(!write_image_again(path, bytes, is_writing_again), "a file outside the write root");
+            });
             std::fs::write(path, b"different length").unwrap();
             confine(roots.as_ref(), || assert!(!write_image_again(path, bytes, is_writing_again), "a file of another length"));
         });

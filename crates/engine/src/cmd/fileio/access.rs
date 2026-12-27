@@ -959,6 +959,9 @@ pub(crate) enum Placed {
 /// counts as a taken name. It calls `create` when the lookup finds no entry or `may_look` is
 /// false. On `AlreadyExists` it tries the next name, and it returns any other creation error.
 /// It returns `None` when it runs out of names.
+///
+/// Because it can be called without a lookup, `create` must check that the path may be written
+/// and fail with `AlreadyExists` when an entry is already there.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn copy_new(
     from: &std::path::Path,
