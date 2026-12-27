@@ -449,9 +449,9 @@ fn walk_all<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
     }
 }
 
-/// The roots of `d`'s art: layers, symbol definitions, pattern swatches and
+/// The roots of `d`'s art: layers, symbol definitions, graph designs, pattern swatches and
 /// [`Document::mounted_art`].
-fn roots(d: &Document) -> impl Iterator<Item = &Arc<Node>> {
+pub(crate) fn roots(d: &Document) -> impl Iterator<Item = &Arc<Node>> {
     d.layers
         .iter()
         .chain(d.symbols.iter().map(|s| &s.art))
@@ -879,7 +879,7 @@ pub fn set_loader(l: Loader) {
 /// The most files kept read whatever their size.
 const CACHE_SIZE: usize = 64;
 /// Past [`CACHE_SIZE`], the most bytes of files kept read (their own sizes, standing for what
-/// reading them holds).
+/// reading them holds; reads that share one buffer count as [`SharedBuffer::counted`] says).
 const CACHE_BYTES: usize = 256 << 20;
 /// The most reads kept for one caller of one file whose inks become RGB, each under other color
 /// settings: open documents with different CMYK profiles can show it side by side.
@@ -1418,6 +1418,50 @@ struct Entry {
     /// Whether a read of the same bytes by any caller shows the same: a preview, or a file without
     /// images, which could be linked ones.
     shared: bool,
+    /// What the art and resources of the read hold ([`art_bytes`]).
+    art_bytes: usize,
+}
+
+/// The estimated size of the drawing and editable art and resources, without the buffer the read is
+/// from and the renamed copies of its symbols and patterns, which share their anchors and images.
+fn art_bytes(e: &ReadDocument) -> usize {
+    let mut empty = Document::new(1.0, 1.0);
+    empty.layers.clear();
+    // The art as the one layer of a document that shares the resources of `empty`.
+    let holding = |art: &Arc<Node>| {
+        let mut d = empty.clone();
+        d.layers = vec![art.clone()];
+        d
+    };
+    let mut seen = HashSet::from([Arc::as_ptr(&e.bytes)]);
+    let mut image_bytes = |doc: &Document| {
+        let buffers = doc.images.values().flat_map(|b| b.proxy.iter().chain([&b.bytes]));
+        buffers.filter(|b| seen.insert(Arc::as_ptr(b))).map(|b| b.capacity()).fold(0, usize::saturating_add)
+    };
+    let drawing = holding(&e.art);
+    let mut parts = vec![drawing.retained_bytes(&empty), e.doc.retained_bytes(&empty), image_bytes(&e.doc)];
+    if let Some((doc, art)) = &e.doc.editable_read {
+        parts.extend([holding(art).retained_bytes(&drawing), doc.retained_bytes(&e.doc), image_bytes(doc)]);
+    }
+    parts.into_iter().fold(0, usize::saturating_add)
+}
+
+/// The reads kept that share one buffer of file bytes.
+#[derive(Default)]
+struct SharedBuffer {
+    /// The size of the buffer.
+    bytes: usize,
+    reads: usize,
+    /// What the art of all of them holds ([`Entry::art_bytes`]).
+    art_bytes: usize,
+}
+
+impl SharedBuffer {
+    /// What the reads count toward [`CACHE_BYTES`]. One read counts the size of its file. Several count
+    /// it once with what their art holds, and at most the size of the file each.
+    fn counted(&self) -> usize {
+        self.bytes.saturating_mul(self.reads).min(self.bytes.saturating_add(self.art_bytes))
+    }
 }
 
 impl Entry {
@@ -1614,7 +1658,7 @@ impl Cache {
     /// placed file in any colors that miss a linked file it found and found none that it misses.
     /// While a linked file is missing, use the art of the most recent read for this caller from the
     /// same bytes with fewer unread links.
-    fn insert(&mut self, p: Option<&PlacedDocument>, mut e: Arc<ReadDocument>) -> Arc<ReadDocument> {
+    fn insert(&mut self, p: Option<&PlacedDocument>, e: Arc<ReadDocument>, art_bytes: usize) -> Arc<ReadDocument> {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let kept = self.entries.entry((e.key.clone(), e.preview)).or_default();
@@ -1623,18 +1667,20 @@ impl Cache {
         let last = kept
             .iter()
             .filter(|x| unread > 0 && Arc::ptr_eq(&x.e.bytes, &e.bytes) && x.is_here() && unread_links(&x.e.doc) < unread)
-            .max_by_key(|x| x.used)
-            .map(|x| &x.e);
-        let earlier = last.map(|last| match &last.inks.through {
-            Some(shown) => {
-                let through = Arc::new((shown.0.clone(), InkSource::through(cms::active())));
-                Arc::new(ReadDocument { inks: ReadInks { through: Some(through), stand_in: true }, ..(**last).clone() })
-            }
-            // It shows no inks of its own, so it is right for all settings.
-            None => last.clone(),
+            .max_by_key(|x| x.used);
+        let earlier = last.map(|last| {
+            let read = match &last.e.inks.through {
+                Some(shown) => {
+                    let through = Arc::new((shown.0.clone(), InkSource::through(cms::active())));
+                    Arc::new(ReadDocument { inks: ReadInks { through: Some(through), stand_in: true }, ..(*last.e).clone() })
+                }
+                // It shows no inks of its own, so it is right for all settings.
+                None => last.e.clone(),
+            };
+            (read, last.art_bytes)
         });
         let found = earlier.is_none();
-        e = earlier.unwrap_or(e);
+        let (e, art_bytes) = earlier.unwrap_or((e, art_bytes));
         let redraw = Self::update_stand_ins(&mut self.stand_ins, p, &e, found, &missing);
         // Reads in other color settings go too when this one finds every linked file that they did,
         // and more. A relative link of an equal file in another folder is to another file.
@@ -1656,11 +1702,29 @@ impl Cache {
         drop_oldest(kept, FILE_READS, |_| true);
         // Files that the placed file links to become images of it.
         let shared = e.preview || e.doc.images.is_empty();
-        kept.push(Entry { e: e.clone(), used: self.clock, placed: p.cloned(), scope: caller_scope(), shared });
-        // The least recently used go while over both limits.
+        let entry = Entry { e: e.clone(), used: self.clock, placed: p.cloned(), scope: caller_scope(), shared, art_bytes };
+        kept.push(entry);
+        self.trim(CACHE_SIZE, CACHE_BYTES);
+        e
+    }
+
+    /// Let go of the least recently used reads while there are more than `most` and they count more
+    /// than `most_bytes` ([`SharedBuffer::counted`]).
+    fn trim(&mut self, most: usize, most_bytes: usize) {
         let mut count: usize = self.entries.values().map(Vec::len).sum();
-        let mut total: usize = self.entries.values().flatten().map(|x| x.e.bytes.len()).sum();
-        while count > CACHE_SIZE && total > CACHE_BYTES {
+        if count <= most {
+            return;
+        }
+        // The pages of one file can share its buffer.
+        let mut buffers = HashMap::<*const Vec<u8>, SharedBuffer>::new();
+        for x in self.entries.values().flatten() {
+            let buffer = buffers.entry(Arc::as_ptr(&x.e.bytes)).or_default();
+            buffer.bytes = x.e.bytes.len();
+            buffer.reads += 1;
+            buffer.art_bytes = buffer.art_bytes.saturating_add(x.art_bytes);
+        }
+        let mut total: usize = buffers.values().map(SharedBuffer::counted).sum();
+        while count > most && total > most_bytes {
             let all = self.entries.iter().flat_map(|(k, kept)| kept.iter().map(move |x| (k, x.used)));
             let Some((k, used)) = all.min_by_key(|(_, used)| *used).map(|(k, used)| (k.clone(), used)) else { break };
             let Some(kept) = self.entries.get_mut(&k) else { break };
@@ -1668,7 +1732,11 @@ impl Cache {
                 let goes = x.used == used;
                 if goes {
                     count -= 1;
-                    total = total.saturating_sub(x.e.bytes.len());
+                    let buffer = buffers.entry(Arc::as_ptr(&x.e.bytes)).or_default();
+                    let before = buffer.counted();
+                    buffer.reads = buffer.reads.saturating_sub(1);
+                    buffer.art_bytes = buffer.art_bytes.saturating_sub(x.art_bytes);
+                    total = total.saturating_sub(before - buffer.counted());
                 }
                 !goes
             });
@@ -1676,7 +1744,6 @@ impl Cache {
                 self.entries.remove(&k);
             }
         }
-        e
     }
 
     /// The full read to refresh for `key` if the calling thread has none in the color settings
@@ -1745,9 +1812,10 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
         named: Default::default(),
         inks: ReadInks::new(p, inks),
     });
+    let size = art_bytes(&e);
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    let e = cache.insert(Some(p), e);
+    let e = cache.insert(Some(p), e, size);
     e.inks.note();
     Some(e)
 }
@@ -1815,9 +1883,10 @@ fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<Read
         named: Default::default(),
         inks: Default::default(),
     });
+    let size = art_bytes(&e);
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    Some(cache.insert(None, e))
+    Some(cache.insert(None, e, size))
 }
 
 thread_local! {
@@ -2069,7 +2138,8 @@ pub fn prime_with_inks(
         named: Default::default(),
         inks: ReadInks::new(p, inks),
     });
-    let kept = cache().insert(Some(p), read);
+    let size = art_bytes(&read);
+    let kept = cache().insert(Some(p), read, size);
     kept.inks.note();
     kept
 }
@@ -4855,18 +4925,19 @@ pub(crate) mod tests {
         let full = prime_with_inks(&p, bytes.clone(), inks, (available, art.clone(), frame));
         let stand_in = prime_with_inks(&p, bytes, None, (missing, art, frame));
         assert!(stand_in.inks.stand_in);
+        let size = art_bytes(&full);
         let mut cache = cache();
         CALLER.set(1);
         let revision = stand_ins_revision();
-        cache.insert(Some(&p), full.clone());
+        cache.insert(Some(&p), full.clone(), size);
         CALLER.set(0);
         assert_eq!(stand_ins_revision(), revision);
         cache.remove(&p.key, false);
         let revision = stand_ins_revision();
-        cache.insert(Some(&p), full.clone());
+        cache.insert(Some(&p), full.clone(), size);
         assert_eq!(stand_ins_revision(), revision.wrapping_add(1));
         cache.remove(&p.key, false);
-        cache.insert(Some(&p), full);
+        cache.insert(Some(&p), full, size);
         assert_eq!(stand_ins_revision(), revision.wrapping_add(1));
     }
 
@@ -4931,18 +5002,26 @@ pub(crate) mod tests {
         let [both, a, b, none] = [&["a", "b"][..], &["a"], &["b"], &[]].map(read);
         assert_eq!([&both, &a, &b, &none].map(|e| unread_links(&e.doc)), [2, 1, 1, 0]);
 
+        let [both_size, a_size, b_size, none_size] = [&both, &a, &b, &none].map(|e| art_bytes(e));
         let mut cache = cache();
         for evicted in [true, false] {
             cache.remove(&p.key, false);
-            cache.insert(Some(&p), both.clone());
+            cache.insert(Some(&p), both.clone(), both_size);
             // Each read, where the file is, and whether art drawn before it is drawn again.
-            let reads = [(&none, &elsewhere, false), (&both, &p, false), (&b, &p, true), (&b, &p, false), (&a, &p, true), (&none, &p, true)];
-            for (i, (read, at, again)) in reads.into_iter().enumerate() {
+            let reads = [
+                (&none, none_size, &elsewhere, false),
+                (&both, both_size, &p, false),
+                (&b, b_size, &p, true),
+                (&b, b_size, &p, false),
+                (&a, a_size, &p, true),
+                (&none, none_size, &p, true),
+            ];
+            for (i, (read, size, at, again)) in reads.into_iter().enumerate() {
                 if evicted {
                     cache.remove(&p.key, false);
                 }
                 let revision = stand_ins_revision();
-                cache.insert(Some(at), read.clone());
+                cache.insert(Some(at), read.clone(), size);
                 assert_eq!(stand_ins_revision() != revision, again, "read {i}, evicted {evicted}");
             }
         }
@@ -5568,6 +5647,132 @@ pub(crate) mod tests {
         let mut empty = 0;
         d.visit_placed(|n, p| empty += usize::from(p.art(n).is_empty()));
         assert_eq!(empty, 0, "every file of the document is kept read");
+    }
+
+    /// A read of `bytes` under `key` that shows `art`, drawn with the resources of `doc`.
+    fn page_read(key: &str, bytes: &Arc<Vec<u8>>, art: Node, doc: Document) -> Arc<ReadDocument> {
+        Arc::new(ReadDocument {
+            key: key.into(),
+            preview: false,
+            bytes: bytes.clone(),
+            frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+            art: Arc::new(art),
+            doc: Arc::new(doc),
+            linked: None,
+            replaced: None,
+            named: NamedResources::default(),
+            inks: ReadInks::default(),
+        })
+    }
+
+    fn cached_keys(cache: &Cache) -> Vec<String> {
+        cache.entries.keys().map(|(key, _)| key.clone()).collect()
+    }
+
+    /// Image keys and proxies can share one buffer.
+    #[test]
+    fn a_read_counts_a_shared_image_buffer_once() {
+        const MB: usize = 1 << 20;
+        let file = Arc::new(vec![1; MB]);
+        let image = ImageBlob::new("image/png", vec![1; MB]);
+        let mut doc = Document::new(40.0, 20.0);
+        doc.images.insert("first".into(), ImageBlob { proxy: Some(image.bytes.clone()), ..image.clone() });
+        doc.images.insert("second".into(), image);
+
+        let read = page_read("page", &file, Node::group(NodeId(0), vec![]), doc);
+        let bytes = art_bytes(&read);
+        assert!(bytes >= MB, "the image allocation counts");
+        assert!(bytes < 2 * MB, "the image references share one allocation");
+    }
+
+    /// Art kept for editable copies counts even when drawing leaves it out.
+    #[test]
+    fn a_read_counts_editable_art() {
+        const MB: usize = 1 << 20;
+        let file = Arc::new(vec![1; 10]);
+        let mut doc = Document::new(40.0, 20.0);
+        let drawing = Node::group(NodeId(0), vec![]);
+        let point = craft_geom::Anchor::corner(craft_geom::Point::new(1.0, 1.0));
+        let anchors = vec![point; MB / size_of::<craft_geom::Anchor>() + 1];
+        let outline = Node::path(NodeId(1), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+        let editable = Node::group(NodeId(0), vec![Arc::new(outline)]);
+        let drawing_only = page_read("drawing", &file, drawing.clone(), doc.clone());
+        doc.keep_editable_read(doc.clone(), Arc::new(editable));
+        let read = page_read("page", &file, drawing, doc);
+
+        assert!(art_bytes(&read) >= art_bytes(&drawing_only) + MB, "the editable art holds the outline");
+    }
+
+    /// The pages of one file share its buffer, whose size counts once: they all stay while the
+    /// separate buffers fit, and the size leaves the count with the last page.
+    #[test]
+    fn the_cache_counts_a_buffer_that_pages_share_once() {
+        const MB: usize = 1 << 20;
+        let mut cache = Cache::default();
+        let file = Arc::new(vec![1; 10 * MB]);
+        let keep = |cache: &mut Cache, key: &str, bytes: &Arc<Vec<u8>>| {
+            let read = page_read(key, bytes, Node::group(NodeId(0), vec![]), Document::new(40.0, 20.0));
+            let size = art_bytes(&read);
+            cache.insert(None, read, size);
+        };
+        keep(&mut cache, "page 1", &file);
+        keep(&mut cache, "page 2", &file);
+        keep(&mut cache, "other", &Arc::new(vec![1; 10 * MB]));
+        keep(&mut cache, "page 3", &file);
+        keep(&mut cache, "page 4", &file);
+
+        // The limits leave 1 MB for the pages' own art, which is nearly empty.
+        cache.trim(1, 21 * MB);
+        assert_eq!(cached_keys(&cache), ["other", "page 1", "page 2", "page 3", "page 4"], "both buffers fit");
+        cache.trim(1, 19 * MB);
+        assert_eq!(cached_keys(&cache), ["page 3", "page 4"], "the buffer stays without pages 1 and 2, so the other file goes too");
+        keep(&mut cache, "new", &Arc::new(vec![1; 5 * MB]));
+        cache.trim(0, 14 * MB);
+        assert_eq!(cached_keys(&cache), ["new"], "the buffer counts until its last page goes");
+        cache.trim(1, 0);
+        assert_eq!(cached_keys(&cache), ["new"], "one read stays whatever its size");
+    }
+
+    /// Reads of one saved preview under several keys show the buffer they were read from as their
+    /// image, which adds nothing to its size.
+    #[test]
+    fn the_cache_counts_a_shared_preview_once() {
+        const MB: usize = 1 << 20;
+        let mut cache = Cache::default();
+        let preview = Arc::new(vec![1; MB]);
+        let mut doc = Document::new(40.0, 20.0);
+        doc.images.insert("preview".into(), ImageBlob { bytes: preview.clone(), ..ImageBlob::new("image/png", vec![]) });
+        for key in ["first", "second", "third"] {
+            let read = page_read(key, &preview, Node::group(NodeId(0), vec![]), doc.clone());
+            let size = art_bytes(&read);
+            cache.insert(None, read, size);
+        }
+        cache.trim(1, 2 * MB);
+        assert_eq!(cached_keys(&cache), ["first", "second", "third"]);
+    }
+
+    /// Pages that share a buffer also count the images and the art that each of them holds.
+    #[test]
+    fn the_cache_counts_what_each_page_of_a_shared_buffer_holds() {
+        const MB: usize = 1 << 20;
+        let file = Arc::new(vec![1; MB]);
+        let mut with_image = Document::new(40.0, 20.0);
+        with_image.images.insert("scan".into(), ImageBlob::new("image/png", vec![1; MB]));
+        let point = craft_geom::Anchor::corner(craft_geom::Point::new(1.0, 1.0));
+        let anchors = vec![point; MB / size_of::<craft_geom::Anchor>() + 1];
+        let outline = Node::path(NodeId(1), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+        for (what, art, doc) in [("image", Node::group(NodeId(0), vec![]), with_image), ("path", outline, Document::new(40.0, 20.0))] {
+            let mut cache = Cache::default();
+            for key in ["page 1", "page 2", "page 3", "page 4"] {
+                let read = page_read(key, &file, art.clone(), doc.clone());
+                let size = art_bytes(&read);
+                cache.insert(None, read, size);
+            }
+            cache.trim(1, 4 * MB);
+            assert_eq!(cached_keys(&cache).len(), 4, "{what}: a page counts no more than its file");
+            cache.trim(1, 3 * MB);
+            assert_eq!(cached_keys(&cache), ["page 2", "page 3", "page 4"], "{what}: the oldest page goes with what it holds");
+        }
     }
 
     /// Placed document `id`, `right` pt to the right of [`placed`]'s box (10, 10)–(90, 50), whose

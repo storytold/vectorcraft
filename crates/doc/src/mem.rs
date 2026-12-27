@@ -27,7 +27,7 @@ use crate::{Appearance, AppearanceItem, Document, Effect, GraphicStyle, ImageObj
 const ALLOC: usize = 16;
 /// An `Arc`'s two reference counts.
 const ARC: usize = 16;
-/// The kinds of node this doesn't break down (meshes, repeats' settings, placed documents…): a
+/// The kinds of node this doesn't break down (repeats' settings, placed documents…): a
 /// typical size of what they own besides the node.
 const OTHER_KIND: usize = 256;
 
@@ -57,6 +57,15 @@ impl Document {
                 }
             }
         }
+        for i in 0..self.graph_designs.len().max(other.graph_designs.len()) {
+            match (self.graph_designs.get(i), other.graph_designs.get(i)) {
+                (Some(a), Some(b)) => w.pair(&a.art, &b.art),
+                (a, b) => {
+                    a.into_iter().for_each(|a| w.alone(0, &a.art));
+                    b.into_iter().for_each(|b| w.alone(1, &b.art));
+                }
+            }
+        }
         for i in 0..self.patterns.len().max(other.patterns.len()) {
             match (self.patterns.get(i), other.patterns.get(i)) {
                 (Some(a), Some(b)) => w.list(&a.art, &b.art),
@@ -66,18 +75,30 @@ impl Document {
                 }
             }
         }
+        for i in 0..self.mounted_art.len().max(other.mounted_art.len()) {
+            match (self.mounted_art.get(i), other.mounted_art.get(i)) {
+                (Some((a, _)), Some((b, _))) => w.pair(a, b),
+                (a, b) => {
+                    a.into_iter().for_each(|(a, _)| w.alone(0, a));
+                    b.into_iter().for_each(|(b, _)| w.alone(1, b));
+                }
+            }
+        }
         let [mut a, mut b] = w.bytes;
         a += self.lists_bytes() + self.resources_bytes(other);
         b += other.lists_bytes() + other.resources_bytes(self);
         (a, b)
     }
 
-    /// The symbol and pattern lists themselves (their art is counted as nodes).
+    /// The art lists and names (their art is counted as nodes).
     fn lists_bytes(&self) -> usize {
         vec_bytes(&self.symbols)
             + self.symbols.iter().map(|s| s.name.capacity()).sum::<usize>()
+            + vec_bytes(&self.graph_designs)
+            + self.graph_designs.iter().map(|g| g.name.capacity()).sum::<usize>()
             + vec_bytes(&self.patterns)
             + self.patterns.iter().map(|p| p.name.capacity()).sum::<usize>()
+            + vec_bytes(&self.mounted_art)
     }
 
     /// The document-wide lists and settings: a copy of the document copies those that aren't
@@ -262,8 +283,7 @@ impl Walk<'_> {
                 }
             }
             let mut out = HashSet::new();
-            let roots = other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art));
-            for n in roots {
+            for n in crate::placed_document::roots(other) {
                 add(n, &mut out);
             }
             out
@@ -333,7 +353,24 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         | NodeKind::Compound { children, .. }
         | NodeKind::Intertwine { children } => vec_bytes(children),
         NodeKind::Blend { children, spec } => vec_bytes(children) + blend_spec_bytes(spec),
-        NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
+        NodeKind::Envelope { content, kind, .. } => {
+            let shape = match &**kind {
+                EnvelopeKind::Warp { style, .. } => style.capacity(),
+                EnvelopeKind::Mesh { points, handles, .. } => vec_bytes(points) + vec_bytes(handles),
+                EnvelopeKind::TopObject { path, .. } => {
+                    let was = other.and_then(|o| {
+                        let NodeKind::Envelope { kind, .. } = &o.kind else { return None };
+                        match &**kind {
+                            EnvelopeKind::TopObject { path, .. } => Some(path),
+                            _ => None,
+                        }
+                    });
+                    path_bytes_besides(path, was)
+                }
+            };
+            vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>() + shape
+        }
+        NodeKind::Mesh(m) => vec_bytes(&m.points) + m.points.iter().filter_map(|p| p.swatch.as_ref()).map(String::capacity).sum::<usize>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
         NodeKind::Text(t) => ALLOC + text_bytes(t),
         NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
@@ -566,6 +603,87 @@ mod tests {
         spec.matches = matches;
         let (without, with) = before.retained_bytes_each(&after);
         assert!(with > without, "the stored matches own heap memory");
+    }
+
+    /// A gradient mesh and the mesh or outline of an envelope count each of their points.
+    #[test]
+    fn mesh_and_envelope_points_count() {
+        use crate::live::MeshPoint;
+        const POINTS: usize = 1000;
+        let at = kurbo::Point::ZERO;
+        let mesh = |points: usize| {
+            let point = MeshPoint::new(at, vectorcraft_color::Color::BLACK, 1.0, [kurbo::Vec2::ZERO; 4]);
+            NodeKind::Mesh(crate::live::GradientMesh { rows: 1, cols: 1, points: vec![point; points] })
+        };
+        let envelope = |kind| NodeKind::Envelope {
+            content: vec![],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let grid = |n: usize| envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![at; n], handles: vec![[kurbo::Vec2::ZERO; 4]; n] });
+        let outline = |n: usize| {
+            let path = PathData::single(SubPath::new(vec![Anchor::corner(at); n], true));
+            envelope(EnvelopeKind::TopObject { path, corners: None })
+        };
+        let bytes = |kind| node_bytes(&Node::new(crate::NodeId(1), kind), None, &mut HashSet::new());
+        for (what, few, many, each) in [
+            ("gradient mesh", mesh(4), mesh(4 + POINTS), size_of::<MeshPoint>()),
+            ("envelope mesh", grid(4), grid(4 + POINTS), size_of::<kurbo::Point>() + size_of::<[kurbo::Vec2; 4]>()),
+            ("envelope outline", outline(4), outline(4 + POINTS), size_of::<Anchor>()),
+        ] {
+            assert!(bytes(many) - bytes(few) >= POINTS * each, "{what}");
+        }
+    }
+
+    #[test]
+    fn changing_envelope_fidelity_shares_the_outline() {
+        const POINTS: usize = 1000;
+        let mut before = doc_with_rects(0);
+        let layer = before.layers[0].id;
+        let id = before.alloc_id();
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
+        let kind = NodeKind::Envelope {
+            content: vec![],
+            kind: Box::new(EnvelopeKind::TopObject { path, corners: None }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        before.insert(Some(layer), 0, Node::new(id, kind)).unwrap();
+        let mut after = before.clone();
+        let NodeKind::Envelope { fidelity, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("expected an envelope") };
+        *fidelity = 75.0;
+
+        let (kept, added) = before.retained_bytes_each(&after);
+        let anchors = POINTS * size_of::<Anchor>();
+        assert!(kept < anchors && added < anchors, "{kept} and {added} bytes for a fidelity change");
+    }
+
+    #[test]
+    fn graph_designs_and_mounted_art_count_unshared_anchors() {
+        const POINTS: usize = 1000;
+        let mut before = doc_with_rects(0);
+        let id = before.alloc_id();
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
+        let art = Arc::new(Node::path(id, path, Appearance::default_art()));
+        let mut design = before.clone();
+        design.graph_designs.push(crate::GraphDesign { name: "Design".into(), art: art.clone() });
+        let mut mounted = before.clone();
+        mounted.mounted_art.push((art, Value::Null));
+
+        let anchors = POINTS * size_of::<Anchor>();
+        for (what, doc) in [("graph design", &design), ("mounted art", &mounted)] {
+            let (kept, added) = before.retained_bytes_each(doc);
+            assert!(added >= kept + anchors, "{kept} before and {added} after adding {what}");
+            let shared = doc.retained_bytes(&doc.clone());
+            assert!(shared < anchors, "{shared} bytes for shared {what}");
+        }
+        let (design_bytes, mounted_bytes) = design.retained_bytes_each(&mounted);
+        assert!(design_bytes < anchors && mounted_bytes < anchors, "the art is shared between the two lists");
     }
 
     /// Moving every rectangle: each keeps its old node and anchors (its appearance stays shared).
