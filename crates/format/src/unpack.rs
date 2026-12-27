@@ -1,6 +1,7 @@
 //! Reading a file: its JSON, then the entries of the data after it (v4) one by one. A compressed
 //! file is unpacked as a stream: the JSON into one buffer, each entry straight into its own, so
-//! the file is never held unpacked as a whole. Limits apply per part ([`crate::MAX_JSON`], [`MAX_BLOB`],
+//! the file is never held unpacked as a whole. An uncompressed file on disk is read the same way,
+//! part by part, and not held as a whole either. Limits apply per part ([`crate::MAX_JSON`], [`MAX_BLOB`],
 //! [`crate::MAX_BLOBS`], or the smaller [`ReadCaps`] a reader gives), guarding against decompression bombs.
 
 use std::collections::HashMap;
@@ -9,16 +10,23 @@ use std::sync::Arc;
 
 use craft_vectorcraft_format::{Entries, marker_at, split_tail};
 use flate2::read::GzDecoder;
+use vectorcraft_doc::source::{Source, SourceError, SourceReader};
 
 use crate::{BLOB_MAGIC, FormatError, MAX_BLOB, MAX_BLOBS, MAX_JSON, MAX_UNPACKED, ReadCaps, is_compressed};
 
 /// Bytes unpacked at a time while looking for the end of the JSON.
 const CHUNK: u64 = 64 << 10;
+/// Bytes of an uncompressed file on disk read at a time while looking for the end of the JSON.
+const DISK_CHUNK: u64 = 1 << 20;
 /// Most bytes reserved for an entry before any of it is unpacked.
 const RESERVE_MAX: usize = 64 << 20;
 
-fn damaged(e: impl std::fmt::Display) -> FormatError {
-    FormatError::NotVectorcraft(format!("damaged compressed data: {e}"))
+/// The error of unpacking a file: that of reading it from the disk, else that its data is damaged.
+fn damaged(e: io::Error) -> FormatError {
+    match e.downcast::<SourceError>() {
+        Ok(e) => e.into(),
+        Err(e) => FormatError::NotVectorcraft(format!("damaged compressed data: {e}")),
+    }
 }
 
 /// An entry's bytes (`None`: the data ends before it), shared by the entries naming them.
@@ -59,10 +67,15 @@ enum Tail<'a> {
     /// Still to unpack from `file`: it starts at `at` in the unpacked stream; `read` holds what
     /// was unpacked past the marker already, and `rest` the stream from there.
     Stream {
-        file: &'a [u8],
+        file: Source<'a>,
         at: u64,
         read: Vec<u8>,
-        rest: Box<GzDecoder<&'a [u8]>>,
+        rest: Box<GzDecoder<SourceReader<'a>>>,
+    },
+    /// Still to read from `file`, uncompressed: from `at` to its end.
+    Parts {
+        file: Source<'a>,
+        at: u64,
     },
     None,
 }
@@ -81,8 +94,14 @@ impl<'a> Unpacked<'a> {
     /// space (#3587).
     #[cfg(test)]
     fn within(bytes: &'a [u8], max_json: u64) -> Result<Self, FormatError> {
-        let (json, tail) = Self::split(bytes, max_json, MAX_UNPACKED)?;
+        let (json, tail) = Self::split(Source::Borrowed(bytes), max_json, MAX_UNPACKED)?;
         Ok(Self { json, tail, max_blobs: MAX_BLOBS, max_work: max_json.saturating_add(MAX_BLOBS).min(MAX_WORK), capped: false })
+    }
+
+    /// Open `file` (compressed or not), in memory or on disk, within the default caps.
+    pub(crate) fn of(file: Source<'a>) -> Result<Self, FormatError> {
+        let (json, tail) = Self::split(file, MAX_JSON, MAX_UNPACKED)?;
+        Ok(Self { json, tail, max_blobs: MAX_BLOBS, max_work: MAX_WORK, capped: false })
     }
 
     /// Open `bytes` (compressed or not) within `caps` (each at most its default): the JSON part
@@ -99,7 +118,7 @@ impl<'a> Unpacked<'a> {
         // Without a recognized marker, the data may all be JSON. Its cap must hold even
         // when the blob budget is larger. Ordinary document loads keep their existing limit.
         let whole = if capped { MAX_UNPACKED.min(caps.json) } else { MAX_UNPACKED };
-        let (json, mut tail) = Self::split(bytes, caps.json, whole)?;
+        let (json, mut tail) = Self::split(Source::Borrowed(bytes), caps.json, whole)?;
         if let Tail::Slice { limit, .. } = &mut tail {
             *limit = (caps.blobs < MAX_BLOBS).then_some(caps.blobs);
         }
@@ -113,33 +132,19 @@ impl<'a> Unpacked<'a> {
     /// at `max_json` and `max_blobs` together instead of [`MAX_WORK`]. A streamed file whose data
     /// after the JSON unpacks to more than `max_blobs` bytes is refused when its entries are read.
     pub(crate) fn within_capped(bytes: &'a [u8], max_json: u64, max_whole: u64, max_blobs: u64) -> Result<Self, FormatError> {
-        let (json, tail) = Self::split(bytes, max_json, max_whole)?;
+        let (json, tail) = Self::split(Source::Borrowed(bytes), max_json, max_whole)?;
         Ok(Self { json, tail, max_blobs, max_work: max_json.saturating_add(max_blobs).min(MAX_WORK), capped: true })
     }
 
-    /// The JSON of `bytes` and where the data after it is, within `max_json` and `max_whole`.
-    fn split(bytes: &'a [u8], max_json: u64, max_whole: u64) -> Result<(Json<'a>, Tail<'a>), FormatError> {
-        if !is_compressed(bytes) {
-            let (json, tail) = split_tail(bytes);
-            return Ok((Json::Borrowed(json), Tail::Slice { bytes: tail, limit: None }));
+    /// The JSON of `file` and where the data after it is, within `max_json` and `max_whole` when it
+    /// is compressed.
+    fn split(file: Source<'a>, max_json: u64, max_whole: u64) -> Result<(Json<'a>, Tail<'a>), FormatError> {
+        if !is_compressed(file.head()) {
+            return if matches!(file, Source::File(_)) { Self::split_on_disk(file) } else { Ok(Self::split_in_memory(file)) };
         }
-        let mut dec = GzDecoder::new(bytes);
-        let mut buf = Vec::new();
-        let mut nul = None;
-        loop {
-            let start = buf.len();
-            let n = (&mut dec).take(CHUNK).read_to_end(&mut buf).map_err(damaged)?;
-            if nul.is_none() {
-                nul = buf.get(start..).and_then(|b| b.iter().position(|&c| c == 0)).map(|p| p + start);
-            }
-            if n == 0 || nul.is_some_and(|z| buf.len() >= z + BLOB_MAGIC.len()) {
-                break;
-            }
-            if buf.len() as u64 > max_json + CHUNK {
-                return Err(FormatError::TooBig);
-            }
-        }
-        if nul.is_none() {
+        let mut dec = GzDecoder::new(file.reader(0));
+        let (mut buf, nul) = up_to_marker(&mut dec, CHUNK, max_json).map_err(|e| e.map_or(FormatError::TooBig, damaged))?;
+        if !nul {
             // No NUL, so no marker: all of it is JSON.
             if buf.len() as u64 > max_json {
                 return Err(FormatError::TooBig);
@@ -155,7 +160,7 @@ impl<'a> Unpacked<'a> {
             let read = buf.split_off(end + BLOB_MAGIC.len());
             buf.truncate(end);
             let at = (end + BLOB_MAGIC.len()) as u64;
-            return Ok((Json::Owned(buf), Tail::Stream { file: bytes, at, read, rest: Box::new(dec) }));
+            return Ok((Json::Owned(buf), Tail::Stream { file, at, read, rest: Box::new(dec) }));
         }
         // Anything else (hand-made or damaged files) is unpacked whole and split as an
         // uncompressed file is.
@@ -166,6 +171,30 @@ impl<'a> Unpacked<'a> {
         let (json, tail) = split_tail(&buf);
         let (json, tail) = (json.len(), buf.len() - tail.len());
         Ok((Json::Whole { buf, json }, Tail::Whole(tail)))
+    }
+
+    /// The JSON and the data after it of an uncompressed file in memory.
+    fn split_in_memory(file: Source<'a>) -> (Json<'a>, Tail<'a>) {
+        let (json, tail) = split_tail(file.head());
+        (Json::Borrowed(json), Tail::Slice { bytes: tail, limit: None })
+    }
+
+    /// The JSON of an uncompressed file on disk, read up to the marker after it, and where the data
+    /// after that is.
+    fn split_on_disk(file: Source<'a>) -> Result<(Json<'a>, Tail<'a>), FormatError> {
+        let read = up_to_marker(&mut file.reader(0), DISK_CHUNK, u64::MAX);
+        let (mut buf, nul) = read.map_err(|e| e.map_or(FormatError::TooBig, |e| SourceError::from(e).into()))?;
+        if !nul {
+            return Ok((Json::Owned(buf), Tail::Parts { file, at: file.len() }));
+        }
+        if let Some(end) = marker_at(&buf) {
+            buf.truncate(end);
+            return Ok((Json::Owned(buf), Tail::Parts { file, at: (end + BLOB_MAGIC.len()) as u64 }));
+        }
+        // The marker isn't where the writer puts it (a hand-made or damaged file): split as one in
+        // memory is.
+        drop(buf);
+        Ok(Self::split_in_memory(file.whole()?))
     }
 
     /// The JSON text.
@@ -225,6 +254,30 @@ impl<'a> Unpacked<'a> {
                 in_memory(buf.get(at..).unwrap_or_default(), &mut out)?;
             }
             Tail::None => in_memory(&[], &mut out)?,
+            // Read by the rules of an uncompressed file in memory.
+            Tail::Parts { file, at } => {
+                let tail_len = file.len().saturating_sub(at);
+                within(wanted, u64::MAX, max_blobs.max(tail_len))?;
+                drop(self.json);
+                let mut done: HashMap<[u64; 2], Entry> = HashMap::new();
+                let mut copied = 0u64;
+                for (slot, &w) in out.iter_mut().zip(wanted) {
+                    if let Some(e) = done.get(&w) {
+                        *slot = e.clone();
+                        continue;
+                    }
+                    let [offset, len] = w;
+                    // Counted before it is read, so that overlapping entries don't fill the memory.
+                    if offset.checked_add(len).is_some_and(|end| end <= tail_len) {
+                        copied = copied.saturating_add(len);
+                        if copied > tail_len {
+                            return Err(FormatError::TooBig);
+                        }
+                    }
+                    *slot = at.checked_add(offset).map(|from| file.read_at(from, len)).transpose()?.flatten().map(Arc::new);
+                    done.insert(w, slot.clone());
+                }
+            }
             Tail::Stream { file, at, read, rest } => {
                 within(wanted, MAX_BLOB, max_blobs)?;
                 drop(self.json);
@@ -261,6 +314,27 @@ impl<'a> Unpacked<'a> {
     }
 }
 
+/// Reads `r` in steps of `chunk` bytes up to its first NUL and as many bytes as the marker has from
+/// there, or to its end → what was read, and whether it has a NUL. A JSON text has none, so without
+/// one there is no marker. `Err(None)`: more than `max` bytes and no NUL among them.
+fn up_to_marker(r: &mut impl Read, chunk: u64, max: u64) -> Result<(Vec<u8>, bool), Option<io::Error>> {
+    let mut buf = Vec::new();
+    let mut nul = None;
+    loop {
+        let start = buf.len();
+        let n = r.by_ref().take(chunk).read_to_end(&mut buf)?;
+        if nul.is_none() {
+            nul = buf.get(start..).and_then(|b| memchr::memchr(0, b)).map(|p| p + start);
+        }
+        if n == 0 || nul.is_some_and(|z| buf.len() >= z + BLOB_MAGIC.len()) {
+            return Ok((buf, nul.is_some()));
+        }
+        if buf.len() as u64 > max.saturating_add(chunk) {
+            return Err(None);
+        }
+    }
+}
+
 /// Are the entries at most `each` bytes long each and `all` together? Checked before any is read.
 fn within(wanted: &[[u64; 2]], each: u64, all: u64) -> Result<(), FormatError> {
     let mut total = 0u64;
@@ -278,7 +352,7 @@ struct Stream<'a> {
     r: Box<dyn Read + 'a>,
     /// Where `r` is in the data after the JSON.
     pos: u64,
-    file: &'a [u8],
+    file: Source<'a>,
     /// Where the data after the JSON starts in the unpacked stream.
     at: u64,
     /// Remaining work budget for entries, gaps before them, and any restart from the beginning.
@@ -314,7 +388,7 @@ impl Stream<'_> {
         if offset < self.pos {
             // Entries out of order or overlapping (only hand-made files): unpack again from the
             // start.
-            let mut dec = GzDecoder::new(self.file);
+            let mut dec = GzDecoder::new(self.file.reader(0));
             let skipped = io::copy(&mut (&mut dec).take(self.at.min(self.left.saturating_add(1))), &mut io::sink()).map_err(damaged)?;
             self.spend(skipped)?;
             if skipped < self.at {
@@ -466,6 +540,48 @@ mod tests {
         assert!(Arc::ptr_eq(shared[0].as_ref().unwrap(), shared[1].as_ref().unwrap()));
     }
 
+    /// A file on disk is read by the rules of the same bytes in memory, whichever way its JSON ends,
+    /// and only a marker away from where the writer puts it takes the whole file.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_file_on_disk_reads_as_the_same_bytes_in_memory() {
+        use vectorcraft_doc::source::OpenFile;
+        let dir = tempfile::tempdir().unwrap();
+        // Past the first bytes that tell the format.
+        let tail: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let with = |json: &[u8]| [json, crate::BLOB_MAGIC, &tail].concat();
+        let n = tail.len() as u64;
+        let (plain, odd) = (with(b"{}"), with(b"{}\n"));
+        let files = [
+            ("uncompressed", plain.clone(), false),
+            ("a line break before the marker", odd.clone(), true),
+            ("no data", b"{\"a\": 1}".to_vec(), false),
+            ("compressed", gzip(&plain), false),
+            ("compressed, a line break before the marker", gzip(&odd), false),
+            ("compressed, no data", gzip(b"{}"), false),
+        ];
+        let wanted: [&[[u64; 2]]; 6] =
+            [&[[90_000, 10_000], [0, 9]], &[[5, 5], [5, 5]], &[[n, 1], [u64::MAX, 2], [0, n + 1]], &[[n, 0]], &[[0, n], [1, n - 1]], &[]];
+        for (what, bytes, whole) in &files {
+            let path = dir.path().join("art.vectorcraft");
+            std::fs::write(&path, bytes).unwrap();
+            for wanted in wanted {
+                let open = OpenFile::open(&path).unwrap();
+                let file = Unpacked::of(Source::File(&open)).unwrap();
+                let memory = Unpacked::of(Source::Borrowed(bytes)).unwrap();
+                assert_eq!(file.json(), memory.json(), "{what}");
+                let (read, same) = (file.entries(wanted), memory.entries(wanted));
+                assert_eq!(read.map_err(|e| e.to_string()), same.map_err(|e| e.to_string()), "{what}: {wanted:?}");
+                assert_eq!(open.is_held_whole(), *whole, "{what}");
+            }
+        }
+        // Entries naming the same bytes share them.
+        std::fs::write(dir.path().join("shared"), &plain).unwrap();
+        let open = OpenFile::open(&dir.path().join("shared")).unwrap();
+        let shared = Unpacked::of(Source::File(&open)).unwrap().entries(&[[0, 4], [0, 4]]).unwrap();
+        assert!(Arc::ptr_eq(shared[0].as_ref().unwrap(), shared[1].as_ref().unwrap()));
+    }
+
     /// The bytes held for `entries`, each buffer counted once however many entries share it.
     macro_rules! stored {
         ($entries:expr) => {{
@@ -498,6 +614,7 @@ mod tests {
                 Tail::Slice { .. } => "in place",
                 Tail::Whole(_) => "whole",
                 Tail::Stream { .. } => "streamed",
+                Tail::Parts { .. } => "in parts",
                 Tail::None => "no data",
             };
             match u.entries(&same) {

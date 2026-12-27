@@ -551,6 +551,31 @@ pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> 
     }
 }
 
+/// The document file at `path`, opened to be read in parts. `None` when it may not be read, can't be
+/// opened or is past the command's read limit. [`read_document_file`] reports those errors.
+/// Cancellation or a change detected during the read returns an error directly.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::OpenFile>> {
+    use super::reader::{OpenFile, SourceError};
+
+    // Asked before the first bytes are read, and again of the file that was opened.
+    let allowed = may_read(path).is_ok() && std::fs::metadata(path).is_ok_and(|meta| hash_read_allowed(meta.len()));
+    if !allowed {
+        return Ok(None);
+    }
+    match OpenFile::open(std::path::Path::new(path)) {
+        Ok(file) => Ok(Some(file).filter(|file| hash_read_allowed(file.len()))),
+        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// No file: the browser hands the bytes of a file over.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFile>> {
+    Ok(None)
+}
+
 /// Whether a streamed fingerprint fits the active command's read budget.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hash_read_allowed(size: u64) -> bool {

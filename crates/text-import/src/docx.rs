@@ -111,6 +111,7 @@ pub const FORMAT: FileFormat = FileFormat {
     write: false,
     raster: false,
     options: &[],
+    reader: (),
 };
 
 /// The most files a Word document's package may hold.
