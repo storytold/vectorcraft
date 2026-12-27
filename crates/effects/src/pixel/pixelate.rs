@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use craft_geom::{Affine, Point, Vec2};
 
 use super::texture::{edge, nearest_two, premultiply, straight};
-use super::{Channels, PixelSpace, Px16, gaussian, pick, to16};
+use super::{Channels, PixelSpace, Px16, gauss_boxes, gaussian, pick, to16, with_margin};
 use crate::util::noise;
 
 /// Mezzotint's patterns, in its Type menu's order: (label, parameter value).
@@ -261,9 +261,10 @@ pub(super) fn crystallize(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
 
 /// The colors of Crystallize's crystals and Stained Glass's panes, spaced `pitch` points apart.
 /// Read each color at its random point or search the circles around it for nearby color.
-pub(super) struct Panes<'a> {
+pub(super) struct Panes {
     soft: Soft,
-    place: &'a Place,
+    /// Where the pixels of `soft` lie: the raster's, with clear ones around them.
+    place: Place,
     pitch: f64,
     /// The two panes read last, with their colors.
     last: [Option<(Point, Option<[f32; 3]>)>; 2],
@@ -281,9 +282,21 @@ pub(super) fn pane_reach(pitch: f64) -> f64 {
     (2.33 + f64::from(PANE_RINGS) / 8.0) * pitch + 3.0 * DOT_SOFT
 }
 
-impl<'a> Panes<'a> {
-    pub(super) fn new(px: &[[u8; 4]], place: &'a Place, pitch: f64) -> Self {
-        Self { soft: Soft::new(px, place.w, DOT_SOFT / place.px), place, pitch, last: [None; 2], beside: HashMap::new() }
+/// The most pixels (standard deviation) that [`Panes::new`] softens over, which bounds the clear
+/// pixels it adds on each side to about 256 where a point is more than 170 pixels.
+const PANE_SOFT_PIXELS: f64 = 85.0;
+
+impl Panes {
+    /// The panes of the raster `px`, softened with clear pixels around it as far as the softening
+    /// carries, so that the colors are the same whether the raster ends at the object or past it.
+    pub(super) fn new(px: &[[u8; 4]], place: &Place, pitch: f64) -> Self {
+        let sigma = (DOT_SOFT / place.px).min(PANE_SOFT_PIXELS);
+        let margin = gauss_boxes(sigma).iter().sum::<usize>();
+        let (w, h) = (place.w + 2 * margin, place.h + 2 * margin);
+        let padded = with_margin(px, place.w, place.h, margin);
+        let shift = Vec2::new(margin as f64, margin as f64);
+        let place = Place { to_rel: place.to_rel * Affine::translate(-shift), to_px: Affine::translate(shift) * place.to_px, px: place.px, w, h };
+        Self { soft: Soft::new(&padded, w, sigma), place, pitch, last: [None; 2], beside: HashMap::new() }
     }
 
     /// The straight color (0..1) of the pane around `at` (in panes); `None` where no part of the

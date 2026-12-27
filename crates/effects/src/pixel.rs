@@ -1433,6 +1433,21 @@ pub(super) fn to16(px: &[[u8; 4]]) -> Vec<Px16> {
     px.iter().map(|p| p.map(|v| v as u16 * 257)).collect()
 }
 
+/// The `w` × `h` pixels `px` with `margin` clear ones on each side, so that a blur keeps what it
+/// spreads past them.
+fn with_margin<T: Copy + Default>(px: &[[T; 4]], w: usize, h: usize, margin: usize) -> Vec<[T; 4]> {
+    let wide = w + 2 * margin;
+    let mut out = vec![[T::default(); 4]; wide * (h + 2 * margin)];
+    if w > 0 {
+        for (row, line) in px.chunks_exact(w).zip(out.chunks_exact_mut(wide).skip(margin)).take(h) {
+            for (p, o) in row.iter().zip(line.iter_mut().skip(margin)) {
+                *o = *p;
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn to8(v: u16) -> u8 {
     ((v as u32 + 128) / 257).min(255) as u8
 }

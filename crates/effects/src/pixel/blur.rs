@@ -3,7 +3,7 @@
 use craft_geom::{Affine, Point, Rect, Vec2};
 
 use super::pixelate::{Place, cell, rand};
-use super::{PixelSpace, Px16, box_blur, pick, to8, to16};
+use super::{PixelSpace, Px16, box_blur, pick, to8, to16, with_margin};
 
 /// Zoom's total spread, in log scale: `amount` 100 scales the content between 1/√2 and √2.
 pub(super) fn zoom_extent(amount: f64) -> f64 {
@@ -172,11 +172,12 @@ pub(super) fn edge_reach(radius: f64, samples: u32) -> f64 {
 }
 
 /// `src` (rows of `w` pixels) box-blurred with radius `prefilter`, the copy that the offsets of
-/// [`smart_grid`] are read from; `None` when they are read from `src` itself.
-fn smart_near(src: &[Px16], w: usize, prefilter: usize) -> Option<Vec<Px16>> {
+/// [`smart_grid`] are read from, with the `prefilter` pixels on each side of the raster that the blur
+/// spreads into; `None` when they are read from `src` itself.
+fn smart_near(src: &[Px16], w: usize, h: usize, prefilter: usize) -> Option<Vec<Px16>> {
     (prefilter > 0).then(|| {
-        let mut b = src.to_vec();
-        box_blur(&mut b, w, prefilter);
+        let mut b = with_margin(src, w, h, prefilter);
+        box_blur(&mut b, w + 2 * prefilter, prefilter);
         b
     })
 }
@@ -218,8 +219,10 @@ struct SmartSteps {
 }
 
 impl SmartSteps {
-    /// The steps out to `look` pixels of a blur of standard deviation `sigma` pixels.
-    fn new(look: usize, sigma: f64) -> Self {
+    /// The steps out to `look` pixels of a blur of standard deviation `sigma` pixels, without those
+    /// that end past a raster `longest` pixels along its longer side. The blocks follow `look` alone,
+    /// so that clear pixels around the object don't change what the blur reads.
+    fn new(look: usize, sigma: f64, longest: usize) -> Self {
         let far = look.saturating_sub(SMART_NEAR);
         let block = far.div_ceil(SMART_BLOCKS).next_power_of_two();
         let weight = |first: usize, len: usize| {
@@ -228,7 +231,10 @@ impl SmartSteps {
         };
         let near = (1..=look.min(SMART_NEAR)).map(|k| (k, 1));
         let steps = near.chain((0..far / block).map(|n| (SMART_NEAR + 1 + n * block, block)));
-        Self { block, steps: steps.map(|(first, len)| (first, len, weight(first, len))).collect() }
+        let steps: Vec<_> = steps.filter(|(first, len)| first + len - 1 < longest).map(|(first, len)| (first, len, weight(first, len))).collect();
+        // No blocks to join when none of them fits.
+        let block = if steps.iter().any(|(_, len, _)| *len > 1) { block } else { 1 };
+        Self { block, steps }
     }
 }
 
@@ -305,11 +311,11 @@ fn smart_pass(src: &[f32], out: &mut [f32], w: usize, rows: bool, SmartSteps { b
 /// (50 levels at 100), while edge modes compare with the full `threshold`.
 pub(super) fn smart(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f64, threshold: f64, samples: u32) {
     let sigma = smart_sigma(radius) / px;
-    let look = (SMART_TAIL * sigma).floor().min(w.max(h) as f64);
+    let look = (SMART_TAIL * sigma).floor();
     if w == 0 || look.is_nan() || look < 1.0 {
         return;
     }
-    let steps = SmartSteps::new(look as usize, sigma);
+    let steps = SmartSteps::new(look as usize, sigma, w.max(h));
     // Past 25 levels the threshold lets in less and less of what lies farther off.
     let t = (if threshold <= 25.0 { threshold } else { 5.0 * threshold.sqrt() } / 255.0).max(1e-6) as f32;
     let mut plane = vec![0.0f32; data.len()];
@@ -359,20 +365,23 @@ pub(super) fn smart_edges(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, rad
     let (offsets, prefilter) = smart_grid(r.floor(), samples);
     let wide: Vec<(isize, isize)> = offsets.into_iter().filter(|o| o.hypot() > 1.0 && o.hypot() <= r).map(|o| (o.x as isize, o.y as isize)).collect();
     let nearest = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    let blurred = smart_near(&src, w, prefilter);
+    let blurred = smart_near(&src, w, h, prefilter);
+    // Pixel (`x`, `y`) of a `w` × `h` raster; transparent beyond it.
+    let read = |px: &[Px16], (w, h): (usize, usize), x: isize, y: isize| match (usize::try_from(x), usize::try_from(y)) {
+        (Ok(x), Ok(y)) if x < w && y < h => px.get(y * w + x).copied().unwrap_or_default(),
+        _ => [0; 4],
+    };
+    let around = prefilter as isize;
     let mut edge = vec![false; src.len()];
     for (y, (row, out)) in src.chunks_exact(w).zip(edge.chunks_exact_mut(w)).enumerate().take(h) {
         for (x, (c, e)) in row.iter().zip(out.iter_mut()).enumerate() {
             let own = sum(c);
             let differs = |n: &Px16| !close(n, c, t) && own >= sum(n);
-            // The pixel at the offset and, with `copy`, its blurred copy; transparent beyond the raster.
+            // The pixel at the offset and, with `copy`, its blurred copy, which spreads past the raster.
             let found = |(dx, dy): &(isize, isize), copy: bool| {
                 let (sx, sy) = (x as isize + dx, y as isize + dy);
-                if sx < 0 || sy < 0 || sx as usize >= w || sy as usize >= h {
-                    return differs(&[0; 4]);
-                }
-                let i = sy as usize * w + sx as usize;
-                src.get(i).is_some_and(differs) || (copy && blurred.as_deref().and_then(|b| b.get(i)).is_some_and(differs))
+                let near = |b: &[Px16]| differs(&read(b, (w + 2 * prefilter, h + 2 * prefilter), sx + around, sy + around));
+                differs(&read(&src, (w, h), sx, sy)) || (copy && blurred.as_deref().is_some_and(near))
             };
             *e = nearest.iter().any(|o| found(o, false)) || wide.iter().any(|o| found(o, true));
         }

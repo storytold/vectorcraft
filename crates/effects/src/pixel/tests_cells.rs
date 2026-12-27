@@ -313,6 +313,62 @@ fn smart_blur_keeps_a_mirrored_strip_on_a_fine_raster() {
     }
 }
 
+/// The largest difference that `margin` clear pixels on each side of the raster `src` make to what
+/// the effect draws on it.
+fn margin_changes(id: &str, p: &Value, src: &[u8], (w, h): (usize, usize), margin: usize, px: f64) -> u8 {
+    let f = fx(id, p.clone());
+    let object = PixelSpace { to_doc: Affine::scale(px), px, center: Point::new(w as f64 * px / 2.0, h as f64 * px / 2.0), ..space(w, h) };
+    let object = PixelSpace { size: Vec2::new(w as f64 * px, h as f64 * px), ..object };
+    let mut tight = src.to_vec();
+    f.apply(&mut tight, w, h, &object);
+    assert_ne!(tight, src, "{id} {p} draws something");
+    let (wide_w, wide_h) = (w + 2 * margin, h + 2 * margin);
+    let inside = |x: usize, y: usize| (margin..margin + w).contains(&x) && (margin..margin + h).contains(&y);
+    let mut wide = image(wide_w, wide_h, |x, y| if inside(x, y) { at(src, w, x - margin, y - margin) } else { [0; 4] });
+    let shift = -(margin as f64);
+    f.apply(&mut wide, wide_w, wide_h, &PixelSpace { to_doc: Affine::scale(px) * Affine::translate((shift, shift)), ..object });
+    let part = image(w, h, |x, y| at(&wide, wide_w, x + margin, y + margin));
+    assert_eq!(part.len(), tight.len());
+    tight.iter().zip(&part).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// Clear pixels around the object don't change Smart Blur, also where it looks farther than the
+/// object's own raster reaches: in Overlay Edge on art too faint to have edges, and in Edge Only,
+/// whose blurred copy spreads into them.
+#[test]
+fn smart_blur_is_the_same_in_a_larger_raster() {
+    for (mode, [left, right, alpha]) in [("normal", [100, 140, 255]), ("overlayEdge", [40, 55, 100])] {
+        let p = json!({"radius": 12, "threshold": 100, "quality": "medium", "blurMode": mode});
+        for (w, h) in [(17, 1), (1, 17)] {
+            let src = image(w, h, |x, y| {
+                let v = if x + y < 8 { left } else { right };
+                [v, v, v, alpha]
+            });
+            assert_eq!(margin_changes("blur.smart", &p, &src, (w, h), 150, 0.05), 0, "{mode}, {w} by {h}");
+        }
+    }
+    let src = image(60, 60, |x, _| if x < 55 { [0, 40, 40, 40] } else { [255, 0, 0, 255] });
+    let p = json!({"radius": 40, "threshold": 40, "quality": "low", "blurMode": "edgeOnly"});
+    assert_eq!(margin_changes("blur.smart", &p, &src, (60, 60), 50, 1.0), 0, "edgeOnly");
+}
+
+/// Clear pixels around the object don't change the crystals and panes along its bounds, whose points
+/// can lie just past them, nor the relief and the grain. (A channel can round to the next level.)
+#[test]
+fn cells_relief_and_grain_are_the_same_in_a_larger_raster() {
+    let (w, h) = (96, 72);
+    let src = image(w, h, |x, y| [(x * 37 % 251) as u8, (y * 53 % 241) as u8, ((x / 5 + y / 3) % 2 * 200) as u8, 255]);
+    for (id, p) in [
+        ("pixelate.crystallize", json!({"cellSize": 3})),
+        ("texture.stainedGlass", json!({"cellSize": 2, "borderThickness": 1})),
+        ("texture.texturizer", json!({})),
+        ("blur.radial", json!({"amount": 20})),
+    ] {
+        let most = margin_changes(id, &p, &src, (w, h), 20, 0.25);
+        assert!(most <= 1, "{id} {p}: {most}");
+    }
+}
+
 /// NTSC Colors darkens each color past the signal's limits and keeps its hue: the primaries and
 /// secondaries it changes turn to 181 or 210, and yellow, blue, grays and dull colors stay.
 #[test]
