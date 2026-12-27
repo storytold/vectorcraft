@@ -75,7 +75,7 @@ pub struct SimilarSearch {
     roots: Vec<NodeId>,
     /// The part of the selection it compares, in document space; all of it when `None`.
     area: Option<Rect>,
-    /// The shapes it compares, by their number among those of the selection; every shape when empty.
+    /// The shapes it compares, by their number among those in `area`; every shape when empty.
     members: BTreeSet<usize>,
 }
 
@@ -86,8 +86,9 @@ impl SimilarSearch {
     }
 
     /// [`Self::prepare`] for part of the selection: the shapes whose middle lies in `area`, as
-    /// `type.retypeScan`'s `area` takes them, or, without one, the `members` of a group that command
-    /// found. All the shapes for `None` and no members.
+    /// `type.retypeScan`'s `area` takes them, and the `members` of a group that command found with the
+    /// same `area`, which numbers the shapes in it. With no members, every shape in `area` but those in an
+    /// image's other ink. All the shapes for `None` and no members.
     pub fn prepare_in(s: &Session, area: Option<Rect>, members: &[usize]) -> Result<Self> {
         Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)?, area, members: members.iter().copied().collect() })
     }

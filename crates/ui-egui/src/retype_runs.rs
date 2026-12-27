@@ -63,10 +63,10 @@ pub fn available(app: &VectorcraftApp) -> bool {
 }
 
 /// Runs `command` (`type.retype`, or `type.retypeScan` for the Retype panel when `from_panel`)
-/// with params `p`, tracing images and searching installed fonts on a thread of its own → `{background: true,
-/// status}`. Where no thread can run it, or no image needs tracing and no installed font needs
-/// reading, at once (what the command, or for the panel `retype.find`, or `retype.pick` with an `area`, returns). Unless its params are bad, it stops the
-/// search before it.
+/// with params `p`, tracing images, reading letters and searching fonts on a thread of its own →
+/// `{background: true, status}`. Where no thread can run it, or no image needs tracing and every
+/// shape is plain, at once (what the command, or for the panel `retype.find`, or `retype.pick` with
+/// an `area`, returns). Unless its params are bad, it stops the search before it.
 pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool) -> Result<Value, String> {
     let at_once = |app: &mut VectorcraftApp, p: Value| {
         if from_panel {
@@ -76,7 +76,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
                 None => app.run("retype.find", json!({ "installed": installed })),
             }
         } else {
-            app.run(command, p)
+            run_command(app, command, p)
         }
     };
     if !available(app) {
@@ -119,6 +119,16 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     let status = format!("{}…", crate::i18n::msg(LABEL));
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+/// Runs Type › Retype's `command` with params `p`. The status bar says when a limit left shapes or
+/// parts of an image as they were, or kept a letter off its line.
+fn run_command(app: &mut VectorcraftApp, command: &str, p: Value) -> Result<Value, String> {
+    let r = app.run(command, p)?;
+    if r["truncated"] == json!(true) {
+        app.status("Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split");
+    }
+    Ok(r)
 }
 
 /// Stops the search running, if any, without a word.
@@ -212,7 +222,8 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Result<RetypeFound,
     // The command uses the matches and the letters read, without tracing images, comparing shapes,
     // reading letters or reading the installed fonts again.
     found.hand_in(&mut app.session);
-    let result = if r.from_panel { crate::panels::retype::search(app, r.run.params()) } else { app.run(r.run.command(), r.run.params().clone()) };
+    let p = r.run.params();
+    let result = if r.from_panel { crate::panels::retype::search(app, p) } else { run_command(app, r.run.command(), p.clone()) };
     // A command that failed before it took the faces found leaves them for no later command.
     RetypeFound::drop_handed(&mut app.session);
     if let Err(e) = result {
@@ -262,12 +273,11 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
     let r = app.retype_runs.running.as_ref().filter(|r| !r.token.is_cancelled())?;
     Some(export_progress::Shown {
         title: format!("{}…", crate::i18n::msg(LABEL)),
-        step: if r.run.traces_only() {
-            tl!("Tracing images…")
-        } else if r.run.traces_images() {
-            tl!("Tracing images and comparing fonts…")
-        } else {
-            tl!("Reading the installed fonts…")
+        step: match (r.run.traces_images(), r.run.searches_installed()) {
+            (true, false) => tl!("Tracing images…"),
+            (true, true) => tl!("Tracing images and comparing fonts…"),
+            (false, true) => tl!("Reading the installed fonts…"),
+            (false, false) => tl!("Comparing the loaded fonts…"),
         }
         .to_string(),
         fraction: r.fraction(),

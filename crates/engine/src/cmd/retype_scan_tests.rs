@@ -600,7 +600,7 @@ fn a_hand_off_is_for_its_area() {
     let area = super::area_param(&params).unwrap();
     let mut read = |area| {
         run.search().run().unwrap().hand_in(&mut s);
-        super::super::installed::read(&mut s, FontDb::global(), &[id], None, &Ask::Fonts { area })
+        super::super::installed::read(&mut s, FontDb::global(), &[id], None, &Ask::Fonts { area }, false)
     };
     assert!(read(None).is_none(), "the whole image is traced again");
     let Some(Matches::Fonts(ranked)) = read(area) else { panic!("the shapes in the area are taken") };

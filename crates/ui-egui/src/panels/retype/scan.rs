@@ -404,9 +404,12 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
     clear_exit_filter(app);
     super::list_fonts(app, fonts, shapes, truncated, skipped);
     app.retype_scan.waiting = None;
-    let marquee = p.get("area").filter(|a| !a.is_null()).and_then(|_| groups.pop()?.areas.pop());
-    if let Some(area) = marquee {
-        look_similar(app, &p["script"], Some(area), &[]);
+    let marquee = p.get("area").filter(|a| !a.is_null()).and_then(|_| {
+        let mut group = groups.pop()?;
+        Some((group.areas.pop()?, group.members))
+    });
+    if let Some((area, members)) = marquee {
+        look_similar(app, &p["script"], Some(area), &members);
         if let Some(on) = &mut app.retype_scan.on {
             on.picked = Picked::Marquee(area);
         }

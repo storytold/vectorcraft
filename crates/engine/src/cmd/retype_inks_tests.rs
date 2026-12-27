@@ -269,6 +269,28 @@ fn an_area_over_a_dark_and_a_light_badge_reads_the_lettering_of_both() {
     }
 }
 
+/// The numbers a scan of an area gives are those the search for similar fonts takes with that area, and
+/// the letters in the image's other ink are among them.
+#[test]
+fn a_similar_search_of_an_area_takes_the_letters_its_scan_numbered() {
+    let mut s = session();
+    let page = stacked_badges(&mut s);
+    let (img, xf) = placed_image(&mut s, &page.encode_png());
+    let b = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height)));
+    let r = s.execute("type.retypeScan", &json!({"count": 96, "installed": false, "area": [b.x0, b.y0, b.x1, b.y1]})).unwrap();
+    let members: Vec<usize> = r["groups"][0]["members"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect();
+    let (pieces, ..) = retype_pieces_in(&s.doc().unwrap().doc, &[NodeId(img)], Some(128), Some(b)).unwrap();
+    let light = members.iter().filter(|i| pieces[**i].other.is_some()).count();
+    assert_eq!(light, 4, "the letters of the light word: {r}");
+    let compared = |numbers: &[usize]| -> Vec<BezPath> {
+        let search = super::super::similar::SimilarSearch::prepare_in(&s, Some(b), numbers).unwrap();
+        search.pieces().unwrap().0.into_iter().map(|pc| pc.path).collect()
+    };
+    let scanned: Vec<BezPath> = members.iter().map(|i| pieces[*i].path.clone()).collect();
+    assert_eq!(compared(&members), scanned);
+    assert_ne!(compared(&[]), scanned, "without the numbers the light letters are left out");
+}
+
 #[test]
 fn a_narrow_area_through_two_badges_reads_both_inks() {
     let mut s = session();
@@ -681,6 +703,32 @@ fn touching_letters_ignore_a_neighbor_in_another_ink_group() {
         pieces.extend(piece(group, neighbor.clone()));
         let read = inks::read(&search, pieces, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap();
         assert_eq!(read.split_letters.len(), split);
+    }
+}
+
+/// The matches of the first fonts stay when their index has no comparisons left to give them again.
+#[test]
+fn a_letter_keeps_its_earlier_matches_after_those_of_other_fonts() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "y", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let (pieces, ..) = retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(128)).unwrap();
+    assert_eq!(pieces.len(), 1);
+    let near = near_key(&pieces[0].path).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    let names = ("Retype Copy", "Regular", "Version 1.000", "RetypeCopy-Regular");
+    assert_eq!(db.add_font(vectorcraft_text::test_fonts::named_copy(false, names).unwrap()), 1);
+    let faces = ["Source Sans 3", "Retype Copy"].map(|family| db.face(family, "Regular").unwrap());
+    let index = |face: usize| RetypeIndex::build_near(&db, [faces[face].clone()], &Default::default(), &[near]);
+    // Two sets of fonts, of which the first gave the letter its matches with the last of its comparisons.
+    let near_matches = || vec![vec![index(0).near_matches(&pieces[0].path, DEFAULT_TOLERANCE)]];
+    let has = |found: &[Vec<Vec<vectorcraft_text::retype::GlyphMatch>>], face: usize| found[0][0].iter().any(|m| m.face.id() == faces[face].id());
+    for first in [index(0), index(0).with_near_work(0)] {
+        let spent = first.near_work_is_spent();
+        let mut found = near_matches();
+        assert!(has(&found, 0) && !has(&found, 1), "spent: {spent}");
+        inks::match_in_every(&[first, index(1)], &pieces, &mut found, DEFAULT_TOLERANCE).unwrap();
+        assert!(has(&found, 0), "the matches of the first font stay, spent: {spent}");
+        assert!(has(&found, 1), "the other font matches too, spent: {spent}");
     }
 }
 

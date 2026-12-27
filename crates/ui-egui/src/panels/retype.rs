@@ -103,7 +103,7 @@ pub struct View {
     /// The shapes the last search compared.
     pub shapes: u64,
     /// The last search left out shapes past `type.retype`'s limits (2,048 shapes, 16 nested
-    /// groups).
+    /// groups), or its near matching ran out of comparisons.
     pub truncated: bool,
     /// The installed fonts that the search the list comes from did not fully compare, being past its limits
     /// (`installed.skipped` of `type.retypeScan`'s reply).
@@ -197,7 +197,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn left_out(view: &View) -> Vec<String> {
     let mut lines = vec![];
     if view.searched && view.truncated {
-        lines.push(tl!("Shapes past the first 2,048, or more than 16 groups deep, were not compared.").to_string());
+        lines.push(tl!("The selection reached a search limit, so some shapes or fonts were not compared.").to_string());
     }
     if view.skipped > 0 {
         let (one, other) = ("{n} installed font was not fully compared.", "{n} installed fonts were not fully compared.");
