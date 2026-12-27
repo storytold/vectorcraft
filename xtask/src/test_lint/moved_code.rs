@@ -914,6 +914,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_file_and_a_thread_start_that_moved_do_not_count() {
+        let (a, b) = ("crates/a/src/open.rs", "crates/b/src/open.rs");
+        for (src, rule) in [
+            ("fn keep(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(bytes.to_vec())\n}\n", "copied-file"),
+            ("fn start() {\n    std::thread::spawn(read);\n}\n", "thread-spawn"),
+        ] {
+            assert_eq!(since(&[(a, OTHER)], &[(a, OTHER), (b, src)]), [(b.to_owned(), 2, rule)], "new code");
+            // The hit is in another column there.
+            let inner = format!("mod inner {{\n    {}\n}}\n", src.trim_end().replace('\n', "\n    "));
+            assert_eq!(since(&[(a, src)], &[(b, &inner)]), [], "{rule} into an inline module of another crate");
+        }
+    }
+
+    #[test]
+    fn a_plug_in_test_that_moved_counts_only_when_it_gets_less_time() {
+        let test = "#[test]\nfn t() {\n    assert_eq!(load(json!({\"kind\": \"tool\"})), 1);\n}\n";
+        let first = test.replace("fn t()", "fn first()");
+        let both = format!("{first}\n{test}");
+        let (short, steady) = (
+            "[dependencies]\nvectorcraft-plugins = { workspace = true }\n",
+            "[dev-dependencies]\nvectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }\n",
+        );
+        let (a, b) = ("crates/a/Cargo.toml", "crates/b/Cargo.toml");
+        assert_eq!(since(&[(a, short), (b, short), (A, test)], &[(a, short), (b, short), (B, test)]), [], "both crates give little time");
+        // The hit of the file was at the test that stays.
+        assert_eq!(since(&[(a, short), (b, short), (A, &both)], &[(a, short), (b, short), (A, &first), (B, test)]), [], "the second test of a file");
+        let counted = since(&[(a, steady), (b, short), (A, test)], &[(a, steady), (b, short), (B, test)]);
+        assert_eq!(counted, [(B.to_owned(), 3, "plugin-time")], "out of a crate that gives more time");
+    }
+
+    #[test]
     fn a_copy_counts() {
         assert_eq!(since(&[(A, WAITS)], &[(A, WAITS), (B, WAITS)]), [sleep(B, 4)], "the code stays where it was");
         let edited = WAITS.replace("n.count(), 1", "n.count(), 2");

@@ -24,6 +24,7 @@ mod sha256;
 mod shards;
 mod stats;
 mod test262;
+mod test_crates;
 mod test_lint;
 mod test_seed;
 mod ui_commands;
@@ -58,7 +59,8 @@ commands:
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
   pdf-deps        verify immutable shared PDF writer, patched Krilla and patched usvg sources
-  layers          enforce the crate dependency layering (plan/architecture.md §3)
+  layers          enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
+                  interface's test crates build their dependencies with the features the two crates' own tests do
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
@@ -288,6 +290,7 @@ fn cmd_layers() -> Result<(), String> {
     }
     let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
     violations.extend(layers::harness_in_a_product(&meta)?);
+    violations.extend(test_crates::check(&meta)?);
     violations.extend(doc_tests::check(&meta)?);
     println!();
     if violations.is_empty() {
