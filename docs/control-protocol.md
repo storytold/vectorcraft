@@ -207,7 +207,9 @@ agent names a path there. A path is checked, then opened: another program that s
 the two can still win that race. The documents `app.open` and `file.open` read are also checked once open, and
 so are the font files that `text.findFontFiles` and `text.addFontFiles` read (see
 [MCP](mcp.md#confining-file-access)). When a request sets the `path` of the Import PDF dialog, OK reads that file
-inside the request's roots, also when a person chooses OK.
+inside the request's roots, also when a person chooses OK. The import options that placing a PDF, PSD, DXF or DWG
+file asks for hold the file as they read it. Their OK is refused when the file read was outside the roots, also
+when its path leads inside them by then.
 
 For `engine.commands`, `filter` (or `query` when `filter` is absent or empty) matches a case-insensitive substring
 of the id, label or menu path. `menu` matches the menu path with levels joined by ` > `, also case-insensitively.

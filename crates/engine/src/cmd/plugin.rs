@@ -2644,27 +2644,12 @@ fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::P
 
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
-/// checked is checked where it leads. A file the system fails to name is refused wherever reads
-/// are checked ([`crate::file_access::check_read_unnamed`]). A refusal names the real path by its
-/// file name ([`super::fileio::naming_refused`]).
+/// checked is checked where it leads ([`crate::file_access::check_read_opened`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
 ) -> impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static {
-    move |real: Option<&std::path::Path>| {
-        #[cfg(any(unix, windows))]
-        return scope.clone().run(|| match real {
-            Some(real) => {
-                crate::file_access::check_read_real(real).map_err(|e| super::fileio::naming_refused(EngineError::Other(e), real).to_string())
-            }
-            None => crate::file_access::check_read_unnamed(),
-        });
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (&scope, real);
-            Ok(())
-        }
-    }
+    move |real: Option<&std::path::Path>| scope.clone().run(|| crate::file_access::check_read_opened(real))
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -38,6 +38,7 @@ use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use super::host::open_held;
 use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
+use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, file_asks, io};
 
 pub const KIND: &str = "dxfImport";
@@ -688,8 +689,19 @@ pub(crate) fn is_dwg_ext(ext: &str) -> bool {
 /// Open `file` (or place it with the `file.place` params `place`) through the dialog when it
 /// is a DXF or DWG drawing; false when it isn't (or can't be read: the loader then says why).
 pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>) -> bool {
+    offer_read(app, name, file, (path, ReadOrigin::default()), place)
+}
+
+/// [`offer`] of a file at `path` that was `origin` when it was read.
+fn offer_read(
+    app: &mut VectorcraftApp,
+    name: &str,
+    file: FileBytes<'_>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<&Value>,
+) -> bool {
     let Some(info) = drawing_info(name, file.bytes()) else { return false };
-    show(app, name, file.to_shared(), path, place, &info, None)
+    show(app, name, DialogFile::new(file.to_shared(), origin), path, place, &info, None)
 }
 
 /// Whether [`offer`] asks about `bytes`: a drawing that can be read.
@@ -705,12 +717,19 @@ fn drawing_info(name: &str, bytes: &[u8]) -> Option<vectorcraft_cad::DxfInfo> {
 
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG
 /// drawing is converted on a job of its own ([`crate::opening::convert_drawing`]) and its dialog
-/// opens once that is done ([`converted`]) → true; false when `bytes` aren't a DWG drawing.
-pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &Arc<Vec<u8>>, path: Option<String>, place: Option<&Value>) -> bool {
+/// opens once that is done ([`converted`]) → true; false when `bytes` aren't a DWG drawing. The file
+/// at `path` was `origin` when `bytes` were read.
+pub fn convert_in_background(
+    app: &mut VectorcraftApp,
+    name: &str,
+    bytes: &Arc<Vec<u8>>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<&Value>,
+) -> bool {
     if !vectorcraft_cad::dwg::DECODES || !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| !fileio::reads_as_dwg(f.id)) {
         return false;
     }
-    crate::opening::convert_drawing(app, name, Arc::clone(bytes), path, place.cloned());
+    crate::opening::convert_drawing(app, name, Arc::clone(bytes), (path, origin), place.cloned());
     true
 }
 
@@ -724,7 +743,7 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
     if !vectorcraft_cad::dwg::DECODES || p.get("dxf").is_some() || !named.as_deref().is_some_and(is_dwg_ext) {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, .. }) = place_source(app, p, is_dwg_ext) else { return false };
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_dwg_ext) else { return false };
     if !vectorcraft_cad::is_dwg(&bytes) {
         return false;
     }
@@ -738,24 +757,26 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
         app.status(e.to_string());
         return true;
     }
-    convert_in_background(app, &name, &bytes, path, Some(p))
+    convert_in_background(app, &name, &bytes, (path, origin), Some(p))
 }
 
 /// A DWG drawing converted off the UI thread ([`convert_in_background`]): its dialog opens, to
 /// place it with the `file.place` params `place` where `placement` says, or else to open it (it
-/// goes on the recent files once it opens); a drawing that can't be read is reported.
+/// goes on the recent files once it opens); a drawing that can't be read is reported. The file at
+/// `path` was `origin` when it was read.
 pub(crate) fn converted(
     app: &mut VectorcraftApp,
     name: &str,
     conversion: crate::opening::Conversion,
-    path: Option<String>,
+    (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
     placement: Option<crate::opening::Placement>,
 ) {
     let (bytes, info) = conversion;
     match info {
         Ok((info, held)) => {
-            let asked = show(app, name, bytes, path.clone(), place, &info, Some(Converted { held, placement }));
+            let file = DialogFile::new(bytes, origin);
+            let asked = show(app, name, file, path.clone(), place, &info, Some(Converted { held, placement }));
             if asked && place.is_none() {
                 super::import_opens::note_asked(app, path.as_deref());
             }
@@ -765,12 +786,12 @@ pub(crate) fn converted(
     }
 }
 
-/// Open the dialog for `bytes`, the drawing `info` describes (see [`offer`]), with what its
+/// Open the dialog for `file`, the drawing `info` describes (see [`offer`]), with what its
 /// conversion off the UI thread brings, if it was converted there.
 fn show(
     app: &mut VectorcraftApp,
     name: &str,
-    bytes: Arc<Vec<u8>>,
+    file: Arc<DialogFile>,
     path: Option<String>,
     place: Option<&Value>,
     info: &vectorcraft_cad::DxfInfo,
@@ -790,7 +811,6 @@ fn show(
             }
         }
     }
-    let file = DialogFile::new(bytes);
     let can_pick = !io::is_web(app) && file_asks::can(app, PickKind::Open);
     let place = place.map(|p| other_place_params(p, &["dxf"]));
     let dialog = DxfImportDialog::new(place.clone(), file.clone(), info, choices, path.clone(), can_pick);
@@ -808,8 +828,8 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, .. }) = place_source(app, p, is_drawing_ext) else { return false };
-    offer(app, &name, (&bytes).into(), path, Some(p))
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_drawing_ext) else { return false };
+    offer_read(app, &name, (&bytes).into(), (path, origin), Some(p))
 }
 
 /// The `dxf` options a drawing `file.place` params `p` name is placed with when Show Import Options
@@ -1841,6 +1861,39 @@ pub(super) mod tests {
             let size = placed_size(&mut app);
             assert_ne!(app.session.doc().unwrap().selection.objects, before, "the place adds a new object");
             assert_ne!(size, previewed, "a later place reads the new file");
+        });
+    }
+
+    /// A request's OK places no drawing converted off the UI thread that was read outside the read
+    /// root, also once its path leads inside it. A person's OK places it.
+    #[cfg(all(unix, not(all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_confined_ok_places_no_converted_drawing_read_outside_the_root() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (dir, plan) = dwg_file("dxf-import-dwg-moved-path");
+        let inside = dir.join("in");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::copy(&plan, inside.join("own.dwg")).unwrap();
+        let linked = inside.join("plan.dwg");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&inside], &[]).unwrap().unwrap();
+        crate::opening::tests::with_threads(|| {
+            std::os::unix::fs::symlink(&plan, &linked).unwrap();
+            let mut app = host::app();
+            app.services.open_reader = Some(Box::new(crate::testing::open_file));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": linked.to_string_lossy() })).unwrap();
+            assert_eq!(app.opening.converting.len(), 1);
+            finish_conversions(&mut app);
+            std::fs::remove_file(&linked).unwrap();
+            std::os::unix::fs::symlink(inside.join("own.dwg"), &linked).unwrap();
+            let e = vectorcraft_engine::file_access::confine(Some(&roots), || host::confirm(&mut app, KIND)).unwrap_err();
+            assert!(e.contains("outside the read root"), "{e}");
+            assert!(app.placing.pending.is_empty(), "nothing is read for the place");
+            host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.placing.pending.len(), 1, "a person's OK places the drawing");
+            crate::placing::wait(&mut app);
+            crate::placing::poll(&mut app);
+            assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1);
         });
     }
 

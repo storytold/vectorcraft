@@ -1191,7 +1191,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let bytes = if background { Arc::new(bytes) } else { fileio::share_file(bytes) };
     if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
-        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
+        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, (Some(path.to_string()), Default::default()), None) {
             return Ok(Value::Null);
         }
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with

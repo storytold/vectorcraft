@@ -53,13 +53,13 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use serde_json::{Value, json};
-use vectorcraft_engine::SourceStamp;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read};
 use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 
 use crate::VectorcraftApp;
 use crate::io;
+use crate::placing::ReadOrigin;
 
 pub(super) const KIND: &str = "importPdf";
 
@@ -73,21 +73,16 @@ pub struct DialogFile {
     pub bytes: Arc<Vec<u8>>,
     /// Unique per file the dialog opened (keys its preview).
     pub(super) token: u64,
-    /// The file's stamp from just before its bytes were read, for a file being placed; `None` when it
-    /// isn't known. A file being opened has it in [`crate::opening::Opening::read_stamps`].
-    pub(crate) stamp: Option<SourceStamp>,
+    /// What the file was when its bytes were read, for a file being placed. A file being opened has its
+    /// stamp in [`crate::opening::Opening::read_stamps`].
+    pub(crate) origin: ReadOrigin,
 }
 
 impl DialogFile {
-    /// The file `bytes`, with a token of its own.
-    pub fn new(bytes: Arc<Vec<u8>>) -> Arc<Self> {
-        Self::read_when(bytes, None)
-    }
-
-    /// [`Self::new`] for a file that had `stamp` just before `bytes` were read.
-    fn read_when(bytes: Arc<Vec<u8>>, stamp: Option<SourceStamp>) -> Arc<Self> {
+    /// The file `bytes` read from `origin`, with a token of its own.
+    pub(super) fn new(bytes: Arc<Vec<u8>>, origin: ReadOrigin) -> Arc<Self> {
         static TOKEN: AtomicU64 = AtomicU64::new(0);
-        Arc::new(Self { bytes, token: TOKEN.fetch_add(1, Ordering::Relaxed), stamp })
+        Arc::new(Self { bytes, token: TOKEN.fetch_add(1, Ordering::Relaxed), origin })
     }
 }
 
@@ -103,8 +98,8 @@ pub(super) struct PlaceSource {
     pub(super) name: String,
     pub(super) bytes: Arc<Vec<u8>>,
     pub(super) path: Option<String>,
-    /// The stamp of the file at `path` from just before it was read; `None` when it isn't known.
-    stamp: Option<SourceStamp>,
+    /// What the file at `path` was when it was read.
+    pub(super) origin: ReadOrigin,
 }
 
 /// The file `file.place` params `p` name when it is one `wanted` takes by its extension (a path,
@@ -113,12 +108,12 @@ pub(super) fn place_source(app: &VectorcraftApp, p: &Value, wanted: impl Fn(&str
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match (s("path"), s("dataBase64")) {
         (Some(path), _) if wanted(&fileio::extension(path)) => {
-            let (bytes, stamp) = crate::placing::read_to_ask(app, path).ok()?;
-            Some(PlaceSource { name: path.to_string(), bytes, path: Some(path.to_string()), stamp })
+            let (bytes, origin) = crate::placing::read_to_ask(app, path).ok()?;
+            Some(PlaceSource { name: path.to_string(), bytes, path: Some(path.to_string()), origin })
         }
         (None, Some(b64)) => {
             let bytes = fileio::share_file(vectorcraft_format::base64_decode(b64)?);
-            Some(PlaceSource { name: s("name").unwrap_or("Untitled").to_string(), bytes, path: None, stamp: None })
+            Some(PlaceSource { name: s("name").unwrap_or("Untitled").to_string(), bytes, path: None, origin: ReadOrigin::default() })
         }
         _ => None,
     }
@@ -251,9 +246,11 @@ impl State {
         self.scope_of(app, self.file_scope.as_ref())
     }
 
-    /// The scope OK runs in: that of the file at [`Self::other_path`], else of `file`.
+    /// The scope OK runs in: that of the file at [`Self::other_path`], else of `file`, narrowed to what a
+    /// caller that set `path` to the same path again may read.
     fn ok_scope(&self, app: &VectorcraftApp) -> ScopeHandle {
-        if self.other_path().is_some() { self.scope_of(app, self.path_scope.as_ref()) } else { self.shown_scope(app) }
+        let named = self.scope_of(app, self.path_scope.as_ref());
+        if self.other_path().is_some() { named } else { self.shown_scope(app).run(|| named.within_current()) }
     }
 
     /// The Text choice given with the place, or picked or set in the dialog. `None` for one only shown:
@@ -791,16 +788,16 @@ pub(super) fn asks_to_open(name: &str, file: FileBytes<'_>) -> bool {
 /// and a `.ai`/`.ait` with its editing data. A shared file is held without a copy unless its buffer
 /// has much spare room at the end ([`FileBytes::to_shared`]).
 pub fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<String>, place: Option<&Value>) -> bool {
-    offer_with(app, name, file.into(), (path, None), place, false)
+    offer_with(app, name, file.into(), (path, ReadOrigin::default()), place, false)
 }
 
-/// [`offer`] of a file at `path` that had `stamp` just before it was read; `password_only` asks only
+/// [`offer`] of a file at `path` that was `origin` when it was read; `password_only` asks only
 /// for the password (Place with Show Import Options off).
 fn offer_with(
     app: &mut VectorcraftApp,
     name: &str,
     file: FileBytes<'_>,
-    (path, stamp): (Option<String>, Option<SourceStamp>),
+    (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
     password_only: bool,
 ) -> bool {
@@ -814,7 +811,7 @@ fn offer_with(
         path,
         path_scope: None,
         open_in_background: place.is_none() && app.opening.queued_in_background,
-        file: DialogFile::read_when(file.to_shared(), stamp),
+        file: DialogFile::new(file.to_shared(), origin),
         page_count: pages,
         page: 1,
         all_pages: true,
@@ -864,8 +861,8 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if p.get("page").is_some() {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, is_pdf_place_extension) else { return false };
-    offer_with(app, &name, (&bytes).into(), (path, stamp), Some(p), false)
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
+    offer_with(app, &name, (&bytes).into(), (path, origin), Some(p), false)
 }
 
 /// Whether the `file.place` params `p` give a password. `file.place` reads an empty or null
@@ -883,11 +880,11 @@ pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, is_pdf_place_extension) else { return false };
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
     if !matches!(vectorcraft_pdf::open_shared_pdf(&bytes, None).map(|_| ()), Err(PdfError::NeedsPassword)) {
         return false;
     }
-    offer_with(app, &name, (&bytes).into(), (path, stamp), Some(p), true)
+    offer_with(app, &name, (&bytes).into(), (path, origin), Some(p), true)
 }
 
 /// Do the params `p` give `textAs` or `textAsDefault` (null counts as not given)? A value given,
@@ -998,7 +995,7 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
     if !is_pdf_place_extension(&fileio::extension(&path)) {
         return Err(NOT_A_PDF.into());
     }
-    let (bytes, stamp) = crate::place::within_asked_roots(app, place, |app| {
+    let (bytes, origin) = crate::place::within_asked_roots(app, place, |app| {
         vectorcraft_engine::file_access::check_read(&path)?;
         if let Some(read_head) = &app.services.read_head {
             let head = read_head(&path, FORMAT_HEAD)?;
@@ -1030,7 +1027,7 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
         fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
     }
     s.linkable = can_link_pages(app, &path, &bytes);
-    s.file = DialogFile::read_when(bytes, stamp);
+    s.file = DialogFile::new(bytes, origin);
     s.name.clone_from(&path);
     s.read_path = Some(path);
     s.file_scope = s.path_scope.take();
@@ -1392,7 +1389,7 @@ mod tests {
             let mut state = State {
                 place: Some(json!({"link": true})),
                 name: "drawing.ai".into(),
-                file: DialogFile::new(Arc::new(bytes)),
+                file: DialogFile::new(Arc::new(bytes), ReadOrigin::default()),
                 page_count: 2,
                 crop: CropTo::Crop,
                 ..Default::default()

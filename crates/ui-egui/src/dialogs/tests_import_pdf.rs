@@ -560,6 +560,30 @@ fn ok_asks_no_password_of_a_file_that_replaced_the_one_shown() {
     assert_eq!(placed_width(&mut app), 200.0);
 }
 
+/// OK given by a caller confined to a read root places a file inside it, through a dialog that asks for the
+/// page and through one that asks only for the password.
+#[test]
+fn a_confined_ok_places_a_file_inside_the_read_root() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-confined");
+    let roots = AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    let pages = [PdfPage::new(200.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(300.0, 100.0, "")];
+    for (password, asks) in [(None, true), (Some("pw"), false)] {
+        std::fs::write(&path, pdf(&pages, password)).unwrap();
+        let mut app = app_with_files();
+        app.services.open_reader = Some(Box::new(crate::testing::open_file));
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false, "showImportOptions": asks})).unwrap();
+        assert_eq!(field(&app, "__locked"), json!(password.is_some()));
+        if let Some(password) = password {
+            set(&mut app, "password", json!(password));
+        }
+        confine(roots.as_ref(), || confirm(&mut app)).unwrap();
+        assert!(!is_open(&app), "password {password:?}");
+        assert_eq!(placed_width(&mut app), 200.0, "password {password:?}");
+    }
+}
+
 /// Pages opened linked from a file replaced by one of the same size while the dialog was open show the
 /// pages it read, and count as modified.
 #[test]
@@ -1039,6 +1063,7 @@ fn an_unlocked_place_keeps_the_root_its_path_was_set_in() {
     for (leads_to, taken) in [("outside.pdf", false), ("in/a.pdf", true)] {
         lead_to("in/a.pdf");
         let mut app = app_with_files();
+        app.services.open_reader = Some(Box::new(crate::testing::open_file));
         crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
         confine(Some(&roots), || set(&mut app, "path", json!(link)));
         set(&mut app, "password", json!("second"));

@@ -31,6 +31,7 @@ use vectorcraft_engine::cmd::fileio::{self, FileBytes, PsdLayerComp};
 
 use super::host::open_held;
 use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, with_file};
+use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, io};
 
 pub const KIND: &str = "psdImport";
@@ -141,6 +142,17 @@ pub(super) fn asks(bytes: &[u8]) -> bool {
 /// comps, or with unreadable layer comps. Returns false for other files
 /// (the loader then opens or places the file, or says why it can't).
 pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>) -> bool {
+    offer_read(app, name, file, (path, ReadOrigin::default()), place)
+}
+
+/// [`offer`] of a file at `path` that was `origin` when it was read.
+fn offer_read(
+    app: &mut VectorcraftApp,
+    name: &str,
+    file: FileBytes<'_>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<&Value>,
+) -> bool {
     let Some(Question { info, comps, comps_error }) = question(file.bytes()) else { return false };
     let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
@@ -158,7 +170,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Op
         place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "layerComp", "importSlices"])),
         name: name.to_string(),
         path,
-        file: DialogFile::new(file.to_shared()),
+        file: DialogFile::new(file.to_shared(), origin),
         has_slices,
     };
     let token = source.file.token;
@@ -178,8 +190,10 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if !embedded || p.get("layers").is_some() {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, .. }) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else { return false };
-    offer(app, &name, (&bytes).into(), path, Some(p))
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else {
+        return false;
+    };
+    offer_read(app, &name, (&bytes).into(), (path, origin), Some(p))
 }
 
 /// The PSD Import Options chosen last (layers, hidden layers, slices), at first Convert Layers to

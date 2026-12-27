@@ -13,6 +13,7 @@
 //! ([`available`]).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -25,7 +26,7 @@ use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWor
 use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
-use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
@@ -269,12 +270,22 @@ impl Pending {
     }
 }
 
+/// What a file was when the bytes kept from it were read ([`read_to_ask`]). The default knows nothing
+/// of the file.
+#[derive(Clone, Debug, Default)]
+pub struct ReadOrigin {
+    /// The file's stamp from just before the read; `None` when it isn't known.
+    pub(crate) stamp: Option<SourceStamp>,
+    /// The real path of the open file the bytes were read from ([`crate::OpenedFile::real`]); `None` when it
+    /// isn't known.
+    real: Option<PathBuf>,
+}
+
 /// A file read before it is placed ([`Placing::bytes_next`]).
 pub(crate) struct GivenFile {
     pub(crate) path: String,
     pub(crate) bytes: Arc<Vec<u8>>,
-    /// Its stamp from just before the bytes were read; `None` when it isn't known.
-    pub(crate) stamp: Option<SourceStamp>,
+    pub(crate) origin: ReadOrigin,
 }
 
 /// The files being read for Place, in the order they were started.
@@ -416,7 +427,7 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
     let given = given_file(app, p);
     let mut job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
     if let Some(file) = given {
-        job = job.with_bytes(file.bytes).read_when(file.stamp);
+        job = job.with_bytes(file.bytes).read_when(file.origin.stamp);
     }
     let name = job.name();
     let insertion = Insertion::of(app).ok_or("no document")?;
@@ -430,16 +441,30 @@ pub(crate) fn given_file(app: &mut VectorcraftApp, p: &Value) -> Option<GivenFil
     app.placing.bytes_next.take().filter(|file| path == Some(file.path.as_str()))
 }
 
-/// The bytes of the file at `path` that a place asks about before it starts, and the file's stamp from
-/// just before they were read: those of [`Placing::bytes_next`] when it holds that file, else read
-/// through the app's services.
-pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u8>>, Option<SourceStamp>), String> {
+/// Whether the caller may read the file whose bytes [`Placing::bytes_next`] holds, where it was when
+/// they were read: its path may lead to another file by now. Passes when no bytes are held.
+pub(crate) fn check_given(app: &VectorcraftApp) -> Result<(), String> {
+    app.placing.bytes_next.as_ref().map_or(Ok(()), |file| check_read_opened(file.origin.real.as_deref()))
+}
+
+/// The bytes of the file at `path` that a place asks about before it starts, and what the file was when
+/// they were read: those of [`Placing::bytes_next`] when it holds that file, else read through the
+/// app's services. A file read by its path alone, not through `open_reader`, has no known real path.
+pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u8>>, ReadOrigin), String> {
     if let Some(file) = app.placing.bytes_next.as_ref().filter(|file| file.path == path) {
-        return Ok((Arc::clone(&file.bytes), file.stamp));
+        return Ok((Arc::clone(&file.bytes), file.origin.clone()));
     }
-    let read = app.services.read.as_ref().ok_or("no file reader")?;
     let stamp = SourceFile::stamp_of(path);
-    Ok((fileio::share_file(read(path)?), stamp))
+    let (bytes, real) = if let Some(open) = &app.services.open_reader {
+        let mut file = open(path)?;
+        let mut bytes = vec![];
+        file.reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        (bytes, file.real)
+    } else {
+        let read = app.services.read.as_ref().ok_or("no file reader")?;
+        (read(path)?, None)
+    };
+    Ok((fileio::share_file(bytes), ReadOrigin { stamp, real }))
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off

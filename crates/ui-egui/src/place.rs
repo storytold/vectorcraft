@@ -205,9 +205,11 @@ pub fn run_for_user(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String
 
 /// [`run_for_user`] for the OK of import options that showed `file`, read from `path`: the bytes the
 /// dialog holds are placed, not the file as it is on disk now. The link and the journal keep the path.
+/// An error when the caller may not read the file the bytes came from ([`crate::placing::check_given`]),
+/// or the file `path` leads to now.
 /// Without `path`, `p` alone names the file: by its bytes, or by the path the dialog's was changed to.
 pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: &DialogFile) -> Result<(), String> {
-    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), bytes: Arc::clone(&file.bytes), stamp: file.stamp });
+    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), bytes: Arc::clone(&file.bytes), origin: file.origin.clone() });
     let r = run_for_user(app, p).map(|_| ());
     app.placing.bytes_next = None;
     r
@@ -271,6 +273,7 @@ pub(crate) fn within_asked_roots<T>(
 }
 
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
+    crate::placing::check_given(app)?;
     let show = match p.get("showImportOptions") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -367,7 +370,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 if let Some(e) = failed {
                     return Err(e);
                 }
-                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(file.bytes).read_when(file.stamp).read());
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(file.bytes).read_when(file.origin.stamp).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
                 match &r {
