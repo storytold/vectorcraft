@@ -22189,7 +22189,9 @@ when the file contains binary blocks. The file follows the DSC: `%%Pages` is the
 each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
 (`frequency`, `angle`, a round dot), In-RIP Separations ask the output device for theirs, a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
-is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning. An image
+is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning when
+art on the printed pages is flattened (art at 0% opacity over bare paper, opaque parts that stay paths and gaps in
+the art give none, nor does art that clip groups and clipping layers without effects hide there). An image
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
 

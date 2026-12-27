@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
@@ -29,6 +30,7 @@ use super::compose::{
 };
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
+use super::replaced::{FlattenedArt, ReplacedArt};
 use super::report::{LayerGroup, flattenable};
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
 use super::{
@@ -157,6 +159,10 @@ pub struct Flat {
     /// Where its image goes, and the image (once rendered).
     pub(super) area: Option<Area>,
     raster: Option<Raster>,
+    /// The parts of its art that change: regions where transparency or blending shows, those that lose
+    /// a spot ink, those that a knockout erases and what the image takes in. Left empty by a plan that
+    /// renders nothing.
+    replaced: Vec<ReplacedArt>,
     /// When the group is one block of type over several lines: its lines, to group the regions by.
     lines: Option<Lines>,
     /// The open paths in it that Document Setup › Don't Fill Open Paths leaves unpainted: they stay
@@ -279,6 +285,8 @@ pub struct Area {
     undecoded: Vec<PathData>,
     /// Rendering the raster counted an image decode failure.
     undecoded_anywhere: bool,
+    /// Where the art that the image takes in paints.
+    replaced: Vec<ReplacedArt>,
     /// Whether it takes in part of a wrap object whose text wrap options the result keeps
     /// ([`Flat::wrap`]).
     wraps: bool,
@@ -303,6 +311,9 @@ pub struct RegionFill {
     pub(super) line: usize,
     /// Whether it is part of a wrap object whose text wrap options the result keeps ([`Flat::wrap`]).
     pub(super) wraps: bool,
+    /// Whether the art of the region shows transparency or blending, or loses a spot ink. The region
+    /// of opaque art that keeps its look does not.
+    pub(super) changes: bool,
 }
 
 /// A rendered image of complex regions, clipped to them or not.
@@ -641,6 +652,7 @@ fn plan_keeping(
         let between = |t: usize| g.first().is_some_and(|&first| first < t) && g.last().is_some_and(|&top| t < top);
         tops.iter().filter(|h| h.last().is_some_and(|&t| between(t))).flatten().any(|&k| g.iter().any(|&i| touch(i, k)))
     };
+    let spot_swatches = spot_names(src, &sc.placed_swatches, &o.converted_spots);
     let mut backdrops = vec![];
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
@@ -774,10 +786,10 @@ fn plan_keeping(
                 images: cmyk && !o.process_images && (o.makes_ink_images(src) || o.clips_opaque_images()),
                 names: vec![],
             });
-            flatten_group(&plain.iter().collect::<Vec<_>>(), wraps_from, spots, o, cmyk, grid, clip_art)
+            flatten_group(&plain.iter().collect::<Vec<_>>(), wraps_from, spots, o, cmyk, grid, (clip_art, &spot_swatches))
         });
         vectorcraft_doc::cancel::check()?;
-        let Some((flat_regions, mut area, under_opaque, mixed_spots)) = group.flatten() else {
+        let Some((flat_regions, mut area, under_opaque, mixed_spots, erased)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
             // it is removed. A symbol instance left as it is has no bounds of its own to tell that by.
             let hides = |i: usize| see_through[i] && !symbols_refused[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
@@ -793,6 +805,7 @@ fn plan_keeping(
                     regions: vec![],
                     area: None,
                     raster: None,
+                    replaced: vec![],
                     lines: None,
                     outlines,
                     covered: vec![],
@@ -846,7 +859,7 @@ fn plan_keeping(
                             let op = po::BoolOp::Intersect;
                             let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION)
                                 .unwrap_or(part_outline);
-                            if po::area(&hit, FillRule::NonZero) > 1e-6 {
+                            if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
                                 a.undecoded.push(hit);
                                 break;
                             }
@@ -871,6 +884,8 @@ fn plan_keeping(
             None => None,
         };
         flat_regions.extend(beside);
+        // Measured before the regions reach under each other.
+        let replaced = if render { changed_parts(erased, &flat_regions, area.as_mut().zip(raster.as_ref())) } else { vec![] };
         let lines = match g.as_slice() {
             [i] => Lines::of(&art[*i]),
             _ => None,
@@ -888,12 +903,39 @@ fn plan_keeping(
         // Text wrap is for the document, not for a file made from it.
         let covered = if o.in_layers { under_opaque } else { vec![] };
         let outlines = outlines(&g);
-        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines, covered, wrap, mixed_spots, shows_art_under });
+        let regions = flat_regions;
+        out.flat.push(Flat { roots: ids, regions, area, raster, replaced, lines, outlines, covered, wrap, mixed_spots, shows_art_under });
     }
     out.link_placed_swatches(src, &sc.placed_swatches, o)?;
     let mut files = Files::new();
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, &mut files)).collect();
     Ok((out, backdrops))
+}
+
+/// The names of the swatches of `src` and of the files `placed` in it that print a spot ink. Those in
+/// `converted` print as process colors.
+fn spot_names(src: &Document, placed: &std::collections::BTreeMap<String, Swatch>, converted: &BTreeSet<String>) -> HashSet<String> {
+    let prints_ink = |w: &Swatch| w.spot && !converted.contains(&w.name);
+    let own = src.swatches_iter().filter(|w| prints_ink(w)).map(|w| w.name.clone());
+    let files = placed.iter().filter(|(_, w)| prints_ink(w)).map(|(key, _)| key.clone());
+    own.chain(files).chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]).collect()
+}
+
+/// The `erased` parts of a group's art, and those that its `regions` and its `image` change
+/// ([`Flat::replaced`]).
+fn changed_parts(erased: Vec<ReplacedArt>, regions: &Regions, image: Option<(&mut Area, &Raster)>) -> Vec<ReplacedArt> {
+    let mut parts = erased;
+    let changed = regions.iter().filter(|(_, fill)| fill.changes);
+    parts.extend(changed.filter_map(|(path, _)| ReplacedArt::filling(path.clone(), FillRule::NonZero)));
+    if let Some((area, raster)) = image {
+        let painted = raster.painted.clone().map(Arc::new);
+        let art = std::mem::take(&mut area.replaced).into_iter();
+        parts.extend(art.filter_map(|art| match &painted {
+            Some(painted) => art.inside(painted, FillRule::NonZero),
+            None => Some(art),
+        }));
+    }
+    parts
 }
 
 struct LayerBounds {
@@ -1962,17 +2004,18 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
     Some((inside.to_vec(), under.to_vec()))
 }
 
-/// What [`flatten_group`] returns: the regions, the image area, the outlines of covered wrap objects
-/// and the regions with a spot ink in process inks.
-type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>);
+/// What [`flatten_group`] returns: the regions, the image area, the outlines of covered wrap objects,
+/// the regions with a spot ink in process inks and the areas where a knockout erases art.
+type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>, Vec<ReplacedArt>);
 
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
 /// composited; `cmyk`: in a CMYK document; `grid`: the pixels it is drawn in; `clip_art`: the image
-/// is clipped to the art with Clip Complex Regions off too); `None` when it paints nothing. What
-/// the wrap objects among `plain[wraps_from..]` become is marked as theirs, nothing with `None`. With
-/// `spots`, its spot inks composite on plates of their own. Third come the outlines of the parts of
-/// the wrap objects that opaque art covers ([`Builder::leave_out_hidden`]), and last the regions where
-/// art in a spot ink is in process inks all the same.
+/// is clipped to the art with Clip Complex Regions off too; `spot_swatches`: the names of the swatches
+/// that print a spot ink); `None` when it paints nothing. What the wrap objects among
+/// `plain[wraps_from..]` become is marked as theirs, nothing with `None`. With `spots`, its spot inks
+/// composite on plates of their own. Third come the outlines of the parts of the wrap objects that
+/// opaque art covers ([`Builder::leave_out_hidden`]), then the regions where art in a spot ink is in
+/// process inks all the same, and last the areas where a knockout erases art.
 fn flatten_group(
     plain: &[&Node],
     wraps_from: Option<usize>,
@@ -1980,9 +2023,10 @@ fn flatten_group(
     o: &FlattenOptions,
     cmyk: bool,
     grid: effects::PixelGrid,
-    clip_art: bool,
+    (clip_art, spot_swatches): (bool, &HashSet<String>),
 ) -> Option<FlatGroup> {
-    let mut b = Builder { cmyk, grid, see_through_images: o.no_transparency.as_ref(), spots, ..Default::default() };
+    let see_through_images = o.no_transparency.as_ref();
+    let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), ..Default::default() };
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
         b.counts_wraps = wraps_from.is_some_and(|first| k >= first);
         b.elem(n)
@@ -1993,6 +2037,13 @@ fn flatten_group(
     }
     // Art that opaque art covers shows nowhere: its outline would only cut what covers it.
     let covered = b.leave_out_hidden(&elems);
+    // Art without opacity paints nothing, but knocks out art that does where the two overlap. In the
+    // document type still runs around its image.
+    let paints = b.painting(&elems);
+    let leaves: Vec<bool> = paints.iter().zip(&b.wraps).map(|(paints, wraps)| *paints || (o.in_layers && *wraps)).collect();
+    if !leaves.contains(&true) {
+        return Some((vec![], None, covered, vec![], vec![]));
+    }
     // An unclipped full raster needs no regions.
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
@@ -2007,36 +2058,37 @@ fn flatten_group(
     // an area paints nothing.
     let (silhouette, loose) = (regions.is_empty() && (clip_art || o.clips_opaque_images())).then(|| b.silhouette(&elems)).unzip();
     if silhouette.as_ref().is_some_and(PathData::is_empty) {
-        return Some((vec![], None, covered, vec![]));
+        return Some((vec![], None, covered, vec![], vec![]));
     }
     let all = over || regions.is_empty() || o.rasterize_all(regions.len());
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
     let mut mixed: Vec<usize> = vec![];
-    let spots = b.spots.as_ref();
+    // An image has no pixels where a knockout erases its art, so these areas count apart from it.
+    let erasing = b.erasing(&elems);
+    let mut erased = if regions.is_empty() { b.erased_areas(&elems, &erasing, silhouette.as_ref()) } else { vec![] };
     let mut gradients_only = !all;
     for (k, r) in regions.iter().enumerate() {
-        // Art outside the clipping path of its clip group draws nothing there.
-        let shown = |i: &&usize| b.kinds[**i] == Kind::Vector || !(clips_count() && b.hidden(**i, &r.sources));
-        let unflat: Vec<usize> = r.sources.iter().filter(shown).copied().filter(|&i| b.kinds[i] != Kind::Vector).collect();
-        let fill = match unflat.as_slice() {
-            _ if all => Filled::Complex,
-            [] => region_fill(&elems, &r.sources, spots, o, cmyk),
-            // The one gradient there composites with constant art: its colors make a gradient.
-            [i] if smooth_region(&elems, &r.sources) => {
-                b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, &r.path, g, spots, o, cmyk))
-            }
-            _ => Filled::Complex,
+        let fill = if !r.sources.iter().any(|&i| leaves[i]) {
+            Filled::Nothing
+        } else if all {
+            Filled::Complex
+        } else {
+            region_filled(&b, &elems, &leaves, &r.sources, &r.path, o)
         };
         match fill {
-            Filled::Paint(f) => vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), ..f })),
+            Filled::Paint(f) => {
+                let changes = changes_look(&b, &elems, &r.sources, &f.paint);
+                vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), changes, ..f }));
+            }
             Filled::Mixed(f) => {
                 mixed.push(k);
-                vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), ..f }));
+                vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), changes: true, ..f }));
             }
-            Filled::Nothing => {}
+            Filled::Nothing => erased.extend(b.erased_region(&erasing, &paints, &r.sources, &r.path)),
             Filled::Complex => {
-                gradients_only &= r.sources.iter().filter(shown).all(|&i| b.kinds[i].is_gradient());
+                erased.extend(b.erased_region(&erasing, &paints, &r.sources, &r.path));
+                gradients_only &= r.sources.iter().filter(|&&i| shown_in(&b, i, &r.sources)).all(|&i| b.kinds[i].is_gradient());
                 complex.push(k);
             }
         }
@@ -2060,7 +2112,9 @@ fn flatten_group(
             gradients_only = false;
         }
     }
-    let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
+    // Without an arrangement, or with regions to rasterize, a full raster takes in all of the art.
+    let full = all && (regions.is_empty() || !complex.is_empty());
+    let raster_rect = if full { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
     let paths: Vec<Vec<PathData>> = if silhouette.is_some() { vec![] } else { (0..b.shapes.len()).map(|i| b.gradients(i)).collect() };
     let gradients = if silhouette.is_some() {
         b.gradient_extents()
@@ -2081,7 +2135,6 @@ fn flatten_group(
     } else if silhouette.is_some() {
         b.gapped_bounds(&elems)
     } else {
-        let paints = b.painting(&elems);
         let leaves_open = b.leaves_open(&elems);
         let covers = |i: usize, sources: &[usize]| paints[i] && !leaves_open[i] && !(clips_count() && b.hidden(i, sources));
         let open = complex.iter().map(|&k| &regions[k]).filter(|r| !r.sources.iter().any(|&i| covers(i, &r.sources)));
@@ -2090,6 +2143,14 @@ fn flatten_group(
     // Type runs around an image that part of a wrap object lies in, as it does around such a region.
     let wraps = complex.iter().any(|&k| b.region_wraps(&regions[k].sources)) || (regions.is_empty() && b.wraps.contains(&true));
     let area = raster_rect.map(|rect| {
+        let filling = |path: &PathData| ReplacedArt::filling(path.clone(), FillRule::NonZero);
+        let replaced = if let Some(outline) = &silhouette {
+            filling(outline).into_iter().collect()
+        } else if regions.is_empty() {
+            b.replaced(&leaves)
+        } else {
+            complex.iter().filter_map(|&k| filling(&regions[k].path)).collect()
+        };
         let of_regions = || PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect());
         let clip = silhouette.or_else(|| (clip_art || o.clip_complex_regions).then(of_regions));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
@@ -2103,6 +2164,7 @@ fn flatten_group(
             loose: loose.unwrap_or_default(),
             undecoded: vec![],
             undecoded_anywhere: false,
+            replaced,
             wraps,
         }
     });
@@ -2110,7 +2172,7 @@ fn flatten_group(
     let in_image: HashSet<usize> = complex.iter().copied().collect();
     let mixed = mixed.into_iter().filter(|k| !in_image.contains(k)).map(|k| regions[k].path.clone()).collect();
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
-    Some((vector, area, covered, mixed))
+    Some((vector, area, covered, mixed, erased))
 }
 
 /// Whether `path` covers an area. A path too complex to resolve counts as covering one.
@@ -2182,6 +2244,13 @@ pub fn with_clips_ignored<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Whether painting the region that `sources` cover with `paint` changes more than its objects: its
+/// art shows transparency or blending, a knockout erases some of it, or `paint` loses a spot ink of the
+/// fills that show.
+fn changes_look(b: &Builder<'_>, elems: &[Elem], sources: &[usize], paint: &Paint) -> bool {
+    b.shown_fills(elems, sources).is_none_or(|fills| fills.blended || fills.erased || fills.spots > usize::from(b.is_spot(paint)))
+}
+
 /// What a region becomes.
 enum Filled {
     /// A region of this paint.
@@ -2192,6 +2261,28 @@ enum Filled {
     Nothing,
     /// It is rasterized.
     Complex,
+}
+
+/// Whether shape `i` of `b` counts in the region covered by `sources`: art outside the clipping path
+/// of its clip group draws nothing there. The compositor leaves out clipped solid fills itself.
+fn shown_in(b: &Builder<'_>, i: usize, sources: &[usize]) -> bool {
+    b.kinds[i] == Kind::Vector || !(clips_count() && b.hidden(i, sources))
+}
+
+/// What the region `path` of the art `elems` of `b`, covered by `sources`, becomes. `leaves`: per
+/// shape, whether its art leaves something in the output.
+fn region_filled(b: &Builder<'_>, elems: &[Elem], leaves: &[bool], sources: &[usize], path: &PathData, o: &FlattenOptions) -> Filled {
+    let unflat: Vec<usize> = sources.iter().copied().filter(|&i| b.kinds[i] != Kind::Vector && shown_in(b, i, sources)).collect();
+    match unflat.as_slice() {
+        [] => region_fill(elems, sources, b.spots.as_ref(), o, b.cmyk),
+        // Only art without opacity is there, beside art that its clip group hides.
+        _ if !sources.iter().any(|&i| leaves[i] && !(clips_count() && b.hidden(i, sources))) => Filled::Nothing,
+        // The one gradient there composites with constant art: its colors make a gradient.
+        [i] if smooth_region(elems, sources) => {
+            b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(elems, sources, path, g, b.spots.as_ref(), o, b.cmyk))
+        }
+        _ => Filled::Complex,
+    }
 }
 
 /// What the region `c` composites.
@@ -2291,7 +2382,7 @@ fn region_fill(elems: &[Elem], sources: &[usize], spots: Option<&SpotInks>, o: &
 fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spots: Option<&SpotInks>, o: &FlattenOptions, cmyk: bool) -> Filled {
     let px = got.px;
     let rgb = [px[0], px[1], px[2]];
-    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false };
+    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false, changes: false };
     let used = spots.and_then(|spots| Some((spots, RegionSpots::of(elems, c.sources)?)));
     let printed = used.as_ref().filter(|(_, used)| used.by_plate).map(|(_, used)| Printed::of(c, elems, used, o, cmyk));
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
@@ -2476,7 +2567,7 @@ fn ramp_fill(
     if paint.gradient.is_spread() && !path.bounds().is_some_and(|b| spread_fits(&paint, b)) {
         return Filled::Complex;
     }
-    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false };
+    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false, changes: false };
     if mixed { Filled::Mixed(fill) } else { Filled::Paint(fill) }
 }
 
@@ -3349,8 +3440,20 @@ pub fn has_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> bool {
     !doc.patterns.is_empty() && crate::expand::has_transparent_image_patterns(doc, keys, &colorize)
 }
 
+/// A document whose pattern fills with image tiles that need transparency flattening are expanded.
+pub struct ExpandedTiles {
+    pub doc: Document,
+    /// The groups that hold the tiles, each in the place of a filled shape.
+    tiles: HashSet<NodeId>,
+}
+
 /// Expand pattern fills whose image tiles need transparency flattening.
-pub fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
+pub(super) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
+    Ok(expand_tiles_noting(doc, o)?.map(|expanded| expanded.doc))
+}
+
+/// [`expand_transparent_tile_images`], with the groups that hold the tiles.
+pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<ExpandedTiles>> {
     if !has_transparent_tile_images(doc, o) {
         return Ok(None);
     }
@@ -3358,13 +3461,17 @@ pub fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Res
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = doc.clone();
-    let layers: Vec<NodeId> =
-        d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })).map(|l| l.id).collect();
-    let mut changed = 0;
+    // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency changes
+    // it (`normalize_layer_transparency`).
+    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || o.no_transparency.is_some());
+    let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
+    let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
+    let (mut changed, mut tiles) = (0, HashSet::new());
+    let budget = vectorcraft_doc::live::MAX_GENERATED;
     for id in layers {
-        changed += on_copy(|| crate::expand::expand_transparent_image_patterns(&mut d, id, keys, &colorize))?;
+        changed += on_copy(|| crate::expand::expand_transparent_image_patterns_noting(&mut d, id, keys, &colorize, budget, &mut tiles))?;
     }
-    Ok((changed > 0).then_some(d))
+    Ok((changed > 0).then_some(ExpandedTiles { doc: d, tiles }))
 }
 
 /// `doc` with everything it draws flattened with `o`, as formats without transparency (EPS)
@@ -3373,12 +3480,20 @@ pub fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Res
 /// `o` counts ([`FlattenOptions::counts_colorize`]) are expanded; see-through tile pixels are
 /// expanded when `o.no_transparency` or `o.over_white` counts them. `None` when nothing changes.
 /// Also returns notes on rasterized gradients and decode failures across the whole document, and
-/// decode failures and art left live on `pages` (anywhere when `pages` is `None`).
-pub fn flatten_document_noting_undecoded(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>) -> Result<(Option<Document>, OutputNotes)> {
-    let expanded = expand_transparent_tile_images(doc, o)?;
-    let mut notes = OutputNotes { expanded: expanded.is_some(), ..OutputNotes::default() };
-    let flat = flatten_expanded_with(expanded.as_ref().unwrap_or(doc), o, &mut notes, None, pages)?;
-    Ok((flat.or(expanded), notes))
+/// decode failures, flattened art and art left live on `pages` (anywhere when `pages` is `None`).
+/// When supplied, `art` records the geometry behind the flattening note for later sheet layouts.
+pub fn flatten_document_noting_undecoded(
+    doc: &Document,
+    o: &FlattenOptions,
+    pages: Option<&[Rect]>,
+    art: Option<&mut FlattenedArt>,
+) -> Result<(Option<Document>, OutputNotes)> {
+    let expanded = expand_tiles_noting(doc, o)?;
+    let mut notes = OutputNotes::default();
+    let none = HashSet::new();
+    let (source, tiles) = expanded.as_ref().map_or((doc, &none), |e| (&e.doc, &e.tiles));
+    let flat = flatten_expanded_with(source, tiles, o, &mut notes, None, pages, art)?;
+    Ok((flat.or(expanded.map(|e| e.doc)), notes))
 }
 
 /// The document of [`flatten_document_noting_undecoded`].
@@ -3399,11 +3514,13 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 /// on the art the outline options leave as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutputNotes {
-    /// Transparent art was flattened, not only type, strokes or overprints changed.
+    /// Art that shows transparency was flattened, on the output pages or off them. Type, strokes and
+    /// overprints that changed do not count, and neither do opaque parts of the art that keep their
+    /// look and art that draws nothing. A pattern fill that is expanded for the images in its tile
+    /// counts.
     pub flattened: bool,
-    /// Pattern fills were expanded for the images in their tiles, which
-    /// [`flatten_document_noting_undecoded`] does.
-    pub expanded: bool,
+    /// Some of the art that [`Self::flattened`] counts is on the output pages.
+    pub flattened_on_pages: bool,
     /// A gradient or mesh went into an image.
     pub gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.
@@ -3465,7 +3582,7 @@ fn live_art_shows(d: &Document, id: NodeId, regions: Option<&[Rect]>) -> bool {
 
 /// The part of a page that the clipping around an object leaves visible.
 #[derive(Clone)]
-struct ClippedPage {
+pub(super) struct ClippedPage {
     bounds: Rect,
     /// The outline of that part within `bounds`; `None` when it fills them.
     outline: Option<Arc<PathData>>,
@@ -3474,11 +3591,11 @@ struct ClippedPage {
 }
 
 impl ClippedPage {
-    fn new(bounds: Rect) -> Self {
+    pub(super) fn new(bounds: Rect) -> Self {
         Self { bounds, outline: None, effects: false }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.bounds.area() <= 0.0
     }
 
@@ -3494,8 +3611,8 @@ impl ClippedPage {
     }
 
     /// Clipped by `path`: by its bounding box when effects can paint outside it, or when the
-    /// outlines can't be intersected.
-    fn clipped_by(&self, path: &PathData, rule: FillRule) -> Self {
+    /// outlines can't be intersected and `path` can cover part of what is visible.
+    pub(super) fn clipped_by(&self, path: &PathData, rule: FillRule) -> Self {
         let mut clip = self.within(path.bounds().unwrap_or(Rect::ZERO));
         if self.effects || clip.is_empty() {
             return clip;
@@ -3503,9 +3620,13 @@ impl ClippedPage {
         let whole = shapes::rectangle(clip.bounds);
         let visible = clip.outline.as_deref().unwrap_or(&whole);
         let Ok(hit) = po::try_boolean(visible, FillRule::NonZero, path, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+            if !complex_covers_part_of(path, rule, clip.bounds) {
+                clip.bounds = Rect::ZERO;
+            }
             return clip;
         };
-        let area = po::area(&hit, FillRule::NonZero);
+        // A part whose area cannot be told counts as visible.
+        let area = po::try_area(&hit, FillRule::NonZero).unwrap_or(f64::INFINITY);
         if area <= 1e-6 {
             clip.bounds = Rect::ZERO;
         } else if clip.outline.is_some() || area < clip.bounds.area() - 1e-6 {
@@ -3517,12 +3638,7 @@ impl ClippedPage {
     /// Whether part of `bounds` is visible.
     fn shows(&self, bounds: Rect) -> bool {
         let part = self.bounds.intersect(bounds);
-        part.area() > 0.0
-            && self.outline.as_deref().is_none_or(|outline| {
-                let part = shapes::rectangle(part);
-                po::try_boolean(outline, FillRule::NonZero, &part, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-                    .map_or(true, |hit| po::area(&hit, FillRule::NonZero) > 1e-6)
-            })
+        part.area() > 0.0 && self.outline.as_deref().is_none_or(|outline| covers_part_of(outline, FillRule::NonZero, part))
     }
 }
 
@@ -3983,9 +4099,9 @@ pub fn mask_drops_on<'a>(
 /// Whole-document flattening with outline failures and the gradient and page-specific undecoded-image notes
 /// restricted to output pages.
 pub fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
-    let expanded = expand_transparent_tile_images(doc, o)?;
-    let (flat, notes) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
-    Ok((flat.or(expanded), notes))
+    let expanded = expand_tiles_noting(doc, o)?;
+    let (flat, notes) = flatten_source_noting_in(doc, expanded.as_ref(), o, regions)?;
+    Ok((flat.or(expanded.map(|e| e.doc)), notes))
 }
 
 fn has_layer_container_transparency(n: &Node) -> bool {
@@ -4434,69 +4550,151 @@ pub fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Option<Doc
 #[cfg(any(test, feature = "test-access"))]
 pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
     let mut notes = OutputNotes::default();
-    let flat = flatten_expanded_with(doc, o, &mut notes, None, None)?;
+    let flat = flatten_expanded_with(doc, &HashSet::new(), o, &mut notes, None, None, None)?;
     Ok((flat, notes.gradients))
 }
 
-/// Whole-document flattening with outline failures and the gradient, live-art and page-specific
-/// undecoded-image notes limited to output pages.
+/// Whole-document flattening with outline failures and the flattened-art, gradient, live-art and
+/// page-specific undecoded-image notes limited to output pages.
 pub fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
+    flatten_source_noting_in(doc, None, o, regions)
+}
+
+/// [`flatten_expanded_noting_in`] of `doc`, or of the document its pattern tiles were `expanded`
+/// into.
+pub fn flatten_source_noting_in(
+    doc: &Document,
+    expanded: Option<&ExpandedTiles>,
+    o: &FlattenOptions,
+    regions: &[Rect],
+) -> Result<(Option<Document>, OutputNotes)> {
     let mut notes = OutputNotes::default();
-    let flat = flatten_expanded_with(doc, o, &mut notes, Some(regions), Some(regions))?;
+    let none = HashSet::new();
+    let (doc, tiles) = expanded.map_or((doc, &none), |e| (&e.doc, &e.tiles));
+    let flat = flatten_expanded_with(doc, tiles, o, &mut notes, Some(regions), Some(regions), None)?;
     Ok((flat, notes))
 }
 
 /// Whether `path` covers part of one of `regions` (`None`: anywhere).
 fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
-    let shows = |r: &Rect| path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0) && covers_part_of(path, FillRule::NonZero, *r);
-    regions.is_none_or(|rs| rs.iter().any(shows))
+    let meets = |r: &Rect| path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0);
+    regions.is_none_or(|rs| rs.iter().any(|r| meets(r) && covers_part_of(path, FillRule::NonZero, *r)))
 }
 
 /// Whether `path` covers part of `rect`, which its bounds meet. An outline whose contours there are
-/// too complex to intersect counts as covering it.
+/// too complex to intersect counts as covering it when one of its edges enters the rectangle.
 fn covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
     let region = shapes::rectangle(rect);
-    let intersect = |path: &PathData| po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION);
-    let hit = match intersect(path) {
-        Ok(hit) => hit,
-        Err(_) => {
-            // Contours outside the rectangle do not affect winding inside it.
-            let subpaths: Vec<_> = path
-                .subpaths
-                .iter()
-                .cloned()
-                .filter_map(|subpath| {
-                    let mut contour = PathData::single(subpath);
-                    contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
-                    contour.subpaths.pop()
-                })
-                .collect();
-            if subpaths.is_empty() {
-                return false;
-            }
-            if subpaths.len() == path.subpaths.len() {
-                return true;
-            }
-            let Ok(hit) = intersect(&PathData::new(subpaths)) else { return true };
-            hit
-        }
+    let Ok(hit) = po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+        return complex_covers_part_of(path, rule, rect);
     };
     po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6)
 }
 
+/// [`covers_part_of`] for a path that is too complex to intersect with `rect`.
+fn complex_covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
+    if let Some(covers) = fills_evenly(path, rule, rect) {
+        return covers;
+    }
+    // Contours outside the rectangle do not affect winding inside it.
+    let subpaths: Vec<_> = path
+        .subpaths
+        .iter()
+        .cloned()
+        .filter_map(|subpath| {
+            let mut contour = PathData::single(subpath);
+            contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
+            contour.subpaths.pop()
+        })
+        .collect();
+    if subpaths.is_empty() {
+        return false;
+    }
+    if subpaths.len() == path.subpaths.len() {
+        return true;
+    }
+    let region = shapes::rectangle(rect);
+    po::try_boolean(&PathData::new(subpaths), rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
+        .and_then(|hit| po::try_area(&hit, FillRule::NonZero))
+        .map_or(true, |area| area > 1e-6)
+}
+
+/// How many times a curve is halved to tell whether it enters a rectangle.
+const ENTRY_HALVINGS: u32 = 8;
+
+/// Whether `path` fills all of `rect` (true) or none of it (false), as it does when no edge of it
+/// enters the rectangle. `None` when an edge does, or runs too close to one side to tell.
+fn fills_evenly(path: &PathData, rule: FillRule, rect: Rect) -> Option<bool> {
+    let inner = rect.inflate(-1e-6, -1e-6);
+    if inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return None;
+    }
+    for subpath in &path.subpaths {
+        let edges = (0..subpath.segment_count()).map(|i| subpath.segment(i));
+        // A fill closes an open contour with a straight line.
+        let ends = subpath.anchors.last().zip(subpath.anchors.first()).filter(|_| !subpath.closed);
+        let closing = ends.map(|(last, first)| CubicBez::new(last.p, last.p, first.p, first.p));
+        if edges.chain(closing).any(|edge| enters(edge, inner, ENTRY_HALVINGS)) {
+            return None;
+        }
+    }
+    Some(craft_geom::hit::fill_contains(&path.to_bezpath(), rule, inner.center()))
+}
+
+/// Whether `curve` can enter `rect`, halving it up to `halvings` times to tell. A curve with a
+/// coordinate that isn't finite counts.
+fn enters(curve: CubicBez, rect: Rect, halvings: u32) -> bool {
+    let points = [curve.p0, curve.p1, curve.p2, curve.p3];
+    if points.iter().any(|p| !p.is_finite()) || rect.contains(curve.p0) || rect.contains(curve.p3) {
+        return true;
+    }
+    let corners = [(rect.x0, rect.y0), (rect.x1, rect.y0), (rect.x1, rect.y1), (rect.x0, rect.y1)].map(Point::from);
+    // The curve stays inside the hull of its points: a direction in which the hull and the rectangle
+    // do not overlap keeps the two apart.
+    let apart = |normal: Vec2| {
+        let span = |points: [Point; 4]| {
+            let at = points.map(|p| p.to_vec2().dot(normal));
+            (at.into_iter().fold(f64::INFINITY, f64::min), at.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        };
+        let ((lo, hi), (from, to)) = (span(points), span(corners));
+        normal != Vec2::ZERO && (hi <= from || to <= lo)
+    };
+    let along = curve.p3 - curve.p0;
+    let normals = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-along.y, along.x)];
+    if normals.into_iter().any(apart) {
+        return false;
+    }
+    let Some(halvings) = halvings.checked_sub(1) else { return true };
+    let (first, second) = curve.subdivide();
+    enters(first, rect, halvings) || enters(second, rect, halvings)
+}
+
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific notes on undecoded images, on live art and on art nested too deep limited to
-/// `note_regions` (each anywhere when `None`).
+/// and the page-specific notes on flattened art, on undecoded images, on live art and on art nested too
+/// deep limited to `note_regions` (each anywhere when `None`). The groups `tiles` of `doc` hold the
+/// pattern tiles that replaced the filled shapes of the source ([`ExpandedTiles`]) and count as
+/// flattened art. `art` takes all of that art.
 fn flatten_expanded_with(
     doc: &Document,
+    tiles: &HashSet<NodeId>,
     o: &FlattenOptions,
     notes: &mut OutputNotes,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    art: Option<&mut FlattenedArt>,
 ) -> Result<Option<Document>> {
     // Template layers are not written, but regions made from one and the objects around it would be.
     // The symbol boxes that place other art stay, since the flattened document is written.
     let doc = &*doc.without_template_layers_for_output();
+    let mut changed_art = FlattenedArt::default();
+    changed_art.add_objects(doc, tiles, o);
+    let note_flattened = |notes: &mut OutputNotes, changed: FlattenedArt| {
+        notes.flattened_on_pages = changed.shows_on(note_regions);
+        notes.flattened = notes.flattened_on_pages || changed.shows_on(None);
+        if let Some(art) = art {
+            *art = changed;
+        }
+    };
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
@@ -4506,6 +4704,7 @@ fn flatten_expanded_with(
         || symbol_art_shows_transparency(doc, o)
         || brush_art_shows_transparency(doc, o);
     if !needs_flatten {
+        note_flattened(notes, changed_art);
         return Ok(None);
     }
     let mut d = doc.clone();
@@ -4523,9 +4722,12 @@ fn flatten_expanded_with(
     if !covered.is_empty() {
         (roots, _) = group_clip_layers(&mut d, roots, &covered);
     }
-    let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
+    let mut plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
+    changed_art.extend(plan.flat.iter_mut().flat_map(|f| std::mem::take(&mut f.replaced)));
+    let recolored = plan.work.iter().flat_map(|k| &k.opaque).copied().collect();
+    changed_art.add_objects(&d, &recolored, o);
+    note_flattened(notes, changed_art);
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
-    notes.flattened = !plan.flat.is_empty();
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.spots = plan.mixes_spots(regions);
@@ -8971,7 +9173,7 @@ mod tests {
                     n
                 })
                 .collect();
-            let fill = RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false };
+            let fill = RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false };
             let regions = vec![(right.clone(), fill)];
             // The pixels from x 48 to 51 in the middle row: the image reaches a pixel past its area.
             let row = |edges: Option<SharedEdges>| -> Vec<[u8; 4]> {

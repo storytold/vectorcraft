@@ -24,9 +24,7 @@ use vectorcraft_text::FontDb;
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{
-    FlattenOptions, brush_art_shows_transparency, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
-};
+use super::flatten::{FlattenOptions, live_instance_warning};
 use super::fonts::PrintedImage;
 use super::printadvanced::JobFormat;
 use super::rasterfx::{LostImages, any_undecodable};
@@ -36,6 +34,8 @@ use super::{
 
 const SETUP: &str = "print.setup";
 const PPD: &str = "print.ppd";
+/// The warning of a PostScript job whose transparent art was flattened.
+const TRANSPARENCY_FLATTENED: &str = "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -1221,28 +1221,16 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     }
     let out = out.map_err(|e| bad(PRINT, e))?;
     // What the job loses, then the notes on the options: a reply lists them in that order.
-    let super::printadvanced::PreparedNotes { notes: mut setting_notes, losses: mut prepared_losses, images_flattened, live_text, live_strokes } =
+    let super::printadvanced::PreparedNotes { notes: mut setting_notes, losses: mut prepared_losses, transparency_flattened, live_text, live_strokes } =
         prepared_notes;
     prepared_losses.extend(live_instance_warning(live_text, live_strokes));
-    let transparency_warning = if !bitmap {
-        let selected = select_print_layers(doc, options.settings.print_layers);
-        let flatten = FlattenOptions::default();
-        let transparent = images_flattened
-            || selected.layers.iter().any(|l| flatten.shows_transparency(&selected, l))
-            || placed_art_shows_transparency(&selected, &flatten)
-            || symbol_art_shows_transparency(&selected, &flatten)
-            || brush_art_shows_transparency(&selected, &flatten);
-        transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
-    } else {
-        None
-    };
     let areas = sheet_areas(plan.sheets.iter());
     let omits = plate_flattener.is_some_and(|o| o.preserve_overprints);
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits, true);
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
-    warnings.extend(transparency_warning);
+    warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
