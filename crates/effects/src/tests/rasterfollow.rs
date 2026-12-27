@@ -54,15 +54,16 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
     n
 }
 
-/// Where the art draws nothing, or the fill the effects are on is at 0% opacity, a white Rasterize
-/// background still draws, and a blur does not.
+/// A white Rasterize background and an SVG flood draw on clear input. Blur and SVG Offset need
+/// painted input, including when the effect is on a fill at 0% opacity.
 #[test]
-fn raster_effects_draw_without_art_only_for_a_white_background() {
+fn raster_effects_draw_without_art_when_they_create_pixels() {
     let blur = || fx("blur.gaussian", json!({}));
     let white = || fx("rasterize", json!({"background": "white"}));
+    let flood = fx(crate::SVG_FILTER, json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
     let d = Document::new(100.0, 100.0);
     let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(&d, n, drawn, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
-    for (effect, alone) in [(blur(), false), (white(), true)] {
+    for (effect, alone) in [(blur(), false), (white(), true), (placed_filter(), false), (flood, true)] {
         let on_object = square(1, vec![effect.clone()]);
         assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
         assert_eq!(raster_effects_draw(&on_object, false), alone, "{}", effect.id);
@@ -72,6 +73,44 @@ fn raster_effects_draw_without_art_only_for_a_white_background() {
         assert_eq!(raster_effects_draw(&on_fill, false), alone, "{}", effect.id);
         on_fill.appearance.fill_mut().unwrap().opacity = 0.0;
         assert_eq!(raster_effects_draw(&on_fill, true), alone, "{}, fill at 0% opacity", effect.id);
+    }
+}
+
+/// A visible Transform effect that places an image gives the Rasterize effects on each side their
+/// own limit, on an object and on a fill at 0% opacity. A later Offset Path keeps the Rasterize
+/// effects under one limit. A white image draws only within its limit.
+#[test]
+fn raster_effects_draw_the_white_image_from_before_a_visible_transform() {
+    let d = Document::new(100.0, 100.0);
+    let clear = vec![fx("rasterize", json!({"background": "transparent"})); vectorcraft_doc::appearance::MAX_RASTERIZE];
+    let white = vec![fx("rasterize", json!({"background": "white"}))];
+    let moved = |visible| vec![Effect { visible, ..transform(json!({"moveH": 10})) }];
+    let cases = [
+        ("before a move", [white.clone(), moved(true), clear.clone()].concat(), true),
+        (
+            "before a move with Offset Path after it",
+            [white.clone(), moved(true), clear.clone(), vec![fx("path.offsetPath", json!({"offset": 5}))]].concat(),
+            false,
+        ),
+        ("before a hidden move", [white.clone(), moved(false), clear.clone()].concat(), false),
+        ("before an identity transform", [white.clone(), vec![transform(json!({}))], clear.clone()].concat(), false),
+        (
+            "before a move with Transform Objects off",
+            [white.clone(), vec![transform(json!({"objects": false, "moveH": 10}))], clear.clone()].concat(),
+            false,
+        ),
+        ("past the limit before a move", [white.clone(), clear.clone(), moved(true)].concat(), false),
+        ("past the limit after a move", [moved(true), white, clear].concat(), false),
+    ];
+    for (what, effects, draws) in cases {
+        let mut on_object = square(1, effects.clone());
+        on_object.appearance.fill_mut().unwrap().opacity = 0.0;
+        let mut on_fill = square(2, vec![]);
+        let fill = on_fill.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.effects) = (0.0, effects);
+        for (place, n) in [("object", on_object), ("fill", on_fill)] {
+            assert_eq!(raster_effects_draw(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{what}, {place}");
+        }
     }
 }
 

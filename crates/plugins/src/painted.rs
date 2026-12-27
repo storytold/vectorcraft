@@ -429,13 +429,16 @@ fn number_value(v: &Value, key: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number and a
-/// `direction` that is not a direction's name.
+/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number, and a
+/// `direction` or `corners` that is not one of its names.
 fn contour_values(contour: &Value, at: &str) -> Result<()> {
-    only_keys(contour, at, &["distance", "direction"])?;
+    only_keys(contour, at, &["distance", "direction", "corners"])?;
     number_value(contour, "distance", at)?;
     if contour.get("direction").is_some_and(|d| !matches!(d.as_str(), Some("inward" | "outward"))) {
         return Err(out_err(&format!("{at}.direction"), "`direction` must be \"inward\" or \"outward\""));
+    }
+    if contour.get("corners").is_some_and(|c| !matches!(c.as_str(), Some("round" | "sharp"))) {
+        return Err(out_err(&format!("{at}.corners"), "`corners` must be \"round\" or \"sharp\""));
     }
     Ok(())
 }
