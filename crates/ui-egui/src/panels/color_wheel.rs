@@ -76,6 +76,7 @@ use std::sync::Arc;
 // PLAN: assumed `craft-color-ui`, `craft-theme`, `craft-behavior` and `craft-keymap` are dependencies of
 // vectorcraft-ui-egui (Cargo.toml is not in this set's table); `craft_ui` does not re-export them at the base.
 use craft::behavior::ColumnWidth;
+use craft::behavior::GestureId;
 use craft::behavior::Mixed;
 use craft::behavior::Selection;
 use craft::color_ui::AreaMode;
@@ -737,6 +738,9 @@ impl Used {
 pub struct WheelUi {
     /// The HSB picked last, with its [`Owner`] and the display sRGB of the color it stored.
     hsb: Option<(Owner, [f32; 3], [f32; 3])>,
+    /// The gesture of the wheel or the box that began as the hex field's text changed the color, with the
+    /// components it sets.
+    typed_pick: Option<(GestureId, [bool; 3])>,
     /// The OKLCH the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
     oklch: Option<(Owner, [f32; 3], [f64; 3])>,
     /// The HSL the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
@@ -1710,11 +1714,10 @@ fn pointer_picks(ui: &Ui) -> bool {
     ui.input(|i| i.pointer.any_down() || i.pointer.any_released())
 }
 
-/// The widget values `v`, picked in a widget drawn with `drawn`, with each component the pick does not
-/// set taken from `now` instead: a pick read after the hex field's text sets only its own components,
-/// also to the values they were drawn with, on the color the text left.
-fn rebased(v: ModelValues, sets: Sets, drawn: [f32; 3], now: [f32; 3]) -> ModelValues {
-    let set = sets.components(&v, &values_in(v.model, drawn));
+/// The widget values `v` with each component the pick does not `set` taken from `now` instead: a pick
+/// read after the hex field's text sets only its own components, also to the values they were drawn
+/// with, on the color the text left.
+fn rebased(v: ModelValues, set: [bool; 3], now: [f32; 3]) -> ModelValues {
     let now = values_in(v.model, now);
     let mut out = v;
     for (i, set) in set.into_iter().enumerate() {
@@ -1728,7 +1731,9 @@ fn rebased(v: ModelValues, sets: Sets, drawn: [f32; 3], now: [f32; 3]) -> ModelV
 /// The HSB that a wheel pick of `picked` leaves ([`rebased`]).
 #[cfg(test)]
 pub(super) fn rebased_hsb(picked: [f32; 3], in_square: bool, drawn: [f32; 3], now: [f32; 3]) -> [f32; 3] {
-    picked_hsb(&rebased(hsb_values(picked), Sets::Wheel { in_square }, drawn, now), now)
+    let v = hsb_values(picked);
+    let set = Sets::Wheel { in_square }.components(&v, &hsb_values(drawn));
+    picked_hsb(&rebased(v, set, now), now)
 }
 
 impl Pick<'_> {
@@ -1761,13 +1766,22 @@ impl Pick<'_> {
         }
     }
 
-    /// Apply the picks a wheel, field or strip edit carries.
+    /// Apply the picks a wheel, field or strip edit carries. The gesture that began as the hex field's
+    /// text changed the color keeps the other components of the widget as it was drawn then, so it sets
+    /// only its own ones until it ends.
     fn edits(&self, app: &mut VectorcraftApp, panel: &mut WheelUi, edit: &EditResponse<ModelValues>, sets: Sets) {
+        let gesture = edit.events.iter().filter_map(|e| e.id()).last();
+        let kept = panel.typed_pick.filter(|(id, _)| gesture == Some(*id)).map(|(_, set)| set);
         apply_edits(app, edit, EditPath::Preview, |app, v, phase| {
-            let v = match self.drawn {
-                Some(drawn) => rebased(*v, sets, drawn, self.shown),
-                None => *v,
+            let set = match self.drawn {
+                Some(drawn) => {
+                    let set = sets.components(v, &values_in(v.model, drawn));
+                    panel.typed_pick = gesture.map(|id| (id, set));
+                    Some(set)
+                }
+                None => kept,
             };
+            let v = set.map_or(*v, |set| rebased(*v, set, self.shown));
             self.hsb(app, panel, picked_hsb(&v, self.shown), phase);
         });
     }
