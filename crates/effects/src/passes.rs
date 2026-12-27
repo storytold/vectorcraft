@@ -6,7 +6,7 @@
 //! works on what the effects listed before it painted.
 
 use craft_geom::Rect;
-use vectorcraft_color::BlendMode;
+use vectorcraft_doc::color::BlendMode;
 
 use crate::pixel::{PixelFx, SmartBlurMode};
 use crate::raster::RasterFx;
