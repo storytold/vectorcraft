@@ -143,6 +143,7 @@ impl RasterFx {
         let reach = match self {
             RasterFx::DropShadow { blur, .. }
             | RasterFx::OuterGlow { blur, .. }
+            | RasterFx::InnerGlow { blur, .. }
             | RasterFx::Feather { radius: blur }
             | RasterFx::GaussianBlur { radius: blur, .. } => 1.5 * blur,
             RasterFx::Pixel(
@@ -158,7 +159,7 @@ impl RasterFx {
                 | PixelFx::Patchwork { .. },
             ) => return None,
             RasterFx::Pixel(p) => p.reach(line)?,
-            RasterFx::InnerGlow { .. } | RasterFx::Rasterize(_) => return None,
+            RasterFx::Rasterize(_) => return None,
         };
         (reach > 0.0).then_some(reach)
     }
@@ -186,10 +187,15 @@ impl RasterFx {
     }
     /// How far (document units) from what it paints this effect reads on `grid`: as far as it
     /// carries colors ([`Self::carries_on`]), or farther when it reads content whose colors it does
-    /// not carry, as Feather does.
+    /// not carry, as Feather and Inner Glow do.
     pub fn reads_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
         let around = |reach: f64| reach + self.narrow_step_extra(grid) + self.pixels_around() * grid.px;
-        self.carries_on(bounds, grid).max(self.neighbor_reach(grid.line).map_or(0.0, around))
+        self.carries_on(bounds, grid).max(self.neighbor_reach(grid.line).map_or(0.0, around)) + self.silhouette_growth(grid.line)
+    }
+    /// How far (document units) this effect grows the silhouette of the art before it blurs it, with
+    /// lines of the raster grid `line` apart: a quarter of a grid pixel for Outer Glow.
+    pub fn silhouette_growth(&self, line: f64) -> f64 {
+        if matches!(self, RasterFx::OuterGlow { .. }) { 0.25 * line } else { 0.0 }
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
@@ -204,12 +210,8 @@ impl RasterFx {
     pub fn spread(&self, bounds: Rect, line: f64) -> Rect {
         match self {
             RasterFx::Rasterize(r) => r.image(bounds, line),
-            RasterFx::OuterGlow { .. } => {
-                let o = self.outset(bounds) + 0.25 * line;
-                bounds.inflate(o, o)
-            }
             fx => {
-                let o = fx.outset(bounds);
+                let o = fx.outset(bounds) + fx.silhouette_growth(line);
                 bounds.inflate(o, o)
             }
         }

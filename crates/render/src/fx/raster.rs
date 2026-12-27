@@ -1103,13 +1103,27 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
-/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_step_extra`].
+/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_step_extra`]. A Drop
+/// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
+        RasterFx::Feather { radius: blur }
+        | RasterFx::GaussianBlur { radius: blur, .. }
+        | RasterFx::DropShadow { blur, .. }
+        | RasterFx::OuterGlow { blur, .. }
+        | RasterFx::InnerGlow { blur, .. } => Some(1.5 * blur + fx.silhouette_growth(line)),
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
-        _ => Some(0.0),
+    }
+}
+
+/// Does what `fx` draws depend on the pixels of the content before it? Not for a shadow or glow at
+/// zero opacity, nor for an Inner Glow cast by the outline of paths (`from_outline`).
+pub(super) fn shows_pixels(fx: &RasterFx, from_outline: bool) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
+        RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0 && !from_outline,
+        _ => true,
     }
 }
 

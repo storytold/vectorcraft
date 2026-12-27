@@ -8857,6 +8857,105 @@ fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_step() {
     // Steps wider than a pixel add nothing.
     let wide_blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 10.0, linear: false };
     assert_eq!(view_margin([&wide_blur], 1.0, 1.0, (side, side), budget), Some((17.0, 1.0)));
+    // Shadows and glows blur what lies around the view too. An Outer Glow first grows its silhouette by
+    // a quarter of a grid pixel.
+    for (id, margin) in [("stylize.dropShadow", 17.0), ("stylize.innerGlow", 17.0), ("stylize.outerGlow", 17.25)] {
+        let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"blur": 10}), visible: true }]);
+        assert_eq!(view_margin(&fx, 1.0, 1.0, (side, side), budget), Some((margin, 1.0)), "{id}");
+    }
+}
+
+/// A Rasterize image over the limits is drawn only as far around the view as the effects after it
+/// need. Shadows and glows of it look the same in a view of part of the object as in the whole: also
+/// where the edge that casts them lies outside the view, and without an edge at the view's own border.
+#[test]
+fn shadows_and_glows_of_a_cropped_rasterize_image_match_the_whole_object() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::RASTERIZE_BUDGET;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    // The left third of the image is transparent.
+    let rgba: Vec<u8> = (0..120 * 120).flat_map(|i| if i % 120 < 40 { [0, 0, 0, 0] } else { [0, 0, 0, 255] }).collect();
+    let png = crate::encode::png::encode(&rgba, 120, 120, &Default::default()).unwrap();
+    let opts = RenderOptions { background: Some([128, 128, 128, 255]), ..Default::default() };
+    for (id, params, at) in [
+        // The view starts 4 px inside the visible pixels, or ends 4 px before them.
+        ("stylize.innerGlow", json!({"color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 64),
+        ("stylize.outerGlow", json!({"color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 26),
+        ("stylize.dropShadow", json!({"x": -20, "y": 0, "color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 10),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("part".into(), ImageBlob::new("image/png", png.clone()));
+        let im = ImageObject {
+            key: "part".into(),
+            width: 120,
+            height: 120,
+            xf: Affine::translate((20.0, 20.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let rasterize = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        n.appearance.effects = [("rasterize", rasterize), (id, params)].map(|(id, params)| Effect { id: id.into(), params, visible: true }).to_vec();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        for threads in [0, 3] {
+            let draw = |w: u32, h: u32, view: Affine| {
+                let mut r = Renderer::new();
+                r.threads = threads;
+                let img = r.render(&d, w as _, h as _, view, &opts);
+                (img, r.stats.view_sized)
+            };
+            let (whole, _) = draw(200, 200, Affine::IDENTITY);
+            let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+            let (part, view_sized) = draw(30, 30, Affine::translate((-f64::from(at), -70.0)));
+            RASTERIZE_BUDGET.set(budgets.0);
+            PIXEL_CONTENT_BUDGET.set(budgets.1);
+            assert!(view_sized > 0, "{id}, threads {threads}: the view draws part of the object");
+            let shown: Vec<_> = (0..30).map(|x| lum(whole.pixel(x + at, 85))).collect();
+            assert!(shown.iter().max().unwrap() - shown.iter().min().unwrap() > 20, "{id}, threads {threads}: it shows in the view: {shown:?}");
+            for (x, y) in (0..30).flat_map(|x| (0..30).map(move |y| (x, y))) {
+                let (a, b) = (lum(part.pixel(x, y)), lum(whole.pixel(x + at, y + 70)));
+                assert!(a.abs_diff(b) <= 6, "{id}, threads {threads}, at {x}, {y}: {a} in the view and {b} in the whole object");
+            }
+        }
+    }
+}
+
+/// The outline of a path casts its Inner Glow, and a shadow or glow at zero opacity does not show. A
+/// wide one takes no room around the view from a Rasterize image over the limits, which stays sharp
+/// where the view alone fits the budget.
+#[test]
+fn a_wide_glow_that_shows_no_pixels_keeps_a_cropped_rasterize_image_sharp() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, shows_pixels};
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (id, opacity) in [("stylize.innerGlow", 5), ("stylize.dropShadow", 0), ("stylize.outerGlow", 0)] {
+        let rasterize = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        let glow = json!({"x": 0, "y": 0, "color": "#ffffff", "mode": "normal", "opacity": opacity, "blur": 60});
+        let d = doc_with(Rect::new(20.0, 20.0, 140.0, 140.0), Color::BLACK, vec![("rasterize", rasterize), (id, glow)]);
+        let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+        let mut r = Renderer::new();
+        // The right edge of the path lies in the middle of the view.
+        let part = r.render(&d, 30, 30, Affine::translate((-125.0, -70.0)), &opts);
+        RASTERIZE_BUDGET.set(budgets.0);
+        PIXEL_CONTENT_BUDGET.set(budgets.1);
+        assert!(r.stats.view_sized > 0, "{id}: the view draws part of the object");
+        let (inside, outside) = (lum(part.pixel(14, 15)), lum(part.pixel(15, 15)));
+        assert!(inside < 60 && outside == WHITE, "{id}: {inside} inside the edge and {outside} outside");
+    }
+    // The pixels of an image cast its Inner Glow, when that shows.
+    for (id, opacity, pixels, outline) in [
+        ("stylize.innerGlow", 5, true, false),
+        ("stylize.innerGlow", 0, false, false),
+        ("stylize.dropShadow", 5, true, true),
+        ("stylize.dropShadow", 0, false, false),
+        ("stylize.outerGlow", 5, true, true),
+        ("stylize.outerGlow", 0, false, false),
+    ] {
+        let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"opacity": opacity}), visible: true }]);
+        assert_eq!(fx.len(), 1, "{id}");
+        assert_eq!((shows_pixels(&fx[0], false), shows_pixels(&fx[0], true)), (pixels, outline), "{id} at {opacity}%");
+    }
 }
 
 /// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the
