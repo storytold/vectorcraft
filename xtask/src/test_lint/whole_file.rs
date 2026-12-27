@@ -19,6 +19,9 @@ use super::{File, MAX_FILE, cfg_requires_test, cfgs_at, in_regions, is_scanned, 
 /// What a problem asks for.
 const ADVICE: &str = "read this format through the shared source";
 
+/// The file with [`WHOLE`] and [`READS`].
+const LISTS: &str = "xtask/src/test_lint/whole_file.rs";
+
 /// The file with the rows of the formats.
 const FORMATS: &str = "crates/engine/src/cmd/fileio/formats.rs";
 
@@ -65,8 +68,12 @@ const READS: &[(&str, usize)] = &[
 ];
 
 /// Fails when a format or the code that opens files reads a whole file that the lists don't allow.
-/// `files` are the files of the repository.
+/// `files` are the files of the repository. The lists are about the repository that has them, so the check
+/// passes in one without them, such as the repository of a test.
 pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
+    if !files.iter().any(|path| path == LISTS) {
+        return Ok(());
+    }
     let mut texts = vec![];
     for path in files.iter().filter(|path| is_scanned(path) && (is_reading(path) || path.starts_with("crates/engine/src/"))) {
         let text = read_small(root, path).ok_or_else(|| format!("{path}: cannot be read, or has more than {MAX_FILE} bytes"))?;
@@ -198,6 +205,14 @@ pub static FORMATS: &[Format] = &[
 
     fn in_formats(rows: &str, whole: &[&str]) -> Vec<String> {
         problems(&[(FORMATS, rows.to_owned())], whole, &[])
+    }
+
+    #[test]
+    fn the_lists_apply_only_to_the_repository_that_has_them() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert!(root.join(LISTS).is_file(), "the check does nothing when {LISTS} is another file");
+        assert_eq!(check(&root, &[]), Ok(()));
+        assert!(check(&root, &[LISTS.to_owned()]).is_err_and(|told| told.contains("not in the repository")), "no listed file is among the files");
     }
 
     #[test]
