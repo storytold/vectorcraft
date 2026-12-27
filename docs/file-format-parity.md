@@ -581,7 +581,7 @@ private editing data. VectorCraft:
   under them, clipped to where they show, along a smooth outline traced at the image's own resolution; that art stays) or omitted (Transparent Images,
   `transparentImages: "flatten"|"omit"`). Type is written as editable text objects (point type, area type and type
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
-  scaling, the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`, word and letter spacing
+  scaling, the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `TV` and `TY`, word and letter spacing
   as `TW` and `TC`, Roman Hanging Punctuation as `Tq`, hyphenation as `Th`, tab stops as `Xb`, `Xe` and `XB`, and
   the hyphenation language as `XL`), which the reading
   app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
@@ -656,7 +656,8 @@ private editing data. VectorCraft:
   without a CMap in their name, and these fonts without such a `TZ`, are read byte by byte.
   Its area type with several linked areas opens as threaded frames, one for each area with its own matrix,
   and the story flows through them.
-  Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object:
+  Its writing direction (`Tv`) opens as vertical type. The specification gives that meaning to `TV`, but files
+  use `Tv` for the direction and `TV` for the rotation of Roman characters. VectorCraft keeps one direction for each text object:
   type that mixes both opens vertical, with each horizontal block (a vertical character or space, a tab, a forced line
   break and a paragraph's end end one; a horizontal space inside it and another control character do not, and count as
   one) of up to eight half-width characters (a full-width character counts as two) as a Tate-chu-yoko run. A longer block, a paragraph of horizontal type alone, and the
@@ -673,12 +674,14 @@ private editing data. VectorCraft:
   and the default font's short name is the one thing kept past the total. Kerning after a character is left out when
   it needs a run of its own, and kerning at the start of a line is kept. One warning says that parts were left out.
   These limits are VectorCraft's own. Vertical
-  point type starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
+  point type starts at the origin of `Tp`'s matrix on the column's center line. Its Kumi
   blocks (`Ty`, and `TY` in horizontal type) open as Tate-chu-yoko runs, which is VectorCraft's own mapping. A `TY`
   block in vertical type opens unmarked, and two blocks with nothing between them open as one block. Its upright
-  Roman characters (`Tv`) open with Standard Vertical Roman Alignment. VectorCraft's own layout rule also sets a
+  Roman characters (`0 TV`, or vertical type in a file without `TV`) open with Standard Vertical Roman Alignment, and
+  `1 TV` rotates them. In a legacy file VectorCraft wrote, `Tv` is read as that setting too, since the file has no
+  vertical type. VectorCraft's own layout rule also sets a
   run of two or three half-width digits across the column in vertical type, inside or outside a block and with
-  either `Tv` value. Its binding punctuation (`Tg`) opens as Burasagari's Force setting when on and as no
+  either `TV` value. Its binding punctuation (`Tg`) opens as Burasagari's Force setting when on and as no
   Burasagari when off, and its repeat character (`Tg` too) opens as Kurikaeshi Moji Shori. Both are VectorCraft's
   own mapping.
   Legacy `.ai` type set in rendering modes 4 to 7 (`Tr`, text used as a mask) is a clipping path of its

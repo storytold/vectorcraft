@@ -8871,7 +8871,7 @@ fn legacy_type_keeps_its_repeat_character() {
     assert!(marks("1 Tg").is_empty());
 }
 
-/// `TV` (§15.3.4) sets the writing direction of point type, area type, type on a path and linked
+/// `Tv` (§15.3.4) sets the writing direction of point type, area type, type on a path and linked
 /// areas, and lasts into the next text object until it changes.
 #[test]
 fn legacy_type_keeps_its_writing_direction() {
@@ -8879,7 +8879,7 @@ fn legacy_type_keeps_its_writing_direction() {
     let area = format!("1 To\n1 0 0 1 10 110 0 Tp\n{frame}\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
     let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n10 10 m\n110 10 L\nN\nTP\n(Path) Tx\nTO\n";
     let linked = format!("1 To\n1 0 0 1 10 110 0 Tp\n{frame}\nTP\n1 0 0 1 200 110 0 Tp\n{frame}\nTP\n(Linked) Tx\nTO\n");
-    let art = format!("{}{area}{on_path}{linked}{}", point_type("1 TV", "Point"), point_type("0 TV", "Flat"));
+    let art = format!("{}{area}{on_path}{linked}{}", point_type("1 Tv", "Point"), point_type("0 Tv", "Flat"));
     let texts = legacy_texts(&art);
     let vertical: Vec<bool> = texts.iter().map(|t| t.vertical).collect();
     assert_eq!(vertical, [true, true, true, true, true, false]);
@@ -8887,31 +8887,31 @@ fn legacy_type_keeps_its_writing_direction() {
     assert!(matches!(texts[2].kind, vectorcraft_doc::TextKind::OnPath { .. }));
     // Vertical point type runs down the canvas from `Tp`'s origin (10, 50), which opens at document
     // (10, 50) on the 100 pt tall artboard, on the column's center line.
-    let long = &legacy_texts(&point_type("1 TV", "Point type"))[0];
+    let long = &legacy_texts(&point_type("1 Tv", "Point type"))[0];
     let bounds = long.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), long).bounds);
     assert!(bounds.height() > bounds.width(), "{bounds:?}");
     assert!(bounds.x0 < 10.0 && bounds.x1 > 10.0, "{bounds:?}");
     assert!((bounds.y0 - 50.0).abs() < 1.0 && bounds.y1 > 60.0, "{bounds:?}");
     // A direction that changes inside a text object lasts into the next one.
-    let changed = point_type("1 TV", "First").replace("TO\n", "0 TV\n(Second) Tx\nTO\n");
+    let changed = point_type("1 Tv", "First").replace("TO\n", "0 Tv\n(Second) Tx\nTO\n");
     let texts = legacy_texts(&format!("{changed}{}", point_type("", "Next")));
     assert_eq!((texts.len(), texts[0].vertical, texts[1].vertical), (2, true, false));
-    // A `TV` that no character follows does not warn, and an object with no characters opens no
-    // type, while its `TV` lasts into the next object.
-    let trailing = point_type("", "a").replace("TO\n", "1 TV\nTO\n");
+    // A `Tv` that no character follows does not warn, and an object with no characters opens no
+    // type, while its `Tv` lasts into the next object.
+    let trailing = point_type("", "a").replace("TO\n", "1 Tv\nTO\n");
     assert!(legacy_read(&trailing).warnings.is_empty());
-    let empty = legacy_texts(&format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n1 TV\nTO\n{}", point_type("", "Next")));
+    let empty = legacy_texts(&format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n1 Tv\nTO\n{}", point_type("", "Next")));
     assert_eq!((empty.len(), empty[0].vertical), (1, true));
-    // `TV` before `To` counts, and `TV` after the last character only reaches the next object.
-    let before = legacy_texts(&format!("1 TV\n{}", point_type("", "Hi")));
+    // `Tv` before `To` counts, and `Tv` after the last character only reaches the next object.
+    let before = legacy_texts(&format!("1 Tv\n{}", point_type("", "Hi")));
     assert!(before[0].vertical);
-    let after = point_type("", "Hi").replace("TO\n", "1 TV\nTO\n");
+    let after = point_type("", "Hi").replace("TO\n", "1 Tv\nTO\n");
     let after = legacy_texts(&format!("{after}{}", point_type("", "Next")));
     assert_eq!((after[0].vertical, after[1].vertical), (false, true));
     // The type opens in the direction of the characters that show: a paragraph break or a space set
     // in the other direction changes nothing, wherever it is.
-    let inside = point_type("", "a").replace("TO\n", "1 TV\n(\\r) TX\n( ) Tx\n0 TV\n(b) Tx\nTO\n");
-    for (art, text) in [(point_type("1 TV\n(\\r) TX\n0 TV", "Body"), "\nBody"), (inside, "a\n b")] {
+    let inside = point_type("", "a").replace("TO\n", "1 Tv\n(\\r) TX\n( ) Tx\n0 Tv\n(b) Tx\nTO\n");
+    for (art, text) in [(point_type("1 Tv\n(\\r) TX\n0 Tv", "Body"), "\nBody"), (inside, "a\n b")] {
         let r = legacy_read(&art);
         let texts = art_texts(&r.doc);
         assert_eq!((texts[0].vertical, texts[0].plain_text().as_str()), (false, text), "{art}");
@@ -8919,10 +8919,10 @@ fn legacy_type_keeps_its_writing_direction() {
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
     // So does a control character.
-    let (control, _) = mixed_directions("(Body) Tx\n1 TV", "\\003", false);
+    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\003", false);
     assert!(!control.vertical);
     // Type with no character that shows opens in the direction of its first one.
-    let spaces = legacy_texts(&point_type("1 TV\n( ) Tx\n0 TV", " "));
+    let spaces = legacy_texts(&point_type("1 Tv\n( ) Tx\n0 Tv", " "));
     assert_eq!((spaces.len(), spaces[0].vertical), (1, true));
 }
 
@@ -8940,29 +8940,29 @@ fn mixed_directions(attrs: &str, text: &str, warns: bool) -> (vectorcraft_doc::T
     (t, runs)
 }
 
-/// A text object whose writing direction (`TV`, §15.3.4) changes opens vertical, with its short
+/// A text object whose writing direction (`Tv`, §15.3.4) changes opens vertical, with its short
 /// horizontal blocks set across the column as a Kumi block (`Ty`) is.
 #[test]
 fn legacy_type_with_both_writing_directions_opens_vertical_with_horizontal_blocks() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     // The block is laid out as the same characters in a Kumi block are.
-    let (mixed, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(1998) Tx\n1 TV", "B", false);
+    let (mixed, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\n(1998) Tx\n1 Tv", "B", false);
     assert!(mixed.vertical);
     assert_eq!(runs, [run("A", false), run("1998", true), run("B", false)]);
-    let (kumi, _) = mixed_directions("1 TV\n(A) Tx\n1 Ty\n(1998) Tx\n0 Ty", "B", false);
+    let (kumi, _) = mixed_directions("1 Tv\n(A) Tx\n1 Ty\n(1998) Tx\n0 Ty", "B", false);
     assert_eq!(legacy_origins(&mixed), legacy_origins(&kumi));
     // Horizontal type first: the object is vertical all the same.
-    let (first, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n(A\\r) Tx\n0 TV\n(34) Tx\n1 TV", "B", false);
+    let (first, runs) = mixed_directions("0 Tv\n(12) Tx\n1 Tv\n(A\\r) Tx\n0 Tv\n(34) Tx\n1 Tv", "B", false);
     assert!(first.vertical);
     assert_eq!(runs, [run("12", true), run("A\n", false), run("34", true), run("B", false)]);
     // The spaces around a block and the break that ends its paragraph stay in the column, and the
     // spaces inside it are part of it. A multibyte character counts once.
-    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n( No. \\351 \\r ) Tx\n1 TV", "B", false);
+    let (_, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\n( No. \\351 \\r ) Tx\n1 Tv", "B", false);
     assert_eq!(runs, [run("A ", false), run("No. \u{e9}", true), run(" \n B", false)]);
     // The characters of a block keep their own styles, and linked areas and type on a path open
     // the same way.
     let area = |x: f64| format!("1 0 0 1 {x} 0 0 Tp\n{}n\nTP\n", rect_path(x, 0.0, x + 50.0, 40.0));
-    let story = "0 Tr\n1 TV\n(A) Tx\n0 TV\n/_Helvetica 12 Tf\n(1) Tx\n/_Helvetica 9 Tf\n(2) Tx\n1 TV\nTO\n";
+    let story = "0 Tr\n1 Tv\n(A) Tx\n0 Tv\n/_Helvetica 12 Tf\n(1) Tx\n/_Helvetica 9 Tf\n(2) Tx\n1 Tv\nTO\n";
     let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n10 10 m\n110 10 L\nN\nTP\n";
     let texts = legacy_texts(&format!("1 To\n{}{}{story}{on_path}{story}", area(0.0), area(60.0)));
     assert_eq!(texts.iter().map(|t| t.vertical).collect::<Vec<_>>(), [true, true, true]);
@@ -8981,35 +8981,35 @@ fn legacy_type_with_both_writing_directions_opens_vertical_with_horizontal_block
 #[test]
 fn legacy_type_keeps_its_first_direction_when_a_horizontal_block_does_not_fit() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
-    let (eight, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", "12/31/98", false);
+    let (eight, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv", "12/31/98", false);
     assert!(eight.vertical);
     assert_eq!(runs, [run("A", false), run("12/31/98", true)]);
     // The short blocks of vertical type are marked all the same.
-    let (nine, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12) Tx\n1 TV\n(B) Tx\n0 TV", "nine char", true);
+    let (nine, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\n(12) Tx\n1 Tv\n(B) Tx\n0 Tv", "nine char", true);
     assert!(nine.vertical);
     assert_eq!(runs, [run("A", false), run("12", true), run("Bnine char", false)]);
-    let (nine, runs) = mixed_directions("0 TV\n(nine char) Tx\n1 TV\n(A) Tx\n0 TV", "12", true);
+    let (nine, runs) = mixed_directions("0 Tv\n(nine char) Tx\n1 Tv\n(A) Tx\n0 Tv", "12", true);
     assert!(!nine.vertical);
     assert_eq!(runs, [run("nine charA12", false)]);
     // A full-width character counts as two, and a variation selector (which this font's code for
     // U+9375 is read with) counts as none.
-    let cjk = "1 TV\n(A) Tx\n0 TV\n/_HeiseiMin-W3-83pv-RKSJ-H 12 Tf";
+    let cjk = "1 Tv\n(A) Tx\n0 Tv\n/_HeiseiMin-W3-83pv-RKSJ-H 12 Tf";
     for (code, count, kumi) in [("\\202\\240", 4, true), ("\\202\\240", 5, false), ("\\214\\256", 4, true)] {
         let (_, runs) = mixed_directions(cjk, &code.repeat(count), !kumi);
         assert_eq!(runs.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [false, kumi], "{code} {count}");
     }
     // Lines of horizontal type, marked as a Kumi block or not.
-    for (begin, kumi) in [("0 TV", false), ("0 TV\n1 Ty", true), ("0 TV\n1 TY", true)] {
-        let (lines, runs) = mixed_directions(&format!("{begin}\n(Name\\rPhone) Tx\n0 Ty\n0 TY\n(\\r) Tx\n1 TV"), "A", true);
+    for (begin, kumi) in [("0 Tv", false), ("0 Tv\n1 Ty", true), ("0 Tv\n1 TY", true)] {
+        let (lines, runs) = mixed_directions(&format!("{begin}\n(Name\\rPhone) Tx\n0 Ty\n0 TY\n(\\r) Tx\n1 Tv"), "A", true);
         assert!(!lines.vertical, "{begin}");
         let expected = if kumi { vec![run("Name\nPhone", true), run("\nA", false)] } else { vec![run("Name\nPhone\nA", false)] };
         assert_eq!(runs, expected, "{begin}");
         // After vertical type the line isn't set across the column.
-        let (after, runs) = mixed_directions(&format!("1 TV\n(A\\r) Tx\n{begin}"), "Phone", true);
+        let (after, runs) = mixed_directions(&format!("1 Tv\n(A\\r) Tx\n{begin}"), "Phone", true);
         assert!(after.vertical, "{begin}");
         assert_eq!(runs, [run("A\nPhone", false)], "{begin}");
     }
-    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV", &"1\\t".repeat((1 << 16) + 1), true);
+    let (_, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv", &"1\\t".repeat((1 << 16) + 1), true);
     assert_eq!(runs.len(), 1);
 }
 
@@ -9127,7 +9127,7 @@ fn legacy_type_with_many_runs_keeps_every_style() {
 #[test]
 fn legacy_horizontal_blocks_share_a_total_of_copied_styles() {
     // Each of the 100 blocks cuts the run twice, and each cut copies the name of the fill's swatch.
-    let object = |fill: &str| point_type(&format!("{fill}\n1 TV\n(A) Tx\n0 TV"), &"1\\t".repeat(100));
+    let object = |fill: &str| point_type(&format!("{fill}\n1 Tv\n(A) Tx\n0 Tv"), &"1\\t".repeat(100));
     let long = object(&long_spot());
     // Room for the blocks of one object with the long name, and of one with a short name after it.
     let left = 350_000;
@@ -9154,13 +9154,13 @@ fn legacy_horizontal_blocks_share_a_total_of_copied_styles() {
 #[test]
 fn legacy_discretionary_hyphens_set_no_writing_direction() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
-    let (alone, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\nT+\n1 TV", "B", false);
+    let (alone, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\nT+\n1 Tv", "B", false);
     assert!(alone.vertical);
     assert_eq!(runs, [run("A\u{ad}B", false)]);
-    let (horizontal, runs) = mixed_directions("0 TV\n(co) Tx\n1 TV\nT+\n0 TV", "op", false);
+    let (horizontal, runs) = mixed_directions("0 Tv\n(co) Tx\n1 Tv\nT+\n0 Tv", "op", false);
     assert!(!horizontal.vertical);
     assert_eq!(runs, [run("co\u{ad}op", false)]);
-    let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12/3) Tx\nT+", "1/98", false);
+    let (_, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\n(12/3) Tx\nT+", "1/98", false);
     assert_eq!(runs, [run("A", false), run("12/3\u{ad}1/98", true)]);
 }
 
@@ -9170,15 +9170,15 @@ fn legacy_discretionary_hyphens_set_no_writing_direction() {
 fn legacy_control_characters_end_no_horizontal_block() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     for (code, c) in [("\\003", '\u{3}'), ("\\013", '\u{b}')] {
-        for tv in ["0 TV", "1 TV"] {
+        for tv in ["0 Tv", "1 Tv"] {
             // The digits on both sides are one block, nine half-width characters with the control.
-            let (long, runs) = mixed_directions(&format!("0 TV\n(1234) Tx\n{tv}\n({code}) Tx\n0 TV\n(5678) Tx\n1 TV"), "A", true);
+            let (long, runs) = mixed_directions(&format!("0 Tv\n(1234) Tx\n{tv}\n({code}) Tx\n0 Tv\n(5678) Tx\n1 Tv"), "A", true);
             assert!(!long.vertical, "{code} {tv}");
             assert_eq!(runs, [run(&format!("1234{c}5678A"), false)], "{code} {tv}");
-            let (short, runs) = mixed_directions(&format!("1 TV\n(A) Tx\n0 TV\n(12) Tx\n{tv}\n({code}) Tx\n0 TV\n(34) Tx\n1 TV"), "B", false);
+            let (short, runs) = mixed_directions(&format!("1 Tv\n(A) Tx\n0 Tv\n(12) Tx\n{tv}\n({code}) Tx\n0 Tv\n(34) Tx\n1 Tv"), "B", false);
             assert!(short.vertical, "{code} {tv}");
             assert_eq!(runs, [run("A", false), run(&format!("12{c}34"), true), run("B", false)], "{code} {tv}");
-            let kumi = format!("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n{tv}\n({code}) Tx\n0 TV\n(56789) Tx\n1 TV");
+            let kumi = format!("1 Tv\n1 Ty\n(1234) Tx\n0 Ty\n{tv}\n({code}) Tx\n0 Tv\n(56789) Tx\n1 Tv");
             let (_, runs) = mixed_directions(&kumi, "B", false);
             assert_eq!(runs, [run("1234", true), run(&c.to_string(), false), run("56789", true), run("B", false)], "{code} {tv}");
         }
@@ -9191,15 +9191,15 @@ fn legacy_control_characters_end_no_horizontal_block() {
 fn a_vertical_space_parts_legacy_horizontal_blocks() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     let spaced = |tv: &str, a: &str, b: &str, warns| {
-        let (t, runs) = mixed_directions(&format!("0 TV\n({a}) Tx\n{tv}\n( ) Tx\n0 TV\n({b}) Tx\n1 TV"), "A", warns);
+        let (t, runs) = mixed_directions(&format!("0 Tv\n({a}) Tx\n{tv}\n( ) Tx\n0 Tv\n({b}) Tx\n1 Tv"), "A", warns);
         (t.vertical, runs)
     };
     let parted = |a: &str, b: &str| (true, vec![run(a, true), run(" ", false), run(b, true), run("A", false)]);
-    assert_eq!(spaced("1 TV", "1234", "5678", false), parted("1234", "5678"));
-    assert_eq!(spaced("1 TV", "12", "34", false), parted("12", "34"));
+    assert_eq!(spaced("1 Tv", "1234", "5678", false), parted("1234", "5678"));
+    assert_eq!(spaced("1 Tv", "12", "34", false), parted("12", "34"));
     // Nine half-width characters with the space.
-    assert_eq!(spaced("0 TV", "1234", "5678", true), (false, vec![run("1234 5678A", false)]));
-    assert_eq!(spaced("0 TV", "12", "34", false), (true, vec![run("12 34", true), run("A", false)]));
+    assert_eq!(spaced("0 Tv", "1234", "5678", true), (false, vec![run("1234 5678A", false)]));
+    assert_eq!(spaced("0 Tv", "12", "34", false), (true, vec![run("12 34", true), run("A", false)]));
 }
 
 /// A tab ends a horizontal block, also when it is marked as part of a Kumi block (`Ty`): it opens
@@ -9208,10 +9208,10 @@ fn a_vertical_space_parts_legacy_horizontal_blocks() {
 fn a_kumi_tab_parts_legacy_horizontal_blocks() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     let parted = |tab: &str| vec![run("12", true), run(tab, false), run("34", true), run("A", false)];
-    for tv in ["0 TV", "1 TV"] {
+    for tv in ["0 Tv", "1 Tv"] {
         for ty in ["0 Ty", "1 Ty"] {
             for (code, tab) in [("\\t", "\t"), ("\\t\\t", "\t\t")] {
-                let attrs = format!("0 TV\n(12) Tx\n{tv}\n{ty}\n({code}) Tx\n0 Ty\n0 TV\n(34) Tx\n1 TV");
+                let attrs = format!("0 Tv\n(12) Tx\n{tv}\n{ty}\n({code}) Tx\n0 Ty\n0 Tv\n(34) Tx\n1 Tv");
                 let (t, runs) = mixed_directions(&attrs, "A", false);
                 assert!(t.vertical, "{tv} {ty}");
                 assert_eq!(runs, parted(tab), "{tv} {ty}");
@@ -9219,15 +9219,15 @@ fn a_kumi_tab_parts_legacy_horizontal_blocks() {
         }
     }
     // The tab in the same Kumi block as the characters after it.
-    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n(\\t34) Tx\n0 Ty", "A", false);
+    let (_, runs) = mixed_directions("0 Tv\n(12) Tx\n1 Tv\n1 Ty\n(\\t34) Tx\n0 Ty", "A", false);
     assert_eq!(runs, parted("\t"));
     // Marked spaces around it stay in the column with it.
-    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n( \\t ) Tx\n0 Ty\n0 TV\n(34) Tx\n1 TV", "A", false);
+    let (_, runs) = mixed_directions("0 Tv\n(12) Tx\n1 Tv\n1 Ty\n( \\t ) Tx\n0 Ty\n0 Tv\n(34) Tx\n1 Tv", "A", false);
     assert_eq!(runs, parted(" \t "));
-    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n(\\t ) Tx\n0 Ty", "A", false);
+    let (_, runs) = mixed_directions("0 Tv\n(12) Tx\n1 Tv\n1 Ty\n(\\t ) Tx\n0 Ty", "A", false);
     assert_eq!(runs, [run("12", true), run("\t A", false)]);
     // A Kumi block that no horizontal block touches keeps its tab.
-    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(12\\t34) Tx\n0 Ty\n(A) Tx\n0 TV\n(5) Tx\n1 TV", "B", false);
+    let (_, runs) = mixed_directions("1 Tv\n1 Ty\n(12\\t34) Tx\n0 Ty\n(A) Tx\n0 Tv\n(5) Tx\n1 Tv", "B", false);
     assert_eq!(runs, [run("12\t34", true), run("A", false), run("5", true), run("B", false)]);
 }
 
@@ -9237,14 +9237,14 @@ fn legacy_forced_line_breaks_end_a_horizontal_block() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     // U+2028 in UTF-8.
     let (font, brk) = ("/_HeiseiMin-W3-UniJIS-UTF8-H 12 Tf", "\\342\\200\\250");
-    for tv in ["0 TV", "1 TV"] {
-        let attrs = format!("{font}\n1 TV\n(A) Tx\n0 TV\n(1234) Tx\n{tv}\n({brk}) Tx\n0 TV\n(5678) Tx\n1 TV");
+    for tv in ["0 Tv", "1 Tv"] {
+        let attrs = format!("{font}\n1 Tv\n(A) Tx\n0 Tv\n(1234) Tx\n{tv}\n({brk}) Tx\n0 Tv\n(5678) Tx\n1 Tv");
         let (column, runs) = mixed_directions(&attrs, "B", false);
         assert!(column.vertical, "{tv}");
         assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{tv}");
     }
     // A break marked as part of a Kumi block ends that block as well.
-    let attrs = format!("{font}\n1 TV\n1 Ty\n(1234{brk}) Tx\n0 Ty\n0 TV\n(56789) Tx\n1 TV");
+    let attrs = format!("{font}\n1 Tv\n1 Ty\n(1234{brk}) Tx\n0 Ty\n0 Tv\n(56789) Tx\n1 Tv");
     let (_, runs) = mixed_directions(&attrs, "B", false);
     assert_eq!(runs, [run("1234\u{2028}56789", true), run("B", false)]);
 }
@@ -9254,44 +9254,44 @@ fn legacy_forced_line_breaks_end_a_horizontal_block() {
 #[test]
 fn legacy_horizontal_blocks_join_the_kumi_blocks_they_touch() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
-    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n(5678) Tx\n1 TV", "B", false);
+    let (_, runs) = mixed_directions("1 Tv\n1 Ty\n(1234) Tx\n0 Ty\n0 Tv\n(5678) Tx\n1 Tv", "B", false);
     assert_eq!(runs, [run("12345678", true), run("B", false)]);
-    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n(56789) Tx\n1 TV", "B", true);
+    let (_, runs) = mixed_directions("1 Tv\n1 Ty\n(1234) Tx\n0 Ty\n0 Tv\n(56789) Tx\n1 Tv", "B", true);
     assert_eq!(runs, [run("1234", true), run("56789B", false)]);
-    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n0 TV\n( 56789) Tx\n1 TV", "B", false);
+    let (_, runs) = mixed_directions("1 Tv\n1 Ty\n(1234) Tx\n0 Ty\n0 Tv\n( 56789) Tx\n1 Tv", "B", false);
     assert_eq!(runs, [run("1234", true), run(" ", false), run("56789", true), run("B", false)]);
-    let (_, runs) = mixed_directions("0 TV\n(7 ) Tx\n1 TV\n1 Ty\n(12345678) Tx\n0 Ty", "B", false);
+    let (_, runs) = mixed_directions("0 Tv\n(7 ) Tx\n1 Tv\n1 Ty\n(12345678) Tx\n0 Ty", "B", false);
     assert_eq!(runs, [run("7", true), run(" ", false), run("12345678", true), run("B", false)]);
     // A discretionary hyphen outside the Kumi block parts the two as a space does.
-    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(1234) Tx\n0 Ty\nT+\n0 TV\n(56789) Tx\n1 TV", "B", false);
+    let (_, runs) = mixed_directions("1 Tv\n1 Ty\n(1234) Tx\n0 Ty\nT+\n0 Tv\n(56789) Tx\n1 Tv", "B", false);
     assert_eq!(runs, [run("1234", true), run("\u{ad}", false), run("56789", true), run("B", false)]);
     // Horizontal type whose only vertical characters are a Kumi block is a line, not a column,
     // whichever comes first.
-    let (line, runs) = mixed_directions("0 TV\n(Body) Tx\n1 TV\n1 Ty", "12", true);
+    let (line, runs) = mixed_directions("0 Tv\n(Body) Tx\n1 Tv\n1 Ty", "12", true);
     assert!(!line.vertical);
     assert_eq!(runs, [run("Body", false), run("12", true)]);
-    let (line, runs) = mixed_directions("1 TV\n1 Ty\n(12) Tx\n0 Ty\n0 TV", " Body", true);
+    let (line, runs) = mixed_directions("1 Tv\n1 Ty\n(12) Tx\n0 Ty\n0 Tv", " Body", true);
     assert!(!line.vertical);
     assert_eq!(runs, [run("12", true), run(" Body", false)]);
     // The horizontal type can be in a Kumi block as well.
-    let (line, runs) = mixed_directions("0 TV\n1 Ty\n(Body) Tx\n1 TV", "12", true);
+    let (line, runs) = mixed_directions("0 Tv\n1 Ty\n(Body) Tx\n1 Tv", "12", true);
     assert!(!line.vertical);
     assert_eq!(runs, [run("Body12", true)]);
-    let (line, runs) = mixed_directions("1 TV\n1 Ty\n(12) Tx\n0 TV", " Body", true);
+    let (line, runs) = mixed_directions("1 Tv\n1 Ty\n(12) Tx\n0 Tv", " Body", true);
     assert!(!line.vertical);
     assert_eq!(runs, [run("12 Body", true)]);
     // Kumi blocks of vertical type alone stay vertical, whatever direction a space around them has.
-    let (blocks, runs) = mixed_directions("1 TV\n1 Ty\n(12) Tx\n0 TV\n( ) Tx\n1 TV", "34", false);
+    let (blocks, runs) = mixed_directions("1 Tv\n1 Ty\n(12) Tx\n0 Tv\n( ) Tx\n1 Tv", "34", false);
     assert!(blocks.vertical);
     assert_eq!(runs, [run("12 34", true)]);
     // With vertical type in another paragraph, it is a column.
-    let (column, runs) = mixed_directions("0 TV\n(10) Tx\n1 TV\n1 Ty\n(12) Tx\n0 Ty\n(\\r) Tx", "A", false);
+    let (column, runs) = mixed_directions("0 Tv\n(10) Tx\n1 Tv\n1 Ty\n(12) Tx\n0 Ty\n(\\r) Tx", "A", false);
     assert!(column.vertical);
     assert_eq!(runs, [run("1012", true), run("\nA", false)]);
-    let (alone, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(1) Tx\n1 TV\n(\\r) Tx\n1 Ty", "1998", false);
+    let (alone, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\n(1) Tx\n1 Tv\n(\\r) Tx\n1 Ty", "1998", false);
     assert!(alone.vertical);
     assert_eq!(runs, [run("A", false), run("1", true), run("\n", false), run("1998", true)]);
-    let (recorded, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n1 TY\n(eleven char) Tx\n0 TY\n1 TV", "B", false);
+    let (recorded, runs) = mixed_directions("1 Tv\n(A) Tx\n0 Tv\n1 TY\n(eleven char) Tx\n0 TY\n1 Tv", "B", false);
     assert!(recorded.vertical);
     assert_eq!(runs, [run("A", false), run("eleven char", true), run("B", false)]);
 }
@@ -9333,8 +9333,8 @@ fn legacy_origins(t: &vectorcraft_doc::TextObject) -> Vec<(f64, f64)> {
 }
 
 /// `Ty` (§15.3.4) marks the characters of a Kumi block in vertical and in horizontal type, `TY`
-/// marks them in horizontal type, and `Tv` keeps Roman characters upright in vertical type; `Tv`
-/// may come inside the text path. All three last into the next text object.
+/// marks them in horizontal type, and `0 TV` keeps Roman characters upright in vertical type, as they
+/// are without a `TV`, while `1 TV` rotates them. All three last into the next text object.
 #[test]
 fn legacy_type_keeps_kumi_blocks_and_upright_roman_characters() {
     let runs = |art: &str| -> Vec<(String, bool, bool)> {
@@ -9343,24 +9343,29 @@ fn legacy_type_keeps_kumi_blocks_and_upright_roman_characters() {
     };
     let kumi = |begin: &str, end: &str| point_type(&format!("(A) Tx\n{begin}\n(12) Tx\n{end}"), "B");
     let marked = vec![("A".to_string(), false, false), ("12".to_string(), true, false), ("B".to_string(), false, false)];
-    assert_eq!(runs(&format!("1 TV\n{}", kumi("1 Ty", "0 Ty"))), marked);
+    assert_eq!(runs(&format!("1 Tv\n1 TV\n{}", kumi("1 Ty", "0 Ty"))), marked);
     assert_eq!(runs(&kumi("1 Ty", "0 Ty")), marked);
     assert_eq!(runs(&kumi("1 TY", "0 TY")), marked);
     assert!(!legacy_texts(&kumi("1 TY", "0 TY"))[0].vertical);
     // `TY` records a block that the set text doesn't show: vertical type opens without it, and the
     // block starts again in the next horizontal object.
     let unmarked = vec![("A12B".to_string(), false, false)];
-    assert_eq!(runs(&format!("1 TV\n{}", kumi("1 TY", "0 TY"))), unmarked);
-    let recorded = legacy_texts(&format!("1 TV\n1 TY\n{}0 TV\n{}", point_type("", "A"), point_type("", "B")));
+    assert_eq!(runs(&format!("1 Tv\n1 TV\n{}", kumi("1 TY", "0 TY"))), unmarked);
+    let recorded = legacy_texts(&format!("1 Tv\n1 TY\n{}0 Tv\n{}", point_type("", "A"), point_type("", "B")));
     assert_eq!((recorded[0].runs[0].style.tate_chu_yoko, recorded[1].runs[0].style.tate_chu_yoko), (false, true));
-    let upright = point_type("(a) Tx\n1 Tv", "b");
-    assert_eq!(runs(&format!("1 TV\n{upright}")), [("a".to_string(), false, false), ("b".to_string(), false, true)]);
-    let in_path = point_type("", "c").replace("0 Tp\nTP", "0 Tp\n1 Tv\nTP");
-    assert_eq!(runs(&in_path), [("c".to_string(), false, true)]);
-    assert_eq!(runs(&point_type("1 Tv\n(a) Tx\n0 Tv", "b")), [("a".to_string(), false, true), ("b".to_string(), false, false)]);
+    // The characters before the file's first `TV` are upright.
+    let turned = point_type("(a) Tx\n1 TV\n(b) Tx\n0 TV", "c");
+    let each = [("a".to_string(), false, true), ("b".to_string(), false, false), ("c".to_string(), false, true)];
+    assert_eq!(runs(&format!("1 Tv\n{turned}")), each);
+    assert_eq!(runs(&turned), each);
+    // Without a `TV`, vertical type has the mark and horizontal type doesn't.
+    assert_eq!(runs(&point_type("1 Tv", "a")), [("a".to_string(), false, true)]);
+    assert_eq!(runs(&point_type("", "a")), [("a".to_string(), false, false)]);
+    let trailing = point_type("", "a").replace("TO\n", "1 TV\nTO\n");
+    assert_eq!(runs(&trailing), [("a".to_string(), false, false)]);
     // Each one lasts into the next text object.
-    for (op, kept) in [("Ty", (true, false)), ("TY", (true, false)), ("Tv", (false, true))] {
-        let texts = legacy_texts(&format!("{}{}", point_type(&format!("1 {op}"), "a"), point_type("", "b")));
+    for (op, kept) in [("1 Ty", (true, false)), ("1 TY", (true, false)), ("0 TV", (false, true))] {
+        let texts = legacy_texts(&format!("{}{}", point_type(op, "a"), point_type("", "b")));
         let st = &texts[1].runs[0].style;
         assert_eq!((st.tate_chu_yoko, st.standard_vertical_roman), kept, "{op}");
     }
@@ -9369,7 +9374,7 @@ fn legacy_type_keeps_kumi_blocks_and_upright_roman_characters() {
     let in_horizontal = &legacy_texts(&kumi("1 Ty", "0 Ty"))[0];
     assert_eq!(legacy_origins(in_horizontal), legacy_origins(plain));
     // Two blocks with nothing between them open as one block.
-    let vertical = |attrs: &str, text: &str| legacy_texts(&format!("1 TV\n{}", point_type(attrs, text))).remove(0);
+    let vertical = |attrs: &str, text: &str| legacy_texts(&format!("1 Tv\n{}", point_type(attrs, text))).remove(0);
     let two = vertical("1 Ty\n(AB) Tx\n0 Ty\n1 Ty", "CD");
     let one = vertical("1 Ty", "ABCD");
     assert_eq!(legacy_origins(&two), legacy_origins(&one));
@@ -9378,6 +9383,29 @@ fn legacy_type_keeps_kumi_blocks_and_upright_roman_characters() {
     assert!(!digits.runs[0].style.tate_chu_yoko);
     assert_eq!(legacy_origins(&digits), legacy_origins(&vertical("1 Ty", "12")));
     assert_ne!(legacy_origins(&vertical("", "AB")), legacy_origins(&vertical("1 Ty", "AB")));
+}
+
+/// Vertical type as version 8 to 10 files hold it: a text object for each character, `1 Tv` between
+/// its `Tp` and `TP`, `0 TV` before the character, and punctuation in the vertical forms of the
+/// `83pv-RKSJ-H` encoding. Each opens as vertical type on the column's center line at its `Tp`, with
+/// the ordinary character, and horizontal type after it (`0 Tv`) opens horizontal.
+#[test]
+fn legacy_vertical_type_set_character_by_character_opens_vertical() {
+    let one = |tv: &str, y: &str, code: &str| {
+        point_type("0 TV", code).replace("10 50 0 Tp\nTP", &format!("60 {y} 0 Tp\n{tv}\nTP")).replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H")
+    };
+    let art = [one("1 Tv", "90", "\\223\\372"), one("1 Tv", "78", "\\353\\102"), one("0 Tv", "40", "\\223\\372")].concat();
+    let r = legacy_read(&art);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let texts = art_texts(&r.doc);
+    let mut read: Vec<(String, bool)> = texts.iter().map(|t| (t.plain_text(), t.vertical)).collect();
+    read.sort();
+    assert_eq!(read, [("。".to_string(), true), ("日".to_string(), false), ("日".to_string(), true)]);
+    // `Tp`'s (60, 90) is the document's (60, 10) on the 100 pt tall artboard.
+    let first = texts.iter().find(|t| t.vertical && t.plain_text() == "日").unwrap();
+    let bounds = first.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), first).bounds);
+    assert!(bounds.x0 < 60.0 && bounds.x1 > 60.0, "{bounds:?}");
+    assert!((bounds.y0 - 10.0).abs() < 1.0 && bounds.y1 > 15.0, "{bounds:?}");
 }
 
 /// A legacy attribute whose operands are missing, are not numbers, or are flags other than 0 and
@@ -9399,14 +9427,14 @@ fn legacy_type_attributes_with_bad_operands_stay_as_they_were() {
     assert_eq!(texts[0].para_at(0).burasagari, vectorcraft_doc::Burasagari::Forced, "binding punctuation stays on");
     let texts = legacy_texts(&point_type("0 Tg\n4 Tg\n-1 Tg\n2.5 Tg", "Hi"));
     assert_eq!(texts[0].para_at(0).burasagari, vectorcraft_doc::Burasagari::None, "binding punctuation stays off");
-    let texts = legacy_texts(&point_type("1 TV\n1 Tv\n1 Ty\n2 TV\n/x TV\nTV\n-1 Tv\n(x) Tv\n0.5 Ty\n2 TY", "Hi"));
+    let texts = legacy_texts(&point_type("1 Tv\n0 TV\n1 Ty\n2 Tv\n/x Tv\nTv\n-1 TV\n(x) TV\n0.5 Ty\n2 TY", "Hi"));
     let st = &texts[0].runs[0].style;
     assert!(texts[0].vertical && st.standard_vertical_roman && st.tate_chu_yoko);
-    let texts = legacy_texts(&point_type("2 TV\n-1 TV\n2 Tv\n-1 Tv\n0.5 Ty\n-1 Ty\n2 TY\n-1 TY\n1 TY\n2 TY\n0.5 TY", "Hi"));
+    let texts = legacy_texts(&point_type("2 Tv\n-1 Tv\n1 TV\n2 TV\n-1 TV\n0.5 Ty\n-1 Ty\n2 TY\n-1 TY\n1 TY\n2 TY\n0.5 TY", "Hi"));
     let st = &texts[0].runs[0].style;
     assert!(!texts[0].vertical && !st.standard_vertical_roman);
     assert!(st.tate_chu_yoko, "`TY` stays on");
-    let texts = legacy_texts(&point_type("2 TV\n-1 TV\n2 Tv\n-1 Tv\n0.5 Ty\n-1 Ty\n2 TY\n-1 TY", "Hi"));
+    let texts = legacy_texts(&point_type("2 Tv\n-1 Tv\n2 TV\n-1 TV\n0.5 Ty\n-1 Ty\n2 TY\n-1 TY", "Hi"));
     assert!(!texts[0].runs[0].style.tate_chu_yoko);
     // A scale or leading pair with a bad operand leaves both as they were; one operand is the
     // horizontal scale (or the leading) of the format before version 7.

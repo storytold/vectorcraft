@@ -2,8 +2,8 @@
 //! text paths (`a b c d tx ty startPt Tp`, an area's frame, one for each linked area, or the path
 //! type runs along, `TP`), the modal character and paragraph attributes
 //! (`Tr Tf Ts Tz Tt TA Tl Ta Ti`, and §15.4.7 and §22's letter and word spacing `TC TW`, hanging
-//! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`, and §15.3.4's writing direction `TV`,
-//! Roman character rotation `Tv`, Kumi blocks `Ty TY`, and binding punctuation and the repeat
+//! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`, and §15.3.4's writing direction `Tv`,
+//! Roman character rotation `TV` (the specification has the two the other way round), Kumi blocks `Ty TY`, and binding punctuation and the repeat
 //! character `Tg`, and §22.6's hyphenation language `XL`), the paint style, the characters (`Tx`,
 //! `Tj`, overflow `TX`; `\r` ends a paragraph), manual kerning pairs (`Tk`, overflow `TK`) and
 //! discretionary hyphens (`T+`, `T-`, read as soft hyphens). The line breaking value `TG` and the
@@ -102,7 +102,7 @@ const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 const MAX_STYLES: usize = MAX_CHARS * 64;
 /// The warning when [`MAX_STYLES`] leaves part of a run's style out ([`TypeTotals::kept`]).
 const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
-/// The warning when `TV` changes inside a text object and a horizontal block of it doesn't open as
+/// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
 /// The warning when a visible text object is read while a line breaking value (`TG`) is set.
@@ -157,7 +157,7 @@ struct ParaRun {
 /// where it was read.
 #[derive(Debug)]
 struct PendingBreak {
-    /// `TV` at the break.
+    /// `Tv` at the break.
     vertical: bool,
     /// [`TypeState::japanese_layout`] at the break.
     japanese_layout: bool,
@@ -197,9 +197,11 @@ pub(super) struct LegacyText {
     clips: bool,
     /// Characters were set with Japanese layout rules ([`TypeState::japanese_layout`]).
     japanese_layout: bool,
+    /// Characters were set after the file's first [`TypeState::upright_roman`].
+    rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
-    /// `TV` (true: vertical) at each character of `runs`, by how many in a row have the same.
+    /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
     /// before the next character, which starts the line.
@@ -238,7 +240,7 @@ impl LegacyText {
         self.paras.push(ParaRun { style, count: 1, tabs_version });
     }
 
-    /// The next `count` characters added to `runs` were set with `TV` `vertical`.
+    /// The next `count` characters added to `runs` were set with `Tv` `vertical`.
     fn add_direction(&mut self, vertical: bool, count: usize) {
         match self.directions.last_mut() {
             _ if count == 0 => {}
@@ -495,7 +497,7 @@ fn half_widths(c: char) -> usize {
 ///
 /// Type set all in one direction keeps it. With both directions the type opens vertical and its
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
-/// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
+/// horizontal type (`0 Tv`) the same orientation. A horizontal block ends at a vertical character, a
 /// tab, a forced line break (U+2028) or a paragraph's end, and the spaces around it stay in the
 /// column. So a space set vertically parts two blocks, while one set horizontally between their
 /// characters is part of a single block and counts toward its length. Another control character draws nothing and ends no block, whatever its direction. A Kumi
@@ -793,8 +795,15 @@ pub(super) struct TypeState {
     tabs_version: u64,
     /// `Tr`.
     render: i64,
-    /// `TV`: vertical writing.
+    /// `Tv`: vertical writing.
     vertical: bool,
+    /// `TV`: Roman characters stand upright in vertical writing. None before the file's first one: they
+    /// do then too, but not in a file VectorCraft wrote, and a horizontal text object that ends before
+    /// the first one has no mark for it ([`Reader::end_text`]).
+    upright_roman: Option<bool>,
+    /// The header names VectorCraft (`%%Creator`) or its procedure set ([`crate::legacy_ai::PROCSET`]):
+    /// VectorCraft's files have no vertical type.
+    pub(super) own_file: bool,
     /// `TY`: a Kumi block recorded for later use, which horizontal type keeps as its mark.
     kumi_recorded: bool,
     /// A line breaking value (`TG`) was read: VectorCraft has no setting for it.
@@ -838,6 +847,8 @@ impl Default for TypeState {
             tabs_version: 0,
             render: 0,
             vertical: false,
+            upright_roman: None,
+            own_file: false,
             kumi_recorded: false,
             line_breaking: false,
             japanese_layout: false,
@@ -1410,17 +1421,24 @@ impl Reader<'_> {
                 h.before_last = letters(tail, 1.0, 15.0);
                 h.hyphen_limit = if limit { letters(max, 0.0, 25.0) } else { 0 };
             }
-            // `direction TV` (§15.3.4): 0 horizontal, 1 vertical.
-            "TV" => {
-                if let Some(on) = n0.and_then(flag) {
-                    st.vertical = on;
-                }
-            }
-            // `rotation Tv`: in vertical writing, 0 rotates Roman characters 90 degrees clockwise and
-            // 1 keeps them upright.
+            // `Tv`: 0 horizontal writing, 1 vertical. The specification (§15.3.4) gives this meaning to
+            // `TV`; the files use the two operators the other way round, and so do the procedures that
+            // version 8 files define for them. Files VectorCraft wrote hold no vertical type: a `Tv`
+            // in one is the mark that Roman characters stand upright.
             "Tv" => {
                 if let Some(on) = n0.and_then(flag) {
-                    st.style.standard_vertical_roman = on;
+                    if st.own_file {
+                        st.upright_roman = Some(on);
+                    } else {
+                        st.vertical = on;
+                    }
+                }
+            }
+            // `TV`: in vertical writing, 1 rotates Roman characters 90 degrees clockwise and 0 keeps
+            // them upright.
+            "TV" => {
+                if let Some(on) = n0.and_then(flag) {
+                    st.upright_roman = Some(!on);
                 }
             }
             // `kumi Ty`: 1 begins a Kumi block and 0 ends it.
@@ -1572,10 +1590,12 @@ impl Reader<'_> {
         let gs = &self.gs;
         let mut style = st.style.clone();
         style.tate_chu_yoko |= st.kumi_recorded && !st.vertical;
+        style.standard_vertical_roman = st.upright_roman.unwrap_or(!st.own_file);
         // Characters in modes 4 to 7 make the whole text object the mask, not each run (§5.7); 7
         // paints nothing, nor does 3 (invisible).
         t.clips |= (4..=7).contains(&st.render);
         t.japanese_layout |= st.japanese_layout;
+        t.rotation_set |= st.upright_roman.is_some();
         let (fill, stroke) = match st.render {
             0 | 4 => (true, false),
             1 | 5 => (false, true),
@@ -1701,6 +1721,12 @@ impl Reader<'_> {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
         let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.totals);
+        // Horizontal type set before the file's first `TV` has no mark for upright Roman characters.
+        if !vertical && !t.rotation_set {
+            for run in &mut t.runs {
+                run.style.standard_vertical_roman = false;
+            }
+        }
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
@@ -1900,7 +1926,7 @@ mod tests {
     type Marks = Vec<(String, bool)>;
 
     /// Settle the direction of a text object in `style` with the characters `parts`, each set with
-    /// `TV` its flag: its runs, and what [`settle_direction`] gives.
+    /// `Tv` its flag: its runs, and what [`settle_direction`] gives.
     fn settled(parts: &[(&str, bool)], style: &CharStyle, totals: &mut TypeTotals) -> (Marks, (bool, bool)) {
         let mut t = LegacyText::default();
         for (text, vertical) in parts {

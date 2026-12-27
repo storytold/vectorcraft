@@ -37,9 +37,12 @@
 //!   `Ts Tz Tt TA Tl Ta Ti` and its characters `(…) Tx` (`\r` ends a paragraph), with manual
 //!   kerning as `0 value Tk` after each character that has it and before a paragraph's first
 //!   character that has space before it (§15.4.6.1) and soft hyphens as `T+` (§15.4.10.1), `TO`. Standard
-//!   Vertical Roman Alignment is written as `1 Tv` and `0 Tv`, and Tate-chu-yoko in horizontal
-//!   type as a Kumi block recorded for later use, `1 TY` … `0 TY` (§15.3.4); neither operator is
-//!   written for type that has neither mark. A paragraph's Force burasagari (binding punctuation)
+//!   Vertical Roman Alignment is written as `0 TV` where it turns on and `1 TV` where it turns off.
+//!   A text object with the mark on some characters also writes `1 TV` before characters without it
+//!   that come first.
+//!   Tate-chu-yoko in horizontal type is written as a Kumi block recorded for later use, `1 TY` …
+//!   `0 TY` (§15.3.4). A file whose type has neither mark has neither operator.
+//!   A paragraph's Force burasagari (binding punctuation)
 //!   and Kurikaeshi Moji Shori (the repeat character) are written as `0` to `3 Tg` (§15.3.4) where
 //!   they change, and not for a file whose type has neither. A paragraph's letter spacing (`TC`) and
 //!   word spacing (`TW`, §15.4.7.1), Roman Hanging Punctuation (`Tq`, §15.3.2), hyphenation (`Th`) and
