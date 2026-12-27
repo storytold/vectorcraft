@@ -3056,6 +3056,7 @@ fn gradients_with_a_stop_that_is_not_process_cmyk_are_not_cmyk_images() {
     let w = written(&out.bytes);
     assert_eq!(w.len(), 1, "{w:?}");
     assert_eq!(w[0].space, "DeviceN");
+    // test-lint: allow copied-message several warnings have these words, and the test is that none of them is given
     assert!(!out.warnings.iter().any(|m| m.contains("written in process colors")), "{:?}", out.warnings);
     // A stop of a global process swatch is written as its CMYK color.
     let mut d = gradient_doc(ColorMode::Cmyk, drawn_as_pixels(GradientKind::Linear, vec![cyan(), stop], true));

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
+use crate::import::native::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
 
 /// `data` as ASCII85, up to the `~>`.
 pub(super) fn ascii85(data: &[u8]) -> String {
@@ -224,7 +225,7 @@ fn what_the_layers_cant_say_keeps_the_page_when_it_shows_and_not_when_it_doesnt(
     let shown = native(&layer("Art", true, &format!("{}\n0 0 0 1 0 0 Zq", square(10, 10))));
     let r = import(&eps(&page_square(10, 10), &shown)).unwrap();
     assert_eq!(names(&r.document), ["Layer 1"]);
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("`Zq`")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("`Zq`")), "{:?}", r.warnings);
     // On a hidden layer it only costs that layer's look.
     let hidden = native(&(layer("Art", true, &square(10, 10)) + &layer("Old", false, "0 0 0 1 0 0 Zq")));
     let r = import(&eps(&page_square(10, 10), &hidden)).unwrap();
@@ -2844,7 +2845,7 @@ fn type_in_a_symbols_art_comes_in_in_the_symbol() {
     let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(false));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
-    assert!(!r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
     assert_eq!(symbol_names(&r.document), ["Tag", "Outer", "Dot"], "{:?}", r.warnings);
     let mut texts = vec![];
     symbol_texts(&r.document.symbols[0].art, &mut texts);
@@ -2887,7 +2888,7 @@ fn typed_symbol_defs_and(more: &str) -> String {
 
 /// The note in `warnings` that names the symbols left out for their type.
 fn left_out_symbols(warnings: &[String]) -> Vec<&str> {
-    warnings.iter().filter(|w| w.starts_with("symbols with type that wasn't made")).map(String::as_str).collect()
+    warnings.iter().filter(|w| w.starts_with(SYMBOLS_LEFT_OUT)).map(String::as_str).collect()
 }
 
 /// A symbol that no instance uses, with type of a story that the text document doesn't have, is left out
@@ -2902,7 +2903,7 @@ fn an_unused_symbol_whose_type_is_not_made_is_left_out_alone() {
     let alone = crate::ai_alone(&private(&art)).unwrap();
     for (what, d, warnings) in [("with a page", &r.document, &r.warnings), ("without", &alone.0, &alone.1)] {
         assert_eq!(names(d), ["Back", "Spare"], "{what}: {warnings:?}");
-        assert!(!warnings.iter().any(|w| w.contains("layers weren't read")), "{what}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{what}: {warnings:?}");
         assert_eq!(symbol_names(d), ["Tag", "Outer", "Dot"], "{what}: {warnings:?}");
         let mut texts = vec![];
         symbol_texts(&d.symbols[0].art, &mut texts);
@@ -2928,7 +2929,7 @@ fn an_instance_of_a_symbol_whose_type_is_not_made_comes_in_as_the_pages_art() {
     );
     for (what, text, read) in [("a frame", symbol_area_object(0, (10.0, 20.0, 50.0, 40.0)), true), ("a missing story", text_object(9), false)] {
         let r = import(&eps(&page, &native_with_a_bad_symbol(&text, 2.0, &instances))).unwrap();
-        let unread = r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("symbol holds type"));
+        let unread = r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("symbol holds type"));
         assert_eq!(unread, !read, "{what}: {:?}", r.warnings);
         assert_eq!(symbol_names(&r.document), ["Good"], "{what}: {:?}", r.warnings);
         if !read {
@@ -2989,7 +2990,7 @@ fn a_good_symbol_stays_beside_a_bad_one_unless_their_art_meets() {
         let art = native_with_a_bad_symbol(&text, 2.0, &format!("0 Ae\nu\n{members}U\n{state}"));
         let page = format!("{} {} {}", page_square(10, 80), red(18, 48), red(x - 2, y - 2));
         let r = import(&eps(&page, &art)).unwrap();
-        let unread = r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("symbol holds type"));
+        let unread = r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("symbol holds type"));
         assert_eq!(unread, !read, "{what}: {:?}", r.warnings);
         assert_eq!(symbol_names(&r.document), ["Good"], "{what}: {:?}", r.warnings);
         if read {
@@ -3288,7 +3289,7 @@ fn page_type_where_an_instance_shows_its_symbols_type_is_that_type() {
     assert!(all_texts(&r.document).is_empty(), "{:?}", r.warnings);
     assert_eq!(symbol_names(&r.document), ["Tag", "Outer", "Dot"], "{:?}", r.warnings);
     let r = import(&eps(&page(80.0), &art)).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
 
     // The PDF part keeps the type of the hidden layer alongside the shown symbol type.
     let layers = layers + &layer("Spare", false, &text_object(2));
@@ -3322,7 +3323,7 @@ fn page_type_of_a_symbol_instance_is_accounted_for_alongside_made_layer_type() {
     let r = import(&eps(&page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Notes"]);
-    assert!(!r.warnings.iter().any(|w| w.contains("layers weren't read") || w.contains("left out")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) || w.contains("left out")), "{:?}", r.warnings);
 }
 
 /// The page supplies the type when a shown layer slot has no story in the text document and
@@ -3338,7 +3339,7 @@ fn page_type_of_a_symbol_instance_leaves_layers_unread_when_layer_type_is_not_ma
         page_square(10, 10)
     );
     let r = import(&eps(&page, &art)).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("share its page")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("share its page")), "{:?}", r.warnings);
 }
 
 /// Hidden page type drawn by a symbol instance can't supply an unmade hidden layer slot, even
@@ -3370,7 +3371,7 @@ fn hidden_page_type_of_a_symbol_instance_leaves_layers_unread_when_hidden_layer_
         let layers = layer("Art", true, &shown_art) + &spare;
         let art = native_with_text(&format!("{}{layers}", typed_symbol_defs()), &symbol_text_document(true));
         let (_, warnings, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0).unwrap();
-        assert!(!read && warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("share its page")), "{warnings:?}");
+        assert!(!read && warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("share its page")), "{warnings:?}");
     }
 }
 
@@ -3389,7 +3390,7 @@ fn symbols_that_repeat_a_story_past_the_limit_leave_the_layers_unread() {
     ] {
         let art = native_with_text(&format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{layers}"), &doc);
         let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{what}: {:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("too much text")), "{what}: {:?}", r.warnings);
     }
 }
 
@@ -3592,7 +3593,7 @@ fn type_in_opacity_masks_past_the_limit_is_turned_down_before_its_story_is_decod
         let file = eps(&page_square(10, 10), &art);
         crate::import::ate::STORIES_DECODED.set(0);
         let r = import(&file).unwrap();
-        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{what}: {:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("too much text")), "{what}: {:?}", r.warnings);
         assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
     }
 }
@@ -3774,7 +3775,7 @@ fn type_in_patterns_tiles_past_the_limit_is_turned_down_before_its_story_is_deco
         let file = eps(&page_square(10, 10), &native_with_text(&format!("{}{layers}", typed_tile(&tile)), &doc));
         crate::import::ate::STORIES_DECODED.set(0);
         let r = import(&file).unwrap();
-        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{what}: {:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("too much text")), "{what}: {:?}", r.warnings);
         assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
     }
 }
@@ -3837,7 +3838,7 @@ fn type_past_the_limits_is_turned_down_before_its_stories_are_decoded() {
         crate::import::ate::STORIES_DECODED.set(0);
         let r = import(&file).unwrap();
         assert!(r.warnings.iter().any(|w| w.contains(note)), "{what}: {:?}", r.warnings);
-        let unread = r.warnings.iter().any(|w| w.contains("layers weren't read"));
+        let unread = r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD));
         assert_eq!(unread, note == "too much text", "{what}: {:?}", r.warnings);
         assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
     }
@@ -4043,7 +4044,7 @@ fn scaled_type_in_a_symbol_is_matched_where_it_draws() {
     ] {
         let page = format!("{} 0 0 0 1 setcmykcolor /Helvetica findfont {font} setfont 25 {y} moveto (Hi) show", page_square(10, 10));
         let r = import(&eps(&page, &labels_in_a_symbol(&[("Hi", style, matrix)], "", ""))).unwrap();
-        assert!(!r.warnings.iter().any(|w| w.contains("layers weren't read")), "{what}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{what}: {:?}", r.warnings);
     }
 }
 
@@ -5599,7 +5600,7 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     pdf.artboards.push(page);
     let squares = |d: &Document| d.layers[0].children().unwrap().iter().map(|n| n.visual_bounds().unwrap().origin()).collect::<Vec<_>>();
     let (d, w, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), pdf.clone(), vec![], false, false, 1.0).unwrap();
-    assert!(!read && w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
+    assert!(!read && w.iter().any(|w| w.contains(LAYERS_UNREAD)), "{w:?}");
     let rects: Vec<_> = d.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(rects, [craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0)]);
     let board_names: Vec<_> = d.artboards.iter().map(|a| a.name.as_str()).collect();
@@ -5649,7 +5650,7 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_active_artboard() {
     pdf.artboards.push(page);
     let opened = |before: &str, active: &str| {
         let (d, w, read) = crate::layered_ai(&private(&unread(before, active)), pdf.clone(), vec![], false, false, 1.0).unwrap();
-        assert!(!read && w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
+        assert!(!read && w.iter().any(|w| w.contains(LAYERS_UNREAD)), "{w:?}");
         d.opened_artboard
     };
     let stops = "%_/Array :\n%_/Dictionary :\nLB\n";
@@ -5700,7 +5701,7 @@ fn an_ai_file_with_no_layers_keeps_its_active_artboard() {
         let data = no_layers(active);
         assert!(!data.contains("%AI5_BeginLayer"));
         let (d, w, read) = crate::layered_ai(&private(&data), pdf.clone(), vec![], false, false, 1.0).unwrap();
-        assert!(!read && !w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
+        assert!(!read && !w.iter().any(|w| w.contains(LAYERS_UNREAD)), "{w:?}");
         assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), pdf.artboards.iter().map(|a| a.rect).collect::<Vec<_>>());
         d.opened_artboard
     };
@@ -7464,7 +7465,7 @@ fn type_of_the_page_that_no_story_places_goes_to_a_text_object_that_cant_be_made
     // Every text object's type made: the page's "Extra" is in none of them, so the file comes in as its page.
     let doc = text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let r = import(&eps(page, &native_with_text(&layer("Art", true, &text_object(0)), &doc))).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
 }
 
 /// A story whose first frame's type is made and whose second frame's can't be: the page's type of
@@ -8248,7 +8249,7 @@ fn an_object_the_page_doesnt_draw_makes_the_file_come_in_as_its_page() {
     let art = native(&layer("Back", true, &(square(10, 10) + "\n" + extra)));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     assert_eq!(names(&r.document), ["Back", "Layer 1"], "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("differs from the page's")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("differs from the page's")), "{:?}", r.warnings);
 }
 
 /// An RGB file saved with its page in CMYK opens from its layers, in RGB, when they draw as the page
@@ -8323,7 +8324,7 @@ fn art_the_layers_print_outside_an_eps_page_of_its_art_makes_it_come_in_as_its_p
     // A square the layers print far from it: the page would have it.
     let r = import(&file(&layer("Far", true, &square(80, 80)))).unwrap();
     assert_eq!(names(&r.document), ["Art", "Far", "Layer 1"], "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
     // Hidden, or on a layer that doesn't print, the page doesn't have it.
     let r = import(&file(&layer("Far", false, &square(80, 80)))).unwrap();
     assert_eq!(names(&r.document), ["Art", "Far"], "{:?}", r.warnings);
@@ -8366,7 +8367,7 @@ fn type_asked_for_as_outlines_leaves_a_file_whose_type_shows_as_its_pdf_part() {
     let shown = native_with_text(&layer("Art", true, &(square(10, 10) + "\n" + &text_object(0))), &doc);
     let (d, w, _) = crate::layered_ai(&private(&shown), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
     assert_eq!(names(&d), ["Layer 1"], "{w:?}");
-    assert!(w.iter().any(|w| w.contains("layers weren't read") && w.contains("outlines")), "{w:?}");
+    assert!(w.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("outlines")), "{w:?}");
     // Type only on a hidden layer: the layers come in.
     let hidden = native_with_text(&(layer("Art", true, &square(10, 10)) + &layer("Notes", false, &text_object(0))), &doc);
     let (d, w, _) = crate::layered_ai(&private(&hidden), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
@@ -8597,7 +8598,7 @@ fn visible_threaded_path_glyphs_keep_the_native_layer() {
     // An unrelated rectangle the native layer lacks still makes the page artwork differ.
     let mismatched = format!("{page} 1 0 0 setrgbcolor 80 80 moveto 95 80 lineto 95 95 lineto 80 95 lineto closepath fill");
     let r = import(&eps(&mismatched, &art)).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
 }
 
 /// A wrap object at the right of the preceding area frame does not change its word or the later path frame's glyphs.
@@ -9482,7 +9483,7 @@ fn type_drawn_in_another_font_keeps_the_layers() {
     // A square the page doesn't draw, away from the type: the file comes in as its page.
     let block = "0 0 0 1 k\n80 5 m\n90 5 L\n90 15 L\n80 15 L\nf\n";
     let r = import(&eps(page, &native_with_text(&layer("Art", true, &format!("{block}{objects}")), &doc))).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
 }
 
 /// Type laid out from the text document where the page draws nothing is art the page lacks, even
@@ -9497,7 +9498,7 @@ fn type_the_page_doesnt_draw_on_bare_page_still_differs() {
     let objects: String = (0..15).map(text_object).collect();
     let page = "0 0 0 1 setcmykcolor /Helvetica findfont 14 scalefont setfont 58.5 61.5 moveto (Hi there) show";
     let r = import(&eps(page, &native_with_text(&layer("Art", true, &objects), &doc))).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("layers weren't read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
 }
 
 /// A hidden text object whose type the text document can't make takes the page's hidden type, as

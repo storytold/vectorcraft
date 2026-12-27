@@ -488,7 +488,7 @@ fn art_of_a_hidden_layer_stays_hidden_in_one_group_with_other_art() {
         let printed: Vec<Color> = colors_by_print(&r.document).into_iter().filter(|(_, prints)| *prints).map(|(c, _)| c).collect();
         assert_eq!(printed, shows[shows.len() - prints..], "{content}");
         assert_eq!(r.warnings.iter().any(|w| w.contains(PRINTS)), warns, "{content}");
-        let moved = r.warnings.iter().any(|w| w.contains("went to that art's layer as a hidden object"));
+        let moved = r.warnings.iter().any(|w| w == crate::import::HIDDEN_ART_MOVED);
         assert_eq!(moved, opacity < 1.0, "{content}");
         let own = r.document.layers.iter().find(|l| l.name.as_deref() == Some("Off")).map_or(vec![], |l| clip_groups(l));
         assert_eq!(own, if opacity < 1.0 { vec![] } else { vec![((40.0, 40.0), 1)] }, "{content}");

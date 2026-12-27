@@ -781,7 +781,7 @@ fn a_blended_type3_letter_over_itself_in_an_actual_text_span_is_told_with_a_warn
     for (between, told) in [("/M gs", true), ("0 0 1 rg", false), ("/M gs ET BT", false)] {
         let content = format!("1 0 0 rg /Span << /ActualText (XY) >> BDC BT {show} (a) Tj {between} {show} (a) Tj ET EMC");
         let report = import_with_report(&page(&content, ""), &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
-        let warnings = report.warnings.iter().filter(|w| w.contains("which they replace")).count();
+        let warnings = report.warnings.iter().filter(|w| *w == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
         assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
     }
 }

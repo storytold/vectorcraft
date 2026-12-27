@@ -389,6 +389,7 @@ pub(in crate::import) fn embedded_note(names: &BTreeSet<&str>) -> Option<String>
     if names.is_empty() {
         return None;
     }
+    // test-lint: allow silent-cut the text ends with how many more files there are
     let mut list = names.iter().take(MAX_NAMED).copied().collect::<Vec<&str>>().join(", ");
     if let Some(more) = names.len().checked_sub(MAX_NAMED).filter(|more| *more > 0) {
         list.push_str(&format!(" and {more} more"));
@@ -2439,13 +2440,13 @@ mod tests {
         assert!((resolver.resolve_string)("two.png", &opts).is_none());
         assert_eq!(files.left_out(), [linked_note()]);
         assert!((resolver.resolve_string)("filter.png", &opts).is_none());
-        assert!(files.left_out().iter().any(|note| note.starts_with("images linked from filters were left out")));
+        assert!(files.left_out().iter().any(|note| note.starts_with(LINKED_FROM_FILTER)));
         files.within.lock().unwrap().pop();
         files.linked_from_filter.store(false, Ordering::Relaxed);
         assert!((resolver.resolve_string)("two.png", &opts).is_none());
         let notes = files.left_out();
         assert!(notes.contains(&linked_note()));
-        assert!(notes.iter().any(|note| note.starts_with("images linked from filters were left out")));
+        assert!(notes.iter().any(|note| note.starts_with(LINKED_FROM_FILTER)));
     }
 
     /// Reading the SVG files the imported SVG links to, and their links, counts toward the

@@ -464,6 +464,7 @@ fn names(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
     };
     let all: Vec<&str> = told.values().filter_map(name).collect();
     let more = all.len().saturating_sub(MAX_NAMED);
+    // test-lint: allow silent-cut the text ends with how many more names there are
     let shown: Vec<String> = all.iter().take(MAX_NAMED).map(|n| format!("`{}`", n.chars().take(MAX_NAME).collect::<String>())).collect();
     let shown = shown.join(", ");
     if more > 0 { format!("{shown} and {more} more") } else { shown }

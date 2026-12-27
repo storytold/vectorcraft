@@ -18,7 +18,7 @@ pub(super) const MAX_LINKS: usize = 10_000;
 const MAX_PDF14_LINKS: usize = 8_191;
 
 /// The warning for the links left out past [`MAX_LINKS`] or [`MAX_PDF14_LINKS`].
-const TOO_MANY_LINKS: &str = "a page has more linked objects than a PDF page keeps links for: the rest aren't clickable";
+pub(crate) const TOO_MANY_LINKS: &str = "a page has more linked objects than a PDF page keeps links for: the rest aren't clickable";
 
 /// Most links in the structure tree of a PDF 1.4 file: its parent tree is one array with two values
 /// for each, and the PDF writer refuses an array longer than 8,191 there (the limit in the PDF
@@ -26,7 +26,7 @@ const TOO_MANY_LINKS: &str = "a page has more linked objects than a PDF page kee
 const MAX_PDF14_TAGGED_LINKS: usize = 4_095;
 
 /// The warning for the links left out of the structure tree past [`MAX_PDF14_TAGGED_LINKS`].
-const TOO_MANY_TAGGED_LINKS: &str =
+pub(crate) const TOO_MANY_TAGGED_LINKS: &str =
     "the file has more links than the structure tree of a PDF 1.4 file holds: the others written are clickable, but aren't in the structure tree";
 
 /// Does a link open `uri`? Web and mail URLs only, the ones the app's Browser button opens: a URL

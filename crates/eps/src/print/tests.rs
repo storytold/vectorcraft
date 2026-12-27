@@ -660,7 +660,7 @@ fn composite_jobs_show_the_colors_of_a_spot_ink_named_for_a_process_plate() {
     let ps = text(&out);
     assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
     assert!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 0.5 0] /C1 [0.2 0.4 0.8]"), "{ps}");
-    let warned = out.warnings.iter().filter(|w| w.contains("named for a process ink") && w.contains("composite print jobs")).count();
+    let warned = out.warnings.iter().filter(|w| *w == crate::scene::SPOT_GRADIENTS_RGB).count();
     assert_eq!(warned, 1, "{:?}", out.warnings);
 }
 

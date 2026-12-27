@@ -62,19 +62,19 @@ pub(super) const PATTERN_REUSE: u32 = 16;
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
-pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
+pub(crate) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
 
 /// Warning: [`MAX_OBJECTS`] left no room for the clip group of a clip larger than the artboard.
-pub(super) const CLIPS_LEFT_OUT: &str =
+pub(crate) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
 
 /// Warning: a group that can't be split by layer holds art on a layer that doesn't print and other
 /// art.
-pub(super) const WITHHELD_ART_PRINTS: &str =
+pub(crate) const WITHHELD_ART_PRINTS: &str =
     "some art on a layer that doesn't print is in one group with other art, so the whole group went to that art's layer, which prints";
 
 /// Warning: a group that can't be split by layer holds art of a hidden layer and other art.
-pub(super) const HIDDEN_ART_MOVED: &str =
+pub(crate) const HIDDEN_ART_MOVED: &str =
     "some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object";
 
 /// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
@@ -99,7 +99,7 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 /// Warning: a see-through glyph of text with replacement text is over one of its text object at the same
 /// place, which it replaces in the file, and the two could not go in one knockout group
 /// ([`super::builder`]).
-pub(super) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
+pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
 
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
@@ -116,17 +116,17 @@ pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the a
 
 /// Warning: a group with an opacity, a blend mode or a soft mask of its own, whose see-through objects,
 /// or the fill and stroke of one, overlap, is over other art of its knockout group.
-pub(super) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \
+pub(crate) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \
      the art below the group, which it should hide, may show through it";
 
 /// Warning: an object or a group with a soft mask stays inside a form with a transparency of its own, over
 /// other art of their knockout group.
-pub(super) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form with reduced opacity, a soft mask, a blend mode or isolation \
+pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form with reduced opacity, a soft mask, a blend mode or isolation \
      of its own in a knockout group, and can't take it from the form: the art below, which it should hide, may show through it";
 
 /// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group that a color key,
 /// an explicit mask or an image mask bounds.
-pub(super) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
      in a knockout group, the art under the clear parts of some images and image masks is hidden";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
