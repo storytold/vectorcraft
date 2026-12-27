@@ -240,6 +240,8 @@
 //! - `copied-message`: a test that looks for words copied from a message that has a constant, so a
 //!   change of the message breaks the test, or leaves it looking for words that nothing gives
 //!   ([`copied_message`]).
+//! - `shared-test`: a test in a file of helpers that two crates include, so it runs twice
+//!   ([`shared_test`]).
 //!
 //! Two rules read code that ships, for results that are not exact or not complete:
 //! - `inexact-turn`: a rotation by an angle in degrees that is made from radians, which leaves a
@@ -336,6 +338,7 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod shared_test;
 mod silent_cut;
 mod subset;
 mod tag_count;
@@ -468,6 +471,7 @@ pub enum Rule {
     CopiedMessage,
     InexactTurn,
     SilentCut,
+    SharedTest,
     NameScanInLoop,
     PairedSearch,
     RefusedBoolean,
@@ -547,6 +551,7 @@ impl Rule {
         Rule::CopiedMessage,
         Rule::InexactTurn,
         Rule::SilentCut,
+        Rule::SharedTest,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
         Rule::RefusedBoolean,
@@ -626,6 +631,7 @@ impl Rule {
             Rule::CopiedMessage => "copied-message",
             Rule::InexactTurn => "inexact-turn",
             Rule::SilentCut => "silent-cut",
+            Rule::SharedTest => "shared-test",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
@@ -801,6 +807,9 @@ impl Rule {
             }
             Rule::SilentCut => {
                 "add a warning, a note or an error where the rest is left out. If the function that calls this one gives it, or if nothing is lost, say so in an allow comment"
+            }
+            Rule::SharedTest => {
+                "move the test to the crate of its area (crates/engine-tests-* or crates/ui-egui-tests-*), beside the `include!` of this file, and leave only the helpers here"
             }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
@@ -3526,6 +3535,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
+    hits.extend(shared_test::hits(&file));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));

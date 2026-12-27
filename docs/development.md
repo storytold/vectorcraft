@@ -754,8 +754,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `crates/engine/src/tests`. In the four crates, the tests of `crates/engine/src/cmd/wand.rs` are in
   `src/cmd/wand.rs` or `src/cmd/wand/tests.rs`, and the same goes for the other files of the engine.
   Helpers that more than one of the four crates uses are in `crates/engine-test-support`; helpers that
-  the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
-  engine, run its own tests and those of the four crates;
+  the engine's own tests use too are in `crates/engine/src/tests/support`. Both sides compile those
+  files, so a test in one runs twice, and `cargo xtask test-lint` fails on it (`shared-test`), except in
+  the files of `support/shared`, which `crates/engine-test-support` includes and does not test. The
+  four crates turn on the same features as the engine's dev-dependencies, so that its dependencies
+  build once for all of them; `cargo xtask layers` fails when a package that both link has others in
+  the Linux or the macOS build. After a change to the engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
 - `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
   `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
@@ -798,7 +802,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   private item or field, or something that exists only in the interface's own test build, stays in
   `crates/ui-egui`; do not make an item public for a test. A helper that the interface's own tests and
   one test crate use is in `crates/ui-egui/src/tests/support`; one that several test crates use, or that
-  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. Inside the interface, code that runs otherwise in a test asks
+  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. The two checks of the engine's
+  test crates, `shared-test` and the one of their features, are also for these. Inside the interface, code that runs otherwise in a test asks
   `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
   has a test crate. After a change to the interface, run them all:
   `cargo nextest run -p vectorcraft-ui-egui -p 'vectorcraft-ui-egui-tests-*'`.
