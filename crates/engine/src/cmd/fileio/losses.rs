@@ -160,8 +160,11 @@ pub(super) fn document_losses<'a>(st: &'a DocState, target: &str, p: &Value) -> 
 
 /// Each file `st` was read from that holds something it lacks, and what.
 fn lossy_files(st: &DocState) -> impl Iterator<Item = (&str, &[String])> {
-    let first = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty()).map(|file| (file, st.import_losses.as_slice()));
-    first.into_iter().chain(st.other_losses.files.iter().map(|f| (f.file.as_str(), f.losses.as_slice())))
+    // The files of one import share its losses.
+    let imported = st.imported_from.iter().chain(&st.also_imported_from).filter(|_| !st.import_losses.is_empty());
+    imported
+        .map(|file| (file.as_str(), st.import_losses.as_slice()))
+        .chain(st.other_losses.files.iter().map(|f| (f.file.as_str(), f.losses.as_slice())))
 }
 
 /// The one of `files` that is the file `target`, and its losses. With `unlisted` not empty, any other

@@ -1124,6 +1124,7 @@ impl Session {
         }
         st.converted = old.converted;
         st.imported_from = old.imported_from.clone();
+        st.also_imported_from = old.also_imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.source_file = old.source_file.clone();
         st.other_losses = old.other_losses.clone();

@@ -1685,10 +1685,14 @@ impl SaveJob {
         if st.reverts == self.reverts {
             let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
             let written: Vec<String> = written.iter().filter_map(WrittenFile::unreplaced).map(str::to_string).collect();
-            if let Some(source) = st.imported_from.as_deref()
-                && written.iter().any(|path| same_file(source, path))
-            {
+            let is_written = |source: &str| written.iter().any(|path| same_file(source, path));
+            let sources = usize::from(st.imported_from.is_some()) + st.also_imported_from.len();
+            if st.imported_from.as_deref().is_some_and(is_written) {
                 st.imported_from = None;
+            }
+            st.also_imported_from.retain(|source| !is_written(source));
+            // The losses are those of every file of one import: the files not written over keep them.
+            if sources > 0 && st.imported_from.is_none() && st.also_imported_from.is_empty() {
                 st.import_losses.clear();
             }
             st.other_losses.forget(&written);
@@ -1954,7 +1958,13 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     st.svg_open_physical = st.svg_open_restored && svg_physical_size;
     st.opened_text_as = text_as;
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
-    // Another file the document was read from, before a Save As, still holds what that left out.
+    // Another file the document was read from, before a Save As, still holds what that left out, and
+    // so do the further files of one import.
+    if !st.import_losses.is_empty() {
+        for file in std::mem::take(&mut st.also_imported_from) {
+            st.other_losses.read(&file, st.import_losses.clone());
+        }
+    }
     if !st.import_losses.is_empty() && st.imported_from.as_deref().is_some_and(|source| !same_file(source, &path)) {
         st.other_losses.read(&path, losses);
     } else {

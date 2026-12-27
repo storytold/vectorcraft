@@ -695,12 +695,9 @@ pub struct UiState {
     /// The name of the export that `font_import_error` comes from, in English; `None` for an import error.
     #[serde(skip)]
     pub(crate) font_import_error_export: Option<&'static str>,
-    /// A font collection picked for the Create Font window, awaiting explicit face selection.
+    /// The fonts added to Import Fonts in the Create Font window, with the glyphs chosen, before a drawing is made.
     #[serde(skip)]
-    pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
-    /// A picked font's immutable coverage browser, before any drawing is created.
-    #[serde(skip)]
-    pub(crate) font_import_coverage: Option<crate::font_studio::PendingFontCoverage>,
+    pub(crate) font_import: Option<crate::font_studio::import_fonts::Import>,
     /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
     #[serde(skip)]
     pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
@@ -1861,8 +1858,7 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_error_export: None,
-            font_import_collection: None,
-            font_import_coverage: None,
+            font_import: None,
             font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,

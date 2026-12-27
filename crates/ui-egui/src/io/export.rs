@@ -197,8 +197,14 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             o.insert(EXPORT_SELECTION.into(), json!(true));
         }
     }
-    // The OK of a question about replacing files that named this loss is its answer.
-    if !loss_allowed(app, &path)
+    let (source, several) = match app.session.document_mut(uid) {
+        Some(st) => (fileio::lossy_source(st, &again), !st.also_imported_from.is_empty()),
+        None => (None, false),
+    };
+    // Ask about the files of one import together after encoding identifies the files the export writes.
+    let ask_for_path = is_web(app) || !several;
+    if ask_for_path
+        && !loss_allowed(app, &path)
         && let Some(r) = ask_export_before_losing(app, &path, "file.exportAs", &again, made_at)
     {
         return Ok(r);
@@ -244,9 +250,6 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let progress = Progress::new();
     let (reporting, asked) = (progress.clone(), progress.clone());
     let (exists, allowed) = checks_replaced(app);
-    // The question about a file per artboard says what is lost when one is the file the document
-    // was read from.
-    let source = app.session.document_mut(uid).and_then(|st| fileio::lossy_source(st, &again));
     let losing = Losing::new(app, source, &again);
     let asks = losing.clone();
     let allowed_before = allowed.clone();

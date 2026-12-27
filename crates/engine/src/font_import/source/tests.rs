@@ -1,5 +1,8 @@
+use super::super::{Font, Selection, assemble, draw_one};
 use super::*;
-use crate::font_export::export_saved;
+use crate::font_export::{KEY, export_saved};
+use serde_json::json;
+use vectorcraft_doc::Document;
 
 /// The files of a font source, by their path in the font folder.
 type Files = Vec<(String, Vec<u8>)>;
@@ -37,6 +40,10 @@ fn archive(files: &Files) -> Result<Vec<u8>, String> {
 
 fn read(files: &Files) -> Result<FontSource, String> {
     Ok(from_archive(&archive(files)?).ok_or("The archive was not recognized.")??.font)
+}
+
+fn import(source: &FontSource, characters: &str, names: &[String]) -> Result<Document, String> {
+    draw_one(&Font::Source(source), characters, names)
 }
 
 /// The kerning pairs and the features that the drawing saves.
@@ -325,10 +332,17 @@ fn kerning_class_slots_go_to_groups_with_multiple_characters_first() -> Result<(
     for (group, amount) in [("glyph126", -10.), ("glyph127", -20.), ("multi", -30.)] {
         source.kerning.insert(format!("public.kern1.{group}"), BTreeMap::from([("public.kern2.right".into(), amount)]));
     }
-    let (pairs, classes) = kerning(&source, &selected, 1.)?;
+    let (pairs, classes) = kerning(&source, &selected, 1., &KerningClasses::default())?;
     assert_eq!(classes.left.len(), MAX_CLASSES);
     assert_eq!(classes.pairs.iter().map(|pair| pair.left.as_str()).collect::<Vec<_>>(), ["glyph126", "multi"]);
     assert_eq!(pairs, "\u{e07f}B -20");
+
+    // An earlier font of the drawing took every class of the left side.
+    let class = |index: usize| KerningClass { name: format!("taken{index}"), glyphs: vec!["C".into()] };
+    let taken = KerningClasses { left: (0..MAX_CLASSES).map(class).collect(), ..Default::default() };
+    let (pairs, classes) = kerning(&source, &selected, 1., &taken)?;
+    assert!(classes.left.is_empty() && classes.pairs.is_empty());
+    assert!(pairs.contains("AB -30") && pairs.contains("BB -30"), "{pairs}");
     Ok(())
 }
 
@@ -386,6 +400,69 @@ fn a_group_whose_name_no_class_can_have_becomes_individual_pairs() -> Result<(),
     Ok(())
 }
 
+/// Each source keeps the kerning of its own glyphs. A class whose name the first source uses gets another one, and the
+/// first source gives the font information.
+#[test]
+fn the_kerning_of_several_sources_is_kept_apart() -> Result<(), String> {
+    let info = |family: &str| format!("<dict><key>familyName</key><string>{family}</string></dict>");
+    let source = |family: &str, left: &str, right: &str, amount: i32| {
+        let glyphs = [(left, format!("{:04X}", left.as_bytes()[0])), (right, format!("{:04X}", right.as_bytes()[0]))];
+        let glyphs: Vec<_> = glyphs.iter().map(|(name, code)| (*name, code.as_str(), BOX)).collect();
+        let groups = format!(
+            "<dict><key>public.kern1.side</key><array><string>{left}</string></array>\
+            <key>public.kern2.side</key><array><string>{right}</string></array></dict>"
+        );
+        let kerning = format!("<dict><key>public.kern1.side</key><dict><key>public.kern2.side</key><integer>{amount}</integer></dict></dict>");
+        let info = info(family);
+        read(&font(&glyphs, &[("fontinfo.plist", info.as_str()), ("groups.plist", groups.as_str()), ("kerning.plist", kerning.as_str())]))
+    };
+    let (first, second) = (source("First", "A", "V", -40)?, source("Second", "T", "O", -70)?);
+    let chosen = |characters: &str| Selection { characters: characters.into(), names: Vec::new() };
+    let (first, second) = (Font::Source(&first), Font::Source(&second));
+    let doc = assemble(&[(0, &first, chosen("AV")), (1, &second, chosen("TO"))], &[1, 0, 1, 0]).map_err(|(_, error)| error)?;
+    assert_eq!(doc.artboards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["U+0054", "U+0041", "U+004F", "U+0056"]);
+    assert_eq!(doc.unknown[KEY]["family"], "First");
+    let (_, features) = saved(&doc)?;
+    let names = |classes: &[KerningClass]| classes.iter().map(|class| (class.name.clone(), class.glyphs.concat())).collect::<Vec<_>>();
+    let named = |classes: [(&str, &str); 2]| classes.map(|(name, glyphs)| (name.to_owned(), glyphs.to_owned()));
+    assert_eq!(names(&features.kerning_classes.left), named([("side", "A"), ("side 2", "T")]));
+    assert_eq!(names(&features.kerning_classes.right), named([("side", "V"), ("side 2", "O")]));
+    let pairs: Vec<_> = features.kerning_classes.pairs.iter().map(|pair| (pair.left.as_str(), pair.right.as_str(), pair.amount)).collect();
+    assert_eq!(pairs, [("side", "side", -40), ("side 2", "side 2", -70)]);
+    Ok(())
+}
+
+/// The glyphs offered for an import are those that it accepts.
+#[test]
+fn only_glyphs_that_can_be_imported_are_offered() -> Result<(), String> {
+    let outside = BOX.replace("x='", "x='9");
+    let open = BOX.replacen("type='line'", "type='move'", 1);
+    let source = read(&font(
+        &[
+            ("A", "0041", BOX),
+            ("A.old", "0042", BOX),
+            ("B", "0042", BOX),
+            ("C", "0043", &open),
+            ("space", "0020", ""),
+            ("A.alt", "", BOX),
+            ("blank", "", ""),
+            ("far", "", &outside),
+        ],
+        &[],
+    ))?;
+    let offered = |source: FontSource| -> Result<_, String> {
+        let contents = super::super::Contents::folder(ReadSource { font: source, sha256: String::new(), size: 0 });
+        let browse = crate::FontOutlineBrowse { name: "Test.ufoz".into(), path: None, contents: contents.into(), faces: None };
+        let offered = browse.importable(0).map_err(|error| error.to_string())?;
+        Ok((offered.characters.to_vec(), offered.glyphs.to_vec()))
+    };
+    let mut wide = source.clone();
+    wide.glyphs.get_mut("A").ok_or("Missing A")?.width = 1e6;
+    assert_eq!(offered(source)?, (vec!['A'], vec!["A.alt".to_owned()]));
+    assert_eq!(offered(wide)?.0, Vec::<char>::new(), "a drawing cannot hold the advance of A");
+    Ok(())
+}
+
 #[test]
 fn only_a_chosen_character_must_have_one_glyph() -> Result<(), String> {
     let source = read(&font(&[("A", "0041", BOX), ("A.old", "0041", BOX), ("B", "0042", BOX), ("space", "0020", "")], &[]))?;
@@ -405,9 +482,12 @@ fn only_a_chosen_character_must_have_one_glyph() -> Result<(), String> {
 #[test]
 fn commands_read_archives_and_check_the_glyph_names() -> Result<(), String> {
     let data = |bytes: &[u8]| vectorcraft_format::base64_encode(bytes);
-    let ufoz = archive(&font(&[("A", "0041", BOX), ("A.alt", "", BOX)], &[]))?;
+    let files = font(&[("A", "0041", BOX), ("A.alt", "", BOX)], &[]);
+    let ufoz = archive(&files)?;
     let mut session = crate::Session::new();
     let input = json!({"name": "Test.ufoz", "dataBase64": data(&ufoz)});
+    let browse = super::super::FontOutlineBrowse::read(&input).map_err(|error| error.to_string())?;
+    assert_eq!(browse.size() - ufoz.len(), files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
     let coverage = session.execute("document.fontFileCoverage", &input).map_err(|error| error.to_string())?;
     let hash = craft_font_store::sha256_hex(&ufoz);
     assert_eq!(coverage, json!({"faceIndex": 0, "characters": "A", "glyphs": ["A.alt"], "coveragePartial": false, "sourceSha256": hash}));
@@ -454,7 +534,7 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
     assert_eq!(faces, json!({"collection": false}));
     let font = crate::FontOutlineBrowse::read(&json!({"path": path})).map_err(|error| error.to_string())?;
     assert_eq!((font.name(), font.is_source()), ("Test.ufo", true));
-    let params = font.import_params(0, "A", &["A.alt".into()]);
+    let params = font.import_source(0, "A", &["A.alt".into()], None);
     assert_eq!(params["path"], json!(path));
     let coverage = session.execute("document.fontFileCoverage", &json!({"path": path})).map_err(|error| error.to_string())?;
     let mut framed = Vec::new();
@@ -466,8 +546,8 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
         framed.extend_from_slice(bytes);
     }
     assert_eq!(coverage["sourceSha256"], craft_font_store::sha256_hex(&framed));
-    assert_eq!(params["sourceSha256"], coverage["sourceSha256"]);
-    let params = serde_json::Value::Object(params);
+    assert_eq!(params["sha256"], coverage["sourceSha256"]);
+    let params = json!({"sources": [params]});
     session.execute("document.importFontOutlines", &params).map_err(|error| error.to_string())?;
     let state = session.active().ok_or("Missing drawing")?;
     assert_eq!(state.doc.artboards.len(), 2);
@@ -477,6 +557,9 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
     let mut bytes = std::fs::read(&glyph).map_err(io)?;
     bytes.push(b'\n');
     std::fs::write(&glyph, bytes).map_err(io)?;
+    let error = session.execute("document.importFontOutlines", &params).err().ok_or("A changed source was accepted")?.to_string();
+    assert!(error.contains("The selected font changed. Choose it again.\nTest.ufo"), "{error}");
+    let params = json!({"path": path, "characters": "A", "sourceSha256": coverage["sourceSha256"]});
     let error = session.execute("document.importFontOutlines", &params).err().ok_or("A changed source was accepted")?.to_string();
     assert!(error.contains("The selected font source changed. Choose it again."), "{error}");
     assert_eq!(session.documents().len(), 1);
