@@ -625,11 +625,16 @@ fn lenses_and_transparency_are_named_in_the_warnings() {
     let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![synth::object(v, 1, &args, None)])]);
     let (doc, warnings) = super::cdr::import(&synth::riff(1200, &[chunk(b"vrsn", 1200u16.to_le_bytes().to_vec()), page])).unwrap();
     assert_eq!(paths(&doc).len(), 1);
-    assert_eq!(warnings, ["CDR lenses and object transparency were not applied, and the objects they are on show opaque"]);
+    assert_eq!(
+        warnings,
+        [
+            "CDR lenses, graded transparency of other kinds or versions or on text or bitmaps, and other object transparency were not applied, and the objects they are on show opaque"
+        ]
+    );
 }
 
 /// The start of the warning that names the fills left out.
-const FILLS_LEFT_OUT: &str = "CDR fountain, vector pattern and PostScript fills were left out";
+const FILLS_LEFT_OUT: &str = "CDR conical or square fountain fills";
 
 /// Magenta for the 0 bits of a two-color pattern and red for its 1 bits.
 fn magenta_and_red() -> Option<[[u8; 12]; 2]> {
@@ -825,34 +830,29 @@ fn graded_transparency(fill: u32) -> (u32, Vec<u8>) {
     (8000, tagged(&body))
 }
 
-/// A fountain fill and a graded transparency, which the reader gives without a warning, are left out
-/// with the warnings that name fills and transparency.
+/// A fountain fill opens as a gradient and a graded transparency as an opacity mask, both without a
+/// warning.
 #[test]
-fn fountain_fills_and_graded_transparency_are_named_in_the_warnings() {
-    use craft_cdr::model::Object;
+fn fountain_fills_and_graded_transparency_open_without_a_warning() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::appearance::AppearanceItem;
     let (red, blue) = (synth::color(5, [0, 0, 255, 0]), synth::color(5, [255, 0, 0, 0]));
     let (white, black) = (synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4]));
     let fills = || vec![fountain(1, red, blue), fountain(2, white, black), V(1300).fill(3, &red)];
-    for (fill, extra, left_out, painted) in
-        [(1, vec![], FILLS_LEFT_OUT, 0), (3, vec![graded_transparency(2)], "CDR lenses and object transparency", 1)]
-    {
+    for (fill, extra) in [(1, vec![]), (3, vec![graded_transparency(2)])] {
         let bytes = tiled_drawing(fills(), vec![], vec![filled_square(fill, None, extra)]);
-        let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
-        assert!(read.warnings.is_empty(), "{fill}: {:?}", read.warnings);
-        let [Object::Shape(s)] = read.pages[0].layers[0].objects.as_slice() else { panic!("{fill}: {:?}", read.pages) };
-        assert_eq!((s.fountain.is_some(), s.opacity_mask.is_some()), (fill == 1, fill == 3), "{fill}: {s:?}");
         let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{fill}: {warnings:?}");
         let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{fill}: {p:?}"));
-        assert_eq!((square.appearance.items.len(), square.opacity), (painted, 1.0), "{fill}: {:?}", square.appearance);
-        let [w] = warnings.as_slice() else { panic!("{fill}: {warnings:?}") };
-        assert!(w.starts_with(left_out), "{fill}: {w}");
+        let [AppearanceItem::Fill(paint)] = square.appearance.items.as_slice() else { panic!("{fill}: {:?}", square.appearance) };
+        assert_eq!((matches!(paint.paint, Paint::Gradient(_)), square.extras().mask.is_some()), (fill == 1, fill == 3), "{fill}");
+        assert_eq!(square.opacity, 1.0, "{fill}");
     }
 }
 
-/// A bitmap that the drawing crops, which the reader gives without a warning, opens whole with a
-/// warning that says so.
+/// A bitmap that the drawing crops keeps its pixels and is clipped to the crop, without a warning.
 #[test]
-fn cropped_bitmaps_are_named_in_the_warnings() {
+fn cropped_bitmaps_open_clipped_without_a_warning() {
     let v = V(1300);
     let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
     let corner = [(6.0, 2.0, 0x00), (9.0, 2.0, 0x40), (9.0, 8.0, 0x40), (6.0, 8.0, 0x48)];
@@ -861,7 +861,10 @@ fn cropped_bitmaps_are_named_in_the_warnings() {
     assert!(craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap().warnings.is_empty());
     let (doc, warnings) = super::cdr::import(&bytes).unwrap();
     assert_eq!(images(&doc).iter().map(|im| (im.width, im.height)).collect::<Vec<_>>(), [(3, 2)]);
-    assert_eq!(warnings, ["CDR bitmaps that the drawing crops were opened whole"]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let art = paths(&doc);
+    let [clip, _] = art.as_slice() else { panic!("expected the clip and the image: {art:?}") };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
 }
 
 /// Text of versions 16 and later opens as type: text set along a curve as type on the curve where
