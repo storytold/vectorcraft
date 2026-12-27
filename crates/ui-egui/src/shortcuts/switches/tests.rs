@@ -1,4 +1,4 @@
-use craft::ui::runtime::commands::{FireSource, keymap};
+use craft::ui::runtime::commands::keymap;
 use egui::Key;
 use serde_json::json;
 use vectorcraft_tools::{PointerEvent, PointerKind};
@@ -84,7 +84,7 @@ fn a_held_key_inverts_a_preference_until_it_is_let_go() {
     assert_eq!(app.session.prefs.select_inside_unfilled_shapes, own);
 }
 
-/// Outline belongs to a document: it goes back in the document whose view the key inverted when another becomes active.
+/// Outline goes back in the view the key inverted when another document becomes active.
 #[test]
 fn outline_goes_back_when_another_document_becomes_active() {
     let (mut app, ctx) = app_with_f(&held_view("view.outline"));
@@ -95,6 +95,45 @@ fn outline_goes_back_when_another_document_becomes_active() {
     assert_eq!(app.views.iter().map(|view| view.outline).collect::<Vec<_>>(), [false, false]);
     release_f(&mut app, &ctx);
     assert_eq!(app.views.iter().map(|view| view.outline).collect::<Vec<_>>(), [false, false]);
+}
+
+#[test]
+fn outline_goes_back_when_another_view_of_the_same_document_becomes_active() {
+    use crate::doc_windows::views::{show_window, view};
+
+    let (mut app, ctx) = app_with_f(&held_view("view.outline"));
+    app.run("window.newWindow", json!({})).unwrap();
+    press_f(&mut app, &ctx);
+    assert!(view(&app, (0, 2)).unwrap().outline);
+    assert!(!view(&app, (0, 1)).unwrap().outline);
+
+    show_window(&mut app, (0, 1));
+    frame(&mut app, &ctx, vec![], true);
+    assert!(!view(&app, (0, 2)).unwrap().outline);
+    assert!(!view(&app, (0, 1)).unwrap().outline);
+    release_f(&mut app, &ctx);
+    assert!(!view(&app, (0, 1)).unwrap().outline);
+
+    press_f(&mut app, &ctx);
+    assert!(view(&app, (0, 1)).unwrap().outline);
+    app.run("window.newWindow", json!({})).unwrap();
+    assert!(!view(&app, (0, 3)).unwrap().outline);
+    release_f(&mut app, &ctx);
+    assert!(!view(&app, (0, 1)).unwrap().outline);
+}
+
+#[test]
+fn creating_a_document_in_pixel_preview_keeps_pixel_preview_on_after_release() {
+    let (mut app, ctx) = app_with_f(&held_view("view.pixelPreview"));
+    app.run("file.newPresets.save", json!({"name": "Pixels", "previewMode": "pixel"})).unwrap();
+    for params in [json!({"previewMode": "pixel"}), json!({"previewMode": "Pixel"}), json!({"preset": "Pixels"})] {
+        app.ui.view.pixel_preview = false;
+        press_f(&mut app, &ctx);
+        assert!(app.ui.view.pixel_preview);
+        assert_eq!(app.run("file.new", params).unwrap()["previewMode"], "pixel");
+        release_f(&mut app, &ctx);
+        assert!(app.ui.view.pixel_preview);
+    }
 }
 
 /// The value goes back at the release during a drag, and a press during one acts too.

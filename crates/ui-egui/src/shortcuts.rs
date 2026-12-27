@@ -27,9 +27,6 @@ pub(crate) use switches::end as end_held_switches;
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
 /// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    if fired.phase == FirePhase::Repeat && fired.command.id == switches::TOGGLE {
-        return;
-    }
     // Alt alone types characters (Option on macOS), so it counts with the plain keys. So does a chord with AltGr held.
     if let Some(right_alt) = &app.canvas.typed_first_text
         && fired.source == FireSource::Key
@@ -43,15 +40,14 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
         return;
     }
-    // A key that inverts a setting while it is held acts at once, during a drag too.
-    if fired.command.id == switches::WHILE_HELD && matches!(fired.source, FireSource::Key) {
-        switches::run_held(app, ctx, fired);
-        return;
-    }
+    // A key that inverts a setting while it is held acts at once, during a drag too ([`switches::run_held`]).
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
-    if crate::canvas::value_box::paste_command(app, ctx, fired) || crate::canvas::value_box::edit_command(app, ctx, fired) {
+    if switches::run_held(app, ctx, fired)
+        || crate::canvas::value_box::paste_command(app, ctx, fired)
+        || crate::canvas::value_box::edit_command(app, ctx, fired)
+    {
         return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
@@ -181,8 +177,8 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if fired.phase == FirePhase::Release {
         return;
     }
-    // A held action key plays its action once, as production's action keys ignored repeats.
-    if fired.phase == FirePhase::Repeat && command.id == crate::panels::actions::PLAY_ACTION {
+    // A held action or preference key plays the action or toggles the preference once.
+    if fired.phase == FirePhase::Repeat && (command.id == crate::panels::actions::PLAY_ACTION || command.id == switches::TOGGLE) {
         return;
     }
     // A panel's pick shows the panel, where `window.panel` would put a showing one away.

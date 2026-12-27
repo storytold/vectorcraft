@@ -17494,7 +17494,7 @@ commands of the View menu that change how the canvas shows or snaps (`ui.whileHe
 the on/off preferences about selecting, drawing, type, guides, slices and the clipboard
 (`ui.whileHeld {"preference":"selectInsideUnfilledShapes"}`). The setting changes when the key goes down, also during a
 drag, and gets its own value back when the key is let go. It also goes back when the window loses the keyboard, a dialog
-opens, or, for Outline, another document becomes active. Key repeats do nothing, and when two keys hold one setting it
+opens, or, for Outline, another view becomes active. Key repeats do nothing, and when two keys hold one setting it
 goes back with the last of them. A setting that a command, a menu or a dialog changes while its key is down keeps that
 change. The inverted value is not saved, adds no undo step and is not recorded in an action. While type is edited, a
 letter types its character. A While Held row takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.

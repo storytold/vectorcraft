@@ -10,11 +10,11 @@ use std::sync::OnceLock;
 
 use craft::keymap::CommandRef;
 use craft::ui::contract::{Politeness, announce};
-use craft::ui::runtime::commands::{FirePhase, Fired};
+use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::prefscmds::{PrefKind, spec};
 
-use crate::i18n::LangExt as _;
+use crate::doc_windows::views::view_by_id_mut;
 use crate::state::{UiState, ViewFlags};
 use crate::{VectorcraftApp, menus};
 
@@ -36,7 +36,7 @@ struct ViewSwitch {
     command: &'static str,
     /// The setting's name in English, the same whether it is on or off.
     label: &'static str,
-    /// The setting. `None` for Outline, which each document has its own of.
+    /// The setting. Outline is stored on each view.
     flag: Option<fn(&mut ViewFlags) -> &mut bool>,
 }
 
@@ -200,8 +200,8 @@ fn preference(app: &VectorcraftApp, key: &str) -> Option<bool> {
 #[derive(Clone, Copy, Debug)]
 enum Setting {
     View(fn(&mut ViewFlags) -> &mut bool),
-    /// Outline of the document with this `uid`.
-    Outline(u64),
+    /// Outline of a view, identified by document uid and view runtime id.
+    Outline((u64, u64)),
     Preference(&'static str),
 }
 
@@ -229,8 +229,11 @@ pub(crate) struct HeldSwitches {
     guides_hidden: bool,
 }
 
-/// The press, repeat or release of a key with a While Held shortcut.
-pub(super) fn run_held(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+/// Runs the press, repeat or release of a key with a While Held shortcut, and says whether `fired` was one.
+pub(super) fn run_held(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    if fired.command.id != WHILE_HELD || fired.source != FireSource::Key {
+        return false;
+    }
     match fired.phase {
         FirePhase::Press => {
             if let Err(e) = press(app, ctx, fired) {
@@ -241,6 +244,7 @@ pub(super) fn run_held(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fi
         FirePhase::Release => release(app, &fired.command.key()),
     }
     ctx.request_repaint();
+    true
 }
 
 /// Inverts the setting of `fired`'s command. A second key for a setting already inverted keeps it so.
@@ -272,7 +276,7 @@ fn setting_of(app: &VectorcraftApp, params: &Value) -> Result<(Setting, &'static
         }
         let setting = match switch.flag {
             Some(flag) => Setting::View(flag),
-            None => Setting::Outline(app.session.active().ok_or("no document")?.uid),
+            None => Setting::Outline(active_view_id(app).ok_or("no active view")?),
         };
         return Ok((setting, switch.label));
     }
@@ -290,13 +294,13 @@ fn release(app: &mut VectorcraftApp, command: &str) {
     if held.keys == 0 {
         let held = app.held_switches.list.remove(i);
         if !held.over {
-            put_back(app, held.setting, held.own);
+            put_back(app, &held);
         }
     }
 }
 
-/// Once per pass: every setting goes back when a dialog or a menu takes the keys, and Outline goes back when its document
-/// is no longer the active one. A setting changed another way while its key is down keeps that change.
+/// Once per pass: every setting goes back when a dialog or a menu takes the keys, and Outline goes back when another
+/// view becomes active. A setting changed another way while its key is down keeps that change.
 pub(super) fn follow(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.held_switches.guides_hidden && !app.session.tool_busy() && !app.session.pointer_held() {
         app.held_switches.guides_hidden = false;
@@ -315,9 +319,12 @@ pub(super) fn follow(app: &mut VectorcraftApp, ctx: &egui::Context) {
         end(app);
         return;
     }
-    settle(app);
-    let active = app.session.active().map(|doc| doc.uid);
-    end_where(app, |held| matches!(held.setting, Setting::Outline(uid) if Some(uid) != active));
+    let active = active_view_id(app);
+    end_where(app, |held| matches!(held.setting, Setting::Outline(id) if Some(id) != active));
+}
+
+fn active_view_id(app: &VectorcraftApp) -> Option<(u64, u64)> {
+    Some((app.session.active()?.uid, app.view()?.runtime_id))
 }
 
 /// Puts every inverted setting back now.
@@ -340,6 +347,11 @@ pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value)
         }
         "prefs.export" => end_where(app, |held| matches!(held.setting, Setting::Preference(_))),
         "prefs.import" | "prefs.reset" => end(app),
+        "file.new" if params.get("previewMode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("pixel")) => {
+            end_views(app, &["view.pixelPreview"]);
+        }
+        // New Window copies the current view's Outline state.
+        "window.newWindow" => end_views(app, &["view.outline"]),
         "view.shapeWidgets" if params.get("on").and_then(Value::as_bool).is_some() => end_views(app, &[id]),
         "view.videoRulers" => end_views(app, &["view.rulers"]),
         menus::snapping_presets::COMMAND if params.get("preset").and_then(Value::as_str).is_some() => {
@@ -359,7 +371,10 @@ pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value)
 }
 
 /// Puts back the inverted settings of these view commands.
-fn end_views(app: &mut VectorcraftApp, commands: &[&str]) {
+pub(crate) fn end_views(app: &mut VectorcraftApp, commands: &[&str]) {
+    if app.held_switches.list.is_empty() {
+        return;
+    }
     let keys: Vec<_> = commands.iter().map(|id| CommandRef::with_params(WHILE_HELD, json!({"command": id})).key()).collect();
     end_where(app, |held| keys.contains(&held.command));
 }
@@ -386,8 +401,7 @@ fn end_where(app: &mut VectorcraftApp, ends: impl Fn(&HeldSwitch) -> bool) {
     let mut list = std::mem::take(&mut app.held_switches.list);
     for held in list.iter_mut().filter(|held| !held.over && ends(held)) {
         held.over = true;
-        put_back(app, held.setting, held.own);
-        say_state(app, held.label, held.own);
+        put_back(app, held);
     }
     app.held_switches.list = list;
 }
@@ -402,21 +416,23 @@ fn settle(app: &mut VectorcraftApp) {
     app.held_switches.list = list;
 }
 
-/// Gives `setting` its `own` value again.
-fn put_back(app: &mut VectorcraftApp, setting: Setting, own: bool) {
-    if let Err(e) = write(app, setting, own) {
+/// Restores the setting and announces its state.
+fn put_back(app: &mut VectorcraftApp, held: &HeldSwitch) {
+    if let Err(e) = write(app, held.setting, held.own) {
         app.status(e);
+    } else {
+        say_state(app, held.label, held.own);
     }
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
 }
 
-/// The value of `setting` now; `None` when its document is closed.
+/// The value of `setting` now, if it still exists.
 fn read(app: &mut VectorcraftApp, setting: Setting) -> Option<bool> {
     match setting {
         Setting::View(flag) => Some(*flag(&mut app.ui.view)),
-        Setting::Outline(uid) => outline(app, uid).map(|outline| *outline),
+        Setting::Outline(id) => view_by_id_mut(app, id).map(|view| view.outline),
         Setting::Preference(key) => preference(app, key),
     }
 }
@@ -429,7 +445,7 @@ fn write(app: &mut VectorcraftApp, setting: Setting, on: bool) -> Result<(), Str
             *flag(&mut app.ui.view) = on;
             app.held_switches.guides_hidden |= shown && !app.ui.view.guides_shown();
         }
-        Setting::Outline(uid) => *outline(app, uid).ok_or("no document")? = on,
+        Setting::Outline(id) => view_by_id_mut(app, id).ok_or("no such view")?.outline = on,
         Setting::Preference(key) => {
             let mut prefs = app.session.prefs.clone();
             // Applying preferences publishes this one for the whole process, so it is given the value in use.
@@ -440,14 +456,8 @@ fn write(app: &mut VectorcraftApp, setting: Setting, on: bool) -> Result<(), Str
             app.session.apply_prefs(prefs);
         }
     }
+    app.run_count = app.run_count.wrapping_add(1);
     Ok(())
-}
-
-/// Outline of the open document with `uid`.
-fn outline(app: &mut VectorcraftApp, uid: u64) -> Option<&mut bool> {
-    app.sync_views();
-    let i = app.session.documents().iter().position(|doc| doc.uid == uid)?;
-    app.views.get_mut(i).map(|view| &mut view.outline)
 }
 
 #[cfg(test)]

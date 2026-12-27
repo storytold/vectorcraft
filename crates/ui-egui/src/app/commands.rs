@@ -763,6 +763,8 @@ impl VectorcraftApp {
                     self.status("");
                     // New Document's Pixel preview mode (Overprint Preview is the engine's).
                     if v["previewMode"] == "pixel" {
+                        // A preset can supply Pixel Preview without an explicit mode in the request.
+                        crate::shortcuts::switches::end_views(self, &["view.pixelPreview"]);
                         self.ui.view.pixel_preview = true;
                     }
                 }

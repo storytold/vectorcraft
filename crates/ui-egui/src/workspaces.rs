@@ -357,8 +357,6 @@ pub(crate) fn document_bar_on(ui: &UiState) -> bool {
 /// restored if Touch was entered automatically. Each switch keeps the layout it leaves and brings
 /// back the one it returns to as it was left, as Window › Workspace does.
 pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
-    // The workspace a switch leaves keeps its own rulers setting, not the one a held key shows.
-    crate::shortcuts::end_held_switches(app);
     // A pending `prefs.reset` applies to the workspace it was run in.
     crate::prefs_dialog::apply_prefs_resets(app);
     let auto = app.session.prefs.touch_workspace && touch_screen;
@@ -368,11 +366,13 @@ pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
                 app.ui.touch_workspace_restore = Some(current_name(&app.ui).to_string());
             }
             // Touch is built in, so the switch finds it.
+            crate::shortcuts::switches::end_views(app, &["view.rulers"]);
             let _ = switch(app, TOUCH);
         }
     } else if app.ui.touch_workspace_restore.is_some() && is_current(&app.ui, TOUCH) {
         let back = app.ui.touch_workspace_restore.take().filter(|n| find(&app.ui, n).is_some()).unwrap_or_else(|| ESSENTIALS.to_string());
         // `back` names a workspace that exists (or Essentials), so the switch finds it.
+        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
         let _ = switch(app, &back);
     } else if !auto {
         app.ui.touch_workspace_restore = None;
@@ -875,10 +875,6 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 /// after it, which may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
-    if !changes.is_empty() {
-        // A workspace the script saves keeps the rulers setting itself, not the one a held key shows.
-        crate::shortcuts::end_held_switches(app);
-    }
     let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
     app.session.report_script_workspace_error(&error);
     app.status(error.clone());
@@ -890,6 +886,10 @@ fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Re
     let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id, &change.call) != saved);
     if id != change.id || new_id != change.new_id || saved_again {
         return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
+    }
+    if !matches!(&change.call, WorkspaceCall::Delete(_)) {
+        // Restore the rulers setting before the workspace saves or replaces it.
+        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
     }
     match &change.call {
         WorkspaceCall::Save(name) => save_as(&mut app.ui, name),
