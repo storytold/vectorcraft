@@ -22,13 +22,13 @@ use crate::i18n::LangExt as _;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod agent_setup;
-mod controls;
-mod descriptions;
+use vectorcraft_ui_dialogs::prefs_dialog::controls;
+use vectorcraft_ui_dialogs::prefs_dialog::descriptions;
 mod model;
 pub(crate) mod moved;
-mod placement;
+use vectorcraft_ui_dialogs::prefs_dialog::placement;
 mod runtime;
-mod script_access;
+use vectorcraft_ui_dialogs::prefs_dialog::script_access;
 
 pub(crate) use descriptions::description;
 pub(crate) use placement::section_titles;

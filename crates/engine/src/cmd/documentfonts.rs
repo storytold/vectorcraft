@@ -6,6 +6,7 @@
 //! Nothing is copied and nothing is registered with the operating system
 //! ([`vectorcraft_text::FontDb::use_document_fonts`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,9 +42,46 @@ const CUT_SHORT: &str = "the search of the document's Fonts folder stopped at it
 const TOO_LARGE_TO_SEARCH: &str = "its fonts are too large to search";
 const TOO_MUCH: &str = "the document's font files come to more than 1 GB";
 
+/// The seconds a folder is searched for when the read has no deadline: the most [`Limits::seconds`]
+/// allows.
+const NO_DEADLINE_SECONDS: f64 = 3600.0;
+
+/// How [`Search::read`] measures the time it has taken, of the ten seconds it may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchClock {
+    /// The real time since the read started.
+    #[default]
+    Wall,
+    /// The same time at every check, whatever the real time: the read reaches its time limit only
+    /// when this time does. The search of a folder still ends after an hour, the longest any may take.
+    Fixed(Duration),
+}
+
+thread_local! {
+    /// The clock of the reads on this thread. This crate's unit tests start with one that stands still,
+    /// so a busy machine doesn't cut their searches short.
+    static CLOCK: Cell<SearchClock> = const { Cell::new(if cfg!(test) { SearchClock::Fixed(Duration::ZERO) } else { SearchClock::Wall }) };
+}
+
+/// Measure the time of the searches this thread runs from now on with `clock`. Tests set it.
+pub fn set_search_clock(clock: SearchClock) {
+    CLOCK.set(clock);
+}
+
+impl SearchClock {
+    /// The real time after its start at which a read by this clock runs out of time; `None`: never.
+    fn time_limit(self) -> Option<Duration> {
+        let limit = Duration::from_secs_f64(LIMITS.seconds);
+        match self {
+            Self::Wall => Some(limit),
+            Self::Fixed(elapsed) => (elapsed >= limit).then_some(Duration::ZERO),
+        }
+    }
+}
+
 /// Reserve half the remaining time to read the matches.
 fn folder_limits(remaining: Option<Duration>) -> Limits {
-    let seconds = remaining.map_or(LIMITS.seconds, |time| time.as_secs_f64() / 2.0);
+    let seconds = remaining.map_or(NO_DEADLINE_SECONDS, |time| time.as_secs_f64() / 2.0);
     Limits { seconds, ..LIMITS }
 }
 
@@ -287,8 +325,9 @@ impl Search {
     /// path that can be read is taken, and the first with each version its type names; without one of
     /// those, the first in another version. Nothing is loaded yet. A canceled read finds nothing.
     pub fn read(&self) -> Found {
-        let deadline = (!cfg!(target_arch = "wasm32")).then(|| Instant::now() + Duration::from_secs_f64(LIMITS.seconds));
-        self.read_until(deadline, 0)
+        // The web has no clock here and no folder to search.
+        let limit = if cfg!(target_arch = "wasm32") { None } else { CLOCK.get().time_limit() };
+        self.read_until(limit.map(|limit| Instant::now() + limit), 0)
     }
 
     /// [`Self::read`], ending at `deadline` with the fonts read so far. `bytes` counts prior reads.
@@ -634,6 +673,9 @@ mod tests {
     fn graph_design_type_loads_and_keeps_document_fonts() {
         use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, TextObject};
 
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::graph_design_type_loads_and_keeps_document_fonts") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("document-font-graph-design");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Graph Design Sans";
@@ -668,6 +710,9 @@ mod tests {
     /// A prepared export of 3D assets still draws in the font next to its document after that document closes.
     #[test]
     fn a_prepared_3d_export_keeps_the_fonts_of_a_closed_document() {
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::a_prepared_3d_export_keeps_the_fonts_of_a_closed_document") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("document-font-3d-export");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Extruded Sans";
@@ -697,6 +742,9 @@ mod tests {
     /// came with closes.
     #[test]
     fn a_composite_font_of_the_document_in_front_leaves_the_others_their_fonts() {
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::a_composite_font_of_the_document_in_front_leaves_the_others_their_fonts") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("document-font-composite-name");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Composite Name Sans";
@@ -776,6 +824,33 @@ mod tests {
             let limits = folder_limits(Some(Duration::from_secs_f64(seconds)));
             assert_eq!(limits.seconds, seconds / 2.0);
         }
+        assert!(folder_limits(None).seconds > LIMITS.seconds, "a read without a deadline isn't held to the time limit");
+    }
+
+    #[test]
+    fn a_read_by_the_real_time_has_ten_seconds() {
+        assert_eq!(SearchClock::Wall.time_limit(), Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_read_is_cut_short_only_when_its_clock_reaches_the_time_limit() {
+        let dir = vectorcraft_testkit::TempDir::new("document-font-clock");
+        let name = ("Beside Clock Sans", "Regular", "Version 1.000", "BesideClockSans-Regular");
+        std::fs::write(dir.join("a.ttf"), vectorcraft_text::test_fonts::named_copy(false, name).unwrap()).unwrap();
+        let search = Search {
+            wanted: vec![WantedFont { family: name.0.into(), style: name.1.into(), installed: None }],
+            truncated: false,
+            versions: vec![BTreeSet::from([None])],
+            places: vec![dir.to_path_buf()],
+            rules: None,
+        };
+        let limit = Duration::from_secs(10);
+        set_search_clock(SearchClock::Fixed(limit));
+        let late = search.read();
+        assert_eq!((late.faces.len(), late.notes, late.looked.is_some()), (0, vec![CUT_SHORT.to_string()], false));
+        set_search_clock(SearchClock::Fixed(limit - Duration::from_millis(1)));
+        let whole = search.read();
+        assert_eq!((whole.faces.len(), whole.notes, whole.looked.is_some()), (1, vec![], true));
     }
 
     #[test]
@@ -929,7 +1004,11 @@ mod tests {
     fn a_font_read_outside_the_read_roots_is_not_given_out_once_a_file_inside_takes_its_path() {
         use crate::file_access::confine;
 
-        let _fonts = crate::adding_fonts();
+        if !crate::tests::in_own_process(
+            "cmd::documentfonts::tests::a_font_read_outside_the_read_roots_is_not_given_out_once_a_file_inside_takes_its_path",
+        ) {
+            return;
+        }
         let swapped = Swapped::new("document-font-given", "Beside Given Sans");
         let (dir, fonts) = (&swapped.dir, swapped.dir.join("allowed/Fonts"));
         std::fs::rename(&fonts, dir.join("kept")).unwrap();
@@ -961,7 +1040,9 @@ mod tests {
     fn a_snapshot_keeps_the_copy_its_caller_may_read_when_that_document_closes() {
         use crate::file_access::confine;
 
-        let _fonts = crate::adding_fonts();
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::a_snapshot_keeps_the_copy_its_caller_may_read_when_that_document_closes") {
+            return;
+        }
         let swapped = Swapped::new("document-font-snapshot", "Beside Snapshot Copy Sans");
         let outside = swapped.dir.join("outside/a.ttf");
         std::fs::copy(&swapped.path, &outside).unwrap();
@@ -981,7 +1062,11 @@ mod tests {
     fn a_closed_documents_copy_inside_the_read_roots_does_not_give_out_anothers_outside() {
         use crate::file_access::confine;
 
-        let _fonts = crate::adding_fonts();
+        if !crate::tests::in_own_process(
+            "cmd::documentfonts::tests::a_closed_documents_copy_inside_the_read_roots_does_not_give_out_anothers_outside",
+        ) {
+            return;
+        }
         let swapped = Swapped::new("document-font-released", "Beside Released Copy Sans");
         let outside = swapped.dir.join("outside/a.ttf");
         std::fs::copy(&swapped.path, &outside).unwrap();

@@ -721,8 +721,8 @@ fn a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks() {
 /// is in front.
 #[test]
 fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
-    use crate::panels::color::GAMUT_MAPS;
     use crate::tests::panel_harness::previews_of;
+    use vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS;
 
     let profiles = (None, Some(cms::FOGRA52_CMYK.to_string()));
     let shown = |color: Srgba| Color::from_hex(&color.to_hex()).unwrap();

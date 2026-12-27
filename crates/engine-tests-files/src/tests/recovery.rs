@@ -84,6 +84,9 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 
 #[test]
 fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    if !super::in_own_process("tests::recovery::a_recovered_document_uses_fonts_beside_its_original_file") {
+        return;
+    }
     let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
     let folder = dir.join("Fonts");
     std::fs::create_dir(&folder).unwrap();
@@ -99,6 +102,7 @@ fn a_recovered_document_uses_fonts_beside_its_original_file() {
     drop(s);
 
     let mut s = relaunch(&store);
+    crate::tests::stop_font_search_clock();
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
     assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");

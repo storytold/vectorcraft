@@ -164,7 +164,8 @@
 //! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
 //!   fonts, whose end adds one ([`font_scan`]).
 //! - `shared-state`: a test that changes a setting of the whole process, other than the color
-//!   settings, without a lock or a process of its own ([`shared_state`]).
+//!   settings, without a lock or a process of its own, or the fonts or Language packs in an engine
+//!   crate without a process of its own ([`shared_state`]).
 //! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
 //!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
@@ -240,6 +241,12 @@
 //! - `copied-message`: a test that looks for words copied from a message that has a constant, so a
 //!   change of the message breaks the test, or leaves it looking for words that nothing gives
 //!   ([`copied_message`]).
+//! - `shared-test`: a test in a file of helpers that two crates include, so it runs twice
+//!   ([`shared_test`]).
+//! - `plugin-time`: a test runs the events of a plug-in tool or an event handler in a crate that does not
+//!   turn on `vectorcraft-plugins/test-steady`, so a loaded machine can end them ([`plugin_time`]). A
+//!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
+//!   A change to a parent module declaration counts if the file had no hit at the base.
 //!
 //! Two rules read code that ships, for results that are not exact or not complete:
 //! - `inexact-turn`: a rotation by an angle in degrees that is made from radians, which leaves a
@@ -256,6 +263,14 @@
 //! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
 //!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
 //!
+//! One more rule reads code that ships, for memory:
+//! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
+//!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
+//!
+//! One rule reads code that ships, for a panic that only a busy system shows:
+//! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
+//!   system can start no more threads ([`thread_spawn`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -266,7 +281,8 @@
 //!
 //! `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it; for the
 //! rules about a whole test it can be on any line from the line above the test attribute to the
-//! `fn` line. An allow without a reason exempts nothing.
+//! `fn` line, and for `copied-file` on any line from the line above the copy to the reported line. An
+//! allow without a reason exempts nothing.
 //!
 //! `cargo xtask test-lint` fails on a hit of any rule in the lines and tests changed since a base,
 //! except a `never-run` test that builds on macOS or Windows, which it lists without failing. The
@@ -292,6 +308,7 @@ mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod copied_file;
 mod copied_message;
 mod counted_rows;
 mod deep_stack;
@@ -327,6 +344,7 @@ mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod plugin_time;
 mod private_guides;
 mod reach;
 mod refused_boolean;
@@ -336,10 +354,12 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod shared_test;
 mod silent_cut;
 mod subset;
 mod tag_count;
 mod thread_limit;
+mod thread_spawn;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
@@ -468,10 +488,14 @@ pub enum Rule {
     CopiedMessage,
     InexactTurn,
     SilentCut,
+    SharedTest,
+    PluginTime,
     NameScanInLoop,
     PairedSearch,
     RefusedBoolean,
     UnseededRandom,
+    CopiedFile,
+    ThreadSpawn,
 }
 
 impl Rule {
@@ -547,10 +571,14 @@ impl Rule {
         Rule::CopiedMessage,
         Rule::InexactTurn,
         Rule::SilentCut,
+        Rule::SharedTest,
+        Rule::PluginTime,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
         Rule::RefusedBoolean,
         Rule::UnseededRandom,
+        Rule::CopiedFile,
+        Rule::ThreadSpawn,
     ];
 
     pub fn id(self) -> &'static str {
@@ -626,10 +654,14 @@ impl Rule {
             Rule::CopiedMessage => "copied-message",
             Rule::InexactTurn => "inexact-turn",
             Rule::SilentCut => "silent-cut",
+            Rule::SharedTest => "shared-test",
+            Rule::PluginTime => "plugin-time",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
             Rule::UnseededRandom => "unseeded-random",
+            Rule::CopiedFile => "copied-file",
+            Rule::ThreadSpawn => "thread-spawn",
         }
     }
 
@@ -694,7 +726,7 @@ impl Rule {
                 "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
             }
             Rule::SharedState => {
-                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process. No lock holds back the tests that compare document revisions, so a change of the fonts or Language packs in an engine crate needs the process of its own"
             }
             Rule::RenderOrigin => {
                 "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
@@ -802,6 +834,12 @@ impl Rule {
             Rule::SilentCut => {
                 "add a warning, a note or an error where the rest is left out. If the function that calls this one gives it, or if nothing is lost, say so in an allow comment"
             }
+            Rule::SharedTest => {
+                "move the test to the crate of its area (crates/engine-tests-* or crates/ui-egui-tests-*), beside the `include!` of this file, and leave only the helpers here"
+            }
+            Rule::PluginTime => {
+                "add `vectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }` to `[dev-dependencies]` in the Cargo.toml of the crate: 200 ms can pass while the machine compiles or runs other tests"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
@@ -813,6 +851,12 @@ impl Rule {
             }
             Rule::RefusedBoolean => {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
+            }
+            Rule::CopiedFile => {
+                "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
+            }
+            Rule::ThreadSpawn => {
+                "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
         }
     }
@@ -836,7 +880,8 @@ pub struct Hit {
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
     /// `self-compare` and `mirror`, through the compared operand or condition for `exact-pixel`,
     /// through the variable's name for `env-gate-unset`, through the attribute's
-    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, else `line`. This span
+    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, from the `new`
+    /// or the start of the copy through its end or the `into` for `copied-file`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
@@ -849,6 +894,9 @@ pub struct Hit {
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
     pub report_only: bool,
+    /// For `copied-file` and `thread-spawn`, the byte offset of the hit on `line`, which tells two hits on
+    /// one line apart; 0 for the other rules.
+    pub column: usize,
 }
 
 impl Hit {
@@ -868,7 +916,8 @@ impl Hit {
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
-/// with the functions that work on another one, and by crate the messages that a constant holds.
+/// with the functions that work on another one, by crate the messages that a constant holds, and the
+/// crates whose tests give plug-in events no more time than the app does.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -878,6 +927,7 @@ pub struct Ctx {
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
+    pub short_crates: HashSet<String>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -904,16 +954,23 @@ fn route_gate_changed(
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
 }
 
-/// Whether `hit` is a slow loop, which also counts on an unchanged line when the lint did not report it
-/// at the base: only test builds had the loop, in a module file or in an inline module, or an allow
-/// comment left it out. The same holds for the hits of `refused-boolean`, which reads the code that
-/// ships too.
-fn is_slow(hit: &Hit) -> bool {
-    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean)
+/// Whether `hit` is a slow loop, a copied file or a thread start, which also counts on an unchanged line
+/// when the lint did not report it at the base: only test builds had the code, in a module file or in an
+/// inline module, an allow comment left it out, a parameter that is copied had another type, or an
+/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
+/// which reads the code that ships too.
+fn counts_unchanged(hit: &Hit) -> bool {
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn)
 }
 
-/// The line of a hit at the base: the file there, and the first and last line that hold its code.
-type Origin = (String, moved_code::Range);
+/// The place of a hit at the base.
+struct Origin {
+    path: String,
+    /// The first and last line that hold its code.
+    lines: moved_code::Range,
+    /// Whether the code is in another place now, where it can have another indentation.
+    moved: bool,
+}
 
 /// The hits that `paths` had at the base, read through `read` with all of their blank lines and under
 /// `ctx`. `None` for a file that the base does not have or that is larger than [`MAX_FILE`].
@@ -925,14 +982,19 @@ fn base_hits(paths: BTreeSet<&str>, read: &dyn Fn(&str) -> Option<String>, ctx: 
 
 /// Whether the lint reported `hit` at the base, where `origin` is its line and `base` holds the hits
 /// ([`base_hits`]). A hit is known by its line, so a module that gets another name keeps its hits, and
-/// equal code elsewhere does not stand in for it. A hit that did not fail the check does not cover one
-/// that does.
+/// equal code elsewhere does not stand in for it. On a line that did not move it is also known by its
+/// [`Hit::column`]. A hit that did not fail the check does not cover one that does.
 fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Option<Vec<Hit>>>) -> bool {
-    let Some((path, (first, last))) = origin else { return false };
+    let Some(Origin { path, lines: (first, last), moved }) = origin else { return false };
     let Some(Some(hits)) = base.get(path) else { return true };
-    // One line can give several parameters, which the note names.
-    let same = |h: &Hit| h.rule == hit.rule && (h.rule != Rule::UnlistedParam || h.note == hit.note);
-    hits.iter().any(|h| same(h) && (*first..=*last).contains(&h.line) && (h.fails() || hit.report_only))
+    let lines = *first..=*last;
+    // The note names the parameter, of which one line can give several, or the bytes that are copied: a
+    // local can start to borrow another field.
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::CopiedFile);
+    let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
+    // `plugin-time` gives one hit for all the places of a file, which its gates cover.
+    let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
+    hits.iter().any(|h| same(h) && is_there(h) && (h.fails() || hit.report_only))
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -966,7 +1028,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let messages = copied_message::messages(&sources, &module_cfgs);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages };
+        let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         if let Err(problems) = unseeded_random::check(root, &crate::repo_files(root)?) {
@@ -1027,13 +1090,17 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     // shared module beside it.
     let base_overrides =
         with_root_routes(discover_path_overrides(root, Some(base), &read_base), &base_files(root, base).unwrap_or_else(|| files.to_vec()));
-    // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
-    // declaration can turn their tests off without a change to them.
+    // Files a changed file loads, directly or through other modules: an edit to a `cfg` on their
+    // `mod` declaration can turn their tests on or off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
     let seeds: Vec<String> = changed.keys().cloned().collect();
     let below: Vec<String> =
         descendants(&seeds, files, &overrides, &base_overrides, &read_work, &read_base).into_iter().filter(|p| !changed.contains_key(p)).collect();
-    let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
+    // Crates whose manifest gives the plug-in events of their tests less time than at the base, and their
+    // files that did not change.
+    let shortened = plugin_time::shortened(root, base)?;
+    let less_time: Vec<String> = files.iter().filter(|p| shortened.contains(&crate_of(p)) && !changed.contains_key(*p)).cloned().collect();
+    let gated: Vec<String> = present.iter().chain(&below).chain(&less_time).cloned().collect();
     let gates = module_gates(&gated, &read_work, &overrides);
     let mut module_cfgs: HashMap<String, Vec<String>> = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     // A file that a crate target loaded at the base and no longer loads is compiled out: `any()`
@@ -1051,14 +1118,22 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages };
+    let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
-    // test when it becomes newly off or moves from report-only to failing. The files that code moved
-    // out of can be gone from the work tree.
+    // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
+    // The files that code moved out of can be gone from the work tree.
     let base_gated: BTreeSet<&String> = gated.iter().chain(moves.sources()).collect();
+    let base_crates: BTreeSet<String> = base_gated.iter().map(|p| crate_of(p)).collect();
     let base_gates = module_gates(&base_gated.into_iter().cloned().collect::<Vec<_>>(), &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, ..Ctx::default() };
+    let base_ctx = Ctx {
+        helpers: ctx.helpers.clone(),
+        ci_env: ctx.ci_env.clone(),
+        module_cfgs: base_cfgs,
+        short_crates: plugin_time::short_crates(&base_crates, &read_base),
+        ..Ctx::default()
+    };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -1071,6 +1146,14 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         });
         !already_off(off, base_src, src, hit)
     };
+    // The rule reports one hit per file, so any hit under the base's gates makes it preexisting.
+    let newly_short = |path: &str| read_base(path).is_none_or(|src| lint_file(path, &src, &base_ctx).iter().all(|h| h.rule != Rule::PluginTime));
+    let newly_fails = |path: &str, src: &str, hit: &Hit| match hit.rule {
+        Rule::NeverRun => newly_off(path, src, hit),
+        Rule::PluginTime => newly_short(path),
+        _ => false,
+    };
+    let has_less_time = |hit: &Hit| hit.rule == Rule::PluginTime && shortened.contains(&crate_of(&hit.path));
     let route_changed = |path: &str| {
         route_gate_changed(path, gates.get(path), base_gates.get(path), &base_overrides, &changed)
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
@@ -1078,14 +1161,14 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     // Where the code of a hit was at the base, or `None` for code that the change adds.
     let origin = |hit: &Hit| -> Option<Origin> {
         if let Some((path, lines)) = moves.origin(&hit.path, hit.line) {
-            return Some((path.to_owned(), lines));
+            return Some(Origin { path: path.to_owned(), lines, moved: true });
         }
         let line = match (changed.get(&hit.path), hunks.get(&hit.path)) {
             (Some(None), _) => return None,
             (_, Some(hunks)) => hunks.base_line(hit.line)?,
             _ => hit.line,
         };
-        Some((hit.path.clone(), (line, line)))
+        Some(Origin { path: hit.path.clone(), lines: (line, line), moved: false })
     };
     let (mut counted, mut older) = (vec![], 0usize);
     // The hits that count unless the lint reported them at the base.
@@ -1098,9 +1181,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         for hit in hits {
             if touches(&hit, edited.as_ref()) {
                 counted.push(hit);
-            } else if touches(&hit, lines) || is_slow(&hit) {
+            } else if touches(&hit, lines) || counts_unchanged(&hit) {
                 asked.push((origin(&hit), hit));
-            } else if hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit) {
+            } else if has_less_time(&hit) || (parent_changed && newly_fails(&path, &src, &hit)) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -1111,12 +1194,16 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
         for hit in lint_file(path, &src, &ctx) {
-            if is_slow(&hit) {
+            if counts_unchanged(&hit) {
                 asked.push((origin(&hit), hit));
-            } else if hit.rule == Rule::NeverRun && newly_off(path, &src, &hit) {
+            } else if !has_less_time(&hit) && newly_fails(path, &src, &hit) {
                 counted.push(hit);
             }
         }
+    }
+    for path in &less_time {
+        let Some(src) = read_work(path).filter(|src| plugin_time::concerns(src.as_bytes())) else { continue };
+        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::PluginTime));
     }
     // The other rules also read what the files beside a test declare, and `unlisted-param` what the
     // commands and the effects took.
@@ -1125,17 +1212,17 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         |paths: BTreeSet<&String>| -> Vec<(String, String)> { paths.into_iter().filter_map(|path| Some((path.clone(), old_text(path)?))).collect() };
     let params = if asked.iter().any(|(_, hit)| hit.rule == Rule::UnlistedParam) {
         let gone = changed.keys().filter(|p| command_specs::declares(p) || effect_params::declares(p));
-        let asking = asked.iter().filter_map(|(origin, _)| Some(&origin.as_ref()?.0)).collect();
+        let asking = asked.iter().filter_map(|(origin, _)| Some(&origin.as_ref()?.path)).collect();
         command_params::Known::of(&with_texts(declaring.iter().chain(gone).collect()), &with_texts(asking), &old_text)
     } else {
         command_params::Known::default()
     };
-    let base_ctx = if asked.iter().all(|(_, hit)| is_slow(hit) || hit.rule == Rule::NeverRun) {
+    let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
         base_ctx
     } else {
         // Only the crates that a hit was in, the test kit and the helpers that every engine test can call.
         let crates: BTreeSet<String> =
-            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.0))).chain([TESTKIT.to_owned()]).collect();
+            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain([TESTKIT.to_owned()]).collect();
         let is_read = |path: &str| crates.contains(&crate_of(path)) || is_engine_test_helper(path);
         let kept = beside.into_iter().filter(|(path, _)| is_read(path) && !changed.contains_key(path));
         let before = changed.keys().filter(|path| is_read(path)).filter_map(|path| Some((path.clone(), read_verbatim(path)?)));
@@ -1144,7 +1231,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_base, &base_overrides));
         Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, ..base_ctx }
     };
-    let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.0.as_str())).collect();
+    let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.path.as_str())).collect();
     let base_hits = base_hits(paths, &read_verbatim, &base_ctx);
     for (n, (origin, hit)) in asked.into_iter().enumerate() {
         if !was_reported(&hit, origin.as_ref(), &base_hits) {
@@ -2835,6 +2922,11 @@ impl Lines {
     fn of(&self, pos: usize) -> usize {
         self.0.partition_point(|&s| s <= pos)
     }
+
+    /// The byte offset of `pos` on its line.
+    fn column(&self, pos: usize) -> usize {
+        pos - self.0[self.of(pos) - 1]
+    }
 }
 
 // ---- Tests and calls ----
@@ -3440,7 +3532,8 @@ impl<'a> File<'a> {
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
+        let (path, test) = (self.path.to_owned(), test.to_owned());
+        Hit { path, line, rule, test, note, first: line, last: line, gates: vec![], report_only: false, column: 0 }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -3470,6 +3563,7 @@ impl<'a> File<'a> {
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     let file = File::new(path, src);
+    let allows = allows(src, &file.m);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -3488,7 +3582,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));
     hits.extend(font_scan::hits(&file));
-    hits.extend(shared_state::hits(&file));
+    hits.extend(shared_state::hits(&file, &allows));
     hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
@@ -3526,14 +3620,17 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
+    hits.extend(shared_test::hits(&file));
+    hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
-    let allows = allows(src, &file.m);
+    hits.extend(copied_file::hits(&file, inherited_cfgs));
+    hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
-        !allows.iter().any(|&(line, rule)| rule == h.rule && line + 1 >= first && line <= h.line)
+        !is_allowed(&allows, h.rule, first, h.line)
     });
     hits.sort();
     hits
@@ -3662,6 +3759,11 @@ fn allows(src: &str, m: &[u8]) -> Vec<(usize, Rule)> {
             words.next().map(|_| (lines.of(p), rule))
         })
         .collect()
+}
+
+/// Whether a comment of [`allows`] exempts a hit of `rule` on the lines `first..=last`.
+fn is_allowed(allows: &[(usize, Rule)], rule: Rule, first: usize, last: usize) -> bool {
+    allows.iter().any(|&(line, allowed)| allowed == rule && line + 1 >= first && line <= last)
 }
 
 /// What the rules read of one test.
@@ -15499,6 +15601,11 @@ fn cfg_value_in_build(p: &str, t: &Target, test: bool) -> Option<bool> {
     cfg_expr_value(p, &|atom| if atom == "test" { Some(test) } else { target_cfg_value(atom, t) })
 }
 
+/// Whether a `cfg` predicate could hold in a test build.
+fn can_run_in_tests(pred: &str) -> bool {
+    cfg_expr_value(pred, &|atom| (atom == "test").then_some(true)) != Some(false)
+}
+
 /// Evaluate boolean combinations without guessing the values of unknown atoms.
 fn cfg_expr_value<'a>(p: &'a str, atom: &dyn Fn(&'a str) -> Option<bool>) -> Option<bool> {
     for (head, all) in [("all(", true), ("any(", false)] {
@@ -16657,6 +16764,20 @@ mod tests {
         fn deref(&self) -> &Path {
             self.0.path()
         }
+    }
+
+    /// The hits of `hits` that also count on an unchanged line of `path`, and that the lint did not report
+    /// in the tree `base` under `base_ctx`.
+    fn newly_shipped(repo: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Vec<Hit> {
+        let hunks = moved_code::Hunks::by_file(&line_diff(repo, base).unwrap());
+        let read = |p: &str| read_git_blob_verbatim(repo, base, p, MAX_FILE);
+        let known = base_hits([path].into(), &read, base_ctx);
+        let is_new = |h: &&Hit| {
+            let line = hunks.get(path).map_or(Some(h.line), |hunks| hunks.base_line(h.line));
+            let origin = line.map(|line| Origin { path: path.to_owned(), lines: (line, line), moved: false });
+            counts_unchanged(h) && !was_reported(h, origin.as_ref(), &known)
+        };
+        hits.iter().filter(is_new).cloned().collect()
     }
 
     #[test]
@@ -22344,6 +22465,52 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_start_counts_when_its_import_or_cfg_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("thread-start");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use std::thread::spawn;\n\nfn f() {\n    spawn(read);\n}\n";
+        for (base, lines) in [
+            (src.replace("std::thread", "pool"), vec![4]),
+            (src.replace("\n\n", "\n#[cfg(test)]\n"), vec![4]),
+            // It panicked at the base too.
+            (src.replace("use std", "pub use std"), vec![]),
+        ] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let hits = lint_file(path, src, &ctx());
+            assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(4, Rule::ThreadSpawn)]);
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+        // Line 5 starts two threads.
+        let two = "use std::thread::spawn as launch;\nuse std::thread::Scope;\n\nfn f(s: &Scope<'_, '_>) {\n    std::thread::spawn(read); launch(read);\n}\n";
+        let mixed = two.replace("launch(read)", "s.spawn(read)").replace("std::thread::spawn(read)", "launch(read)");
+        let other_spawn = |text: &str| text.replace("use std::thread::spawn", "use pool::spawn");
+        let second = "use pool::spawn as start;\nuse std::thread::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        let first = "use std::thread::spawn as start;\nuse pool::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        for (src, base, count, case) in [
+            (second.to_owned(), first.to_owned(), 1, "the imports of the two calls changed places"),
+            (two.to_owned(), two.to_owned(), 0, "both starts were there"),
+            (two.to_owned(), other_spawn(two), 1, "one import named other code"),
+            (two.to_owned(), two.replace("\n\n", "\n#[cfg(test)]\n"), 2, "only test builds had them"),
+            (other_spawn(&mixed), mixed.replace("use std::thread::Scope", "use pool::Scope"), 1, "the line had only the other start"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), &src).unwrap();
+            let hits = lint_file(path, &src, &ctx());
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.len(), count, "{case}");
+            assert_eq!(hits.iter().filter(|h| shipped.contains(h)).count(), count, "{case}: counted once each");
+        }
+    }
+
+    #[test]
     fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
         let child = "crates/x/src/child.rs";
         let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
@@ -22365,14 +22532,8 @@ mod tests {
             let tree = git(&repo, &["write-tree"]).unwrap();
             std::fs::write(repo.join(child), src).unwrap();
             let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
-            let hunks = moved_code::Hunks::by_file(&line_diff(&repo, &tree).unwrap());
-            let read = |p: &str| read_git_blob_verbatim(&repo, &tree, p, MAX_FILE);
-            let known = base_hits([child].into(), &read, &Ctx { module_cfgs: cfgs(lib), ..ctx() });
-            let is_new = |h: &&Hit| {
-                let line = hunks.get(child).map_or(Some(h.line), |hunks| hunks.base_line(h.line));
-                is_slow(h) && !was_reported(h, line.map(|line| (child.to_owned(), (line, line))).as_ref(), &known)
-            };
-            hits.iter().filter(is_new).map(|h| h.line).collect::<Vec<_>>()
+            let slow = newly_shipped(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() });
+            slow.iter().map(|h| h.line).collect::<Vec<_>>()
         };
         for (lib, base, lines, case) in [
             ("#[cfg(test)]\nmod child;\n", Some(src), vec![2], "test code at the base"),
@@ -22416,6 +22577,79 @@ mod tests {
         let refused = "fn reaches(a: &PathData, b: &PathData) -> bool {\n    area(&boolean(a, RULE, b, RULE, Intersect), RULE) > 0.0\n}\n";
         assert_eq!(counted(refused, "#[cfg(test)]\nmod child;\n", Some(refused)), [2], "the area of a refused boolean");
         assert_eq!(counted(refused, "mod child;\n", Some(refused)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_unchanged_copy_of_a_file_counts_when_the_change_makes_it_one() {
+        let path = "crates/x/src/open.rs";
+        let src = "fn keep(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(bytes.to_vec())\n}\n";
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 2)]);
+        let repo = TempRepo::new("copied-file");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (base, lines, case) in [
+            (src.to_owned(), vec![], "the copy was there"),
+            (format!("// Keep the file.\n{src}"), vec![], "the line of the copy moved"),
+            (src.replace("&[u8]", "&Page"), vec![2], "the parameter had another type"),
+            (format!("#![cfg(test)]\n{src}"), vec![2], "only test builds had it"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
+        }
+        // The line copies two files, and the copy of `a` was there.
+        let two = "fn keep(a: &[u8], b: &[u8]) {\n    keep_both(Arc::new(a.to_vec()), Arc::new(b.to_vec()));\n}\n";
+        let hits = lint_file(path, two, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 2), (Rule::CopiedFile, 2)]);
+        std::fs::write(repo.join(path), two.replace("b: &[u8]", "b: &[u16]")).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), two).unwrap();
+        let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+        let notes: Vec<_> = new.iter().map(|h| h.note.as_str()).collect();
+        assert_eq!(notes, ["`Arc::new` gets a copy of all of `b`, which the caller still holds"]);
+        // Line 4 copies two parameters with one name: that of the closure on line 3 and that of the function.
+        let same = "fn keep(bytes: &[u8]) {\n    let own = |\n        bytes: &[u8]\n    | Arc::new(bytes.to_vec()); keep_both(own, Arc::new(bytes.to_vec()));\n}\n";
+        let hits = lint_file(path, same, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 4), (Rule::CopiedFile, 4)]);
+        for (base, count, case) in [
+            (same.to_owned(), 0, "both copies were there"),
+            (same.replace("        bytes: &[u8]", "        bytes: &Page"), 1, "the parameter of the closure had another type"),
+            (same.replace("&[u8]", "&Page"), 2, "both parameters had another type"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), same).unwrap();
+            assert_eq!(newly_shipped(&repo, &tree, path, &hits, &ctx()).len(), count, "{case}");
+        }
+        // The change edits the closure's copy on line 2, and makes the other copy on line 3 one of bytes.
+        let split = "fn keep(bytes: &[u8]) {\n    let own = |bytes: &[u8]| Arc::new(\n        bytes.to_vec()); keep_both(own, Arc::new(bytes.to_vec()));\n}\n";
+        let hits = lint_file(path, split, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(2, 3), (3, 3)]);
+        let base = split.replace("keep(bytes: &[u8])", "keep(bytes: &Page)").replace("| Arc::new(\n", "| std::sync::Arc::new(\n");
+        assert_eq!(lint_file(path, &base, &ctx()).iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(2, 3)]);
+        std::fs::write(repo.join(path), base).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), split).unwrap();
+        let changed: BTreeSet<usize> = [1, 2].into();
+        let untouched: Vec<Hit> = hits.into_iter().filter(|h| !touches(h, Some(&changed))).collect();
+        assert_eq!(untouched.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(3, 3)]);
+        assert_eq!(newly_shipped(&repo, &tree, path, &untouched, &ctx()), untouched);
+        // The line below the reported one names another parameter.
+        let below = "fn keep(icon: &[u8], file: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(Vec::from(\n        file,\n    ))\n}\n";
+        let hits = lint_file(path, below, &ctx());
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        std::fs::write(repo.join(path), below.replace("        file,", "        icon,")).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), below).unwrap();
+        assert_eq!(newly_shipped(&repo, &tree, path, &hits, &ctx()), hits);
     }
 
     #[test]
