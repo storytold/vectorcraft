@@ -835,23 +835,40 @@ fn a_locked_place_set_to_a_file_without_a_password_places_it_linked() {
     assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
 }
 
-/// A PostScript `.ai` file has no pages to pick: a locked place whose `path` was set to one places it, linked, at once.
-#[test]
-fn a_locked_place_set_to_a_postscript_ai_places_it() {
-    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-postscript");
+fn locked_place_set_to_postscript_ai(dir: &vectorcraft_testkit::TempDir) -> VectorcraftApp {
     let [read, other] = ["read.pdf", "legacy.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
     let ps = b"%!PS-Adobe-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
     std::fs::write(&other, ps).unwrap();
     let mut app = app_with_files();
     crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    assert_eq!(field(&app, "__locked"), json!(true));
     set(&mut app, "path", json!(other));
     set(&mut app, "password", json!("first"));
+    app
+}
+
+/// A PostScript `.ai` file has no pages to pick: a locked place whose `path` was set to one places it, linked, at once.
+#[test]
+fn a_locked_place_set_to_a_postscript_ai_places_it() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-postscript");
+    let mut app = locked_place_set_to_postscript_ai(&dir);
     confirm(&mut app).unwrap();
     assert!(!is_open(&app));
     let st = app.session.active().unwrap();
     let placed = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+}
+
+#[test]
+fn a_locked_place_set_to_a_postscript_ai_stays_locked_when_placement_is_refused() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-postscript-refused");
+    let mut app = locked_place_set_to_postscript_ai(&dir);
+    set(&mut app, "cropTo", json!("trim"));
+    let refusal = confirm(&mut app).unwrap_err();
+    assert!(refusal.contains("only PDF pages have art, trim, bleed and media boxes"), "{refusal}");
+    assert!(is_open(&app));
+    assert_eq!(field(&app, "__locked"), json!(true));
 }
 
 /// A `path` a locked place can't use is refused and the file the dialog read stays: with its path back, its own

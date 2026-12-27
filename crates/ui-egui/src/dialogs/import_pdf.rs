@@ -1137,8 +1137,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let answer = judge(app, &mut s).map_err(Label::from);
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
-                // An unlocked file stays unlocked when it could not be opened or placed.
-                if s != held {
+                // Keep the unlocked state only when there are pages to show, even if opening or placing failed.
+                if s != held && s.page_count > 0 {
                     dialog.take_unlocked(s);
                 }
                 dialog.answer_ok(answer);
