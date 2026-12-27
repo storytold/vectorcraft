@@ -1328,7 +1328,6 @@ mod tests {
             let bounds = [&eight, &nine].map(|n| m.object(n).is_some());
             assert_eq!(bounds, [true, true]);
             assert_eq!(m.symbol_brushes.borrow()["Nib"].len(), 2);
-            None
         });
     }
 
@@ -1371,7 +1370,6 @@ mod tests {
             let [few, many] = [8, 9].map(|images| m.object(&in_images(images)).expect("brush art"));
             assert!(few.width() > many.width() + 1.0, "past the budget: {few:?}, {many:?}");
             assert_eq!(m.file_brushes.borrow().len(), 2);
-            None
         });
     }
 

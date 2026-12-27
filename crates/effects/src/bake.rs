@@ -2832,7 +2832,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
             let mut empty = Node::path(text.id, PathData::default(), Appearance::default());
             empty.set_clipping_path(true);
             (empty.name, empty.visible) = (text.name.clone(), text.visible);
-            empty.take_text_wrap(text);
+            let _ = empty.take_text_wrap(text);
             empty
         }
         None => {
