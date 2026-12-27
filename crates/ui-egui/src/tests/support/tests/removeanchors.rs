@@ -1,17 +1,3 @@
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
-fn rect(app: &mut VectorcraftApp) -> NodeId {
-    NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap())
-}
-
-fn anchor_count(app: &VectorcraftApp, id: NodeId) -> usize {
-    app.session.active().and_then(|st| st.doc.node(id)).and_then(|n| n.path_data()).map(|p| p.anchor_count()).unwrap_or(0)
-}
-
 pub(crate) fn shapes_text(shapes: &[Shape]) -> Vec<(String, Rect)> {
     fn walk(s: &Shape, v: &mut Vec<(String, Rect)>) {
         match s {
@@ -43,19 +29,20 @@ pub(crate) fn click_control(app: &mut VectorcraftApp, ctx: &egui::Context, at: P
     control_frame(app, ctx, vec![]);
 }
 
+pub(crate) fn properties_frame(app: &mut VectorcraftApp, width: f32) -> Vec<(String, Rect)> {
+    let ctx = crate::testing::ui_context();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 900.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        crate::panels::properties::show(app, ui);
+    });
+    out.textures_delta.clear();
+    shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
 pub(crate) fn has(texts: &[(String, Rect)], label: &str) -> bool {
     texts.iter().any(|(t, _)| t == label)
 }
 
-/// The centre of the `i`-th 24 pt icon button after `label`.
-fn button(texts: &[(String, Rect)], ctx: &egui::Context, label: &str, i: usize) -> Pos2 {
-    let r = texts.iter().find(|(t, _)| t == label).map(|(_, r)| *r).unwrap_or_else(|| panic!("no `{label}`"));
-    let gap = ctx.global_style().spacing.item_spacing.x;
-    Pos2::new(r.max.x + gap + 12.0 + i as f32 * (24.0 + gap), r.center().y)
-}
-
-/// Click the Control bar's `i`-th icon button after `label`.
-fn click_button(app: &mut VectorcraftApp, ctx: &egui::Context, label: &str, i: usize) {
-    let at = button(&control_frame(app, ctx, vec![]), ctx, label, i);
-    click_control(app, ctx, at);
+pub(crate) fn at(texts: &[(String, Rect)], label: &str) -> Pos2 {
+    texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}`"))
 }

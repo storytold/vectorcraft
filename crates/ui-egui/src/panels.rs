@@ -2562,8 +2562,6 @@ mod tests_color_wheel_contrast_lines;
 #[cfg(test)]
 mod tests_color_wheel_copy;
 #[cfg(test)]
-mod tests_color_wheel_document_colors;
-#[cfg(test)]
 mod tests_color_wheel_gamut;
 #[cfg(test)]
 mod tests_color_wheel_harmony;
@@ -2578,13 +2576,9 @@ mod tests_css_properties;
 #[cfg(test)]
 mod tests_effectedit;
 #[cfg(test)]
-mod tests_freeform;
-#[cfg(test)]
 mod tests_links;
 #[cfg(test)]
 mod tests_menu_names;
-#[cfg(test)]
-mod tests_panel_rows;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]

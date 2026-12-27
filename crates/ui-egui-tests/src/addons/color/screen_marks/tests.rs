@@ -2,11 +2,11 @@ use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use crate::VectorcraftApp;
+use crate::addons::dialogs::tests as host;
 use crate::tests::panel_harness::Panel;
-
-include!("../../../../../ui-egui/src/tests/support/addons/color/screen_marks/tests.rs");
 
 /// The marks group of the active document's marks layer: its targets' rings' widths and its type lines.
 fn marks(app: &VectorcraftApp) -> Option<(Vec<f64>, Vec<String>)> {
@@ -27,6 +27,13 @@ fn marks(app: &VectorcraftApp) -> Option<(Vec<f64>, Vec<String>)> {
         })
         .collect();
     Some((rings, lines))
+}
+
+fn app() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    app.run("swatch.new", json!({"name": "Plate Red", "color": "#cc1122", "spot": true})).unwrap();
+    app
 }
 
 /// Keyboard and checkbox edits reach the preview; Cancel restores the drawing, while OK with Preview off applies the
@@ -80,4 +87,33 @@ fn keyboard_and_checkbox_edits_reach_the_preview_ok_and_cancel() {
         assert!(panel.app().session.active().unwrap().doc == before, "Cancel or Undo restores the original drawing");
         assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty());
     }
+}
+
+/// With no target ticked and no line, OK is off; a spot ink picked in the dialog strokes the targets.
+#[test]
+fn ok_needs_something_to_draw_and_the_ink_list_offers_the_spot_swatches() {
+    let mut app = crate::testing::windowed(app());
+    host::open_item(&mut app, "Color Effects", "Create Screen Print Marks…");
+    let id = host::dialog_id(&app);
+    for key in ["top", "bottom", "left", "right"] {
+        host::set(&app, id, key, json!(false));
+    }
+    host::frame(&mut app);
+    assert!(!host::confirm(&app, id), "nothing to draw: OK is off");
+    host::set(&app, id, "topLeft", json!(true));
+    host::set(&app, id, "ink", json!("Plate Red"));
+    host::frame(&mut app);
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(!app.any_dialog_open());
+    let doc = &app.session.active().unwrap().doc;
+    let layer = &doc.layers[0];
+    assert!(layer.locked, "the marks layer is locked at the bottom");
+    let target = &layer.children().unwrap()[0].children().unwrap()[0];
+    let ring = &target.children().unwrap()[0];
+    let linked = match ring.appearance.stroke_paint() {
+        vectorcraft_color::Paint::Solid { swatch, .. } => swatch,
+        _ => None,
+    };
+    assert_eq!(linked.as_deref(), Some("Plate Red"));
 }

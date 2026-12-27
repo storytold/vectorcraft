@@ -1334,7 +1334,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
 }
 
 /// The most time one pass counts as held, in seconds: a frame that stalls adds no more than this.
-const MAX_HELD_SECS: f64 = 0.25;
+pub(crate) const MAX_HELD_SECS: f64 = 0.25;
 
 /// How far from where it came to rest the pointer still rests, in screen points: the Liquify tools take a longer move as
 /// a new point of the stroke.

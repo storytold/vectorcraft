@@ -38,3 +38,11 @@ fn artboard(app: &VectorcraftApp) -> (f64, f64, f64, f64) {
     let r = app.session.doc().unwrap().doc.artboards[0].rect;
     (r.x0, r.y0, r.x1, r.y1)
 }
+
+/// The name of the one selected object when it is a group: what an importer places.
+fn placed_group(app: &VectorcraftApp) -> Option<String> {
+    let st = app.session.active()?;
+    let [id] = st.selection.objects[..] else { return None };
+    let n = st.doc.node(id)?;
+    matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }).then(|| n.name.clone()).flatten()
+}

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use craft::host::{Host, ManualJobs};
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::HostedParamDialog;
 use egui_kittest::Harness;
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -20,20 +19,7 @@ use crate::dialogs::plugin::InstallPrompt;
 use crate::i18n::LangExt as _;
 use crate::{VectorcraftApp, dialogs, export_progress, plugin_runs};
 
-mod inspection;
-
 include!("../tests/support/tests/plugin_runs.rs");
-
-/// The window of an [`app`] whose background work waits until the test runs it: a run that OK
-/// started is still running when the frame that started it ends. On threads a fast run could end
-/// before a later pass of that frame, which applies it. The app's clock stands still, so the
-/// progress window, which would hold the results back, opens only when a test moves the clock.
-fn held_window() -> (Harness<'static, VectorcraftApp>, Arc<ManualJobs>) {
-    let mut app = app();
-    app.now_override = Some(0.0);
-    let jobs = hold_jobs(&mut app);
-    (window(app), jobs)
-}
 
 /// Releases the button [`press`] holds.
 fn release(app: &mut VectorcraftApp) {
@@ -41,48 +27,9 @@ fn release(app: &mut VectorcraftApp) {
     assert!(!crate::canvas::press_in_progress(app), "the press ended");
 }
 
-/// The id of the dialog the host shows, if one is open.
-fn open_id(app: &VectorcraftApp) -> Option<DialogId> {
-    // PLAN: assumed `OpenDialog::id: DialogId`
-    app.dialogs().and_then(|d| d.with(|host| host.open_dialogs().first().map(|o| o.id)))
-}
-
-/// Whether the host shows no dialog.
-fn none_open(app: &VectorcraftApp) -> bool {
-    open_id(app).is_none()
-}
-
 /// Whether the install question is open.
 fn asking(app: &VectorcraftApp) -> bool {
     app.dialogs().is_some_and(|d| d.with(|host| host.is_open::<InstallPrompt>()))
-}
-
-/// Whether the open filter dialog previews, `None` without one.
-fn previewing(app: &VectorcraftApp) -> Option<bool> {
-    app.dialogs().and_then(|d| d.with(|host| host.get::<HostedParamDialog>().map(HostedParamDialog::is_previewing)))
-}
-
-/// One whole app frame of the window, and the pump of the dialogs' answers.
-fn frame(h: &mut Harness<'static, VectorcraftApp>) {
-    super::plugins::app_step(h);
-    let ctx = h.state().ui_ctx.clone().unwrap();
-    dialogs::host::pump(h.state_mut(), &ctx);
-}
-
-/// Answers the open dialog: OK when `ok`, else Cancel; then a frame, so the pump acts on it.
-fn answer(h: &mut Harness<'static, VectorcraftApp>, ok: bool) {
-    let ctx = h.state().ui_ctx.clone().unwrap();
-    let id = open_id(h.state()).unwrap();
-    h.state().dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
-    frame(h);
-}
-
-/// Sets the Preview check box of the open dialog.
-fn set_preview(h: &mut Harness<'static, VectorcraftApp>, on: bool) {
-    let ctx = h.state().ui_ctx.clone().unwrap();
-    let id = open_id(h.state()).unwrap();
-    h.state().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, "preview", json!(on))).unwrap();
-    frame(h);
 }
 
 /// Install Plug-in asks before it installs a filter that asks for a heavy budget, and OK installs
@@ -146,55 +93,6 @@ fn the_heavy_budget_question_shows_the_id_hash_and_manifest_name() {
     assert!(registry::get(id).is_none());
 }
 
-/// The dialog has no Preview; OK closes it and the filter runs in the background, the status bar
-/// saying so, and its result is one undo step named after it, selected.
-#[test]
-fn a_heavy_filter_runs_off_the_ui_thread_and_applies_as_one_undo_step() {
-    let (mut h, jobs) = held_window();
-    let id = "test.ui.heavy.run";
-    install(h.state_mut(), id, 1000, r#"{"size":{"type":"number","min":1,"max":9,"default":3}}"#);
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    frame(&mut h);
-    assert_eq!(previewing(h.state()), Some(false), "no Preview: a run may take minutes");
-    assert!(!h.state().session.in_interaction(), "nothing previewed");
-    let undo = h.state().session.doc().unwrap().history.undo.len();
-    answer(&mut h, true);
-    assert!(none_open(h.state()));
-    assert_eq!(h.state().plugin_runs.running.len(), 1);
-    assert_eq!(h.state().ui.status, format!("Running “Test {id}”…"));
-    let app = h.state_mut();
-    finish_held(app, &jobs);
-    let st = app.session.doc().unwrap();
-    assert_eq!(st.history.undo.len(), undo + 1, "one undo step");
-    assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"));
-    assert_eq!(st.selection.objects.len(), 1, "the triangle it added, selected");
-    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
-}
-
-/// The progress window opens once the run is [`export_progress::DELAY`] old on the app's clock,
-/// however long the frames take; after Continue in Background closes it the result applies.
-#[test]
-fn the_progress_window_opens_by_the_app_clock() {
-    use egui_kittest::kittest::Queryable;
-    let (mut h, jobs) = held_window();
-    let id = "test.ui.heavy.clock";
-    install(h.state_mut(), id, 1, "{}");
-    let undo = h.state().session.doc().unwrap().history.undo.len();
-    assert_eq!(h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap()["background"], true);
-    // Only the progress window shows its step.
-    let step = "The plug-in is computing…";
-    frame(&mut h);
-    assert!(h.query_by_label(step).is_none(), "not before the delay");
-    h.state_mut().now_override = Some(export_progress::DELAY);
-    frame(&mut h);
-    assert!(h.query_by_label(step).is_some(), "the progress window, after the delay");
-    assert_eq!(h.state_mut().run("plugin.hideRuns", json!({})).unwrap(), json!({"hidden": 1}));
-    frame(&mut h);
-    assert!(h.query_by_label(step).is_none(), "Continue in Background closed it");
-    finish_held(h.state_mut(), &jobs);
-    assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
-}
-
 /// A filter that finishes while a tool is pressed waits for the release, then applies as one undo step.
 #[test]
 fn a_finished_filter_waits_until_the_press_is_released() {
@@ -247,24 +145,6 @@ fn a_filter_started_over_applied_typing_applies_while_the_typing_is_open() {
     let st = app.session.doc().unwrap();
     assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"), "{}", app.ui.status);
     assert!(matches!(&st.doc.node(t).unwrap().kind, NodeKind::Text(x) if x.plain_text() == "AB"), "the typing is kept");
-}
-
-/// An edit the active tool still computes on another thread (a Shape Builder merge) when a run ends
-/// goes first, and the run was not given it: its result does not apply, and the filter does not run
-/// again on what the edit left.
-#[test]
-fn a_heavy_filter_s_result_does_not_apply_after_the_tool_edit_in_progress() {
-    let (mut h, jobs) = held_window();
-    let app = h.state_mut();
-    let id = "test.ui.heavy.tooledit";
-    install(app, id, 1, "{}");
-    point_at_overlap(app);
-    assert_eq!(app.run("plugin.dialog", json!({"id": id})).unwrap()["background"], true);
-    click_overlap(app);
-    finish_held(app, &jobs);
-    assert!(!app.session.tool_editing(), "the merge applied");
-    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Shape Builder", "nothing after the merge");
-    assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
 }
 
 /// The progress window is the run's: headed by it, with Cancel and Continue in Background; Cancel
@@ -332,109 +212,12 @@ fn a_filter_that_reports_progress_shows_a_bar_and_sees_cancel() {
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
 
-/// Runs the jobs [`held_window`] held, then applies the runs' results as the frames would.
-fn finish_held(app: &mut VectorcraftApp, jobs: &ManualJobs) {
-    jobs.run_all();
-    finish_runs(app);
-}
-
-/// In the dialog of a light filter that reports its progress, OK with Preview off runs it in the
-/// background, also right after Preview was turned off; with Preview on, OK keeps the previewed
-/// run, as for any light filter.
-#[test]
-fn ok_runs_a_light_progress_filter_in_the_background_without_a_preview() {
-    let (mut h, jobs) = held_window();
-    let id = "test.ui.light.progress.dialog";
-    install_light(h.state_mut(), id, true, r#"{"size":{"type":"number","min":1,"max":9,"default":3}}"#, "");
-    let undo = h.state().session.doc().unwrap().history.undo.len();
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    frame(&mut h);
-    set_preview(&mut h, false);
-    assert!(!h.state().session.in_interaction(), "nothing previewed");
-    answer(&mut h, true);
-    assert!(none_open(h.state()));
-    assert_eq!(h.state().plugin_runs.running.len(), 1, "running in the background");
-    finish_held(h.state_mut(), &jobs);
-    assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
-    // Preview on: OK keeps the previewed run, and nothing runs in the background.
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    frame(&mut h);
-    assert_eq!(previewing(h.state()), Some(true));
-    assert!(h.state().session.in_interaction(), "previewed");
-    answer(&mut h, true);
-    assert!(h.state().plugin_runs.running.is_empty());
-    assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 2);
-    // Preview turned off after a preview: the next frame rolls it back and OK goes to the background.
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    frame(&mut h);
-    assert!(h.state().session.in_interaction(), "previewed");
-    set_preview(&mut h, false);
-    assert!(!h.state().session.in_interaction(), "the preview was rolled back");
-    answer(&mut h, true);
-    assert_eq!(h.state().plugin_runs.running.len(), 1, "running in the background");
-    finish_held(h.state_mut(), &jobs);
-    assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 3);
-}
-
-/// In the dialog of a light filter that reports its progress, a failed preview is not kept: OK
-/// rolls it back and runs the filter in the background instead of again on the UI thread.
-#[test]
-fn ok_after_a_failed_preview_runs_a_light_progress_filter_in_the_background() {
-    let (mut h, jobs) = held_window();
-    let id = "test.ui.light.progress.fails";
-    install_light(h.state_mut(), id, true, r#"{"size":{"type":"number","min":1,"max":9,"default":3}}"#, "(unreachable)");
-    let doc = h.state().session.doc().unwrap().doc.clone();
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    frame(&mut h);
-    assert!(h.state().session.in_interaction(), "the preview's interaction");
-    answer(&mut h, true);
-    assert!(none_open(h.state()));
-    // Only a refused preview is not kept; a kept one would have committed and left no run.
-    assert!(!h.state().session.in_interaction(), "the failed preview was rolled back");
-    assert_eq!(h.state().plugin_runs.running.len(), 1, "running in the background");
-    finish_held(h.state_mut(), &jobs);
-    assert_eq!(h.state().session.doc().unwrap().doc, doc);
-}
-
-/// A [`web_app`], set up by `prepare`, whose filter run, which calls commands, then holds the documents while it waits
-/// for its worker: every command except its Cancel is refused with `PluginBusy`, and no interaction can begin.
-pub(crate) fn held_by_a_run(prepare: impl FnOnce(&mut VectorcraftApp)) -> VectorcraftApp {
-    let (mut app, _) = web_app();
-    prepare(&mut app);
-    hold(&mut app);
-    app
-}
-
 /// Starts a filter run in `app`, which has a window, that holds the documents as [`held_by_a_run`]'s does.
 pub(crate) fn hold_documents(app: &mut VectorcraftApp) {
     vectorcraft_plugins::keep_modules(true);
     app.session.allow_plugin_grants_from_requests();
     app.services.plugin_workers = Some(Box::new(Fake::default()));
     hold(app);
-}
-
-#[test]
-fn artboard_properties_show_refusals_while_a_run_holds_the_documents() {
-    use super::panel_harness::Panel;
-
-    let app = held_by_a_run(|app| {
-        app.select_tool("artboard");
-        crate::panels::artboards::select(app, 0);
-    });
-    let mut panel = Panel::new(app, crate::panels::properties::show);
-    panel.room(egui::vec2(800.0, 900.0));
-    let values = |panel: &Panel| {
-        let app = panel.app();
-        (app.session.active().unwrap().doc.artboards[0].show_center_mark, app.session.prefs.fade_region_outside_artboard)
-    };
-    let before = values(&panel);
-    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
-    for name in ["Show Center Mark", "Fade Region Outside Artboard"] {
-        panel.app().ui.status.clear();
-        panel.click(name);
-        assert_eq!(values(&panel), before, "{name}");
-        assert_eq!(panel.app().ui.status, busy, "{name}");
-    }
 }
 
 /// A picture or an SVG file pasted into the page while a run holds the documents is refused, and a later Paste in
@@ -474,63 +257,6 @@ fn on_the_web_a_paste_refused_while_a_run_holds_the_documents_is_not_pasted_late
     assert!(kept.is_empty(), "a later Paste pasted the refused content: {kept:?}");
 }
 
-/// A picture pasted while the progress window of a run that holds the documents is open is refused, and the status bar
-/// says why. Read once the run has ended, it is still not pasted.
-#[test]
-fn on_the_web_a_paste_behind_a_holding_runs_progress_window_says_the_plugin_is_busy() {
-    use crate::tests_sysclip::blue_png;
-    use vectorcraft_engine::cmd::clipboard::{Flavour, PNG};
-
-    let (mut app, fake) = web_app();
-    hold(&mut app);
-    let ctx = app.ui_ctx.clone().unwrap();
-    let window_frame = |app: &mut VectorcraftApp| {
-        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
-        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() });
-    };
-    for _ in 0..3 {
-        window_frame(&mut app);
-    }
-    assert!(app.dialog_has_keys() && plugin_runs::holds_documents(&app), "the run's window is open");
-    let before = app.session.doc().unwrap().doc.clone();
-    let picture = || Flavour { mime: PNG, data: blue_png() };
-    let behind = VectorcraftApp::paste_origin(&ctx);
-    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, behind);
-    assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string());
-    assert_eq!(app.session.doc().unwrap().doc, before, "the refused paste changes nothing");
-    fake.ready(0);
-    for _ in 0..2 {
-        plugin_runs::poll(&mut app);
-        fake.serve(0);
-    }
-    plugin_runs::poll(&mut app);
-    for _ in 0..3 {
-        window_frame(&mut app);
-    }
-    assert!(!app.dialog_has_keys() && !plugin_runs::holds_documents(&app), "the run ended");
-    let before = app.session.doc().unwrap().doc.clone();
-    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, behind);
-    assert_eq!(app.session.doc().unwrap().doc, before, "a paste that came behind the window pastes nothing");
-}
-
-/// The frame's pump of the dialogs' answers, for a [`web_app`].
-fn pump(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().unwrap();
-    dialogs::host::pump(app, &ctx);
-}
-
-/// Answers the open dialog of a [`web_app`]: OK when `ok`, else Cancel; then the pump acts on it.
-fn answer_open(app: &mut VectorcraftApp, ok: bool) {
-    let ctx = app.ui_ctx.clone().unwrap();
-    let id = open_id(app).unwrap();
-    app.dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
-    pump(app);
-    if ok && app.dialogs().unwrap().with(|host| host.held_state(id)) == Some(craft::ui::dialog::HeldOk::Accepted) {
-        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)));
-        pump(app);
-    }
-}
-
 /// On the web, a filter whose worker answers while a tool is pressed waits for the release, past its
 /// deadline too, then applies as one undo step.
 #[test]
@@ -555,78 +281,6 @@ fn on_the_web_a_finished_filter_waits_until_the_press_is_released() {
     let st = app.session.doc().unwrap();
     assert_eq!(st.history.undo.len(), undo + 1, "{}", app.ui.status);
     assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"));
-}
-
-/// On the web a filter's dialog has no Preview, which would run the plug-in on the page: OK runs it
-/// in a worker.
-#[test]
-fn on_the_web_a_filter_dialog_has_no_preview_and_ok_runs_it_in_a_worker() {
-    let (mut app, fake) = web_app();
-    let id = "test.ui.web.dialog";
-    install_light(&mut app, id, false, r#"{"size":{"type":"number","min":1,"max":9,"default":3}}"#, "");
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
-    pump(&mut app);
-    assert!(!app.session.in_interaction(), "nothing previewed");
-    answer_open(&mut app, true);
-    assert!(none_open(&app));
-    assert_eq!(app.plugin_runs.running.len(), 1);
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
-    fake.serve(0);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty());
-    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, format!("Test {id}"));
-}
-
-/// On the web a plug-in command's dialog has no Preview, and OK runs the command in a worker, also
-/// while an interaction is open.
-#[test]
-fn on_the_web_a_command_dialog_runs_its_command_in_a_worker() {
-    let (mut app, fake) = web_app();
-    let id = "test.ui.web.commanddialog";
-    let manifest = format!(
-        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"commands":[{{"id":"same","label":"Same","params":{{"size":{{"type":"number","min":1,"max":9,"default":3}}}}}}]}}"#
-    );
-    let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, TRIANGLE)).unwrap());
-    app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
-    assert!(dialogs::plugin::open_command(&mut app, &format!("plugin.{id}.same"), &serde_json::Value::Null));
-    pump(&mut app);
-    assert!(!app.session.in_interaction(), "nothing previewed");
-    app.session.begin_interaction("Move").unwrap();
-    let doc = app.session.doc().unwrap().doc.clone();
-    answer_open(&mut app, true);
-    assert!(none_open(&app));
-    assert_eq!(app.session.doc().unwrap().doc, doc, "nothing ran on the page");
-    assert_eq!(app.plugin_runs.running.len(), 1);
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
-    fake.serve(0);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty());
-    assert!(!app.session.in_interaction());
-    assert_ne!(app.session.doc().unwrap().doc, doc, "the worker's output applied");
-    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "as an undo step of its own");
-}
-
-/// On the web a plug-in command's dialog that automation confirms runs the command on the page, as
-/// a command automation runs directly does: no worker starts, and the command has applied.
-#[test]
-fn on_the_web_a_command_dialog_automation_confirms_runs_on_the_page() {
-    let (mut app, _fake) = web_app();
-    let id = "test.ui.web.commandautomation";
-    let manifest = format!(
-        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"commands":[{{"id":"same","label":"Same","params":{{"size":{{"type":"number","min":1,"max":9,"default":3}}}}}}]}}"#
-    );
-    let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, TRIANGLE)).unwrap());
-    app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
-    assert!(dialogs::plugin::open_command(&mut app, &format!("plugin.{id}.same"), &serde_json::Value::Null));
-    pump(&mut app);
-    app.ui.answering_control = true;
-    answer_open(&mut app, true);
-    app.ui.answering_control = false;
-    assert!(none_open(&app));
-    assert!(app.plugin_runs.running.is_empty(), "no worker run");
-    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "it applied at once");
 }
 
 #[test]
@@ -670,44 +324,6 @@ fn web_control_confirmation_reports_the_command_error_and_keeps_the_dialog() {
     assert_eq!(success["ok"], true, "{success}");
     assert!(app.plugin_runs.running.is_empty());
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-}
-
-/// While a dialog is open a worker still gets its run, and Cancel and the time budget still end it;
-/// only an output waits for the dialog to close.
-#[test]
-fn on_the_web_a_dialog_holds_back_the_output_but_not_cancel_or_the_time_budget() {
-    let (mut app, fake) = web_app();
-    let (id, dialog_id) = ("test.ui.web.underdialog", "test.ui.web.thedialog");
-    install_light(&mut app, id, false, "{}", "");
-    install_light(&mut app, dialog_id, false, r#"{"size":{"type":"number","min":1,"max":9,"default":3}}"#, "");
-    let budget = vectorcraft_plugins::Limits::default().wall_time_ms as f64;
-    // Overdue under a dialog.
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
-    app.run("plugin.dialog", json!({"id": dialog_id})).unwrap();
-    assert!(!none_open(&app));
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
-    assert_eq!(fake.worker(0).sent.borrow().len(), 1, "the run is posted under the dialog");
-    fake.clock.set(budget + plugin_runs::GRACE_MS);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty() && fake.worker(0).terminated.get());
-    // Canceled under a dialog.
-    answer_open(&mut app, false);
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
-    app.run("plugin.dialog", json!({"id": dialog_id})).unwrap();
-    assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
-    assert!(app.plugin_runs.running.is_empty() && fake.worker(1).terminated.get());
-    // An output waits for the dialog to close.
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
-    fake.ready(2);
-    plugin_runs::poll(&mut app);
-    fake.serve(2);
-    plugin_runs::poll(&mut app);
-    assert_eq!(app.plugin_runs.running.len(), 1, "the dialog is open");
-    answer_open(&mut app, false);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty());
-    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, format!("Test {id}"));
 }
 
 /// A filter that calls commands runs in a worker that sends each call to the page: the page makes
@@ -769,25 +385,6 @@ fn on_the_web_a_filter_that_calls_commands_holds_the_documents_until_it_ends() {
     let id_of = |v: &serde_json::Value| vectorcraft_doc::NodeId(v.as_u64().unwrap());
     assert!(st.doc.node(id_of(&a)).is_none() && st.doc.node(id_of(&b)).is_some());
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
-}
-
-/// On the web, a module checked in a worker while a panel shows in its icon column's flyout installs once the check
-/// ends: the flyout is not a dialog, and the install does not wait for it to close.
-#[test]
-fn on_the_web_a_checked_module_installs_while_a_panel_shows_in_its_flyout() {
-    let (app, fake) = web_app();
-    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
-    let id = "test.ui.web.flyoutinstall";
-    let good = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
-    let r = app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
-    assert_eq!(r, json!({"pending": true}));
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
-    fake.serve(0);
-    plugin_runs::poll(&mut app);
-    assert!(registry::get(id).is_some(), "the checked module installs");
-    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
-    registry::remove(id);
 }
 
 /// A plug-in file opened on the web whose check in a worker fails is reported as File › Open
@@ -900,12 +497,6 @@ fn on_the_web_plugin_files_picked_together_are_checked_in_turn() {
     registry::remove(second);
 }
 
-/// A dialog that some other part of the app opened, on a [`web_app`]'s dialog host.
-fn open_dialog(app: &VectorcraftApp) {
-    let other = craft::ui::dialog::StandardPrompt::custom("Other").button(craft::ui::dialog::PromptChoice::Proceed, "OK");
-    app.dialogs().unwrap().with(|host| host.open(other));
-}
-
 /// While a dialog is open, a command call waiting in the inbox is not answered, so it doesn't keep
 /// the run, and its hold on the documents, past the run's deadline.
 #[test]
@@ -931,70 +522,6 @@ fn on_the_web_a_call_waiting_under_a_dialog_ends_at_the_time_budget() {
     assert!(app.plugin_runs.running.is_empty() && fake.worker(0).terminated.get());
     assert!(!app.session.plugin_calls_open(), "the documents are free again");
     assert_eq!(app.session.doc().unwrap().doc, doc);
-}
-
-/// A worker that is ready only after the run's deadline is not sent the run, with or without a
-/// dialog open: the run ends at its time budget.
-#[test]
-fn on_the_web_a_worker_ready_after_the_deadline_is_not_sent_the_run() {
-    let (mut app, fake) = web_app();
-    let id = "test.ui.web.readylate";
-    install_light(&mut app, id, false, "{}", "");
-    let late = vectorcraft_plugins::Limits::default().wall_time_ms as f64 + plugin_runs::GRACE_MS;
-    for (k, dialog) in [(0, false), (1, true)] {
-        fake.clock.set(0.0);
-        app.run("plugin.dialog", json!({"id": id})).unwrap();
-        if dialog {
-            open_dialog(&app);
-        }
-        fake.clock.set(late);
-        fake.ready(k);
-        plugin_runs::poll(&mut app);
-        assert!(fake.worker(k).sent.borrow().is_empty(), "dialog {dialog}: nothing is posted past the deadline");
-        assert!(app.plugin_runs.running.is_empty() && fake.worker(k).terminated.get(), "dialog {dialog}");
-        assert!(app.ui.status.contains("time budget"), "{}", app.ui.status);
-    }
-}
-
-/// A run that holds the documents and fails while a dialog is open ends at once: its calls are
-/// undone and the documents are free, without waiting for the dialog or the deadline.
-#[test]
-fn on_the_web_a_holding_run_that_fails_under_a_dialog_frees_the_documents() {
-    let (mut app, fake) = web_app();
-    let id = "test.ui.web.failsunderdialog";
-    let grant = json!(["doc.read", "doc.write", "commands"]);
-    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
-    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))"#;
-    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, "unreachable", TRIANGLE)).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
-    let doc = app.session.doc().unwrap().doc.clone();
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
-    assert!(app.session.plugin_calls_open());
-    open_dialog(&app);
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
-    fake.serve(0);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty() && fake.worker(0).terminated.get(), "{}", app.ui.status);
-    assert!(!app.session.plugin_calls_open(), "the documents are free again");
-    assert_eq!(app.session.doc().unwrap().doc, doc);
-    assert!(app.ui.status.contains("failed"), "{}", app.ui.status);
-}
-
-/// A run whose document changes is stopped at once, also while a dialog is open.
-#[test]
-fn on_the_web_an_edit_ends_the_worker_while_a_dialog_is_open() {
-    let (mut app, fake) = web_app();
-    let id = "test.ui.web.staleunderdialog";
-    install_light(&mut app, id, false, "{}", "");
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-    open_dialog(&app);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty() && fake.worker(0).terminated.get(), "stopped once the document changed");
-    assert_eq!(app.ui.status, format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again"));
 }
 
 /// The progress window shows the run that holds the documents at once, with Cancel only, also when

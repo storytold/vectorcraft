@@ -50,7 +50,7 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod text_highlight;
-mod tool_adapter;
+pub(crate) mod tool_adapter;
 pub(crate) mod value_box;
 mod widgets;
 
@@ -836,9 +836,5 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_edge_scroll;
-#[cfg(test)]
-mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;

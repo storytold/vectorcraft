@@ -12,71 +12,7 @@ use super::*;
 use crate::dialogs::missing_fonts::KIND;
 use crate::tests_folder::Folder;
 
-fn host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
-    app.dialogs().expect("a window host").with(f)
-}
-
-/// One frame's pump of the dialogs.
-fn pump(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    crate::dialogs::host::pump(app, &ctx);
-}
-
-/// The Missing Fonts dialog's fields, while it is open.
-fn fields(app: &VectorcraftApp) -> Option<Value> {
-    host(app, |h| h.open_dialogs().into_iter().find(|d| d.id == dialog_id(KIND)).and_then(|d| d.fields))
-}
-
-/// Set `useForDocument` to `value`.
-fn ask(app: &VectorcraftApp, value: Value) -> Result<(), String> {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    host(app, |h| h.set_json_field(&ctx, dialog_id(KIND), "useForDocument", value))
-}
-
-/// OK on the dialog, then the frame's pump.
-fn confirm(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    assert!(host(app, |h| h.confirm_by_id(&ctx, dialog_id(KIND))));
-    pump(app);
-}
-
-fn with_jobs(app: &mut VectorcraftApp, jobs: Arc<dyn Jobs>) {
-    app.host = Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build());
-}
-
-/// An app with a document open whose type is set in `families` (13-byte names), and a Fonts folder
-/// next to it with the fonts of `there`. With `on`, the preference is on.
-fn opened(tag: &str, families: &[&str], there: &[&str], on: bool) -> (Folder, VectorcraftApp, PathBuf) {
-    let root = Folder::adopt(real_path(vectorcraft_testkit::temp_dir(&format!("beside-{tag}"))).unwrap());
-    std::fs::create_dir_all(root.join("Fonts")).unwrap();
-    for family in there {
-        std::fs::write(root.join("Fonts").join(format!("{family}.ttf")), vectorcraft_testkit::fonts::renamed(family)).unwrap();
-    }
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.adopt_context(&crate::testing::ui_context());
-    with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
-    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.session.search_rules = Some(Rules { user_content: vec![root.to_path_buf()], ..Rules::default() });
-    app.session.prefs.load_document_fonts = on;
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    for (i, family) in families.iter().enumerate() {
-        app.run("text.create", json!({"x": 10, "y": 40 + 40 * i, "text": "Type", "font": family})).unwrap();
-    }
-    let doc = root.join("doc.vectorcraft");
-    app.run("document.save", json!({"path": doc})).unwrap();
-    app.run("file.close", json!({})).unwrap();
-    open(&mut app, &doc);
-    (root, app, doc)
-}
-
-fn open(app: &mut VectorcraftApp, doc: &Path) {
-    crate::io::open_path(app, &doc.to_string_lossy()).unwrap();
-    pump(app);
-}
-
-fn missing(app: &mut VectorcraftApp) -> Value {
-    app.session.execute("text.missingFonts", &json!({})).unwrap()["count"].clone()
-}
+include!("../../../tests/support/dialogs/missing_fonts/beside/tests.rs");
 
 #[test]
 fn use_for_this_document_uses_the_fonts_beside_it_until_it_closes() {
@@ -155,41 +91,6 @@ fn a_refused_batch_keeps_the_requests_as_they_were() {
     assert!(scope.run(|| vectorcraft_engine::file_access::check_read(&root.join("Fonts").to_string_lossy())).is_err());
 }
 
-#[test]
-fn finishing_a_font_read_names_files_outside_the_callers_roots_by_file_name() {
-    let family = "Besidescope A";
-    let (root, mut app, _) = opened("scope", &[family], &[], false);
-    let (_other_root, _other_app, _) = opened("scope-other", &[family], &[family], true);
-    let own = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 2.000", "BesideScopeA-Regular")).unwrap();
-    std::fs::write(root.join("Fonts").join("Own.ttf"), own).unwrap();
-
-    let roots = AutomationRoots::new(&[root.as_ref()], &[]).unwrap().unwrap();
-    confine(Some(&roots), || ask(&app, json!(true))).unwrap();
-    confirm(&mut app);
-    let (_, notes) = app.ui.status_notes.as_ref().unwrap();
-    assert!(notes.iter().any(|note| note.contains("is drawn from Besidescope A.ttf,")), "{notes:?}");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_linked_fonts_folder_is_offered_for_search_only() {
-    let (root, mut app, doc) = opened("linked", &["Besidelink On"], &[], false);
-    let ctx = app.ui_ctx.clone().unwrap();
-    assert!(host(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND))));
-    pump(&mut app);
-    app.run("file.close", json!({})).unwrap();
-    let folder = root.join("Fonts");
-    let target = root.join("LinkedFonts");
-    std::fs::rename(&folder, &target).unwrap();
-    std::os::unix::fs::symlink(&target, &folder).unwrap();
-    open(&mut app, &doc);
-
-    let f = fields(&app).expect("the font is missing");
-    assert_eq!(f["fontsNextToDocument"], json!(folder));
-    assert_eq!(f["canUseForDocument"], json!(false));
-    assert!(ask(&app, json!(true)).is_err());
-}
-
 /// A font that isn't there is asked about again, without the button: the folder was looked in.
 #[test]
 fn the_dialog_comes_back_for_the_fonts_that_are_not_beside_the_document() {
@@ -235,96 +136,6 @@ fn a_new_missing_font_offers_to_search_the_same_folder_again() {
     confirm(&mut app);
     assert_eq!(missing(&mut app), json!(1));
     assert_eq!(fields(&app).unwrap()["canUseForDocument"], false);
-}
-
-/// A host that keeps each job for the test to run.
-#[derive(Default)]
-struct Held(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-
-impl Jobs for Held {
-    fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
-        self.0.lock().unwrap().push(job);
-    }
-}
-
-impl Held {
-    fn run_one(&self) {
-        let jobs = std::mem::take(&mut *self.0.lock().unwrap());
-        assert_eq!(jobs.len(), 1);
-        jobs.into_iter().for_each(|job| job());
-    }
-}
-
-#[test]
-fn a_queued_export_keeps_the_fonts_of_a_closed_document() {
-    let family = "BesideexportA";
-    let (root, mut app, _) = opened("export", &[family], &[family], true);
-    assert_eq!(missing(&mut app), json!(0));
-    let held = Arc::new(Held::default());
-    with_jobs(&mut app, held.clone());
-    let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let written = wrote.clone();
-    app.services.write_shared = Some(Arc::new(move |_, bytes| {
-        assert!(bytes.starts_with(b"%PDF-"));
-        assert!(FontDb::global().has_family(family), "the font is available during export");
-        written.store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }));
-
-    let r = crate::io::export(&mut app, Some("pdf"), Some(root.join("out.pdf").to_string_lossy().into_owned()), &json!({})).unwrap();
-    assert_eq!(r["background"], true);
-    app.session.execute("file.close", &json!({"index": 0})).unwrap();
-    assert!(app.session.documents().is_empty());
-    assert!(FontDb::global().has_family(family), "the queued export still uses the font");
-
-    std::thread::spawn(move || held.run_one()).join().unwrap();
-    assert!(wrote.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(!FontDb::global().has_family(family), "the finished export released the font");
-    crate::background::poll(&mut app);
-}
-
-#[test]
-fn prepared_writes_keep_the_fonts_of_a_closed_document() {
-    use vectorcraft_engine::cmd::fileio::{SaveMode, save_job, save_plan};
-
-    for (kind, family) in [("screens", "BesidescreenA"), ("package", "Besidepack AA"), ("save", "Besidepdfsave")] {
-        let (root, mut app, _) = opened(kind, &[family], &[family], true);
-        assert_eq!(missing(&mut app), json!(0));
-        let mut write = move |_: &str, bytes: &[u8]| {
-            assert!(!bytes.is_empty());
-            assert!(FontDb::global().has_family(family), "the font is available while writing {kind}");
-            Ok(())
-        };
-        let job: Box<dyn FnOnce() + Send> = match kind {
-            "screens" => {
-                let export = app.session.prepare_screen_export("document.exportForScreens", &json!({"folder": root.join("screens")})).unwrap();
-                Box::new(move || {
-                    export.write(&mut write).unwrap();
-                })
-            }
-            "package" => {
-                let package = app.session.prepare_package(&json!({"folder": root.join("package")})).unwrap();
-                Box::new(move || {
-                    let reply = package.write(&mut write).unwrap();
-                    assert_eq!(reply["fonts"], 1, "{reply}");
-                })
-            }
-            _ => {
-                let params = json!({"path": root.join("copy.pdf"), "options": {"thumbnails": true}});
-                let plan = save_plan(&app.session, SaveMode::Copy, &params).unwrap();
-                let save = save_job(&mut app.session, plan).unwrap();
-                Box::new(move || {
-                    save.write(write).unwrap();
-                })
-            }
-        };
-
-        app.session.execute("file.close", &json!({"index": 0})).unwrap();
-        assert!(app.session.documents().is_empty());
-        assert!(FontDb::global().has_family(family), "{kind} still uses the font");
-        std::thread::spawn(job).join().unwrap();
-        assert!(!FontDb::global().has_family(family), "{kind} released the font");
-    }
 }
 
 #[test]
@@ -459,16 +270,6 @@ fn a_revert_discards_the_pending_font_read() {
     assert_eq!(fields(&app).expect("the dialog comes back")["canUseForDocument"], json!(true));
     assert!(!documentfonts::looked_in_current_folder(app.session.active().unwrap()));
     assert!(!FontDb::global().has_family(family));
-}
-
-/// With the preference on, the fonts are there as the document opens.
-#[test]
-fn with_the_preference_on_only_fonts_that_are_not_there_are_asked_about() {
-    let (_root, mut app, _) = opened("pref", &["Besidepref On"], &["Besidepref On"], true);
-    assert_eq!(missing(&mut app), json!(0));
-    assert!(fields(&app).is_none());
-    let (_root, app, _) = opened("pref-none", &["Besidenone On"], &[], true);
-    assert_eq!(fields(&app).expect("the font isn't there")["canUseForDocument"], json!(false), "looked in already");
 }
 
 /// The button is drawn only where it is offered.

@@ -1,11 +1,29 @@
 //! Edit → Tracing Presets: New… and Edit… through the preset editor, Delete, and the import with
 //! the question about saved presets of the same names, all through the dialog host.
 
+use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::*;
 
 include!("../../../../ui-egui/src/tests/support/dialogs/tracing_presets/tests.rs");
+
+#[test]
+fn the_selected_preset_shows_beside_the_list_under_a_strong_name() {
+    let (mut app, ctx) = windowed(Default::default());
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    pass(&mut app, &ctx);
+    let runs = frame_runs(&app, &ctx);
+    let rect = |names: &[&str]| runs.iter().find(|r| names.contains(&r.0.as_str())).map(|r| r.1);
+    let (Some(export), Some(mode)) = (rect(&["Export…"]), rect(&["Mode", "Mode:"])) else { panic!("Export… and Mode: {runs:?}") };
+    // The settings column starts right of the list's buttons and level with the list, not under it.
+    assert!(mode.left() >= export.right() && mode.top() < export.top(), "Mode {mode:?}, Export… {export:?}");
+    // The selected preset's name over its settings is set apart from its row in the list.
+    let names: Vec<_> = runs.iter().filter(|r| r.0 == "[Default]").collect();
+    assert_eq!(names.len(), 2, "{runs:?}");
+    assert_ne!(names[0].2, names[1].2, "the list row and the name: {names:?}");
+}
 
 /// File › Open reads a tracing presets file no further than one byte past the size limit, and
 /// refuses a larger one, without the whole-file reader.

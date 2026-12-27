@@ -280,7 +280,7 @@ fn engine_guide(app: &mut VectorcraftApp, vertical: bool, kind: PointerKind, at:
 /// One pass of the guide a strip is placing. Trim View hides guides (#8363), so a drag it is on for at any point makes
 /// none, and stays cancelled until it ends. A `Commit` with no drag running is a strip's double press: one guide
 /// where it was pressed, one undo step.
-fn guide(app: &mut VectorcraftApp, ui: &Ui, drag: &GuideDrag) {
+pub(crate) fn guide(app: &mut VectorcraftApp, ui: &Ui, drag: &GuideDrag) {
     let vertical = matches!(drag.along, Axis::Y);
     let mut state = match drag.phase {
         GesturePhase::Begin => Drag::begin(app),

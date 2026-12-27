@@ -13,21 +13,7 @@ use vectorcraft_engine::Session;
 use crate::dialogs::recolor::fixture::Recolor;
 use crate::{VectorcraftApp, dialogs};
 
-// PLAN: assumed control names: the wheel's accessible name is "Color wheel" / "Segmented color wheel", its markers are
-// named by their `#rrggbb` hex, menu items carry no leading padding, and the Assign row's hex field is "Color N".
-
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app
-}
-
-/// Recolor Artwork opened on `app` by `ui.recolorDialog` with `params`; no frame has run.
-fn open(app: VectorcraftApp, params: Value) -> Recolor {
-    let r = Recolor::new(app);
-    r.app().run("ui.recolorDialog", params).unwrap();
-    r
-}
+include!("../tests/support/tests/recolor.rs");
 
 /// Field `k` of the open dialog; null when it has no such field.
 fn field(r: &Recolor, k: &str) -> Value {
@@ -40,15 +26,6 @@ fn steps(r: &Recolor) -> (bool, bool) {
     (dialogs::recolor::can_step(&app, true), dialogs::recolor::can_step(&app, false))
 }
 
-/// The Color Picker open over Recolor Artwork: its id, the key it was asked for with and its fields.
-fn picker(r: &Recolor) -> Option<(DialogId, String, Value)> {
-    r.host(|host, _| host.get::<ColorPickerDialog>().map(|p| (p.id(), p.key().to_owned(), p.json_fields().unwrap_or_default()))).flatten()
-}
-
-fn pointer(at: Pos2, button: PointerButton, pressed: bool) -> Event {
-    Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE }
-}
-
 fn press(at: Pos2, clicks: usize) -> Vec<Event> {
     let button = |pressed| pointer(at, PointerButton::Primary, pressed);
     std::iter::once(Event::PointerMoved(at)).chain((0..clicks).flat_map(|_| [button(true), button(false)])).collect()
@@ -57,15 +34,6 @@ fn press(at: Pos2, clicks: usize) -> Vec<Event> {
 /// A primary click at `at`, then the dialog settles.
 fn click(r: &mut Recolor, at: Pos2) {
     r.frame_with(press(at, 1), Modifiers::NONE);
-    r.settled();
-}
-
-/// A secondary click at `at`, then the dialog settles with its menu open.
-fn right_click(r: &mut Recolor, at: Pos2) {
-    r.frame_with(
-        vec![Event::PointerMoved(at), pointer(at, PointerButton::Secondary, true), pointer(at, PointerButton::Secondary, false)],
-        Modifiers::NONE,
-    );
     r.settled();
 }
 
@@ -93,26 +61,6 @@ fn line(from: Pos2, to: Pos2, steps: usize) -> Vec<Pos2> {
 /// The point `d` from `c` in the direction of hue `hue` (counter-clockwise from the right, as the wheel draws).
 fn polar(c: Pos2, hue: f32, d: f32) -> Pos2 {
     c + vec2(hue.to_radians().cos(), -hue.to_radians().sin()) * d
-}
-
-/// Clicks the control named `label`, then the dialog settles.
-fn tap(r: &mut Recolor, label: &str) {
-    r.click_label(label);
-    r.settled();
-}
-
-/// Sets field `k` and lets the dialog draw it.
-fn put(r: &mut Recolor, k: &str, v: Value) {
-    r.set(k, v).unwrap();
-    r.settled();
-}
-
-fn rect(r: &Recolor, label: &str) -> Rect {
-    r.by_label(label).unwrap_or_else(|| panic!("no control named {label}")).rect
-}
-
-fn has(r: &Recolor, label: &str) -> bool {
-    r.by_label(label).is_some()
 }
 
 /// Clicks the channel rail named `name` at `at` (0 to 1) of its thumb's travel.
@@ -169,16 +117,6 @@ fn snapshot(app: &VectorcraftApp) -> Arc<vectorcraft_doc::Document> {
     app.session.doc().unwrap().doc.clone()
 }
 
-/// Rectangles filled with `colors`, all selected.
-fn art(app: &mut VectorcraftApp, colors: &[&str]) {
-    for (i, c) in colors.iter().enumerate() {
-        let id = app.run("shape.rectangle", json!({"x": 10 + 30 * i, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-        app.run("paint.setFill", json!({"ids": [id], "color": c})).unwrap();
-        app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
-    }
-    app.run("select.all", json!({})).unwrap();
-}
-
 fn colors(app: &mut VectorcraftApp) -> usize {
     app.session.execute("recolor.colors", &json!({})).unwrap()["colors"].as_array().unwrap().len()
 }
@@ -196,14 +134,6 @@ fn edit(colors: &[&str]) -> Recolor {
     let mut r = open(app, json!({}));
     r.set("tab", json!("edit")).unwrap();
     assert_eq!(field(&r, "linked"), json!(true));
-    r.settled();
-    r
-}
-
-/// Recolor Artwork open on the Assign tab of `app` (its art selected).
-fn assign(app: VectorcraftApp, params: Value) -> Recolor {
-    let mut r = open(app, params);
-    r.set("method", json!("exact")).unwrap();
     r.settled();
     r
 }
@@ -572,38 +502,6 @@ fn randomize_order_moves_a_tint_between_rows_of_the_same_color() {
     assert!(moved, "some click moves the tint to the other row");
 }
 
-/// Makes the swatches of the `swatch.new` params `swatches`, saves them as a library and loads it,
-/// removes them from the document again, and returns the library's id.
-fn library_of(app: &mut VectorcraftApp, swatches: &[Value]) -> String {
-    let names: Vec<Value> = swatches.iter().map(|s| s["name"].clone()).collect();
-    for s in swatches {
-        app.run("swatch.new", s.clone()).unwrap();
-    }
-    let data = app.run("swatch.library.save", json!({"names": names, "name": "Lib"})).unwrap()["data"].as_str().unwrap().to_string();
-    let lib = app.run("swatch.library.load", json!({"data": data, "name": "lib.vcswatches"})).unwrap()["library"].as_str().unwrap().to_string();
-    app.run("swatch.delete", json!({"names": names})).unwrap();
-    lib
-}
-
-/// When the library's first swatch of a row's new color is a process color, the row shows no Tint,
-/// even with a spot color of that color after it: `recolor.apply` gives the art the first one.
-#[test]
-fn a_process_swatch_before_a_spot_one_of_its_color_shows_no_tint() {
-    let mut app = app();
-    let lib = library_of(
-        &mut app,
-        &[
-            json!({"name": "Mix Process", "color": {"c": 0, "m": 1, "y": 0, "k": 0}}),
-            json!({"name": "Mix Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true}),
-        ],
-    );
-    art(&mut app, &["cmyk 0 100 0 0"]);
-    let mut r = assign(app, json!({"library": lib}));
-    put(&mut r, "__sel", json!([0]));
-    assert!(!has(&r, "Tint"), "no Tint for a process swatch");
-    assert!(has(&r, "C"), "the CMYK sliders");
-}
-
 /// Opened on a color group without art, a row whose new color is a spot color of the library shows
 /// the process modes and no Tint: OK saves only the group's colors, so a tint would be lost.
 #[test]
@@ -616,18 +514,6 @@ fn a_spot_row_of_a_group_without_art_shows_no_tint() {
     put(&mut r, "__sel", json!([0]));
     assert!(!has(&r, "Tint"), "no Tint without art");
     assert!(has(&r, "C"), "the CMYK sliders");
-}
-
-/// A spot color whose components are finer than a row's color key still shows Tint: the row's
-/// rounded color snaps back to it, as `recolor.apply` snaps it.
-#[test]
-fn a_spot_color_finer_than_the_rows_key_shows_tint() {
-    let mut app = app();
-    let lib = library_of(&mut app, &[json!({"name": "Mix Fine", "color": {"c": 0, "m": 0.12345, "y": 0, "k": 0}, "spot": true})]);
-    art(&mut app, &["cmyk 0 12 0 0"]);
-    let mut r = assign(app, json!({"library": lib}));
-    put(&mut r, "__sel", json!([0]));
-    assert!(has(&r, "Tint"), "the spot row shows Tint");
 }
 
 /// The index of the row whose current colors list `k`.
@@ -652,27 +538,6 @@ fn a_process_library_swatch_hides_the_tint_of_a_rows_own_spot_swatch() {
     put(&mut r, "__sel", json!([0]));
     assert!(!has(&r, "Tint"), "no Tint for the library's process swatch");
     assert!(has(&r, "C"), "the CMYK sliders");
-}
-
-/// With Limit to Library and a Global Adjust, a row shows Tint only when the library's swatch
-/// nearest its adjusted new color is a spot color: `recolor.apply` adjusts the color before it
-/// snaps it to the library.
-#[test]
-fn a_global_adjust_picks_the_library_swatch_that_decides_the_tint() {
-    let mut app = app();
-    let lib = library_of(
-        &mut app,
-        &[
-            json!({"name": "Red Ink", "color": {"c": 0, "m": 1, "y": 1, "k": 0}, "spot": true}),
-            json!({"name": "Dark Red", "color": {"c": 0, "m": 1, "y": 1, "k": 0.5}}),
-        ],
-    );
-    art(&mut app, &["cmyk 0 100 100 0"]);
-    let mut r = assign(app, json!({"library": lib}));
-    put(&mut r, "__sel", json!([0]));
-    assert!(has(&r, "Tint"), "without an adjust the row takes Red Ink: Tint");
-    put(&mut r, "globalAdjust", json!({"brightness": -50.0}));
-    assert!(!has(&r, "Tint"), "the darker red snaps to the process swatch: no Tint");
 }
 
 /// A row picked from a spot swatch of the color group being edited shows Tint while OK leaves the
@@ -826,12 +691,6 @@ fn a_slider_edit_changes_the_model_of_its_own_row_only() {
     assert!(!r.is_open());
     assert!(matches!(fill_of(&r.app(), 0).color(), Some(Color::Cmyk { .. })), "the edited row's art is CMYK: {:?}", fill_of(&r.app(), 0));
     assert!(matches!(fill_of(&r.app(), 1).color(), Some(Color::Rgb { .. })), "the other row's art stays RGB: {:?}", fill_of(&r.app(), 1));
-}
-
-/// The fills of the document's objects, in order.
-fn fills(app: &VectorcraftApp) -> Vec<Option<Color>> {
-    let d = &app.session.doc().unwrap().doc;
-    d.layers[0].children().unwrap().iter().map(|n| d.node(n.id).unwrap().appearance.fill_paint().color()).collect()
 }
 
 /// The Edit tab's color mode menu offers Global Adjust: Saturation, Brightness, Temperature and
@@ -1635,24 +1494,6 @@ fn a_rows_picker_opens_on_the_rows_color_behind_another_drawing() {
     assert_eq!(opened.expect("the row's Color Picker is open").color.to_hex(), crate::panels::srgba(&own).to_hex());
 }
 
-/// A double-click on a row's new color opens no picker behind another drawing, where the row could not take its answer:
-/// the status bar says why, and the picker does not open later when the dialog's drawing comes back.
-#[test]
-fn a_double_click_behind_another_drawing_opens_no_picker() {
-    let mut app = app();
-    art(&mut app, &["#ff0000"]);
-    let mut r = assign(app, json!({}));
-    r.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    r.settled().double_click("New 1").settled();
-    assert!(picker(&r).is_none(), "no picker opens");
-    assert_eq!(r.app().ui.status, "Return to the document where Recolor Artwork opened.");
-    r.app().run("document.activate", json!({"index": 0})).unwrap();
-    r.settled();
-    assert!(picker(&r).is_none(), "nor once the drawing is back in front");
-    r.double_click("New 1").settled();
-    assert!(picker(&r).is_some(), "a double-click there opens it");
-}
-
 /// A hex code typed for a row is the color the field then shows, also where the document's RGB space gives those numbers
 /// another color.
 #[test]
@@ -1681,31 +1522,6 @@ fn pick_from_swatches_shows_the_limit_to_library_library() {
     assert!(picker(&r).is_some(), "Pick from Swatches opens the Color Picker");
     assert!(has(&r, "Color Models"), "the picker shows its swatches, with the button back to the color models");
     assert!(has(&r, "Lib Teal") && has(&r, "Lib Plum"), "the swatches are the Limit to Library library's");
-}
-
-/// A library with more swatches than one row of the picker holds wraps them into rows inside the
-/// picker, and its last swatch can be picked.
-#[test]
-fn a_long_library_wraps_inside_the_picker_and_its_last_swatch_picks() {
-    const COUNT: usize = 120;
-    let mut app = app();
-    art(&mut app, &["#ff0000", "#0000ff"]);
-    let swatches: Vec<Value> =
-        (0..COUNT).map(|i| json!({"name": format!("Lib {i}"), "color": format!("#{:02x}{:02x}80", 2 * i, 255 - 2 * i)})).collect();
-    let lib = library_of(&mut app, &swatches);
-    let mut r = assign(app, json!({"library": lib}));
-    let at = rect(&r, "New 1").center();
-    right_click(&mut r, at);
-    tap(&mut r, "Pick from Swatches");
-    let (first, last) = (rect(&r, "Lib 0"), rect(&r, &format!("Lib {}", COUNT - 1)));
-    let dialog = r.dialog_rect("Color Picker").expect("one Color Picker dialog is open");
-    let models = rect(&r, "Color Models");
-    assert!(dialog.expand(0.5).contains_rect(models), "the Color Models button {models:?} lies inside the picker {dialog:?}");
-    assert!(dialog.expand(0.5).contains_rect(last), "the last swatch {last:?} lies inside the picker {dialog:?}");
-    assert!(last.top() > first.bottom(), "the swatches wrap into more than one row");
-    tap(&mut r, &format!("Lib {}", COUNT - 1));
-    let picked = r.host(|host, _| host.get::<ColorPickerDialog>().and_then(|p| p.picked_swatch())).flatten();
-    assert_eq!(picked.map(|s| s.index), Some(COUNT - 1), "a click on the last swatch picks it");
 }
 
 /// Each paint under `v`: where it is (`stop` for a gradient stop, `stroke`, `type` for the
@@ -2244,25 +2060,6 @@ fn rows_and_weights_set_before_the_art_is_read_are_no_step() {
         assert!(!r.app().session.in_interaction(), "{k}: a step that changes nothing previews nothing");
         assert_eq!(field(&r, "rows").as_array().unwrap().len(), 2, "{k}: the rows of the art");
     }
-}
-
-/// `ui.recolorUndo` and `ui.recolorRedo` preview the step they go to at once, without a frame
-/// between, as the buttons do.
-#[test]
-fn the_recolor_undo_and_redo_commands_preview_the_step() {
-    let mut app = app();
-    art(&mut app, &["#ff0000", "#e01010", "#0000ff", "#1010e0"]);
-    let mut r = open(app, json!({}));
-    r.settled();
-    let start = fills(&r.app());
-    put(&mut r, "globalAdjust", json!({"saturation": -100}));
-    let adjusted = fills(&r.app());
-    assert_ne!(adjusted, start, "the adjustment previews");
-    r.app().run("ui.recolorUndo", json!({})).unwrap();
-    assert_eq!(fills(&r.app()), start, "Undo Changes previews the step before");
-    r.app().run("ui.recolorRedo", json!({})).unwrap();
-    assert_eq!(fills(&r.app()), adjusted, "Redo Changes previews the step after");
-    r.cancel();
 }
 
 /// Edit › Edit Colors › Recolor with Preset asks whether to limit the colors to a swatch library

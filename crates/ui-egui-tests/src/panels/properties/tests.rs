@@ -3,6 +3,7 @@
 use egui::{Event, Key, Modifiers};
 use serde_json::Value;
 use vectorcraft_engine::Session;
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::*;
 use crate::tests::panel_harness::Panel;
@@ -231,6 +232,45 @@ fn a_fraction_of_an_inch_in_w_is_half_an_inch() {
     }
 }
 
+/// Three landscape artboards, with Artboards 1 and 3 selected with the Artboard tool (Artboard
+/// 1 active): 200 × 100, 200 × 100 and 300 × 150.
+fn two_selected_artboards() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    app.run("artboard.setProps", json!({"index": 2, "width": 300, "height": 150})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    app.session.set_tool_option("selected", &json!([0, 2]));
+    app
+}
+
+/// Each artboard's (x0, y0, width, height).
+fn boards(app: &VectorcraftApp) -> Vec<(f64, f64, f64, f64)> {
+    app.session.doc().unwrap().doc.artboards.iter().map(|a| (a.rect.x0, a.rect.y0, a.rect.width(), a.rect.height())).collect()
+}
+
+/// #1482: with Artboards 1 and 3 selected, a W typed into Properties or the Transform panel
+/// resizes both in one undo step, and Artboard 2 keeps its size. Both resize each about its own
+/// center, their shared default reference point (#5219).
+#[test]
+fn artboard_width_resizes_every_selected_artboard_in_properties_and_transform() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), super::super::transform::show] {
+        let mut panel = Panel::new(two_selected_artboards(), draw);
+        let before = boards(&panel.app());
+        let undo = undo_depth(&panel.app());
+        panel.type_into("Width", "250");
+        let mut want = before.clone();
+        for (i, shift) in [(0, 25.0), (2, -25.0)] {
+            want[i].2 = 250.0;
+            want[i].0 -= shift;
+        }
+        assert_eq!(boards(&panel.app()), want);
+        assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(boards(&panel.app()), before);
+    }
+}
+
 /// Variable fonts get the same Variable Font button in Properties as in the Character panel.
 #[test]
 fn properties_variable_font_button_for_variable_type() {
@@ -246,6 +286,453 @@ fn properties_variable_font_button_for_variable_type() {
     panel.app().run("select.set", json!({"ids": [id]})).unwrap();
     panel.frame();
     assert!(panel.shows("Variable Font"));
+}
+
+/// The Name field renames the active artboard on Enter or when the field is left, with the text
+/// trimmed; an empty name changes nothing. One rename is one command and one undo step.
+#[test]
+fn edit_artboards_renames_the_active_artboard() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 1);
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.doc().unwrap().doc.artboards.clone();
+    let undo = undo_depth(&panel.app());
+    let commands = |panel: &Panel| panel.app().run_count();
+    let c = commands(&panel);
+    panel.click("Name");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(commands(&panel).wrapping_sub(c), 0, "an empty field");
+    assert_eq!(panel.app().session.doc().unwrap().doc.artboards, before);
+    let c = commands(&panel);
+    panel.type_into("Name", " Cover ");
+    assert_eq!(commands(&panel).wrapping_sub(c), 1);
+    let mut renamed = before.clone();
+    renamed[1].name = "Cover".into();
+    assert_eq!(panel.app().session.doc().unwrap().doc.artboards, renamed, "Artboard 2 alone is renamed");
+    assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    {
+        let app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc.artboards, before);
+        assert!(!st.is_dirty());
+    }
+    // The click elsewhere is a click on the panel's "Artboard" heading, outside the field.
+    panel.frame();
+    let c = commands(&panel);
+    panel.click("Name");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Back");
+    panel.click("Artboard");
+    assert_eq!(commands(&panel).wrapping_sub(c), 1, "a click elsewhere");
+    renamed[1].name = "Back".into();
+    assert_eq!(panel.app().session.doc().unwrap().doc.artboards, renamed);
+}
+
+/// #5698: with Artboards 1 and 3 selected, a Fill chosen in Edit Artboards goes to both, in one
+/// command and one undo step; Artboard 2 keeps none.
+#[test]
+fn edit_artboards_fill_sets_every_selected_artboard() {
+    let mut panel = Panel::new(two_selected_artboards(), show);
+    let colors = |panel: &Panel| panel.app().session.doc().unwrap().doc.artboards.iter().map(|a| a.color).collect::<Vec<_>>();
+    let undo = undo_depth(&panel.app());
+    panel.click("Fill");
+    let commands = panel.app().run_count();
+    panel.click("Black");
+    assert_eq!(panel.app().run_count().wrapping_sub(commands), 1, "one command");
+    let black = vectorcraft_color::Color::BLACK;
+    assert_eq!(colors(&panel), [Some(black), None, Some(black)]);
+    assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+}
+
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
+}
+
+fn artboard_deletion_app(count: usize) -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": count})).unwrap();
+    for i in 0..count {
+        app.run("shape.rectangle", json!({"x": i * 250 + 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    }
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    app
+}
+
+/// The Artboards panel over `app`.
+fn artboards_panel(app: VectorcraftApp) -> Panel {
+    Panel::new(app, super::super::artboards::show)
+}
+
+/// Clicks the Artboards row `name` with `mods` held.
+fn artboard_deletion_click(panel: &mut Panel, name: &str, mods: Modifiers) {
+    panel.click_with(name, mods);
+}
+
+fn select_artboard_rows(panel: &mut Panel, indices: &[usize]) {
+    for (at, i) in indices.iter().enumerate() {
+        artboard_deletion_click(panel, &format!("Artboard {}", i + 1), if at == 0 { Modifiers::NONE } else { Modifiers::COMMAND });
+    }
+    let count = panel.app().session.doc().unwrap().doc.artboards.len();
+    assert_eq!(super::super::artboards::picked(&panel.app(), count), indices, "the rows are selected before deletion");
+}
+
+/// The footer's Delete Artboard button.
+fn delete_by_footer(panel: &mut Panel) {
+    panel.click("Delete Artboard");
+}
+
+/// The panel menu's Delete row. A refusal is read from the unchanged document by the callers.
+fn delete_by_command(panel: &mut Panel) {
+    // PLAN: assumed `artboards::run(app, id, &Value) -> Option<Result<Value, String>>` with the row id `ui.artboards.delete` (ty.A15, document-panels-w12).
+    let _ = super::super::artboards::run(&mut panel.app(), "ui.artboards.delete", &json!({}));
+    panel.frame();
+}
+
+fn assert_artboard_deletion(delete: fn(&mut Panel)) {
+    for indices in [vec![0, 2], vec![2], vec![3], vec![2, 3], vec![0, 1, 2, 3]] {
+        let mut panel = artboards_panel(artboard_deletion_app(4));
+        select_artboard_rows(&mut panel, &indices);
+        let all_selected = indices == [0, 1, 2, 3];
+        let (before, undo, commands, expected, artwork) = {
+            let mut app = panel.app();
+            app.session.doc_mut().unwrap().mark_saved();
+            let before = app.session.doc().unwrap().doc.clone();
+            let undo = app.session.doc().unwrap().history.undo.len();
+            let expected: Vec<_> = if all_selected {
+                assert_eq!(app.view().unwrap().artboard, 3, "the active last board must not replace the first-board survivor oracle");
+                vec![&before.artboards[0]]
+            } else {
+                before.artboards.iter().enumerate().filter(|(i, _)| !indices.contains(i)).map(|(_, a)| a).collect()
+            };
+            let expected = serde_json::to_value(expected).unwrap();
+            let artwork = serde_json::to_value(&before.layers).unwrap();
+            (before, undo, app.run_count(), expected, artwork)
+        };
+
+        delete(&mut panel);
+        let mut app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert_eq!(
+            serde_json::to_value(&st.doc.artboards).unwrap(),
+            expected,
+            "selected deletion keeps the expected IDs; all-selected keeps original board 1"
+        );
+        assert_eq!(app.run_count(), commands.wrapping_add(1), "one command from the actual deletion control");
+        assert_eq!(serde_json::to_value(&st.doc.layers).unwrap(), artwork, "artwork IDs, geometry and appearance stay intact");
+        assert_eq!(st.history.undo.len(), undo + 1, "one deletion is one undo step");
+        assert!(st.is_dirty());
+        let active = app.view().unwrap().artboard;
+        if all_selected {
+            assert_eq!(active, 0);
+        }
+        assert!(active < st.doc.artboards.len(), "the active artboard remains in range");
+        assert_eq!(app.session.tool_options()["active"], json!(active));
+        assert_eq!(super::super::artboards::picked(&app, st.doc.artboards.len()), [active]);
+        assert_eq!(app.session.tool_options()["selected"], json!([active]), "raw tool selection contains only the remaining active board");
+
+        app.run("edit.undo", json!({})).unwrap();
+        let st = app.session.doc().unwrap();
+        assert_eq!(serde_json::to_value(&st.doc.artboards).unwrap(), serde_json::to_value(&before.artboards).unwrap());
+        assert_eq!(serde_json::to_value(&st.doc.layers).unwrap(), artwork);
+        assert_eq!(st.history.undo.len(), undo);
+        assert!(!st.is_dirty(), "one undo returns to the saved document");
+        app.run("edit.redo", json!({})).unwrap();
+        let st = app.session.doc().unwrap();
+        assert_eq!(serde_json::to_value(&st.doc.artboards).unwrap(), expected, "redo removes the same artboard IDs");
+        assert_eq!(serde_json::to_value(&st.doc.layers).unwrap(), artwork);
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert!(st.is_dirty());
+    }
+}
+
+fn assert_artboard_deletion_guard(delete: fn(&mut Panel)) {
+    let mut app = artboard_deletion_app(1);
+    // Leave a redo entry to ensure a disabled action preserves both history branches.
+    app.run("artboard.setProps", json!({"index": 0, "name": "Temporary"})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let mut panel = artboards_panel(app);
+    select_artboard_rows(&mut panel, &[0]);
+    let (before, history, active, options, commands) = {
+        let mut app = panel.app();
+        app.session.doc_mut().unwrap().mark_saved();
+        let before = app.session.doc().unwrap().doc.clone();
+        let st = app.session.doc().unwrap();
+        let history = (st.history.undo.len(), st.history.redo.len());
+        assert!(history.1 > 0);
+        (before, history, app.view().unwrap().artboard, app.session.tool_options(), app.run_count())
+    };
+
+    delete(&mut panel);
+    let app = panel.app();
+    assert_eq!(app.run_count(), commands, "the disabled last-board control dispatches no command");
+    let st = app.session.doc().unwrap();
+    assert_eq!(serde_json::to_value(&st.doc.artboards).unwrap(), serde_json::to_value(&before.artboards).unwrap());
+    assert_eq!(serde_json::to_value(&st.doc.layers).unwrap(), serde_json::to_value(&before.layers).unwrap());
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), history);
+    assert!(!st.is_dirty(), "deleting the last artboard is a no-op");
+    assert_eq!(app.view().unwrap().artboard, active);
+    assert_eq!(app.session.tool_options(), options);
+}
+
+#[test]
+fn artboard_menu_deletes_selected_artboards_in_one_undo_step() {
+    assert_artboard_deletion(delete_by_command);
+}
+
+#[test]
+fn artboard_menu_preserves_last_artboard() {
+    assert_artboard_deletion_guard(delete_by_command);
+}
+
+#[test]
+fn artboard_trash_deletes_selected_artboards_in_one_undo_step() {
+    assert_artboard_deletion(delete_by_footer);
+}
+
+#[test]
+fn artboard_trash_preserves_last_artboard() {
+    assert_artboard_deletion_guard(delete_by_footer);
+}
+
+/// Click the actual panel footer's New Artboard button.
+fn artboard_history_new(panel: &mut Panel) {
+    let (count, commands) = {
+        let app = panel.app();
+        (app.session.doc().unwrap().doc.artboards.len(), app.run_count())
+    };
+    panel.click("New Artboard");
+    let app = panel.app();
+    assert_eq!(app.run_count(), commands.wrapping_add(1), "the actual New button dispatches once");
+    assert_eq!(app.session.doc().unwrap().doc.artboards.len(), count + 1);
+    assert_eq!(app.session.tool_options()["active"], json!(count));
+    assert_eq!(app.view().unwrap().artboard, count);
+}
+
+/// A key through the app's whole frame, as the window delivers it, so Undo and deletion take the
+/// route they take in production. A whole frame comes first: the key goes where the window's frame
+/// before it showed the canvas, not the panel's.
+fn artboard_history_key(panel: &mut Panel, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
+    key_frame(&mut panel.app(), ctx, vec![]);
+    for pressed in [true, false] {
+        let events = vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }];
+        key_frame(&mut panel.app(), ctx, events);
+    }
+    panel.frame();
+}
+
+/// Duplicate the artboards, or add a new one, the way the test's history step needs.
+fn add_board(panel: &mut Panel, duplicate: bool) {
+    if duplicate {
+        let commands = panel.app().run_count();
+        // PLAN: assumed row id `ui.artboards.duplicate` (document-panels-w12).
+        super::super::artboards::run(&mut panel.app(), "ui.artboards.duplicate", &json!({})).unwrap().unwrap();
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(app.run_count(), commands.wrapping_add(1));
+        assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 3);
+        assert_eq!(app.session.tool_options()["active"], json!(2));
+        assert_eq!(app.view().unwrap().artboard, 2);
+    } else {
+        artboard_history_new(panel);
+    }
+}
+
+fn artboard_history_delete_after_undo(key: Key, duplicate: bool) {
+    let mut app = artboard_deletion_app(2);
+    app.session.set_tool_option("moveArt", &json!(false));
+    app.session.set_tool_option("scaleArt", &json!(true));
+    app.session.doc_mut().unwrap().mark_saved();
+    let (before, selection, undo) = {
+        let st = app.session.doc().unwrap();
+        assert!(!st.selection.is_empty(), "selected artwork catches a Clear fallthrough");
+        (st.doc.clone(), st.selection.clone(), st.history.undo.len())
+    };
+    let mut panel = artboards_panel(app);
+    let ctx = panel.ctx().clone();
+    add_board(&mut panel, duplicate);
+    assert_eq!(undo_depth(&panel.app()), undo + 1);
+    artboard_history_key(&mut panel, &ctx, Key::Z, Modifiers::COMMAND);
+    {
+        let app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc, before, "the real Undo shortcut restores the original document");
+        assert_eq!(st.selection, selection);
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+        assert!(!st.is_dirty());
+    }
+    delete_again_after_undo(&mut panel, &ctx, key, &before, &selection, undo);
+}
+
+/// Delete the normalized shown board after Undo, then verify its own Undo and Redo.
+fn delete_again_after_undo(
+    panel: &mut Panel,
+    ctx: &egui::Context,
+    key: Key,
+    before: &std::sync::Arc<vectorcraft_doc::Document>,
+    selection: &vectorcraft_doc::Selection,
+    undo: usize,
+) {
+    // Capture the state before another panel or pointer can repair it: keyboard deletion used to do nothing.
+    let after_undo = {
+        let app = panel.app();
+        (app.view().unwrap().artboard, app.session.tool_options())
+    };
+    artboard_history_key(panel, ctx, key, Modifiers::NONE);
+    let deleted = {
+        let app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc.artboards, vec![before.artboards[0].clone()], "deletion after Undo removes the shown second board");
+        assert_eq!(st.doc.layers, before.layers, "ordinary artwork survives without geometry or style changes");
+        assert_eq!(&st.selection, selection, "deletion never falls through to Clear");
+        assert_eq!(after_undo.0, 1, "Undo normalizes the navigator before another gesture");
+        assert_eq!(after_undo.1, json!({"active": 1, "selected": [1], "moveArt": false, "scaleArt": true}));
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo + 1, 0));
+        assert_eq!(st.history.undo.last().unwrap().label, "Delete Artboard");
+        assert!(st.is_dirty());
+        assert_eq!(app.view().unwrap().artboard, 0);
+        assert_eq!(app.session.tool_options(), json!({"active": 0, "selected": [0], "moveArt": false, "scaleArt": true}));
+        st.doc.clone()
+    };
+
+    artboard_history_key(panel, ctx, Key::Z, Modifiers::COMMAND);
+    {
+        let app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc.as_ref(), before.as_ref());
+        assert_eq!(&st.selection, selection);
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+        assert!(!st.is_dirty());
+        // Valid current selection stays put; history does not restore an earlier artboard selection.
+        assert_eq!(app.session.tool_options()["selected"], json!([0]));
+    }
+    artboard_history_key(panel, ctx, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    let app = panel.app();
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.doc.as_ref(), deleted.as_ref());
+    assert_eq!(&st.selection, selection);
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo + 1, 0));
+    assert!(st.is_dirty());
+}
+
+#[test]
+fn artboard_history_new_undo_delete_uses_remaining_board() {
+    artboard_history_delete_after_undo(Key::Delete, false);
+}
+
+#[test]
+fn artboard_history_new_undo_backspace_uses_remaining_board() {
+    artboard_history_delete_after_undo(Key::Backspace, false);
+}
+
+#[test]
+fn artboard_history_duplicate_undo_delete_uses_remaining_board() {
+    artboard_history_delete_after_undo(Key::Delete, true);
+}
+
+#[test]
+fn artboard_history_undo_prunes_only_removed_indices() {
+    for order in [[0, 1, 2], [0, 2, 1]] {
+        let mut app = artboard_deletion_app(2);
+        app.session.set_tool_option("moveArt", &json!(false));
+        app.session.set_tool_option("scaleArt", &json!(true));
+        app.session.doc_mut().unwrap().mark_saved();
+        let (before, selection, undo) = {
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), st.history.undo.len())
+        };
+        let mut panel = artboards_panel(app);
+        let ctx = panel.ctx().clone();
+        artboard_history_new(&mut panel);
+        let created = panel.app().session.doc().unwrap().doc.clone();
+        for (at, i) in order.into_iter().enumerate() {
+            artboard_deletion_click(&mut panel, &format!("Artboard {}", i + 1), if at == 0 { Modifiers::NONE } else { Modifiers::COMMAND });
+        }
+        let options = panel.app().session.tool_options();
+        let expected = if order[2] == 2 { json!([0, 1]) } else { json!([1, 0]) };
+        assert_eq!(options["selected"], if order[2] == 2 { json!([2, 0, 1]) } else { json!([1, 0, 2]) });
+        artboard_history_key(&mut panel, &ctx, Key::Z, Modifiers::COMMAND);
+        let mut normalized = options;
+        normalized["active"] = expected[0].clone();
+        normalized["selected"] = expected;
+        {
+            let app = panel.app();
+            assert_eq!(app.session.tool_options(), normalized, "only the removed index is pruned, preserving surviving order and options");
+            assert_eq!(json!(app.view().unwrap().artboard), normalized["active"]);
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before);
+            assert_eq!(st.selection, selection);
+            assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+            assert!(!st.is_dirty());
+        }
+        artboard_history_key(&mut panel, &ctx, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        let app = panel.app();
+        assert_eq!(app.session.doc().unwrap().doc, created);
+        assert_eq!(app.session.doc().unwrap().selection, selection);
+        assert_eq!(app.session.tool_options(), normalized, "Redo does not replace an already valid multiselection");
+    }
+}
+
+#[test]
+fn artboard_history_valid_multiselection_survives_undo_redo() {
+    let mut app = artboard_deletion_app(3);
+    app.session.set_tool_option("moveArt", &json!(false));
+    app.session.set_tool_option("scaleArt", &json!(true));
+    let mut panel = artboards_panel(app);
+    let ctx = panel.ctx().clone();
+    select_artboard_rows(&mut panel, &[0, 1]);
+    let (options, view, before, selection, undo) = {
+        let mut app = panel.app();
+        let options = app.session.tool_options();
+        assert_eq!(options["selected"], json!([1, 0]));
+        let view = app.view().unwrap().artboard;
+        app.session.doc_mut().unwrap().mark_saved();
+        let st = app.session.doc().unwrap();
+        (options, view, st.doc.clone(), st.selection.clone(), st.history.undo.len())
+    };
+    panel.app().run("object.move", json!({"dx": 7, "dy": 9})).unwrap();
+    let moved = panel.app().session.doc().unwrap().doc.clone();
+    assert_ne!(moved, before);
+    artboard_history_key(&mut panel, &ctx, Key::Z, Modifiers::COMMAND);
+    {
+        let mut app = panel.app();
+        app.sync_views();
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.selection, selection);
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+        assert!(!st.is_dirty());
+        assert_eq!(app.session.tool_options(), options);
+        assert_eq!(app.view().unwrap().artboard, view);
+    }
+    artboard_history_key(&mut panel, &ctx, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    let mut app = panel.app();
+    app.sync_views();
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.doc, moved);
+    assert_eq!(st.selection, selection);
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo + 1, 0));
+    assert!(st.is_dirty());
+    assert_eq!(app.session.tool_options(), options);
+    assert_eq!(app.view().unwrap().artboard, view);
 }
 
 /// #671: Edit Artboards shows the artboard's preset (Custom when it matches none) and its
@@ -268,6 +755,52 @@ fn edit_artboards_shows_the_preset_and_flips_the_orientation() {
     panel.app().run("artboard.setProps", json!({"index": 0, "width": 333})).unwrap();
     panel.frame();
     assert!(panel.shows("Custom"));
+}
+
+/// #1482: with Artboards 1 and 3 selected, Portrait swaps the width and height of both in one
+/// undo step, each keeping its top-left corner; Artboard 2 stays landscape. An artboard already
+/// in that orientation keeps its size.
+#[test]
+fn edit_artboards_orientation_turns_every_selected_artboard() {
+    let mut panel = Panel::new(two_selected_artboards(), show);
+    let before = boards(&panel.app());
+    let undo = undo_depth(&panel.app());
+    panel.click("Portrait");
+    let mut want = before.clone();
+    for i in [0, 2] {
+        (want[i].2, want[i].3) = (before[i].3, before[i].2);
+    }
+    assert_eq!(boards(&panel.app()), want);
+    assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(boards(&panel.app()), before);
+    // Artboard 3 portrait already: Portrait turns Artboard 1 alone.
+    panel.app().run("artboard.setProps", json!({"index": 2, "width": 150, "height": 300})).unwrap();
+    let before = boards(&panel.app());
+    panel.click("Portrait");
+    let mut want = before.clone();
+    (want[0].2, want[0].3) = (100.0, 200.0);
+    assert_eq!(boards(&panel.app()), want);
+}
+
+/// #1482: with Artboards 1 and 3 selected, a preset chosen in Edit Artboards sizes both in one
+/// undo step, each in its own orientation and keeping its top-left corner: Letter (612 × 792 pt)
+/// stays portrait for Artboard 1 and turns landscape for Artboard 3. Artboard 2 keeps its size.
+#[test]
+fn edit_artboards_preset_sizes_every_selected_artboard() {
+    let mut app = two_selected_artboards();
+    app.run("artboard.setProps", json!({"index": 0, "width": 100, "height": 200})).unwrap();
+    let before = boards(&app);
+    let undo = undo_depth(&app);
+    let mut panel = Panel::new(app, show);
+    panel.click("Custom");
+    panel.click("Print");
+    panel.click("Letter");
+    let mut want = before.clone();
+    (want[0].2, want[0].3) = (612.0, 792.0);
+    (want[2].2, want[2].3) = (792.0, 612.0);
+    assert_eq!(boards(&panel.app()), want);
+    assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
 }
 
 /// #602: Edit Artboards shows Move and Scale Artwork with Artboard; with Scale on, a new size
@@ -363,6 +896,45 @@ fn the_width_profile_of_a_brushed_stroke_offers_only_uniform() {
     let profile =
         app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(line.as_u64().unwrap())).unwrap().appearance.stroke().unwrap().profile.clone();
     assert_eq!(profile, None);
+}
+
+/// Two selected strokes, the shown one uniform and the other with a variable width: the Width
+/// Profile row still shows, and its Uniform removes the other stroke's profile. With brushes on both
+/// strokes the list holds only Uniform. Once both are uniform the row is hidden again.
+#[test]
+fn the_width_profile_shows_while_another_selected_stroke_has_a_variable_width() {
+    for brushed in [false, true] {
+        let mut app = new_app();
+        let a = app.run("shape.line", json!({"x1": 20, "y1": 100, "x2": 300, "y2": 100})).unwrap()["id"].clone();
+        let b = app.run("shape.line", json!({"x1": 20, "y1": 160, "x2": 300, "y2": 160})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.run("stroke.set", json!({"profile": "lens"})).unwrap();
+        if brushed {
+            app.run("brush.apply", json!({"ids": [a, b], "name": "Bristle Round"})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        assert_eq!(super::super::current_stroke(&app).and_then(|s| s.profile), None, "the shown stroke is uniform");
+        let mut panel = Panel::new(app, show);
+        assert!(panel.shows("Profile"), "brushed {brushed}");
+        panel.click("Profile");
+        assert_eq!(panel.shows("Taper Start"), !brushed, "brushed {brushed}");
+        panel.click("Uniform");
+        let profile = panel
+            .app()
+            .session
+            .active()
+            .unwrap()
+            .doc
+            .node(vectorcraft_doc::NodeId(b.as_u64().unwrap()))
+            .unwrap()
+            .appearance
+            .stroke()
+            .unwrap()
+            .profile
+            .clone();
+        assert_eq!(profile, None, "brushed {brushed}");
+        assert!(!panel.shows("Profile"), "brushed {brushed}: every stroke is uniform");
+    }
 }
 
 /// The Width Profile row follows a change of selection that leaves the document as it was: it
@@ -939,6 +1511,131 @@ fn dynamic_text_gaps_drop_an_unfinished_value_when_a_new_frame_takes_a_canceled_
     assert_eq!(block_gaps(&panel.app(), copy[0].0).0, 1.0, "the new copy takes 1%, not 3+1");
 }
 
+/// With the Type tool, the Character section's font style shows the style of the first selected
+/// character (or of the character before the caret), not the text object's first run; with the
+/// Selection tool, the first run's (#8189).
+#[test]
+fn character_section_shows_the_type_tool_selections_style() {
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    // Regular 0..8, Bold 8..13, Condensed 13..22.
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Regular Bold Condensed", "font": TWO_AXIS_FAMILY})).unwrap()["id"].clone();
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 8, "end": 13, "style": "Bold"})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 13, "end": 22, "style": "Condensed"})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    // The style the Style picker shows.
+    let shown = |panel: &mut Panel| {
+        panel.frame();
+        panel.value("Style")
+    };
+    for (start, end, want) in [(8, 12, "Bold"), (13, 22, "Condensed"), (0, 7, "Regular"), (15, 15, "Condensed"), (13, 13, "Bold")] {
+        panel.app().session.set_tool_option("select", &json!({"start": start, "end": end}));
+        assert_eq!(crate::panels::character::text_editing(&panel.app()).map(|(_, a, b)| (a, b)), Some((start, end)));
+        assert_eq!(shown(&mut panel).as_deref(), Some(want), "{start}..{end}");
+    }
+    panel.app().session.select_tool("selection", Default::default()).unwrap();
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    assert_eq!(crate::panels::character::text_editing(&panel.app()), None);
+    assert_eq!(shown(&mut panel).as_deref(), Some("Regular"), "the Selection tool shows the first run's style");
+}
+
+/// With type selected, Quick Actions offers Create Outlines, Retype and Find and Replace… (G12): Create Outlines
+/// outlines the type in one undo step, Find and Replace… opens its dialog and Retype shows the Retype panel, leaving it
+/// shown when clicked again. A path offers Offset Path and Simplify instead of Create Outlines.
+#[test]
+fn type_quick_actions_show_text_commands_and_create_outlines() {
+    use craft::text::ui::find::FindReplaceDialog;
+    let mut app = new_app();
+    let t = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap()["id"].clone();
+    let mut panel = Panel::new(app, show);
+    for name in ["Create Outlines", "Retype", "Find and Replace…", "Arrange: Bring to Front", "Lock"] {
+        assert!(panel.shows(name), "type shows {name}");
+    }
+    assert!(!panel.shows("Offset Path") && !panel.shows("Simplify"), "no Offset Path or Simplify for type alone");
+    let undo = undo_depth(&panel.app());
+    panel.click("Create Outlines");
+    assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+    {
+        let app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert!(!st.selection.objects.is_empty(), "the outlines are selected");
+        for id in &st.selection.objects {
+            assert!(!matches!(st.doc.node(*id).unwrap().kind, NodeKind::Text(_)), "outlined, not type");
+        }
+    }
+    panel.app().run("edit.undo", json!({})).unwrap();
+    {
+        let app = panel.app();
+        let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(t.as_u64().unwrap())).cloned().unwrap();
+        assert!(matches!(node.kind, NodeKind::Text(_)), "undo brings the type back");
+    }
+    let r = rect(&mut panel.app(), 20.0, 20.0, 40.0, 40.0);
+    panel.app().run("select.set", json!({"ids": [r]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Offset Path") && panel.shows("Simplify"), "a path shows Offset Path and Simplify");
+    assert!(!panel.shows("Create Outlines"), "a path shows no Create Outlines");
+    panel.app().run("select.set", json!({"ids": [t]})).unwrap();
+    let ctx = panel.ctx().clone();
+    *panel.app().ui_ctx_mut() = Some(ctx);
+    panel.frame();
+    panel.click("Find and Replace…");
+    let open = panel.app().dialogs().expect("a window").with(|host| host.get::<FindReplaceDialog>().is_some());
+    assert!(open, "Find and Replace… opens its dialog");
+    let retype = crate::panels::retype::ID;
+    assert!(!crate::panel_docking::visible(&panel.app(), retype), "Retype starts hidden");
+    panel.click("Retype");
+    assert!(crate::panel_docking::visible(&panel.app(), retype), "Retype shows the Retype panel");
+    panel.click("Retype");
+    assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
+}
+
+/// Retype can identify outlined paths and placed raster images; opening its panel is no artwork edit.
+/// Two complete app fixtures include image placement and the panel-opening command frames.
+#[test]
+fn retype_quick_action_follows_supported_outline_and_image_selections() {
+    for raster in [false, true] {
+        let mut app = new_app();
+        if raster {
+            let pixels = craft_image_codecs::Image::from_raw(
+                8,
+                8,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![0; 8 * 8 * 4],
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        } else {
+            app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        }
+        let mut panel = Panel::new(app, show);
+        assert!(crate::menus::enabled(&panel.app(), "type.retype"), "the registered Retype command accepts this selection");
+        assert!(panel.shows("Retype"), "Properties offers Retype for raster={raster}");
+        let (before, selected, undo) = {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), undo_depth(&app))
+        };
+        panel.click("Retype");
+        assert!(crate::panel_docking::visible(&panel.app(), crate::panels::retype::ID), "the real Quick Action opens Retype");
+        {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before, "opening Retype preserves the artwork");
+            assert_eq!(st.selection, selected, "opening Retype preserves the selection");
+            assert_eq!(undo_depth(&app), undo, "opening Retype adds no undo step");
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Retype"), "clearing the selection removes the contextual action");
+    }
+}
+
 #[test]
 fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     use craft::ui::contract::Role;
@@ -1109,6 +1806,47 @@ fn a_liquify_value_typed_for_one_tool_is_dropped_when_another_becomes_active() {
 }
 
 #[test]
+fn a_liquify_width_draft_is_dropped_when_document_units_change() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.session.prefs.numbers_without_units_are_points = false;
+    app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["width"].clone();
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    panel.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    panel.frame();
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "a canvas press uses the saved width after changing units");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing units preserves the saved width");
+}
+
+#[test]
+fn a_liquify_width_draft_is_dropped_when_unitless_numbers_preference_changes() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.session.prefs.numbers_without_units_are_points = false;
+    // The preference changes what a bare number means in a picas document.
+    app.run("document.setUnits", json!({"units": "Picas"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["width"].clone();
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    panel.app().session.prefs.numbers_without_units_are_points = true;
+    panel.frame();
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "a canvas press uses the saved width after changing the preference");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing the preference preserves the saved width");
+}
+
+#[test]
 fn a_liquify_intensity_draft_is_dropped_when_use_pressure_pen_is_enabled() {
     let mut app = new_app();
     app.select_tool("scallop");
@@ -1131,6 +1869,82 @@ fn a_liquify_intensity_draft_is_dropped_when_use_pressure_pen_is_enabled() {
 }
 
 #[test]
+fn liquify_length_drafts_accept_pixels_and_split_picas() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (label, key, text, points) in [("Width", "width", "12px", 12.0), ("Height", "height", "2p6", 30.0)] {
+        panel.focus(label);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(text);
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")[key].as_f64(), Some(points), "{text}");
+    }
+}
+
+#[test]
+fn localized_liquify_multiplication_waits_for_commit() {
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{Format, I18n};
+    use std::sync::Arc;
+
+    let format = Format::from_tag("ar-EG");
+    assert_eq!(format.separators().0, '٫');
+    let (i18n, problems) = I18n::from_owned([("ar".into(), String::new(), "@id\ttest.label\tاختبار\n".into())], &["ar"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_format(format);
+    let mut app = new_app();
+    app.session.prefs.interface_language = "en".into();
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).build());
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        assert_eq!(craft::ui::runtime::env::Env::of(ui).format().separators().0, '٫');
+        show(app, ui);
+    });
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("60");
+    panel.type_text("x٫5");
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.304));
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.30));
+
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("٩٠٫٦%");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.91), "a localized literal applies before the press");
+}
+
+#[test]
+fn a_pending_liquify_draft_does_not_overwrite_a_newer_option() {
+    for redraw in [false, true] {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.2})).unwrap();
+        if redraw {
+            panel.frame();
+        }
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.2), "redraw: {redraw}");
+
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        assert!(panel.app().run("tool.setOption", json!({"key": "intensity", "value": "bad"})).is_err());
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.73), "a failed update leaves the edit current");
+    }
+}
+
+#[test]
 fn typed_liquify_intensity_is_dropped_when_the_saved_fraction_changes_under_the_same_percentage() {
     let mut app = new_app();
     app.select_tool("scallop");
@@ -1143,6 +1957,155 @@ fn typed_liquify_intensity_is_dropped_when_the_saved_fraction_changes_under_the_
     panel.frame();
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.301), "the newer saved value stays");
+}
+
+#[test]
+fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
+    for (tool, label, key, expected) in [
+        ("scallop", "Width", "width", 12.0),
+        ("scallop", "Height", "height", 12.0),
+        ("scallop", "Intensity", "intensity", 0.12),
+        ("twirl", "Twirl Rate", "rate", 12.0),
+        ("scallop", "Complexity", "complexity", 12.0),
+    ] {
+        for (suffix, restore) in [("+1", false), ("x", false), ("", false), ("+1", true)] {
+            let mut app = new_app();
+            app.select_tool(tool);
+            let before = app.session.tool_options_of(tool)[key].as_f64();
+            let mut panel = Panel::new(app, show);
+            panel.focus(label);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("12");
+            if !suffix.is_empty() {
+                panel.type_text(suffix);
+            }
+            if restore {
+                // Re-enter the last reported value. It can be coalesced with the original numeric update.
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text("12");
+            }
+            panel.frame();
+            commit_tool_draft(&mut panel.app());
+            let wanted = if suffix.is_empty() || restore { Some(expected) } else { before };
+            assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), wanted, "{label} with suffix {suffix:?}, restored: {restore}");
+            if suffix == "+1" && !restore {
+                panel.key(Key::Enter, Modifiers::NONE);
+                let expression = if key == "intensity" { 0.13 } else { 13.0 };
+                assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), Some(expression), "{label} commits the expression");
+            }
+        }
+    }
+}
+
+/// A focused field retains its press-ready number while clipped, including when the caret moves. Input that may
+/// edit the clipped text clears the value that a canvas press can use.
+#[test]
+fn a_liquify_draft_scrolled_out_of_view_keeps_its_plain_number() {
+    enum Input {
+        Text(&'static str),
+        Key(Key),
+        Undo,
+        SelectAllAndType(&'static str),
+        Paste,
+        Cut,
+        ImeCommit,
+    }
+    let cases = [
+        (None, Some(0.73)),
+        (Some(Input::Key(Key::ArrowLeft)), Some(0.73)),
+        (Some(Input::Key(Key::F13)), Some(0.73)),
+        (Some(Input::Undo), None),
+        (Some(Input::Text("+1")), None),
+        (Some(Input::Text("x")), None),
+        (Some(Input::Text("0")), None),
+        (Some(Input::Key(Key::Backspace)), None),
+        (Some(Input::SelectAllAndType("1+1")), None),
+        (Some(Input::Paste), None),
+        (Some(Input::Cut), None),
+        (Some(Input::ImeCommit), None),
+    ];
+    for (more, expected) in cases {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let before = app.session.tool_options_of("scallop")["intensity"].as_f64();
+        let clipped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clip = std::rc::Rc::clone(&clipped);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if clip.get() {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+            }
+            show(app, ui);
+        });
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        clipped.set(true);
+        panel.frame();
+        let expression = matches!(more, Some(Input::Paste | Input::ImeCommit));
+        let what = match more {
+            None => "nothing".to_owned(),
+            Some(Input::Text(text)) => {
+                panel.type_text(text);
+                format!("{text:?} typed")
+            }
+            Some(Input::Key(key)) => {
+                panel.key(key, Modifiers::NONE);
+                format!("{key:?} pressed")
+            }
+            Some(Input::Undo) => {
+                panel.key(Key::Z, Modifiers::COMMAND);
+                "undo".to_owned()
+            }
+            Some(Input::SelectAllAndType(text)) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                format!("{text:?} typed over the text")
+            }
+            Some(Input::Paste) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Paste("40+2".into())]);
+                "paste".to_owned()
+            }
+            Some(Input::Cut) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Cut]);
+                "cut".to_owned()
+            }
+            Some(Input::ImeCommit) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Ime(egui::ImeEvent::Commit("40+2".into()))]);
+                "IME commit".to_owned()
+            }
+        };
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        let wanted = expected.or(before);
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), wanted, "out of view: {what}");
+        if expression {
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.42), "committed after {what}");
+        }
+    }
+}
+
+#[test]
+fn canvas_press_uses_explicit_intensity_even_when_the_display_is_unchanged() {
+    for (clear, expected) in [(false, 0.3), (true, 0.304)] {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        if clear {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(expected), "cleared: {clear}");
+    }
 }
 
 #[test]
@@ -1244,6 +2207,35 @@ fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
 }
 
 #[test]
+fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
+    let mut app = new_app();
+    app.select_tool("symbolSprayer");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Diameter") && panel.shows("Symbol Set Density") && panel.shows("Symbol Sprayer Options"));
+    assert!(!panel.enabled("Intensity"));
+    assert!(panel.shows("Tool Options…") && !panel.shows("Symbol Sizer Options"));
+    panel.type_into("Diameter", "120");
+    assert_eq!(panel.app().session.tool_options_of("symbolSprayer")["diameter"].as_f64(), Some(120.0));
+
+    panel.app().select_tool("symbolSizer");
+    panel.frame();
+    assert!(panel.shows("Symbol Sizer Options") && !panel.shows("Symbol Sprayer Options"));
+    assert!(panel.enabled("Intensity"));
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["diameter"].as_f64(), Some(120.0));
+    let proportional = panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool().unwrap();
+    panel.click("Proportional Resizing");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool(), Some(!proportional));
+
+    let before = panel.app().session.tool_options_of("symbolSizer")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
+}
+
+#[test]
 fn circle_and_trim_tool_options_show_and_edit_existing_settings() {
     let mut app = new_app();
     app.select_tool(vectorcraft_tools::circle::ID);
@@ -1307,4 +2299,17 @@ fn a_selected_slice_hides_tool_options_but_keeps_document_sections() {
     let panel = Panel::new(app, show);
     assert!(!panel.shows("Tool Options…"));
     assert!(panel.shows("Document"));
+}
+
+#[test]
+fn tool_options_button_opens_the_active_tools_dialog() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "complexity", "value": 9})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Tool Options…");
+    panel.frame();
+    let open = panel.app().dialogs().and_then(|d| d.with(|h| h.open_dialogs().pop())).expect("the button opens a dialog");
+    assert_eq!(open.key.as_deref(), Some(crate::dialogs::liquify::KIND));
+    assert_eq!(open.fields.unwrap()["complexity"].as_f64(), Some(9.0), "the dialog opens with Scallop's complexity");
 }

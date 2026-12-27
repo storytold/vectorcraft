@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use super::{Fields, GROUP_ACTION, KIND, RecolorDialog};
 use crate::VectorcraftApp;
 
+include!("../../tests/support/dialogs/recolor/fixture.rs");
+
 #[test]
 fn preserve_grays_can_be_clicked_in_a_narrow_localized_dialog() {
     use egui::accesskit::Role;
@@ -160,51 +162,11 @@ fn a_row_color_picker_leaves_the_window_undimmed() {
     assert_eq!(scrims_behind_dialogs(&app, &out), 0, "no scrim over the window while the row's picker is open");
 }
 
-/// Recolor Artwork over an app, in a window-sized fixture.
-pub(crate) struct Recolor {
-    fixture: Fixture,
-    app: Rc<RefCell<VectorcraftApp>>,
-}
-
 impl Recolor {
-    /// `app` in a fixture whose frames run the window's dialog host and then the app's dialog pump.
-    pub(crate) fn new(app: VectorcraftApp) -> Self {
-        let app = Rc::new(RefCell::new(app));
-        let shared = Rc::clone(&app);
-        let mut fixture = Fixture::new(move |ui| {
-            let mut app = shared.borrow_mut();
-            if let Some(dialogs) = app.dialogs() {
-                dialogs.with(|host| host.run(ui));
-            }
-            let ctx = ui.ctx().clone();
-            crate::dialogs::host::pump(&mut app, &ctx);
-        });
-        fixture.in_room(Room::Window);
-        app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
-        Recolor { fixture, app }
-    }
-
     /// Gives the fixture the app's settings host for tests that reopen a picker.
     pub(crate) fn use_app_host(&mut self) {
         let host = self.app.borrow().host.clone();
         self.fixture.host(host);
-    }
-
-    /// The app, for commands and the document; drop it before the next frame.
-    pub(crate) fn app(&self) -> RefMut<'_, VectorcraftApp> {
-        self.app.borrow_mut()
-    }
-
-    /// The dialog's id on the host.
-    fn id() -> DialogId {
-        dialog_id(KIND)
-    }
-
-    /// Runs `f` on the window's dialog host with the fixture's context; `None` without a window.
-    pub(crate) fn host<R>(&self, f: impl FnOnce(&mut DialogHost, &egui::Context) -> R) -> Option<R> {
-        let dialogs = self.app.borrow().dialogs()?;
-        let ctx = self.fixture.ctx().clone();
-        Some(dialogs.with(|host| f(host, &ctx)))
     }
 
     /// Runs `f` on the open dialog with the app; `None` while it is not open.
@@ -244,40 +206,14 @@ impl Recolor {
         super::rows(&self.fields())
     }
 
-    /// One frame without input.
-    pub(crate) fn frame(&mut self) -> &mut Self {
-        self.fixture.frame(Vec::new());
-        self
-    }
-
     /// What one frame without input draws.
     pub(crate) fn frame_shapes(&mut self) -> Vec<egui::Shape> {
         self.fixture.frame_shapes()
     }
 
-    /// One frame with `events` and `modifiers` held.
-    pub(crate) fn frame_with(&mut self, events: Vec<Event>, modifiers: Modifiers) -> &mut Self {
-        self.fixture.hold(modifiers);
-        self.fixture.frame(events);
-        self.fixture.hold(Modifiers::NONE);
-        self
-    }
-
-    /// Frames until the window comes to rest.
-    pub(crate) fn settled(&mut self) -> &mut Self {
-        self.fixture.settle();
-        self
-    }
-
     /// The widget that has the keyboard focus.
     pub(crate) fn focused(&self) -> Option<egui::Id> {
         self.fixture.focused()
-    }
-
-    /// Sets `field` as `ui.dialog.set` does, before the next frame; a refused value leaves the
-    /// dialog as it was.
-    pub(crate) fn set(&mut self, field: &str, value: Value) -> Result<(), String> {
-        self.host(|host, ctx| host.set_json_field(ctx, Self::id(), field, value)).unwrap_or_else(|| Err("no window".into()))
     }
 
     /// A Color Groups button as `ui.dialog.set` of `groupAction` gives it, and the frame that runs it.
@@ -299,28 +235,6 @@ impl Recolor {
         }
     }
 
-    /// Cancel as `ui.dialog.cancel` gives it, and the frame in which the preview goes.
-    pub(crate) fn cancel(&mut self) {
-        self.host(|host, ctx| host.cancel_by_id(ctx, Self::id()));
-        self.frame();
-    }
-
-    /// The control named `label`.
-    pub(crate) fn by_label(&self, label: &str) -> Option<Target> {
-        self.fixture.by_label(label)
-    }
-
-    /// The rect of the one open dialog named `name` in the access tree; `None` when no dialog or
-    /// more than one has that name.
-    pub(crate) fn dialog_rect(&self, name: &str) -> Option<Rect> {
-        let tree = self.fixture.tree();
-        let mut named = self.fixture.by_role(Role::DIALOG).into_iter().filter(|t| tree.name_of(t.node) == Some(name));
-        match (named.next(), named.next()) {
-            (Some(only), None) => Some(only.rect),
-            _ => None,
-        }
-    }
-
     /// The slider named `label`: a channel's rail, not the number field that shares its name.
     pub(crate) fn slider(&self, label: &str) -> Option<Target> {
         let tree = self.fixture.tree();
@@ -334,34 +248,9 @@ impl Recolor {
         Some(egui::Rangef::new(rail.rect.left() + thumb / 2.0, rail.rect.right() - thumb / 2.0))
     }
 
-    /// The control named `label`; a trial without it fails.
-    fn target(&self, label: &str) -> Target {
-        self.by_label(label).unwrap_or_else(|| panic!("no control named {label:?}"))
-    }
-
     /// Whether the control named `label` takes input.
     pub(crate) fn enabled(&self, label: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.target(label).node)
-    }
-
-    /// A click on the control named `label`.
-    pub(crate) fn click_label(&mut self, label: &str) -> &mut Self {
-        let target = self.target(label);
-        self.fixture.click(&target);
-        self
-    }
-
-    /// Two clicks on the control named `label` within the double-click time, after it: clicks before them are not
-    /// counted with them.
-    pub(crate) fn double_click(&mut self, label: &str) -> &mut Self {
-        self.fixture.advance(1.0);
-        let at = self.target(label).center();
-        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        self.fixture.frame(vec![Event::PointerMoved(at)]);
-        for pressed in [true, false, true, false] {
-            self.fixture.frame(vec![button(pressed)]);
-        }
-        self
     }
 
     /// The text field named `label`: a row's hex field, not the row's name.

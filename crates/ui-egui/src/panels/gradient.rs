@@ -670,7 +670,7 @@ pub(crate) fn settle_ended_location_scrub(app: &mut VectorcraftApp) {
 /// committed only if the gesture opened the interaction that received its first write; a joined interaction stays open.
 /// Returns true when the stop is lost and no stop is selected, now or since the last call. No current gradient
 /// leaves tracking unchanged.
-fn end_lost_location_scrub(app: &mut VectorcraftApp) -> bool {
+pub(crate) fn end_lost_location_scrub(app: &mut VectorcraftApp) -> bool {
     settle_location_restore(app);
     let lost = end_lost_location_scrub_now(app);
     let pending = std::mem::take(&mut app.ui.gradient_panel.location_lost);
@@ -976,7 +976,7 @@ pub(crate) fn proxy_edits_points(app: &VectorcraftApp, g: &GradientPaint, stroke
 }
 
 /// The gradient behind the active proxy.
-fn current(app: &VectorcraftApp) -> Option<GradientPaint> {
+pub(crate) fn current(app: &VectorcraftApp) -> Option<GradientPaint> {
     match active_paint(app) {
         Paint::Gradient(g) => Some(*g),
         _ => None,
@@ -1184,7 +1184,7 @@ fn field_target(app: &VectorcraftApp) -> egui::IdSalt {
 }
 
 /// A stored fraction as the percent a field shows, without the `f32` noise (`0.3` is `30`, not `30.000001`).
-fn percent(v: f32) -> f64 {
+pub(crate) fn percent(v: f32) -> f64 {
     (f64::from(v) * 1e6).round() / 1e4
 }
 
@@ -1871,7 +1871,7 @@ fn apply_midpoint_location(app: &mut VectorcraftApp, event: &EditEvent<Option<f6
 /// gesture, to a gesture whose recorded interaction is no longer open, or to a gesture begun on a gradient no longer
 /// shown are discarded, and its tracking ends on `Commit` or `Cancel`. A selection that retires a gesture leaves its
 /// own preview open until that gesture's `Commit` or `Cancel` ends it without changing the explicit selection.
-fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is_grad: bool) {
+pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is_grad: bool) {
     for event in events.iter() {
         if let Some(id) = event.id()
             && app.settled_previews.contains(&id)

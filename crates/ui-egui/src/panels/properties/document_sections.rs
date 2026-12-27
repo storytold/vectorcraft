@@ -371,22 +371,6 @@ pub(super) mod tests {
         assert_eq!(memoized, direct, "memoized sections land where direct ones do");
     }
 
-    /// In a panel too short for every section, the sections below the fold still register their controls, so Tab
-    /// and a screen reader reach them before the panel scrolls.
-    #[test]
-    fn sections_below_the_fold_keep_their_controls() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let mut panel = Panel::new(app, super::super::show);
-        panel.room(egui::vec2(300.0, 200.0));
-        panel.frame();
-        panel.frame();
-        for name in ["Keyboard Increment", "Scale Strokes & Effects", "Snap to Grid"] {
-            assert!(panel.shows(name), "the panel registers {name:?} below the fold");
-            assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
-        }
-    }
-
     /// In German at a docked panel's width, the Document section's Document Setup, Edit Artboards and Rearrange All
     /// and the Quick Actions' Document Setup and Preferences show their whole labels: the buttons continue on a new line
     /// instead of being cut. It runs in a process of its own ([`crate::testing::in_own_process`]): the interface

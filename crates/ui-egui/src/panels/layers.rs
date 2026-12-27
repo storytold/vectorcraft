@@ -550,6 +550,4 @@ mod tests;
 #[cfg(test)]
 mod tests_columns;
 #[cfg(test)]
-mod tests_drop;
-#[cfg(test)]
 mod tests_reveal;

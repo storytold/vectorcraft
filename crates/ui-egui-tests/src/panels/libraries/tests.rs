@@ -3,7 +3,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 use crate::tests::panel_harness::Panel as Harness;
-use crate::tests::picks::{answer_dialog, open_dialogs, scripted};
+use crate::tests::picks::{answer_dialog, open_dialogs, poll, scripted};
 
 include!("../../../../ui-egui/src/tests/support/panels/libraries/tests.rs");
 
@@ -202,6 +202,23 @@ fn a_text_item_is_added_and_placed_from_the_panel() {
     assert!(panel.app().session.libraries.all()[0].1.texts.is_empty());
 }
 
+/// Text in the Add Content menu says in the status bar that the item lacks its object's URL.
+#[test]
+fn adding_type_with_a_url_from_the_panel_says_what_the_item_lacks() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = sale(&mut app);
+    app.run("attributes.set", json!({"ids": [id.0], "url": "https://example.com/"})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.click("Add Content");
+    panel.click_menu_item("Text");
+    assert_eq!(panel.app().session.libraries.all()[0].1.texts.len(), 1);
+    let said = "The text item does not keep its object's attributes (such as a URL or note). Add it as a graphic to keep its look and settings.";
+    assert_eq!(panel.app().ui.status, said);
+}
+
 /// The panel with library `Brand` holding text item `Sale`, over a new document without type.
 fn with_sale() -> Harness {
     let mut app = app();
@@ -336,11 +353,26 @@ fn a_long_library_scrolls_with_the_wheel() {
     }
 }
 
+/// The panel on a library whose one graphic, Logo, is on the first document too.
+fn with_logo() -> Harness {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 0.0, Some("Logo"));
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel
+}
+
 /// The title of the front document and how many objects its first layer holds.
 fn front(panel: &Harness) -> (String, usize) {
     let app = panel.app();
     let st = app.session.active().unwrap();
     (st.title(), st.doc.layers[0].children().map_or(0, |c| c.len()))
+}
+
+/// The stored art of the library's graphic.
+fn logo_data(panel: &Harness) -> String {
+    panel.app().session.libraries.get("Brand").unwrap().graphics[0].data.clone()
 }
 
 #[test]
@@ -361,6 +393,28 @@ fn a_double_click_edits_a_graphic_and_save_puts_it_back() {
     assert_ne!(logo_data(&panel), before);
     assert_eq!(panel.app().ui.status, "Saved Logo to its library");
     assert!(!panel.app().session.active().unwrap().is_dirty());
+}
+
+#[test]
+fn save_waits_for_the_open_save_panel_of_a_graphics_document() {
+    let mut panel = with_logo();
+    let before = logo_data(&panel);
+    panel.double_click("Logo");
+    panel.app().run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
+    let picker = scripted(&mut panel.app());
+    let _ = panel.app().run("file.saveAs", json!({}));
+    assert_eq!(picker.requests().len(), 1);
+    // One save of a document runs at a time: Save neither writes the library nor opens a second panel.
+    let busy = panel.app().run("file.save", json!({})).unwrap_err();
+    assert_eq!(busy, craft::dialogs::save::SAVE_IN_PROGRESS.english);
+    assert_eq!(logo_data(&panel), before);
+    assert!(panel.app().session.active().unwrap().is_dirty());
+    picker.cancel();
+    let ctx = panel.app().ui_ctx().clone().expect("a window context");
+    poll(&mut panel.app(), &ctx);
+    panel.app().run("file.save", json!({})).unwrap();
+    assert_ne!(logo_data(&panel), before);
+    assert_eq!(picker.requests().len(), 1);
 }
 
 #[test]

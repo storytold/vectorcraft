@@ -1,6 +1,3 @@
-/// What the app wrote: (path, bytes).
-type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
-
 const DESKTOP_REFUSAL: &str = "Printing Untitled-1 failed: the driver ended the job without spooling it";
 
 fn late_refusal_app() -> (VectorcraftApp, mpsc::Sender<()>) {

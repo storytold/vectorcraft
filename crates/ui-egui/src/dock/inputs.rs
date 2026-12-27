@@ -63,8 +63,8 @@ pub(crate) fn tool_options(app: &VectorcraftApp, ctx: &Context) -> u64 {
         {
             return kept.1;
         }
-        #[cfg(test)]
-        super::tests::count_tool_options_key();
+        #[cfg(any(test, feature = "testing"))]
+        super::counts::count_tool_options_key();
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         options.to_string().hash(&mut hash);
         let key = hash.finish();

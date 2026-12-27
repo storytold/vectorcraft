@@ -1,8 +1,10 @@
 use serde_json::Value;
 use vectorcraft_engine::cmd::{fileio, fileio::SaveMode};
-use vectorcraft_ui_egui::VectorcraftApp;
+use vectorcraft_ui_egui::{VectorcraftApp, background};
 
 pub(crate) use vectorcraft_ui_egui::io::*;
+
+pub(crate) mod export;
 
 mod tests {
     use std::cell::RefCell;
@@ -13,10 +15,44 @@ mod tests {
 
     use super::*;
     use crate::Services;
-    use crate::tests::picks::open_dialogs;
+    use crate::tests::picks::{open_dialogs, poll, scripted};
     use vectorcraft_doc::NodeKind;
 
     include!("../../ui-egui/src/tests/support/io/tests.rs");
+
+    /// #1693: a browser download that can't be started is a failed save: the document stays
+    /// modified and without a file, and Save Changes doesn't close it.
+    #[test]
+    fn a_download_that_cannot_start_leaves_the_document_unsaved_and_open() {
+        let started = Rc::new(RefCell::new(false));
+        let ok = started.clone();
+        let download: crate::DownloadFn =
+            Box::new(move |_: &str, _: &[u8]| if *ok.borrow() { Ok(()) } else { Err("the browser refused the download".into()) });
+        let mut app = windowed(Services { download: Some(download), ..Default::default() });
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        let unsaved = |app: &VectorcraftApp| {
+            let st = app.session.doc().unwrap();
+            (st.is_dirty(), st.path.clone())
+        };
+        let e = save(&mut app, SaveMode::Save, &json!({"path": "Poster.vectorcraft"}), false).unwrap_err();
+        assert!(e.contains("the browser refused the download"), "{e}");
+        assert_eq!(unsaved(&app), (true, None));
+        // Save Changes › Save: not saved, so not closed.
+        let i = app.session.active_index().unwrap();
+        app.session.doc_mut().unwrap().path = Some("Poster.vectorcraft".into());
+        let ctx = app.ui_ctx().clone().expect("a window context");
+        crate::unsaved::close(&mut app, i).unwrap();
+        let question = open_dialogs(&app).last().map(|d| d.id).expect("Save Changes asks");
+        crate::tests::picks::answer_dialog(&mut app, question, &[("choice", json!("save"))], true);
+        crate::unsaved::pump(&mut app, &ctx);
+        assert!(app.ui.status.contains("the browser refused the download"), "{}", app.ui.status);
+        assert_eq!((app.session.documents().len(), app.session.doc().unwrap().is_dirty()), (1, true));
+        // Once the download starts, the save counts.
+        *started.borrow_mut() = true;
+        save(&mut app, SaveMode::Save, &json!({}), false).unwrap();
+        assert!(!app.session.doc().unwrap().is_dirty());
+    }
 
     /// A `.ai` file saved from the app names the view's active artboard as its active one, in
     /// the editing copy other apps read.
@@ -158,6 +194,49 @@ mod tests {
     }
 
     #[test]
+    fn export_selection_takes_its_format_from_the_picked_path() {
+        let (mut app, written) = app();
+        app.session.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
+        app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+        let picker = scripted(&mut app);
+        let ctx = app.ui_ctx().clone().expect("a window context");
+        let r = app.run("document.exportSelection", json!({})).unwrap();
+        assert_eq!(r["pending"], "fileDialog", "the format comes from the picked path: the panel asks first");
+        picker.answer_saved("/tmp/sel.svg", None);
+        poll(&mut app, &ctx);
+        let options = open_dialogs(&app).into_iter().rfind(|d| d.key.as_deref() == Some("svgOptions")).expect("the picked format's options follow");
+        crate::tests::picks::answer_dialog(&mut app, options.id, &[], true);
+        assert_eq!(written.borrow()[0].0, "/tmp/sel.svg");
+        app.run("document.exportSelection", json!({"path": "/tmp/sel.png"})).unwrap();
+        let w = written.borrow();
+        assert!(String::from_utf8_lossy(&w[0].1).contains("<svg"), "SVG from the picked name");
+        assert_eq!(&w[1].1[1..4], b"PNG", "PNG from the given path");
+    }
+
+    /// An option skips the options dialog, but without `path` the save panel still picks the file.
+    #[test]
+    fn export_selection_with_an_option_and_no_path_asks_for_the_file_only() {
+        let (mut app, written) = app();
+        app.session.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
+        app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+        let picker = scripted(&mut app);
+        let ctx = app.ui_ctx().clone().expect("a window context");
+        let r = app.run("document.exportSelection", json!({"scale": 2})).unwrap();
+        assert_eq!(r["pending"], "fileDialog");
+        assert_eq!(picker.requests().len(), 1, "the save panel picks the file");
+        picker.answer_saved("/tmp/sel.png", None);
+        poll(&mut app, &ctx);
+        assert!(open_dialogs(&app).is_empty(), "no options dialog follows");
+        assert_eq!(&written.borrow()[0].1[1..4], b"PNG");
+        app.run("document.exportSelection", json!({"path": "/tmp/sel2.png", "scale": 2})).unwrap();
+        assert_eq!(picker.requests().len(), 1, "a path writes without the save panel");
+        let w = written.borrow();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, "/tmp/sel.png", "the picked file");
+        assert_eq!(w[1].0, "/tmp/sel2.png", "the given path");
+    }
+
+    #[test]
     fn control_export_without_path_returns_bytes() {
         let (mut app, written) = app();
         app.session.execute("file.new", &json!({"width": 30, "height": 20})).unwrap();
@@ -237,6 +316,25 @@ mod tests {
         assert!(app.ui.recent_keys.is_empty());
     }
 
+    /// With Open Recent full, an entry a lookup still runs for keeps the oldest entry listed: when the
+    /// lookup removes it as another spelling of the opened file, the oldest entry stays. Settings
+    /// saved meanwhile keep the newest entries up to the limit.
+    #[test]
+    fn open_recent_keeps_the_oldest_entry_while_a_lookup_may_remove_another() {
+        let (mut app, held, dir, a, up, _b) = legacy_recent();
+        let fillers: Vec<String> = (0..MAX_RECENT_FILES - 1).map(|i| dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned()).collect();
+        app.ui.recent_files = std::iter::once(up).chain(fillers.iter().cloned()).collect();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES + 1, "{:?}", app.ui.recent_files);
+        let saved = crate::settings::from_app(&app).ui;
+        assert_eq!(saved.recent_files[..], app.ui.recent_files[..MAX_RECENT_FILES], "settings saved meanwhile");
+        let want: Vec<String> = std::iter::once(a).chain(fillers).collect();
+        assert!(saved.recent_keys.keys().all(|p| saved.recent_files.contains(p)), "{:?}", saved.recent_keys);
+        assert_eq!(held.run_all(), 1);
+        background::poll(&mut app);
+        assert_eq!(app.ui.recent_files, want);
+    }
+
     /// The entry that falls off the end of Open Recent takes its resolved path with it.
     #[test]
     fn open_recent_drops_the_resolved_path_when_an_entry_is_evicted() {
@@ -285,3 +383,5 @@ mod tests {
         assert_eq!(app.ui.recent_files, [a, link]);
     }
 }
+
+mod tests_read_only_save;

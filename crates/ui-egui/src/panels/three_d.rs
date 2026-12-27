@@ -67,7 +67,7 @@ const LIGHT_COLOR: &str = "lightColor";
 #[derive(Default)]
 pub(crate) struct Model {
     /// The page the rows show (`rotation`, `materials`, `lighting`); empty until one is picked.
-    page: String,
+    pub(crate) page: String,
     library: material_library::Model,
     /// The selected light of the Lighting page.
     light: usize,

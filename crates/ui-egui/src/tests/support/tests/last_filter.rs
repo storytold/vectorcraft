@@ -22,3 +22,8 @@ fn filter(id: &str, name: &str, params: &str) -> Vec<u8> {
 fn install(app: &mut VectorcraftApp, wasm: &[u8]) {
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(wasm), "replace": true})).unwrap();
 }
+
+/// The id of the dialog on top of the host.
+fn top(app: &VectorcraftApp) -> Option<egui::Id> {
+    app.dialogs()?.with(|host| host.open_dialogs().last().map(|d| d.id))
+}
