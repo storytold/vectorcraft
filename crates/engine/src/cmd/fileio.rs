@@ -94,13 +94,16 @@ pub(crate) use batch::{
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
-    note_texts, output_art_bounds,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes, encode_with_warnings,
+    export_art_bounds, note_texts, output_art_bounds,
 };
-pub(crate) use encode::{anti_alias, background, folder_of, with_single_artboard};
+pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, OutputCrops, shows_blend_left_out};
+pub(crate) use export::{
+    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
+    uncut_strokes_warning_over,
+};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
@@ -209,13 +212,14 @@ pub use access::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use access::WRITES_LEAVE;
 #[cfg(any(unix, windows))]
 pub(crate) use access::naming_refused;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_as, naming_in_error,
-    read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving, write_new_file,
+    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_as,
+    naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
+    write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};

@@ -24,13 +24,13 @@ enum PointKind {
 impl PointKind {
     fn label(self) -> &'static str {
         match self {
-            Self::Start => "Contour start",
-            Self::LineEnd => "Line endpoint",
-            Self::QuadControl => "Quadratic control",
-            Self::QuadEnd => "Quadratic endpoint",
-            Self::CubicFirst => "First cubic control",
-            Self::CubicSecond => "Second cubic control",
-            Self::CubicEnd => "Cubic endpoint",
+            Self::Start => tl_later!("Contour start"),
+            Self::LineEnd => tl_later!("Line endpoint"),
+            Self::QuadControl => tl_later!("Quadratic control"),
+            Self::QuadEnd => tl_later!("Quadratic endpoint"),
+            Self::CubicFirst => tl_later!("First cubic control"),
+            Self::CubicSecond => tl_later!("Second cubic control"),
+            Self::CubicEnd => tl_later!("Cubic endpoint"),
         }
     }
 }
@@ -194,7 +194,7 @@ impl State {
             }
         });
         let mut jump = None;
-        for (label, outline) in [("Regular", &view.report.regular), ("Master", &view.report.comparison)] {
+        for (label, outline) in [(tl_later!("Regular"), &view.report.regular), (tl_later!("Master"), &view.report.comparison)] {
             ui.horizontal_wrapped(|ui| {
                 Text::new(tr(label)).show(ui);
                 if super::glyph_button(ui, outline.character, tr("Go to glyph artboard"), outline.index.is_some()).clicked() {

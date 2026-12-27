@@ -1,5 +1,7 @@
 //! `XMPMeta.iterator` and the `XMPIterator` objects it makes, each of which holds a [`Walk`].
 
+use std::collections::HashSet;
+
 use super::{
     arg, flags, ids, meta_of, method, namespace, only, property, registry, spend, spend_tree, spend_work, target, this_meta, wrong_object, xmp_error,
 };
@@ -50,11 +52,13 @@ pub(super) fn iterator(i: &mut Interp, this: Value, args: &[Value], _: bool) -> 
         let aliases = (options & INCLUDE_ALIASES != 0).then_some(&c.aliases);
         roots(meta_of(i, o)?, ns.as_deref(), aliases, &c.registry).map_err(|e| xmp_error(i, what, e, ""))?
     };
-    // The walk holds a copy of the properties it visits, and its roots.
+    // The walk holds its roots and one copy of each property they lead to, which an alias shares.
     let held = roots.iter().map(Root::heap_bytes).sum::<usize>();
     let copied = {
         let m = meta_of(i, o)?;
-        if named { roots.iter().filter_map(|r| m.props.get(r.prop)).map(crate::xmp::Prop::heap_bytes).sum::<usize>() } else { m.heap_bytes() }
+        let mut counted = HashSet::with_capacity(roots.len());
+        let visited = roots.iter().filter(|r| counted.insert(r.prop)).filter_map(|r| m.props.get(r.prop));
+        visited.map(crate::xmp::Prop::heap_bytes).sum::<usize>()
     };
     let copied = copied.saturating_add(held);
     spend(i, copied.saturating_mul(2))?;

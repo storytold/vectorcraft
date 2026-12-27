@@ -3,6 +3,7 @@ use super::{
     anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
+use crate::cmd::newart::NewArt;
 
 // ---------- brushes ----------
 
@@ -61,17 +62,21 @@ pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
-/// The stroke paint a brush gives paths without one: the current stroke colour, else black.
-pub(crate) fn stroke_paint(s: &Session) -> Paint {
-    if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() }
+/// The stroke a brush gives paths without one: the current stroke, with the shape its swatch gives
+/// it, else black.
+pub(crate) fn brush_stroke(s: &Session) -> NewArt {
+    let paint = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
+    NewArt::plain_stroke(&s.paint, paint, 1.0)
 }
 
-/// Paint paths `ids` of `d` with brush `name` (a path without a stroke takes `stroke`).
-pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: &Paint) {
+/// Paint paths `ids` of `d` with brush `name` (a path without a stroke takes the one of `stroke`,
+/// fitted to its own box).
+pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: &NewArt) {
     for id in ids {
         let Some(n) = d.node_mut(*id) else { continue };
-        if n.appearance.stroke().is_none_or(|st| st.paint.is_none()) {
-            n.appearance.set_stroke(stroke.clone());
+        let unpainted = n.appearance.stroke().is_none_or(|st| st.paint.is_none());
+        if unpainted {
+            n.appearance.set_stroke(stroke.appearance.stroke_paint());
         }
         if let Some(st) = n.appearance.stroke_mut() {
             if st.width <= 0.0 {
@@ -80,6 +85,9 @@ pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: 
             st.brush = Some(name.to_string());
             // The path's own brush settings (Options of Selected Object) go with the brush they set.
             st.clear_brush_options();
+        }
+        if unpainted {
+            stroke.fit_stroke(n);
         }
     }
 }
@@ -91,7 +99,7 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("no brush named `{name}`")));
     }
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    let stroke = stroke_paint(s);
+    let stroke = brush_stroke(s);
     crate::cmd::colorcmds::edit_if_changed(s, "Apply Brush", |before, d| {
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(name));
         apply_brush(d, &ids, &name, &stroke);
@@ -1106,7 +1114,7 @@ fn active_brushed_row(item: &AppearanceItem) -> bool {
 /// Paint rows run from back to front. One editable base can sit on either side of the brush art,
 /// but cannot preserve a stack that alternates between brushed and other paint more than once.
 fn compound_brush_below_paint(n: &Node) -> Result<bool> {
-    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::paints(item));
+    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::draws(item));
     let Some(first) = rows.next() else { return Ok(false) };
     let first_brushed = active_brushed_row(first);
     let mut previous = first_brushed;
@@ -1128,7 +1136,7 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
 
 /// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
 /// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
-/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out. A path whose
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that draw nothing are left out. A path whose
 /// fill or stroke has a random Transform effect becomes the art it draws ([`random_row_art`]).
 fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if brush::has_brush(n)
@@ -1143,7 +1151,7 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if let NodeKind::Group { children, .. } = &mut out.kind {
         children.retain(|c| {
             !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
+                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::draws(item) || keeps_hidden_row(item))
         });
         for c in children {
             *c = Arc::new(expand_brushes_within(d, c)?);
@@ -1152,7 +1160,7 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     Ok(out)
 }
 
-/// `n`, a path with one fill or stroke, as the art it draws when that row paints with a Transform
+/// `n`, a path with one fill or stroke, as the art it draws when that row draws with a Transform
 /// effect with Random on: the object's id seeds Random, and each expanded path gets an id of its
 /// own. An error when the row's effects cannot be applied in full. Any other path stays as it is, a
 /// hidden row's included.
@@ -1160,7 +1168,7 @@ fn random_row_art(d: &Document, n: &Node) -> Result<Node> {
     use crate::cmd::expand;
     use vectorcraft_render::effects;
 
-    if !n.appearance.items.iter().any(effects::paints) || !expand::has_seeded(n) {
+    if !n.appearance.items.iter().any(effects::draws) || !expand::has_seeded(n) {
         return Ok(n.clone());
     }
     effects::try_whole_effects(|| expand::bake_seeded(d, n)).ok().flatten().ok_or_else(|| {
@@ -1186,7 +1194,7 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
     if !n.appearance.items.iter().any(keeps_hidden_row) {
         return Ok(evaluated.clone());
     }
-    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
+    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::draws(item) || keeps_hidden_row(item));
     effects::try_whole_effects(evaluate).ok().flatten().and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),

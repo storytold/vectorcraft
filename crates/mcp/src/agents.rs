@@ -28,9 +28,10 @@ use craft::automation::client::{CALL_TIMEOUT, CONNECT_TIMEOUT, MAX_REPLY_BYTES};
 use craft::automation::security::{self, ProofRole};
 use craft::control::agents::{AgentFolders, folders_answer};
 use serde_json::{Value, json};
+use vectorcraft_engine::cancel;
 use vectorcraft_engine::file_access::{Access, AutomationRoots};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, closes_undo_group, for_call};
 use crate::headless::Headless;
 
 /// The id the ArtCraft Launcher's app list names VectorCraft by (its catalog id).
@@ -91,8 +92,14 @@ pub(crate) fn headless_folders(roots: Option<&AutomationRoots>) -> Value {
 
 // ---- The open window ---------------------------------------------------------------------------
 
-/// How often a call waiting for its reply looks whether it was cancelled.
-const CANCEL_POLL: Duration = Duration::from_millis(100);
+/// How often a call waiting for the app looks whether it was canceled.
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(100);
+/// How long a request the app is slow to read waits before it writes more.
+const WRITE_POLL: Duration = Duration::from_millis(5);
+/// How long a connection's sign-in may take: the time the app itself gives a connection to sign in.
+pub(crate) const SIGN_IN_TIMEOUT: Duration = security::AUTH_DEADLINE;
+/// Why a call canceled before its connection was signed in sent nothing.
+pub(crate) const SIGN_IN_CANCELED: &str = "the call was canceled before it was signed in";
 
 /// One authenticated connection to the open window. The app proves it holds the token first
 /// (`auth.challenge`), then the client answers with its own proof: the token never crosses the
@@ -102,27 +109,44 @@ pub struct Window {
     token: String,
     conn: Option<(BufReader<TcpStream>, TcpStream)>,
     next_id: u64,
+    sign_in_timeout: Duration,
 }
 
 impl Window {
     /// A client for the window on `127.0.0.1:port` with `token`; connects on the first call.
     pub fn new(port: u16, token: String) -> Self {
-        Self { addr: SocketAddr::from(([127, 0, 0, 1], port)), token, conn: None, next_id: 1 }
+        Self { addr: SocketAddr::from(([127, 0, 0, 1], port)), token, conn: None, next_id: 1, sign_in_timeout: SIGN_IN_TIMEOUT }
     }
 
-    /// Connects and runs the challenge handshake.
+    /// Gives a sign-in `timeout` instead of [`SIGN_IN_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn set_sign_in_timeout(&mut self, timeout: Duration) {
+        self.sign_in_timeout = timeout;
+    }
+
+    /// Connects and runs the challenge handshake, for at most the time the app gives a connection to
+    /// sign in. A canceled MCP call stops it, also when the cancel came before it or as it ended.
     pub fn connect(&mut self) -> Result<(), String> {
+        self.sign_in(self.sign_in_timeout)
+    }
+
+    /// [`Self::connect`], for at most `timeout`.
+    fn sign_in(&mut self, timeout: Duration) -> Result<(), String> {
         self.conn = None;
+        if cancel::is_cancelled() {
+            return Err(SIGN_IN_CANCELED.into());
+        }
         let stream = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
         stream.set_nodelay(true).ok();
-        stream.set_write_timeout(Some(CALL_TIMEOUT)).map_err(|e| e.to_string())?;
+        let deadline = Some(Instant::now() + timeout);
         let mut conn = (BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), stream);
         let client_nonce = security::generate_nonce().map_err(|e| e.to_string())?;
         let unanswered = |e| match e {
+            NoAnswer::Canceled => SIGN_IN_CANCELED.to_owned(),
             NoAnswer::Lost(why) => why,
             NoAnswer::Refused(why) => format!("the window refused the connection: {why}"),
         };
-        let challenge = round_trip(&mut conn, 0, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}), false)
+        let challenge = round_trip(&mut conn, 0, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}), deadline)
             .map_err(unanswered)?
             .map_err(|e| format!("{} refused challenge authentication ({e}); the agent token was not used", self.addr))?;
         let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
@@ -133,9 +157,12 @@ impl Window {
             return Err(format!("{} could not prove it holds VectorCraft's agent token; nothing was sent to it", self.addr));
         }
         let proof = security::handshake_proof(&self.token, ProofRole::Client, &client_nonce, &server_nonce).map_err(|e| e.to_string())?;
-        round_trip(&mut conn, 0, security::AUTH_METHOD, json!({"proof": proof}), false)
+        round_trip(&mut conn, 0, security::AUTH_METHOD, json!({"proof": proof}), deadline)
             .map_err(unanswered)?
             .map_err(|e| format!("VectorCraft refused the agent token: {e}"))?;
+        if cancel::is_cancelled() {
+            return Err(SIGN_IN_CANCELED.into());
+        }
         self.conn = Some(conn);
         Ok(())
     }
@@ -154,7 +181,9 @@ impl Window {
 
 /// Why [`round_trip`] has no answer with its request's `id`.
 enum NoAnswer {
-    /// The connection failed or the call was cancelled: the app may have run the request.
+    /// The call was canceled while it waited: the app may still run the request.
+    Canceled,
+    /// The connection failed: the app may have run the request.
     Lost(String),
     /// The app refused the request (a line over its size limit, one it can't parse) or the
     /// connection (over its connection limit) without an `id`, for the reason given: it ran nothing.
@@ -180,22 +209,28 @@ fn error_text(reply: &Value) -> String {
 }
 
 /// Sends one request and reads the reply with its `id`, or a refusal without one (every other line
-/// is skipped): `Err` when the connection failed, the call was cancelled while it waited or the app
-/// refused it without an `id`, `Ok(Err)` when the app answered with an error. With `cancellable`, a
-/// cancelled MCP call stops waiting.
+/// is skipped), both by `deadline`, or each within [`CALL_TIMEOUT`] without one: `Err` when the
+/// connection failed, the call was canceled while it waited or the app refused it without an `id`,
+/// `Ok(Err)` when the app answered with an error.
 fn round_trip(
     conn: &mut (BufReader<TcpStream>, TcpStream),
     id: u64,
     method: &str,
     params: Value,
-    cancellable: bool,
+    deadline: Option<Instant>,
 ) -> Result<Result<Value, String>, NoAnswer> {
     let (reader, writer) = conn;
-    let line = json!({"id": id, "method": method, "params": params}).to_string();
-    writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n")).and_then(|()| writer.flush()).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + CALL_TIMEOUT;
+    let by = || deadline.unwrap_or_else(|| Instant::now() + CALL_TIMEOUT);
+    let line = format!("{}\n", json!({"id": id, "method": method, "params": params}));
+    write_line(writer, line.as_bytes(), by()).map_err(|e| match e {
+        // An app that refuses a request it has not read to the end says why, then closes the connection.
+        NoAnswer::Lost(why) => refusal_waiting(reader).map_or(NoAnswer::Lost(why), NoAnswer::Refused),
+        other => other,
+    })?;
+    // From here, as the app's own time for a reply starts once it read the request.
+    let reply_by = by();
     loop {
-        let reply = read_line(reader, deadline, cancellable)?;
+        let reply = read_line(reader, reply_by)?;
         let v: Value = serde_json::from_slice(&reply).map_err(|e| format!("bad reply from the window: {e}"))?;
         if let Some(why) = refusal_without_id(&v) {
             return Err(NoAnswer::Refused(why));
@@ -211,29 +246,79 @@ fn round_trip(
     }
 }
 
-/// One reply line, at most [`MAX_REPLY_BYTES`], read by `deadline`.
-fn read_line(reader: &mut BufReader<TcpStream>, deadline: Instant, cancellable: bool) -> Result<Vec<u8>, String> {
+/// Writes `line` by `deadline`. A canceled MCP call stops when the app doesn't take the rest of it.
+fn write_line(writer: &mut TcpStream, line: &[u8], deadline: Instant) -> Result<(), NoAnswer> {
+    writer.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut left = line;
+    let written = loop {
+        if left.is_empty() {
+            break Ok(());
+        }
+        match writer.write(left) {
+            Ok(0) => break Err(NoAnswer::Lost("the window closed the connection".into())),
+            Ok(n) => left = left.get(n..).unwrap_or_default(),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if cancel::is_cancelled() {
+                    break Err(NoAnswer::Canceled);
+                }
+                if Instant::now() >= deadline {
+                    break Err(NoAnswer::Lost("the window did not read the request in time".into()));
+                }
+                std::thread::sleep(WRITE_POLL);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => break Err(NoAnswer::Lost(e.to_string())),
+        }
+    };
+    // The reader shares the socket and waits with a timeout, which needs it blocking.
+    let blocking = writer.set_nonblocking(false).map_err(|e| NoAnswer::Lost(e.to_string()));
+    written.and(blocking)
+}
+
+/// The app's reason when a refusal without an `id` is among the lines it sent before the
+/// connection failed.
+fn refusal_waiting(reader: &mut BufReader<TcpStream>) -> Option<String> {
+    let deadline = Instant::now() + CANCEL_POLL;
+    while let Ok(line) = read_line(reader, deadline) {
+        if let Some(why) = serde_json::from_slice(&line).ok().as_ref().and_then(refusal_without_id) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// One reply line, at most [`MAX_REPLY_BYTES`], read by `deadline`. A canceled MCP call stops waiting.
+fn read_line(reader: &mut BufReader<TcpStream>, deadline: Instant) -> Result<Vec<u8>, NoAnswer> {
     let mut line = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("the window did not answer in time".into());
+            return Err(NoAnswer::Lost("the window did not answer in time".into()));
         }
-        reader.get_ref().set_read_timeout(Some(left.min(CANCEL_POLL))).map_err(|e| e.to_string())?;
+        // macOS refuses a timeout on a connection the app reset, whose last lines can still be read: a
+        // read there has nothing to wait for.
+        if reader.get_ref().set_read_timeout(Some(left.min(CANCEL_POLL))).is_err() {
+            reader.get_ref().set_nonblocking(true).map_err(|e| e.to_string())?;
+        }
         let room = (MAX_REPLY_BYTES + 1).saturating_sub(line.len() as u64);
-        // `read_until` keeps what it read before a timeout, so the line goes on where it stopped.
-        match reader.by_ref().take(room).read_until(b'\n', &mut line) {
-            Ok(0) => return Err("the window closed the connection".into()),
-            Ok(_) if line.ends_with(b"\n") => return Ok(line),
-            Ok(_) if line.len() as u64 > MAX_REPLY_BYTES => return Err("the window's reply is too long".into()),
-            Ok(_) => return Err("the window closed the connection".into()),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if cancellable && vectorcraft_engine::cancel::is_cancelled() {
-                    return Err("cancelled".into());
+        // At most one read of the socket, so a line that comes in small parts can't outlast the
+        // deadline or a cancel.
+        match reader.fill_buf().and_then(|buffered| buffered.take(room).read_until(b'\n', &mut line)) {
+            Ok(0) => return Err(NoAnswer::Lost("the window closed the connection".into())),
+            Ok(n) => {
+                reader.consume(n);
+                if line.ends_with(b"\n") {
+                    return Ok(line);
+                }
+                if line.len() as u64 > MAX_REPLY_BYTES {
+                    return Err(NoAnswer::Lost("the window's reply is too long".into()));
                 }
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(NoAnswer::Lost(e.to_string())),
+        }
+        if cancel::is_cancelled() {
+            return Err(NoAnswer::Canceled);
         }
     }
 }
@@ -243,13 +328,14 @@ impl Backend for Window {
         // Checked before anything is sent: a request written to a connection the app closed can't be
         // told from one that ran.
         if !self.is_usable() {
-            self.connect().map_err(|e| format!("the VectorCraft window is not reachable: {e}; `{method}`: nothing was sent"))?;
+            let timeout = if closes_undo_group(method, &params) { CALL_TIMEOUT } else { self.sign_in_timeout };
+            for_call(method, &params, || self.sign_in(timeout))
+                .map_err(|e| format!("the VectorCraft window is not reachable: {e}; `{method}`: nothing was sent"))?;
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let Some(conn) = self.conn.as_mut() else { return Err("not connected".into()) };
-        let cancellable = vectorcraft_engine::cancel::is_cancellable();
-        match round_trip(conn, id, method, params, cancellable) {
+        match round_trip(conn, id, method, params, None) {
             Ok(answer) => answer,
             // The app closes a connection after most refusals: the next call reconnects.
             Err(NoAnswer::Refused(why)) => {
@@ -257,13 +343,14 @@ impl Backend for Window {
                 Err(format!("the VectorCraft window refused `{method}`: {why}; nothing was run"))
             }
             // Never sent again: the request may have run. The next call reconnects.
+            Err(NoAnswer::Canceled) => {
+                self.conn = None;
+                Err(format!(
+                    "the VectorCraft window: `{method}` cancelled; the app may still finish what it was asked, which can't be stopped from here"
+                ))
+            }
             Err(NoAnswer::Lost(e)) => {
                 self.conn = None;
-                if e == "cancelled" {
-                    return Err(format!(
-                        "the VectorCraft window: `{method}` cancelled; the app may still finish what it was asked, which can't be stopped from here"
-                    ));
-                }
                 Err(format!("lost the connection to the VectorCraft window ({e}); `{method}` may or may not have run: inspect state before retrying"))
             }
         }
@@ -314,6 +401,9 @@ pub struct LiveConfig {
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
     pub headless: HeadlessMaker,
+    /// How long signing in to a window may take, except for a call that closes an undo group
+    /// ([`CALL_TIMEOUT`]); tests replace it.
+    pub(crate) sign_in_timeout: Duration,
 }
 
 impl LiveConfig {
@@ -332,6 +422,7 @@ impl LiveConfig {
             allowed: allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
+            sign_in_timeout: SIGN_IN_TIMEOUT,
         }
     }
 }
@@ -344,6 +435,8 @@ pub struct LiveBackend {
     config_dir: PathBuf,
     read_settings: fn(&Path) -> AgentSettings,
     default_folder: Option<PathBuf>,
+    /// Whether the call looking for the window closes an undo group, which has longer to sign in.
+    closing_group: Arc<AtomicBool>,
 }
 
 impl LiveBackend {
@@ -360,6 +453,7 @@ impl LiveBackend {
             allowed,
             default_folder,
             headless,
+            sign_in_timeout,
         } = cfg;
         // The router's own decision on the last lookup (it asks for consent, then makes the
         // headless session, under one lock), so the session's file access follows that decision.
@@ -374,9 +468,13 @@ impl LiveBackend {
             decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
             consent
         };
-        let connect = |w: &shared::Window| -> Result<SharedWindow, String> {
+        let closing_group = Arc::new(AtomicBool::new(false));
+        let closing = Arc::clone(&closing_group);
+        let connect = move |w: &shared::Window| -> Result<SharedWindow, String> {
             let mut window = Window::new(w.port, w.token.clone());
-            window.connect()?;
+            window.sign_in_timeout = sign_in_timeout;
+            let timeout = if closing.load(Ordering::SeqCst) { CALL_TIMEOUT } else { sign_in_timeout };
+            window.sign_in(timeout).map_err(|e| format!("{e}; nothing was sent"))?;
             Ok(Arc::new(Mutex::new(window)))
         };
         let make_headless = move |wanted: &HeadlessFolders| -> Result<SharedHeadless, String> {
@@ -398,7 +496,7 @@ impl LiveBackend {
         shared_cfg.launch = launch;
         shared_cfg.launch_timeout = launch_timeout;
         shared_cfg.default_folder = default_folder.clone();
-        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder }
+        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder, closing_group }
     }
 
     /// The folders the open window lets agents use, read from the saved settings: the answer for a
@@ -410,7 +508,16 @@ impl LiveBackend {
 
 impl Backend for LiveBackend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        match self.live.resolve()? {
+        // Looking for the window connects to it. A suspended app takes none of these connections, and
+        // once the system holds no more of them it seems closed: a canceled call doesn't look.
+        if !matches!(self.live.current(), Some(Route::Headless(_))) && for_call(method, &params, cancel::is_cancelled) {
+            return Err(format!("the VectorCraft window: {SIGN_IN_CANCELED}; `{method}`: nothing was sent"));
+        }
+        // A window published since the last call is signed in to here.
+        self.closing_group.store(closes_undo_group(method, &params), Ordering::SeqCst);
+        let route = for_call(method, &params, || self.live.resolve());
+        self.closing_group.store(false, Ordering::SeqCst);
+        match route? {
             // The window answers with the folders it enforces, which are none when a saved folder
             // can't be used; a window without the method gets the saved settings.
             Route::Window(w) if method == FOLDERS_METHOD => match w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params) {
