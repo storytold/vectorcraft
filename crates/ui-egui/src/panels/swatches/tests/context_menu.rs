@@ -147,10 +147,13 @@ fn a_group_removed_while_its_menu_is_open_disables_actions() {
 #[test]
 fn options_of_a_removed_row_show_why_they_do_not_open() {
     let mut app = app();
-    for (key, item) in [(SwatchKey::Swatch("Removed Ink".into()), "options"), (SwatchKey::Group("Removed Inks".into()), "groupOptions")] {
+    for (key, item, reason) in [
+        (SwatchKey::Swatch("Removed Ink".into()), "options", "no swatch `Removed Ink`"),
+        (SwatchKey::Group("Removed Inks".into()), "groupOptions", "no colour group `Removed Inks`"),
+    ] {
         app.status("");
         menu_command(&mut app, &key, item);
-        assert!(app.ui.status.contains("Removed Ink"), "{item}: {}", app.ui.status);
+        assert!(app.ui.status.contains(reason), "{item}: {}", app.ui.status);
     }
     assert!(open_dialogs(&app).is_empty(), "nothing opens");
 }

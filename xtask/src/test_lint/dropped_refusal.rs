@@ -31,7 +31,8 @@ const LIVE_EDITS: &[&str] = &["edit_stop", "try_edit_point", "try_live_run", "tr
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let reads = |name: &str| contains(&file.m, name.as_bytes());
-    if !in_app(file.path) || !(reads(".run") || LIVE_EDITS.iter().any(|name| reads(name))) {
+    // Not `.run`: whitespace or a comment may stand between the dot and the name.
+    if !in_app(file.path) || !(reads("run") || LIVE_EDITS.iter().any(|name| reads(name))) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
@@ -98,6 +99,7 @@ mod tests {
             ("if open {\n    app\n        .run(\"ui.colorGroupOptions\", p)\n        .ok();\n}", "ui.colorGroupOptions"),
             ("app.run(\"effect.dialog\", p).ok();", "effect.dialog"),
             ("app.run(r#\"ui.newSwatch\"#, p).ok();", "ui.newSwatch"),
+            ("app. /* open options */ run(\"ui.swatchOptions\", p).ok();", "ui.swatchOptions"),
         ] {
             assert_eq!(in_panel(body), [format!("drops the error of `{id}`, which no status line shows")], "{body}");
         }
