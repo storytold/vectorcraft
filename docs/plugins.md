@@ -617,15 +617,14 @@ the screen at every zoom:
 ```
 
 The app sends at most one `hover` a frame, for the latest position, and none for a position it already sent. It sends
-none while a button is held, over a panel, in Presentation Mode, which also clears the guides, or while a menu or
-another popup is open in the canvas's window. When the pointer moves over the canvas with a popup open, the tool gets
+none while a button is held or in Presentation Mode, which both clear the guides without a `hoverEnd`, over a panel, or
+while a menu or another popup is open in the canvas's window. When the pointer moves over the canvas with a popup open, the tool gets
 its `hoverEnd`; a popup counts from the frame after the one it opens in. A hover event has a smaller budget than the
 events of a gesture ([limits](#tools)). A failure, including an `error`, clears the guides and counts toward the three
 failures in a row after which the tool stops. The failure that stops the tool also discards `state` and shows its
 message in the status bar. Other failures keep `state` and show no message. If a `hoverEnd` stops the tool, the message
-shows at the next move or press. A `move` sent by automation always reaches the tool, by design, even in Presentation
-Mode or with a popup open. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) is a hover. It has no event for the
-pointer leaving, so it sends no `hoverEnd`.
+shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) outside a gesture is a hover,
+also in Presentation Mode or with a popup open. It has no event for the pointer leaving, so it sends no `hoverEnd`.
 
 ## The sandbox
 

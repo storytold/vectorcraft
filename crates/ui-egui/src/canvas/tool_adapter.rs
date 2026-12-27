@@ -693,7 +693,12 @@ impl CanvasTool for SessionTool<'_> {
         }
         if hover_withheld(&app, &self.ctx) {
             app.canvas.tool_hover = ToolHover::Pending;
-            app.session.tool_hover_ended(self.view);
+            // No code of the plug-in runs while a button is held.
+            if self.ctx.input(|i| i.pointer.any_down()) {
+                app.session.tool_press_elsewhere();
+            } else {
+                app.session.tool_hover_ended(self.view);
+            }
             self.ctx.request_repaint();
             return;
         }

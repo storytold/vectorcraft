@@ -353,7 +353,8 @@ fn input(given: &Given, objects: Option<(&Document, &[NodeId])>) -> Result<(Vec<
         let mut list = InputObjects::within_limits(doc, ids, given.selection);
         if list.omitted && given.selection.is_some_and(|s| !s.anchors.is_empty() || !s.segments.is_empty()) {
             let without = InputObjects::within_limits(doc, ids, None);
-            if without.ids != list.ids {
+            // With more room, more objects are written and found too large, which can end the search sooner.
+            if without.ids != list.ids && without.ids.len() >= list.ids.len() {
                 list = without;
                 input["selectedOmitted"] = Value::Bool(true);
             }
@@ -662,6 +663,29 @@ mod tests {
         doc.node_mut(ids[0]).unwrap().name = Some("x".repeat(MAX_INPUT_OBJECT_BYTES - size - 10));
         let v = read(&doc, &selection);
         assert_eq!((v["objects"][1].get("selected"), &v["selectedOmitted"], &v["objectsOmitted"]), (None, &json!(true), &json!(false)));
+    }
+
+    /// Picks stay when the input without them would have fewer objects: the room they leave lets
+    /// objects that are too large be written, and enough of those end the search.
+    #[test]
+    fn picks_stay_when_leaving_them_out_loses_an_object() {
+        let (few, few_ids) = squares(1, 3);
+        let top = few.node(few_ids[0]).unwrap();
+        let left = MAX_INPUT_OBJECT_BYTES - crate::objects::encode(top).unwrap().to_string().len() - 1;
+        let (mut doc, mut ids) = squares(MAX_TOO_LARGE_OBJECTS, left / MIN_ANCHOR_BYTES - 1);
+        let layer = doc.default_layer();
+        for at in [0, MAX_TOO_LARGE_OBJECTS + 1] {
+            let node = Node { id: doc.alloc_id(), ..top.clone() };
+            ids.insert(at, doc.insert(layer, at, node).unwrap());
+        }
+        let mut selection = Selection::default();
+        selection.set([ids[MAX_TOO_LARGE_OBJECTS + 1]]);
+        selection.anchors.insert(ids[MAX_TOO_LARGE_OBJECTS + 1], [(0, 0), (0, 1), (0, 2)].into());
+        let params = Map::new();
+        let given = Given { gesture: gesture(EventKind::Drag), state: &Value::Null, params: &params, objects: None, selection: Some(&selection) };
+        let (bytes, handed) = input(&given, Some((&doc, &ids))).unwrap();
+        assert_eq!(handed, [ids[MAX_TOO_LARGE_OBJECTS + 1], ids[0]]);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap().get("selectedOmitted"), None);
     }
 
     /// An object handed back with its `selected` is one of the tool's answers.
