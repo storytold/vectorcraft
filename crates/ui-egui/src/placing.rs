@@ -21,10 +21,11 @@ use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
-use vectorcraft_engine::cmd::fileio::ImagePolicies;
+use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
@@ -267,6 +268,14 @@ impl Pending {
     }
 }
 
+/// A file read before it is placed ([`Placing::bytes_next`]).
+pub(crate) struct GivenFile {
+    pub(crate) path: String,
+    pub(crate) bytes: Arc<Vec<u8>>,
+    /// Its stamp from just before the bytes were read; `None` when it isn't known.
+    pub(crate) stamp: Option<SourceStamp>,
+}
+
 /// The files being read for Place, in the order they were started.
 #[derive(Default)]
 pub struct Placing {
@@ -281,10 +290,10 @@ pub struct Placing {
     /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
     /// it swaps again.
     pub(crate) select_on_failure: Option<Reselect>,
-    /// The path and the bytes of a drawing placed through its import options: the next place of
-    /// that path ([`crate::place::run_for_user`]) places these bytes, the ones the dialog showed,
-    /// instead of reading the file again.
-    pub(crate) bytes_next: Option<(String, Arc<Vec<u8>>)>,
+    /// The file being placed through its import options ([`crate::place::run_from_dialog`]): the next
+    /// place of its path places these bytes, the ones the dialog showed, instead of reading the file
+    /// again.
+    pub(crate) bytes_next: Option<GivenFile>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -396,21 +405,33 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
     // one selected after it.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
-    let given = given_bytes(app, p);
+    let given = given_file(app, p);
     let mut job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
-    if let Some(bytes) = given {
-        job = job.with_bytes(bytes);
+    if let Some(file) = given {
+        job = job.with_bytes(file.bytes).read_when(file.stamp);
     }
     let name = job.name();
     let insertion = Insertion::of(app).ok_or("no document")?;
     spawn(app, name.clone(), name, dropped, move || job.read().map(|r| Read::Place(Box::new(r), insertion)).map_err(|e| e.to_string()))
 }
 
-/// The bytes [`Placing::bytes_next`] holds for the file `p`'s `path` names, taken; `None` (and the
-/// bytes dropped) for any other place.
-pub(crate) fn given_bytes(app: &mut VectorcraftApp, p: &Value) -> Option<Arc<Vec<u8>>> {
-    let (path, bytes) = app.placing.bytes_next.take()?;
-    (p.get("path").and_then(Value::as_str) == Some(path.as_str())).then_some(bytes)
+/// The file [`Placing::bytes_next`] holds when `p`'s `path` names it, taken; `None` (and the file
+/// dropped) for any other place.
+pub(crate) fn given_file(app: &mut VectorcraftApp, p: &Value) -> Option<GivenFile> {
+    let path = p.get("path").and_then(Value::as_str);
+    app.placing.bytes_next.take().filter(|file| path == Some(file.path.as_str()))
+}
+
+/// The bytes of the file at `path` that a place asks about before it starts, and the file's stamp from
+/// just before they were read: those of [`Placing::bytes_next`] when it holds that file, else read
+/// through the app's services. `None` when the file can't be read.
+pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Option<(Arc<Vec<u8>>, Option<SourceStamp>)> {
+    if let Some(file) = app.placing.bytes_next.as_ref().filter(|file| file.path == path) {
+        return Some((Arc::clone(&file.bytes), file.stamp));
+    }
+    let read = app.services.read.as_ref()?;
+    let stamp = SourceFile::stamp_of(path);
+    Some((fileio::share_file(read(path).ok()?), stamp))
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off

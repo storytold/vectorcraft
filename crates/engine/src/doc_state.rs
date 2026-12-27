@@ -43,14 +43,24 @@ pub struct SourceFile {
     pub(crate) stamp: Option<SourceStamp>,
 }
 
-/// A file's size and modification time ([`SourceFile::stamp_of`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A file's size and modification time ([`SourceFile::stamp_of`]). Stamps are equal when both are.
+#[derive(Clone, Copy, Debug, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceStamp {
     /// In bytes.
     pub(crate) size: u64,
     /// The modification time as the file system gives it: how far it is from the Unix epoch, and
     /// whether it is before it. `None` when the file system keeps none.
     pub(crate) modified: Option<(bool, std::time::Duration)>,
+    /// The modification time a link made from the bytes read next keeps ([`crate::cmd::links::settled`]
+    /// when the stamp was taken); `None` in a stamp read back from a saved record.
+    #[serde(skip)]
+    pub(crate) link_time: Option<u64>,
+}
+
+impl PartialEq for SourceStamp {
+    fn eq(&self, other: &Self) -> bool {
+        (self.size, self.modified) == (other.size, other.modified)
+    }
 }
 
 impl SourceFile {

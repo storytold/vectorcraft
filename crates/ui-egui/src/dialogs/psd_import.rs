@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{self, FileBytes, PsdLayerComp};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, other_place_params, place_source, with_file};
+use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, with_file};
 use crate::{VectorcraftApp, io};
 
 pub const KIND: &str = "psdImport";
@@ -178,7 +178,7 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if !embedded || p.get("layers").is_some() {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else { return false };
+    let Some(PlaceSource { name, bytes, path, .. }) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else { return false };
     offer(app, &name, (&bytes).into(), path, Some(p))
 }
 
@@ -252,7 +252,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            crate::place::run_for_user(app, &p).map(|_| ())
+            crate::place::run_from_dialog(app, &p, source.path.as_deref(), &source.file)
         }
         None => {
             let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
@@ -280,6 +280,24 @@ pub(super) mod tests {
     /// The options of a Place dialog that places without Link or with it.
     fn place_options(link: bool, show_import_options: bool) -> crate::place::PlaceOptions {
         crate::place::PlaceOptions { link, template: false, replace: false, show_import_options }
+    }
+
+    /// OK places the layers of the file the dialog read, also when the file was replaced since.
+    #[test]
+    fn ok_places_the_file_the_dialog_read_when_it_was_replaced() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-replaced");
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        std::fs::write(&path, layered()).unwrap();
+        let mut app = host::app();
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
+        assert!(host::is_open(&app, KIND));
+        std::fs::write(&path, b"another file").unwrap();
+        host::confirm(&mut app, KIND).unwrap();
+        let st = app.session.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+        assert_eq!(st.doc.node(id).unwrap().children().unwrap().len(), 2, "the two visible layers");
     }
 
     #[test]

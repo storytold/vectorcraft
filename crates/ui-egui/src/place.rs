@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
 
+use crate::dialogs::import_pdf::DialogFile;
 use crate::file_asks::Owner;
+use crate::placing::GivenFile;
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -224,6 +226,16 @@ pub fn run_for_user(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String
     place_file(app, p, Read::ForUser { dropped: false })
 }
 
+/// [`run_for_user`] for the OK of import options that showed `file`, read from `path`: the bytes the
+/// dialog holds are placed, not the file as it is on disk now. The link and the journal keep the path.
+/// Without `path`, `p` alone names the file: by its bytes, or by the path the dialog's was changed to.
+pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: &DialogFile) -> Result<(), String> {
+    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), bytes: Arc::clone(&file.bytes), stamp: file.stamp });
+    let r = run_for_user(app, p).map(|_| ());
+    app.placing.bytes_next = None;
+    r
+}
+
 /// How [`place_file`] and [`queue_files`] read files: at once, or for the user, off the UI thread
 /// where they can ([`crate::placing::available`]); `dropped` when the file was dropped on the canvas.
 #[derive(Clone, Copy)]
@@ -348,9 +360,9 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             }
             r
         }
-        _ => match crate::placing::given_bytes(app, &p) {
-            // A drawing placed through its import options places the bytes the dialog showed.
-            Some(bytes) => {
+        _ => match crate::placing::given_file(app, &p) {
+            // A file placed through its import options places the bytes the dialog showed.
+            Some(file) => {
                 // The edit the tool computes on another thread comes first; when it fails, nothing
                 // is placed, as `file.place` run as a command does.
                 let r = app.session.finish_tool_edit();
@@ -359,7 +371,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 if let Some(e) = failed {
                     return Err(e);
                 }
-                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(file.bytes).read_when(file.stamp).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
                 match &r {

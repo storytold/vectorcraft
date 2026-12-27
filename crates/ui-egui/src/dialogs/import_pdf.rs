@@ -49,6 +49,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use serde_json::{Value, json};
+use vectorcraft_engine::SourceStamp;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 
@@ -67,13 +68,21 @@ pub struct DialogFile {
     pub bytes: Arc<Vec<u8>>,
     /// Unique per file the dialog opened (keys its preview).
     pub(super) token: u64,
+    /// The file's stamp from just before its bytes were read, for a file being placed; `None` when it
+    /// isn't known. A file being opened has it in [`crate::opening::Opening::read_stamps`].
+    pub(crate) stamp: Option<SourceStamp>,
 }
 
 impl DialogFile {
     /// The file `bytes`, with a token of its own.
     pub fn new(bytes: Arc<Vec<u8>>) -> Arc<Self> {
+        Self::read_when(bytes, None)
+    }
+
+    /// [`Self::new`] for a file that had `stamp` just before `bytes` were read.
+    fn read_when(bytes: Arc<Vec<u8>>, stamp: Option<SourceStamp>) -> Arc<Self> {
         static TOKEN: AtomicU64 = AtomicU64::new(0);
-        Arc::new(Self { bytes, token: TOKEN.fetch_add(1, Ordering::Relaxed) })
+        Arc::new(Self { bytes, token: TOKEN.fetch_add(1, Ordering::Relaxed), stamp })
     }
 }
 
@@ -84,18 +93,27 @@ impl PartialEq for DialogFile {
     }
 }
 
+/// The file `file.place` params name ([`place_source`]).
+pub(super) struct PlaceSource {
+    pub(super) name: String,
+    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) path: Option<String>,
+    /// The stamp of the file at `path` from just before it was read; `None` when it isn't known.
+    stamp: Option<SourceStamp>,
+}
+
 /// The file `file.place` params `p` name when it is one `wanted` takes by its extension (a path,
-/// read through the app's services) or given as `dataBase64` → (name, bytes, path).
-pub(super) fn place_source(app: &VectorcraftApp, p: &Value, wanted: impl Fn(&str) -> bool) -> Option<(String, Arc<Vec<u8>>, Option<String>)> {
+/// read as [`crate::placing::read_to_ask`] reads it) or given as `dataBase64`.
+pub(super) fn place_source(app: &VectorcraftApp, p: &Value, wanted: impl Fn(&str) -> bool) -> Option<PlaceSource> {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match (s("path"), s("dataBase64")) {
         (Some(path), _) if wanted(&fileio::extension(path)) => {
-            let bytes = app.services.read.as_ref().and_then(|r| r(path).ok())?;
-            Some((path.to_string(), fileio::share_file(bytes), Some(path.to_string())))
+            let (bytes, stamp) = crate::placing::read_to_ask(app, path)?;
+            Some(PlaceSource { name: path.to_string(), bytes, path: Some(path.to_string()), stamp })
         }
         (None, Some(b64)) => {
             let bytes = fileio::share_file(vectorcraft_format::base64_decode(b64)?);
-            Some((s("name").unwrap_or("Untitled").to_string(), bytes, None))
+            Some(PlaceSource { name: s("name").unwrap_or("Untitled").to_string(), bytes, path: None, stamp: None })
         }
         _ => None,
     }
@@ -154,6 +172,8 @@ struct State {
     place: Option<Value>,
     name: String,
     path: Option<String>,
+    /// The path `file` was read from.
+    read_path: Option<String>,
     open_in_background: bool,
     file: Arc<DialogFile>,
     page_count: usize,
@@ -656,11 +676,19 @@ pub(super) fn asks_to_open(name: &str, file: FileBytes<'_>) -> bool {
 /// and a `.ai`/`.ait` with its editing data. A shared file is held without a copy unless its buffer
 /// has much spare room at the end ([`FileBytes::to_shared`]).
 pub fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<String>, place: Option<&Value>) -> bool {
-    offer_with(app, name, file.into(), path, place, false)
+    offer_with(app, name, file.into(), (path, None), place, false)
 }
 
-/// [`offer`]; `password_only` asks only for the password (Place with Show Import Options off).
-fn offer_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>, password_only: bool) -> bool {
+/// [`offer`] of a file at `path` that had `stamp` just before it was read; `password_only` asks only
+/// for the password (Place with Show Import Options off).
+fn offer_with(
+    app: &mut VectorcraftApp,
+    name: &str,
+    file: FileBytes<'_>,
+    (path, stamp): (Option<String>, Option<SourceStamp>),
+    place: Option<&Value>,
+    password_only: bool,
+) -> bool {
     let Some(Question { format, opened, pages, locked }) = question(name, file, place.is_some()) else { return false };
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
     // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
@@ -675,9 +703,10 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: O
     let mut state = State {
         place: None,
         name: name.to_string(),
+        read_path: path.clone(),
         path,
         open_in_background: place.is_none() && app.opening.queued_in_background,
-        file: DialogFile::new(file.to_shared()),
+        file: DialogFile::read_when(file.to_shared(), stamp),
         page_count: pages,
         page: 1,
         all_pages: true,
@@ -737,8 +766,8 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if p.get("page").is_some() {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
-    offer(app, &name, &bytes, path, Some(p))
+    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
+    offer_with(app, &name, (&bytes).into(), (path, stamp), Some(p), false)
 }
 
 /// Whether the `file.place` params `p` give a password. `file.place` reads an empty or null
@@ -756,11 +785,11 @@ pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
+    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
     if !matches!(vectorcraft_pdf::open_shared_pdf(&bytes, None).map(|_| ()), Err(PdfError::NeedsPassword)) {
         return false;
     }
-    offer_with(app, &name, (&bytes).into(), path, Some(p), true)
+    offer_with(app, &name, (&bytes).into(), (path, stamp), Some(p), true)
 }
 
 /// Do the params `p` give `textAs` or `textAsDefault` (null counts as not given)? A value given,
@@ -862,7 +891,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             }
             p["textAsDefaultForAi"] = json!(true);
         }
-        crate::place::run_for_user(app, &p).map(|_| ())
+        crate::place::run_from_dialog(app, &p, s.path.as_deref().filter(|_| s.path == s.read_path), &s.file)
     } else {
         let mut p = json!({});
         if !s.ai_preference || s.text_as_picked {

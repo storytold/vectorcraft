@@ -414,6 +414,141 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     assert_eq!(placed(&app).1.width(), 80.0);
 }
 
+/// Two pages, the second `width` pt wide.
+fn pages_to_width(width: f64) -> Vec<u8> {
+    pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(width, 100.0, "0 g 0 0 10 10 re f")], None)
+}
+
+/// Writes `bytes` to `path` with a modification time `seconds` after the Unix epoch.
+fn write_dated(path: &str, bytes: &[u8], seconds: u64) {
+    std::fs::write(path, bytes).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+}
+
+/// [`app`] reading files from disk.
+fn app_with_files() -> VectorcraftApp {
+    let mut app = app();
+    app.services.read = Some(Box::new(|path: &str| std::fs::read(path).map_err(|e| e.to_string())));
+    app
+}
+
+/// The width of the object placed last, once the files being placed are read.
+fn placed_width(app: &mut VectorcraftApp) -> f64 {
+    while !app.placing.pending.is_empty() {
+        crate::placing::wait(app);
+        crate::placing::poll(app);
+    }
+    let st = app.session.active().unwrap();
+    st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap().width().round()
+}
+
+/// The status of each linked file of the active document.
+fn link_statuses(app: &mut VectorcraftApp) -> Vec<String> {
+    let links = app.run("links.check", json!({})).unwrap();
+    links["links"].as_array().unwrap().iter().map(|row| row["status"].as_str().unwrap().to_string()).collect()
+}
+
+/// OK places the page the dialog showed, read at once or off the UI thread, also when another program
+/// has replaced the file by one of the same size. A linked page then counts as modified.
+#[test]
+fn ok_places_the_page_the_dialog_showed_when_its_file_was_replaced() {
+    let (shown, later) = (pages_to_width(200.0), pages_to_width(700.0));
+    assert_eq!(shown.len(), later.len(), "only the time and the content differ");
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-replaced");
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    for (link, off_the_ui_thread) in [(true, false), (false, false), (true, true)] {
+        write_dated(&path, &shown, 1_700_000_000);
+        let mut app = app_with_files();
+        app.placing.off_the_ui_thread = off_the_ui_thread;
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": link})).unwrap();
+        set(&mut app, "page", json!(2));
+        write_dated(&path, &later, 1_700_000_100);
+        confirm(&mut app).unwrap();
+        assert_eq!(placed_width(&mut app), 200.0, "link {link}, off the UI thread {off_the_ui_thread}");
+        assert_eq!(link_statuses(&mut app), if link { vec!["modified"] } else { vec![] });
+        // Placed again, the file as it is on disk now is read.
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": link, "page": 2})).unwrap();
+        assert_eq!(placed_width(&mut app), 700.0);
+    }
+}
+
+/// OK reuses the dialog's bytes when the original path is restored.
+#[test]
+fn ok_places_the_file_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-path-set");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    std::fs::write(&other, pages_to_width(700.0)).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    set(&mut app, "page", json!(2));
+    set(&mut app, "path", json!(other));
+    confirm(&mut app).unwrap();
+    assert_eq!(placed_width(&mut app), 700.0);
+
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    set(&mut app, "page", json!(2));
+    set(&mut app, "path", json!(other));
+    std::fs::write(&read, pages_to_width(400.0)).unwrap();
+    set(&mut app, "path", json!(read));
+    confirm(&mut app).unwrap();
+    assert_eq!(placed_width(&mut app), 200.0);
+}
+
+/// A page placed linked through the dialog keeps the time of a file that did not change, so the file
+/// is not read again to tell.
+#[test]
+fn a_page_placed_linked_through_the_dialog_keeps_its_files_time() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-link-time");
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    write_dated(&path, &pages_to_width(200.0), 1_700_000_000);
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": path, "link": true})).unwrap();
+    confirm(&mut app).unwrap();
+    let st = app.session.active().unwrap();
+    let placed = st.doc.node(st.selection.objects[0]).unwrap();
+    let NodeKind::PlacedDocument(page) = &placed.kind else { panic!("{:?}", placed.kind) };
+    assert_eq!(page.link.modified, Some(1_700_000_000_000));
+}
+
+/// A file replaced by an encrypted one while the dialog is open doesn't ask for a password: OK places
+/// the page the dialog showed.
+#[test]
+fn ok_asks_no_password_of_a_file_that_replaced_the_one_shown() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-replaced-locked");
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    std::fs::write(&path, pages_to_width(200.0)).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": path, "link": true})).unwrap();
+    set(&mut app, "page", json!(2));
+    std::fs::write(&path, pdf(&[PdfPage::new(700.0, 100.0, "")], Some("pw"))).unwrap();
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(placed_width(&mut app), 200.0);
+}
+
+/// Pages opened linked from a file replaced by one of the same size while the dialog was open show the
+/// pages it read, and count as modified.
+#[test]
+fn pages_opened_linked_count_as_modified_when_their_file_was_replaced() {
+    let (shown, later) = (pages_to_width(200.0), pages_to_width(700.0));
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-replaced");
+    let path = dir.join("two.pdf").to_string_lossy().into_owned();
+    let open = |background: bool| {
+        write_dated(&path, &shown, 1_700_000_000);
+        let mut app = app_with_files();
+        io::open_file(&mut app, &path, background).unwrap();
+        write_dated(&path, &later, 1_700_000_100);
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(artboard_widths(&app), [100.0, 200.0], "background {background}");
+        assert_eq!(link_statuses(&mut app), ["modified", "modified"], "background {background}");
+    };
+    open(false);
+    crate::opening::tests::with_threads(|| open(true));
+}
+
 /// A saved `.ai` with several artboards carries its VectorCraft document: opening it restores that
 /// document (artboards, layers) instead of asking which pages to import.
 #[test]

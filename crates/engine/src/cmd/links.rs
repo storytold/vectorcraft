@@ -478,6 +478,31 @@ pub(crate) fn link_info(path: &str, bytes: &[u8]) -> LinkInfo {
     }
 }
 
+/// Keeps a link's settled time only if the file still matches the stamp from before the read.
+pub(crate) fn keep_time_read(link: &mut LinkInfo, read: Option<crate::SourceStamp>) {
+    keep_time_read_with(link, read, crate::cmd::fileio::source_stamp);
+}
+
+fn keep_time_read_with(link: &mut LinkInfo, read: Option<crate::SourceStamp>, current: impl FnOnce(&str) -> Option<crate::SourceStamp>) {
+    let time = read.filter(|stamp| link.size == Some(stamp.size)).and_then(|stamp| stamp.link_time);
+    if link.modified.is_some() && (link.modified != time || current(&link.path) != read) {
+        link.modified = None;
+    }
+}
+
+/// Checks the links of all pages from one file against a shared stamp.
+pub(crate) fn keep_page_times_read(d: &mut Document, read: Option<crate::SourceStamp>) {
+    let mut current = None;
+    d.edit_nodes_where(
+        |n| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.link.modified.is_some()),
+        |n| {
+            if let NodeKind::PlacedDocument(p) = &mut n.kind {
+                keep_time_read_with(&mut p.link, read, |path| *current.get_or_insert_with(|| crate::cmd::fileio::source_stamp(path)));
+            }
+        },
+    );
+}
+
 /// How long after a file's modification time (ms) a link keeps that time. File systems store
 /// modification times in coarse steps (2 s on FAT and exFAT, 1 s on HFS+, the clock tick on NTFS
 /// and ext4), and a write in the same step as the one before it can leave a file with the same size
@@ -489,7 +514,7 @@ const STAMP_SETTLE_MS: u64 = 2_000;
 /// passed since it; `None` for a newer time or one in the future. A link without a time has its
 /// file's content compared by [`probe`].
 #[cfg(not(target_arch = "wasm32"))]
-fn settled(modified: Option<u64>) -> Option<u64> {
+pub(crate) fn settled(modified: Option<u64>) -> Option<u64> {
     #[cfg(test)]
     let set = test_clock::NOW.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -5950,8 +5975,10 @@ pub(crate) mod probe_gate {
 mod tests {
     use std::sync::Arc;
 
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
     use super::*;
-    use crate::tests::links::{Folder, RED, png, write};
+    use crate::tests::links::{Folder, RED, png, session, write};
 
     /// Unembed keeps an image's RGB profile in the formats that hold one, and writes the colors the
     /// image shows, in sRGB, in the ones that don't.
@@ -6024,6 +6051,83 @@ mod tests {
         assert_eq!(link_info(&path, &bytes[..bytes.len() - 1]).modified, None);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(link_info(&path, &bytes).modified, None);
+    }
+
+    fn set_time(path: &str, seconds: u64, micros: u64) {
+        use std::time::{Duration, UNIX_EPOCH};
+        let time = UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_micros(micros);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    /// Placement keeps a settled time while the file matches the read stamp.
+    #[test]
+    fn a_file_placed_from_bytes_read_earlier_keeps_only_the_time_of_that_read() {
+        let dir = Folder::new("link-read-earlier");
+        let page = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f")], None);
+        let _clock = test_clock::at(1_700_000_010_000);
+        for (name, bytes) in [("pic.png", png(40, 20, RED)), ("page.pdf", page)] {
+            let path = dir.file(name);
+            write(&path, &bytes);
+            set_time(&path, 1_700_000_000, 0);
+            let time = |stamp| {
+                let mut s = session();
+                let job = s.prepare_place(&json!({"path": path, "link": true})).unwrap();
+                let read = job.with_bytes(fileio::share_file(bytes.clone())).read_when(stamp).read().unwrap();
+                s.place_read(read).unwrap();
+                let st = s.doc().unwrap();
+                linked(st.doc.node(st.selection.objects[0]).unwrap()).unwrap().0.modified
+            };
+            let stamp = crate::SourceFile::stamp_of(&path);
+            assert_eq!(time(stamp), Some(1_700_000_000_000), "{name}: the file as it was read");
+            assert_eq!(time(None), None, "{name}: it isn't known when it was read");
+            let fresh = {
+                let _early = test_clock::at(1_700_000_001_000);
+                crate::SourceFile::stamp_of(&path)
+            };
+            assert_eq!(time(fresh), None, "{name}: read before its time settled");
+            // The same size, as a replacement by another program can have.
+            set_time(&path, 1_700_000_000, 500);
+            // Coarse filesystems can round away the change.
+            if crate::SourceFile::stamp_of(&path) != stamp {
+                assert_eq!(time(stamp), None, "{name}: replaced within a millisecond");
+            }
+            set_time(&path, 1_700_000_005, 0);
+            assert_eq!(time(stamp), None, "{name}: replaced since the read");
+            assert_eq!(time(crate::SourceFile::stamp_of(&path)), Some(1_700_000_005_000), "{name}: read again");
+        }
+    }
+
+    /// Opening linked pages reports changes since the file was read.
+    #[test]
+    fn pages_opened_linked_keep_only_the_time_of_the_read() {
+        let dir = Folder::new("pages-read-earlier");
+        let path = dir.file("pages.pdf");
+        let bytes = fileio::share_file(pdf(&[PdfPage::new(100.0, 50.0, ""), PdfPage::new(200.0, 50.0, "")], None));
+        write(&path, &bytes);
+        set_time(&path, 1_700_000_000, 0);
+        let _clock = test_clock::at(1_700_000_010_000);
+        let times = |stamp| {
+            let params = json!({"linkPages": true});
+            let from = fileio::ReadFrom { path: Some(path.clone()), stamp };
+            let file = fileio::read_stamped_for_open(&path, (&bytes).into(), from, &params, false, false, false).unwrap();
+            let mut s = Session::new();
+            let opened = fileio::open_read(&mut s, file).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            let pages = doc.layers.iter().flat_map(|layer| layer.children().cloned().unwrap_or_default());
+            let times: Vec<_> = pages.map(|page| linked(&page).unwrap().0.modified).collect();
+            (times, opened["modifiedLinks"].as_array().unwrap().len())
+        };
+        let stamp = crate::SourceFile::stamp_of(&path);
+        assert_eq!(times(stamp), (vec![Some(1_700_000_000_000); 2], 0));
+        let other = pdf(&[PdfPage::new(100.0, 50.0, ""), PdfPage::new(700.0, 50.0, "")], None);
+        assert_eq!(other.len(), bytes.len(), "only the time and the content differ");
+        write(&path, &other);
+        set_time(&path, 1_700_000_000, 500);
+        if crate::SourceFile::stamp_of(&path) != stamp {
+            assert_eq!(times(stamp), (vec![None; 2], 2), "replaced within a millisecond");
+        }
+        set_time(&path, 1_700_000_005, 0);
+        assert_eq!(times(stamp), (vec![None; 2], 2), "replaced since the read: the open reports both pages");
     }
 
     #[test]

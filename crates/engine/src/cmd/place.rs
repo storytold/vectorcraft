@@ -1518,6 +1518,9 @@ pub struct PlaceJob {
     /// until the file is placed, or those [`PlaceJob::read`] read, which it keeps only when inks of an
     /// image became RGB.
     bytes: Option<Arc<Vec<u8>>>,
+    /// The file's stamp from just before `bytes` were read ([`PlaceJob::read_when`]); `None` when it
+    /// isn't known.
+    stamp: Option<crate::SourceStamp>,
 }
 
 /// A file [`PlaceJob::read`] read, which [`Session::place_read`] places.
@@ -1557,6 +1560,15 @@ impl PlaceJob {
         self
     }
 
+    /// The job with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before the bytes
+    /// [`PlaceJob::with_bytes`] was given were read: a link to a file replaced since then doesn't take
+    /// the new file's modification time, so the file counts as changed. Without a stamp the link keeps
+    /// no time.
+    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
+        self.stamp = stamp;
+        self
+    }
+
     /// Read and decode the file, as `file.place` does, without the session. The pixels of a PNG,
     /// JPEG, GIF or WebP file are decoded here to check that they can be read (an error when they
     /// can't), a linked image's preview is made from that decode, and the decoded pixels are kept in
@@ -1567,6 +1579,7 @@ impl PlaceJob {
         crate::cancel::check()?;
         let given = self.bytes.is_some();
         if !given {
+            self.stamp = str_param(&self.params, "path").and_then(fileio::source_stamp);
             self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?;
         }
         let (loaded, psd, inks) = self.decode()?;
@@ -1584,7 +1597,13 @@ impl PlaceJob {
     fn decode(&self) -> Result<(Loaded, PsdPlaceInfo, Option<fileio::InkColors>)> {
         let read = || load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_ref(), self.limit);
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
-        let (loaded, psd) = read?;
+        let (mut loaded, psd) = read?;
+        if let Some(link) = &mut loaded.link {
+            super::links::keep_time_read(link, self.stamp);
+        }
+        if let Art::Document(_, link, _) = &mut loaded.art {
+            super::links::keep_time_read(link, self.stamp);
+        }
         let inks = inks.filter(|_| !matches!(loaded.art, Art::Document(..)));
         Ok((loaded, psd, inks))
     }
@@ -1966,6 +1985,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         limit,
         policies,
         bytes: None,
+        stamp: None,
     })
 }
 
