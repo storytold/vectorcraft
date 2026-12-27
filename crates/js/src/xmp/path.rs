@@ -14,6 +14,9 @@ pub(crate) enum Step {
     Lang(String),
     /// `[prefix:name="…"]`: the first array item that is a structure whose field has the text.
     Where { ns: String, name: String, text: String },
+    /// `[?prefix:name="…"]` or `[@prefix:name="…"]`: the first array item with a qualifier of that name
+    /// that has the text.
+    WhereQual { ns: String, name: String, text: String },
     /// `/prefix:name`: a structure field.
     Field { ns: String, name: String },
     /// `/?prefix:name` or `/@xml:lang`: a qualifier.
@@ -26,10 +29,20 @@ pub(crate) fn steps_bytes(steps: &[Step]) -> usize {
     let texts = |step: &Step| match step {
         Step::Item(_) => 0,
         Step::Lang(lang) => lang.len(),
-        Step::Where { ns, name, text } => ns.len() + name.len() + text.len(),
+        Step::Where { ns, name, text } | Step::WhereQual { ns, name, text } => ns.len() + name.len() + text.len(),
         Step::Field { ns, name } | Step::Qual { ns, name } => ns.len() + name.len(),
     };
     steps.iter().map(|step| std::mem::size_of::<Step>() + texts(step)).sum()
+}
+
+/// The most bytes of a namespace and name that one of `steps` compares with those of a field or
+/// qualifier.
+pub(crate) fn longest_name(steps: &[Step]) -> usize {
+    let name = |step: &Step| match step {
+        Step::Item(_) | Step::Lang(_) => 0,
+        Step::Where { ns, name, .. } | Step::WhereQual { ns, name, .. } | Step::Field { ns, name } | Step::Qual { ns, name } => ns.len() + name.len(),
+    };
+    steps.iter().map(name).max().unwrap_or(0)
 }
 
 /// The property name and steps of the path `path` in the namespace `ns`: `name` or `prefix:name`,
@@ -71,6 +84,7 @@ pub(crate) fn push_step(path: &mut String, step: &Step, registry: &Registry) -> 
         Step::Item(index) => format!("[{index}]"),
         Step::Lang(lang) => format!("[?xml:lang={}]", quoted(lang)),
         Step::Where { ns, name, text } => format!("[{}:{name}={}]", prefix(ns)?, quoted(text)),
+        Step::WhereQual { ns, name, text } => format!("[?{}:{name}={}]", prefix(ns)?, quoted(text)),
         Step::Field { ns, name } => format!("/{}:{name}", prefix(ns)?),
         Step::Qual { ns, name } => format!("/?{}:{name}", prefix(ns)?),
     });
@@ -107,9 +121,9 @@ pub(crate) fn local_name(name: &str, ns: &str, registry: &Registry) -> Result<St
 /// `xml:lang`, a qualifier, is the only one in the XML namespace.
 pub(crate) fn checked(step: Step) -> Result<Step, XmpError> {
     let ok = match &step {
-        Step::Field { ns, .. } => ns != RDF && ns != XML,
-        Step::Qual { ns, name } => ns != RDF && (ns != XML || name == "lang"),
-        Step::Item(_) | Step::Lang(_) | Step::Where { .. } => true,
+        Step::Field { ns, .. } | Step::Where { ns, .. } => ns != RDF && ns != XML,
+        Step::Qual { ns, name } | Step::WhereQual { ns, name, .. } => ns != RDF && (ns != XML || name == "lang"),
+        Step::Item(_) | Step::Lang(_) => true,
     };
     if ok { Ok(step) } else { Err(XmpError::BadName) }
 }
@@ -135,11 +149,13 @@ fn selector<'p>(inner: &'p str, registry: &Registry) -> Result<(Step, &'p str), 
     }
     let (text, rest) = quoted(rest.get(1..).unwrap_or(""))?;
     let rest = rest.strip_prefix(']').ok_or(XmpError::BadName)?;
-    if let Some(name) = name.strip_prefix(['?', '@']) {
-        return if name == "xml:lang" { Ok((Step::Lang(text), rest)) } else { Err(XmpError::NotYet) };
+    let qualifier = name.strip_prefix(['?', '@']);
+    if qualifier == Some("xml:lang") {
+        return Ok((Step::Lang(text), rest));
     }
-    let (ns, name) = qualified_name(name, registry)?;
-    Ok((Step::Where { ns, name, text }, rest))
+    let (ns, name) = qualified_name(qualifier.unwrap_or(name), registry)?;
+    let step = if qualifier.is_some() { Step::WhereQual { ns, name, text } } else { Step::Where { ns, name, text } };
+    Ok((checked(step)?, rest))
 }
 
 /// The text between the quotes `s` starts with, in which a doubled quote stands for one, and what

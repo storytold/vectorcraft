@@ -27,7 +27,9 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, MemoKey, MemoProps, SelectMode, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
-use craft::ui::patterns::presets::{PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView};
+use craft::ui::patterns::presets::{
+    CellShape, PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView,
+};
 use craft::ui::primitives::{ContentPainterCx, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
@@ -138,6 +140,8 @@ pub(crate) trait LibraryKind {
     const ADD: &'static str;
     /// The view a panel shows until another is picked.
     const VIEW: View = View::MediumThumb;
+    /// Multiplier on the grid view's thumbnail zoom (1.0 by default; brushes use wider strips).
+    const GRID_ZOOM: f64 = 1.0;
     /// A library's contents, cheap to clone.
     type Lib: Clone + std::ops::Deref<Target = Self::Items> + 'static;
     type Items: Sync + ?Sized;
@@ -145,6 +149,10 @@ pub(crate) trait LibraryKind {
     /// What the thumbnails paint with besides each item (a panel setting, the documents a library's patterns come
     /// from); `()` for nothing.
     type Thumbs: MemoProps + Send;
+    /// The shape of a thumbnail cell in `view` (square by default).
+    fn cell_shape(_view: PresetView) -> CellShape {
+        CellShape::Square
+    }
     /// Every library, in menu order.
     fn list(app: &VectorcraftApp) -> Vec<LibraryRef>;
     /// Library `id`: its name and contents.
@@ -454,6 +462,21 @@ pub(crate) fn open_command<K: LibraryKind>(app: &mut VectorcraftApp, p: &Value) 
     Ok(json!({"open": id, "panel": panel, "name": name, "count": count}))
 }
 
+/// Load the library `params` give with `K`'s load command, then open it in its panel and show the
+/// notes of reading its file ([`show_load_notes`]). → what [`open_command`] answers
+pub(crate) fn load_and_open<K: LibraryKind>(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
+    let r = app.run(K::LOAD, params)?;
+    let opened = open_command::<K>(app, &json!({ "library": r["library"] }))?;
+    show_load_notes(app, &r);
+    Ok(opened)
+}
+
+/// The status bar shows the import notes of the document that a load command (its reply `r`) read
+/// as a library, as it does when File › Open opens one. Without notes it keeps its message.
+pub(crate) fn show_load_notes(app: &mut VectorcraftApp, r: &Value) {
+    crate::io::show_opened(app, None, crate::io::notes_of(r));
+}
+
 /// Float library panel `panel`, as tall as its body in the kind's view, beside the window floated last.
 pub(crate) fn float(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let large = parse(panel).is_some_and(|(k, _)| k.view == View::LargeThumb);
@@ -549,8 +572,15 @@ pub(crate) fn locate(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Strin
 fn located(app: &mut VectorcraftApp, given: &str, params: Value) -> Result<Value, String> {
     let (k, id) = parse(given).ok_or_else(|| format!("`{given}` isn't a library panel (see window.swatchLibrary)"))?;
     let r = app.run(k.load, params)?;
-    let next = r["library"].as_str().unwrap_or_default().to_string();
-    let to = panel_id(k.kind, &next);
+    let shown = show_located(app, given, k, id, r["library"].as_str().unwrap_or_default())?;
+    show_load_notes(app, &r);
+    Ok(shown)
+}
+
+/// Show library `next` of kind `k`, just loaded, for missing library panel `given` (its library
+/// `id`): in that panel, or in the panel `next` has open already, which then stands in for it.
+fn show_located(app: &mut VectorcraftApp, given: &str, k: Kind, id: &str, next: &str) -> Result<Value, String> {
+    let to = panel_id(k.kind, next);
     if to != given && is_open(&app.ui, &to) {
         let persistent = settings(&app.ui, k.kind, id).is_some_and(|s| s.persistent);
         app.run("window.panel.close", json!({ "panel": given }))?;
@@ -766,7 +796,10 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     // The search text and the open groups are the browser's; the view is the panel's setting.
     let state_id = egui::Id::unique(("library-panel-state", &panel));
     let mut state: PresetState<LibraryKey> = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
-    (state.view, state.zoom) = view.preset();
+    let (preset_view, base_zoom) = view.preset();
+    let zoom_scale = if preset_view == PresetView::Grid { K::GRID_ZOOM } else { 1.0 };
+    (state.view, state.zoom) = (preset_view, base_zoom * zoom_scale);
+    let cell_shape = K::cell_shape(preset_view);
     let title = library_name(id, &name).to_string();
     // The footer stays under the browser, which scrolls in the room left above it.
     let footer_out = RefCell::new(None);
@@ -778,6 +811,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         .show(ui, |ui, _| {
             PresetBrowser::new(title.clone(), Bind::bound(&mut state), &source)
                 .thumb_range(TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, 1.0))
+                .cell_shape(cell_shape)
                 .toolbar(true)
                 .search(!hide_find)
                 .select(SelectMode::Multi)
@@ -805,7 +839,8 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
             _ => {}
         }
     }
-    let picked = saved_view(state.view, state.zoom);
+    let unscaled = if preset_view == PresetView::Grid { state.zoom / K::GRID_ZOOM } else { state.zoom };
+    let picked = saved_view(state.view, unscaled);
     ui.data_mut(|d| d.insert_temp(state_id, state));
     if picked != view {
         set(app, &panel, json!({ "view": picked }));

@@ -12,6 +12,7 @@
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
 //!   An Outline Stroke body that exceeds the union limit retries with its lobes, with a
 //!   fallback report for commands that bake the outline;
+//! - [`outside_clip`]: the clip of an outside stroke, for file formats without masks;
 //! - [`enlarged_for_writer`]: a stroke shown larger than its own space, outlined at about the size
 //!   it is shown at;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke;
@@ -22,6 +23,7 @@ mod enlarged;
 mod expand;
 mod gradient;
 mod outline;
+mod outside;
 pub mod stretched;
 mod width;
 
@@ -29,9 +31,10 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::arrow;
+use crate::process_setting::{ProcessSetting, SavedSetting, Setter};
 use crate::segment_length::segment_length;
 use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
@@ -40,15 +43,24 @@ use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, Pat
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::MIN_ENTRY as MIN_DASH_ENTRY;
-pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
+pub use dash::{Dashed, Dot, dash, dash_count, dash_kept, dot_outline};
 pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
-pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
-pub use outline::{
-    OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
-    trimmed_stroke_hit, trimmed_stroke_hit_segment, try_outline_region, written_region,
+pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_in_inks, written_slices_placed};
+pub(crate) use outline::{
+    Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, fill_edges, flattened_starts, flattens_to_a_line, paints_near, probe_on_side,
+    segment_meets_outline,
 };
+pub use outline::{
+    OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, contour_region_placed, for_writer, for_writer_placed, is_plain, is_plain_along,
+    is_plain_along_placed, outline_region, outline_region_placed, outline_region_untrimmed, placed_width_scale, trimmed_stroke_hit,
+    trimmed_stroke_hit_segment, try_outline_region, try_outline_region_placed, written_region,
+};
+#[cfg(test)]
+pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES, WINDING_STRETCHES};
+pub use outside::{OUTSIDE_CLIP_INEXACT, even_odd_shape, outside_clip};
+pub(crate) use width::end_cap;
 pub use width::round_cap_support;
 
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.
@@ -63,7 +75,7 @@ pub const MAX_IMPORT_OUTLINE_WIDTH: f64 = 1e8;
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
 /// The stroke trimming setting, locked while a change is published to readers.
-static TRIM_INNER_LOBES: Mutex<bool> = Mutex::new(false);
+static TRIM_INNER_LOBES: Mutex<ProcessSetting<bool>> = Mutex::new(ProcessSetting::new(false));
 
 /// The published stroke trimming setting and its generation. Odd generations trim inner lobes.
 static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -179,9 +191,36 @@ pub fn note_baked_compound_lobe_fallback(n: &crate::Node) {
 /// the center of curvature. Outlining can still retain the full stroke if a trimmed
 /// outline cannot be filled.
 pub fn set_trim_inner_lobes(on: bool) {
-    let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
-    if *trim != on {
-        *trim = on;
+    change_trim_inner_lobes(|trim| trim.set(on, None));
+}
+
+/// [`set_trim_inner_lobes`] by `setter`, which can take it back ([`take_back_trim_inner_lobes`]).
+pub fn set_trim_inner_lobes_by(on: bool, setter: Setter) {
+    change_trim_inner_lobes(|trim| trim.set(on, Some(setter)));
+}
+
+/// This time, for [`take_back_trim_inner_lobes`] of what `setter` sets from now on.
+pub fn save_trim_inner_lobes(setter: Setter) -> SavedSetting {
+    locked_trim_inner_lobes().save(setter, |saved| locked_trim_inner_lobes().close(saved))
+}
+
+/// Takes back what the setter of `saved` set since ([`ProcessSetting::take_back`]).
+pub fn take_back_trim_inner_lobes(saved: &SavedSetting) {
+    change_trim_inner_lobes(|trim| {
+        trim.take_back(saved);
+    });
+}
+
+fn locked_trim_inner_lobes() -> MutexGuard<'static, ProcessSetting<bool>> {
+    TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `change` on the locked setting and publishes what it changed.
+fn change_trim_inner_lobes(change: impl FnOnce(&mut ProcessSetting<bool>)) {
+    let mut trim = locked_trim_inner_lobes();
+    let before = *trim.get();
+    change(&mut trim);
+    if *trim.get() != before {
         TRIM_GENERATION.fetch_add(1, Ordering::Release);
     }
 }
@@ -212,8 +251,9 @@ pub fn with_trim_inner_lobes<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f`, which outlines strokes of constant width enlarged by `scale`, trimming the inner lobes
-/// that the strokes lose at their own size. The previous cutoff returns afterwards.
-fn with_enlarged_lobe_cutoff<R>(scale: f64, f: impl FnOnce() -> R) -> R {
+/// that the strokes lose at their own size. The canvas trims character strokes so, whatever the
+/// type's transform. The previous cutoff returns afterwards.
+pub fn with_enlarged_lobe_cutoff<R>(scale: f64, f: impl FnOnce() -> R) -> R {
     /// Restores the previous cutoff when the operation returns or unwinds.
     struct Restore(f64);
 
@@ -715,6 +755,8 @@ mod tests_enlarged;
 mod tests_fit;
 #[cfg(test)]
 mod tests_gradient;
+#[cfg(test)]
+mod tests_outside;
 #[cfg(test)]
 mod tests_reach;
 #[cfg(test)]

@@ -2,14 +2,16 @@
 
 use std::collections::HashMap;
 
-use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
+use super::{Gradient, GradientKind, GradientStop, MidpointCurve, PERCEPTUAL_DEPTH, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
 use crate::Color;
 use crate::cms::Lab;
 use crate::cms::lab::{lab_to_roots, roots_to_lab};
 
 /// Most times each half of a segment between two spot inks (either side of its midpoint) is halved
 /// to keep within [`PERCEPTUAL_TOLERANCE`]: at most 63 stops are added between two stops, or twice
-/// that between stops so close that [`curve_stops`] adds the offsets on both sides of each.
+/// that between stops so close that [`curve_stops`] adds the offsets on both sides of each. The
+/// curve of a Smooth midpoint is steep next to one of the stops when the midpoint is near it: it is
+/// halved up to [`PERCEPTUAL_DEPTH`] times there.
 const SPOT_MIX_DEPTH: u32 = 6;
 
 /// What two spot inks and their process plates overlap in ([`Gradient::with_spot_mixes`]).
@@ -73,10 +75,16 @@ fn prints_other_than_lab(s: &GradientStop, ink: Option<Color>) -> bool {
 }
 
 /// The stops between `a` and `b`, two stops with the spot inks of these colors in full, that show
-/// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]). `lab_inks` tells whether every
-/// spot ink the gradient prints is defined in Lab. Empty when the mix is a straight line or no
-/// offset lies between the two stops.
-fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, Color), mix: SpotMix, lab_inks: bool) -> Vec<GradientStop> {
+/// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]), with the midpoint on `curve`.
+/// `lab_inks` tells whether every spot ink the gradient prints is defined in Lab. Empty when the mix
+/// is a straight line or no offset lies between the two stops.
+fn between_inks(
+    (a, ink_a): (&GradientStop, Color),
+    (b, ink_b): (&GradientStop, Color),
+    curve: MidpointCurve,
+    mix: SpotMix,
+    lab_inks: bool,
+) -> Vec<GradientStop> {
     let in_cmyk = match mix {
         SpotMix::Color => process(&a.color).is_some() && process(&b.color).is_some(),
         SpotMix::Inks(_) => true,
@@ -132,20 +140,22 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
         let [r, g, b, w] = through.map(|v| v.clamp(0.0, 1.0));
         if in_cmyk { Color::cmyk(1.0 - r, 1.0 - g, 1.0 - b, 1.0 - w) } else { Color::from_display_rgb([r, g, b]) }
     };
-    // The mix is followed as it shows and, in CMYK, in its inks, which ink planes draw.
-    let at = |v: f32| {
+    // The mix is followed as it shows, in CMYK in its inks, which ink planes draw, and itself,
+    // which the opacity takes.
+    let at = |w: f32| {
+        let v = curve.shape(a, w);
         let c = color(v);
         let ([r, g, b], [cyan, magenta, yellow, black]) = (c.to_rgb(), process(&c).unwrap_or_default());
-        [r, g, b, cyan, magenta, yellow, black]
+        [r, g, b, cyan, magenta, yellow, black, v]
     };
-    let mixes = curve_mixes(&at, SPOT_MIX_DEPTH);
+    let mixes = curve_mixes(&at, if curve.is_straight() { SPOT_MIX_DEPTH } else { PERCEPTUAL_DEPTH });
     if let [half] = mixes[..] {
         let (start, middle, end) = (at(0.0), at(half), at(1.0));
         if (0..middle.len()).all(|i| ((start[i] + end[i]) / 2.0 - middle[i]).abs() <= PERCEPTUAL_TOLERANCE) {
             return Vec::new();
         }
     }
-    curve_stops(a, b, mixes)
+    curve_stops(a, b, mixes, curve)
         .into_iter()
         .map(|(t, v, _)| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(t, color(v)) })
         .collect()
@@ -174,7 +184,8 @@ impl Gradient {
     ///
     /// The added stops follow the midpoint and the opacity, are unlinked, and keep a straight mix
     /// between them within half a color level, with at most 63 between two stops (126 between
-    /// stops within a few thousand float steps of each other). With
+    /// stops within a few thousand float steps of each other) when the midpoint is centered or
+    /// Straight; the curve of a Smooth midpoint near one of the stops can need more. With
     /// [`SpotMix::Inks`], the result mixes as ink planes draw it ([`Self::in_inks`]). If the
     /// gradient has RGB or Lab stops, every stop in the result is CMYK and unlinked.
     ///
@@ -188,13 +199,14 @@ impl Gradient {
         let mut inks: HashMap<&str, Option<Color>> = HashMap::new();
         let lab_inks =
             self.stops.iter().zip(self.drawn_stops()).all(|(s, drawn)| !drawn || !prints_other_than_lab(s, stop_ink(s, &mut inks, &spot_ink)));
+        let curve = self.painted_midpoints();
         let mut stops = Vec::with_capacity(self.stops.len());
         for (i, a) in self.stops.iter().enumerate() {
             let mut added = Vec::new();
             if let Some(b) = self.stops.get(i + 1).filter(|b| two_links(a, b))
                 && let [Some(ink_a), Some(ink_b)] = [a, b].map(|s| stop_ink(s, &mut inks, &spot_ink))
             {
-                added = between_inks((a, ink_a), (b, ink_b), mix, lab_inks);
+                added = between_inks((a, ink_a), (b, ink_b), curve, mix, lab_inks);
             }
             let mut a = a.clone();
             if !added.is_empty() {
@@ -207,7 +219,7 @@ impl Gradient {
         if stops.len() == self.stops.len() {
             return None;
         }
-        let mixed = Gradient { stops, ..self.clone() };
+        let mixed = Gradient { stops, midpoints: curve, ..self.clone() };
         Some(match mix {
             SpotMix::Inks(inks) => mixed.in_inks(inks).unwrap_or(mixed),
             SpotMix::Color | SpotMix::Proof(_) => mixed,

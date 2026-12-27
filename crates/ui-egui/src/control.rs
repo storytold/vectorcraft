@@ -37,13 +37,18 @@
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
-//!   without saving)
+//!   without saving; `app.quit` returns `{"pending": "generateImageQuit"}` while a picture of the
+//!   Generate Image panel is being made or not private yet, and only the person quits then)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
 //!   Background Save or Background Export on. A `wait` other than true, false or null is refused
 
 use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use vectorcraft_ui_dialogs::control::leave_out_unreadable_step;
+use vectorcraft_ui_dialogs::control::{
+    DIALOG_PATHS, file_url_path, leave_out_unreadable_folders, path_member, percent_decoded, readable, readable_value, unreadable_path_like,
+};
 
 use craft::automation::control::JobId;
 use craft::automation::dialogs::MAX_DIALOG_FIELDS;
@@ -57,7 +62,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
@@ -145,12 +150,21 @@ fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
+/// The hosted dialogs open on `host` as a reply lists them (`ui.inspect`, `ui.dialog.set`), without the whole paths of
+/// files the request may not see.
+fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> Value {
+    let mut open = craft::automation::dialogs::inspect(host);
+    crate::dialogs::javascript_files::show_selected(app, &mut open);
+    crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    open
+}
+
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
 /// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
-fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
+fn set_dialog(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
     let id = id.value().to_string();
-    let open = craft::automation::dialogs::inspect(host);
+    let open = shown_dialogs(app, host);
     open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
 }
 
@@ -186,8 +200,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         }
         leave_out_unreadable_paths(fields);
     }
-    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
-    crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| shown_dialogs(app, host)));
     crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
@@ -457,29 +470,6 @@ impl Hiding {
 fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
     collect_sent_paths(v, ParamsPlace::top(None), false, out);
 }
-
-/// The place of member `key`, holding `v`, of an object at `place`, and whether it names a file or a folder
-/// there ([`ParamsPlace::member`]). `field` is the object's `field` string: the `value` of a dialog field
-/// (`{field, value}`, `ui.dialog.set`) is read as the param that field names. Where keys are names
-/// ([`ParamsPlace::holds_names`]: external references in `xrefPaths`, a data set's variables), `field`
-/// and `value` are names as any other key is. A URL names no file where one
-/// is taken as well as a file ([`ParamsPlace::takes_web_link`]), the JavaScript Files dialog's `file` too.
-/// A dialog field of [`DIALOG_PATHS`] and a folder preference's
-/// ([`vectorcraft_engine::cmd::prefscmds::names_a_folder`]) name a file or a folder too.
-fn path_member(place: ParamsPlace, field: Option<&str>, key: &str, v: &Value, carried: Option<ParamsPlace>) -> (ParamsPlace, bool) {
-    let field = field.filter(|_| key == "value" && !place.holds_names());
-    let (below, location) = place.member(field.unwrap_or(key), carried);
-    let takes_link = place.takes_web_link(key) || field == Some("file");
-    let link = takes_link && v.as_str().is_some_and(vectorcraft_engine::cmd::links::is_url);
-    let folder_pref = |f: &str| v.as_str().is_some_and(|v| vectorcraft_engine::cmd::prefscmds::names_a_folder(f, v));
-    let dialog_path = field.is_some_and(|f| DIALOG_PATHS.contains(&f) || folder_pref(f));
-    (below, dialog_path || (location.is_some() && !link))
-}
-
-/// The dialog fields that name files or a folder and are no command's param: the cutter connection's file
-/// or device, the folder searched for missing links or fonts, the files picked for them, an effect's
-/// texture file and the Print dialog's PPD file.
-const DIALOG_PATHS: [&str; 6] = ["chosen", "devicePath", "picks", "ppd.path", "searchFolder", "texturePath"];
 
 /// Does a `ui.dialog.set` with `params` set the fields of a dialog whose fields are a plug-in's params: a plug-in's
 /// own dialog, or the dialog of an effect without Load Texture… ([`crate::dialogs::effect_params::loads_texture`])?
@@ -1031,101 +1021,6 @@ fn names_a_loaded_library(v: &Value) -> bool {
     }
 }
 
-/// May the request being served read `path`? Under an automation read root (a control client's
-/// request), `ui.inspect` leaves out a path outside the root, as `ui.menu.list` leaves out a recent
-/// file or a listed script outside it. Another platform's absolute path
-/// ([`vectorcraft_engine::file_access::written_elsewhere`]) is never readable under a read root.
-fn readable(path: &str) -> bool {
-    !vectorcraft_engine::file_access::written_elsewhere(path) && vectorcraft_engine::file_access::check_read(path).is_ok()
-}
-
-/// Is `s` a path the request may not read, written as an absolute path (either separator, with or
-/// without a drive) or a `file:` URL ([`file_url_path`])? Under a read root, a `file:` URL that names
-/// another host is never readable.
-fn unreadable_absolute(s: &str) -> bool {
-    match file_url_path(s) {
-        Some(path) => !readable_url_path(path),
-        None => {
-            let absolute = s.starts_with(['/', '\\']) || matches!(s.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
-            absolute && !readable(s)
-        }
-    }
-}
-
-/// Is `s` written as a path that the request may not read: an absolute path or a `file:` URL
-/// ([`unreadable_absolute`]), as written or with surrounding whitespace trimmed, `~` or a path under
-/// it, or a path that starts with `.` or `..` and a separator? It is checked as the file access check
-/// reads it, relative to the working folder. Other text with a separator (`a/b`) stays.
-fn unreadable_path_like(s: &str) -> bool {
-    if unreadable_absolute(s) || unreadable_absolute(s.trim()) {
-        return true;
-    }
-    let t = s.trim_start();
-    let relative = t.trim_end() == "~" || ["~/", "~\\", "./", ".\\", "../", "..\\"].iter().any(|p| t.starts_with(p));
-    relative && !readable_value(s)
-}
-
-/// May the request read the path `s` names, a path or a `file:` URL ([`file_url_path`])?
-fn readable_value(s: &str) -> bool {
-    match file_url_path(s) {
-        Some(path) => readable_url_path(path),
-        None => readable(s),
-    }
-}
-
-/// May the request read the local path a `file:` URL names ([`file_url_path`])? A URL that names
-/// another host may be read only without a read root in force.
-fn readable_url_path(path: Option<String>) -> bool {
-    match path {
-        Some(path) => readable(&path),
-        None => vectorcraft_engine::file_access::current().is_none(),
-    }
-}
-
-/// The local path that `s` names when it is a `file:` URL, with the scheme in any case and its `%XX`
-/// escapes decoded: `Some(None)` for a URL that names another host (`file://host/share`).
-/// `file:///C:/x` names `C:/x`.
-fn file_url_path(s: &str) -> Option<Option<String>> {
-    let rest = s.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("file:")).map(|_| &s[5..])?;
-    let Some(rest) = rest.strip_prefix("//") else { return Some(Some(percent_decoded(rest))) };
-    let rest = if rest.get(..9).is_some_and(|host| host.eq_ignore_ascii_case("localhost")) { &rest[9..] } else { rest };
-    if !rest.starts_with('/') {
-        return Some(None);
-    }
-    let path = match rest.as_bytes() {
-        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &rest[1..],
-        _ => rest,
-    };
-    Some(Some(percent_decoded(path)))
-}
-
-/// `s` with `%XX` escapes decoded, as the SVG importer decodes an href.
-fn percent_decoded(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_string();
-    }
-    let mut out = Vec::with_capacity(s.len());
-    let mut rest = s.as_bytes();
-    while let Some((&b, tail)) = rest.split_first() {
-        let hex = tail
-            .get(..2)
-            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(v) if b == b'%' => {
-                out.push(v);
-                rest = tail.get(2..).unwrap_or_default();
-            }
-            _ => {
-                out.push(b);
-                rest = tail;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// The command and params of each step of each action of action set `set` (`ui.action_sets`).
 fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::Map<String, Value>)> {
     let actions = set.get_mut("actions").and_then(Value::as_array_mut).into_iter().flatten();
@@ -1136,91 +1031,10 @@ fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::
     })
 }
 
-/// Takes out of the params of a recorded step running `command` the paths the request may not read:
-/// the folder preferences' values [`leave_out_unreadable_pref_steps`] takes out, and what
-/// [`leave_out_unreadable_params`] takes out, each in one pass over the params.
-pub(crate) fn leave_out_unreadable_step(command: &str, params: &mut serde_json::Map<String, Value>) {
-    leave_out_unreadable_pref_steps(command, params);
-    leave_out_unreadable_params(params, ParamsPlace::of(command));
-}
-
-/// Takes out of the params of a step running `command` the folder preferences' values the request
-/// may not read ([`shows_folder`]): in a `prefs.set` step, given as `{key, value}` or in `values`; in
-/// a `command.batch` step, the same in each of its commands, at any depth.
-fn leave_out_unreadable_pref_steps(command: &str, params: &mut serde_json::Map<String, Value>) {
-    match command {
-        "prefs.set" => {
-            if let Some(Value::Object(values)) = params.get_mut("values") {
-                leave_out_unreadable_folders(values);
-            }
-            if let (Some(key), Some(value)) = (params.get("key").and_then(Value::as_str), params.get("value").and_then(Value::as_str))
-                && !shows_folder(key, value)
-            {
-                params.remove("value");
-            }
-        }
-        "command.batch" => {
-            for step in params.get_mut("commands").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
-                let command = step.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
-                if let Some(Value::Object(params)) = step.get_mut("params") {
-                    leave_out_unreadable_pref_steps(&command, params);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Takes out of a recorded step's params at `place`, at any depth (the commands of a `command.batch`
-/// step), the paths the request may not read: the value of a path param as the command reads it
-/// ([`ParamsPlace`]: `path`, `file`, `diffPath`, `destinationFolder` and the like, but not a key that
-/// names part of the document in that command), a dialog field's `value` as its `field` names it
-/// ([`path_member`]), each path of a list under such a param, and under any other param, as a key too,
-/// a string written as a path ([`unreadable_path_like`]). A web link where one is taken, a choice or a
-/// switch whose name ends like a path param's (`alignToPath`, `linksFolder`) stays, and so does an empty
-/// or blank value, which names no path.
-fn leave_out_unreadable_params(params: &mut serde_json::Map<String, Value>, place: ParamsPlace) {
-    let shown = |p: &str| p.trim().is_empty() || readable_value(p);
-    let carried = ParamsPlace::carried(params);
-    let field = params.get("field").and_then(Value::as_str).map(str::to_owned);
-    params.retain(|key, v| {
-        !unreadable_path_like(key)
-            && match v.as_str() {
-                Some(p) => !unreadable_path_like(p) && !(path_member(place, field.as_deref(), key, v, carried).1 && !shown(p)),
-                None => true,
-            }
-    });
-    let carried = ParamsPlace::carried(params);
-    for (key, v) in params.iter_mut() {
-        let (below, names_file) = path_member(place, field.as_deref(), key, v, carried);
-        if let Value::Array(paths) = v
-            && names_file
-        {
-            paths.retain(|p| p.as_str().is_none_or(shown));
-        }
-        leave_out_unreadable_values(v, below);
-    }
-}
-
-/// [`leave_out_unreadable_params`] on each object `v`, found at `place`, holds, and a string written
-/// as a path that the request may not read ([`unreadable_path_like`]) taken out of each list.
-fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
-    match v {
-        Value::Object(fields) => leave_out_unreadable_params(fields, place),
-        Value::Array(items) => {
-            items.retain(|item| !item.as_str().is_some_and(unreadable_path_like));
-            let step = ParamsPlace::step(items);
-            for (i, item) in items.iter_mut().enumerate() {
-                leave_out_unreadable_values(item, place.item(i, step));
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
+/// paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1240,6 +1054,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     }
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
+        vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1247,28 +1062,6 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     {
         leave_out_unreadable_folders(fields);
     }
-}
-
-/// Takes out of `prefs` the folder preferences
-/// ([`vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS`]) the request may not read ([`shows_folder`]), and
-/// the records of who chose a folder ([`vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS`]) for every request.
-fn leave_out_unreadable_folders(prefs: &mut serde_json::Map<String, Value>) {
-    for key in vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS {
-        prefs.remove(key);
-    }
-    for key in vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS {
-        if prefs.get(key).and_then(Value::as_str).is_some_and(|written| !shows_folder(key, written)) {
-            prefs.remove(key);
-        }
-    }
-}
-
-/// May the request see `written` as the value of preference `key`? Yes unless it names a folder
-/// ([`vectorcraft_engine::cmd::prefscmds::names_a_folder`]: an empty value and a scratch disk choice
-/// do not) that the request may not read as written, or trimmed as the app uses it, also as a `file:`
-/// URL ([`readable_value`]).
-fn shows_folder(key: &str, written: &str) -> bool {
-    !vectorcraft_engine::cmd::prefscmds::names_a_folder(key, written) || (readable(written) && readable_value(written.trim()))
 }
 
 /// An optional number param of a control request as `f32`, `default` when it is omitted or null.
@@ -1660,19 +1453,102 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
+    // A set of construction guide angles is refused while its row is dimmed. Other commands with params run as they are.
+    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+        return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
+    // still computing.
+    if let Some(open) = crate::menus::snapping_options_opener(id) {
+        crate::unsaved::finish_tool_edit(app);
+        return Some(wrap(open(app).map(|()| Value::Null)));
+    }
     // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, and
     // Select All, Copy and Cut act on its value, as the menu items do; with params, and from `engine.execute`, they act
     // on the document.
-    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
-        return None;
-    }
     if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
         return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
     }
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
+/// The control a `ui.find` request asks for. A control of the Generate Image panel is answered as no control.
+fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    #[cfg(target_arch = "wasm32")]
+    let _ = app;
+    match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Ok(found)) if crate::artcraft_generate::hides(app, ctx, p, &found) => err(craft::automation::access::NO_CONTROL),
+        Some(r) => wrap(r),
+        None => err(format!("unknown method `{method}`")),
+    }
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    #[cfg(not(target_arch = "wasm32"))]
+    if (method == "ui.find" || INPUT_METHODS.contains(&method))
+        && let Some(answer) = without_library(app, ctx, method, p)
+    {
+        return answer;
+    }
+    dispatch_known(app, ctx, method, p)
+}
+
+/// What a request for a control of the ArtCraft Library panel asks for instead: a name, or the number of an id, that no
+/// control has.
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SUCH_CONTROL: &str = "no-such-control-7d1f0c52";
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SUCH_ID: u64 = 7_310_552_904_416_623_981;
+
+/// The answer to a request whose control matches one of the ArtCraft Library panel, as if the panel's were not there. A
+/// control outside the panel is reached. For no control, the request runs with [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in
+/// place of the one it names, so that it gets the error of that. `None` when no control of the panel matches.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_library(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
+    use crate::artcraft_account::Reach;
+    let nested = method != "ui.find" && p.get("control").is_some_and(Value::is_object);
+    let target = if nested { &p["control"] } else { p };
+    let mut request = p.clone();
+    match crate::artcraft_account::library_reach(app, ctx, target, method == "ui.click")? {
+        Reach::Refused(error) => return Some(err(error)),
+        Reach::Outside(outside) if nested => request["control"] = outside,
+        Reach::Outside(outside) => request = outside,
+        Reach::Missing => {
+            let asked = name_no_control(if nested { &mut request["control"] } else { &mut request });
+            return Some(naming_again(dispatch_known(app, ctx, method, &request), &asked));
+        }
+    }
+    Some(dispatch_known(app, ctx, method, &request))
+}
+
+/// Puts [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in place of the control that `target` names, and gives what it named.
+#[cfg(not(target_arch = "wasm32"))]
+fn name_no_control(target: &mut Value) -> String {
+    let mut named = None;
+    for field in ["name", "label", "id"] {
+        let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
+        let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
+        let numbered = field == "id" && text.parse::<u64>().is_ok();
+        *asked = if numbered { json!(NO_SUCH_ID.to_string()) } else { json!(NO_SUCH_CONTROL) };
+        named.get_or_insert(text);
+    }
+    named.unwrap_or_default()
+}
+
+/// `reply` with `asked` in its error where [`NO_SUCH_CONTROL`], quoted or not, or [`NO_SUCH_ID`] stands.
+#[cfg(not(target_arch = "wasm32"))]
+fn naming_again(mut reply: Reply, asked: &str) -> Reply {
+    if let Reply::Done(done) = &mut reply
+        && let Some(Value::String(error)) = done.get_mut("error")
+    {
+        let named = error.replace(&format!("{NO_SUCH_CONTROL:?}"), &format!("{asked:?}")).replace(NO_SUCH_CONTROL, asked);
+        *error = named.replace(&NO_SUCH_ID.to_string(), asked);
+    }
+    reply
+}
+
+fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -1682,6 +1558,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // A key the command's description doesn't name is an error, not a default (#1442).
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
+            }
+            // The app's own commands are not in that check: params that aren't an object would run them
+            // with their defaults.
+            if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
+                return err(e.to_string());
             }
             if method == "ui.menu.invoke"
                 && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
@@ -1727,13 +1608,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-            Some(r) => wrap(r),
-            None => err(format!("unknown method `{method}`")),
-        },
+        "ui.find" => find_control(app, ctx, method, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
-            // Create Object Mosaic and Width Point convert against the selection as it is now.
+            // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
+            // moves by the canvas as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
@@ -1801,11 +1680,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
-                // read.
+                // it was open. The Edit or Add New question refuses Edit of an effect that changed. Missing Fonts refuses a
+                // download that can't start and a document's Fonts folder that can't be read, and Save for Web a background
+                // the request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                        .and_then(|()| crate::dialogs::effect::check_confirm(app, host, &params))
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                        .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
                     return Some(err(reason));
                 }
@@ -1852,11 +1734,13 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
                         if answer == "ui.dialog.confirm"
-                            && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                            && let Err(reason) = crate::dialogs::effect::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                                .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                         {
                             return Some(err(reason));
                         }
-                        let dialog = set_dialog(host, &params);
+                        let dialog = set_dialog(app, host, &params);
                         if answer == "ui.dialog.confirm"
                             && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
                         {
@@ -1880,7 +1764,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                         }
                     }
                     // A set answers with the dialog it set, `{id, parent, key, fields}`, as production did.
-                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(host, &params))),
+                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(app, host, &params))),
                     (set, _) => set.map(wrap),
                 }
             });
@@ -1953,7 +1837,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) = with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts));
+            let edges = app.session.prefs.warn_type_over_artboard_edge;
+            let (img, warnings) =
+                checking_type_edges(edges, || with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts)));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
@@ -1991,7 +1877,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
         },
         "app.save" | "app.export" => {
-            let mut p = if p.is_object() { p.clone() } else { json!({}) };
+            // The key check below refuses params that aren't an object.
+            let mut p = if p.is_null() { json!({}) } else { p.clone() };
             // `wait: true`: the file is written before the reply, whatever Background Save and
             // Background Export are set to, so the reply is the written file or the error.
             let wait = match crate::menus::opt_bool(&p, "wait") {
@@ -2008,8 +1895,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(if wait { crate::background::in_foreground(app, |app| save_or_export(app, method, &p)) } else { save_or_export(app, method, &p) })
         }
-        // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
-        // about; otherwise null, and the host closes the window (#830).
+        // As the menu's Quit: `{"pending": "generateImageQuit"}` while a picture being made is asked
+        // about, `{"pending": "saveChanges"}` while a modified document is; otherwise null, and the
+        // host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         other => err(format!("unknown method `{other}`")),
     }

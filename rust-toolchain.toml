@@ -1,7 +1,9 @@
-# The Rust release CI and contributors build with. Pinning one release avoids a new Rust
-# release invalidating every CI cache key (which embeds `rustc -vV`) simultaneously.
-# `rust-version` in Cargo.toml remains the oldest release the sources support.
+# The CI gate and the Rust setup of the release and nightly jobs install the newest stable Rust
+# when a job starts. rustup does not update an installed stable by itself, so run
+# `rustup update stable` after a Rust release. A new release makes CI rebuild its dependency
+# caches and can add Clippy lints, which are fixed in the code.
+# `rust-version` in Cargo.toml is the oldest release the sources support.
 [toolchain]
-channel = "1.101.0"
+channel = "stable"
 components = ["clippy", "rustfmt"]
 targets = ["wasm32-unknown-unknown"]

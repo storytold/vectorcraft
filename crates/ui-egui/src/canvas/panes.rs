@@ -20,13 +20,17 @@ use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
 use super::BodyKind;
 use super::raster::{
-    backdrop, cache_key, font_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key, smooth_images, snapped_rect,
+    backdrop, cache_key, followed_keys, frame_options, frame_ppp, frame_view, pixel_region, placed_key, smooth_images, snapped_rect,
 };
 use crate::doc_windows::Win;
+use crate::ink_retry::InkRetry;
 use crate::{CacheKey, VectorcraftApp};
 
 /// Whose render a pane draws: its document's uid and its view's number.
 type Slot = (u64, u32);
+
+/// The size of the area a view was fitted to, and the zoom and center the fit gave.
+pub(crate) type Fit = (egui::Vec2, f64, Point);
 
 /// The key of a pane's picture in the [`Thumbnails`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,10 +80,13 @@ impl ThumbSource<PaneKey> for PaneSource {
     }
 }
 
+/// The name of the store of the [`thumbnails`].
+const PANE_PICTURES: &str = "vectorcraft.panes";
+
 /// The thumbnails the panes' pictures live in.
 fn thumbnails(ctx: &egui::Context) -> Thumbnails<PaneKey> {
     let max_side = ctx.input(|i| i.max_texture_side) as u32;
-    Thumbnails::in_context(ctx, "vectorcraft.panes", ThumbnailOptions::new().max_side(max_side))
+    Thumbnails::in_context(ctx, PANE_PICTURES, ThumbnailOptions::new().max_side(max_side))
 }
 
 /// The windows' pane state of the tiled and floating windows other than the current one.
@@ -92,9 +99,8 @@ pub struct Panes {
     /// The slots of `last`'s windows, in the same order: which windows they were, as document
     /// indices shift when a document closes.
     last_slots: Vec<Option<Slot>>,
-    /// By slot: the size of the view's area its view was last fitted to in a pane, and the zoom and
-    /// center the fit gave.
-    fits: HashMap<Slot, (egui::Vec2, f64, Point)>,
+    /// By slot: its view's last fit in a pane.
+    fits: HashMap<Slot, Fit>,
     /// Where the dividers between the tiled panes lie.
     at: SplitAt,
     /// While the tiled panes draw, or the main window's pane while the current window floats: the art areas of the
@@ -104,6 +110,19 @@ pub struct Panes {
 }
 
 impl Panes {
+    /// The last fit of the view in `slot`, to give back to [`set_fit`](Panes::set_fit).
+    pub(crate) fn fit(&self, slot: Slot) -> Option<Fit> {
+        self.fits.get(&slot).copied()
+    }
+
+    /// Takes `fit` as the last fit of the view in `slot`.
+    pub(crate) fn set_fit(&mut self, slot: Slot, fit: Option<Fit>) {
+        match fit {
+            Some(fit) => self.fits.insert(slot, fit),
+            None => self.fits.remove(&slot),
+        };
+    }
+
     /// Forget every pane. The pictures go with the next frame that does not tile.
     fn clear(&mut self) {
         self.last.clear();
@@ -148,9 +167,9 @@ impl PaneSource {
         let side = |l: f32| ((l * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX));
         let (pw, ph) = (side(space.width()), side(space.height()));
         let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
-        let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
+        let followed = followed_keys(&mut app.canvas, &app.session, st);
         let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
-        let mut cache = cache_key(app, ctx, st, env.tokens.tokens(), cv, (pw, ph, ppp), (pixel, smooth_images, plugins, placed));
+        let mut cache = cache_key(app, ctx, st, env.tokens.tokens(), cv, (pw, ph, ppp), (pixel, smooth_images, followed, placed));
         // The current document's drag and Image Trace hold are not this document's, and this view has
         // its own Outline or Preview.
         (cache.dragging, cache.trace_source, cache.outline) = (false, None, v.outline);
@@ -192,7 +211,7 @@ pub(super) fn pane_picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
     let space = space.view.rect;
     let request = ThumbRequest::for_cell(space.width().max(space.height()), ctx.pixels_per_point());
     let (key, placed) = (source.frame.key, source.frame.placed);
-    let state = thumbnails(&ctx).state(&ctx, &source, &key, &request, Priority::VISIBLE);
+    let state = thumbnails(&ctx).state(&ctx, &InkRetry::new(&ctx, PANE_PICTURES, &source), &key, &request, Priority::VISIBLE);
     if let Some(texture) = state.shown() {
         ui.painter_at(space).image(texture.id, placed, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
     }
@@ -309,25 +328,30 @@ pub(crate) fn consolidate(app: &mut VectorcraftApp) -> Result<serde_json::Value,
     Ok(json!({"tiled": false, "floating": []}))
 }
 
+/// Forgets the panes of a document area that draws none. Tile ends when the last document closes.
+pub(crate) fn no_panes(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.session.documents().is_empty() {
+        app.ui.tiled = false;
+    }
+    // The floating windows draw their panes from the same pictures.
+    if app.ui.floating.is_empty() {
+        thumbnails(ctx).retain(ctx, |_| false);
+        app.canvas.panes.fits.clear();
+    }
+    app.canvas.panes.last.clear();
+    app.canvas.panes.last_layer = None;
+    app.canvas.panes.last_slots.clear();
+}
+
 /// Draw the document area as panes while Tile is on and more than one window is under the tabs,
 /// outside the Home screen and Presentation Mode. False when it did not: the caller draws the
 /// canvas. The floating windows have no pane.
 pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    if app.session.documents().is_empty() {
-        app.ui.tiled = false;
-    }
     let docked = crate::doc_windows::docked_windows(app);
     let n = docked.len();
     let tiling = app.ui.tiled && n > 1 && app.ui.screen_mode < 3 && !crate::menus::home_showing(app);
     if !tiling {
-        // The floating windows draw their panes from the same pictures.
-        if app.ui.floating.is_empty() {
-            thumbnails(ui.ctx()).retain(ui.ctx(), |_| false);
-            app.canvas.panes.fits.clear();
-        }
-        app.canvas.panes.last.clear();
-        app.canvas.panes.last_layer = None;
-        app.canvas.panes.last_slots.clear();
+        no_panes(app, ui.ctx());
         return false;
     }
     // The current window's pane is the canvas, unless it is a floating one.

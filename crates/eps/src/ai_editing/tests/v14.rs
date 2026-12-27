@@ -6,16 +6,21 @@ fn opts_14() -> AiEditingOptions {
     AiEditingOptions { version: AiVersion::V14, ..opts() }
 }
 
-/// `doc` written in version 14's form: the program with LF line ends, the document read back from
-/// the private data alone, and what was left out.
-fn written(doc: &Document) -> (String, Document, Vec<String>) {
-    let (p, warnings) = private_data(doc, &opts_14()).unwrap();
+/// `doc` written in the form of `version`: the program with LF line ends, the document read back
+/// from the private data alone, and what was left out.
+pub(super) fn written_as(doc: &Document, version: AiVersion) -> (String, Document, Vec<String>) {
+    let (p, warnings) = private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap();
     let program = String::from_utf8_lossy(&crate::decode_ai_private(p.data.as_slice()).unwrap()).replace("\r\n", "\n");
     (program, crate::ai_alone(&p.data).unwrap().0, warnings)
 }
 
+/// [`written_as`] version 14.
+fn written(doc: &Document) -> (String, Document, Vec<String>) {
+    written_as(doc, AiVersion::V14)
+}
+
 /// Does `nodes` hold an object that `is` names, groups' members included?
-fn any(nodes: &[Arc<Node>], is: &dyn Fn(&Node) -> bool) -> bool {
+pub(super) fn any(nodes: &[Arc<Node>], is: &dyn Fn(&Node) -> bool) -> bool {
     nodes.iter().any(|n| is(n) || n.children().is_some_and(|c| any(c, is)))
 }
 
@@ -50,10 +55,12 @@ fn artboards_are_crop_areas_and_read_back() {
     assert!(written(&doc).2.iter().any(|w| w == ARTBOARD_NAMES_14));
 }
 
-/// Artboards too far apart for the canvas are refused, version 14 having no large canvas, and so
-/// are more of them than it holds.
+/// Artboards too far apart for the canvas are refused, the older versions having no large canvas,
+/// and so are more of them than they hold. The error names the version asked for.
 #[test]
-fn artboards_version_14_cannot_hold_are_refused() {
+fn artboards_an_older_version_cannot_hold_are_refused() {
+    let refused = |doc: &Document, version| private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap_err();
+    let limit = |n: u32| format!("version {n} files hold at most 100 artboards, together within 16,381 pt by 16,381 pt");
     let mut many = Document::new(10.0, 10.0);
     while many.artboards.len() < 100 {
         let mut board = many.artboards[0].clone();
@@ -62,10 +69,11 @@ fn artboards_version_14_cannot_hold_are_refused() {
     }
     assert!(private_data(&many, &opts_14()).is_ok());
     many.artboards.push(many.artboards[0].clone());
-    assert_eq!(private_data(&many, &opts_14()).unwrap_err(), CANVAS_14);
+    assert_eq!(refused(&many, AiVersion::V14), limit(14));
     let doc = Document::new(20_000.0, 100.0);
     assert!(private_data(&doc, &opts()).is_ok());
-    assert_eq!(private_data(&doc, &opts_14()).unwrap_err(), CANVAS_14);
+    assert_eq!(refused(&doc, AiVersion::V14), limit(14));
+    assert_eq!(refused(&doc, AiVersion::V16), limit(16));
 }
 
 /// Type, symbols and blends stay live, written without the parts newer versions added.
@@ -82,6 +90,116 @@ fn type_symbols_and_blends_stay_live() {
     live(type_with_appearances(), &|n| matches!(n.kind, NodeKind::Text(_)));
     live(symbols_document(), &|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
+}
+
+/// Type with a gradient fill of its own stays type; type with a gradient stroke, which this form
+/// writes as its filled outline, is written as its outlines.
+#[test]
+fn type_with_a_gradient_fill_stays_type_and_with_a_gradient_stroke_does_not() {
+    for (item, typed) in [(graded_fill(sunset()), true), (graded_stroke(sunset(), 2.0), false)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Graded");
+        n.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let (program, back, warnings) = written(&doc);
+        assert_eq!(any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), typed, "{program}");
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), !typed, "{warnings:?}");
+    }
+}
+
+/// Type with a pattern fill or a pattern stroke of its own stays type in this form too, with the
+/// pattern where it was.
+#[test]
+fn type_with_a_pattern_fill_or_stroke_of_its_own_stays_type() {
+    let at = Affine::translate((3.0, 4.0));
+    let dots = || patterned("Dots", at);
+    for item in [AppearanceItem::Fill(FillLayer::new(dots())), AppearanceItem::Stroke(StrokeLayer::new(dots(), 2.0))] {
+        let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+        let mut n = label(&mut doc, 20.0, 60.0, "Dotted");
+        n.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        put(&mut doc, n.clone());
+        let (program, back, warnings) = written(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+        assert_type_appearance(got, &n, "version 14");
+    }
+}
+
+/// Type with a Calligraphic brush on a stroke of its own stays type in this form too, and its brush
+/// comes back at its settings.
+#[test]
+fn type_with_a_calligraphic_brush_stays_type() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &nibs());
+    let mut n = label(&mut doc, 20.0, 60.0, "Brushed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Nib", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n.clone());
+    let (program, back, warnings) = written(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+    assert_type_appearance(got, &n, "version 14");
+    assert_eq!(vectorcraft_brush::library(&back), nibs());
+}
+
+/// Type with a Warp on the whole object, or on a fill and a stroke of its own, stays type with its
+/// Warps in this form too.
+#[test]
+fn type_with_a_warp_stays_type() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let rows = sky_over_type().items.into_iter().map(|i| with_effect(i, arc())).collect();
+    for (what, items, effects) in [("on the object", vec![], vec![arc()]), ("on each row", rows, vec![])] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 50.0, 60.0, "Bent");
+        n.appearance = Appearance { items, effects, ..Appearance::default() }.into();
+        put(&mut doc, n.clone());
+        let (program, back, warnings) = written(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}: {program}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {program}") };
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{what}: {got:?}");
+        assert_type_appearance(got, &n, what);
+    }
+}
+
+/// Type with an Art brush, which this form leaves out, is written as its outlines and the brush's art.
+#[test]
+fn type_with_an_art_brush_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    let mut n = label(&mut doc, 20.0, 60.0, "Brushed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Ribbon", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+    assert!(any(&back.layers, &|n| !n.appearance.fill_paint().is_none()), "{program}");
+}
+
+/// Version 14 data is older than dashes aligned to corners: type with them is written as its outlines,
+/// with a warning.
+#[test]
+fn type_with_dashes_aligned_to_corners_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 60.0, "Dashed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(corner_dashes(1.5, &[3.0, 2.0]))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj") && !program.contains("/AI11Text :"), "{program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+}
+
+/// A path with dashes aligned to corners is written as its fill and the filled outline of the stroke in
+/// this form, with a warning.
+#[test]
+fn paths_with_dashes_aligned_to_corners_are_written_as_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = square(&mut doc, Rect::new(60.0, 30.0, 120.0, 70.0), SKY);
+    n.appearance.items.push(AppearanceItem::Stroke(corner_dashes(2.0, &[6.0, 4.0])));
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj"), "{program}");
+    assert_eq!(corner_dashed(&back), 0, "{program}");
 }
 
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
@@ -107,7 +225,7 @@ fn linked_images_are_embedded() {
     let doc = images_doc();
     let (program, back, warnings) = written(&doc);
     assert!(!program.contains("%AI5_BeginPlace") && !program.contains("%AI17_"));
-    assert_eq!(warnings, [writer::LINKS_EMBEDDED_14]);
+    assert_eq!(warnings, [writer::LINKS_EMBEDDED_OLDER]);
     let want: Vec<String> =
         images_of(&doc).iter().map(|i| i.replace(r#"Some(("/Users/someone/Job (1)/art/pic.png", Some("art/pic.png")))"#, "None")).collect();
     assert_eq!(images_of(&back), want);
@@ -117,21 +235,23 @@ fn linked_images_are_embedded() {
 /// before it: past the image data limit it is left out whole, as an embedded one is.
 #[test]
 fn a_linked_warped_image_past_the_image_data_limit_is_left_out() {
-    // GUARDS: the copy was looked for among placed files, which version 14 data has none of, and
-    // was written past the limit.
+    // GUARDS: the copy was looked for among placed files, which the data of versions 14 to 16 has
+    // none of, and was written past the limit.
     let mut doc = photo_doc(|d| linked_warped_photo(d, vec![]));
     let warped = linked_warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
     put(&mut doc, warped);
-    let (_, back, warnings) = written(&doc);
-    assert_eq!(back.layers[0].children().unwrap().len(), 2, "{warnings:?}");
-    // Room for the first image's 8 × 8 pixels of three bytes.
-    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(8 * 8 * 3));
-    let (_, back, warnings) = written(&doc);
-    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
-    assert!(warnings.iter().any(|w| w == writer::IMAGE_DATA), "{warnings:?}");
-    let art = back.layers[0].children().unwrap();
-    assert_eq!(art.len(), 1);
-    assert!(matches!(art[0].kind, NodeKind::Image(_)), "{:?}", art[0].kind);
+    for version in AiVersion::OLDER {
+        let (_, back, warnings) = written_as(&doc, version);
+        assert_eq!(back.layers[0].children().unwrap().len(), 2, "{version:?}: {warnings:?}");
+        // Room for the first image's 8 × 8 pixels of three bytes.
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(8 * 8 * 3));
+        let (_, back, warnings) = written_as(&doc, version);
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert!(warnings.iter().any(|w| w == writer::IMAGE_DATA), "{version:?}: {warnings:?}");
+        let art = back.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "{version:?}");
+        assert!(matches!(art[0].kind, NodeKind::Image(_)), "{version:?}: {:?}", art[0].kind);
+    }
 }
 
 /// A stroke's gradient, width profile and Art brush are newer than version 14 or have another form
@@ -200,7 +320,7 @@ fn a_dynamic_instance_that_changes_a_part_with_a_stroke_gradient_is_live_only_wh
         StrokeLayer::new(paint, 2.0)
     };
     let red = solid(Color::rgb(1.0, 0.0, 0.0));
-    // Whether the instance is live in version 14 and in the current form.
+    // Whether the instance is live in version 14, and in version 15 and the current form.
     for (what, stroke, live_in_14, live_now) in [
         ("a gradient along the stroke", along, false, false),
         ("a freeform gradient", free(1.0), false, false),
@@ -214,7 +334,11 @@ fn a_dynamic_instance_that_changes_a_part_with_a_stroke_gradient_is_live_only_wh
             },
             vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
         );
-        for (form, back, live) in [("version 14", written(&doc).1, live_in_14), ("the current form", read_back(&doc), live_now)] {
+        for (form, back, live) in [
+            ("version 14", written(&doc).1, live_in_14),
+            ("version 15", written_as(&doc, AiVersion::V15).1, live_now),
+            ("the current form", read_back(&doc), live_now),
+        ] {
             let got = &back.layers[0].children().unwrap()[0];
             assert_eq!(matches!(got.kind, NodeKind::SymbolInstance { .. }), live, "{what}, {form}: {got:?}");
             if !live {

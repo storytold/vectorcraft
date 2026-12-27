@@ -10,12 +10,16 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+#[cfg(test)]
+mod layer_tests;
 #[cfg(feature = "craft-objects")]
 pub mod objects;
 mod private;
 pub(crate) mod resources;
 mod table;
+mod type_paste;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -24,7 +28,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
-    Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+    ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
+    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -32,9 +37,10 @@ pub use craft_objects::{Report, model::Feature};
 #[cfg(feature = "craft-objects")]
 pub use flavours::OBJECTS;
 pub use flavours::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture, table_before_picture,
+    AI, AICB, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, Flavour, HPGL,
+    PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address, names_a_picture, table_before_picture, types_after,
 };
+pub use flavours::{ArtRead, art_command, read_art};
 pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
 pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
@@ -43,16 +49,18 @@ pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
 use crate::DocState;
+use crate::file_access::ScopeHandle;
+use crate::session::each_text_in;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg, warnings: [text] (as for document.export: art the SVG leaves out or changes)} the copied objects as standalone SVG ({svg: null} when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count}; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; the objects of a layer that clips or has an opacity, blend mode, fill, stroke, effect, mask or other look of its own come in as one group with it; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -61,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Conflicts",
             [],
             None,
-            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours",
+            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: {id, start, end, clear?} (as text.paste: for the characters copied last from type, as they paste there; an error when the clipboard holds none)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects (with into: the copied characters) use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* or text.paste {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours",
             has_doc,
             conflicts
         ),
@@ -70,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Profile Mismatch",
             [],
             None,
-            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste* and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
+            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: as clipboard.conflicts (not with sourceDocument and ids)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops; with into: the copied characters) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste*, text.paste and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
             has_doc,
             profile_mismatch
         ),
@@ -97,6 +105,57 @@ fn process_tag() -> u64 {
     *TAG
 }
 
+/// Whether `layer` changes how its art draws: hidden, or with a look of its own ([`layer_has_look`]).
+pub(super) fn layer_looks(layer: &Node) -> bool {
+    !layer.visible || layer_has_look(layer)
+}
+
+/// Whether `layer`, hidden or not, has a look of its own: clipping, transparent, masked, or with
+/// fills, strokes or effects.
+pub(super) fn layer_has_look(layer: &Node) -> bool {
+    let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
+    matches!(layer.kind, NodeKind::Layer { clip: true, .. })
+        || layer.opacity != plain.opacity
+        || layer.blend != plain.blend
+        || layer.isolate != plain.isolate
+        || layer.knockout != plain.knockout
+        || layer.knockout_shape != plain.knockout_shape
+        || !layer.appearance.items.is_empty()
+        || !layer.appearance.effects.is_empty()
+        || layer.extras().mask.is_some()
+}
+
+/// `layer` as an unlocked group of its art, its sublayers as groups too, without ruler guides.
+/// `None` for a template layer and one without art.
+fn layer_as_group(layer: &Node) -> Option<Node> {
+    let NodeKind::Layer { children, clip, template: false, .. } = &layer.kind else { return None };
+    let art: Vec<Arc<Node>> = children
+        .iter()
+        .filter(|c| !c.is_ruler_guide())
+        .filter_map(|c| if c.is_layer() { layer_as_group(c).map(Arc::new) } else { Some(c.clone()) })
+        .collect();
+    if art.is_empty() {
+        return None;
+    }
+    let mut group = layer.clone();
+    group.kind = NodeKind::Group { children: art, clip: *clip };
+    // A layer is locked to protect its art while the document is edited.
+    group.locked = false;
+    Some(group)
+}
+
+/// The file access in force where a [`Clipboard`] was copied; none for one read from a file or
+/// another app.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CopyScope(Option<ScopeHandle>);
+
+impl PartialEq for CopyScope {
+    // The scope does not change the clipboard's content.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What Copy puts on the internal clipboard: the objects and every document resource they use.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clipboard {
@@ -110,6 +169,9 @@ pub struct Clipboard {
     pub symbols: Vec<Symbol>,
     /// The Symbol Options of [`Self::symbols`] (which the document keeps by name), by symbol name.
     pub symbol_options: BTreeMap<String, SymbolOptions>,
+    /// Which of [`Self::symbols`] are variants of a dynamic symbol, by name: pasted back into their
+    /// document they are its variants again.
+    pub symbol_variants: BTreeMap<String, vectorcraft_doc::SymbolVariant>,
     /// Patterns the objects paint with (pasting makes their swatches again).
     pub patterns: Vec<PatternDef>,
     /// Global and spot swatches the objects' colours link to, the tint swatches of the tints they
@@ -120,11 +182,16 @@ pub struct Clipboard {
     pub graphic_styles: Vec<GraphicStyle>,
     pub char_styles: Vec<TextStyleDef>,
     pub para_styles: Vec<TextStyleDef>,
+    /// What [`Self::char_styles`] and [`Self::para_styles`] lie over. Pasting leaves it behind: the
+    /// document pasted into has its own.
+    pub normal_type: NormalType,
     /// Brushes the objects' strokes use.
     pub brushes: Vec<Brush>,
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
+    /// Names of graph designs whose wrap shapes changed before placement.
+    pub rewrapped_designs: BTreeSet<String>,
     /// The composite fonts the objects' type, graph labels, dimensions and text styles name.
     pub composite_fonts: Vec<vectorcraft_doc::CompositeFont>,
     /// The artboard the objects were copied from (none when they lie on no artboard; the first of
@@ -136,6 +203,8 @@ pub struct Clipboard {
     /// The open document the objects came from ([`DocState::uid`]): pasting back into it uses its
     /// own resources as they are now.
     pub source_doc: Option<u64>,
+    /// File access in force at Copy, kept in memory for deferred encoders.
+    pub(crate) copy_scope: CopyScope,
     /// The artboards copied with the Artboard tool (`artboard.copy`); `nodes` are then their art.
     /// Pasting adds a copy of each with the art.
     pub artboards: Vec<vectorcraft_doc::Artboard>,
@@ -159,6 +228,9 @@ pub struct Clipboard {
     /// Formatting): its family is that of the document it is pasted into, not one of
     /// [`Self::composite_fonts`].
     pub unformatted: bool,
+    /// The objects were read from another app's data (`clipboard.importEmf` and the like): the
+    /// tiles of their patterns move with them when they are pasted.
+    pub foreign: bool,
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
@@ -166,20 +238,112 @@ pub struct Clipboard {
     /// offers other apps draws their open paths without fills. The objects keep the fills, and a
     /// paste follows the setting of the document it goes to.
     pub dont_fill_open_paths: bool,
+    /// The color and raster effects settings of the document the objects came from, which what Copy
+    /// offers other apps is drawn with ([`Self::shown_document`]). A paste follows the settings of
+    /// the document it goes to.
+    pub source_settings: SourceSettings,
     /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
     pub type_range: Option<Arc<TypeFragment>>,
     /// The bitmap another app copied that [`Self::nodes`] show, as `clipboard.importImage` read it.
     pub imported: Option<Arc<ImportedImage>>,
+    /// What reading the SVG, PDF, EPS, metafile or CAD drawing the objects came from left out or
+    /// changed, including warnings from measuring art read for placement.
+    pub read_warnings: Vec<String>,
     /// When the copied type was measured, as [`Document::type_measured`] says it of a document's:
     /// type measured before the fonts last changed is measured again ([`Session::poll_fonts`]).
     pub type_measured: vectorcraft_doc::TypeMeasured,
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The color mode of the document the objects came from: a CMYK document shows a CMYK image
+    /// through its own profile, never through the one the image embeds.
+    pub source_color_mode: vectorcraft_doc::ColorMode,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
+}
+
+/// The settings of a document that its colors and raster effects (shadows, glows, blurs) are drawn
+/// and exported with.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SourceSettings {
+    pub color_mode: ColorMode,
+    pub color_profiles: ColorProfiles,
+    /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
+    /// ([`Document::profile_owners`]).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
+    pub raster_effects: RasterEffectsSettings,
+    pub raster_effects_ppi: f64,
+}
+
+impl SourceSettings {
+    fn of(d: &Document) -> Self {
+        Self {
+            color_mode: d.color_mode,
+            color_profiles: d.color_profiles.clone(),
+            profile_owners: d.profile_owners.clone(),
+            raster_effects: d.raster_effects.clone(),
+            raster_effects_ppi: d.raster_effects_ppi,
+        }
+    }
+
+    /// Settings read from another process, within the limits a document's file is held to.
+    fn within_limits(mut self) -> Self {
+        let around = self.raster_effects.add_around;
+        self.raster_effects.add_around = around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
+        self.raster_effects_ppi = Some(self.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
+        self
+    }
+
+    /// The names in [`Self::color_profiles`] of profiles that the document's own file carried.
+    fn carried_names(&self) -> impl Iterator<Item = &str> {
+        use vectorcraft_color::cms;
+        let tags = [&self.color_profiles.rgb, &self.color_profiles.cmyk];
+        tags.into_iter().flatten().map(String::as_str).filter(|n| cms::document_profile_name(n).is_some())
+    }
+
+    /// The ICC files of the profiles that the document's own file carried, by name. Another process
+    /// doesn't have them.
+    fn carried_profiles(&self) -> BTreeMap<String, Vec<u8>> {
+        self.carried_names().filter_map(|n| Some((n.to_string(), vectorcraft_color::cms::icc_bytes(n).ok()?.to_vec()))).collect()
+    }
+
+    /// Register the ones of `profiles` that these settings name ([`Self::carried_profiles`]), and keep
+    /// them as long as the settings.
+    fn adopt_profiles(&mut self, profiles: &BTreeMap<String, Vec<u8>>) {
+        let owners: Vec<_> = self
+            .carried_names()
+            .filter_map(|name| {
+                let made = vectorcraft_color::cms::register_document_icc(profiles.get(name)?, name);
+                made.inspect_err(|e| log::warn!("clipboard profile {name}: {e}")).ok()?.1
+            })
+            .collect();
+        self.profile_owners.extend(owners);
+    }
+
+    fn give(&self, d: &mut Document) {
+        d.color_mode = self.color_mode;
+        d.color_profiles = self.color_profiles.clone();
+        d.profile_owners = self.profile_owners.clone();
+        d.raster_effects = self.raster_effects.clone();
+        d.raster_effects_ppi = self.raster_effects_ppi;
+    }
+}
+
+/// The settings of a new document.
+impl Default for SourceSettings {
+    fn default() -> Self {
+        Self {
+            color_mode: ColorMode::default(),
+            color_profiles: ColorProfiles::default(),
+            profile_owners: Default::default(),
+            raster_effects: RasterEffectsSettings::default(),
+            raster_effects_ppi: 72.0,
+        }
+    }
 }
 
 /// Names the `clipboard.import*` command that filled a [`Clipboard`], so a host with a system
@@ -205,6 +369,32 @@ impl ImportStamp {
 impl PartialEq for ImportStamp {
     fn eq(&self, _: &Self) -> bool {
         true
+    }
+}
+
+/// The Normal styles of the document a copy was made in, by which its other text styles are read.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NormalType {
+    /// `[Normal Character Style]`, when the document redefined it.
+    pub char_style: Option<TextStyleDef>,
+    /// `[Normal Paragraph Style]`, when the document redefined it.
+    pub para_style: Option<TextStyleDef>,
+    /// The fill of type that no style gives any ([`Document::normal_char_default_color`]).
+    pub color: Option<vectorcraft_color::Color>,
+    /// The swatches the two styles link to that [`Clipboard::swatches`] does not hold.
+    pub swatches: Vec<Swatch>,
+}
+
+impl NormalType {
+    fn of(d: &Document) -> Self {
+        let named = |defs: &[TextStyleDef], name: &str| defs.iter().find(|s| s.name == name).cloned();
+        Self {
+            char_style: named(&d.char_styles, super::textstyles::NORMAL_CHAR),
+            para_style: named(&d.para_styles, super::textstyles::NORMAL_PARA),
+            color: d.normal_char_default_color,
+            swatches: vec![],
+        }
     }
 }
 
@@ -354,6 +544,40 @@ pub(crate) fn copied_whole(node: &Node, selection: &Selection) -> bool {
     total_selected == 0 || total_selected == total_segs
 }
 
+/// Union of the visual bounds of `nodes`, with symbol instances measured by the symbols of `d`.
+fn visual_bounds_in(d: &Document, nodes: &[Node]) -> Option<Rect> {
+    let symbols = d.symbol_boxes();
+    nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+}
+
+/// [`Clipboard::shown_bounds`] of `nodes`, with symbol instances measured by the symbols of `d`.
+fn shown_bounds_in(mut d: Document, nodes: &[Node]) -> Option<Rect> {
+    let mut empty = EmptyInstances::new(&d, nodes);
+    let art: Vec<Node> = nodes
+        .iter()
+        .filter(|n| !n.is_guide())
+        .map(|n| {
+            let n = empty.hidden_in(n);
+            n.without_guides().unwrap_or_else(|| n.into_owned())
+        })
+        .collect();
+    let (symbols, made) = empty.into_symbols();
+    d.symbols = symbols;
+    for (name, of) in made {
+        SymbolOptions::of(&d, &of).give(&mut d, &name);
+    }
+    let symbols = d.symbol_boxes();
+    art.into_iter()
+        .filter_map(|n| {
+            // Pruned as the member of a plain group, so that the object itself is left out when it
+            // is hidden or shows no art.
+            let group = Node::group(NodeId(0), vec![Arc::new(n)]);
+            let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
+            shown.children()?.first()?.visual_bounds_with(&symbols)
+        })
+        .reduce(|a, b| a.union(b))
+}
+
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.artboards.is_empty() && self.guides.is_empty()
@@ -380,7 +604,7 @@ impl Clipboard {
             _ => None,
         };
         let copy = |t: &TextObject, a, b| t.fragment_to_document(vectorcraft_text::edit::copy_range(t, a, b));
-        let fragment = match range {
+        let mut fragment = match range {
             Some(r) => copy(text(id)?, r.start, r.end),
             None => {
                 let mut all = TypeFragment::default();
@@ -400,9 +624,12 @@ impl Clipboard {
         t.keep_type_values_in_range();
         let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
         clip.source_doc = Some(uid);
+        clip.copy_scope = CopyScope(Some(ScopeHandle::capture()));
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_measured = doc.type_measured.clone();
         clip.source_canvas = doc.canvas;
+        // As `gather` does for the point type.
+        Session::resolve_copied_fonts(doc, &mut fragment.runs);
         clip.type_range = Some(Arc::new(fragment));
         Some(clip)
     }
@@ -422,11 +649,21 @@ impl Clipboard {
             let gradient_box = compound_parent
                 .filter(|p| p.appearance.has_unplaced_gradient())
                 .and_then(|p| *compound_bounds.entry(p.id).or_insert_with(|| p.geometric_bounds()));
+            let pieces = if direct { extract_direct_selection(n, &st.selection) } else { None };
+            // An object copied out of a live object or compound path, or its pieces, have its text wrap
+            // options, unless what is copied is too large for them.
+            let wrap = d.parent_of(*id).and_then(|p| {
+                let holder = super::textwrap::wrap_holder_left(d, *id, p, None)?;
+                pieces.as_ref().map_or_else(|| super::textwrap::wrap_from_holder(holder, n), |pieces| holder.text_wrap_to_give(pieces))
+            });
             // A compound's member or piece copied on its own takes the compound's look (its paint,
             // transparency, opacity mask, pixel alignment and fill rule), so it pastes as it looked.
             // It is linked to the compound's graphic style while it still has that style's look
             // (a gradient pinned to the compound's bounds does not), else to none.
             let inherit_appearance = |mut piece: Node| {
+                if wrap.is_some() {
+                    piece.extras_mut().wrap = wrap;
+                }
                 if let Some(parent) = compound_parent
                     && let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&parent.kind, &mut piece.kind)
                 {
@@ -447,7 +684,7 @@ impl Clipboard {
                 }
                 piece
             };
-            if direct && let Some(pieces) = extract_direct_selection(n, &st.selection) {
+            if let Some(pieces) = pieces {
                 for piece in pieces {
                     nodes.push(inherit_appearance(piece));
                     source_layers.push(source_layer.clone());
@@ -457,19 +694,29 @@ impl Clipboard {
                 source_layers.push(source_layer);
             }
         }
-        // Symbol instances are measured by their art.
-        let symbols = d.symbol_boxes();
-        let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
-        let board = bounds.and_then(|b| d.artboard_at(b.center()));
+        let artboard = |nodes: &[Node], art: &Document| {
+            let symbols = art.symbol_boxes();
+            let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+            bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
+        };
+        let (clip, source_artboard) = if d.unresolved_fonts.is_empty() {
+            let board = artboard(&nodes, d);
+            (Self::gather(d, nodes), board)
+        } else {
+            let clip = Self::gather(d, nodes);
+            let board = artboard(&clip.nodes, &clip.measuring_document());
+            (clip, board)
+        };
         Self {
-            source_artboard: board.and_then(|i| d.artboards.get(i)).map(|a| a.rect),
+            source_artboard,
             source_layers,
             source_doc: Some(st.uid),
+            copy_scope: CopyScope(Some(ScopeHandle::capture())),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
-            ..Self::gather(d, nodes)
+            ..clip
         }
     }
 
@@ -503,13 +750,83 @@ impl Clipboard {
         notes
     }
 
+    /// The art of `src` as it draws, with its resources: the contents of each top-level layer, or
+    /// the layer as a group when it is hidden, clips its art or has a look of its own
+    /// ([`layer_looks`]). Sublayers become groups. Template layers, empty layers and ruler guides
+    /// are left out. Also gives the top-level layer each object came from.
+    pub(crate) fn from_layers(src: &Document) -> (Self, Vec<NodeId>) {
+        let (mut nodes, mut from) = (vec![], vec![]);
+        for layer in &src.layers {
+            let Some(group) = layer_as_group(layer) else { continue };
+            if layer_looks(layer) {
+                nodes.push(group);
+            } else {
+                nodes.extend(group.children().into_iter().flatten().map(|c| (**c).clone()));
+            }
+            from.resize(nodes.len(), layer.id);
+        }
+        (Self::gather(src, nodes), from)
+    }
+
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
+        let clip = self.with_template_names();
+        visual_bounds_in(&clip.symbols_document(), &clip.nodes)
+    }
+
+    /// The bounds the objects have once pasted into `d`, before the paste moves them. `imported` is
+    /// what [`Self::import_into`] did to `d`: the copies take the resources of `d`, whose fonts,
+    /// symbols and graph designs can give them another size than they have on the clipboard. Type is
+    /// measured in the composite fonts lent to the thread. A frame whose thread is not copied whole
+    /// is measured as a story of its own, which its copy is. `shown` gives [`Self::shown_bounds`],
+    /// and [`Self::bounds`] when nothing shows.
+    pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
+        let threaded = self.text_threads.iter().flatten().copied().collect();
+        let mut nodes = self.nodes.clone();
+        for n in &mut nodes {
+            super::threads::start_unthreaded_stories(n, &threaded);
+            n.set_clipping_path(false);
+            imported.apply(n, d);
+        }
+        let settled = imported.settled(d, &mut nodes);
+        let inline = settled.inline_bounds();
+        for n in &mut nodes {
+            each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
+                let resolved = match inline.resolve(t) {
+                    Cow::Owned(resolved) => Some(resolved),
+                    Cow::Borrowed(_) => None,
+                };
+                if let Some(resolved) = resolved {
+                    *t = resolved;
+                }
+                if t.cached_bounds.is_none() {
+                    super::typecmd::refresh_bounds(t);
+                }
+            });
+        }
+        let art = if shown { shown_bounds_in(Document::clone(&settled), &nodes) } else { None };
+        art.or_else(|| visual_bounds_in(&settled, &nodes))
+    }
+
+    /// [`Self::bounds`] without the hidden objects, the template layers, the guides, the symbol
+    /// instances whose symbols draw nothing and the clip groups that show no art, those in groups and symbols too. An
+    /// instance whose overrides take a paint away is measured by its art without that paint. `None`
+    /// when nothing else is left.
+    pub(crate) fn shown_bounds(&self) -> Option<Rect> {
+        let clip = self.with_template_names();
+        shown_bounds_in(clip.symbols_document(), &clip.nodes)
+    }
+
+    /// A document that holds only the clipboard's symbols, with their Symbol Options, to measure
+    /// their instances with.
+    fn symbols_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.symbols = self.symbols.clone();
-        let symbols = d.symbol_boxes();
-        self.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
+        d
     }
 
     /// The swatch name conflicts pasting into `st` raises, as (pasted, document) swatches: none
@@ -521,8 +838,32 @@ impl Clipboard {
         self.conflicts(&st.doc, &self.used(&st.doc))
     }
 
+    /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
+    /// base symbol ([`name_template_sources`]), for a document without the variants' links.
+    pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
+        if self.symbol_variants.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let base = |name: &str| self.symbol_variants.get(name).map(|v| v.of.as_str());
+        let mut clip = self.clone();
+        clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| name_template_sources(n, &base));
+        clip.symbols
+            .iter_mut()
+            .map(|s| &mut s.art)
+            .chain(clip.patterns.iter_mut().flat_map(|p| &mut p.art))
+            .chain(clip.graph_designs.iter_mut().map(|g| &mut g.art))
+            .for_each(|art| name_template_sources_in(art, &base));
+        Cow::Owned(clip)
+    }
+
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
+        self.with_template_names().linked_document()
+    }
+
+    /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
+    /// Template Repeaters may need the links of [`Self::symbol_variants`].
+    fn linked_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.setup.dont_fill_open_paths = self.dont_fill_open_paths;
         d.images = self.images.clone();
@@ -579,10 +920,73 @@ impl Clipboard {
         d
     }
 
+    /// [`Self::to_document`] with the color and raster effects settings of the document the objects
+    /// came from, so a copy in another format draws them as that document's export does. The CMYK
+    /// images of a CMYK document don't show through the profiles they embed in it either.
+    pub(super) fn shown_document(&self) -> Document {
+        let mut d = self.to_document();
+        if self.source_color_mode == ColorMode::Cmyk {
+            d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
+        }
+        self.source_settings.give(&mut d);
+        d
+    }
+
+    /// The color spaces the objects' colors showed through when they were copied
+    /// ([`Self::source_profiles`]), whichever document is in front and whatever the working spaces are
+    /// now; without them, those of the profiles assigned to the document the objects came from. The
+    /// active ones when neither is known.
+    pub(super) fn color_spaces(&self) -> Arc<vectorcraft_color::cms::Cms> {
+        use vectorcraft_color::cms;
+        let assigned = &self.source_settings.color_profiles;
+        match (&self.source_profiles, assigned.rgb.as_deref(), assigned.cmyk.as_deref()) {
+            (Some([rgb, cmyk]), ..) => cms::for_document(Some(rgb), Some(cmyk)),
+            (None, None, None) => cms::active(),
+            (None, rgb, cmyk) => cms::for_document(rgb, cmyk),
+        }
+    }
+
+    /// A document to measure the type of the clipboard in, for [`Self::with_type_of`]: the objects as
+    /// the clipboard holds them, with the variants among its symbols linked. The base symbol of one,
+    /// when the clipboard leaves it out, is there without art, after the clipboard's symbols.
+    pub(crate) fn measuring_document(&self) -> Document {
+        let mut d = self.linked_document();
+        for (name, v) in &self.symbol_variants {
+            if !d.symbols.iter().any(|s| s.name == v.of) {
+                let art = Arc::new(Node::group(d.alloc_id(), vec![]));
+                d.symbols.push(Symbol { name: v.of.clone(), art, dynamic: true });
+            }
+            d.set_symbol_variant(name, Some(v));
+        }
+        d
+    }
+
+    /// [`Self::to_document`] in color `mode`, with the swatches and graphic styles a new document of
+    /// that mode starts with. The clipboard's own take the place of those with their name or, for a
+    /// style, its id, so a link in the art has one swatch or style to find.
+    pub(crate) fn document_in(&self, mode: ColorMode) -> Document {
+        let mut d = self.to_document();
+        let new = Document::new_with_mode(100.0, 100.0, mode);
+        let names: BTreeSet<&str> = self.swatches.iter().map(|x| x.name.as_str()).collect();
+        let mut swatches = new.swatches.to_vec();
+        swatches.retain(|x| !names.contains(x.name.as_str()));
+        swatches.extend(self.swatches.iter().cloned());
+        let mut groups = new.swatch_groups.to_vec();
+        groups.iter_mut().for_each(|g| g.swatches.retain(|x| !names.contains(x.name.as_str())));
+        let mut styles = new.graphic_styles.to_vec();
+        styles.retain(|x| !self.graphic_styles.iter().any(|own| own.id == x.id || own.name == x.name));
+        styles.extend(self.graphic_styles.iter().cloned());
+        d.color_mode = mode;
+        d.swatches = swatches.into();
+        d.swatch_groups = groups.into();
+        d.graphic_styles = styles.into();
+        d
+    }
+
     /// A standalone document holding the objects and only the resources the clipboard carries:
     /// not the swatches, graphic styles and brushes every new document starts with.
     fn own_document(&self) -> Document {
-        let mut d = self.to_document();
+        let mut d = self.linked_document();
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();
@@ -605,35 +1009,45 @@ impl Clipboard {
             graphic_styles: d.graphic_styles.to_vec(),
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
+            normal_type: self.normal_type.clone(),
             brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
+            rewrapped_designs: self.rewrapped_designs.clone(),
             composite_fonts: d.composite_fonts.to_vec(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
+            symbol_variants: self.symbol_variants.clone(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.clone(),
             source_doc: self.source_doc,
+            copy_scope: self.copy_scope.clone(),
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             unformatted: self.unformatted,
+            foreign: self.foreign,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
+            source_settings: self.source_settings.clone(),
             type_range: self.type_range.clone(),
             imported: self.imported.clone(),
+            read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            source_color_mode: self.source_color_mode,
             import: self.import,
         }
     }
 
     /// The clipboard with the art that can hold type (its objects, symbols, patterns and graph
-    /// designs) and the text threads taken from `d`, [`Self::to_document`] with that type measured
-    /// again, and the rest from `self`.
-    pub(crate) fn with_type_of(&self, d: Document) -> Self {
-        // `to_document` puts the objects in its one layer.
+    /// designs) and the text threads taken from `d`, [`Self::measuring_document`] with that type
+    /// measured again, and the rest from `self`.
+    pub(crate) fn with_type_of(&self, mut d: Document) -> Self {
+        // The base symbols that `measuring_document` added.
+        d.symbols.truncate(self.symbols.len());
+        // `measuring_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self { nodes, text_threads: d.text_threads, symbols: d.symbols, patterns: d.patterns, graph_designs: d.graph_designs, ..self.clone() }
     }
@@ -657,30 +1071,68 @@ impl Clipboard {
         }
         // Conversion is for a paste of the objects.
         clip.type_range = None;
+        clip.normal_type = NormalType::default();
         clip
     }
 
     /// The objects as standalone SVG (`None` when there are none).
     pub fn svg(&self) -> Option<String> {
-        if !self.has_art() {
-            return None;
+        self.copy_svg().map(|(svg, _)| svg)
+    }
+
+    /// The SVG Copy offers ([`Self::svg_with_warnings`]); `None` also when it can't be made.
+    pub fn copy_svg(&self) -> Option<flavours::Svg> {
+        self.svg_with_warnings().inspect_err(|e| log::warn!("clipboard SVG: {e}")).ok().flatten()
+    }
+
+    /// [`Self::copy_svg`] with the effects drawn as pixels at 72 ppi, for a Copy that has to make the
+    /// markup at once and has no other format to offer.
+    pub fn quick_svg(&self) -> Option<flavours::Svg> {
+        let made = self.svg_of(|d| d.raster_effects_ppi = 72.0);
+        made.inspect_err(|e| log::warn!("clipboard SVG: {e}")).ok().flatten()
+    }
+
+    /// Runs `f`, which makes a format of the clipboard, with the file access of both the Copy and the
+    /// calling thread: it reads no linked file that the script or automation that copied could not.
+    fn with_copy_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        match &self.copy_scope.0 {
+            Some(scope) => scope.clone().within_current().run(f),
+            None => f(),
         }
-        let mut d = self.to_document();
-        // Sized in the source document's units, so SVG readers that treat unitless lengths as
-        // CSS pixels (96 per inch) read a millimeter document's art at its size.
-        d.units = self.units;
-        // A Points document has no SVG unit of its own, so it would be written as bare numbers,
-        // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
-        // documents keep bare numbers: they are pixels to web consumers too.
-        d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
-        let d = &*d.without_template_sublayers();
-        let d = &*d.with_open_fills_hidden();
-        // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(d);
-        Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(d),
-            &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
-        ))
+    }
+
+    /// `make`, which makes a format of the clipboard, with colors converted through
+    /// [`Self::color_spaces`] and the file access of [`Self::with_copy_scope`].
+    fn as_copied<T>(&self, make: impl FnOnce() -> T) -> T {
+        self.with_copy_scope(|| vectorcraft_color::cms::with_active(self.color_spaces(), make))
+    }
+
+    /// The objects as standalone SVG, with the warnings an SVG export gives about art it leaves out
+    /// or changes; `None` when there are none. Linked files that the clipboard holds only as
+    /// previews are read again, as for the PDF and the PNG ([`Self::pdf`], [`Self::png`]).
+    pub fn svg_with_warnings(&self) -> Result<Option<flavours::Svg>> {
+        self.svg_of(|_| {})
+    }
+
+    /// [`Self::svg_with_warnings`] of the clipboard's document as `change` leaves it.
+    fn svg_of(&self, change: impl FnOnce(&mut Document)) -> Result<Option<flavours::Svg>> {
+        if !self.has_art() {
+            return Ok(None);
+        }
+        self.as_copied(|| {
+            let mut d = self.shown_document();
+            change(&mut d);
+            // Sized in the source document's units, so SVG readers that treat unitless lengths as
+            // CSS pixels (96 per inch) read a millimeter document's art at its size.
+            d.units = self.units;
+            // A Points document has no SVG unit of its own, so it would be written as bare numbers,
+            // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
+            // documents keep bare numbers: they are pixels to web consumers too.
+            d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
+            let (bytes, warnings) = super::fileio::encode_with_warnings(&d, "svg", &json!({ "useArtboards": false, "objectIds": "minimal" }))?;
+            let svg = String::from_utf8(bytes).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+            Ok(Some((svg, warnings)))
+        })
     }
 }
 
@@ -715,7 +1167,28 @@ impl Session {
 
 fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     s.check_clipboard_svg("clipboard.exportSvg")?;
-    Ok(json!({ "svg": s.clipboard.svg() }))
+    Ok(match s.clipboard.svg_with_warnings()? {
+        Some((svg, warnings)) => json!({ "svg": svg, "warnings": warnings }),
+        None => json!({ "svg": null }),
+    })
+}
+
+/// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted
+/// template sublayers or art that was nested or drawn too deep.
+fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
+    use vectorcraft_doc::depth::{merged_note, symbols_note};
+
+    use super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
+
+    let template_omitted = warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING);
+    let template_error = "nothing is left to paste without the template sublayers of layers with a look of their own";
+    let depth_notes: Vec<_> = [symbols_note(), merged_note()].into_iter().filter(|note| warnings.contains(note)).collect();
+    match (template_omitted, depth_notes.is_empty()) {
+        (true, false) => Some(bad(cmd, format!("{template_error}; {}", depth_notes.join("; ")))),
+        (true, true) => Some(bad(cmd, template_error)),
+        (false, false) => Some(bad(cmd, format!("nothing is left to paste: {}", depth_notes.join("; ")))),
+        (false, true) => None,
+    }
 }
 
 fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
@@ -729,13 +1202,42 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(C, "give svg, or dataBase64 of an SVG or SVGZ file")),
     };
     let fonts = super::fonts::generation();
-    let (mut src, _) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
-    Clipboard::measure_read(&mut src, fonts);
-    let clip = Clipboard::from_document(&src);
+    let (mut src, mut warnings) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
+    super::place::group_styled_layers(&mut src, false, &mut warnings);
+    for note in Clipboard::measure_read(&mut src, fonts) {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
+    let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
+        if let Some(error) = nothing_left(C, &warnings) {
+            return Err(error);
+        }
         return Err(bad(C, "the SVG has no drawable objects"));
     }
-    Ok(json!({ "count": s.load_clipboard(clip, p)? }))
+    clip.read_warnings.clone_from(&warnings);
+    let count = s.load_clipboard(clip, p)?;
+    Ok(json!({ "count": count, "warnings": warnings }))
+}
+
+/// Checks the answers in `p`, the params of paste command `cmd`: `swatchConflict` and `profileMismatch`.
+pub fn check_paste_answers(p: &Value, cmd: &str) -> Result<()> {
+    SwatchChoices::parse(cmd, p)?;
+    super::colormgmt::PasteProfile::param(p, cmd)?;
+    Ok(())
+}
+
+/// The characters copied last from type as `text.paste` pastes them into `into` (`{id, start, end,
+/// clear?}`) of `p`, the params of paste query `cmd`; `None` without it.
+fn typed_into(s: &Session, p: &Value, cmd: &str) -> Result<Option<Clipboard>> {
+    const KEYS: [&str; 4] = ["into.id", "into.start", "into.end", "into.clear"];
+    let Some(into) = super::given(p, "into") else { return Ok(None) };
+    let Some(given) = into.as_object() else { return Err(bad(cmd, "`into` must be {id, start, end, clear?}")) };
+    if let Some(key) = given.keys().map(|k| format!("into.{k}")).find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(super::params::unknown(cmd, &key, &KEYS));
+    }
+    Ok(Some(super::textedit::type_paste(s, into, cmd)?.clip))
 }
 
 fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
@@ -745,12 +1247,14 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     let profile = super::colormgmt::PasteProfile::param(p, CMD)?;
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
+    let typed = typed_into(s, p, CMD)?;
+    let clip = typed.as_ref().unwrap_or(&s.clipboard);
     let st = s.doc()?;
-    let same_doc = s.clipboard.source_doc == Some(st.uid);
-    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards, same_doc);
+    let same_doc = clip.source_doc == Some(st.uid);
+    let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
-        .unwrap_or(&s.clipboard)
+        .unwrap_or(clip)
         .swatch_conflicts(st)
         .into_iter()
         .map(|(c, t)| json!({"name": c.name, "document": hex(t), "clipboard": hex(c), "spot": c.spot}))
@@ -760,133 +1264,17 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "clipboard.profileMismatch";
-    // With `sourceDocument` and `ids`, the objects a drop brings, else the clipboard's.
-    let dropped = if p.get("sourceDocument").is_some() || p.get("ids").is_some() { Some(super::edit::drop_clip(s, p, CMD)?) } else { None };
+    // With `sourceDocument` and `ids`, the objects a drop brings, with `into` the copied characters,
+    // else the clipboard's objects.
+    let typed = typed_into(s, p, CMD)?;
+    let drops = p.get("sourceDocument").is_some() || p.get("ids").is_some();
+    if drops && typed.is_some() {
+        return Err(bad(CMD, "give `into`, or `sourceDocument` and `ids`, not both"));
+    }
+    let dropped = if drops { Some(super::edit::drop_clip(s, p, CMD)?) } else { typed };
     let clip = dropped.as_ref().unwrap_or(&s.clipboard);
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let list: Vec<Value> = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards).iter().map(|m| m.to_json()).collect();
     Ok(json!({ "mismatches": list }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn session() -> Session {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        s
-    }
-
-    /// The address a browser's Copy Image puts next to the picture (#597), and text that isn't one.
-    #[test]
-    fn an_address_alone_is_told_from_other_text() {
-        for a in [
-            "https://example.com/cat.png",
-            " http://x.org/a?b=1
-",
-            "HTTPS://EXAMPLE.COM",
-            "file:///C:/art/cat.png",
-            "data:image/png;base64,iVBOR",
-            "blob:https://x.org/1",
-        ] {
-            assert!(is_address(a), "{a}");
-        }
-        for t in ["Pasted words", "see https://example.com", "https://a.org https://b.org", "https://", "example.com/cat.png", ""] {
-            assert!(!is_address(t), "{t}");
-        }
-    }
-
-    /// The image markup some browsers put as text next to a copied picture names it too (#1089);
-    /// markup with words in it is text.
-    #[test]
-    fn markup_of_only_images_names_a_picture() {
-        for m in [
-            r#"<img src="https://static.example.com/eagle.png" jsaction="" class="sFlh5c" style="max-width: 351px" alt="">"#,
-            r#"<meta http-equiv="content-type" content="text/html; charset=utf-8"><img src="a.png">"#,
-            "<html><body><!--StartFragment--><IMG SRC=\"a.png\"/><!--EndFragment--></body></html>",
-            r#"<a href="https://x.org"><img src="a.png"></a>"#,
-            "https://example.com/cat.png",
-        ] {
-            assert!(names_a_picture(m), "{m}");
-        }
-        for t in ["<p>Hello</p>", r#"<img src="a.png"> and a caption"#, "<b>bold</b>", "<imgx>", "<img", "plain words", "<br>", ""] {
-            assert!(!names_a_picture(t), "{t}");
-        }
-    }
-
-    #[test]
-    fn copy_exports_svg_that_round_trips_through_paste() {
-        let mut s = session();
-        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        s.execute("paint.setFill", &json!({"color": "#12ab34"})).unwrap();
-        s.execute("select.set", &json!({"ids": [id]})).unwrap();
-        assert!(s.execute("clipboard.exportSvg", &json!({})).unwrap()["svg"].is_null() || !s.clipboard.is_empty());
-        s.execute("edit.copy", &json!({})).unwrap();
-        let svg = s.execute("clipboard.exportSvg", &json!({})).unwrap()["svg"].as_str().unwrap().to_string();
-        assert!(looks_like_svg(&svg) && svg.contains("#12ab34"), "{svg}");
-        // As if pasted into another VectorCraft window.
-        let mut t = session();
-        assert_eq!(t.execute("clipboard.importSvg", &json!({"svg": svg, "center": [200, 150]})).unwrap()["count"], 1);
-        t.execute("edit.pasteInPlace", &json!({})).unwrap();
-        let st = t.doc().unwrap();
-        let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
-        assert!((b.center().x - 200.0).abs() < 1e-6 && (b.center().y - 150.0).abs() < 1e-6, "{b:?}");
-        assert!((b.width() - 30.0).abs() < 1e-3 && (b.height() - 40.0).abs() < 1e-3, "{b:?}");
-    }
-
-    #[test]
-    fn pasted_type_gets_its_layout_bounds_cache() {
-        // Reported from Illustrator: pasted type kept no layout bounds, so its box (and alignment)
-        // fell back to the rough estimate until the file was saved and reopened.
-        let mut s = session();
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="120"><text x="0" y="80" font-family="Source Sans 3" font-size="40">WWWWWWWW</text></svg>"#;
-        s.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
-        s.execute("edit.paste", &json!({})).unwrap();
-        let mut checked = 0;
-        s.doc().unwrap().doc.walk(|n| {
-            let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { return };
-            let cached = t.cached_bounds.expect("pasted type computed its bounds");
-            let real = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
-            assert!((cached.width() - real.width()).abs() < 1e-6, "{cached:?} {real:?}");
-            assert!(cached.width() > t.estimate_bounds().width() + 1.0, "{cached:?} is just the estimate");
-            checked += 1;
-        });
-        assert_eq!(checked, 1, "one text object pasted");
-    }
-
-    #[test]
-    fn paste_never_lands_in_an_object_that_reused_an_undone_layers_id() {
-        // Found by the model-based test: undo restores the id counter, so a compound path made
-        // after undoing New Layer gets the dead layer's id, which was still the active layer.
-        let mut s = session();
-        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
-        s.execute("select.set", &json!({"ids": [r]})).unwrap();
-        s.execute("edit.copy", &json!({})).unwrap();
-        let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
-        s.execute("select.set", &json!({"ids": [r]})).unwrap();
-        let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
-        assert_eq!(c, layer, "the scenario needs the id to be reused");
-        s.execute("edit.paste", &json!({})).unwrap();
-        let st = s.doc().unwrap();
-        let d = &st.doc;
-        let compound = d.node(NodeId(c)).unwrap();
-        assert_eq!(compound.children().unwrap().len(), 1, "the compound path holds only the rectangle it was made from");
-        let pasted = st.selection.objects.clone();
-        assert_eq!(pasted.len(), 1);
-        assert!(d.parent_of(pasted[0]).is_some_and(|p| d.node(p).unwrap().is_layer()), "the copy lands on a layer");
-    }
-
-    #[test]
-    fn foreign_svg_and_non_svg_text() {
-        let mut s = session();
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="red"/><rect width="2" height="2"/></svg>"##;
-        assert!(looks_like_svg(svg) && looks_like_svg(&format!("<?xml version=\"1.0\"?>\n{svg}")));
-        assert!(!looks_like_svg("hello <svg> world") && !looks_like_svg("plain text"));
-        assert_eq!(s.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap()["count"], 2);
-        assert!(s.execute("clipboard.importSvg", &json!({"svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"})).is_err());
-        assert!(s.execute("clipboard.importSvg", &json!({"svg": "not svg"})).is_err());
-    }
 }

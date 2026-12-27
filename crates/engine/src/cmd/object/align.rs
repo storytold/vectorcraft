@@ -25,12 +25,22 @@ impl Session {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
     /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
-    /// moves is measured there. The box around the selection and its handles.
+    /// moves is measured there. The box around the selection and its handles, square to the page
+    /// with General › Keep Bounding Box Square to the Page on.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, self.prefs.bounding_box_stays_square)
+    }
+    /// [`Session::shown_box`] at the angle the objects keep, whatever that preference says: the box
+    /// that `basis: "box"` names.
+    pub fn kept_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, false)
+    }
+    /// The box of `ids` where the canvas shows them, with `square` square to the page.
+    fn drawn_box(&self, ids: &[NodeId], square: bool) -> Option<OrientedBox> {
         let doc = &self.doc().ok()?.doc;
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
-        effects::preview::oriented_bounds_with(&shown, &ids, self.bounds_measure())
+        effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
@@ -44,19 +54,11 @@ impl Session {
     pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
         let st = self.active()?;
         let measure = self.bounds_measure();
-        let readout = |ids| {
-            let ids = outermost(&st.doc, ids);
+        effects::preview::drawn_anchor_page_readout_with(&st.selection, &st.doc, measure).or_else(|| {
+            let ids = outermost(&st.doc, st.selection.objects.clone());
             let shown = drawn_document(&st.doc, ids.iter().copied());
             effects::preview::page_bounds_readout_with(&shown, &ids, measure)
-        };
-        if st.selection.anchors.is_empty() {
-            return readout(st.selection.objects.clone());
-        }
-        let objects = readout(st.selection.whole());
-        let anchors = st.selection.drawn_anchors_box(&st.doc);
-        craft_geom::union_opt(objects.map(|r| r.rect), anchors)
-            .map(|rect| effects::preview::PageBoundsReadout { rect, approximate: objects.is_some_and(|r| r.approximate) })
-            .or_else(|| readout(st.selection.objects.clone()))
+        })
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds

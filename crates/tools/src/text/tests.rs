@@ -31,11 +31,17 @@ fn idle_type_hover_guides_clear_when_leaving_canvas() {
     let mut tool = TypeTool::new("type");
     let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     tool.hover_ended(&context);
-    assert!(tool.snap.guides().is_empty());
+    assert_eq!(tool.overlays(&context), []);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
+}
+
+/// Whether the tool draws the Smart Guides' "anchor" label at the rectangle's corner (100, 100).
+fn says_anchor(tool: &TypeTool, context: &ToolContext) -> bool {
+    let corner = |o: &Overlay| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && *p == Point::new(100.0, 100.0));
+    tool.overlays(context).iter().any(corner)
 }
 
 #[test]
@@ -51,12 +57,118 @@ fn type_hover_exit_preserves_the_caret_edit() {
     tool.start_editing(text_id, 1);
     let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     tool.hover_ended(&context);
+    assert!(!says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     assert!(tool.snap.guides().is_empty());
     assert_eq!(tool.editing, Some(text_id));
     assert_eq!(tool.caret, 1);
     assert!(tool.wants_text());
+}
+
+/// Point type "Hello" with its baseline starting at `at`, added on top of `d`'s first layer.
+fn add_hello(d: &mut Document, at: Point) -> NodeId {
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let t = TextObject::point(at, "Hello", CharStyle { size: 20.0, ..Default::default() });
+    d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    id
+}
+
+/// The hover names the type that a click at the same point starts to edit, and none where the click
+/// makes new type: beside the type and over locked or hidden type.
+#[test]
+fn the_hover_names_the_type_a_click_edits() {
+    let (mut d, id) = doc_with_text("Hello");
+    let (sel, p) = (Selection::default(), paint());
+    let over = Point::new(110.0, 95.0);
+    let agree = |d: &Document, at: Point, tool: &str| {
+        let c = cx(d, &sel, &p);
+        let hovered = TypeTool::new(tool).hover_object(&c, at, Mods::default());
+        assert!(hovered.as_ref().is_none_or(|h| h.arrow.is_none()), "{tool}: no side of a path");
+        let mut clicked = TypeTool::new(tool);
+        let acts = click(&mut clicked, &c, at.x, at.y);
+        assert_eq!(hovered.as_ref().map(|h| h.id), clicked.editing, "{tool} at {at:?}");
+        assert_eq!(hovered.is_none(), made(&acts).is_some(), "{tool} at {at:?}: new type where no type is named");
+        hovered.map(|h| h.id)
+    };
+    for tool in ["type", "verticalAreaType"] {
+        assert_eq!(agree(&d, over, tool), Some(id));
+        assert_eq!(agree(&d, Point::new(400.0, 400.0), tool), None);
+    }
+    d.node_mut(id).unwrap().locked = true;
+    assert_eq!(agree(&d, over, "type"), None, "locked");
+    let n = d.node_mut(id).unwrap();
+    (n.locked, n.visible) = (false, false);
+    assert_eq!(agree(&d, over, "type"), None, "hidden");
+}
+
+/// While type is edited, the hover names other type, which a click would edit next, and not the
+/// type being edited, where a click moves the caret.
+#[test]
+fn the_hover_leaves_out_the_type_being_edited() {
+    let (mut d, _, tool) = editing("Hello");
+    let other = add_hello(&mut d, Point::new(300.0, 300.0));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    assert_eq!(tool.hover_object(&c, Point::new(110.0, 95.0), Mods::default()), None);
+    assert_eq!(tool.hover_object(&c, Point::new(310.0, 295.0), Mods::default()).map(|h| h.id), Some(other));
+}
+
+/// Over the type being edited, other type in front of it changes nothing: the hover names none, and
+/// a click moves the caret. With no edit, the hover and the click take the type in front.
+#[test]
+fn the_type_being_edited_comes_before_type_in_front_of_it() {
+    let (mut d, id, mut tool) = editing("Hello");
+    let front = add_hello(&mut d, Point::new(100.0, 100.0));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let at = Point::new(120.0, 95.0);
+    assert_eq!(TypeTool::new("type").hover_object(&c, at, Mods::default()).map(|h| h.id), Some(front));
+    assert_eq!(tool.hover_object(&c, at, Mods::default()), None);
+    click(&mut tool, &c, at.x, at.y);
+    assert_eq!(tool.editing, Some(id));
+    assert!(tool.caret > 0, "the caret moved from the start");
+}
+
+/// Smart Guides go over the type being edited also where a shape is in front of it.
+#[test]
+fn no_smart_guides_show_over_edited_type_behind_a_shape() {
+    let (mut d, _) = crate::testutil::doc_with_rect();
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let t = TextObject::point(Point::new(140.0, 155.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    // Beside the center of the rectangle, which a new object snaps to.
+    let over = PointerEvent::new(PointerKind::Move, 151.0, 150.0);
+    let mut tool = TypeTool::new("type");
+    tool.pointer(&c, &over);
+    assert_ne!(tool.overlays(&c), [], "a click there makes new type");
+    tool.start_editing(id, 0);
+    tool.pointer(&c, &over);
+    // Only what editing draws without the pointer, such as the caret.
+    let mut away = TypeTool::new("type");
+    away.start_editing(id, 0);
+    assert_eq!(tool.overlays(&c), away.overlays(&c));
+}
+
+/// Smart Guides show where a click would put new type. They go when the pointer comes over type
+/// that the click would edit instead, also the type being edited.
+#[test]
+fn no_smart_guides_show_over_type_a_click_edits() {
+    let (mut d, _) = crate::testutil::doc_with_rect();
+    let id = add_hello(&mut d, Point::new(145.0, 335.0));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut edits = TypeTool::new("type");
+    edits.start_editing(id, 0);
+    for mut tool in [TypeTool::new("type"), edits] {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 98.0, 102.0));
+        assert!(says_anchor(&tool, &c), "{:?}", tool.overlays(&c));
+        // In line with the middle of the rectangle, over the type.
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 151.0, 330.0));
+        assert!(tool.snap.guides().is_empty(), "{:?}", tool.snap.guides());
+    }
 }
 
 fn key(tool: &mut TypeTool, d: &Document, k: ToolKey, mods: Mods) -> Vec<Action> {
@@ -875,6 +987,93 @@ fn a_styled_paste_over_the_same_text_takes_its_formatting() {
     assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
 }
 
+/// Copied type marked as the clipboard's is pasted with `text.paste`. The caret moves once the
+/// command has run, and stays where it was when the command failed.
+#[test]
+fn a_paste_that_brings_resources_moves_the_caret_once_it_has_run() {
+    let (mut d, id, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let before = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let copy = json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": true});
+    assert_eq!(tool.check_option("copy", &copy), Ok(()));
+    assert!(tool.check_option("copy", &json!({"runs": [], "clipboard": 1})).is_err());
+    tool.set_option("copy", &copy);
+    let acts = tool.text_input(&cx(&before, &sel, &p), "xyz");
+    let [Action::Exec(cmd, params), Action::Notify(what)] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!((cmd.as_str(), params), ("text.paste", &json!({"id": id.0, "start": 1, "end": 2, "clear": []})));
+    assert_eq!(what, "text.paste");
+    // The typing the tool commits first draws the type too, and moves nothing.
+    tool.drew(&cx(&before, &sel, &p), id);
+    assert_eq!((tool.anchor, tool.caret), (1, 2));
+
+    // The paste failed and the option is set again: nothing is on its way any more.
+    tool.set_option("copy", &json!([]));
+    tool.notify(&cx(&before, &sel, &p), "text.paste");
+    assert_eq!((tool.anchor, tool.caret), (1, 2));
+
+    tool.set_option("copy", &copy);
+    tool.text_input(&cx(&before, &sel, &p), "xyz");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+    edit::replace_text(t, 1, 2, "xyz", None);
+    tool.notify(&cx(&d, &sel, &p), "text.paste");
+    assert_eq!((tool.anchor, tool.caret), (4, 4));
+}
+
+/// The tool tells what it would insert only while it edits type: with none edited it inserts nothing.
+#[test]
+fn text_is_inserted_only_in_edited_type() {
+    let (d, _, mut tool) = editing("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let cx = cx(&d, &sel, &p);
+    assert_eq!(tool.text_as_inserted(&cx, "x").as_deref(), Some("x"));
+    tool.edit_none();
+    assert_eq!(tool.text_as_inserted(&cx, "x"), None);
+    assert!(tool.text_input(&cx, "x").is_empty());
+}
+
+/// The answers beside the copied type go to `text.paste` with the characters, and keys that answer nothing are refused.
+#[test]
+fn a_paste_that_brings_resources_passes_the_answers_on() {
+    let (d, id, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let copy = |clipboard: Value| json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": clipboard});
+    let answers = json!({"swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
+    assert_eq!(tool.check_option("copy", &copy(answers.clone())), Ok(()));
+    for taken in [
+        json!({"swatchConflict": "merge", "profileMismatch": "preserveNumbers"}),
+        json!({"swatchConflict": null, "profileMismatch": {"rgb": "convert", "cmyk": "preserveNumbers"}}),
+        json!({}),
+        json!(true),
+        json!(false),
+    ] {
+        assert_eq!(tool.check_option("copy", &copy(taken.clone())), Ok(()), "{taken}");
+    }
+    for refused in [
+        json!({"end": 0}),
+        json!({"end": null}),
+        json!({"swatchConflict": true}),
+        json!({"swatchConflict": "convert"}),
+        json!({"swatchConflict": {"Brand": 1}}),
+        json!({"profileMismatch": 42}),
+        json!({"profileMismatch": "merge"}),
+        json!({"profileMismatch": {"rgb": null}}),
+        json!({"profileMismatch": {"lab": "convert"}}),
+    ] {
+        let error = tool.check_option("copy", &copy(refused.clone())).unwrap_err();
+        assert!(error.contains("swatchConflict?, profileMismatch?"), "{refused}: {error}");
+    }
+    tool.set_option("copy", &copy(answers));
+    let acts = tool.text_input(&cx(&d, &sel, &p), "xyz");
+    let [Action::Exec(cmd, params), Action::Notify(_)] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!(cmd, "text.paste");
+    let expected = json!({"id": id.0, "start": 1, "end": 2, "clear": [], "swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
+    assert_eq!(params, &expected);
+}
+
 #[test]
 fn insert_font_applies_only_to_the_next_text_input() {
     let (mut d, id, mut tool) = editing("abc");
@@ -1194,8 +1393,8 @@ fn hover(tool: &TypeTool, c: &ToolContext, at: (f64, f64), mods: Mods) -> Option
 
 /// While the pointer hovers where a click sets type in or along a path, the tool names that path,
 /// selected or not, with an arrow to the pointer's side when the type goes along it. The path is the
-/// one the click then uses and the arrow's side the one it takes. Over empty canvas, inside a shape,
-/// over type and while type is being edited there is none.
+/// one the click then uses and the arrow's side the one it takes. Over empty canvas, inside a shape
+/// and while type is being edited there is none, and over type there is the type.
 #[test]
 fn hovering_names_the_path_the_click_uses_and_the_side_the_type_takes() {
     let (mut d, rect, line) = doc_with_rect_and_line();
@@ -1230,7 +1429,7 @@ fn hovering_names_the_path_the_click_uses_and_the_side_the_type_takes() {
     let mut c = cx(&d, &sel, &p);
     c.type_path_only = true;
     let mut tool = TypeTool::new("type");
-    assert_eq!(hover(&tool, &c, (100.0, 150.0), Mods::default()), None, "the click edits the type over the outline");
+    assert_eq!(hover(&tool, &c, (100.0, 150.0), Mods::default()), Some((tid, None)), "the click edits the type over the outline");
     assert_eq!(tool.cursor(&c, Point::new(100.0, 150.0), Mods::default()), Cursor::Text);
     assert!(made(&gesture(&mut TypeTool::new("type"), &c, (100.0, 150.0), None, Mods::default(), Mods::default())).is_none());
     assert!(hover(&tool, &c, (250.0, 400.0), Mods::default()).is_some());
@@ -1743,6 +1942,24 @@ fn a_click_away_from_empty_new_type_discards_it_and_makes_none() {
     let (sel, p) = (Selection::default(), paint());
     let acts = click(&mut tool, &cx(&d, &sel, &p), 400.0, 400.0);
     assert_eq!(acts, vec![Action::Exec("text.discardEmpty".into(), json!({"id": id.0}))]);
+}
+
+/// Selecting other characters of new type with the `textSelection` option goes on with its edit; selecting
+/// characters of another type object ends it.
+#[test]
+fn a_text_selection_in_the_same_new_type_leaves_it_new() {
+    let (mut d, id, mut tool) = editing("Hi");
+    let other = d.alloc_id();
+    let select = |tool: &mut TypeTool, id: NodeId| tool.set_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 2}));
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type(), "type that was there before the edit");
+    tool.set_new_type(true);
+    select(&mut tool, id);
+    assert!(tool.edits_new_type());
+    select(&mut tool, other);
+    assert!(!tool.edits_new_type());
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type());
 }
 
 /// Area Type and Type on a Path: a click on a path while other type is being edited ends the
@@ -2996,6 +3213,30 @@ fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
     }
 }
 
+/// Text dropped on type that is a blend key, drawn a quarter turn from where it is stored, goes in at the character
+/// drawn under the pointer, and its caret lies across the turned line, through the pointer.
+#[test]
+fn text_dropped_on_turned_blend_key_type_goes_in_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut places = TypePlaces::default();
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let place = places.at(&c, at).expect("type under the pointer");
+        assert_eq!((place.id, place.byte), (id, byte));
+        let (top, bottom) = place.caret.expect("the caret is drawn");
+        assert!((top.y - bottom.y).abs() < 1e-3 && (top.x - bottom.x).abs() > 1.0, "a level caret: {top:?} {bottom:?}");
+        assert!(top.midpoint(bottom).distance(at) < 0.2, "the caret of byte {byte} is at the pointer");
+    }
+    assert_eq!(places.at(&c, Point::new(400.0, 400.0)), None, "no type under the pointer");
+}
+
 /// The question a click asked → its token and fields.
 fn asked(acts: &[Action]) -> (u64, Value) {
     match acts {
@@ -3422,6 +3663,137 @@ fn canceling_composition_keeps_story_deletions() {
     assert!(!actions.contains(&Action::Cancel));
     let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
     assert_eq!(params["clear"], json!([other.0]));
+}
+
+/// Backspace at a paragraph's start joins it to the one above, whose paragraph style its characters
+/// take, in the session's text as in the document's, and typing goes on in that style.
+#[test]
+fn a_paragraph_joined_while_typing_takes_the_style_above() {
+    let (mut d, id, mut tool) = editing("One\nTwo");
+    let chars = json!({"size": 36.0}).as_object().cloned().unwrap();
+    d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let (normal, body) = (styles.base(None), styles.base(Some("Body")));
+    assert_eq!((normal.size, body.size), (12.0, 36.0));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs = vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two", body)];
+    t.set_paragraph_styles(vec![Default::default(), vectorcraft_doc::ParaStyle { style_name: Some("Body".into()), ..Default::default() }]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    (tool.caret, tool.anchor) = (4, 4);
+    let joined = tool.key(&c, ToolKey::Backspace, Mods::default());
+    assert_eq!(joined.first(), Some(&Action::Begin("Typing".into())));
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OneTwo", normal.clone())]);
+    let typed = tool.text_input(&c, "x");
+    assert!(!typed.contains(&Action::Begin("Typing".into())), "one typing session");
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OnexTwo", normal)]);
+}
+
+/// Two breaks an input method deletes at once join their paragraphs straight to the first: "Six" keeps
+/// the size set on it, though the style of the paragraph between has the same. Deleted from the last
+/// break back, it would end in the size of "One".
+#[test]
+fn deleting_two_breaks_keeps_an_override_of_the_last_paragraph() {
+    let (mut d, id, mut tool) = editing("One\nTwo\nSix");
+    for (name, size) in [("Body", 24.0), ("Big", 36.0)] {
+        let chars = json!({"size": size}).as_object().cloned().unwrap();
+        d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    let (normal, body) = (styles.base(None), styles.base(Some("Body")));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs = vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two\nSix", body.clone())];
+    let para = |name: &str| vectorcraft_doc::ParaStyle { style_name: Some(name.into()), ..Default::default() };
+    t.set_paragraph_styles(vec![Default::default(), para("Body"), para("Big")]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    (tool.caret, tool.anchor) = (4, 4);
+    tool.delete_ranges(&c, &[(3, 4), (7, 8)]);
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OneTwo", normal), TextRun::new("Six", body)]);
+    assert_eq!((tool.caret, tool.anchor), (3, 3));
+}
+
+/// Joining two paragraphs in one typing session keeps a size set on characters of the last one that
+/// is also the size of the paragraph style between them, whichever way the breaks go, and the
+/// session's text is what its preview gives the document. Without the replay in [`Typing::preview`]
+/// the second join takes "Th" to 12 points, while the document keeps it at 24.
+#[test]
+fn paragraphs_joined_in_one_session_keep_an_override() {
+    let (mut d, id, _) = editing("One\nTwo\nThree");
+    for (name, size) in [("Mid", 24.0), ("Body", 36.0)] {
+        let chars = json!({"size": size}).as_object().cloned().unwrap();
+        d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    let (normal, mid, body) = (styles.base(None), styles.base(Some("Mid")), styles.base(Some("Body")));
+    assert_eq!((normal.size, mid.size, body.size), (12.0, 24.0, 36.0));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs =
+        vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two\n", mid.clone()), TextRun::new("Th", mid.clone()), TextRun::new("ree", body)];
+    let para = |name: Option<&str>| vectorcraft_doc::ParaStyle { style_name: name.map(str::to_string), ..Default::default() };
+    t.set_paragraph_styles(vec![para(None), para(Some("Mid")), para(Some("Body"))]);
+    let base = t.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    let previewed = |actions: &[Action]| {
+        let Some(Action::Preview(_, params)) = actions.last() else { panic!("preview") };
+        let byte = |key: &str| usize::try_from(params[key].as_u64().unwrap()).unwrap();
+        let runs: Vec<TextRun> = serde_json::from_value(params["runs"].clone()).unwrap();
+        let paras = serde_json::from_value(params["paras"].clone()).unwrap();
+        let mut t = base.clone();
+        let new = edit::Replacement { runs: Some(&runs), paras: Some(paras), ..Default::default() };
+        edit::replace_styled(&mut t, byte("start"), byte("end"), new, &styles);
+        t.runs
+    };
+    let joined = [TextRun::new("OneTwo", normal.clone()), TextRun::new("Th", mid), TextRun::new("ree", normal)];
+    for keys in [true, false] {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        let actions = if keys {
+            (tool.caret, tool.anchor) = (8, 8);
+            let first = tool.key(&c, ToolKey::Backspace, Mods::default());
+            assert_eq!(tool.current(&c).unwrap().runs, previewed(&first), "after the first join");
+            (tool.caret, tool.anchor) = (4, 4);
+            tool.key(&c, ToolKey::Backspace, Mods::default())
+        } else {
+            tool.delete_ranges(&c, &[(3, 4), (7, 8)])
+        };
+        assert_eq!(tool.current(&c).unwrap().runs, joined, "keys: {keys}");
+        assert_eq!(previewed(&actions), joined, "keys: {keys}");
+    }
+}
+
+/// A character inserted in a font of its own at the start of a paragraph takes the rest of its look
+/// from that paragraph's style, as a typed one does, not from the paragraph above. Copied type
+/// pasted there keeps its look.
+#[test]
+fn an_inserted_font_goes_with_the_paragraph_style_at_the_caret() {
+    let (mut d, id, mut tool) = editing("One\nTwo");
+    let chars = json!({"size": 36.0}).as_object().cloned().unwrap();
+    d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let (normal, body) = (styles.base(None), styles.base(Some("Body")));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs = vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two", body.clone())];
+    t.set_paragraph_styles(vec![Default::default(), vectorcraft_doc::ParaStyle { style_name: Some("Body".into()), ..Default::default() }]);
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+
+    tool.set_option("select", &json!({"start": 4, "end": 4}));
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "x");
+    apply(&mut d, &snapshot, &actions);
+    let inserted = CharStyle { font_family: "Insertion Font".into(), font_style: "Bold".into(), ..body.clone() };
+    let expected = [TextRun::new("One\n", normal.clone()), TextRun::new("x", inserted), TextRun::new("Two", body.clone())];
+    assert_eq!(TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs, expected);
+
+    let (_, _, mut tool) = editing("One\nTwo");
+    let copied = TextRun::new("y", normal.clone());
+    tool.set_option("select", &json!({"start": 4, "end": 4}));
+    tool.set_option("copy", &json!([copied]));
+    tool.text_input(&cx(&snapshot, &sel, &p), "y");
+    let c = ToolContext { deferred_text_preview: true, ..cx(&snapshot, &sel, &p) };
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("One\ny", normal), TextRun::new("Two", body)]);
 }
 
 #[test]

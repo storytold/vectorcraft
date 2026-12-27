@@ -214,15 +214,27 @@ fn art_dragged_to_an_os_window_with_a_view_of_its_document_moves_and_alt_copies(
     }
 }
 
-/// The desktop pixel at the main window's tab of the first document.
+/// The desktop pixel at the main window's tab of the first document, which the "Documents" tab strip draws below the
+/// title bar and the Control bar.
 fn first_tab(h: &mut Harness) -> Pos2 {
     let title = h.app.session.documents()[0].title();
+    h.ctx().enable_accesskit();
     let out = h.events_in(ViewportId::ROOT, vec![]);
-    let tab = crate::tests_labels::text_shapes(&out)
+    let nodes = out.platform_output.accesskit_update.as_ref().map_or(&[][..], |update| &update.nodes[..]);
+    let strip = nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::TabList && node.label() == Some("Documents"))
+        .and_then(|(_, node)| node.bounds())
+        .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .expect("the main window has the tab strip");
+    let texts: Vec<(String, Pos2)> = crate::tests_labels::text_shapes(&out)
         .into_iter()
-        .find_map(|(t, _)| (t.pos.y < 35.0 && t.galley.text().contains(&title)).then_some(t.pos + vec2(4.0, 4.0)))
-        .expect("the first document's tab is drawn");
-    h.pixel_at(ViewportId::ROOT, tab)
+        .map(|(text, transform)| (text.galley.text().to_owned(), transform * text.pos))
+        .filter(|(text, at)| strip.contains(*at) || text.contains(&title))
+        .collect();
+    let tab = texts.iter().find(|(text, at)| strip.contains(*at) && text.contains(&title)).map(|(_, at)| *at + vec2(4.0, 4.0));
+    assert!(tab.is_some(), "the strip at {strip:?} draws the tab of {title:?}: {texts:?}");
+    h.pixel_at(ViewportId::ROOT, tab.unwrap())
 }
 
 /// Art held over a document's OS window that lies over the main window's tabs shows no document of a tab behind it, and

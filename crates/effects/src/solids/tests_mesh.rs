@@ -51,7 +51,7 @@ fn the_meshes_of_one_object_share_one_triangle_budget() {
     assert!(keep_mesh(&mut out, &mut total, meshes[1].clone(), first).is_err());
     assert_eq!(out.len(), 1);
     // Building past the budget stops with an error instead of holding every mesh.
-    let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(&n).unwrap().0, FillRule::NonZero, solid_paints(&n))];
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = 0;
     assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_ok());
@@ -65,12 +65,31 @@ fn the_solids_after_a_mesh_past_the_budget_are_not_built() {
     let mut n = square_node(1, 100.0);
     n.appearance.effects.push(fx(EXTRUDE, json!({})));
     let first = three_d_meshes(&n).unwrap()[0].mesh.triangles.len();
-    let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(&n).unwrap().0, FillRule::NonZero, solid_paints(&n))];
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = MAX_MESH_TRIANGLES - first + 1;
     SOLIDS_BUILT.with(|b| b.set(0));
     assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
     assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
+}
+
+/// A canceled export builds no more solids; drawing does not look at the cancel.
+#[test]
+fn a_canceled_export_builds_no_more_solids() {
+    let mut n = square_node(1, 100.0);
+    n.appearance.effects.push(fx(EXTRUDE, json!({})));
+    let shapes = [Profile::new(profile(&n).unwrap().0, FillRule::NonZero, solid_paints(&n))];
+    let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    cancel::scope(&token, None, || {
+        SOLIDS_BUILT.with(|b| b.set(0));
+        assert_eq!(three_d_meshes_of_in(None, [&n]).unwrap_err(), "cancelled");
+        assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 0, "not one solid of a new object");
+        assert_eq!(meshes_for(None, effect, &shapes, &mut 0, MAX_MESH_TRIANGLES, false).unwrap_err(), "cancelled");
+        assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
+        assert_eq!(meshes_for(None, effect, &shapes, &mut 0, MAX_MESH_TRIANGLES, true).unwrap().len(), 2);
+    });
 }
 
 #[test]
@@ -236,10 +255,15 @@ fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
         let b = paint.art_bounds().unwrap();
         assert!(b.x0 > 99.99 && b.y0 > 99.99 && b.x1 < 200.01 && b.y1 < 200.01, "{id}: {b:?}");
         assert_eq!(meshes(id, pattern.clone(), Paint::None)[0].paint.as_ref().map(|p| &p.paint), Some(&pattern), "{id}");
-        // A solid color and a gradient along the outline keep the one color.
-        for one in [Paint::solid(RED), gradient(GradientKind::Contour)] {
-            assert!(meshes(id, one, Paint::None)[0].paint.is_none(), "{id}");
-        }
+        // A solid color keeps the one color.
+        assert!(meshes(id, Paint::solid(RED), Paint::None)[0].paint.is_none(), "{id}");
+        // A contour gradient follows the outline of the square, which fits no box.
+        let contour = gradient(GradientKind::Contour);
+        let made = meshes(id, contour.clone(), Paint::None);
+        let paint = made[0].paint.as_ref().unwrap_or_else(|| panic!("{id}: no paint for a contour gradient"));
+        let art = paint.traced.as_ref().unwrap_or_else(|| panic!("{id}: no outline"));
+        assert_eq!((art.path_data(), art.appearance.items.len()), (square_node(1, 100.0).path_data(), 1), "{id}");
+        assert_eq!((art.appearance.items[0].paint(), paint.fit, made[0].averaged), (&contour, None, false), "{id}");
     }
     // A stroke's gradient is placed on the bounds its outline is drawn in.
     let made = meshes(EXTRUDE, Paint::None, gradient(GradientKind::Linear));
@@ -321,10 +345,7 @@ fn star_node(id: u64, x: f64) -> Node {
 
 /// The shapes `meshes_for` builds from: one node's, or each of several.
 fn shapes_of(nodes: &[&Node]) -> Vec<Profile> {
-    nodes
-        .iter()
-        .map(|n| Profile { path: profile(n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(n), opacity: 1.0, scopes: vec![] })
-        .collect()
+    nodes.iter().map(|n| Profile::new(profile(n).unwrap().0, FillRule::NonZero, solid_paints(n))).collect()
 }
 
 /// Building each Extrude & Bevel and Inflate solid once exports the same meshes, to the bit, as

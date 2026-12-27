@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::freeform::Freeform;
 use crate::{Color, ContourGradient};
 
+mod image;
+pub use image::{image_area, shown_area};
+mod midpoints;
+pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod spot;
 pub use spot::SpotMix;
 mod spread;
@@ -296,8 +300,8 @@ fn lenient_repeats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Err
 /// How far (display RGB, 0..1) the straight line between a Perceptual gradient's neighbouring
 /// expanded stops may stray from the perceptual mix: under half a colour level.
 const PERCEPTUAL_TOLERANCE: f32 = 0.4 / 255.0;
-/// How far (0..1) rounding an expanded stop's offset may change its mix position before
-/// [`curve_stops`] places it by the rounded offset.
+/// How far (0..1) rounding an expanded stop's offset may change its mix, on the curve of the
+/// midpoint, before [`curve_stops`] places it by the rounded offset.
 const ROUNDED_MIX: f32 = 1e-4;
 /// Most times each half of a Perceptual gradient's segment (either side of its midpoint) is
 /// halved to keep within [`PERCEPTUAL_TOLERANCE`].
@@ -309,7 +313,9 @@ const TINT_STEPS: u32 = 16;
 /// [`Gradient::ink_tints`] to tell its tints apart by lightness.
 const MIN_INK_LIGHTNESS_SPAN: f64 = 1.0 / 255.0;
 /// Most stops on a gradient's curve that [`Gradient::ink_tints`] finds tints for.
-const MAX_INK_TINTS: usize = 4096;
+pub const MAX_INK_TINTS: usize = 4096;
+/// Most stops on the curve of a gradient that is written as an image in its inks ([`InkRamp`]).
+pub const MAX_INK_IMAGE_STOPS: usize = 65_536;
 /// How many even steps [`Gradient::ink_mixes`] checks the lightness of two stops' display RGB mix
 /// at, to tell whether it moves steadily from one stop's lightness to the other's.
 const INK_MIX_STEPS: u32 = 64;
@@ -345,14 +351,16 @@ fn curve_mixes<const N: usize>(at: &impl Fn(f32) -> [f32; N], most: u32) -> Vec<
 }
 
 /// [`curve_mixes`] of a gradient mixed by `method` (Perceptual, or around the hue wheel) between
-/// stops `a` and `b`. A Perceptual mix is followed both as it shows and before conversion to the
-/// working RGB space, which the ink curves ([`Gradient::ink_tints`], [`Gradient::ink_mixes`]) take.
-fn perceptual_mixes(method: GradientMethod, a: &GradientStop, b: &GradientStop) -> Vec<f32> {
+/// stops `a` and `b`, with its midpoints on `curve`. A Perceptual mix is followed both as it shows
+/// and before conversion to the working RGB space, which the ink curves ([`Gradient::ink_tints`],
+/// [`Gradient::ink_mixes`]) take, and the mix itself is followed, which the opacity takes.
+fn perceptual_mixes(method: GradientMethod, curve: MidpointCurve, a: &GradientStop, b: &GradientStop) -> Vec<f32> {
     let converted = method == GradientMethod::Perceptual && !crate::cms::rgb_is_srgb();
-    let at = |v: f32| {
+    let at = |w: f32| {
+        let v = curve.shape(a, w);
         let shown = method.mix(&a.color, &b.color, v).to_rgb();
         let [r, g, bl] = if converted { perceptual_mix_display(&a.color, &b.color, v) } else { shown };
-        [shown[0], shown[1], shown[2], r, g, bl]
+        [shown[0], shown[1], shown[2], r, g, bl, v]
     };
     curve_mixes(&at, PERCEPTUAL_DEPTH)
 }
@@ -375,15 +383,16 @@ fn apart_from_ends(a: &GradientStop, b: &GradientStop, t: f32) -> bool {
 
 /// The stops at mix positions `mixes` (in order) between stops `a` and `b`: the offset, the mix
 /// position there and whether the stop stands for the midpoint (½). Between stops so close that
-/// rounding an offset changes its mix position by more than [`ROUNDED_MIX`], a position gives the
+/// rounding an offset changes the mix on `curve` by more than [`ROUNDED_MIX`], a position gives the
 /// offsets on either side of it, each with the mix position [`Gradient::sample`] has there, so
 /// straight lines between the stops follow the curve at every offset. The midpoint alone gives one
 /// stop when it is centered or `a` and `b` have the same color and opacity: the mix is one
 /// straight line then. No two stops share an offset or have one of `a`'s or `b`'s
-/// ([`apart_from_ends`]).
-fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32, f32, bool)> {
+/// ([`apart_from_ends`]). `mixes` are those of straight lines through the midpoint; the mix
+/// positions returned are `curve`'s there.
+fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>, curve: MidpointCurve) -> Vec<(f32, f32, bool)> {
     if a.offset >= b.offset {
-        return mixes.into_iter().map(|v| (curve_offset(a, b, v), v, v == 0.5)).collect();
+        return mixes.into_iter().map(|v| (curve_offset(a, b, v), curve.shape(a, v), v == 0.5)).collect();
     }
     let one = mixes.len() == 1 && (a.half_mix() == 0.5 || (a.color == b.color && a.opacity == b.opacity));
     let mut stops: Vec<(f32, f32, bool)> = Vec::with_capacity(mixes.len());
@@ -400,7 +409,8 @@ fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32,
     for v in mixes {
         let (t, mid) = (curve_offset(a, b, v), v == 0.5);
         let there = mix_position(a, b, t);
-        if (there - v).abs() <= ROUNDED_MIX {
+        // Beside a midpoint near a stop, a Smooth curve is many times as steep as the straight lines.
+        if (curve.shape(a, there) - curve.shape(a, v)).abs() <= ROUNDED_MIX {
             add(t, v, mid);
         } else if one {
             add(t, there, mid);
@@ -411,6 +421,9 @@ fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32,
             add(t.next_down(), mix_position(a, b, t.next_down()), false);
             add(t, there, mid);
         }
+    }
+    for s in &mut stops {
+        s.1 = curve.shape(a, s.1);
     }
     stops
 }
@@ -476,9 +489,10 @@ fn mix_position(a: &GradientStop, b: &GradientStop, t: f32) -> f32 {
     if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
 }
 
-/// The colour and opacity at `t` between stops `a` and `b` ([`mix_position`]), mixed by `mix`.
-fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
-    let v = mix_position(a, b, t);
+/// The colour and opacity at `t` between stops `a` and `b` ([`MidpointCurve::mix_at`]), mixed by
+/// `mix`.
+fn between(a: &GradientStop, b: &GradientStop, t: f32, curve: MidpointCurve, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
+    let v = curve.mix_at(a, b, t);
     (mix(&a.color, &b.color, v), a.opacity + (b.opacity - a.opacity) * v)
 }
 
@@ -498,8 +512,9 @@ impl StopReach {
         Self(reach.collect())
     }
 
-    /// What [`Gradient::sample_with`] gives at `t` for `stops`, the stops this was built from.
-    fn sample_with(&self, stops: &[GradientStop], t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
+    /// What [`Gradient::sample_with`] gives at `t` for `stops`, the stops this was built from,
+    /// with their midpoints on `curve`.
+    fn sample_with(&self, stops: &[GradientStop], t: f32, curve: MidpointCurve, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
         let Some(first) = stops.first() else { return (Color::BLACK, 1.0) };
         if t <= first.offset {
             return (first.color, first.opacity);
@@ -510,7 +525,7 @@ impl StopReach {
         }
         let k = self.0.partition_point(|r| *r < t);
         match (stops.get(k), stops.get(k + 1)) {
-            (Some(a), Some(b)) => between(a, b, t, mix),
+            (Some(a), Some(b)) => between(a, b, t, curve, mix),
             _ => last(),
         }
     }
@@ -543,6 +558,10 @@ pub struct Gradient {
     /// ignores it. Written only when it is not 1.
     #[serde(default = "one_repeat", skip_serializing_if = "is_one_repeat", deserialize_with = "lenient_repeats")]
     pub repeats: u32,
+    /// How the mix passes through midpoints off center (Straight unless set; written only when
+    /// not).
+    #[serde(default, skip_serializing_if = "MidpointCurve::is_straight")]
+    pub midpoints: MidpointCurve,
 }
 
 impl Default for Gradient {
@@ -555,7 +574,15 @@ impl Default for Gradient {
 impl Gradient {
     /// A gradient of `kind` through `stops`, with the default options.
     pub fn new(kind: GradientKind, stops: Vec<GradientStop>) -> Self {
-        Self { kind, stops, dither: false, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1 }
+        Self {
+            kind,
+            stops,
+            dither: false,
+            method: GradientMethod::Classic,
+            spread: GradientSpread::Pad,
+            repeats: 1,
+            midpoints: MidpointCurve::Straight,
+        }
     }
     /// [`Self::repeats`] kept within 1 to [`MAX_REPEATS`].
     pub fn repeat_count(&self) -> u32 {
@@ -613,8 +640,8 @@ impl Gradient {
     /// [`Self::sample`] for many points in no order (a gradient drawn pixel by pixel): the stops
     /// are prepared once, so each sample costs a binary search rather than a scan of the stops.
     pub fn sampler(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
-        let reach = StopReach::new(&self.stops);
-        move |t| reach.sample_with(&self.stops, t, &|a, b, v| self.method.mix(a, b, v))
+        let (reach, curve) = (StopReach::new(&self.stops), self.painted_midpoints());
+        move |t| reach.sample_with(&self.stops, t, curve, &|a, b, v| self.method.mix(a, b, v))
     }
     /// [`Self::sample`], a Classic gradient's neighbouring stop colours of one model mixed in it
     /// (CMYK stays CMYK; [`Color::lerp_keep_model`]) rather than in display RGB, a Perceptual
@@ -627,10 +654,10 @@ impl Gradient {
     }
     /// [`Self::sample_keep_model`] for many points in no order, as [`Self::sampler`] prepares the
     /// stops once.
-    fn sampler_keep_model(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
-        let reach = StopReach::new(&self.stops);
+    pub fn sampler_keep_model(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
+        let (reach, curve) = (StopReach::new(&self.stops), self.painted_midpoints());
         move |t| {
-            reach.sample_with(&self.stops, t, &|a, b, v| match self.method {
+            reach.sample_with(&self.stops, t, curve, &|a, b, v| match self.method {
                 GradientMethod::Classic => a.lerp_keep_model(b, v),
                 m => m.mix(a, b, v),
             })
@@ -649,7 +676,7 @@ impl Gradient {
         for w in stops.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             if t <= b.offset {
-                return between(a, b, t, &mix);
+                return between(a, b, t, self.painted_midpoints(), &mix);
             }
         }
         match stops.last() {
@@ -703,12 +730,12 @@ impl Gradient {
     /// [`Self::sample_with`] at each of `ts`, which must not decrease. Each search starts where
     /// the one before it stopped, so the work is the samples plus the stops, not their product.
     pub fn sample_increasing_with(&self, ts: impl IntoIterator<Item = f32>, mix: impl Fn(&Color, &Color, f32) -> Color) -> Vec<(Color, f32)> {
-        let stops = &self.stops;
+        let (stops, curve) = (&self.stops, self.painted_midpoints());
         // The shared cursor assumes ordered stops; others (a file's, unsorted) look each sample up
         // in a [`StopReach`], so they cost a binary search each rather than a scan of the stops.
         if stops.windows(2).any(|w| w[1].offset < w[0].offset) {
             let reach = StopReach::new(stops);
-            return ts.into_iter().map(|t| reach.sample_with(stops, t, &mix)).collect();
+            return ts.into_iter().map(|t| reach.sample_with(stops, t, curve, &mix)).collect();
         }
         let mut j = 0;
         ts.into_iter()
@@ -723,36 +750,70 @@ impl Gradient {
                     j += 1;
                 }
                 match (stops.get(j), stops.get(j + 1)) {
-                    (Some(a), Some(b)) => between(a, b, t, &mix),
+                    (Some(a), Some(b)) => between(a, b, t, curve, &mix),
                     _ => stops.last().map_or((Color::BLACK, 1.0), |l| (l.color, l.opacity)),
                 }
             })
             .collect()
     }
     /// Stops expanded so that midpoints are represented as explicit stops (for renderers without
-    /// midpoints), and a Perceptual gradient's segments as stops on its curve (for renderers that
-    /// mix linearly; within [`PERCEPTUAL_TOLERANCE`] of it). A stop between two stops of the same
+    /// midpoints), and a Perceptual gradient's segments, or those with a Smooth midpoint off
+    /// center, as stops on their curve (for renderers that mix linearly; within
+    /// [`PERCEPTUAL_TOLERANCE`] of it). A stop between two stops of the same
     /// color is that color, as it is, so paper white or a tint stays exact.
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
+    /// A Classic gradient that moves a midpoint between two different amounts of black ink alone
+    /// ([`Color::black_ink`]: grays, or CMYK colors without cyan, magenta and yellow), for output
+    /// in inks: the midpoints as stops of their own, as [`Self::expanded_stops`] gives them, except
+    /// that the ones between two such colors mix the two amounts of black ink (half of each at the
+    /// midpoint) rather than a display color, which would separate into all four inks. The
+    /// gradient's own stops keep their links.
+    /// `None` for any other gradient, which [`Self::expanded_stops`] gives as it is.
+    pub fn with_black_midpoints(&self) -> Option<Gradient> {
+        let moved = |w: &[GradientStop]| {
+            w[0].color != w[1].color && w[0].has_moved_midpoint() && w[0].color.black_ink().is_some() && w[1].color.black_ink().is_some()
+        };
+        if self.kind == GradientKind::Freeform || !self.method.is_classic() || !self.stops.windows(2).any(moved) {
+            return None;
+        }
+        let method = self.method;
+        let mix = move |a: &Color, b: &Color, v: f32| a.lerp_black(b, v).unwrap_or_else(|| method.mix(a, b, v));
+        let stops = self
+            .expanded_mixed(mix)
+            .map(|(t, color, opacity, _, source, _)| {
+                source
+                    .and_then(|i| self.stops.get(i))
+                    .map_or_else(|| GradientStop { opacity, ..GradientStop::new(t, color) }, |s| GradientStop { midpoint: 0.5, ..s.clone() })
+            })
+            .collect();
+        Some(Gradient { stops, ..self.clone() })
+    }
     /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
     /// linearly in their inks: a Classic gradient whose expanded stops (including generated
-    /// midpoint colors) are all CMYK or all gray, and a gradient without stops.
+    /// midpoint colors, [`Self::with_black_midpoints`]) are all CMYK or all gray, and a gradient
+    /// without stops.
     pub fn mixes_as_inks(&self) -> bool {
         use crate::cms::Model;
         let Some(first) = self.stops.first() else { return true };
         let model = first.color.model();
-        self.method.is_classic() && matches!(model, Model::Cmyk | Model::Gray) && self.expanded().all(|(_, color, _, _)| color.model() == model)
+        if !self.method.is_classic() || !matches!(model, Model::Cmyk | Model::Gray) {
+            return false;
+        }
+        let black = self.with_black_midpoints();
+        black.as_ref().unwrap_or(self).expanded().all(|(_, color, _, _)| color.model() == model)
     }
-    /// The gradient as ink planes draw it: [`Self::as_classic_curve`] with each stop separated
-    /// into CMYK inks by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between
-    /// them. `None` when its stops already mix that way ([`Self::mixes_as_inks`]).
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`], its midpoints between black
+    /// inks as [`Self::with_black_midpoints`] gives them, with each stop separated into CMYK inks
+    /// by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between them. `None` when
+    /// its stops already mix that way ([`Self::mixes_as_inks`]).
     pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
         if self.mixes_as_inks() {
             return None;
         }
-        let mut g = self.as_classic_curve();
+        let black = self.with_black_midpoints();
+        let mut g = black.as_ref().unwrap_or(self).as_classic_curve();
         for s in &mut g.stops {
             let [c, m, y, k] = inks(&s.color);
             s.color = Color::cmyk(c, m, y, k);
@@ -760,13 +821,22 @@ impl Gradient {
         Some(g)
     }
     /// [`Self::expanded_stops`], each stop that stands for a midpoint with that midpoint (`None`
-    /// on the gradient's own stops and a Perceptual gradient's other in-between stops).
+    /// on the gradient's own stops and the other in-between stops of a curve).
     pub fn expanded(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>)> + '_ {
         self.expanded_with_stops().map(|(t, c, o, mid, _, _)| (t, c, o, mid))
     }
+    /// [`Self::expanded`], each stop a midpoint of a Classic gradient adds with that midpoint, those
+    /// along a Smooth one's curve too: left out and the midpoint put back on the stop before them,
+    /// they give the gradient's own stops. `None` on every stop of the other methods.
+    pub fn expanded_with_midpoints(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>)> + '_ {
+        self.expanded_with_stops().map(|(t, c, o, mid, _, along)| {
+            let mid = mid.or_else(|| along.and_then(|(i, _)| self.stops.get(i)).map(|s| s.midpoint));
+            (t, c, o, mid.filter(|_| self.method.is_classic()))
+        })
+    }
     /// [`Self::expanded`], each of the gradient's own stops with its index in [`Self::stops`]
-    /// (`None` on the stops in between), and each stop of a Perceptual or hue curve in between
-    /// with the index of the stop before it and its mix position.
+    /// (`None` on the stops in between), and each stop of a curve in between (Perceptual, hue or
+    /// Smooth) with the index of the stop before it and its mix position.
     fn expanded_with_stops(&self) -> impl Iterator<Item = CurveStop> + '_ {
         self.expanded_mixed(move |a, b, v| self.method.mix(a, b, v))
     }
@@ -781,30 +851,46 @@ impl Gradient {
         // Two stops of the same color mix to that color, as it is: a mix through display RGB or
         // OKLab would change its model or round its numbers.
         let mix = move |a: &Color, b: &Color, v| if a == b { *a } else { mix(a, b, v) };
+        let smooth = self.painted_midpoints();
         self.stops.iter().enumerate().flat_map(move |(i, s)| {
             let next = self.stops.get(i + 1);
-            let off_centre = (s.midpoint - 0.5).abs() > 1e-3;
+            let off_centre = s.has_moved_midpoint();
+            // A mix that curves: Perceptual, the hue methods, and Classic through a Smooth midpoint
+            // between two stops that differ.
+            let curves = !self.method.is_classic()
+                || (off_centre
+                    && !smooth.is_straight()
+                    && next.is_some_and(|n| s.offset < n.offset && (s.color != n.color || s.opacity != n.opacity)));
             // Classic: a stop at the midpoint, when it is off-centre.
-            let classic = next.filter(|_| off_centre && self.method.is_classic()).map(|n| {
+            let classic = next.filter(|_| off_centre && !curves).map(|n| {
                 let t = s.half_mix_offset(n);
                 // Mixed from the two stops it lies between, as `sample` would: searching all the
                 // stops again for each midpoint made many stops cost their square.
                 let (c, o) = match &reach {
-                    Some(reach) => reach.sample_with(&self.stops, t, &mix),
-                    None => between(s, n, t, &mix),
+                    Some(reach) => reach.sample_with(&self.stops, t, smooth, &mix),
+                    None => between(s, n, t, smooth, &mix),
                 };
                 (t, c, o, Some(s.midpoint), None, None)
             });
-            // Perceptual and the hue methods: stops along the mix (`v`) where a straight line would
-            // stray from it, the midpoint (v = ½) among them, placed through the midpoint as
-            // [`Self::sample`] maps them.
-            let perceptual = next.filter(|_| !self.method.is_classic()).map(|n| {
-                curve_stops(s, n, perceptual_mixes(self.method, s, n)).into_iter().map(move |(t, v, mid)| {
-                    let o = s.opacity + (n.opacity - s.opacity) * v;
-                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
+            // Stops along the mix (`v`) where a straight line would stray from it, the midpoint
+            // (v = ½) among them, placed through the midpoint as [`Self::sample`] maps them.
+            let curve: Vec<CurveStop> = next
+                .filter(|_| curves)
+                .map(|n| {
+                    let stop = |(t, v, mid): (f32, f32, bool)| {
+                        let (c, o) = match &reach {
+                            Some(reach) => reach.sample_with(&self.stops, t, smooth, &mix),
+                            None => (mix(&s.color, &n.color, v), s.opacity + (n.opacity - s.opacity) * v),
+                        };
+                        (t, c, o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
+                    };
+                    // Two stops that look the same throughout need no stop but the midpoint, whatever
+                    // its curve.
+                    let shown = if s.color == n.color && s.opacity == n.opacity { MidpointCurve::Straight } else { smooth };
+                    curve_stops(s, n, perceptual_mixes(self.method, shown, s, n), smooth).into_iter().map(stop).collect()
                 })
-            });
-            std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(perceptual.into_iter().flatten())
+                .unwrap_or_default();
+            std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(curve)
         })
     }
     /// A gradient of tints of one ink `ink` (its color at 100%; paper white is 0% of it) as
@@ -817,13 +903,18 @@ impl Gradient {
     /// paper white's (a white or nearly white ink), so lightness does not tell its tints apart,
     /// and when the curve has more than [`MAX_INK_TINTS`] stops ([`Self::fits_ink_tints`]).
     pub fn ink_tints(&self, ink: &Color, stop_tints: &[f32]) -> Option<Vec<(f32, f32, f32)>> {
+        self.ink_tints_within(ink, stop_tints, MAX_INK_TINTS)
+    }
+    /// [`Self::ink_tints`] of a curve of at most `most` stops.
+    /// The tint is exactly zero between two zero-tint stops or when the search's lower bound stays at zero.
+    pub fn ink_tints_within(&self, ink: &Color, stop_tints: &[f32], most: usize) -> Option<Vec<(f32, f32, f32)>> {
         use crate::libraries::srgb_to_oklab;
         let lightness = |c: &Color| srgb_to_oklab(c.to_rgb())[0];
         if lightness(&ink.tinted(0.0)) - lightness(ink) < MIN_INK_LIGHTNESS_SPAN {
             return None;
         }
-        let curve: Vec<_> = self.expanded_with_stops().take(MAX_INK_TINTS + 1).collect();
-        if curve.len() > MAX_INK_TINTS {
+        let curve: Vec<_> = self.expanded_with_stops().take(most.saturating_add(1)).collect();
+        if curve.len() > most {
             return None;
         }
         let tint = |want| {
@@ -836,7 +927,7 @@ impl Gradient {
                     hi = mid;
                 }
             }
-            (lo + hi) / 2.0
+            if lo == 0.0 { 0.0 } else { (lo + hi) / 2.0 }
         };
         Some(
             curve
@@ -844,6 +935,7 @@ impl Gradient {
                 .map(|(t, c, o, _, i, mix)| {
                     let tint = i.and_then(|i| stop_tints.get(i).copied()).unwrap_or_else(|| {
                         let want = match mix {
+                            Some((i, _)) if stop_tints.get(i..i + 2).is_some_and(|tints| tints == [0.0, 0.0]) => return 0.0,
                             Some((i, v)) if self.method == GradientMethod::Perceptual && self.stops[i].color != self.stops[i + 1].color => {
                                 srgb_to_oklab(perceptual_mix_display(&self.stops[i].color, &self.stops[i + 1].color, v))[0]
                             }
@@ -859,7 +951,11 @@ impl Gradient {
     /// Does the gradient's curve ([`Self::expanded`]) have at most [`MAX_INK_TINTS`] stops, so
     /// [`Self::ink_tints`] finds tints for it?
     pub fn fits_ink_tints(&self) -> bool {
-        self.expanded().nth(MAX_INK_TINTS).is_none()
+        self.curve_fits(MAX_INK_TINTS)
+    }
+    /// Does the gradient's curve ([`Self::expanded`]) have at most `most` stops?
+    pub fn curve_fits(&self, most: usize) -> bool {
+        self.expanded().nth(most).is_none()
     }
     /// A Perceptual gradient's curve ([`Self::expanded_stops`]) as mixes of its stops' inks:
     /// (offset, `i`, weight, opacity) at each stop on it, where the inks there are those of stop
@@ -873,11 +969,16 @@ impl Gradient {
     /// wheel (its colors between two stops are not mixes of the stops' inks), and when the curve
     /// has more than [`MAX_INK_TINTS`] stops ([`Self::fits_ink_tints`]).
     pub fn ink_mixes(&self) -> Option<Vec<(f32, usize, f32, f32)>> {
+        self.ink_mixes_within(MAX_INK_TINTS)
+    }
+    /// [`Self::ink_mixes`] of a curve of at most `most` stops.
+    pub fn ink_mixes_within(&self, most: usize) -> Option<Vec<(f32, usize, f32, f32)>> {
         use crate::libraries::srgb_to_oklab;
-        if self.method != GradientMethod::Perceptual || !self.fits_ink_tints() {
+        if self.method != GradientMethod::Perceptual || !self.curve_fits(most) {
             return None;
         }
         let lightness = |rgb: [f32; 3]| srgb_to_oklab(rgb)[0];
+        let curve = self.painted_midpoints();
         let mut out = Vec::new();
         for (i, s) in self.stops.iter().enumerate() {
             out.push((s.offset, i, 0.0, s.opacity));
@@ -894,7 +995,10 @@ impl Gradient {
                     monotonic
                 })
             };
-            for (t, v, _) in curve_stops(s, n, perceptual_mixes(self.method, s, n)) {
+            // Two stops that look the same may still hold different inks, whose amounts follow the curve.
+            let same = GradientStop { offset: n.offset, midpoint: n.midpoint, ..s.clone() } == *n;
+            let shaped = if same { MidpointCurve::Straight } else { curve };
+            for (t, v, _) in curve_stops(s, n, perceptual_mixes(self.method, shaped, s, n), curve) {
                 let weight = if by_position {
                     v
                 } else {
@@ -917,8 +1021,9 @@ impl Gradient {
         Some(out)
     }
     /// A gradient whose stops are all CMYK as a ramp of C, M, Y, K and opacity: the stops' own
-    /// inks, an off-center midpoint halfway between its two stops' inks, and a Perceptual
-    /// gradient's curve as [`Self::ink_mixes`] mixes the inks. `None` when a stop is in another
+    /// inks, the stops an off-center midpoint adds mixed from its two stops' inks
+    /// ([`MidpointCurve::stops_between`]), and a Perceptual gradient's curve as
+    /// [`Self::ink_mixes`] mixes the inks. `None` when a stop is in another
     /// model, there are no stops, or [`Self::ink_mixes`] gives none for the curve.
     fn ink_ramp(&self) -> Option<Ramp<5>> {
         let inks: Vec<[f32; 4]> = self
@@ -940,13 +1045,12 @@ impl Gradient {
         if !self.method.is_classic() {
             return Some(Ramp::from_stops(self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect()));
         }
+        let curve = self.painted_midpoints();
         let mut stops = Vec::with_capacity(inks.len());
         for (i, s) in self.stops.iter().enumerate() {
             stops.push((s.offset, entry(i, 0.0, s.opacity)));
-            if let Some(n) = self.stops.get(i + 1)
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                stops.push((s.half_mix_offset(n), entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
+            if let Some(n) = self.stops.get(i + 1) {
+                stops.extend(curve.stops_between(s, n).into_iter().map(|(t, v)| (t, entry(i, v, s.opacity + (n.opacity - s.opacity) * v))));
             }
         }
         Some(Ramp::from_stops(stops))
@@ -975,7 +1079,7 @@ impl Gradient {
     /// keep no swatch links, tints or process plates.
     pub fn as_classic_curve(&self) -> Gradient {
         let stops = self.expanded().map(|(t, color, opacity, _)| GradientStop { opacity, ..GradientStop::new(t, color) }).collect();
-        Gradient { kind: self.kind, stops, dither: self.dither, method: GradientMethod::Classic, spread: self.spread, repeats: self.repeats }
+        Gradient { stops, method: GradientMethod::Classic, midpoints: MidpointCurve::Straight, ..self.clone() }
     }
     /// The part of the gradient from `from` to `to` (0..1, either way round) as a linear gradient
     /// of its own running 0 → 1: the same colours (midpoints become stops, as in
@@ -1218,6 +1322,15 @@ fn determinant(m: [f64; 4]) -> (f64, i32) {
 }
 
 impl GradientGeom {
+    /// The aspect ratios a command or a plug-in may set, by size (a conic's may be negative). A
+    /// transform can take a placement's aspect past them.
+    pub const ASPECT_RANGE: std::ops::RangeInclusive<f64> = 0.005..=327.67;
+
+    /// Aspect `a` with its size held to [`Self::ASPECT_RANGE`] and its sign kept.
+    pub fn clamp_aspect(a: f64) -> f64 {
+        a.abs().clamp(*Self::ASPECT_RANGE.start(), *Self::ASPECT_RANGE.end()).copysign(a)
+    }
+
     /// Default placement for a bounding box: linear spans the box through the centre at `angle_deg`,
     /// radial and conic are centered with radius = half the larger dimension and their vector at
     /// `angle_deg`, and diamond is centered with its vector at `angle_deg`, its square's edge
@@ -1742,6 +1855,7 @@ impl GradientPaint {
             Some(f) if !f.points.is_empty() => Cow::Borrowed(f),
             f => Cow::Owned(Freeform {
                 mode: f.as_ref().map_or_else(Default::default, |f| f.mode),
+                clears_paper: self.clears_paper(),
                 ..Freeform::auto(bounds, &self.gradient, &|_| true)
             }),
         }
@@ -1750,12 +1864,18 @@ impl GradientPaint {
     pub fn has_freeform_points(&self) -> bool {
         self.freeform.as_ref().is_some_and(|f| !f.points.is_empty())
     }
+    /// Is it a freeform gradient that paints nothing where it is paper white
+    /// ([`Freeform::clears_paper`])?
+    pub fn clears_paper(&self) -> bool {
+        self.gradient.kind == GradientKind::Freeform && self.freeform.as_ref().is_some_and(|f| f.clears_paper)
+    }
     /// Give a freeform gradient without points its automatic ones on `bounds`, kept `inside` the
     /// shape (the Draw mode stays).
     pub fn seed_freeform(&mut self, bounds: Rect, inside: &dyn Fn(Point) -> bool) {
         if self.gradient.kind == GradientKind::Freeform && !self.has_freeform_points() {
             let mode = self.freeform.as_ref().map_or_else(Default::default, |f| f.mode);
-            self.set_freeform(Freeform { mode, ..Freeform::auto(bounds, &self.gradient, inside) });
+            let clears_paper = self.clears_paper();
+            self.set_freeform(Freeform { mode, clears_paper, ..Freeform::auto(bounds, &self.gradient, inside) });
         }
     }
     /// Set the freeform points, with the stops following their colours (what swatch chips,
@@ -1895,22 +2015,54 @@ impl GradientPaint {
         fill: bool,
         inks: bool,
     ) -> impl Iterator<Item = [u8; N]> + use<N> {
-        let (kind, geom, dither) = (self.gradient.kind, self.resolve(bounds), fill && self.gradient.dither);
+        let dither = fill && self.gradient.dither;
+        self.positions(bounds, area, cols, rows, cells).map(move |(i, j, t)| {
+            let c = ramp.at(t);
+            std::array::from_fn(|k| {
+                let noise = if k + 1 < N && dither && !(inks && c[k] <= 0.0) { dither_noise(i, j, k as u32) } else { 0.0 };
+                level(c[k], noise)
+            })
+        })
+    }
+    /// The columns `cells[0]` and rows `cells[1]` of a `cols` × `rows` grid over `area`, row by row,
+    /// each cell with the offset at its center on the gradient placed on box `bounds`.
+    fn positions(
+        &self,
+        bounds: Rect,
+        area: Rect,
+        cols: u16,
+        rows: u16,
+        cells: [std::ops::Range<u16>; 2],
+    ) -> impl Iterator<Item = (u32, u32, f32)> + use<> {
+        let (kind, geom) = (self.gradient.kind, self.resolve(bounds));
         let spread = self.gradient.spreader();
         let (cw, ch) = (area.width() / f64::from(cols.max(1)), area.height() / f64::from(rows.max(1)));
         let (x0, y0) = (area.x0, area.y0);
         let [across, down] = cells.map(|r| u32::from(r.start)..u32::from(r.end));
         down.flat_map(move |j| across.clone().map(move |i| (i, j))).map(move |(i, j)| {
             let p = Point::new(x0 + (f64::from(i) + 0.5) * cw, y0 + (f64::from(j) + 0.5) * ch);
-            let c = ramp.at(spread(geom.param_at(kind, p)) as f32);
-            std::array::from_fn(|k| {
-                if k + 1 == N {
-                    return (c[k].clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-                let noise = if dither && !(inks && c[k] <= 0.0) { dither_noise(i, j, k as u32) } else { 0.0 };
-                (c[k].clamp(0.0, 1.0) * 255.0 + noise).round().clamp(0.0, 255.0) as u8
-            })
+            (i, j, spread(geom.param_at(kind, p)) as f32)
         })
+    }
+    /// The plates of [`Self::pixels`] for a gradient that prints the inks of `ramp`: a level of
+    /// each ink's tint for each cell of the grid, ink by ink within a cell, and a level of opacity
+    /// for each cell. Dithered and painting a fill (`fill`), each tint gets [`dither_noise`] of its
+    /// ink's own, and none where the ink's tint is 0, so noise prints no ink a cell doesn't have.
+    pub fn tint_pixels(&self, ramp: &InkRamp, bounds: Rect, area: Rect, cols: u16, rows: u16, fill: bool) -> (Vec<u8>, Vec<u8>) {
+        let dither = fill && self.gradient.dither;
+        let cells = usize::from(cols) * usize::from(rows);
+        let (mut tints, mut alpha) = (Vec::with_capacity(cells.saturating_mul(ramp.inks)), Vec::with_capacity(cells));
+        for (i, j, t) in self.positions(bounds, area, cols, rows, [0..cols, 0..rows]) {
+            // A ramp has a stop.
+            let (a, b, u) = ramp.stops.place(t).unwrap_or_default();
+            let [opacity] = ramp.stops.mix((a, b, u));
+            alpha.push(level(opacity, 0.0));
+            tints.extend(ramp.stop(a).iter().zip(ramp.stop(b)).zip(0..).map(|((a, b), ink)| {
+                let tint = a + (b - a) * u;
+                level(tint, if dither && tint > 0.0 { dither_noise(i, j, ink) } else { 0.0 })
+            }));
+        }
+        (tints, alpha)
     }
 }
 
@@ -1953,23 +2105,71 @@ impl<const N: usize> Ramp<N> {
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {
-        let Some(&(t0, first)) = self.stops.first() else { return [0.0; N] };
+        self.place(t).map_or([0.0; N], |place| self.mix(place))
+    }
+
+    /// The color and opacity `u` of the way from stop `i` to stop `j`.
+    fn mix(&self, (i, j, u): (usize, usize, f32)) -> [f32; N] {
+        let (a, b) = (self.stops[i].1, self.stops[j].1);
+        if i == j { a } else { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * u) }
+    }
+
+    /// The indices of the two stops `t` lies between, and how far (0..1) it is from the first to
+    /// the second: the same stop twice past the ends. `None` without stops.
+    fn place(&self, t: f32) -> Option<(usize, usize, f32)> {
+        let &(t0, _) = self.stops.first()?;
         // Not after the first stop (or not a number): its colour.
         if t.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
-            return first;
+            return Some((0, 0, 0.0));
         }
         let span = self.ends.partition_point(|(end, _)| {
             #[cfg(test)]
             RAMP_COMPARISONS.with(|n| n.set(n.get() + 1));
             *end < t
         });
-        if let Some(&(_, i)) = self.ends.get(span) {
-            let ((a, ca), (b, cb)) = (self.stops[i - 1], self.stops[i]);
-            let u = if b > a { (t - a) / (b - a) } else { 1.0 };
-            return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
-        }
-        self.stops.last().map_or([0.0; N], |s| s.1)
+        let last = self.stops.len() - 1;
+        Some(self.ends.get(span).map_or((last, last, 0.0), |&(_, i)| {
+            let (a, b) = (self.stops[i - 1].0, self.stops[i].0);
+            (i - 1, i, if b > a { (t - a) / (b - a) } else { 1.0 })
+        }))
     }
+}
+
+/// The tints of the inks a gradient prints, ready to be sampled pixel by pixel
+/// ([`GradientPaint::tint_pixels`]) for as many inks as it has: the tints and the opacity at each
+/// stop on its curve, mixed linearly between them as [`Ramp`] mixes colors.
+pub struct InkRamp {
+    /// The stops, each with its opacity.
+    stops: Ramp<1>,
+    /// `inks` tints a stop.
+    tints: Vec<f32>,
+    inks: usize,
+}
+
+impl InkRamp {
+    /// A ramp of `inks` inks through `stops`: (offset, a tint for each ink, opacity). `None` when a
+    /// stop has another number of tints, and without inks or stops.
+    pub fn new(inks: usize, stops: impl IntoIterator<Item = (f32, Vec<f32>, f32)>) -> Option<Self> {
+        let (mut places, mut tints) = (vec![], vec![]);
+        for (offset, stop, opacity) in stops {
+            if stop.len() != inks {
+                return None;
+            }
+            places.push((offset, [opacity]));
+            tints.extend(stop);
+        }
+        (!tints.is_empty()).then(|| Self { stops: Ramp::from_stops(places), tints, inks })
+    }
+
+    /// The tints of stop `i`.
+    fn stop(&self, i: usize) -> &[f32] {
+        self.tints.get(i * self.inks..(i + 1) * self.inks).unwrap_or_default()
+    }
+}
+
+/// `v` (0..1) as a level of 0 to 255, with `noise` in levels.
+fn level(v: f32, noise: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + noise).round().clamp(0.0, 255.0) as u8
 }
 
 /// Seed of [`dither_noise`]: fixed, so a dithered gradient draws and exports the same pixels on

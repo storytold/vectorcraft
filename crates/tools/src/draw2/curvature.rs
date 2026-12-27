@@ -28,7 +28,8 @@ use vectorcraft_doc::{NodeId, Selection};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
+use crate::select::past_mark;
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The command that edits a selected path.
 const EDIT: &str = "path.curvatureEdit";
@@ -46,6 +47,8 @@ pub struct CurvatureTool {
     /// Last touched point of the path being drawn (Backspace removes it).
     current: Option<usize>,
     hover: Option<Point>,
+    /// The pointer at the last hover before snapping: the next segment's label shows beside it.
+    hover_raw: Point,
     /// The end the last click on a selected path placed.
     placed: Option<Placed>,
     snap: DrawSnap,
@@ -53,6 +56,8 @@ pub struct CurvatureTool {
     /// when Escape or Enter ends the path while Select Newly Drawn Objects is off
     /// ([`crate::reselect_after_drawing`]).
     before: Option<DrawingSelection>,
+    /// Whether a blend turned the path being drawn when its points were last read from the canvas.
+    turned: bool,
 }
 
 /// What a press grabbed for a drag.
@@ -598,12 +603,28 @@ impl CurvatureTool {
         (pd.subpaths.len() == 1 && pd.anchor_count() == self.pts.len()).then_some(id)
     }
 
-    fn params(&self) -> Value {
+    /// Takes the points of the path being drawn, `id`, from where the canvas shows them when a blend
+    /// turns it, or did before: a point placed can change that turn.
+    fn follow_turn(&mut self, cx: &ToolContext, id: NodeId) {
+        let turned = !vectorcraft_doc::hit::drawn_transforms(cx.doc, [id]).is_empty();
+        if !std::mem::replace(&mut self.turned, turned) && !turned {
+            return;
+        }
+        let Some(sp) = subpath(cx, id, 0) else { return };
+        for ((at, _), a) in self.pts.iter_mut().zip(&sp.anchors) {
+            *at = a.p;
+        }
+    }
+
+    /// The params of `path.curvature` for the path being drawn, whose points are where the canvas
+    /// shows them.
+    fn params(&self, cx: &ToolContext) -> Value {
         let pts = self.pts.iter().map(|(p, c)| json!({"x": p.x, "y": p.y, "corner": c})).collect();
         let mut v = json!({"points": null, "closed": self.closed});
         v["points"] = Value::Array(pts);
         if let Some(id) = self.id {
             v["id"] = json!(id.0);
+            v = drawn::on_canvas(cx, [id], v);
         }
         v
     }
@@ -611,6 +632,16 @@ impl CurvatureTool {
     fn hit_point(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         let tol = cx.tol(5.0);
         self.pts.iter().position(|(q, _)| q.distance(p) <= tol)
+    }
+
+    /// Where the point that a press at `p` takes is: one of the path being drawn ([`Self::hit_point`]),
+    /// or with none an anchor of a selected path ([`Self::press_selected`]).
+    fn point_under(&self, cx: &ToolContext, p: Point) -> Option<Point> {
+        if self.active(cx).is_some() {
+            return self.hit_point(cx, p).and_then(|i| self.pts.get(i)).map(|(at, _)| *at);
+        }
+        let (id, si, ai) = anchor_in(cx, editable_paths(cx), p, point_tol(cx))?;
+        subpath(cx, id, si)?.anchors.get(ai).map(|a| a.p)
     }
 
     fn reset(&mut self) {
@@ -622,6 +653,7 @@ impl CurvatureTool {
         self.placed = None;
         self.snap.clear();
         self.before = None;
+        self.turned = false;
     }
 
     /// Ends the path being drawn: with Select Newly Drawn Objects off, the action that selects again
@@ -721,10 +753,21 @@ impl Tool for CurvatureTool {
         if active.is_none() && self.id.is_some() && matches!(ev.kind, PointerKind::Down) {
             self.reset();
         }
+        if let Some(id) = active.filter(|_| self.drag.is_none()) {
+            self.follow_turn(cx, id);
+        }
         match ev.kind {
             PointerKind::Move => {
                 let (on, from) = self.leave(cx).unzip();
                 self.hover = Some(self.snap.hover(cx, p, on.as_slice(), from.as_ref()));
+                self.hover_raw = p;
+                // A press on a point takes it, not the whole pixel beside it.
+                if cx.smart_guides
+                    && cx.snaps_to_pixel(PixelOp::Drawing)
+                    && let Some(at) = self.point_under(cx, p)
+                {
+                    self.snap.label(at, "anchor");
+                }
                 vec![]
             }
             PointerKind::Down => {
@@ -733,13 +776,13 @@ impl Tool for CurvatureTool {
                         let was_current = self.current.replace(i);
                         if ev.mods.alt {
                             self.pts[i].1 = !self.pts[i].1;
-                            return vec![Action::Exec("path.curvature".into(), self.params())];
+                            return vec![Action::Exec("path.curvature".into(), self.params(cx))];
                         }
                         if i == 0 && !self.closed && self.pts.len() >= 3 {
                             self.closed = true;
                             // Closing finishes the path.
                             let reselect = self.finish_path(cx);
-                            return std::iter::once(Action::Exec("path.curvature".into(), self.params())).chain(reselect).collect();
+                            return std::iter::once(Action::Exec("path.curvature".into(), self.params(cx))).chain(reselect).collect();
                         }
                         // The point dragged and the curve through it move: the rest pull.
                         hold_targets(&mut self.snap, cx, id, 0, &[i]);
@@ -752,7 +795,7 @@ impl Tool for CurvatureTool {
                         let p = self.snap.press(cx, p, &[id], from.as_ref());
                         self.pts.push((p, ev.mods.alt));
                         self.current = Some(self.pts.len() - 1);
-                        return vec![Action::Exec("path.curvature".into(), self.params())];
+                        return vec![Action::Exec("path.curvature".into(), self.params(cx))];
                     }
                 }
                 if let Some(out) = self.press_selected(cx, ev) {
@@ -764,7 +807,7 @@ impl Tool for CurvatureTool {
                 let p = self.snap.press(cx, p, &[], None);
                 self.pts.push((p, ev.mods.alt));
                 self.current = Some(0);
-                vec![Action::Exec("path.curvature".into(), self.params()), Action::Notify("created".into())]
+                vec![Action::Exec("path.curvature".into(), self.params(cx)), Action::Notify("created".into())]
             }
             PointerKind::Drag => {
                 let Some((grab, start, began)) = self.drag else { return vec![] };
@@ -782,7 +825,7 @@ impl Tool for CurvatureTool {
                         if let Some(pt) = self.pts.get_mut(i) {
                             pt.0 = p;
                         }
-                        Action::Preview("path.curvature".into(), self.params())
+                        Action::Preview("path.curvature".into(), self.params(cx))
                     }
                     Grab::Anchor(id, si, ai) => {
                         let params = json!({"id": id.0, "subpath": si, "op": "move", "anchor": ai, "x": p.x, "y": p.y, "reflow": true});
@@ -809,7 +852,7 @@ impl Tool for CurvatureTool {
                 }
                 let Some(i) = self.hit_point(cx, p) else { return vec![] };
                 self.pts[i].1 = !self.pts[i].1;
-                vec![Action::Exec("path.curvature".into(), self.params())]
+                vec![Action::Exec("path.curvature".into(), self.params(cx))]
             }
             PointerKind::TripleClick => vec![],
         }
@@ -857,16 +900,17 @@ impl Tool for CurvatureTool {
                 vec![Action::Exec("select.set".into(), json!({"ids": crate::json_ids(&cx.selection.objects)}))]
             }
             ToolKey::Backspace | ToolKey::Delete if self.claims_key(cx, key) => {
-                if self.active(cx).is_none() {
+                let Some(id) = self.active(cx) else {
                     return current_point(cx).map(delete_point).into_iter().collect();
-                }
+                };
+                self.follow_turn(cx, id);
                 let i = self.current.unwrap_or(self.pts.len() - 1).min(self.pts.len() - 1);
                 self.pts.remove(i);
                 if self.pts.len() < 3 {
                     self.closed = false;
                 }
                 self.current = None;
-                vec![Action::Exec("path.curvature".into(), self.params())]
+                vec![Action::Exec("path.curvature".into(), self.params(cx))]
             }
             _ => vec![],
         }
@@ -903,7 +947,7 @@ impl Tool for CurvatureTool {
                     o.push(Overlay::Path { path: bp, color: FEEDBACK, width: 1.0, dashed: false });
                 }
                 if cx.measurement_labels && e.p.distance(h) > 1e-9 {
-                    o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(e.p, h) });
+                    o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(e.p, h) });
                 }
             }
             return o;
@@ -922,7 +966,7 @@ impl Tool for CurvatureTool {
                 && cx.measurement_labels
                 && from.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(*from, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(*from, h) });
             }
         }
         for (i, (p, _)) in self.pts.iter().enumerate() {

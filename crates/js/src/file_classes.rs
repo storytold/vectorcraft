@@ -28,7 +28,7 @@
 use crate::HostItem;
 use crate::builtins::{accessor_native, arg, constructor, data, method, native, pausable_method, put_at};
 use crate::heap::{CONFIGURABLE, Class, HIDDEN, NativeFn, NativeKind, OBJECT_BYTES, ObjId, Object, PROP_BYTES, Prop, key, string_bytes};
-use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause};
+use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause, Reply, Task};
 use crate::value::{Value, index_key};
 
 /// The objects of `File` and `Folder`, kept by the realm, and `Folder.current`.
@@ -733,7 +733,7 @@ fn writeln(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Val
 /// `undefined` and `null`. A `filter` that is a string gives the file types; one that is a function
 /// is called with each file picked ([`picked`]). The run may pause at `pick` until the person
 /// answers.
-fn ask_pick(i: &mut Interp, kind: &'static str, me: Option<&Value>, prompt: &Value, multi: bool, filter: &Value) -> JsResult<Pause> {
+fn ask_pick(i: &mut Interp, kind: &'static str, me: Option<&Value>, prompt: &Value, multi: bool, filter: &Value) -> JsResult<Reply> {
     let start = match me {
         None => Value::str(""),
         Some(me) => this_path(i, me, "dialog")?.1,
@@ -747,21 +747,38 @@ fn ask_pick(i: &mut Interp, kind: &'static str, me: Option<&Value>, prompt: &Val
         _ => Value::str(""),
     };
     let pick = host_value(i, "pick")?;
-    Ok(Pause {
-        host: pick,
+    Ok(Reply::Call(Pause {
+        f: pick,
+        this: Value::Undefined,
         args: vec![Value::str(kind), prompt, Value::Bool(multi), start, types],
-        keep: vec![Value::Bool(kind == "folder"), me.cloned().unwrap_or(Value::Null), filter.clone()],
-        resume: picked,
-        failed: None,
-    })
+        task: Box::new(Picking { folder: kind == "folder", me: me.cloned().unwrap_or(Value::Null), filter: filter.clone() }),
+    }))
 }
 
-/// What a file dialog gives for `pick`'s `answer`, with `[folder, me, filter]` kept from
-/// [`ask_pick`]: the objects [`wrap`] makes, of which a `filter` that is a function keeps the
-/// files it gives a true value for, or `null` when it keeps none.
-fn picked(i: &mut Interp, keep: &[Value], answer: Value) -> JsResult<Value> {
-    let files = wrap(i, arg(keep, 0).truthy(), &arg(keep, 1), answer)?;
-    let filter = arg(keep, 2);
+/// A file dialog that waits for `pick`'s answer: whether it picks a folder, the `File` or
+/// `Folder` it was called on (`null` for the class's own dialog) and its `filter`.
+struct Picking {
+    folder: bool,
+    me: Value,
+    filter: Value,
+}
+
+impl Task for Picking {
+    fn resume(self: Box<Self>, i: &mut Interp, answer: Value) -> JsResult<Reply> {
+        picked(i, &self, answer).map(Reply::Done)
+    }
+
+    fn roots(&self) -> Vec<Value> {
+        vec![self.me.clone(), self.filter.clone()]
+    }
+}
+
+/// What the file dialog `asked` gives for `pick`'s `answer`: the objects [`wrap`] makes, of which
+/// a `filter` that is a function keeps the files it gives a true value for, or `null` when it
+/// keeps none.
+fn picked(i: &mut Interp, asked: &Picking, answer: Value) -> JsResult<Value> {
+    let files = wrap(i, asked.folder, &asked.me, answer)?;
+    let filter = asked.filter.clone();
     if !i.is_callable(&filter) {
         return Ok(files);
     }
@@ -822,6 +839,7 @@ fn wrap(i: &mut Interp, folder: bool, me: &Value, answer: Value) -> JsResult<Val
         let out = i.heap.alloc_object(Object::new(Class::Array { length: 0, length_writable: true }, Some(array_proto)));
         i.rooted(&[Value::Object(out)], |i| {
             let mut at = 0.0;
+            #[allow(clippy::while_float, reason = "each pass takes fuel, which ends the loop")]
             while at < n {
                 i.use_fuel()?;
                 let fs = i.get_value(&answer, &crate::value::number_to_str(at).flat())?;
@@ -835,32 +853,32 @@ fn wrap(i: &mut Interp, folder: bool, me: &Value, answer: Value) -> JsResult<Val
 }
 
 /// `File.openDialog(prompt, filter, multiSelect)`.
-fn open_dialog(i: &mut Interp, _: Value, args: &[Value]) -> JsResult<Pause> {
+fn open_dialog(i: &mut Interp, _: Value, args: &[Value]) -> JsResult<Reply> {
     ask_pick(i, "open", None, &arg(args, 0), arg(args, 2).truthy(), &arg(args, 1))
 }
 
 /// `File.saveDialog(prompt, filter)`.
-fn save_dialog(i: &mut Interp, _: Value, args: &[Value]) -> JsResult<Pause> {
+fn save_dialog(i: &mut Interp, _: Value, args: &[Value]) -> JsResult<Reply> {
     ask_pick(i, "save", None, &arg(args, 0), false, &arg(args, 1))
 }
 
 /// `File.prototype.openDlg(prompt, filter, multiSelect)`.
-fn open_dlg(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Pause> {
+fn open_dlg(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Reply> {
     ask_pick(i, "open", Some(&this), &arg(args, 0), arg(args, 2).truthy(), &arg(args, 1))
 }
 
 /// `File.prototype.saveDlg(prompt, filter)`.
-fn save_dlg(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Pause> {
+fn save_dlg(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Reply> {
     ask_pick(i, "save", Some(&this), &arg(args, 0), false, &arg(args, 1))
 }
 
 /// `Folder.selectDialog(prompt)`.
-fn select_dialog(i: &mut Interp, _: Value, args: &[Value]) -> JsResult<Pause> {
+fn select_dialog(i: &mut Interp, _: Value, args: &[Value]) -> JsResult<Reply> {
     ask_pick(i, "folder", None, &arg(args, 0), false, &Value::Null)
 }
 
 /// `Folder.prototype.selectDlg(prompt)`.
-fn select_dlg(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Pause> {
+fn select_dlg(i: &mut Interp, this: Value, args: &[Value]) -> JsResult<Reply> {
     ask_pick(i, "folder", Some(&this), &arg(args, 0), false, &Value::Null)
 }
 
@@ -1074,6 +1092,7 @@ fn get_files(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<V
             let c = classes(i)?;
             let mut kept = 0.0;
             let mut at = 0.0;
+            #[allow(clippy::while_float, reason = "each pass takes fuel, which ends the loop")]
             while at < n {
                 i.use_fuel()?;
                 let e = i.get_value(&entries, &crate::value::number_to_str(at).flat())?;

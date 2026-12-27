@@ -2,6 +2,8 @@
 //! Everything drawn on or over the document is a seam of its own module; this file builds the
 //! canvas, runs the seams in order and copies the view back to the document's `View`.
 
+use std::cell::{Cell, RefCell};
+
 use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
@@ -17,6 +19,7 @@ use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::CanvasKind;
+pub(crate) use vectorcraft_ui_dialogs::canvas::canvas_id;
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -27,6 +30,7 @@ mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
+pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
@@ -49,18 +53,18 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod text_highlight;
-mod tool_adapter;
+pub(crate) mod tool_adapter;
 pub(crate) mod value_box;
 mod widgets;
 
 pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
-pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
+pub use cursor::{HOVER_STILL_SECS, INKS_RETRY_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
-pub(crate) use raster::{IsolationFrame, KeptFrame, color_image_owned, render_job};
+pub(crate) use raster::{IsolationFrame, KeptFrame, color_image_owned, frame_ppp, render_job};
 #[cfg(test)]
 pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over};
 pub(crate) use rulers::{general_lengths, stroke_lengths};
@@ -68,7 +72,8 @@ pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
 pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{
-    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, tool_enter, view_tool_held,
+    RotateViewCanvasTool, ScreenPress, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, press_held,
+    press_in_progress, tool_enter, view_tool_held, window_arrow,
 };
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
@@ -118,11 +123,6 @@ const ARROWS: NudgeMods = {
     arrows
 };
 
-/// The id `Canvas::new("Document")` gets for a body of `win`.
-pub(crate) fn canvas_id(win: Win) -> egui::Id {
-    egui::Id::unique("Document").with(win)
-}
-
 /// Paint the current window's document canvas, or the Home screen, or an empty window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A press in the frame that ends a stale pick is the pick's, not the restored tool's, whichever of the frame's
@@ -131,19 +131,19 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
     end_released_trace_hold(app, ui.ctx());
     app.clear_stale_home();
-    // Release the closed document's marks before drawing Home or the empty window.
+    // Before drawing Home or the empty window.
     if app.session.active().is_none() {
-        app.canvas.selection_marks = None;
-        app.canvas.pane_memos.clear();
-        app.canvas.window_memos.clear();
-        marks::release_text_marks(app);
-        crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
+        release_document_marks(app, ui);
     }
     let full = ui.available_rect_before_wrap();
     if crate::menus::home_showing(app) {
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
+        // The canvas is not drawn, so the release of a press it gave the tool never reaches the tool.
+        if app.canvas.grab.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            drop_press(app);
+        }
         home(app, ui, full);
         return;
     }
@@ -158,6 +158,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// Releases the marks of the closed document, for a pass with no document open.
+pub(crate) fn release_document_marks(app: &mut VectorcraftApp, ui: &Ui) {
+    app.canvas.selection_marks = None;
+    app.canvas.pane_memos.clear();
+    app.canvas.window_memos.clear();
+    marks::release_text_marks(app);
+    crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
 }
 
 /// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
@@ -278,7 +287,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let strips = if app.ui.view.rulers && !presenting {
         Some(rulers::strips(zero, kind))
     } else {
-        rulers::hidden(app);
+        rulers::hidden(app, ui.ctx());
         None
     };
     let outline = doc_windows::view(app, win).is_some_and(|view| view.outline);
@@ -294,7 +303,6 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
-    let prefs = &app.session.prefs;
     let before_wheel = cv;
     // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
     let mut canvas_target = target;
@@ -305,16 +313,23 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         canvas_target.origin = bounds.origin();
         canvas_target.document = bounds.size();
     }
+    let navigation = crate::app::view::navigation(&app.session.prefs);
+    // The rulers ask where a dragged zero point snaps before the body runs, in the same pass: both use the app.
+    let (shared, zero_snapped, pass_ctx) = (RefCell::new(&mut *app), Cell::new(false), ui.ctx().clone());
+    let origin_snap = |at: craft_geom::Point, view: &CanvasView| {
+        zero_snapped.set(true);
+        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at, view)
+    };
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
         .document(canvas_target)
         .layer_bounds(&layers)
         .queued(&queued)
-        .navigation(crate::app::view::navigation(prefs))
+        .navigation(navigation)
         .body_nudges(ARROWS)
         .rulers(x, y)
-        .with_rulers(strips)
+        .with_rulers(strips.map(|strips| strips.origin_snap(&origin_snap)))
         .precise_cursors(precise);
     if let Some(pasteboard) = pasteboard {
         canvas = canvas.pasteboard(pasteboard);
@@ -326,6 +341,11 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     };
     let mut body = Body::default();
     let shown = canvas.show(ui, |ui, env| {
+        let mut held = shared.borrow_mut();
+        let app: &mut VectorcraftApp = &mut held;
+        if kind == BodyKind::Live && !measuring && !zero_snapped.get() {
+            rulers::drop_zero_guides(app, ui.ctx());
+        }
         if let Some(mut space) = canvas_space(&env.env) {
             let mut pass = tool_pass(&env.env);
             let bar_paint = PaintSlot::reserve(ui.painter());
@@ -397,7 +417,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     if kind == BodyKind::Live
         && let Some(out) = &output.rulers
     {
-        rulers::apply(app, ui, out);
+        rulers::apply(app, ui, out, zero_snapped.get());
     }
     accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
@@ -438,6 +458,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         return pressed;
     }
     if let Some(space) = output.space.as_ref() {
+        let held = context_widget::held(app, ui, canvas_id(win), output.press.phase);
+        let request = request.or(held.and_then(|at| context_widget::open(app, ui, space, at)));
         context_menu::show(app, ui, space, &output.response, request);
     }
     if let Some(tap) = output.multi_tap
@@ -621,7 +643,14 @@ fn show_body(
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let comparing = font_comparison::active(app);
-            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            // The bar could cover a word that Retype's scan mode borders.
+            let scanning = crate::panels::retype::scan::runs_on_canvas(app);
+            // The Context widget takes the task bar's place.
+            let context_widget = context_widget::showing(app);
+            if let Some(at) = context_widget::show(app, ui, space) {
+                (out.context_at, out.context_key) = (Some(at), false);
+            }
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !scanning && !dragging && !context_widget;
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
@@ -654,7 +683,7 @@ fn show_body(
         let view = app.view_info();
         let edited = app.session.tool_ime_target(view);
         let focused = ui.ctx().memory(|m| m.focused());
-        let editor = crate::type_editing::show(app, ui);
+        let editor = crate::type_editing::show(app, ui, tool.as_ref().map(|tool| tool.pass.id));
         app.canvas.type_editor = editor;
         // The edit takes the keys of a pass whose focus stays on its editor (`menus::model::last_press`).
         if editor.is_some_and(|id| craft::ui::runtime::focus::has(ui.ctx(), id)) && ui.ctx().memory(|m| m.focused()) == focused {
@@ -675,7 +704,7 @@ fn show_body(
         // the same pass, so the keys of the next frame are the edit's.
         let view = app.view_info();
         if app.session.tool_ime_target(view) != edited {
-            app.canvas.type_editor = crate::type_editing::show(app, ui);
+            app.canvas.type_editor = crate::type_editing::show(app, ui, None);
         }
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
@@ -687,7 +716,9 @@ fn show_body(
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
+    let bitmaps = vectorcraft_render::placed_document::generation();
     raster::picture(app, ui, space, win, kind);
+    raster::show_bitmaps_made(ui.ctx(), bitmaps, vectorcraft_render::placed_document::generation());
     out
 }
 
@@ -705,8 +736,12 @@ pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
 }
 
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
-/// a press at the pointer borrows ([`find_shown_tool`]), else the active tool.
+/// a press at the pointer borrows ([`find_shown_tool`]), else the active tool. The Hand, which has none, while the
+/// Retype panel's scan mode takes the presses.
 pub(crate) fn shown_tool(app: &VectorcraftApp, ctx: &egui::Context) -> &'static str {
+    if crate::panels::retype::scan::runs_on_canvas(app) {
+        return "hand";
+    }
     app.session.hover_tool_id(&held_mods(ctx))
 }
 
@@ -812,9 +847,5 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_edge_scroll;
-#[cfg(test)]
-mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;

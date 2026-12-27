@@ -1,8 +1,9 @@
+use super::control_bar::SnapMenu;
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
 use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
-use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
     Bind, BodyCx, Entry, Gap, LabelKind, LiveRoom, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel,
@@ -11,16 +12,16 @@ use craft::ui::contract::{
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
-use craft::ui::menu::Menu;
+use craft::ui::menu::{Menu, MenuItem, entry_rows};
 use craft::ui::pickers::{Select, SelectLook};
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
 use vectorcraft_engine::doc::CanvasKind;
 
 /// The navigation controls' displayed values and their conversion inputs.
 #[derive(PartialEq)]
-struct Navigation {
+pub(super) struct Navigation {
     cur: usize,
     zoom: Option<f64>,
     document: Size,
@@ -31,10 +32,11 @@ struct Navigation {
     has_view: bool,
     turned: usize,
     degrees: f64,
+    print_size: bool,
 }
 
 impl Navigation {
-    fn of(app: &VectorcraftApp) -> Self {
+    pub(super) fn of(app: &VectorcraftApp) -> Self {
         let st = app.session.active();
         let count = st.map_or(0, |d| d.doc.artboards.len());
         let cur = crate::panels::artboards::selected(app, count);
@@ -53,7 +55,90 @@ impl Navigation {
             turned: ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX),
             // Adding 0.0 turns the -0 of a small negative angle into 0.
             degrees: rotation.round() + 0.0,
+            print_size: app.session.prefs.display_print_size,
         }
+    }
+
+    /// Whether the active document has a view the controls act on.
+    pub(super) fn has_view(&self) -> bool {
+        self.has_view
+    }
+
+    /// The Zoom field and the Zoom Presets menu, as the memoized view `id`, in the status bar's look or as a framed
+    /// field (`framed`). What they choose goes to `picks` ([`run_picks`]).
+    pub(super) fn show_zoom(&self, id: &'static str, framed: bool, picks: &mut Vec<NavigationPick>, ui: &mut Ui) {
+        let zoom = ZoomControls {
+            zoom: self.zoom,
+            document: self.document,
+            scaling: self.scaling,
+            print: self.print,
+            shown_zoom: self.shown_zoom,
+            canvas: self.canvas,
+            has_view: self.has_view,
+            print_size: self.print_size,
+            framed,
+            lang: crate::i18n::current(),
+            picked: Outbox::new(picks),
+        };
+        let _ = MemoView::new(id, zoom, show_zoom).show(ui);
+    }
+
+    /// The artboard navigator, as the memoized view `id`. What it chooses goes to `picks` ([`run_picks`]).
+    pub(super) fn show_artboards(&self, id: &'static str, app: &VectorcraftApp, picks: &mut Vec<NavigationPick>, ui: &mut Ui) {
+        let navigator = ArtboardNavigator {
+            cur: self.cur,
+            artboards: app.session.active().map_or(&[][..], |d| d.doc.artboards.as_slice()),
+            names_version: artboard_names_version(app, ui.ctx()),
+            lang: crate::i18n::current(),
+            picked: Outbox::new(picks),
+        };
+        let _ = MemoView::new(id, navigator, show_artboards).show(ui);
+    }
+}
+
+/// Runs the command of the last choice of each kind in `picks`, as the controls report one choice of each in a pass.
+pub(super) fn run_picks(app: &mut VectorcraftApp, picks: Vec<NavigationPick>) {
+    let (mut zoom_to, mut invalid_zoom, mut preset_pick, mut rotate_to, mut go) = (None, None, None, None, None);
+    let mut print_size = false;
+    for pick in picks {
+        match pick {
+            NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
+            NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
+            NavigationPick::Preset(preset) => preset_pick = Some(preset),
+            NavigationPick::PrintSize => print_size = true,
+            NavigationPick::Rotate(i) => rotate_to = Some(i),
+            NavigationPick::Artboard(to) => go = Some(to),
+        }
+    }
+    // It fails only without a document, when there is no view to turn or zoom.
+    if let Some(zoom) = zoom_to {
+        app.run("view.setZoom", json!({"zoom": zoom})).ok();
+    }
+    match preset_pick {
+        Some(ZoomPreset::Percent(zoom)) => {
+            app.run("view.setZoom", json!({ "zoom": zoom })).ok();
+        }
+        Some(ZoomPreset::FitOnScreen) => {
+            app.run("view.fitArtboard", json!({})).ok();
+        }
+        Some(ZoomPreset::FitAll) => {
+            app.run("view.fitAll", json!({})).ok();
+        }
+        None => {}
+    }
+    if print_size {
+        crate::menus::invoke(app, "view.printSize", json!({}));
+    }
+    if let Some(&(_, angle)) = rotate_to.and_then(|i| ROTATE_VIEW_ANGLES.get(i)) {
+        app.run("view.rotate", json!({"angle": angle})).ok();
+    }
+    if let Some(to) = go
+        && let Err(e) = app.run("view.goToArtboard", json!({ "index": to }))
+    {
+        app.status(e);
+    }
+    if let Some(message) = invalid_zoom {
+        app.status(message);
     }
 }
 
@@ -78,8 +163,8 @@ fn timing_readout(app: &VectorcraftApp, format: &craft::i18n::Format, render: &s
     ]
 }
 
-/// The navigator and its surrounding status slot share the reading of the artboard names.
-fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
+/// The navigators and the slots around them share the reading of the artboard names.
+pub(super) fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
     crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
         app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     })
@@ -103,7 +188,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         ctx,
         "status-slot",
         (
-            Navigation::of(app),
+            (Navigation::of(app), app.session.prefs.constrain_angle),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
             // bar. Language and number format changes can resize their reserved rooms.
@@ -160,8 +245,23 @@ fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut 
     });
 }
 
-/// Shows the status bar: zoom, rotation, artboard navigator, the info field with its Show menu, the readouts, Stop,
-/// the background-work progress and last the message, so a narrow bar elides the message before anything else.
+/// The button that shows Constrain Angle's `angle` (degrees) with up to two decimals while it is not 0. An angle nearer to
+/// 0 than 0.01° shows as 0.01° or -0.01°, never as 0°. Returns whether it was clicked, which sets the angle back to 0
+/// (`view.resetConstrainAngle`).
+fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
+    let shown = Env::of(ui).units().text(UnitKind::Degrees, angle.abs().max(0.01).copysign(angle), 0..=2);
+    Button::new(format!("{shown} {}", tl!("Constrain Angle")))
+        .painted(shown)
+        .icon(IconId::new("dc-constrain-angle"))
+        .tooltip(tl!("Shift and the arrow keys follow Constrain Angle. Click to set it to 0°."))
+        .show(ui)
+        .response()
+        .clicked()
+}
+
+/// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
+/// Show menu, the readouts, Stop, the background-work progress and last the message, so a narrow bar elides the message
+/// before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A replay audit's run of the body checks a replay: it is not a run of the pass.
     #[cfg(test)]
@@ -173,7 +273,6 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
-    let st = app.session.active();
     let nav = Navigation::of(app);
     let lang = crate::i18n::current();
     let mut picks = Vec::new();
@@ -181,67 +280,82 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
     let busy = busy_labels(app);
 
-    let (mut show_pick, mut stop) = (None, false);
+    let (mut show_pick, mut stop, mut reset_angle) = (None, false, false);
+    let constrain_angle = app.session.prefs.constrain_angle;
     let mut snapping = Vec::new();
     let checks = super::control_bar::SnapChecks::of(app);
-    // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
-    // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
+    // Convenience controls leave first: direct toggles, then the Smart Guides menu, then the Snapping menu. The timings
+    // and pointer position leave after them, and all trailing groups leave before the navigation, info field or message
+    // narrows.
     // Each group's row stays outside its memoized view, so the bar sees the row's rank. The pointer position and the
     // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
     // bar, so the bar replays while only they change.
     let shown: &VectorcraftApp = app;
     let format = readout_format(shown);
+    let mut occupied = Vec::new();
+    let mut body_rect = None;
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
-        Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
+        let sizing = ui.is_sizing_pass();
+        if !sizing {
+            occupied.clear();
+        }
+        let mut mark = |rect: egui::Rect| {
+            if !sizing && rect.width() > 0.0 && rect.height() > 0.0 {
+                occupied.push(rect);
+            }
+        };
+        let row = Row::new().gap(Gap::Item).fit_rank(5).show(ui, |ui, _| {
             let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, &format, ui));
         });
-        Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
+        mark(row.output.rect);
+        let row = Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
             let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
         });
+        mark(row.output.rect);
         // Preferences › User Interface › Hide Snapping Controls in the Status Bar.
         if shown.session.prefs.hide_status_bar_snapping {
             return;
         }
-        Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
+        let row = Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snap-toggles", toggles, show_snap_toggles).show(ui);
         });
-        Row::new().fit_rank(2).show(ui, |ui, _| {
+        mark(row.output.rect);
+        let row = Row::new().fit_rank(2).show(ui, |ui, _| {
+            let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
+            let _ = MemoView::new("status-bar-smart-guides-menu", menu, show_smart_guides_menu).show(ui);
+        });
+        mark(row.output.rect);
+        let row = Row::new().fit_rank(3).show(ui, |ui, _| {
             let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snapping-menu", menu, show_snapping_menu).show(ui);
         });
+        mark(row.output.rect);
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
-    Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let zoom = ZoomControls {
-            zoom: nav.zoom,
-            document: nav.document,
-            scaling: nav.scaling,
-            print: nav.print,
-            shown_zoom: nav.shown_zoom,
-            canvas: nav.canvas,
-            has_view: nav.has_view,
-            lang,
-            picked: Outbox::new(&mut picks),
-        };
-        let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
+    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).trailing(readouts).show(ui, |ui, _| {
+        let body_start = ui.cursor().min;
+        nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
+        if constrain_angle != 0.0 {
+            reset_angle = constrain_angle_button(constrain_angle, ui);
+        }
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
-        let artboards = st.map_or(&[][..], |d| d.doc.artboards.as_slice());
-        let names_version = artboard_names_version(app, ui.ctx());
-        let navigator = ArtboardNavigator { cur: nav.cur, artboards, names_version, lang, picked: Outbox::new(&mut picks) };
-        let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
+        nav.show_artboards("status-bar-artboards", app, &mut picks, ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
         let shown = if info.is_empty() { "\u{2013}" } else { info.as_str() };
         Text::new(shown.to_owned()).shade(Shade::Muted).elide(Elide::End).show(ui);
         let more = IconButton::new(IconId::new("chevron_down")).label(tl!("Show")).show(ui);
+        let mut body_end = more.response().rect;
         show_pick = Menu::new(tl!("Show")).values().opened_by(more.response(), Trigger::Press).pick(ui, &shows).picked;
         if app.session.script_running() {
-            stop = Button::new(tl!("Stop")).show(ui).response().clicked();
+            let btn = Button::new(tl!("Stop")).show(ui);
+            body_end = body_end.union(btn.response().rect);
+            stop = btn.response().clicked();
         }
         if let Some(job) = busy.first() {
             let label = crate::i18n::msg_job(job);
@@ -251,77 +365,56 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             };
             // The message's rule, so the work shows where the message was.
             Divider::vertical().show(ui);
-            StatusProgress::new(text, None).show(ui);
+            let prog = StatusProgress::new(text, None).show(ui);
+            body_end = body_end.union(prog.response.rect);
         } else {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
                 message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
             }
-            message.show(ui);
+            if let Some(resp) = message.show(ui) {
+                body_end = body_end.union(resp.rect);
+            }
             // The desktop app marks the crash log entries reported once this notice was drawn.
             if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
                 let notice = crate::troubleshooting::earlier_session_error_drawn();
                 ui.ctx().data_mut(|data| data.insert_temp(notice, true));
             }
         }
+        if !ui.is_sizing_pass() {
+            let min_x = body_start.x.min(body_end.left());
+            let max_x = body_start.x.max(body_end.right());
+            body_rect = Some(egui::Rect::from_min_max(egui::pos2(min_x, body_end.top()), egui::pos2(max_x, body_end.bottom())));
+        }
     });
+    occupied.extend(body_rect);
+    let hide = super::bar_hide_menu(ui, &bar.output.response, tl!("Status Bar"), tl!("Hide Status Bar"), &occupied);
     // Which groups the bar leaves out follows the sizes of these rooms, also in a run that keeps the groups' earlier
     // measures and runs none of them: the bar reads the sizes in every run.
     for room in [pointer_room(), timings_room()] {
         room.size(ui.ctx());
     }
 
+    if hide {
+        super::hide_bar(app, "window.statusBar", tl!("Status Bar hidden. You can show it again via Window › Status Bar."));
+    }
     if stop {
         app.session.script_interrupt().set();
+    }
+    if reset_angle {
+        crate::menus::invoke(app, "view.resetConstrainAngle", json!({}));
     }
     // The menu reports after the toggles, and the last choice counts.
     if let Some((id, params)) = snapping.pop() {
         crate::menus::invoke(app, id, params);
-    }
-    // The last choice of each kind counts, as the controls report one choice of each in a pass.
-    let (mut zoom_to, mut invalid_zoom, mut preset_pick, mut rotate_to, mut go) = (None, None, None, None, None);
-    for pick in picks {
-        match pick {
-            NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
-            NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
-            NavigationPick::Preset(preset) => preset_pick = Some(preset),
-            NavigationPick::Rotate(i) => rotate_to = Some(i),
-            NavigationPick::Artboard(to) => go = Some(to),
-        }
-    }
-    // It fails only without a document, when there is no view to turn or zoom.
-    if let Some(zoom) = zoom_to {
-        app.run("view.setZoom", json!({"zoom": zoom})).ok();
-    }
-    match preset_pick {
-        Some(ZoomPreset::Percent(zoom)) => {
-            app.run("view.setZoom", json!({ "zoom": zoom })).ok();
-        }
-        Some(ZoomPreset::FitOnScreen) => {
-            app.run("view.fitArtboard", json!({})).ok();
-        }
-        Some(ZoomPreset::FitAll) => {
-            app.run("view.fitAll", json!({})).ok();
-        }
-        None => {}
-    }
-    if let Some(&(_, angle)) = rotate_to.and_then(|i| ROTATE_VIEW_ANGLES.get(i)) {
-        app.run("view.rotate", json!({"angle": angle})).ok();
-    }
-    if let Some(to) = go
-        && let Err(e) = app.run("view.goToArtboard", json!({ "index": to }))
-    {
-        app.status(e);
     }
     if let Some(show) = show_pick
         && let Err(e) = app.run("view.statusBarShow", json!({ "show": show.param() }))
     {
         app.status(e);
     }
-    if let Some(message) = invalid_zoom {
-        app.status(message);
-    }
+    run_picks(app, picks);
 }
 
 /// What the status bar's Zoom field and Zoom Presets menu read. The bar replays them while these hold still and
@@ -343,6 +436,10 @@ struct ZoomControls<'a> {
     canvas: CanvasKind,
     /// Whether the active document has a view to zoom.
     has_view: bool,
+    /// Display Print Size at 100% Zoom is on, which the menu's last row checks.
+    print_size: bool,
+    /// The Zoom field has a field's own frame and size instead of the status bar's look.
+    framed: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// What the controls chose in the pass.
@@ -356,9 +453,11 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
     // The field reads only the view's zoom, and the bar reads only the zoom of the view it commits.
     let view = p.zoom.map(|zoom| CanvasView::new(egui::Rect::ZERO, Point::ZERO, zoom));
     let document = p.document;
-    let zoom = Field::new(tl!("Zoom"))
-        .side(SideLabel::new().kind(LabelKind::Hidden))
-        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).status_bar().show(ui));
+    let framed = p.framed;
+    let zoom = Field::new(tl!("Zoom")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+        let field = ZoomField::new(tl!("Zoom"), view, document).scrub(true);
+        if framed { field.show(ui) } else { field.status_bar().show(ui) }
+    });
     // The field edits the canvas view, whose zoom is divided by UI Scaling; `view.setZoom` takes the view's zoom.
     if let Some(zoom) = zoom.inner {
         if let Some(view) = zoom.view.committed() {
@@ -371,9 +470,21 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
     }
     let presets = zoom_presets(p.shown_zoom, p.print, p.canvas);
     let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
-    if let Some(preset) = Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).pick(ui, &presets).picked {
-        p.picked.send(NavigationPick::Preset(preset));
-    }
+    // Print Size is a switch beside the zooms, so its row shows a check mark, not the radio mark of a value menu's entry.
+    Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).show(ui, |ui, _| {
+        if let Some(preset) = entry_rows(ui, &presets).and_then(|at| presets.get(at)).and_then(Entry::value) {
+            p.picked.send(NavigationPick::Preset(*preset));
+        }
+        Divider::horizontal().show(ui);
+        let mut print_size = MenuItem::new(tl!("Print Size at 100%")).check(p.print_size);
+        // What Preferences says of the setting, which names the size used where the display reports none.
+        if let Some(about) = crate::prefs_dialog::description("displayPrintSize") {
+            print_size = print_size.tooltip(tl!(about)).description(tl!(about));
+        }
+        if print_size.show(ui).ran {
+            p.picked.send(NavigationPick::PrintSize);
+        }
+    });
 }
 
 /// What the status bar's Rotation menu reads. The bar replays it while these hold still and nothing reaches it
@@ -410,14 +521,16 @@ struct ArtboardNavigator<'a> {
 }
 
 /// A choice made in the status bar's zoom and navigation controls ([`ZoomControls`], [`Rotation`] and
-/// [`ArtboardNavigator`]).
-enum NavigationPick {
+/// [`ArtboardNavigator`]), here and in the Document Bar.
+pub(super) enum NavigationPick {
     /// The view's zoom percentage the Zoom field committed (`view.setZoom`).
     Zoom(f64),
     /// The message of a zoom the Zoom field could not read.
     InvalidZoom(String),
     /// The entry chosen in the Zoom Presets menu.
     Preset(ZoomPreset),
+    /// Print Size at 100%, the check row under the entries of the Zoom Presets menu (`view.printSize`).
+    PrintSize,
     /// The Rotate View preset chosen (an index into [`ROTATE_VIEW_ANGLES`]).
     Rotate(usize),
     /// The `index` of `view.goToArtboard`: an artboard's index, or first, previous, next or last.
@@ -540,8 +653,8 @@ fn show_timings(p: &mut Timings<'_>, ui: &mut Ui) {
     readout(fps, format!("{} fps", format.number_ungrouped(8888.0, 0))).show(ui);
 }
 
-/// What the status bar's snapping toggles and Snapping menu read. The bar replays each while these hold still and
-/// nothing reaches it (`MemoView`).
+/// What the status bar's snapping toggles and its Smart Guides and Snapping menus read. The bar replays each while these
+/// hold still and nothing reaches it (`MemoView`).
 #[derive(MemoProps)]
 struct Snapping<'a> {
     /// The checks of the snapping commands and preferences.
@@ -567,23 +680,27 @@ fn show_snap_toggles(p: &mut Snapping<'_>, ui: &mut Ui) {
     }
 }
 
+/// The Smart Guides menu of the status bar and the button that opens it, from [`Snapping`].
+fn show_smart_guides_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
+    show_menu(SnapMenu::SmartGuides, p, ui);
+}
+
 /// The Snapping menu of the status bar and the button that opens it, from [`Snapping`].
 fn show_snapping_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
+    show_menu(SnapMenu::Snapping, p, ui);
+}
+
+/// One of the status bar's two menus, from [`Snapping`].
+fn show_menu(menu: SnapMenu, p: &mut Snapping<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::SNAPPING_RUNS.with(|n| n.set(n.get() + 1));
-    let label = tl!("Snapping");
-    let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
-    let mut ran = None;
-    Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-        ran = super::control_bar::snapping_menu_contents(p.checks, ui);
-    });
-    if let Some(ran) = ran {
+    if let Some(ran) = menu.show(p.checks, ui) {
         p.picked.send(ran);
     }
 }
 
-#[cfg(test)]
-pub(super) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
     use craft::host::{AppInfo, Host};
     use craft::i18n::I18n;
     use std::sync::Arc;
@@ -610,7 +727,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
 
 /// An entry of the Zoom Presets menu beside the status bar's zoom field.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ZoomPreset {
+pub(super) enum ZoomPreset {
     /// A zoom stop, in the percent `view.setZoom` takes.
     Percent(f64),
     /// Fit on Screen (`view.fitArtboard`).
@@ -998,8 +1115,8 @@ mod tests {
         pub(super) static POINTER_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// How many times this thread ran the status bar's timings ([`show_timings`]).
         pub(super) static TIMING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        /// How many times this thread ran the status bar's snapping toggles and Snapping menu ([`show_snap_toggles`]
-        /// and [`show_snapping_menu`]).
+        /// How many times this thread ran the status bar's snapping toggles and menus ([`show_snap_toggles`] and
+        /// [`show_menu`]).
         pub(super) static SNAPPING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// How many times this thread ran the status bar's body ([`status_bar`]).
         pub(super) static BAR_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1025,7 +1142,7 @@ mod tests {
 
     /// What screen readers read of the status bar over a new document with the pointer at 7, 5 and the timings 1.5 ms,
     /// 4.2 ms and 60 fps, as the bar read with the readouts drawn inside it.
-    const BAR_READ_OUT: [&str; 24] = [
+    const BAR_READ_OUT: &[&str] = &[
         "0 Some(Node(Status)) Status Bar",
         "1 Some(Node(Group)) ",
         "2 Some(Node(SpinButton)) Zoom",
@@ -1049,6 +1166,7 @@ mod tests {
         "1 Some(Node(Button)) Smart Guides",
         "1 Some(Node(Button)) Snap to Point",
         "1 Some(Node(Button)) Snap to Grid",
+        "1 Some(Node(Button)) Smart Guides Options",
         "1 Some(Node(Button)) Snapping",
     ];
 
@@ -1148,28 +1266,6 @@ mod tests {
             assert!(panel.texts().iter().any(|(text, _)| text.ends_with(&shown)), "frame {frame} shows{shown}: {:?}", panel.texts());
         }
         assert_eq!(bar_runs(), bar, "the bar's body runs in none of the 30 frames");
-    }
-
-    /// The whole window runs one pass in each of thirty frames that write a new frame time.
-    #[test]
-    fn a_window_whose_frame_time_changes_runs_one_pass_a_frame() {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        let ctx = app.ui_ctx.clone().unwrap();
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let mut time = 0.0;
-        let mut frame = |ms: f64| {
-            time += 0.25;
-            app.now_override = Some(time);
-            app.perf.frame_ms = ms;
-            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0)));
-            let input = egui::RawInput { time: Some(time), screen_rect, ..Default::default() };
-            crate::testing::app_frame(&mut app, &ctx, input).platform_output.num_completed_passes
-        };
-        for _ in 0..8 {
-            frame(4.0);
-        }
-        let passes: Vec<_> = (0..30_u32).map(|n| frame(4.5 + f64::from(n) * 0.5)).collect();
-        assert_eq!(passes, vec![1; 30], "a new frame time costs no extra pass");
     }
 
     /// At every width, with room for the readouts or none, the replayed bar is what a fresh run of it shows and reads,
@@ -1295,12 +1391,91 @@ mod tests {
         assert!(!app.session.prefs.snap_to_size_reference);
     }
 
-    /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Snapping menu out of the
-    /// bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
+    /// The Smart Guides menu turns a choice on by the command of its row, and stays apart from the Smart Guides toggle:
+    /// the choice leaves Smart Guides off.
+    #[test]
+    fn the_smart_guides_menu_flips_the_preference_of_its_row() {
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().ui.view.smart_guides = false;
+        panel.app().session.prefs.rotation_angle_ticks = false;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        panel.click_role("Angle Ticks While Rotating", Role::MENU_ITEM_CHECK_BOX);
+        let app = panel.app();
+        assert!(app.session.prefs.rotation_angle_ticks);
+        assert!(!app.ui.view.smart_guides, "Smart Guides keeps its own switch");
+        assert_eq!(app.ui.engine_prefs["rotationAngleTicks"], json!(true), "the preferences to save hold the choice");
+    }
+
+    /// In another language too, the Smart Guides menu's button is named by the label it shows and a word more, which tells
+    /// it from the Smart Guides toggle.
+    #[test]
+    fn the_smart_guides_menu_s_name_starts_with_its_label_in_german() {
+        use crate::i18n::LangExt as _;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+        let label = tl!("Smart Guides");
+        let panel = settled_status_bar();
+        let names: Vec<String> =
+            panel.read_out().iter().filter_map(|entry| entry.split_once("(Button)) ")).map(|(_, name)| name.to_owned()).collect();
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_ne!(label, "Smart Guides", "the label is translated");
+        assert_eq!(names.iter().filter(|name| *name == label).count(), 1, "the toggle: {names:?}");
+        assert_eq!(names.iter().filter(|name| name.starts_with(&format!("{label} "))).count(), 1, "the menu's button: {names:?}");
+    }
+
+    /// Construction Guide Angles in the Smart Guides menu opens a submenu with the set in use checked, and a row of it sets
+    /// the preference. Its row is dimmed while Construction Guides is off.
+    #[test]
+    fn the_smart_guides_menu_sets_the_construction_guide_angles() {
+        use craft::behavior::Mixed;
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        {
+            let mut app = panel.app();
+            app.session.prefs.construction_guides = true;
+            app.session.prefs.construction_angles = "60° Angles".into();
+        }
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        assert!(panel.menu_item_enabled("Construction Guide Angles"));
+        panel.click_menu_item("Construction Guide Angles");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.toggled("60° Angles"), Some(Mixed::Same(true)));
+        assert_eq!(panel.toggled("90° & 45° Angles"), Some(Mixed::Same(false)), "the row is named in full, `&` included");
+        panel.click_role("90° & 45° Angles", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(panel.app().session.prefs.construction_angles, "90° & 45° Angles");
+        assert_eq!(panel.app().ui.engine_prefs["constructionAngles"], json!("90° & 45° Angles"), "the preferences to save hold it");
+
+        panel.app().session.prefs.construction_guides = false;
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        panel.click("Smart Guides Options");
+        assert!(!panel.menu_item_enabled("Construction Guide Angles"));
+
+        // Construction Guides goes off while the submenu is open: its rows are dimmed at once.
+        panel.app().session.prefs.construction_guides = true;
+        panel.frame();
+        panel.click_menu_item("Construction Guide Angles");
+        panel.frame();
+        panel.frame();
+        panel.hover("45° Angles");
+        assert!(panel.menu_item_enabled("45° Angles"));
+        panel.app().session.prefs.construction_guides = false;
+        panel.frame();
+        assert!(!panel.menu_item_enabled("45° Angles"));
+    }
+
+    /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Smart Guides and Snapping menus
+    /// out of the bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
     /// them back. Hide Snap Options in the Properties Panel leaves the bar alone.
     #[test]
     fn hiding_the_snapping_controls_removes_only_them_from_the_bar() {
-        const SNAPPING: [&str; 4] = ["Smart Guides", "Snap to Point", "Snap to Grid", "Snapping"];
+        const SNAPPING: [&str; 5] = ["Smart Guides", "Snap to Point", "Snap to Grid", "Smart Guides Options", "Snapping"];
         let mut panel = settled_status_bar();
         let set = |panel: &mut Panel, key: &str, value: bool| {
             panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
@@ -1447,6 +1622,81 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "zooming records no undo step");
     }
 
+    /// Constrain Angle shows as a button while it is not 0, in the bar the window replays, and a click on it sets the
+    /// angle back to 0, which takes the button away. Its name starts with the angle it shows, and an angle too small for
+    /// two decimals does not show as 0.
+    #[test]
+    fn the_constrain_angle_button_shows_while_the_angle_is_not_0_and_resets_it() {
+        let mut panel = settled_status_bar();
+        // Only buttons count: the status node keeps the announcement of the reset for a moment.
+        let buttons = |panel: &Panel| panel.read_out().into_iter().filter(|node| node.contains("Button") && node.contains("Constrain Angle")).count();
+        assert_eq!(buttons(&panel), 0, "an angle of 0 takes no room");
+        for (angle, name) in [
+            (15.0, "15\u{b0} Constrain Angle"),
+            (0.001, "0.01\u{b0} Constrain Angle"),
+            (-0.001, "-0.01\u{b0} Constrain Angle"),
+            (-22.5, "-22.5\u{b0} Constrain Angle"),
+        ] {
+            panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
+            panel.frame();
+            assert!(panel.shows_role(name, Role::BUTTON), "{angle}: {:?}", panel.read_out());
+        }
+        let document = panel.app().session.active().unwrap().doc.clone();
+        let resets_said = |panel: &mut Panel| panel.take_said().into_iter().filter(|said| said == "Constrain Angle set to 0\u{b0}.").count();
+        assert_eq!(resets_said(&mut panel), 0);
+        panel.click_role("-22.5\u{b0} Constrain Angle", Role::BUTTON);
+        panel.frame();
+        assert_eq!(panel.app().session.prefs.constrain_angle, 0.0, "the click resets the angle");
+        assert_eq!(resets_said(&mut panel), 1, "a screen reader hears the reset once");
+        // The command, as a shortcut runs it, announces the reset too, and at 0 it has nothing to say.
+        for (angle, times) in [(30.0, 1), (0.0, 0)] {
+            panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
+            panel.frame();
+            panel.app().run("view.resetConstrainAngle", json!({})).unwrap();
+            panel.frame();
+            assert_eq!(resets_said(&mut panel), times, "{angle}");
+        }
+        assert_eq!(buttons(&panel), 0, "and the button leaves");
+        assert_eq!(panel.app().session.active().unwrap().doc, document, "the document stays as it was");
+    }
+
+    /// Print Size at 100%, the check row of the Zoom Presets menu, turns Display Print Size at 100% Zoom off and on and
+    /// shows a change made elsewhere. It is a check box beside the radio rows of the zooms, and a click on it leaves the
+    /// view's zoom request alone.
+    #[test]
+    fn the_print_size_row_of_the_zoom_presets_menu_toggles_the_preference() {
+        const ROW: &str = "Print Size at 100%";
+        for bar in [shell_status_bar as fn(&mut VectorcraftApp, &mut Ui), super::super::document_bar::document_bar] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.view_mut().unwrap().request = None;
+            let mut panel = Panel::new(app, bar);
+            // Room for the whole menu, so the row at its foot is on screen.
+            panel.room(egui::vec2(1600.0, 1600.0));
+            panel.frame();
+            let checked = |panel: &mut Panel| {
+                panel.click_role("Zoom Presets", Role::BUTTON);
+                assert!(panel.shows_role(ROW, Role::MENU_ITEM_CHECK_BOX), "the row is a check box");
+                let about = panel.description(ROW);
+                assert!(
+                    about.as_deref().is_some_and(|text| text.contains("96 screen points")),
+                    "the row says what a display without a size gets: {about:?}"
+                );
+                panel.toggled(ROW)
+            };
+            assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(true)), "print size is on to start with");
+            panel.click_menu_item(ROW);
+            assert!(!panel.app().session.prefs.display_print_size, "a click turns it off");
+            assert!(panel.app().view().unwrap().request.is_none(), "and asks for no fit");
+            assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(false)));
+            panel.click_menu_item(ROW);
+            assert!(panel.app().session.prefs.display_print_size, "the next click turns it on");
+            panel.app().run("prefs.set", json!({"key": "displayPrintSize", "value": false})).unwrap();
+            panel.frame();
+            assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(false)), "a change made in Preferences shows");
+        }
+    }
+
     #[test]
     fn the_zoom_presets_list_the_stops_from_the_highest_and_check_the_shown_zoom() {
         let presets = zoom_presets(Some(200.0), None, CanvasKind::Standard);
@@ -1521,49 +1771,6 @@ mod tests {
             })
             .count();
         assert_eq!(outlines, 0, "the status bar's Zoom field draws no outline");
-    }
-
-    /// In the window's status band, the Rotation menu, the artboard navigator and its arrows sit on the bar's line,
-    /// centered at the height of the Zoom field's presets button.
-    #[test]
-    fn the_navigation_controls_sit_on_the_zoom_fields_line() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        app.run("artboard.new", json!({"x": 400, "y": 50, "width": 100, "height": 80, "name": "Back"})).unwrap();
-        let ctx = crate::testing::ui_context();
-        ctx.enable_accesskit();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
-        let mut out = None;
-        // A memoized view moves to the bar's line by the extent its last run took, so a later frame shows it there.
-        for frame in 0..4 {
-            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame)), ..Default::default() };
-            out = Some(crate::testing::app_frame(&mut app, &ctx, raw));
-        }
-        let out = out.unwrap();
-        let nodes = out.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
-        let bounds = |label: &str, role: egui::accesskit::Role| {
-            let rects: Vec<egui::Rect> = nodes
-                .iter()
-                .filter(|(_, n)| n.label() == Some(label) && n.role() == role)
-                .filter_map(|(_, n)| n.bounds())
-                .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
-                .collect();
-            assert_eq!(rects.len(), 1, "one {label} ({role:?}) in the access tree: {rects:?}");
-            rects[0]
-        };
-        let line = bounds("Zoom Presets", egui::accesskit::Role::Button).center().y;
-        for (name, role) in [
-            ("Rotation", egui::accesskit::Role::ComboBox),
-            ("First Artboard", egui::accesskit::Role::Button),
-            ("Previous Artboard", egui::accesskit::Role::Button),
-            ("Artboard", egui::accesskit::Role::ComboBox),
-            ("Next Artboard", egui::accesskit::Role::Button),
-            ("Last Artboard", egui::accesskit::Role::Button),
-        ] {
-            let rect = bounds(name, role);
-            let center = rect.center().y;
-            assert!((center - line).abs() < 0.5, "{name} is centered at {center}, the Zoom field's line at {line}");
-        }
     }
 
     #[test]

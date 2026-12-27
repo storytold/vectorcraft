@@ -6,7 +6,7 @@
 //! edit is one undo step that the cancel takes back, and the tool's next shape keeps its option.
 //! For the tool's next shape, a highlighted Shape entry applies only once it is chosen.
 
-use craft::behavior::EditEvents;
+use craft::behavior::{EditEvent, EditEvents, GestureId};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, clicked};
 use craft::ui::display::{Divider, Text};
@@ -94,15 +94,41 @@ fn number(events: EditEvents<Option<f64>>, to: impl Fn(f64) -> Value) -> EditEve
     events.map(|v| v.map(&to))
 }
 
-/// Runs `addon.pathtools.shape.set` with `p` on the selected shape `id`.
-fn set(app: &mut VectorcraftApp, id: NodeId, p: &Value) {
+/// The W or H gesture in progress and the point its values keep in place.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Resize {
+    gesture: GestureId,
+    /// The `reference` of `addon.pathtools.shape.set`; none keeps the shape's center.
+    reference: Option<usize>,
+}
+
+/// The `reference` a W or H value of `gesture` sends. The Transform panel and the Control bar share
+/// one reference point locator, and W and H keep the point of the shape's bounding box chosen there
+/// in place. With anchors direct-selected the locator shows their box, so the shape keeps its center
+/// instead (none). Each value of a gesture keeps the point its first one kept: that one clears the
+/// direct-selected anchors.
+fn resize_reference(app: &mut VectorcraftApp, gesture: Option<GestureId>) -> Option<usize> {
+    if let Some(resize) = app.ui.parametric_shape_resize.filter(|resize| Some(resize.gesture) == gesture) {
+        return resize.reference;
+    }
+    let reference = (!anchors_selected(app)).then_some(app.ui.transform_panel.reference_point);
+    app.ui.parametric_shape_resize = gesture.map(|gesture| Resize { gesture, reference });
+    reference
+}
+
+/// Runs `addon.pathtools.shape.set` with `p`, a value of `gesture` or a step of its own (none), on
+/// the selected shape `id`.
+fn set(app: &mut VectorcraftApp, id: NodeId, gesture: Option<GestureId>, p: &Value) {
     let mut p = p.clone();
     p["id"] = json!(id.0);
-    // The Transform panel and the Control bar share one reference point locator. W and H
-    // keep the point of the shape's bounding box chosen there in place. With anchors
-    // direct-selected the locator shows their box, so the shape keeps its center instead.
-    if p.get("width").or_else(|| p.get("height")).is_some() && !anchors_selected(app) {
-        p["reference"] = json!(app.ui.transform_panel.reference_point);
+    if p.get("width").or_else(|| p.get("height")).is_some()
+        && let Some(reference) = resize_reference(app, gesture)
+    {
+        p["reference"] = json!(reference);
+        // The locator's point is on the box the canvas shows.
+        if app.session.prefs.bounding_box_stays_square {
+            p["basis"] = json!("page");
+        }
     }
     run(app, "addon.pathtools.shape.set", p);
 }
@@ -194,9 +220,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             for event in shape.iter().chain(edits.iter().flatten()) {
                 apply_event(app, event, &EditPath::Scope, &mut |app, p: &Option<Value>, _| {
                     if let Some(p) = p {
-                        set(app, id, p);
+                        set(app, id, event.id(), p);
                     }
                 });
+                if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+                    app.ui.parametric_shape_resize.take_if(|resize| Some(resize.gesture) == event.id());
+                }
             }
         }
         // The value each field holds after its events: a cancel's is the opening value. A Shape entry
@@ -224,42 +253,7 @@ mod tests {
     use egui::{Key, Modifiers};
     use vectorcraft_tools::{PointerEvent, PointerKind};
 
-    /// The text fields with what each test types: the tool kind that shows the field, its label, its option key and
-    /// the text typed.
-    const TYPED: [(&str, &str, &str, &str); 9] = [
-        ("gear", "W", "width", "160"),
-        ("gear", "H", "height", "40"),
-        ("gear", "Count", "count", "9"),
-        ("gear", "Rotation", "rotation", "30"),
-        ("gear", "Tooth Height", "a", "50"),
-        ("arrow", "Shaft", "b", "70"),
-        ("gear", "Corner Radius", "radius", "7"),
-        ("ellipse", "Slice Start", "sliceStart", "30"),
-        ("ring", "Slice End", "sliceEnd", "120"),
-    ];
-
-    fn app(kind: &str) -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        app.run("tool.setOption", json!({"tool": tool::ID, "values": {"kind": kind}})).unwrap();
-        app
-    }
-
-    /// `app` with a shape of `kind` drawn and selected.
-    fn app_with_shape(kind: &str) -> (VectorcraftApp, NodeId) {
-        let mut app = app(kind);
-        let params = json!({"kind": kind, "center": [150, 150], "width": 100, "height": 80, "radius": 2});
-        let id = NodeId(app.run("addon.pathtools.shape.create", params).unwrap()["id"].as_u64().unwrap());
-        (app, id)
-    }
-
-    fn shape_of(app: &VectorcraftApp, id: NodeId) -> ParametricShape {
-        app.session.active().and_then(|st| st.doc.node(id)).and_then(read).unwrap()
-    }
-
-    fn undo_len(app: &VectorcraftApp) -> usize {
-        app.session.active().unwrap().history.undo.len()
-    }
+    include!("../../tests/support/addons/pathtools/shape/tests.rs");
 
     /// The tool's next shape from the tool options `options`.
     fn next_shape(options: &Value) -> ParametricShape {
@@ -278,17 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn slice_fields_are_available_for_shapes_that_slice() {
-        for (kind, visible) in [("rectangle", true), ("ellipse", true), ("polygon", true), ("star", true), ("ring", true), ("gear", false)] {
-            let panel = Panel::new(app(kind), show);
-            assert_eq!(panel.shows("Slice Start"), visible, "{kind}");
-            assert_eq!(panel.shows("Slice End"), visible, "{kind}");
-        }
-    }
-
-    #[test]
     fn canceling_a_next_shape_field_restores_the_tool_option_and_enter_keeps_it() {
-        for (kind, label, key, text) in TYPED {
+        for &(kind, label, key, text) in TYPED {
             for cancel in [false, true] {
                 let mut panel = Panel::new(app(kind), show);
                 let before = panel.app().session.tool_options_of(tool::ID);
@@ -350,89 +335,94 @@ mod tests {
         assert_eq!(chosen["kind"], json!("bubble"), "Enter chooses the highlighted kind");
     }
 
+    /// `app_with_shape("gear")` with one of its anchors direct-selected and the top-left reference point chosen.
+    fn app_with_selected_anchor() -> (VectorcraftApp, NodeId) {
+        let (mut app, id) = app_with_shape("gear");
+        app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        app.ui.transform_panel.reference_point = 0;
+        assert!(anchors_selected(&app));
+        (app, id)
+    }
+
+    /// The first value of a size edit clears the direct-selected anchors, and the later ones still keep the
+    /// shape's center. The next edit keeps the reference point, which the locator then shows on the shape's box.
     #[test]
-    fn canceling_a_selected_shape_field_restores_the_shape_and_enter_is_one_undo_step() {
-        for (kind, label, _, text) in TYPED {
-            for cancel in [false, true] {
-                let (app, id) = app_with_shape(kind);
-                let mut panel = Panel::new(app, show);
-                let options = panel.app().session.tool_options_of(tool::ID);
-                let doc = panel.app().session.active().unwrap().doc.clone();
-                let before = shape_of(&panel.app(), id);
-                let undo = undo_len(&panel.app());
-                panel.click_role(label, Role::SPIN_BUTTON);
+    fn every_value_of_a_size_edit_keeps_the_center_with_anchors_direct_selected() {
+        for label in ["W", "H"] {
+            let (app, id) = app_with_selected_anchor();
+            let mut panel = Panel::new(app, show);
+            let before = shape_of(&panel.app(), id);
+            let size = |shape: &ParametricShape| if label == "W" { shape.width } else { shape.height };
+            let undo = undo_len(&panel.app());
+            panel.click_role(label, Role::SPIN_BUTTON);
+            for value in [160.0, 40.0, 120.0] {
                 panel.key(Key::A, Modifiers::COMMAND);
-                panel.type_text(text);
+                panel.type_text(&value.to_string());
                 panel.frame();
-                let proposed = shape_of(&panel.app(), id);
-                assert_ne!(proposed, before, "{label} changes the shape while typing");
-                if cancel {
-                    panel.key(Key::Escape, Modifiers::NONE);
-                } else {
-                    panel.key(Key::Enter, Modifiers::NONE);
-                }
-                panel.frame();
-                assert!(panel.shows(label), "{label}: the panel stays open");
-                let app = panel.app();
-                if cancel {
-                    assert_eq!(shape_of(&app, id), before, "{label} restores the shape on Escape");
-                    assert_eq!(app.session.active().unwrap().doc, doc, "{label}: Escape leaves the document as it was");
-                    assert_eq!(undo_len(&app), undo, "{label}: Escape leaves no undo step");
-                } else {
-                    assert_eq!(shape_of(&app, id), proposed, "{label}: Enter keeps the edit");
-                    assert_eq!(undo_len(&app), undo + 1, "{label}: the edit is one undo step");
-                }
-                assert_eq!(app.session.tool_options_of(tool::ID), options, "{label} leaves the tool's next shape alone");
+                let typed = shape_of(&panel.app(), id);
+                assert!((size(&typed) - value).abs() < 1e-6, "{label} changes the shape while typing: {typed:?}");
+                assert!(typed.center.distance(before.center) < 1e-6, "{label} {value}: the center moved to {:?}", typed.center);
             }
+            assert!(!anchors_selected(&panel.app()), "{label}: the edit clears the direct-selected anchors");
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            let was = {
+                let mut app = panel.app();
+                let committed = shape_of(&app, id);
+                assert!(committed.center.distance(before.center) < 1e-6, "{label}: Enter keeps the center: {committed:?}");
+                assert_eq!(undo_len(&app), undo + 1, "{label}: the edit is one undo step");
+                assert!(app.ui.parametric_shape_resize.is_none(), "{label}: Enter ends the resize");
+                app.selection_box().unwrap().reference_point(0)
+            };
+            panel.type_into(label, "60");
+            let mut app = panel.app();
+            let next = shape_of(&app, id);
+            assert!((size(&next) - 60.0).abs() < 1e-6, "{label}: the next edit resizes the shape: {next:?}");
+            let moved = app.selection_box().unwrap().reference_point(0).distance(was);
+            assert!(moved < 1e-6, "{label}: the next edit moved the reference point {moved} pt");
+            assert!(next.center.distance(before.center) > 1.0, "{label}: the next edit moves the center: {next:?}");
         }
     }
 
+    /// With Keep Bounding Box Square to the Page on, W keeps the reference point of the box that the canvas
+    /// shows, square to the page, for a shape turned after it was drawn.
     #[test]
-    fn a_selected_shape_field_left_empty_ends_its_undo_step() {
-        let (app, id) = app_with_shape("gear");
+    fn a_size_edit_keeps_the_reference_point_of_a_box_kept_square() {
+        let (mut app, _) = app_with_shape("gear");
+        app.run("object.rotate", json!({"angle": 30})).unwrap();
+        app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": true})).unwrap();
+        app.ui.transform_panel.reference_point = 0;
+        let was = app.selection_box().unwrap();
+        assert_eq!(was.angle, 0.0);
         let mut panel = Panel::new(app, show);
-        let undo = undo_len(&panel.app());
-        let before = shape_of(&panel.app(), id);
-        panel.click_role("W", Role::SPIN_BUTTON);
-        panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("160");
-        panel.frame();
-        let typed = shape_of(&panel.app(), id);
-        assert!((typed.width - 160.0).abs() < 1e-9, "W changes the shape while typing: {typed:?}");
-        panel.key(Key::A, Modifiers::COMMAND);
-        panel.key(Key::Backspace, Modifiers::NONE);
-        panel.key(Key::Enter, Modifiers::NONE);
-        panel.frame();
-        let mut app = panel.app();
-        assert_eq!(shape_of(&app, id), before, "an emptied field puts back the width from before the typing");
-        assert_eq!(undo_len(&app), undo + 1, "the edit is one undo step");
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-        assert_eq!(undo_len(&app), undo + 2, "the next edit is a step of its own");
+        panel.type_into("W", "160");
+        let now = panel.app().selection_box().unwrap();
+        assert!(now.rect.width() > was.rect.width() + 1.0, "{was:?} became {now:?}");
+        assert!(now.reference_point(0).distance(was.reference_point(0)) < 1e-6, "{was:?} became {now:?}");
     }
 
     #[test]
-    fn canceling_a_selected_shape_kind_restores_the_shape_and_enter_is_one_undo_step() {
+    fn an_emptied_or_canceled_size_field_puts_back_the_shape_with_anchors_direct_selected() {
         for cancel in [false, true] {
-            let (app, id) = app_with_shape("gear");
+            let (app, id) = app_with_selected_anchor();
             let mut panel = Panel::new(app, show);
             let before = shape_of(&panel.app(), id);
-            let undo = undo_len(&panel.app());
-            panel.click_role("Shape", Role::COMBO_BOX);
-            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.click_role("W", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("160");
             panel.frame();
-            let proposed = shape_of(&panel.app(), id);
-            assert_ne!(proposed.kind, before.kind, "the highlighted entry previews the kind");
-            panel.key(if cancel { Key::Escape } else { Key::Enter }, Modifiers::NONE);
-            panel.frame();
-            assert!(panel.shows("Shape"), "the panel stays open");
-            let app = panel.app();
+            assert_ne!(shape_of(&panel.app(), id), before, "W changes the shape while typing");
             if cancel {
-                assert_eq!(shape_of(&app, id), before, "Escape restores the kind");
-                assert_eq!(undo_len(&app), undo, "Escape leaves no undo step");
+                panel.key(Key::Escape, Modifiers::NONE);
             } else {
-                assert_eq!(shape_of(&app, id).kind, proposed.kind, "Enter keeps the kind");
-                assert_eq!(undo_len(&app), undo + 1, "the choice is one undo step");
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.key(Key::Backspace, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
             }
+            panel.frame();
+            let app = panel.app();
+            assert_eq!(shape_of(&app, id), before, "the shape is where and as large as it was, canceled: {cancel}");
+            assert!(app.ui.parametric_shape_resize.is_none(), "the resize ends, canceled: {cancel}");
         }
     }
 }

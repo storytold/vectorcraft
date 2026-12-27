@@ -27,9 +27,9 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Weak};
 
-use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, SelectionChange, keyed};
+use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, keyed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
@@ -52,6 +52,7 @@ use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, Nu
 
 use crate::VectorcraftApp;
 use crate::panels::paragraph::BulletGlyph;
+use crate::tab_picks::picked_tab;
 
 use super::host::preview_canvas;
 use super::preview::LivePreview;
@@ -94,6 +95,20 @@ impl ListTab {
         match self {
             ListTab::Bullets => TABS[0],
             ListTab::Numbers => TABS[1],
+        }
+    }
+
+    /// The strip of the Bullets and Numbers tabs, which shows this tab and sets it to the one picked.
+    fn pick(&mut self, ui: &mut Ui) {
+        let tabs = [(ListTab::Bullets, tl!("Bullets")), (ListTab::Numbers, tl!("Numbers"))];
+        let source = keyed(&tabs[..], |tab: &(ListTab, &'static str)| tab.0).with_text(|tab| Cow::Borrowed(tab.1));
+        let out = TabStrip::new(tl!("Bullets and Numbering")).kind(TabKind::Text).shown(*self).natural_height(true).show_items(
+            ui,
+            &source,
+            &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)),
+        );
+        if let Some(tab) = picked_tab(out, Some(&*self)) {
+            *self = tab;
         }
     }
 }
@@ -284,7 +299,7 @@ impl BulletsDialog {
     /// The tabs, the Level field, the presets of the shown tab and the Position group.
     fn body(&mut self, ui: &mut Ui) {
         Stack::new().show(ui, |ui, _| {
-            self.tabs(ui);
+            self.tab.pick(ui);
             Field::new(tl!("Level:")).id_salt("listLevel").show(ui, |ui, _| self.level(ui));
             match self.tab {
                 ListTab::Bullets => self.bullet_tab(ui),
@@ -298,24 +313,6 @@ impl BulletsDialog {
                     .show(ui, |ui, _| self.indent(ui, "firstLineIndent", tl!("First Line Indent:")));
             });
         });
-    }
-
-    /// The Bullets and Numbers tabs.
-    fn tabs(&mut self, ui: &mut Ui) {
-        let tabs = [(ListTab::Bullets, tl!("Bullets")), (ListTab::Numbers, tl!("Numbers"))];
-        let source = keyed(&tabs[..], |tab: &(ListTab, &'static str)| tab.0).with_text(|tab| Cow::Borrowed(tab.1));
-        let out = TabStrip::new(tl!("Bullets and Numbering")).kind(TabKind::Text).shown(self.tab).natural_height(true).show_items(
-            ui,
-            &source,
-            &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)),
-        );
-        for event in out.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(&picked) = keys.last()
-            {
-                self.tab = picked;
-            }
-        }
     }
 
     /// The Level field: the paragraphs' list level, 1 to 9, blank where they differ.
@@ -620,6 +617,8 @@ impl StackDialog for BulletsDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(tab, fields);
+
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         if field == "tab" {
             self.tab = value.as_str().and_then(ListTab::of).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
@@ -780,6 +779,32 @@ mod tests {
             .unwrap();
         app.run("select.set", json!({"ids": [id]})).unwrap();
         id
+    }
+
+    /// A refused batch leaves out a list field that the paragraphs do not have.
+    #[test]
+    fn a_refused_batch_adds_no_list_field() {
+        let (mut app, _) = app();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let before = fields(&app);
+        assert!(before.get("bullet").is_none(), "{before}");
+        crate::dialogs::batch::refused_in::<BulletsDialog>(&app, &[("bullet", json!("square")), ("tab", json!("nowhere"))]);
+        assert_eq!(fields(&app), before);
+    }
+
+    /// In a strip too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_the_numbers_tab() {
+        let shown = std::rc::Rc::new(std::cell::Cell::new(ListTab::Bullets));
+        let drawn = std::rc::Rc::clone(&shown);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+            let mut tab = drawn.get();
+            tab.pick(ui);
+            drawn.set(tab);
+        });
+        panel.pick_hidden_tab("Numbers");
+        assert_eq!(shown.get(), ListTab::Numbers);
     }
 
     #[test]

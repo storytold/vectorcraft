@@ -477,6 +477,46 @@ impl Selection {
     pub fn add_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         self.each(ids, false);
     }
+    /// [`Self::add_all`], with each of `ids` selected whole: the direct-selected anchors and
+    /// segments of its own path and of the paths inside it are cleared. The key object, guide or
+    /// anchor stays.
+    pub fn add_all_whole(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        self.add_all(ids.iter().copied());
+        if self.anchors.is_empty() && self.segments.is_empty() {
+            return;
+        }
+        let ids: HashSet<NodeId> = ids.into_iter().collect();
+        for around in self.picked_ancestries(doc) {
+            if around.iter().any(|x| ids.contains(x))
+                && let Some(path) = around.last()
+            {
+                self.anchors.remove(path);
+                self.segments.remove(path);
+            }
+        }
+    }
+    /// For each path with direct-selected anchors or segments, the ids from its layer down to it,
+    /// all found with one search of the tree.
+    fn picked_ancestries(&self, doc: &Document) -> Vec<Vec<NodeId>> {
+        let found = doc.index_paths(self.anchors.keys().chain(self.segments.keys()).copied());
+        found.values().filter_map(|p| doc.ancestry_at(p)).collect()
+    }
+    /// Is only a part of the object `id` itself selected: direct-selected anchors or segments, its
+    /// type path, an object of its dynamic symbol's art or one of its objects on a path? The
+    /// anchors and segments of a path inside `id` are not looked at
+    /// ([`Self::with_picked_paths`]).
+    pub fn is_part_selected(&self, id: NodeId) -> bool {
+        self.anchors.contains_key(&id)
+            || self.segments.contains_key(&id)
+            || self.type_paths.contains(&id)
+            || self.symbol_part.as_ref().is_some_and(|p| p.instance == id)
+            || (self.on_path_member.is_some() && self.objects == [id])
+    }
+    /// The paths with direct-selected anchors or segments, and every object and layer around them.
+    pub fn with_picked_paths(&self, doc: &Document) -> HashSet<NodeId> {
+        self.picked_ancestries(doc).into_iter().flatten().collect()
+    }
     /// [`Self::toggle`] for each of `ids` in order, going through the selected objects once. An id
     /// listed twice is removed and then added again at the end. Removing objects keeps the remaining
     /// type paths selected as type paths; adding an object ends that mode.
@@ -586,6 +626,21 @@ impl Selection {
             return None;
         }
         craft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
+    }
+    /// The angle the selection's bounding box stands at in `doc` (counter-clockwise degrees): the
+    /// one the outermost selected objects share ([`Document::bbox_angle`]), so an object inside
+    /// another selected one adds none. 0 when their angles differ, and with direct-selected
+    /// anchors, whose box ([`Self::anchor_bounds`]) is square to the page.
+    pub fn box_angle(&self, doc: &Document) -> f64 {
+        // The first anchor found settles it. The bounds of the whole objects count only without one.
+        let mut anchors = self.anchors.iter().filter_map(|(id, set)| match &doc.node(*id)?.kind {
+            NodeKind::Path { path, .. } => set.iter().find_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)),
+            _ => None,
+        });
+        if anchors.next().is_some() || self.anchor_bounds(doc, false).is_some() {
+            return 0.0;
+        }
+        doc.bbox_angle(&crate::hit::outermost(doc, &self.objects))
     }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
@@ -710,10 +765,10 @@ impl Selection {
             self.key_anchor = None;
         }
         // A selected part needs its instance selected alone, with no guides, its symbol dynamic
-        // and the object still in the symbol's art as a path, compound path or type, where neither
-        // it nor a group or layer around it is hidden, locked or a template.
+        // and the object still in the symbol's art as a path, compound path, type or symbol
+        // instance, where neither it nor a group or layer around it is hidden, locked or a template.
         let editable_part = |art: &crate::Node, path: &[u32]| {
-            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::takes_part_paint)
+            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::selectable_part)
                 && (0..=path.len())
                     .all(|k| crate::symbol_overrides::part(art, &path[..k]).is_some_and(|n| n.visible && !n.locked && !n.is_template()))
         };

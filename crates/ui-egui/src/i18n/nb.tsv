@@ -212,7 +212,7 @@
 	All Categories	Alle kategorier
 	All Layers	Alle lag
 	All Rasterized Regions	Alle rasteriserte områder
-	All Scripts	Alle skript
+	All Scripts	Alle skriftsystemer
 	All Slices	Alle oppdelinger
 	All Text Objects	Alle tekstobjekter
 	All Tools	Alle verktøy
@@ -557,7 +557,7 @@
 	CMYK Color	CMYK-farge
 	CMYK Equivalents	CMYK-ekvivalenter
 	CMYK Images	CMYK-bilder
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-farger skrives ut med sine egne verdier. Når dette er av, går de også gjennom fargeinnstillingene.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-farger skrives ut med sine egne verdier. Når dette er av, går de også gjennom fargeinnstillingene.
 	CMYK profile in effect	CMYK-profil i bruk
 	CSS Properties	CSS-egenskaper
 	Calligraphic	Kalligrafisk
@@ -801,7 +801,7 @@
 	Complete	Fullstendig
 	Complexity:	Kompleksitet:
 	Composite	Kompositt
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Komposittfarger konverteres til den; separasjoner separeres med den når det er en CMYK-profil.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Komposittfarger konverteres til den; separasjoner separeres med den når det er en CMYK-profil.
 	Compound	Sammensatt
 	Compound 2	Sammensatt 2
 	Compound Path	Sammensatt bane
@@ -1706,6 +1706,188 @@
 	Font Technology	Skriftteknologi
 	Font:	Skrift:
 	Fonts	Skrifter
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Bruk {style}
+	Available to all apps	Tilgjengelig for alle apper
+	Cancel the download	Avbryt nedlastingen
+	Cancel the download of {style}	Avbryt nedlastingen av {style}
+	Couldn't save where this family should be available: {error}	Kunne ikke lagre hvor denne familien skal være tilgjengelig: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Beholdt i systemets skriftmappe fordi kopiene er endret: {files}
+	Couldn't copy to your system's fonts folder: {error}	Kunne ikke kopiere til systemets skriftmappe: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Ikke kopiert til systemets skriftmappe: {file} finnes der allerede
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Ikke kopiert til systemets skriftmappe: {file} har allerede skriftnavnet {name}
+	Couldn't download	Kunne ikke laste ned
+	Couldn't install	Kunne ikke installere
+	Couldn't remove	Kunne ikke fjerne
+	Couldn't update system fonts	Kunne ikke oppdatere systemskrifter
+	Designed by {designer}	Utformet av {designer}
+	Downloading	Laster ned
+	Install All	Installer alle
+	Install for All Apps	Installer for alle apper
+	More Install All options	Flere alternativer for «Installer alle»
+	Install for Craft Apps Only	Installer bare for Craft-apper
+	Install {style}	Installer {style}
+	Installed on this system	Installert på dette systemet
+	Installing	Installerer
+	Keep in Craft apps only	Behold bare i Craft-apper
+	Kept in Craft apps only	Bare tilgjengelig i Craft-apper
+	Languages · {n}	Språk · {n}
+	{list} and {n} more	{list} og {n} til
+	License	Lisens
+	License text	Lisenstekst
+	Loading…	Laster…
+	Make available to all apps	Gjør tilgjengelig for alle apper
+	No styles	Ingen stiler
+	Not curated	Ikke gjennomgått
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Denne familien kommer fra en kilde du har lagt til ({url}). Craft gjennomgår verken skriftene i kilden eller lisensene deres.
+	Select a font to see its styles.	Velg en skrift for å se stilene.
+	Notice	Juridisk merknad
+	Only in Craft apps: {reason}	Bare i Craft-apper: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Forhåndsvisning laster ned denne skriften ({size}) for denne økten uten å installere den.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Fjern alle
+	Remove {style}	Fjern {style}
+	Removing	Fjerner
+	Retry	Prøv igjen
+	Show License Text	Vis lisenstekst
+	Show Notice	Vis juridisk merknad
+@plural	{n} style|{n} styles	{n} stil|{n} stiler
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} stil installert|{n} stiler installert
+	Some styles haven't been copied to your system's fonts folder yet	Noen stiler er ikke kopiert til systemets skriftmappe ennå
+	System fonts are removed with your system's own font tools.	Systemskrifter fjernes med systemets egne skriftverktøy.
+	Remove it with your system's font tools	Fjern den med systemets skriftverktøy
+	Updating system fonts	Oppdaterer systemskrifter
+	Upstream: {url}	Opprinnelig prosjekt: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kunne ikke fjerne kopier fra systemets skriftmappe: {error}
+	Preview of {family} unavailable	Forhåndsvisning av {family} er ikke tilgjengelig
+	Unavailable	Ikke tilgjengelig
+	Add a source	Legg til en kilde
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	En kilde du legger til selv, er ikke gjennomgått: Legg bare til indekser du stoler på. Hver skrift blir likevel kontrollert mot indeksen sin før den brukes.
+	Added. It downloads once downloads are allowed.	Lagt til. Kilden lastes ned når nedlastinger er tillatt.
+	Allow downloads to update	Tillat nedlastinger for å oppdatere
+	Changed since added	Endret siden den ble lagt til
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Indeksen på denne adressen er ikke den som først ble lastet ned derfra. Kontroller kilden før du installerer fra den.
+	The source couldn't be added: {error}	Kunne ikke legge til kilden: {error}
+	The source couldn't be removed: {error}	Kunne ikke fjerne kilden: {error}
+	Downloading the sources…	Laster ned kildene…
+@plural	{n} family|{n} families	{n} familie|{n} familier
+	Index address	Indeksadresse
+	Font list from {date}	Skriftliste fra {date}
+	Remove {source}	Fjern {source}
+	Font sources	Skriftkilder
+	Update sources	Oppdater kilder
+	All categories	Alle kategorier
+	All sources	Alle kilder
+	Allow Downloads	Tillat nedlastinger
+	Allow font downloads	Tillat nedlasting av skrifter
+	Answer the question about downloads first.	Svar på spørsmålet om nedlastinger først.
+	Any language	Alle språk
+	Any script	Alle skriftsystemer
+	Apply {family}	Bruk {family}
+	Cancel the download of {family}	Avbryt nedlastingen av {family}
+	Families	Skriftfamilier
+	Clear Filters	Fjern filtre
+	Clear Search	Tøm søket
+	Keep fonts in Craft apps only	Behold skrifter bare i Craft-apper
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Av: «Installer» kopierer også skrifter til systemets skriftmappe, for alle apper. Skrifter som allerede er installert, beholder sin egen innstilling.
+	From each font's source, only when you install or preview a font.	Fra kilden til hver skrift, og bare når du installerer eller forhåndsviser en skrift.
+	Downloads are off	Nedlastinger er slått av
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Skrifter som ikke er installert, viser en prøve når du har forhåndsvist dem. Ingenting lastes ned før du tillater det.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filtre begrenser listen. Fjern dem for å søke i alle skrifter.
+@plural	Filters: {n} on|Filters: {n} on	Filtre: {n} på|Filtre: {n} på
+	Hide installed fonts	Skjul installerte skrifter
+	The font indexes can't be read: {error}	Skriftindeksene kan ikke leses: {error}
+	Install {family}	Installer {family}
+	Fonts you install from Browse go here, for every Craft app.	Skrifter du installerer fra «Bla gjennom», havner her, for alle Craft-apper.
+	Installed from {source}	Installert fra {source}
+	The {source} family of this name is installed. Install offers to replace it.	Familien med dette navnet fra {source} er installert. «Installer» lar deg erstatte den.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Alle Craft-apper bruker skriftene i skriftlageret. Systemskrifter legges til og fjernes med systemets egne skriftverktøy.
+	Nothing is installed until you allow downloads.	Ingenting installeres før du tillater nedlastinger.
+	Can't open the font list	Kan ikke åpne skriftlisten
+	The list on this computer is damaged. Your installed fonts still work.	Listen på denne datamaskinen er skadet. De installerte skriftene dine virker fortsatt.
+	A newer font list couldn't be used in full, so the list in use stays.	En nyere skriftliste kunne ikke brukes fullt ut, så listen som er i bruk, beholdes.
+	A newer font list needs an app update.	En nyere skriftliste krever en oppdatering av appen.
+	A newer font list failed its check, so it wasn't used.	En nyere skriftliste besto ikke kontrollen og ble derfor ikke brukt.
+	The font list offered is older than the one in use, so it wasn't used.	Skriftlisten som ble tilbudt, er eldre enn den som er i bruk, og ble derfor ikke brukt.
+	Couldn't check for a newer font list. Showing the built-in list.	Kunne ikke se etter en nyere skriftliste. Viser den innebygde listen.
+	Couldn't check for a newer font list. Showing the list from {date}.	Kunne ikke se etter en nyere skriftliste. Viser listen fra {date}.
+	Loading fonts…	Laster inn skrifter…
+	Looking for installed fonts…	Ser etter installerte skrifter…
+	More options for {family}	Flere alternativer for {family}
+	{shown} of {total} families	{shown} av {total} familier
+	No installed fonts match	Ingen installerte skrifter samsvarer
+	No fonts match	Ingen skrifter samsvarer
+	No fonts match “{text}”	Ingen skrifter samsvarer med «{text}»
+	This family comes from a source you added. Craft doesn't review it.	Denne familien kommer fra en kilde du har lagt til. Craft gjennomgår den ikke.
+	You're offline	Du er frakoblet
+	Samples load when you reconnect.	Prøvene lastes inn når du er tilkoblet igjen.
+	Font previews are unavailable	Forhåndsvisning av skrifter er ikke tilgjengelig
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Får ikke kontakt med forhåndsvisningsserveren {server}: {error}. Kontroller adressen i Innstillinger → Avansert.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % av {size}
+	Remove…	Fjern…
+	Try {family} again	Prøv {family} igjen
+	Same name installed	Samme navn er installert
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	En skrift som er installert utenfor skriftlageret, har dette navnet. Fjern den med systemets skriftverktøy for å installere denne.
+	Sample Text	Prøvetekst
+@id	fontsBrowse.script	Skriftsystem
+	Browse	Bla gjennom
+	Category	Kategori
+	Install	Installer
+	Installed	Installert
+@id	fontsBrowse.tabInstalled	Installerte
+	Source	Kilde
+	Sample	Prøve
+	System	System
+	Text	Tekst
+	Font Details	Skriftdetaljer
+@id	fontsPanel.display	Displayskrift
+@id	fontPicker.scriptFilter	Skriftsystem
+@id	fontPicker.classScript	Skriveskrift
+	Search fonts	Søk etter skrifter
+	Search installed fonts	Søk i installerte skrifter
+	Selected text	Merket tekst
+	Sentence	Setning
+	Show Details	Vis detaljer
+	Show Installed	Vis installerte
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} skriftkilde kunne ikke lastes inn|{n} skriftkilder kunne ikke lastes inn
+	Try Again	Prøv igjen
+	Try another name.	Prøv et annet navn.
+	Your text	Din tekst
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} er på {size} og kommer fra {source}. Svaret ditt gjelder for alle ArtCraft-apper.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} er på {size} og kommer fra {host}, serveren til {source}, en kilde du har lagt til. Svaret ditt gjelder for alle ArtCraft-apper.
+	Allow font downloads?	Vil du tillate nedlasting av skrifter?
+	Downloads stay allowed until you turn them off.	Nedlastinger er tillatt til du slår dem av.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager laster ned {family} ({size}) fra {source} og kontrollerer hver fil før den brukes.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager laster ned {family} ({size}) fra {host}, serveren til {source}, en kilde du har lagt til, og kontrollerer hver fil før den brukes.
+	Download from {source}?	Vil du laste ned fra {source}?
+	The Craft apps only setting couldn't be applied: {error}	Kunne ikke ta i bruk innstillingen «Bare i Craft-apper»: {error}
+	Download canceled.	Nedlastingen ble avbrutt.
+	{family} is installed.	{family} er installert.
+	Font store	Skriftlager
+	Handwriting	Håndskrift
+	Monospace	Fast bredde
+	There are no font files to remove.	Det finnes ingen skriftfiler å fjerne.
+	Not Now	Ikke nå
+	Only you can make this change, with your own click or key press. An automation client can't.	Bare du kan gjøre denne endringen, med ditt eget klikk eller tastetrykk. En automatiseringsklient kan ikke gjøre det.
+	{family} couldn't be removed: {error}	Kunne ikke fjerne {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft-apper slutter å bruke denne skriften. Dokumenter som bruker den, viser en annen skrift i stedet.
+	Remove {family}?	Vil du fjerne {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} er allerede installert fra {installed}. Vil du erstatte den med versjonen fra {source}?
+	Replace {family}?	Vil du erstatte {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} fra {installed} holder på å bli installert. Når det er ferdig, kan du erstatte den med versjonen fra {source}.
+	A font from {installed} is being removed. Try again when that finishes.	En skrift fra {installed} holder på å bli fjernet. Prøv igjen når det er ferdig.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	En skrift som er installert utenfor skriftlageret, har allerede samme navn som {family} eller en av stilene i familien, og skriftlageret kan ikke erstatte den. Hvis du vil installere versjonen fra {source}, må du først fjerne den andre skriften med systemets skriftverktøy.
+	{family} can't be installed	{family} kan ikke installeres
+	Sans serif	Seriffløs
+	Serif	Seriff
+	The download setting couldn't be saved: {error}	Kunne ikke lagre nedlastingsinnstillingen: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Skriftene for {families} kunne ikke oppdateres i systemets skriftmappe. Åpne en familie for å se hvorfor.
+	Your system's fonts folder couldn't be updated: {error}	Kunne ikke oppdatere systemets skriftmappe: {error}
 	Fonts in Document	Skrifter i dokumentet
 	Fonts in Document: {count}	Skrifter i dokumentet: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Skrifter med lisens som ikke tillater innbygging, kopieres ikke.
@@ -1980,7 +2162,7 @@
 	Horizontal Scale	Horisontal skalering
 	Horizontal Scale %	Horisontal skalering %
 	Horizontal:	Horisontal:
-	How colours outside the press's gamut are separated.	Hvordan farger utenfor trykkpressens fargeomfang separeres.
+	How colors outside the press's gamut are separated.	Hvordan farger utenfor trykkpressens fargeomfang separeres.
 	Hue	Fargetone
 	Hue Shift	Fargetoneskifte
 	Hue/Saturation	Fargetone/metning

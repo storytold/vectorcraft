@@ -13,21 +13,25 @@
 //! ([`available`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+pub(crate) use vectorcraft_ui_dialogs::placing::Taken;
 
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::ImagePolicies;
-use vectorcraft_engine::cmd::links::{EmbedJob, EmbedRead};
+use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::background::Lane;
 use crate::export_progress::Shown;
-use crate::sysclip::{CopySource, DecodedCopy};
+use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
 /// What was read: one file to place (and where new art went when it was placed), the files to load
 /// the place cursor with (and whether they ask for their import options when placed), a bitmap
@@ -166,8 +170,11 @@ struct Chain {
 
 /// What a paste whose bitmap was decoded off the UI thread pastes.
 enum Pasted {
-    /// The bitmap's type and the image read from it.
-    Image(&'static str, Result<ImageRead, String>),
+    /// The bitmap's type, the image read from it, and whether it pastes because the vector art
+    /// beside it couldn't be read.
+    Image(&'static str, Result<ImageRead, String>, bool),
+    /// Vector art read from its bytes.
+    Art(ArtPaste),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
     /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects.
@@ -205,6 +212,8 @@ pub struct Pending {
     pub hidden: bool,
     /// [`crate::export_progress::now`] when the read started.
     pub(crate) started: f64,
+    /// The read waits for the installed fonts' first scan.
+    fonts: Arc<AtomicBool>,
     /// What stays alive until this entry is removed ([`Placing::keep_next`]).
     _keep: Option<Box<dyn std::any::Any + Send>>,
     /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
@@ -299,6 +308,13 @@ pub struct Placing {
     pub(crate) reading: std::sync::Arc<Reading>,
 }
 
+impl Placing {
+    /// Does the paste that runs now take the internal clipboard as it is?
+    pub(crate) fn takes_internal_clipboard(&self) -> bool {
+        self.adopted
+    }
+}
+
 /// Unit tests: how many reads run now and the most that ran at once.
 #[cfg(test)]
 #[derive(Default)]
@@ -339,7 +355,7 @@ impl Reading {
 
 /// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
 /// A stopped lane leaves a closed result channel.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
     if p.ready.is_some() {
@@ -519,12 +535,17 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
         let pasted = flavour.map(|flavour| {
             flavour.map(|f| match f {
-                crate::sysclip::SystemPaste::Copy(copy) => Pasted::Copy(copy),
-                crate::sysclip::SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
+                SystemPaste::Copy(copy) => Pasted::Copy(copy),
+                SystemPaste::Art(art) => Pasted::Art(art),
+                SystemPaste::Picture(f) => {
                     let (mime, read) = crate::sysclip::read_bitmap(f);
-                    Pasted::Image(mime, read)
+                    Pasted::Image(mime, read, true)
                 }
-                crate::sysclip::SystemPaste::Flavour(f) => Pasted::Flavour(f),
+                SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
+                    let (mime, read) = crate::sysclip::read_bitmap(f);
+                    Pasted::Image(mime, read, false)
+                }
+                SystemPaste::Flavour(f) => Pasted::Flavour(f),
             })
         });
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
@@ -565,7 +586,10 @@ fn spawn_labeled(
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
     let token = CancelToken::new();
-    let done = read_on_lane(app, false, scope.clone(), token.clone(), read);
+    // What is placed keeps the type its import makes: it is set in the installed fonts.
+    let fonts = Arc::<AtomicBool>::default();
+    let wait = FontWait::current().waiting().noting(Arc::clone(&fonts));
+    let done = read_on_lane(app, false, scope.clone(), token.clone(), move || wait.run(read));
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
     let select_on_failure = app.placing.select_on_failure.take();
@@ -584,6 +608,7 @@ fn spawn_labeled(
         token,
         hidden: false,
         started,
+        fonts,
         _keep: keep,
         select_on_failure,
     });
@@ -694,18 +719,18 @@ enum Again {
     Copy(CopySource, std::sync::Arc<vectorcraft_color::cms::Cms>),
     /// The bitmap a paste brings.
     Image(ImageWork),
-    /// The images a place or an embed takes in.
+    /// The images a place takes in.
     Policies(ImagePolicies),
-    /// The images of an embed whose files were read again since.
-    Images(EmbedJob),
+    /// The images an embed takes in, as the document shows them now.
+    Images(ImagePolicies, EmbedShown),
 }
 
 /// When the color settings of the first read's document have changed since it was read, makes again
 /// what follows them (the copy or bitmap of a paste, the images of a placed file or of an embed) off
-/// the UI thread, from what was read → whether it does. So it makes the images of an embed whose
-/// files Update Link or a data set read again meanwhile. The read keeps its place: what was started
-/// after it is placed after it. The work runs on the thread that reads placed files, before the
-/// reads that wait there.
+/// the UI thread, from what was read → whether it does. It also makes the images of an embed whose
+/// files Update Link or a data set read again meanwhile, and reads again the files of those that show
+/// their preview since an undo. The read keeps its place: what was started after it is placed after
+/// it. The work runs on the thread that reads placed files, before the reads that wait there.
 fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(p) = app.placing.pending.first_mut() else { return false };
     let Some(st) = app.session.documents().iter().find(|st| st.uid == p.doc && st.reverts == p.reverts) else { return false };
@@ -716,15 +741,15 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
     let again = match &mut p.ready {
         Some(Ok(Read::Paste(paste))) => match &mut paste.pasted {
             Ok(Some(Pasted::Copy(decoded))) => copy(&mut decoded.source),
-            Ok(Some(Pasted::Image(_, Ok(read)))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
+            Ok(Some(Pasted::Image(_, Ok(read), _))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
             Ok(None) => paste.clipboard.imported.as_ref().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
             _ => None,
         },
         Some(Ok(Read::Answered(paste))) => copy(&mut paste.waiting.source),
         Some(Ok(Read::Place(read, _))) => Some(ImagePolicies::of(&st.doc)).filter(|now| !read.follows(now)).map(Again::Policies),
         Some(Ok(Read::Embed(read, _))) => {
-            let now = ImagePolicies::of(&st.doc);
-            if read.follows(&now) { read.left_to_make(st).map(Again::Images) } else { Some(Again::Policies(now)) }
+            let (now, shown) = (ImagePolicies::of(&st.doc), read.shown_in(st));
+            (!read.covers(&shown) || !read.follows(&now)).then_some(Again::Images(now, shown))
         }
         _ => None,
     };
@@ -771,8 +796,7 @@ fn made_again(read: Read, again: Again) -> Result<Read, String> {
             Read::Paste(paste)
         }
         (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
-        (Read::Embed(read, run), Again::Policies(now)) => Read::Embed(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
-        (Read::Embed(read, run), Again::Images(job)) => Read::Embed(Box::new(read.with(job.read().map_err(|e| e.to_string())?)), run),
+        (Read::Embed(read, run), Again::Images(now, shown)) => Read::Embed(Box::new(read.with_shown(now, shown).map_err(|e| e.to_string())?), run),
         (read, _) => read,
     })
 }
@@ -785,7 +809,10 @@ pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag end
 fn pastes(r: &Result<Read, String>) -> bool {
     match r {
         Ok(Read::Paste(paste)) => {
-            matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(_))))
+            matches!(
+                paste.pasted,
+                Ok(None | Some(Pasted::Image(_, Ok(_), _) | Pasted::Art(ArtPaste { read: Ok(_), .. }) | Pasted::Flavour(_) | Pasted::Copy(_)))
+            )
         }
         Ok(Read::Answered(_)) => true,
         _ => false,
@@ -844,7 +871,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     if p.paste {
         let error = match &r {
             Ok(Read::Paste(paste)) => match &paste.pasted {
-                Err(e) | Ok(Some(Pasted::Image(_, Err(e)))) => Some(e.as_str()),
+                Err(e) | Ok(Some(Pasted::Image(_, Err(e), _) | Pasted::Art(ArtPaste { read: Err(e), .. }))) => Some(e.as_str()),
                 _ => None,
             },
             Err(e) => Some(e.as_str()),
@@ -884,6 +911,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             .place_queue_read(read)
             .map(|r| {
                 crate::place::show_thumbnails(app, &r, asks);
+                crate::place::report_thumbnails(app, &r);
                 None
             })
             .map_err(|e| e.to_string()),
@@ -931,6 +959,11 @@ impl Placed {
     /// The status of `file.place` reply `r`, read right after the place.
     pub(crate) fn of(app: &VectorcraftApp, r: &Value) -> Self {
         Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
+    }
+
+    /// A place of art that is no editable clip group, with `warnings`.
+    pub(crate) fn with_warnings(warnings: Vec<String>) -> Self {
+        Placed { warnings, clip_group: false }
     }
 
     /// Show it in the status bar: the first warning, with how many there are, and all of them in the
@@ -1024,7 +1057,12 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     // What another app copied replaces the internal clipboard; the formats of the app's last copy then
     // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
-        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
+        Ok(Some(Pasted::Image(mime, read, instead))) => app.adopt_image_read(mime, paste.center, read).inspect(|()| {
+            if instead {
+                app.show_picture_instead(Vec::new());
+            }
+        }),
+        Ok(Some(Pasted::Art(art))) => app.adopt_art(art, paste.center),
         Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
         Ok(Some(Pasted::Copy(copy))) => {
             app.adopt_copy(*copy.clip, &copy.report);
@@ -1107,16 +1145,6 @@ pub(crate) fn cancel_swatch_paste(app: &mut VectorcraftApp) {
         }
         finish_chain(app, waiting.chain);
     }
-}
-
-/// What a question a deferred paste waits on answered this pass.
-pub(crate) enum Taken {
-    /// The user answered; the value has the keys `command`, `params`, `deferred` and `asked`.
-    Answered(Value),
-    /// The question closed without an answer.
-    Cancelled,
-    /// The question is still open.
-    Open,
 }
 
 /// The questions a paste asks before it runs, which differ in the param that holds the answer and
@@ -1244,6 +1272,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         token: CancelToken::new(),
         hidden: false,
         started,
+        fonts: Arc::default(),
         _keep: None,
         select_on_failure: None,
     };
@@ -1277,6 +1306,14 @@ fn rechecked(app: &mut VectorcraftApp, id: &str, mut params: Value, recheck: Opt
     params
 }
 
+/// Runs paste `id` with the answered `params`: a paste into type goes on in the Type tool.
+fn run_confirmed(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if id == crate::panels::character::TYPE_PASTE {
+        return crate::panels::character::answered_type_paste(app, &params);
+    }
+    app.run(id, params)
+}
+
 /// Run the command confirmed by the deferred paste's Swatch Conflict or Paste Profile Mismatch
 /// dialog, asking again first when `recheck` finds that the question has changed.
 pub(crate) fn confirm_swatch_paste(
@@ -1292,7 +1329,7 @@ pub(crate) fn confirm_swatch_paste(
             return Err("the deferred paste is no longer available".into());
         }
         let params = rechecked(app, id, params, recheck);
-        return app.run(id, params);
+        return run_confirmed(app, id, params);
     }
     let Some(waiting) = app.placing.swatch_paste.take() else { return app.run(id, params) };
     let Some(index) = app.session.documents().iter().position(|st| st.uid == waiting.doc) else {
@@ -1323,7 +1360,7 @@ pub(crate) fn confirm_swatch_paste(
     // The question checked again with the clipboard and document the paste runs with.
     let params = rechecked(app, id, params, recheck);
     app.placing.adopted = true;
-    let result = app.run(id, params);
+    let result = run_confirmed(app, id, params);
     app.placing.adopted = false;
     // The paste asked again (Swatch Conflict after Paste Profile Mismatch, or the same question
     // about what changed): it stays deferred, in the context it was given in.
@@ -1408,7 +1445,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let more = waiting.len() - 1;
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(&first.label)),
-        step: if first.embed { tl!("Converting colors…") } else { tl!("Reading the file…") }.to_string(),
+        step: if first.embed { tl!("Converting colors…").to_string() } else { crate::opening::reading_step(first.fonts.load(Ordering::Acquire)) },
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
@@ -1419,4 +1456,4 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

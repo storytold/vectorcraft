@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, Rect, Shape};
+use vectorcraft_color::cms::Model;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::{Color, Freeform, Gradient, GradientKind, GradientPaint, Paint};
@@ -16,15 +17,25 @@ use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::stroke_geometry::{Slice, gradient_slices};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::paints::{SPREAD, curve_as_stops, writable_gradient};
+use super::copies::anchor_count;
+use super::meshes::patch_objects;
+use super::paints::{MIXES_PAST_LIMIT, SPREAD, STOP_MIXES, curve_as_stops, writable_gradient};
 use super::{MAX_NEST, Writer, Xy};
+use crate::ai_editing::AiVersion;
+use crate::ai_ops::without_mixed_inks;
+use crate::gradient_midpoints::written_runs;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
+const MIXES_PAST_PIECE_BUDGET: &str = "stroke gradients omit the stops that show spot inks printed over each other when the stroke pieces can't hold all of them, and those pieces are not linked to a gradient swatch, in the editing data for other apps";
 
-/// The most patches along the longer side of the box a freeform gradient's mesh covers, and the
+/// The most even patches along the longer side of the box a freeform gradient's mesh covers, and the
 /// least size of one, in document units.
 const FREEFORM_PATCHES: f64 = 16.0;
 const LEAST_PATCH: f64 = 2.0;
+/// How far past the box a freeform gradient is placed on the shape it paints reaches, in document
+/// units, before the mesh gets a line where the colors start to run on ([`mesh_lines`]): more than
+/// the outline of a stroke is off by.
+const EDGE_PAST: f64 = 0.05;
 /// The most patches of all the freeform gradients in a file. Past it they are their average color.
 pub(super) const MAX_FREEFORM_PATCHES: usize = 262_144;
 /// Flattening tolerance of the path a stroke's pieces follow, how far they reach past the stroke's
@@ -56,7 +67,7 @@ impl Writer<'_> {
         }
         let b = painted_box(bounds)?;
         let freeform = g.freeform_on(b).into_owned();
-        if self.v14 && see_through(&freeform) {
+        if !self.version.holds(15) && see_through(&freeform) {
             return None;
         }
         let geom = GradientGeom { start: b.origin(), end: Point::new(b.x1, b.y1), aspect: 1.0, focal: None };
@@ -67,10 +78,10 @@ impl Writer<'_> {
     /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
     /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
-        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_fits(m)) else {
+        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_writable(m)) else {
             return false;
         };
-        let Some(left) = self.freeform_patches.checked_sub(mesh.rows as usize * mesh.cols as usize) else { return false };
+        let Some(left) = self.freeform_patches.checked_sub(patch_objects(&mesh)) else { return false };
         let Some(art) = self.fitted_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))]) else { return false };
         self.freeform_patches = left;
         (self.wrote_gradient_art, self.wrote_freeform) = (true, true);
@@ -84,18 +95,18 @@ impl Writer<'_> {
 
     /// A mesh over box `area` whose points take the colors freeform gradient `g` has there: mixed
     /// in the model its points share, in inks when they differ in a CMYK document, as the canvas
-    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's.
+    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's, and so
+    /// are RGB colors in a CMYK document. On a side where `area` reaches more than [`EDGE_PAST`] past
+    /// the box `g` is placed on, the mesh has a line where the colors start to run on, so none from
+    /// farther in show past it.
     fn freeform_mesh(&self, area: Rect, g: &GradientPaint) -> Option<GradientMesh> {
         let on = g.geom.map_or(area, |at| Rect::from_points(at.start, at.end));
-        let area = painted_box(area)?;
-        let longer = area.width().max(area.height());
+        let shape = painted_box(area)?;
+        let longer = shape.width().max(shape.height());
         // A little past the shape, so its edge doesn't lie on the mesh's.
-        let area = area.inflate(longer * 0.01, longer * 0.01);
+        let area = shape.inflate(longer * 0.01, longer * 0.01);
         let across = (longer / LEAST_PATCH).ceil().clamp(2.0, FREEFORM_PATCHES);
-        let steps = |len: f64| {
-            let n = (across * len / area.width().max(area.height())).ceil().clamp(2.0, across) as u32;
-            (0..=n).map(|i| f64::from(i) / f64::from(n)).collect::<Vec<f64>>()
-        };
+        let steps = |len: f64| (across * len / area.width().max(area.height())).ceil().clamp(2.0, across) as u32;
         let (cms, model, intent) = (&self.cms, self.doc.color_mode.model(), self.cms.settings().intent);
         let mut freeform = g.freeform_on(on);
         if freeform.shared_model().is_none() && self.doc.color_mode == ColorMode::Cmyk {
@@ -103,12 +114,40 @@ impl Writer<'_> {
                 p.color = cms.convert(&p.color, model, intent);
             }
         }
-        let field = freeform.model_field(spread_scale(on));
+        // Past the box the gradient is placed on, the colors at its edge run on, as on the canvas,
+        // which draws an opacity mask's art in screen colors. A symbol's or pattern's definition,
+        // which masks and other art share, has the colors of the other art.
+        let in_inks = self.doc.color_mode == ColorMode::Cmyk && self.mask_level.is_none();
+        let field = freeform.model_field(spread_scale(on)).padded(on, freeform.page_grid(on, 1.0, in_inks));
+        // Just past the edge, where the colors are those that run on.
+        let edge = field.edge_box().unwrap_or(on).inflate(on.width() * 1e-6, on.height() * 1e-6);
+        let us = mesh_lines(
+            steps(area.width()),
+            [(shape.x0 < on.x0 - EDGE_PAST, edge.x0), (shape.x1 > on.x1 + EDGE_PAST, edge.x1)]
+                .map(|(past, x)| past.then(|| (x - area.x0) / area.width())),
+        );
+        let vs = mesh_lines(
+            steps(area.height()),
+            [(shape.y0 < on.y0 - EDGE_PAST, edge.y0), (shape.y1 > on.y1 + EDGE_PAST, edge.y1)]
+                .map(|(past, y)| past.then(|| (y - area.y0) / area.height())),
+        );
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
-        Some(GradientMesh::from_grid(&steps(area.width()), &steps(area.height()), &place, &|_, _, p| {
+        // Past the edge the canvas of an RGB document mixes the outer cells' display colors, not their
+        // Lab colors. RGB, CMYK and gray points keep the mix of their own numbers there.
+        let lab_shown = self.doc.color_mode == ColorMode::Rgb && field.model() == Some(Model::Lab);
+        Some(GradientMesh::from_grid(&us, &vs, &place, &|_, _, p| {
+            if lab_shown {
+                let (shown, opacity) = field.display_sample(p);
+                let [r, g, b] = cms.srgb_to_rgb(shown);
+                return (Color::rgb(r, g, b), opacity);
+            }
             let (color, opacity) = field.sample(p);
-            let lab = matches!(color, Color::Lab { .. });
-            (if lab { cms.convert(&color, model, intent) } else { color }, opacity)
+            let other = match color {
+                Color::Lab { .. } => true,
+                Color::Rgb { .. } => self.doc.color_mode == ColorMode::Cmyk,
+                _ => false,
+            };
+            (if other { cms.convert(&color, model, intent) } else { color }, opacity)
         }))
     }
 
@@ -123,8 +162,8 @@ impl Writer<'_> {
         // The whole ramp, as a linear gradient that pads.
         let linear = Gradient { kind: GradientKind::Linear, ..g.gradient.clone() };
         let spread = linear.is_spread();
-        let stops = curve_as_stops(&linear);
-        let ramp = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS);
+        let stops = curve_as_stops(&linear, self.doc);
+        let ramp = written_runs(&stops, self.doc);
         if !writable_gradient(&ramp) {
             return false;
         }
@@ -134,9 +173,23 @@ impl Writer<'_> {
         if pieces.is_empty() || pieces.len() > most {
             return false;
         }
-        // A stroke whose gradient is a swatch's keeps its pieces linked to it.
-        let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
-        let Some((art, shown)) = piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS.min(self.piece_stops)) else { return false };
+        // Stops that mix a spot ink with process inks are in process colors before the ramp is cut.
+        let ramp: &Gradient = &ramp;
+        let stops_left = MAX_PIECE_STOPS.min(self.piece_stops);
+        let nodes = |ramp: &Gradient| {
+            // A stroke whose gradient is a swatch's keeps its pieces linked to it.
+            let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.clone()) };
+            piece_nodes(&pieces, &whole, grow, s.overprint, stops_left)
+        };
+        let mut process = without_mixed_inks(self.doc, ramp, crate::import::MAX_GRADIENT_STOPS);
+        let mut art = nodes(process.as_ref().map_or(ramp, |(process, _)| process));
+        // Pieces that can't hold the stops added between two spot inks are written without them.
+        let past_piece_budget = art.is_none() && process.is_some();
+        if past_piece_budget {
+            process = without_mixed_inks(self.doc, ramp, 0);
+            art = nodes(process.as_ref().map_or(ramp, |(process, _)| process));
+        }
+        let Some((art, shown)) = art else { return false };
         let Some(art) = self.fitted_art(outline, FillRule::NonZero, art) else { return false };
         self.piece_stops -= shown;
         self.wrote_gradient_art = true;
@@ -147,6 +200,14 @@ impl Writer<'_> {
         if spread {
             self.warn(SPREAD);
         }
+        if let Some((_, left_out)) = process {
+            self.warn(STOP_MIXES);
+            if past_piece_budget {
+                self.warn(MIXES_PAST_PIECE_BUDGET);
+            } else if left_out {
+                self.warn(MIXES_PAST_LIMIT);
+            }
+        }
         self.warn(GRADIENT_ART);
         self.clipped_art(&art, xy);
         true
@@ -155,8 +216,9 @@ impl Writer<'_> {
     /// The members of the group that [`Self::clipped_art`] writes `art` in: the clipping path
     /// `path` (filled by `rule`) and `art`, or in art cut to a clipping object what that object and
     /// `path` cut out of the paths of `art`. `None`, with a warning, when the group and its members
-    /// don't all fit within the object limit ([`Self::take_objects`]): some of the pieces alone
-    /// would leave part of the shape unpainted, where its average color may still fit.
+    /// don't all fit within the limits on objects and, in a copy of art, on the anchors of copies
+    /// ([`Self::take_art`]): some of the pieces alone would leave part of the shape unpainted, where
+    /// its average color may still fit.
     fn fitted_art(&mut self, path: &PathData, rule: FillRule, art: Vec<Node>) -> Option<Vec<Arc<Node>>> {
         let members: Vec<Arc<Node>> = if self.clip.is_some() {
             let region = self.cut(path, rule);
@@ -177,11 +239,20 @@ impl Writer<'_> {
             }
             std::iter::once(clip).chain(art).map(Arc::new).collect()
         };
-        // The group is an object too.
+        // The group is an object too, and a mesh counts as its patches.
         let count = members.iter().fold(1_usize, |n, m| {
-            n.saturating_add(m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())))
+            n.saturating_add(match &m.kind {
+                NodeKind::Mesh(mesh) => patch_objects(mesh),
+                _ => m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())),
+            })
         });
-        if self.objects.saturating_add(count) > self.max_objects {
+        let anchors = members.iter().fold(0_usize, |n, m| {
+            let own = m.path_data().map_or(0, |p| anchor_count(&p.subpaths));
+            // A piece that nothing is left of isn't written.
+            let look = if own == 0 { 0 } else { self.look_text(m.appearance.fill(), m.appearance.stroke()) };
+            n.saturating_add(own).saturating_add(look)
+        });
+        if !self.has_art_room(count, anchors) {
             self.warn(super::OBJECT_LIMIT);
             return None;
         }
@@ -215,17 +286,30 @@ impl Writer<'_> {
 }
 
 /// Is `n` painted with a freeform gradient or a gradient along or across its stroke, which this
-/// module may write as a group of its own? A freeform gradient that overprints, and in version 14
-/// data (`v14`) one with a see-through point, is always its average color ([`Writer::freeform_kept`]).
-/// One without points of its own gets them on the box it paints, so it may be art there whatever its
-/// stops' opacities.
-pub(super) fn holds_gradient_art(n: &Node, v14: bool) -> bool {
+/// module may write as a group of its own? A freeform gradient that overprints, and in the data of a
+/// `version` before 15 one with a see-through point, is always its average color
+/// ([`Writer::freeform_kept`]). One without points of its own gets them on the box it paints, so it
+/// may be art there whatever its stops' opacities.
+pub(super) fn holds_gradient_art(n: &Node, version: AiVersion) -> bool {
     super::visible_items(n).iter().any(|i| {
         let freeform = matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform
             && !i.overprint()
-            && !(v14 && g.freeform.as_ref().is_some_and(see_through)));
+            && !(!version.holds(15) && g.freeform.as_ref().is_some_and(see_through)));
         freeform || matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
     })
+}
+
+/// Where the lines of a mesh cross it, from 0 to 1: `n` even steps, and a line at each of `edges`
+/// inside the mesh. An even line less than a hundredth of a step from one of those is left out, as
+/// a patch between them could be too narrow to read back.
+fn mesh_lines(n: u32, edges: [Option<f64>; 2]) -> Vec<f64> {
+    let edges: Vec<f64> = edges.into_iter().flatten().filter(|at| *at > 0.0 && *at < 1.0).collect();
+    let near = 0.01 / f64::from(n);
+    let even = (0..=n).filter(|&i| i == 0 || i == n || edges.iter().all(|at| (f64::from(i) / f64::from(n) - at).abs() >= near));
+    let mut lines: Vec<f64> = even.map(|i| f64::from(i) / f64::from(n)).collect();
+    lines.extend(edges);
+    lines.sort_by(f64::total_cmp);
+    lines
 }
 
 /// Has freeform gradient `f` a point that isn't opaque, which version 14's meshes can't hold?
@@ -386,6 +470,73 @@ mod tests {
         let part = linked_span(&g, 0.0, 0.6);
         let stops: Vec<(Color, Option<&str>)> = part.stops.iter().map(|s| (s.color, s.swatch.as_deref())).collect();
         assert_eq!(stops, [(RED, Some("Red Ink")), (RED, Some("Red Ink")), (BLUE, None), (BLUE, None)]);
+    }
+
+    /// A mesh's edges are lines among its even ones, which stay beside them unless an edge is all but
+    /// on one; an edge that isn't inside the mesh adds none.
+    #[test]
+    fn a_mesh_has_lines_at_its_edges_among_the_even_ones() {
+        assert_eq!(mesh_lines(4, [None, None]), [0.0, 0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(mesh_lines(4, [Some(0.1), Some(0.76)]), [0.0, 0.1, 0.25, 0.5, 0.75, 0.76, 1.0]);
+        assert_eq!(mesh_lines(4, [Some(0.001), Some(0.7501)]), [0.0, 0.001, 0.25, 0.5, 0.7501, 1.0]);
+        assert_eq!(mesh_lines(2, [Some(-0.1), Some(1.0)]), [0.0, 0.5, 1.0]);
+    }
+
+    /// In a copy of art, a stroke whose pieces have more anchors than there is room for is its outline
+    /// in its average color, and no art is left out. With room for just those anchors it is its pieces.
+    #[test]
+    fn a_stroke_without_room_for_the_anchors_of_its_pieces_is_its_average_color() {
+        // GUARDS: the pieces that fit were written, and the copy was left out for the others.
+        let doc = Document::new(200.0, 100.0);
+        let path = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0));
+        let stroked = Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Stroke(along(4.0))], ..Default::default() });
+        // The anchors written with room for `room`, whether the stroke is its pieces and whether it is
+        // its average color.
+        let copy = |room: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            (w.copied, w.max_copied_anchors) = (1, room);
+            w.node(&stroked);
+            assert_eq!((w.left_out, w.missing_anchors), (0, 0), "room for {room}");
+            let warned = |text: &str| w.warnings.iter().any(|x| x == text);
+            (w.copied_anchors, warned(GRADIENT_ART), warned(super::super::GRADIENTS))
+        };
+        let (all, ..) = copy(super::super::MAX_COPIED_ANCHORS);
+        assert_eq!(copy(all), (all, true, false));
+        let (outline, pieces, average) = copy(all - 1);
+        assert!(outline > 0 && outline < all, "{outline} anchors of {all}");
+        assert_eq!((pieces, average), (false, true));
+    }
+
+    /// The pieces of a stroke whose gradient runs from a stop that mixes a spot ink with process
+    /// inks to one of another spot ink show the colors of the two printed over each other. Without
+    /// room for their stops they are written without them, with a warning, not as the average color.
+    #[test]
+    fn a_strokes_pieces_keep_the_overlap_of_two_inks_while_its_stops_fit() {
+        let mut doc = Document::new(200.0, 100.0);
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        for name in ["First", "Second"] {
+            doc.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(black), global: true, spot: true });
+        }
+        let ink = |offset, name: &str| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, black) };
+        let mixed = GradientStop { plates: Some([0.3, 0.0, 0.0, 0.0]), color: Color::cmyk(0.3, 0.0, 0.0, 1.0), ..ink(0.0, "First") };
+        let g = Gradient::new(GradientKind::Linear, vec![mixed, ink(1.0, "Second")]);
+        let st = StrokeLayer { paint: Paint::Gradient(Box::new(GradientPaint::new(g))), ..along(4.0) };
+        let path = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0));
+        let stroked = Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+        // The stops the pieces show with room for `room`, and whether some were left out.
+        let written = |room: usize| {
+            let mut w = Writer { piece_stops: room, ..Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)) };
+            w.node(&stroked);
+            let warned = |text: &str| w.warnings.iter().any(|x| x == text);
+            assert!(warned(GRADIENT_ART) && warned(STOP_MIXES) && !warned(super::super::GRADIENTS), "room for {room}: {:?}", w.warnings);
+            assert!(!warned(MIXES_PAST_LIMIT), "room for {room}: {:?}", w.warnings);
+            (room - w.piece_stops, warned(MIXES_PAST_PIECE_BUDGET))
+        };
+        let (all, left_out) = written(MAX_FILE_STOPS);
+        assert!(all > 60 && !left_out, "{all} stops");
+        assert_eq!(written(all), (all, false));
+        let (fewer, left_out) = written(all - 1);
+        assert!(fewer < 30 && left_out, "{fewer} of {all} stops");
     }
 
     /// The mesh patches and piece stops of an opacity mask's art are free again when the mask is

@@ -1,5 +1,6 @@
-//! Placed and raster art in the script object model: `Document.placedItems` and
-//! `Document.rasterItems`, and the members of `PlacedItem` and `RasterItem`, as the help pages
+//! Placed and raster art in the script object model: `placedItems` and `rasterItems` of a document
+//! (those of a layer or group list its own images, through `layers.rs`), and the members of
+//! `PlacedItem` and `RasterItem`, as the help pages
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItem/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/RasterItems/> and
@@ -14,7 +15,9 @@
 //!   places the file linked; after that, and on every other placed item, `file` is read-only and
 //!   `relink(file)` changes it. Every other member of an item with no file throws
 //!   [`FILE_REQUIRED`]; an item with no file is not in the document and is dropped when the run
-//!   ends.
+//!   ends. An item from a layer's or group's `placedItems` goes on top of that layer's or group's
+//!   contents; `add()` throws for one that takes no art, and when the layer or group was deleted or
+//!   stopped taking art before `file` is assigned, the assignment throws and places nothing.
 //! - A file to place or relink is a `File` the script may read ([`crate::file_access::ScriptGate`])
 //!   that holds an image, of at most [`MAX_PLACED_BYTES`]. Its size is read before any of it is.
 //! - `PlacedItem.file` throws `Script file access denied`, without the path, when the script may
@@ -55,7 +58,7 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, file_ref, file_ref_
 use super::{
     Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, boolean, class, colors, command,
     command_value, doc_of, doc_ref, edit_item, editable, find_doc, float, frame, get, item_of, item_ref, method, named, num, on_doc, page_items,
-    property, returns, text, typed, typename_of, variables, whole, with_doc,
+    property, returns, text, typed, variables, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -104,10 +107,12 @@ pub(super) struct State {
 }
 
 /// A `PlacedItems.add()` result: its document, how many times that document had been reverted then,
-/// and its image once `file` placed one.
+/// the layer or group whose `placedItems` made it (`None`: the document's), and its image once
+/// `file` placed one.
 struct Pending {
     uid: u64,
     reverts: u64,
+    container: Option<NodeId>,
     bound: Option<NodeId>,
 }
 
@@ -192,13 +197,35 @@ fn list_doc(h: &Host, a: &[Data], placed: bool) -> Result<Doc, HostError> {
     doc_of(h, arg(a, 0), collection(placed))
 }
 
+/// The `PlacedItems` or `RasterItems` of a layer or group, whose members are in `layers.rs`.
+fn scoped(a: &[Data], placed: bool) -> Option<super::layers::ScopedArt> {
+    super::layers::scoped_art(a, collection(placed))
+}
+
+fn list_typename(h: &Host, a: &[Data], placed: bool) -> Answer {
+    scoped(a, placed).map_or_else(|| Ok(text(collection(placed))), |s| s.typename(h, a))
+}
+
 fn list_length(h: &Host, a: &[Data], placed: bool) -> Answer {
+    if let Some(s) = scoped(a, placed) {
+        return s.length(h, a);
+    }
     let doc = list_doc(h, a, placed)?;
     let n = with_doc(h, doc, |_, st| images(h, st, placed).map(|l| l.len()))?;
     Ok(num(float(n as u64)))
 }
 
+fn list_parent(h: &Host, a: &[Data], placed: bool) -> Answer {
+    if let Some(s) = scoped(a, placed) {
+        return s.parent(h, a);
+    }
+    Ok(doc_ref(h, list_doc(h, a, placed)?.uid))
+}
+
 fn list_at(h: &Host, a: &[Data], placed: bool) -> Answer {
+    if let Some(s) = scoped(a, placed) {
+        return s.at(h, a);
+    }
     let doc = list_doc(h, a, placed)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
@@ -206,6 +233,9 @@ fn list_at(h: &Host, a: &[Data], placed: bool) -> Answer {
 }
 
 fn list_by_name(h: &Host, a: &[Data], placed: bool) -> Answer {
+    if let Some(s) = scoped(a, placed) {
+        return s.by_name(h, a);
+    }
     let doc = list_doc(h, a, placed)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
@@ -217,6 +247,9 @@ fn list_by_name(h: &Host, a: &[Data], placed: bool) -> Answer {
 }
 
 fn list_index(h: &Host, a: &[Data], placed: bool) -> Answer {
+    if let Some(s) = scoped(a, placed) {
+        return s.index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => list_by_name(h, a, placed),
         Data::Number(_) => match list_at(h, a, placed)? {
@@ -231,6 +264,9 @@ fn list_index(h: &Host, a: &[Data], placed: bool) -> Answer {
 /// one in a hidden or locked layer or group, stops it before anything is deleted, and so does one on
 /// a locked artboard, and an image that would be left first in an ordinary group named as a tracing.
 fn list_remove_all(h: &Host, a: &[Data], placed: bool) -> Answer {
+    if let Some(s) = scoped(a, placed) {
+        return s.remove_all(h, a);
+    }
     let doc = list_doc(h, a, placed)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
         let ids = images(h, st, placed)?;
@@ -256,15 +292,19 @@ fn list_key(h: &Host, a: &[Data], placed: bool) -> Answer {
     super::at_key(a, |a| list_at(h, a, placed), |a| list_by_name(h, a, placed))
 }
 
-/// `PlacedItems.add()`: a placed item with no file yet, which assigning `file` places.
+/// `PlacedItems.add()`: a placed item with no file yet, which assigning `file` places, on top of the
+/// layer's or group's contents when the collection is one's.
 fn placed_add(h: &Host, a: &[Data]) -> Answer {
-    let doc = list_doc(h, a, true)?;
+    let (doc, container) = super::layers::art_scope(h, arg(a, 0), collection(true))?;
+    if let Some(c) = container {
+        super::layers::check_container(h, doc, c)?;
+    }
     let reverts = h.session.borrow().documents().get(doc.index).map_or(0, |st| st.reverts);
     let mut pending = h.dom.images.pending.borrow_mut();
     if pending.len() >= MAX_PENDING {
         return Err(HostError::Range(format!("a run makes at most {MAX_PENDING} placed items with PlacedItems.add")));
     }
-    pending.push(Pending { uid: doc.uid, reverts, bound: None });
+    pending.push(Pending { uid: doc.uid, reverts, container, bound: None });
     Ok(host_ref("PlacedItem", &[float(h.run), float(doc.uid), 0.0, 0.0, float(reverts), float(pending.len() as u64 - 1)]))
 }
 
@@ -282,19 +322,13 @@ macro_rules! both {
 }
 
 both! {
+    placed_typename, raster_typename => list_typename;
     placed_length, raster_length => list_length;
+    placed_parent, raster_parent => list_parent;
     placed_key, raster_key => list_key;
     placed_by_name, raster_by_name => list_by_name;
     placed_index, raster_index => list_index;
     placed_remove_all, raster_remove_all => list_remove_all;
-}
-
-fn placed_parent(h: &Host, a: &[Data]) -> Answer {
-    Ok(doc_ref(h, list_doc(h, a, true)?.uid))
-}
-
-fn raster_parent(h: &Host, a: &[Data]) -> Answer {
-    Ok(doc_ref(h, list_doc(h, a, false)?.uid))
 }
 
 fn doc_placed(h: &Host, a: &[Data]) -> Answer {
@@ -401,7 +435,8 @@ fn placed_file(h: &Host, a: &[Data]) -> Answer {
     Ok(file_ref(&path))
 }
 
-/// `file = File`: places the file, linked, for a `PlacedItems.add()` result that has none.
+/// `file = File`: places the file, linked, for a `PlacedItems.add()` result that has none, on top of
+/// the contents of the layer or group whose `placedItems` made the result.
 fn placed_set_file(h: &Host, a: &[Data]) -> Answer {
     let Some([run, uid, slot]) = pending_handle(arg(a, 0)) else {
         if host_ref_parts(arg(a, 0)).is_some_and(|(c, _)| c == "PlacedItem") {
@@ -411,18 +446,25 @@ fn placed_set_file(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Type("this is not a PlacedItem".into()));
     };
     let k = slot_of(h, run, uid, slot)?;
-    if h.dom.images.pending.borrow().get(k).is_some_and(|p| p.bound.is_some()) {
+    let (container, bound) = h.dom.images.pending.borrow().get(k).map_or((None, false), |p| (p.container, p.bound.is_some()));
+    if bound {
         this_of(h, a, "PlacedItem")?;
         return Err(HostError::Error(FILE_READ_ONLY.into()));
     }
     let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    if let Some(c) = container {
+        super::layers::check_container(h, doc, c)?;
+    }
     let path = image_path(h, arg(a, 1), "PlacedItem.file")?;
-    // The ids are read from the command's own result, where every id is exact (a script number
-    // holds integers exactly only up to 2^53).
-    // The placement and its check run under one savepoint, so an error after the place leaves
-    // no linked image behind.
+    // The placement and its checks run under one savepoint, so an error after the place leaves
+    // no linked image behind. The ids are read from the command's own result, where every id is
+    // exact (a script number holds integers exactly only up to 2^53).
+    let mut params = json!({"path": path, "link": true});
+    if let (Some(c), Some(o)) = (container, params.as_object_mut()) {
+        o.insert("parent".into(), json!(c.0));
+    }
     let id = super::atomically(h, |h| {
-        let (_, placed) = image_only(h, |h| on_doc(h, doc.uid, true, |h| command_value(h, "file.place", &json!({"path": path, "link": true}))))?;
+        let (_, placed) = image_only(h, |h| on_doc(h, doc.uid, true, |h| command_value(h, "file.place", &params)))?;
         let first = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_array().and_then(|a| a.first()).and_then(serde_json::Value::as_u64));
         let id = first(&placed["image"]).or_else(|| first(&placed["ids"])).map(NodeId);
         let linked =
@@ -817,18 +859,18 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
 /// The collections, `PlacedItem` and `RasterItem`, after `PageItem`.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let placed_list = named(vec![
-        ("typename", typename_of("PlacedItems"), typed("string")),
+        ("typename", get(l, placed_typename), typed("string")),
         ("length", get(l, placed_length), typed("number")),
-        ("parent", get(l, placed_parent), typed("Document")),
+        ("parent", get(l, placed_parent), typed("*")),
         ("index", method(l, placed_index), returns("PlacedItem", &[("itemKey", "*")])),
         ("getByName", method(l, placed_by_name), returns("PlacedItem", &[("name", "string")])),
         ("removeAll", method(l, placed_remove_all), returns("undefined", &[])),
         ("add", method(l, placed_add), returns("PlacedItem", &[])),
     ]);
     let raster_list = named(vec![
-        ("typename", typename_of("RasterItems"), typed("string")),
+        ("typename", get(l, raster_typename), typed("string")),
         ("length", get(l, raster_length), typed("number")),
-        ("parent", get(l, raster_parent), typed("Document")),
+        ("parent", get(l, raster_parent), typed("*")),
         ("index", method(l, raster_index), returns("RasterItem", &[("itemKey", "*")])),
         ("getByName", method(l, raster_by_name), returns("RasterItem", &[("name", "string")])),
         ("removeAll", method(l, raster_remove_all), returns("undefined", &[])),

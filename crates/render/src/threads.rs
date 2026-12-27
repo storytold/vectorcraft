@@ -1,3 +1,7 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting, Setter};
+
 use super::{RenderContext, vello_cpu};
 
 /// A render context on the calling thread. vello_cpu's `RenderContext::new` defaults to a
@@ -6,15 +10,40 @@ pub(crate) fn single_threaded_context(w: u16, h: u16) -> RenderContext {
     RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() })
 }
 
-/// Preferred rasterizer thread count set by the app (Preferences → Performance); negative = automatic.
-static THREADS_OVERRIDE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// Preferred rasterizer thread count set by the app (Preferences → Performance; `None` = automatic).
+static THREADS_OVERRIDE: Mutex<ProcessSetting<Option<u16>>> = Mutex::new(ProcessSetting::new(None));
+
+/// [`THREADS_OVERRIDE`], locked.
+fn threads_override() -> MutexGuard<'static, ProcessSetting<Option<u16>>> {
+    THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The cores the process may run on, as the app read them from the system; 0 = not known.
 static USABLE_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Override the worker-thread count used by renderers created from now on (`None` = automatic).
 pub fn set_default_threads(n: Option<u16>) {
-    THREADS_OVERRIDE.store(n.map_or(-1, i32::from), std::sync::atomic::Ordering::Relaxed);
+    threads_override().set(n, None);
+}
+
+/// [`set_default_threads`] by `setter`, which can take it back ([`take_back_default_threads`]).
+pub fn set_default_threads_by(n: Option<u16>, setter: Setter) {
+    threads_override().set(n, Some(setter));
+}
+
+/// This time, for [`take_back_default_threads`] of the counts that `setter` sets from now on.
+pub fn save_default_threads(setter: Setter) -> SavedSetting {
+    threads_override().save(setter, |saved| threads_override().close(saved))
+}
+
+/// Takes back the counts that the setter of `saved` set since ([`ProcessSetting::take_back`]).
+pub fn take_back_default_threads(saved: &SavedSetting) {
+    threads_override().take_back(saved);
+}
+
+/// The count set last ([`set_default_threads`]) and not taken back (`None` = automatic).
+pub fn default_threads_override() -> Option<u16> {
+    *threads_override().get()
 }
 
 /// The number of cores the process may run on, when the app knows a smaller number than
@@ -50,11 +79,8 @@ pub const MAX_THREADS: u16 = 64;
 /// Single runs of one setting differed by up to 2×, more than these settings differ from each other.
 pub fn default_threads() -> u16 {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let o = THREADS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-        if o >= 0 {
-            return o.min(i32::from(MAX_THREADS)) as u16;
-        }
+    if let Some(n) = default_threads_override() {
+        return n.min(MAX_THREADS);
     }
     automatic_default_threads()
 }

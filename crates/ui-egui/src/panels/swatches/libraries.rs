@@ -314,8 +314,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 
 /// `swatch.library.load` params, then open the library in its panel.
 pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    let r = app.run("swatch.library.load", params)?;
-    open_library(app, &json!({ "library": r["library"] }))
+    library_panel::load_and_open::<SwatchLibraries>(app, params)
 }
 
 /// Other Library…: load the library (or document) at `path`, else one picked in an open dialog.

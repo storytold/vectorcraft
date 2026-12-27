@@ -15,7 +15,9 @@
 //! - `Document.pathItems` lists the document's paths in the order of `pageItems`, paths inside
 //!   groups and compound paths included. A layer's or group's `pathItems` list the paths directly in
 //!   it, topmost first, and make their paths on top of its contents; a layer or group that is hidden
-//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`].
+//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`], and a
+//!   group that takes no new art ([`refuses_art`]) throws, with nothing made. A compound path and a
+//!   compound shape take the path as a new member.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
@@ -63,6 +65,9 @@
 //!   `Cannot edit` on a path that cannot be edited or selected, and throws an error while guides
 //!   are locked; assigning the value the path has runs no command.
 //! - The transforms are `PageItem`'s, with their rules in [`super::transform`].
+//!
+//! The path of area type and type on a path ([`text_path`]) shares the points, `closed`, `area`,
+//! `setEntirePath`, `selectedPathPoints` and the paint members.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -72,7 +77,6 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use kurbo::ParamCurveArea;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
 use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 use vectorcraft_tools::params::gradient_params;
@@ -83,7 +87,10 @@ use super::{
     point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::appearance_owner;
-use crate::{DocState, NodeId, NodeKind};
+use crate::cmd::create::refuses_art;
+use crate::{DocState, Document, NodeId, NodeKind};
+
+pub(super) mod text_path;
 
 /// The error of a point whose index is past the end of its path, or that was read before the run
 /// removed or replaced points of its path.
@@ -114,17 +121,24 @@ pub(super) fn install_enums(realm: &mut Realm) -> std::result::Result<(), RunErr
     Ok(())
 }
 
-fn cannot_edit(id: NodeId) -> HostError {
-    HostError::Error(format!("Cannot edit PathItem {}: it, or a layer or group it is in, is hidden or locked", id.0))
+/// The class of the object a script holds for the path of the node `id`: `TextPath` for the path of
+/// type ([`text_path`]), or `PathItem`.
+fn path_class(d: &crate::Document, id: NodeId) -> &'static str {
+    if d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) { "TextPath" } else { "PathItem" }
 }
 
-/// The `Cannot edit` error for the path `id` of `st` when it, or a layer or group it is in, is
-/// hidden or locked, or it is on a locked artboard.
+fn cannot_edit(class: &str, id: NodeId) -> HostError {
+    HostError::Error(format!("Cannot edit {class} {}: it, or a layer or group it is in, is hidden or locked", id.0))
+}
+
+/// The `Cannot edit` error for the path `id` of `st`, or the path of the type `id`, when it, or a
+/// layer or group it is in, is hidden or locked, or it is on a locked artboard.
 fn protected(h: &super::Host, st: &DocState, id: NodeId) -> Option<HostError> {
+    let class = path_class(&st.doc, id);
     if !editable(&st.doc, id) {
-        Some(cannot_edit(id))
+        Some(cannot_edit(class, id))
     } else if super::on_locked_artboard(h, st, id) {
-        Some(HostError::Error(format!("Cannot edit PathItem {}: it is on a locked artboard", id.0)))
+        Some(HostError::Error(format!("Cannot edit {class} {}: it is on a locked artboard", id.0)))
     } else if h.session.borrow().menu.guides_locked && st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })) {
         Some(HostError::Error(format!("Cannot edit PathItem {}: guides are locked", id.0)))
     } else {
@@ -149,6 +163,11 @@ fn this_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError
     path_of(h, arg(a, 0))
 }
 
+/// The path `this` names: a `PathItem`, or the `TextPath` of type ([`text_path::this_text_path`]).
+fn this_outline(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError> {
+    if handle_of(arg(a, 0), "TextPath").is_some() { text_path::this_text_path(h, a) } else { this_path(h, a) }
+}
+
 /// The path of the run `run`, document `uid`, id parts `high` and `low` and revert count `reverts`, as a handle gives them.
 fn path_at(h: &super::Host, run: f64, uid: f64, high: f64, low: f64, reverts: f64) -> std::result::Result<Item, HostError> {
     let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
@@ -156,24 +175,34 @@ fn path_at(h: &super::Host, run: f64, uid: f64, high: f64, low: f64, reverts: f6
         return Err(HostError::Error(STALE_ITEM.into()));
     }
     let id = id_of(high, low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-    path_of(h, &path_ref(h, Item { doc, id }))
+    this_outline(h, &[path_ref(h, Item { doc, id })])
 }
 
-/// Reads the path of `item` with `f`.
+/// Reads the path of `item`, or the path of the type it names, with `f`.
 fn read_path<T>(h: &super::Host, item: Item, f: impl FnOnce(&DocState, &crate::doc::Node, &PathData) -> T) -> std::result::Result<T, HostError> {
     with_doc(h, item.doc, |_, st| match st.doc.node(item.id) {
-        Some(n) => match n.path_data() {
-            Some(pd) => Ok(f(st, n, pd)),
-            None => Err(HostError::Type("this is not a PathItem".into())),
+        Some(n) => match (n.path_data(), &n.kind) {
+            (Some(pd), _) => Ok(f(st, n, pd)),
+            (None, NodeKind::Text(_)) => text_path::outline(h, st, item.id).map(|pd| f(st, n, &pd)),
+            (None, _) => Err(HostError::Type("this is not a PathItem".into())),
         },
         None => Err(HostError::Error(STALE_ITEM.into())),
     })
 }
 
-/// A `PathItem` handle for `item`, in the form `item_of` reads (with the document's revert count).
+/// The subpaths of the path `n`, or of the path of the type `n`, in document coordinates.
+fn subpaths_of(n: &crate::doc::Node) -> Option<std::borrow::Cow<'_, [SubPath]>> {
+    match n.path_data() {
+        Some(pd) => Some(std::borrow::Cow::Borrowed(&pd.subpaths)),
+        None => text_path::type_outline(n).map(|pd| std::borrow::Cow::Owned(pd.subpaths)),
+    }
+}
+
+/// A `PathItem` or `TextPath` handle for `item`, in the form `item_of` reads (with the document's
+/// revert count).
 fn path_ref(h: &super::Host, item: Item) -> Data {
-    let handle = with_doc(h, item.doc, |_, st| super::node_handle(h, st, item.id));
-    host_ref("PathItem", &handle)
+    let (class, handle) = with_doc(h, item.doc, |_, st| (path_class(&st.doc, item.id), super::node_handle(h, st, item.id)));
+    host_ref(class, &handle)
 }
 
 #[cfg(test)]
@@ -237,7 +266,7 @@ fn point_starts(h: &super::Host, item: Item) -> std::result::Result<Rc<Vec<usize
     }
     #[cfg(test)]
     INDEX_BUILDS.with(|n| n.set(n.get() + 1));
-    let counted = Rc::new(starts(&node.path_data().ok_or_else(|| HostError::Type("this is not a PathItem".into()))?.subpaths));
+    let counted = Rc::new(read_path(h, item, |_, _, pd| starts(&pd.subpaths))?);
     *h.dom.point_starts.borrow_mut() = Some((Counted::Node(item.doc.uid, node), counted.clone()));
     Ok(counted)
 }
@@ -313,9 +342,11 @@ fn edit_points_keeping<T>(
     flush(h)?;
     let mut subs = read_path(h, item, |_, _, pd| pd.subpaths.clone())?;
     let r = f(&mut subs);
-    let (same, refused, aligned) = read_path(h, item, |st, _, pd| {
+    let (same, refused, aligned) = read_path(h, item, |st, n, pd| {
         let d = &st.doc;
-        let aligned = d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
+        // The grid does not snap the path of type.
+        let aligned = !matches!(n.kind, NodeKind::Text(_))
+            && d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
         let same = pd.subpaths == subs;
         (same, if same { None } else { protected(h, st, item.id) }, aligned)
     })?;
@@ -371,7 +402,7 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     let same = {
         let s = h.session.borrow();
         let node = s.documents().iter().find(|d| d.uid == item.doc.uid).and_then(|st| st.doc.node(item.id));
-        node.and_then(|n| n.path_data()).map(|pd| pd.subpaths == subs)
+        node.and_then(subpaths_of).map(|now| *now == *subs)
     };
     match same {
         Some(true) => return Ok(()),
@@ -455,9 +486,9 @@ fn keeping_paths<T>(h: &super::Host, item: Item, f: impl FnOnce() -> std::result
 }
 
 /// Runs the paint command `id` with `params` on the object whose paint the path shows
-/// ([`appearance_owner`]).
+/// ([`paint_owner`]).
 fn edit_paint(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::result::Result<Data, HostError> {
-    let owner = read_path(h, item, |st, n, _| appearance_owner(&st.doc, n).id)?;
+    let owner = read_path(h, item, |st, n, _| paint_owner(st, n).id)?;
     if let Some(o) = params.as_object_mut() {
         o.insert("ids".into(), json!([owner.0]));
     }
@@ -477,24 +508,35 @@ fn new_path_layer(st: &crate::DocState) -> Option<NodeId> {
     st.current_layer().filter(|l| d.is_editable(*l)).or_else(|| d.default_layer())
 }
 
-/// Runs a path creation command with its layer placement recorded.
-fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+/// Runs the path creation command `id` in `doc` with its place recorded: `memberOf` or `parent` names
+/// `container` ([`takes_members`]), and without one `onLayer` names [`new_path_layer`].
+fn drawing_in(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
     let mut params = params.clone();
-    params["onLayer"] = json!(parent.map(|p| p.0));
+    let (key, place) = with_doc(h, doc, |_, st| match container {
+        Some(c) if takes_members(&st.doc, c) => ("memberOf", Some(c)),
+        Some(c) => ("parent", Some(c)),
+        None => ("onLayer", new_path_layer(st)),
+    });
+    params[key] = json!(place.map(|p| p.0));
     super::command_value(h, id, &params)
 }
 
 /// Runs `id` with `params` and `ids: [item]` (unless `params` names its `ids`) on the item, which
-/// must be one the user could edit ([`protected`]).
+/// must be one the user could edit ([`protected`]). For the path of type, `typePaths: true` aims the
+/// command at the path in place of the characters.
 /// The paint for new art, the active Fill or Stroke proxy, the last color and gradient and the
 /// recent colors, which `paint.setFill`, `paint.setStroke` and `stroke.set` also set, are put
 /// back afterwards, so the edit changes only the path.
 fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::result::Result<Data, HostError> {
-    if let Some(e) = with_doc(h, item.doc, |_, st| protected(h, st, item.id)) {
+    let (refused, class) = with_doc(h, item.doc, |_, st| (protected(h, st, item.id), path_class(&st.doc, item.id)));
+    if let Some(e) = refused {
         return Err(e);
     }
     if let Some(o) = params.as_object_mut() {
         o.entry("ids").or_insert_with(|| json!([item.id.0]));
+        if class == "TextPath" {
+            o.insert("typePaths".into(), json!(true));
+        }
         if matches!(id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
             o.insert("objectOnly".into(), json!(true));
         }
@@ -508,7 +550,7 @@ fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::r
     if matches!(id, "paint.setFill" | "paint.setStroke" | "stroke.set" | "object.setOverprint")
         && matches!(&result, Data::Object(o) if o.iter().any(|(k, v)| k == count && *v == Data::Number(0.0)))
     {
-        return Err(HostError::Error(format!("Cannot edit PathItem {}: {id} did not change the path", item.id.0)));
+        return Err(HostError::Error(format!("Cannot edit {class} {}: {id} did not change the path", item.id.0)));
     }
     Ok(result)
 }
@@ -942,60 +984,53 @@ pub(super) fn is_live_paint_group(st: &DocState, id: NodeId) -> bool {
     st.doc.node(id).is_some_and(vectorcraft_tools::builder::is_live_paint)
 }
 
-/// Runs `make`, which makes a path in `doc` on top of the current layer and gives its id, with the
-/// selection and the current layer kept. With a layer or group `container`, the container's layer
-/// is the current one while `make` runs (`layer.setCurrent`, not an undo step), and a path made
-/// outside the container then moves on top of its contents in the same step; a container that is
-/// hidden or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`]
-/// before anything is made, and a Live Paint group throws [`LIVE_PAINT_CONTAINER`]. → the new path.
-fn make_in(
-    h: &super::Host,
-    doc: Doc,
-    container: Option<NodeId>,
-    make: impl FnOnce(&super::Host) -> std::result::Result<NodeId, HostError>,
-) -> Answer {
+/// Whether a creation command makes a path for `container` with `memberOf` instead of `parent`, which
+/// refuses a compound path, a compound shape, a group inside one and a group on a locked artboard.
+fn takes_members(d: &Document, container: NodeId) -> bool {
+    let in_shape = || d.ancestry(container).unwrap_or_default().into_iter().any(|id| d.node(id).is_some_and(crate::doc::Node::is_compound_shape));
+    match d.node(container).map(|n| &n.kind) {
+        Some(NodeKind::Compound { .. }) => true,
+        Some(NodeKind::Group { .. }) => d.artboards.iter().any(|a| a.locked) || in_shape(),
+        _ => false,
+    }
+}
+
+/// Runs the command `id` that makes a path in `doc`, on top of the active layer or of `container`'s
+/// contents ([`drawing_in`]), with the new path's direction reversed when `reversed`, and keeps the
+/// selection and the current layer. One edit makes the path where it stays, so a symbol being edited
+/// never holds it beside its container. A container that is hidden or locked, or that is in a hidden
+/// or locked layer or group, throws [`CONTAINER_LOCKED`] before anything is made, a Live Paint group
+/// throws [`LIVE_PAINT_CONTAINER`], and any other group that takes no new art throws the reason
+/// ([`refuses_art`]). → the new path.
+/// Selecting the new path and putting the selection back load the selected objects' paint and
+/// stroke width into new art, so new art's paint from before, the defaults a script set included,
+/// is put back.
+fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, mut params: Value, reversed: bool) -> Answer {
     if let Some(c) = container {
-        let (open, live) = with_doc(h, doc, |_, st| (editable(&st.doc, c), is_live_paint_group(st, c)));
+        let (open, live, refused) = with_doc(h, doc, |_, st| {
+            let d = &st.doc;
+            let is_compound = d.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
+            let refused = if is_compound { None } else { refuses_art(d, c, true) };
+            (editable(d, c), is_live_paint_group(st, c), refused)
+        });
         if !open {
             return Err(HostError::Error(CONTAINER_LOCKED.into()));
         }
         if live {
             return Err(HostError::Error(LIVE_PAINT_CONTAINER.into()));
         }
+        if let Some(why) = refused {
+            return Err(HostError::Error(why));
+        }
     }
-    let made = match container {
-        // Making a path can take more than one command (a stroke, a reversal): a failure of a later
-        // one undoes the path too.
-        None => super::atomically(h, |h| on_doc(h, doc.uid, true, make))?,
-        Some(c) => super::atomically(h, |h| {
-            let id = on_doc(h, doc.uid, true, |h| {
-                command(h, "layer.setCurrent", &json!({"id": c.0, "keepRows": true}))?;
-                make(h)
-            })?;
-            super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
-            Ok(id)
-        })?,
-    };
-    let s = h.session.borrow();
-    let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
-    Ok(super::item_ref(h, st, made))
-}
-
-/// Runs the command `id` that makes a path in `doc`, on top of the active layer or of `container`'s
-/// contents ([`make_in`]), and reverses the new path's direction when `reversed`. → the new path.
-/// Selecting the new path and putting the selection back load the selected objects' paint and
-/// stroke width into new art, so new art's paint from before, the defaults a script set included,
-/// is put back.
-fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value, reversed: bool) -> Answer {
+    if reversed {
+        params["reversed"] = json!(true);
+    }
     keeping_paint(h, || {
-        make_in(h, doc, container, |h| {
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, id, params)?)?;
-            if reversed {
-                command(h, "path.reverse", &json!({"ids": [id.0]}))?;
-            }
-            Ok(id)
-        })
+        let made = on_doc(h, doc.uid, true, |h| made_id(&drawing_in(h, doc, container, id, &params)?))?;
+        let s = h.session.borrow();
+        let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+        Ok(super::item_ref(h, st, made))
     })
 }
 
@@ -1043,7 +1078,7 @@ fn items_rectangle(h: &super::Host, a: &[Data]) -> Answer {
     let (w, ht) = (size(a, 3, None, "width")?, size(a, 4, None, "height")?);
     let reversed = flag(a, 5, "reversed")?;
     let p = corner(h, doc, left, top)?;
-    make(h, doc, into, "shape.rectangle", &json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
+    make(h, doc, into, "shape.rectangle", json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
 }
 
 /// The anchors of a rectangle `r` with elliptical corners of radii `rx` and `ry`, clockwise on the
@@ -1091,7 +1126,7 @@ fn items_rounded_rectangle(h: &super::Host, a: &[Data]) -> Answer {
     let reversed = flag(a, 7, "reversed")?;
     let p = corner(h, doc, left, top)?;
     let anchors: Vec<Value> = rounded(Rect::new(p.x, p.y, p.x + w, p.y + ht), rx, ry).iter().map(anchor_json).collect();
-    make(h, doc, into, "path.create", &json!({"anchors": anchors, "closed": true}), reversed)
+    make(h, doc, into, "path.create", json!({"anchors": anchors, "closed": true}), reversed)
 }
 
 /// `ellipse(top = 100, left = 100, width = 50, height = 100, reversed = false, inscribed)`.
@@ -1105,7 +1140,7 @@ fn items_ellipse(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("ellipse with inscribed true is not available yet".into()));
     }
     let p = corner(h, doc, left, top)?;
-    make(h, doc, into, "shape.ellipse", &json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
+    make(h, doc, into, "shape.ellipse", json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
 }
 
 /// The center of a polygon or star, in document coordinates.
@@ -1122,7 +1157,7 @@ fn items_polygon(h: &super::Host, a: &[Data]) -> Answer {
     let r = size(a, 3, Some(50.0), "radius")?;
     let sides = count(a, 4, 8.0, 3.0, 1000.0, "sides")?;
     let reversed = flag(a, 5, "reversed")?;
-    make(h, doc, into, "shape.polygon", &json!({"cx": c.x, "cy": c.y, "radius": r, "sides": sides}), reversed)
+    make(h, doc, into, "shape.polygon", json!({"cx": c.x, "cy": c.y, "radius": r, "sides": sides}), reversed)
 }
 
 /// `star(centerX = 200, centerY = 300, radius = 50, innerRadius = 20, points = 5, reversed =
@@ -1134,39 +1169,21 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
     let r2 = size(a, 4, Some(20.0), "innerRadius")?;
     let points = count(a, 5, 5.0, 2.0, 1000.0, "points")?;
     let reversed = flag(a, 6, "reversed")?;
-    make(h, doc, into, "shape.star", &json!({"cx": c.x, "cy": c.y, "radius1": r1, "radius2": r2, "points": points}), reversed)
+    make(h, doc, into, "shape.star", json!({"cx": c.x, "cy": c.y, "radius1": r1, "radius2": r2, "points": points}), reversed)
 }
 
 /// `pathItems.add()`: a path with no points on top of the active layer, or of the layer's or
-/// group's contents ([`make_in`]), from `path.create` with empty path data, painted as new art.
-/// When new art has no fill and no stroke, the black stroke `path.create` gives an open path is set
-/// back to none in the same step, and new art keeps the paint it had before.
+/// group's contents ([`make`]), from `path.create` with empty path data, painted as new art. When
+/// new art has no fill and no stroke, neither has the path.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
-    let (doc, into) = items_scope(h, a)?;
-    // New art's paint is read with the document active, since activating a document can load its
-    // selection's appearance into new art. Selecting the new path loads its temporary stroke into
-    // new art, and putting the selection back does not undo that, so new art's paint from before
-    // the path is put back.
-    keeping_paint(h, || {
-        make_in(h, doc, into, |h| {
-            let unpainted = {
-                let ap = h.session.borrow().new_art();
-                ap.fill_paint().is_none() && ap.stroke_paint().is_none()
-            };
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
-            if unpainted {
-                command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
-            }
-            Ok(id)
-        })
-    })
+    let (doc, container) = items_scope(h, a)?;
+    make(h, doc, container, "path.create", json!({"d": "", "keepUnpainted": true}), false)
 }
 
 // ---- PathItem geometry ----
 
 fn path_points(h: &super::Host, a: &[Data]) -> Answer {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
     let handle = with_doc(h, item.doc, |_, st| super::node_handle(h, st, item.id));
     Ok(host_ref("PathPoints", &handle))
 }
@@ -1178,13 +1195,13 @@ fn is_closed(h: &super::Host, item: Item) -> std::result::Result<bool, HostError
 }
 
 fn path_closed(h: &super::Host, a: &[Data]) -> Answer {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
     Ok(Data::Bool(is_closed(h, item)?))
 }
 
 fn path_set_closed(h: &super::Host, a: &[Data]) -> Answer {
     let closed = boolean(arg(a, 1), "closed")?;
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
     // A path with no subpath gets an empty closed one to keep the value in; any other change keeps
     // the number of points, so the kept starts of the waiting changes stay valid.
     if closed && read_points(h, item, |subs| subs.is_empty())? {
@@ -1216,7 +1233,7 @@ fn path_set_evenodd(h: &super::Host, a: &[Data]) -> Answer {
 
 /// The area in square points: negative when the path runs counterclockwise on the page.
 fn path_area(h: &super::Host, a: &[Data]) -> Answer {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
     read_path(h, item, |_, _, pd| num(area_of(pd)))
 }
 
@@ -1363,7 +1380,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Error(COMPOUND_MEMBER_GUIDES.into()));
     }
     if !editable || !selectable {
-        return Err(cannot_edit(item.id));
+        return Err(cannot_edit("PathItem", item.id));
     }
     if h.session.borrow().menu.guides_locked {
         return Err(HostError::Error(format!("Cannot change guides on PathItem {}: guides are locked", item.id.0)));
@@ -1394,10 +1411,13 @@ fn path_clipping(h: &super::Host, a: &[Data]) -> Answer {
 /// `setEntirePath([[x, y], ...])`: corner points with no handles in place of every point, in one
 /// subpath that stays closed when the path was.
 fn path_set_entire(h: &super::Host, a: &[Data]) -> Answer {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
     let Data::Array(list) = arg(a, 1) else { return Err(HostError::Type("setEntirePath needs an array of [x, y] points".into())) };
     if list.len() > MAX_POINTS {
         return Err(HostError::Range(format!("setEntirePath takes at most {MAX_POINTS} points")));
+    }
+    if list.len() < text_path::MIN_POINTS && with_doc(h, item.doc, |_, st| path_class(&st.doc, item.id)) == "TextPath" {
+        return Err(HostError::Range(format!("setEntirePath needs at least {} points for the path of type", text_path::MIN_POINTS)));
     }
     let script: Vec<[f64; 2]> = list.iter().map(|d| point(d, "each point")).collect::<std::result::Result<_, _>>()?;
     let (f, limit) = with_doc(h, item.doc, |_, st| frame(st).map(|f| (f, st.doc.coord_limit())))?;
@@ -1428,13 +1448,28 @@ struct Look {
     stroke_overprint: bool,
 }
 
+/// The object whose paint the path `n` shows ([`appearance_owner`]). The path of type shows its own,
+/// in a compound shape too.
+fn paint_owner<'a>(st: &'a DocState, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
+    if matches!(n.kind, NodeKind::Text(_)) { n } else { appearance_owner(&st.doc, n) }
+}
+
+/// The fills and strokes the path `n` shows: those of its [`paint_owner`], or the path of type's own,
+/// `None` when it has none.
+fn shown_paint<'a>(st: &'a DocState, n: &'a crate::doc::Node) -> Option<&'a vectorcraft_doc::Appearance> {
+    match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => Some(&paint_owner(st, n).appearance),
+    }
+}
+
 /// The look of `item`, read from its compound path or compound shape when it is a member of one,
 /// since the paint commands paint that owner in its place.
 fn look(h: &super::Host, item: Item) -> std::result::Result<Look, HostError> {
     read_path(h, item, |st, n, _| {
-        let ap = &appearance_owner(&st.doc, n).appearance;
-        let fill = ap.fill();
-        let stroke = ap.stroke();
+        let ap = shown_paint(st, n);
+        let fill = ap.and_then(|ap| ap.fill());
+        let stroke = ap.and_then(|ap| ap.stroke());
         Look {
             fill: fill.map_or(Paint::None, |f| f.paint.clone()),
             fill_overprint: fill.is_some_and(|f| f.overprint),
@@ -1451,7 +1486,7 @@ fn look(h: &super::Host, item: Item) -> std::result::Result<Look, HostError> {
 }
 
 fn this_look(h: &super::Host, a: &[Data]) -> std::result::Result<(Item, Look), HostError> {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
     Ok((item, look(h, item)?))
 }
 
@@ -1478,9 +1513,8 @@ fn set_paint(h: &super::Host, item: Item, fill: bool, color: Option<Color>) -> s
 /// The paint new art gets for its fill or stroke, as `paint.setFill` or `paint.setStroke` params for
 /// the path `item`: a solid color, linked to its global or spot swatch while the document has that
 /// swatch; a gradient, a placed one moved onto the bounds of the path or of the compound path or
-/// compound shape whose paint it shows, as new art takes it; or a pattern.
-/// A fill or stroke of none gives black. A pattern that its swatch does not give as new art has it
-/// (its own placement, or a pattern the document does not have) throws an error.
+/// compound shape whose paint it shows, as new art takes it; or a pattern where new art places it.
+/// A fill or stroke of none gives black. A pattern the document does not have throws an error.
 fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Result<Value, HostError> {
     let mut ap = h.session.borrow().new_art();
     let top = |ap: &vectorcraft_doc::Appearance| if fill { ap.fill_paint() } else { ap.stroke_paint() };
@@ -1500,7 +1534,11 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
         Paint::Gradient(g) => {
             let mut g = g.clone();
             if g.geom.is_some() || g.freeform.is_some() {
-                match read_path(h, item, |st, n, _| appearance_owner(&st.doc, n).geometric_bounds())? {
+                let bounds = read_path(h, item, |st, n, pd| match n.kind {
+                    NodeKind::Text(_) => pd.bounds(),
+                    _ => paint_owner(st, n).geometric_bounds(),
+                })?;
+                match bounds {
                     Some(b) => {
                         ap.rebase_gradients(GraphicStyle::UNIT_BOX, b);
                         if let Paint::Gradient(placed) = top(&ap) {
@@ -1512,18 +1550,11 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
             }
             Ok(json!({"gradient": gradient_params(&g), "keepModel": true}))
         }
-        Paint::Pattern { pattern, .. } => {
-            let given = read_path(h, item, |st, _, _| {
-                let d = &st.doc;
-                d.swatch(pattern).map(|sw| sw.paint.clone()).or_else(|| d.pattern(pattern).map(|_| pattern_paint(pattern)))
-            })?;
-            match given {
-                Some(p) if p == paint => Ok(json!({"swatch": pattern})),
-                Some(_) => Err(HostError::Error(format!(
-                    "Cannot set {what}: new art's pattern `{pattern}` has a placement of its own, which is not available yet"
-                ))),
-                None => Err(HostError::Error(format!("Cannot set {what}: new art's pattern `{pattern}` is not in this document"))),
+        Paint::Pattern { pattern, xf } => {
+            if !read_path(h, item, |st, _, _| st.doc.pattern(pattern).is_some())? {
+                return Err(HostError::Error(format!("Cannot set {what}: new art's pattern `{pattern}` is not in this document")));
             }
+            Ok(super::patterns::placed(pattern, *xf))
         }
     }
 }
@@ -1585,6 +1616,18 @@ fn set_gradient_color(h: &super::Host, a: &[Data], fill: bool, gradient: &Data) 
     Ok(Data::Undefined)
 }
 
+/// Paints the fill (`fill`) or the stroke with the Pattern `pattern` placed by `m`, unless the path
+/// draws it there already.
+fn set_pattern_color(h: &super::Host, a: &[Data], fill: bool, pattern: &Data, m: super::matrix::Matrix) -> Answer {
+    let (item, look) = this_look(h, a)?;
+    let now = if fill { &look.fill } else { &look.stroke };
+    let name = super::resources::assigned_pattern(h, pattern, item.doc)?;
+    if let Some(paint) = super::patterns::paint_params(h, item.doc, &name, m, now)? {
+        edit_paint(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, paint)?;
+    }
+    Ok(Data::Undefined)
+}
+
 /// Paints the fill (`fill`) or the stroke with the color of argument 1.
 fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     if let Some((spot, tint)) = colors::spot_parts(arg(a, 1))? {
@@ -1592,6 +1635,9 @@ fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     }
     if let Some(gradient) = colors::gradient_part(arg(a, 1)) {
         return set_gradient_color(h, a, fill, gradient);
+    }
+    if let Some((pattern, m)) = super::patterns::parts(arg(a, 1))? {
+        return set_pattern_color(h, a, fill, pattern, m);
     }
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;
@@ -1750,8 +1796,8 @@ fn set_overprint(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     if now != on {
         // The top fill or stroke of the object `look` reads, as `item` names it to the command.
         let top = read_path(h, item, |st, n, _| {
-            let owner = appearance_owner(&st.doc, n);
-            owner.appearance.items.iter().rposition(|i| i.is_fill() == fill).map(|index| (owner.id, index))
+            let row = shown_paint(st, n)?.items.iter().rposition(|i| i.is_fill() == fill)?;
+            Some((paint_owner(st, n).id, row))
         })?;
         let (Some((owner, index)), false) = (top, paint.is_none()) else {
             return Err(HostError::Error(format!("the path has no {key} to overprint")));
@@ -1929,7 +1975,7 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
         return;
     };
     let changed = match h.dom.point_nodes.borrow_mut().entry(key.0).or_default().insert(key.1, node.clone()) {
-        Some(old) => !Arc::ptr_eq(&old, &node) && old.path_data().map(|pd| &pd.subpaths) != node.path_data().map(|pd| &pd.subpaths),
+        Some(old) => !Arc::ptr_eq(&old, &node) && subpaths_of(&old) != subpaths_of(&node),
         None => false,
     };
     if changed && !own() {
@@ -2256,9 +2302,12 @@ fn same_layout(a: &[SubPath], b: &[SubPath]) -> bool {
 /// `selected`: `PathPointSelection.ANCHORPOINT` when the point is a selected anchor point
 /// ([`anchor_selected`]), otherwise `PathPointSelection.NOSELECTION`. The point changes waiting in
 /// [`super::State`] are written first when they add or remove points of this path or invalidate
-/// selected segments.
+/// selected segments. The points of a type path are selected together ([`text_path::points_selected`]).
 fn pt_selected(h: &super::Host, a: &[Data]) -> Answer {
     let (item, i) = this_point(h, a)?;
+    if let Some(on) = text_path::points_selected(h, item) {
+        return Ok(point_selection(on));
+    }
     let moved = match &*h.dom.pending.borrow() {
         Some((waiting, subs)) if same_path(*waiting, item) => read_path(h, item, |st, _, pd| {
             !same_layout(subs, &pd.subpaths)
@@ -2275,7 +2324,12 @@ fn pt_selected(h: &super::Host, a: &[Data]) -> Answer {
     }
     let on =
         read_path(h, item, |st, _, pd| anchor_selected(&st.selection, item.id, held_selected(&st.doc, &st.selection, item.id), &pd.subpaths, i))?;
-    Ok(Data::String(if on { "PathPointSelection.ANCHORPOINT" } else { "PathPointSelection.NOSELECTION" }.into()))
+    Ok(point_selection(on))
+}
+
+/// The `PathPointSelection` value of a point that is a selected anchor point (`on`) or not selected.
+fn point_selection(on: bool) -> Data {
+    Data::String(if on { "PathPointSelection.ANCHORPOINT" } else { "PathPointSelection.NOSELECTION" }.into())
 }
 
 /// The `PathPointSelection` values that select a point's direction handles.
@@ -2284,11 +2338,13 @@ const HANDLE_SELECTIONS: &[&str] = &["PathPointSelection.LEFTDIRECTION", "PathPo
 /// `selected = PathPointSelection.ANCHORPOINT` adds the point to the direct-selected anchors, and
 /// `NOSELECTION` removes it, with `select.anchorsMany`; the other selected objects and anchors stay
 /// selected, except that selecting an anchor of a path with selected segments replaces that path's
-/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command.
+/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command;
+/// `ANCHORPOINT` leaves no text of the document selected then too, as `PageItem.selected` does.
 /// Direction handles cannot be selected, so `LEFTDIRECTION`, `RIGHTDIRECTION` and
 /// `LEFTRIGHTPOINT` throw an error, and so does `NOSELECTION` on a path selected through a group or
 /// compound path that holds it, and `ANCHORPOINT` on a guide while guides are locked. The setter
-/// writes the waiting point changes first, as every member that is not a point function does.
+/// writes the waiting point changes first, as every member that is not a point function does. On a
+/// type path it selects or deselects the whole path ([`text_path::select_points`]).
 fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
     let on = match arg(a, 1) {
         Data::String(s) if s == "PathPointSelection.ANCHORPOINT" => true,
@@ -2299,6 +2355,13 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
         _ => return Err(HostError::Type("selected must be a PathPointSelection value".into())),
     };
     let (item, i) = this_point(h, a)?;
+    if text_path::points_selected(h, item).is_some() {
+        let changed = text_path::select_points(h, item, on)?;
+        if on || changed {
+            super::text::selection::end_in(h, item.doc.uid);
+        }
+        return Ok(Data::Undefined);
+    }
     let (now, at, selectable, held, guide) = with_doc(h, item.doc, |_, st| {
         let node = st.doc.node(item.id);
         let subs = node.and_then(|n| n.path_data()).map_or(&[][..], |pd| &pd.subpaths[..]);
@@ -2308,6 +2371,9 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
         (anchor_selected(&st.selection, item.id, held, subs, i), locate(subs, i), selectable, held, guide)
     });
     if now == on {
+        if on {
+            super::text::selection::end_in(h, item.doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     let Some((s, j)) = at else { return Err(HostError::Error(STALE_POINT.into())) };
@@ -2325,14 +2391,19 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
     }
     let params = json!({"items": [{"id": item.id.0, "anchors": [[s, j]]}], "mode": if on { "add" } else { "subtract" }});
     on_doc(h, item.doc.uid, false, |h| command(h, "select.anchorsMany", &params))?;
+    super::text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 
 /// `selectedPathPoints`: the points that are selected anchor points ([`anchor_selected`]), in the
-/// order of `pathPoints`.
+/// order of `pathPoints`. A type path gives all its points or none.
 fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
+    let of_type = text_path::points_selected(h, item);
     let picked: Vec<usize> = read_path(h, item, |st, _, pd| {
+        if let Some(on) = of_type {
+            return if on { (0..pd.anchors().count()).collect() } else { Vec::new() };
+        }
         let sel = &st.selection;
         let held = held_selected(&st.doc, sel, item.id);
         if !held && !sel.contains(item.id) {
@@ -2499,6 +2570,16 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("guides", property(l, path_guides, path_set_guides), typed("boolean")),
         ("clipping", get(l, path_clipping), typed("boolean")),
         ("setEntirePath", point_method(l, path_set_entire), returns("undefined", &[("pathPoints", "Array")])),
+        ("selectedPathPoints", get(l, path_selected_points), typed("Array")),
+    ]);
+    m.extend(paint_members(l));
+    m.push(later(l, "PathItem", "resolution"));
+    m
+}
+
+/// The fill and stroke members `PathItem` and `TextPath` share.
+fn paint_members(l: &Link) -> Vec<Described> {
+    named(vec![
         ("filled", property(l, path_filled, path_set_filled), typed("boolean")),
         ("fillColor", property(l, path_fill_color, path_set_fill_color), typed("Color")),
         ("fillOverprint", property(l, path_fill_overprint, path_set_fill_overprint), typed("boolean")),
@@ -2515,13 +2596,10 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("strokeMiterLimit", property(l, path_miter, path_set_miter), MemberInfo { min: Some(1.0), max: Some(500.0), ..typed("number") }),
         ("strokeDashes", property(l, path_dashes, path_set_dashes), typed("Array")),
         ("strokeDashOffset", property(l, path_dash_offset, path_set_dash_offset), typed("number")),
-        ("selectedPathPoints", get(l, path_selected_points), typed("Array")),
-    ]);
-    m.push(later(l, "PathItem", "resolution"));
-    m
+    ])
 }
 
-/// `PathItems`, `PathPoints` and `PathPoint`.
+/// `PathItems`, `PathPoints`, `PathPoint` and `TextPath`.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let corner = [("top", "number"), ("left", "number"), ("width", "number"), ("height", "number")];
     let center = [("centerX", "number"), ("centerY", "number"), ("radius", "number")];
@@ -2563,7 +2641,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             named(vec![
                 ("typename", point_get(l, points_typename), typed("string")),
                 ("length", point_get(l, points_length), typed("number")),
-                ("parent", point_get(l, points_parent), typed("PathItem")),
+                ("parent", point_get(l, points_parent), typed("*")),
                 ("index", point_method(l, points_index), returns("PathPoint", &[("itemKey", "*")])),
                 ("add", point_method(l, points_add), returns("PathPoint", &[])),
                 ("removeAll", point_method(l, points_remove_all), returns("undefined", &[])),
@@ -2576,7 +2654,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
             named(vec![
                 ("typename", point_get(l, pt_typename), typed("string")),
-                ("parent", point_get(l, pt_parent), typed("PathItem")),
+                ("parent", point_get(l, pt_parent), typed("*")),
                 ("anchor", point_property(l, pt_anchor, pt_set_anchor), typed("Array")),
                 ("leftDirection", point_property(l, pt_left, pt_set_left), typed("Array")),
                 ("rightDirection", point_property(l, pt_right, pt_set_right), typed("Array")),
@@ -2591,6 +2669,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             ]),
             None,
         ),
+        class("TextPath", None, text_path::members(l), None),
     ]
 }
 

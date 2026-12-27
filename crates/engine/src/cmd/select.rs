@@ -1,6 +1,6 @@
 //! Select menu.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Selection",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…], whole?: bool (default false)} all ids must be non-negative integers naming existing objects. A listed object that is selected already stays selected as it is, with only the anchors or segments picked on it; with whole: true every listed object is selected whole, and the anchors and segments picked on it or on a path inside it are not picked any more. The rest of the selection stays, the key object, guide or anchor included → {count, ids} (resulting selection)",
             has_doc,
             add
         ),
@@ -115,7 +115,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             key
         ),
-        cmd!("select.anchors", "Select Anchors", [], None, "{id, anchors: [[subpath, anchor]…], mode: \"set\"|\"add\"|\"toggle\"}", has_doc, anchors),
+        cmd!(
+            "select.anchors",
+            "Select Anchors",
+            [],
+            None,
+            "{id, anchors: [[subpath, anchor]…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} add and toggle deselect the path's picked segments and their ends first, then change the listed anchors and keep its other selected anchors",
+            has_doc,
+            anchors
+        ),
         cmd!(
             "select.typePath",
             "Select Type Path",
@@ -139,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
+            "{items: [{id, anchors, segments?: [[subpath, segment]…] (mode replace only)}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors, and the listed segments with their endpoints; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -747,7 +755,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_param(s, p, "ids", "select.add")?;
-    s.select(|_, sel| sel.add_all(ids))?;
+    let whole = switch_or(p, "whole", false, "select.add")?;
+    s.select(|d, sel| if whole { sel.add_all_whole(d, ids) } else { sel.add_all(ids) })?;
     selection_result(s)
 }
 
@@ -1272,11 +1281,12 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
         let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        if sel.segments.remove(&id).is_some() {
-            sel.anchors.remove(&id);
-        }
+        // The ends of the picked segments aren't selected anchors: start from the others.
+        let ends = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, C).ok());
         let e = sel.anchors.entry(id).or_default();
+        if let Some(ends) = ends {
+            e.retain(|r| !ends.contains(r));
+        }
         if whole && let Some(path) = d.node(id).and_then(|n| n.path_data()) {
             e.extend(path.anchors().map(|(s, i, _)| (s, i)));
         }
@@ -1296,7 +1306,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
+    // `add: true` is the older spelling of mode add.
+    let mode = match str_param(p, "mode") {
+        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
+        Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
+        None if bool_or(p, "add", false) => "add",
+        None => "set",
+    };
     let raw = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(C, "`items` must be an array of {id, anchors}"))?;
+    let mut segments: HashMap<NodeId, BTreeSet<(usize, usize)>> = HashMap::new();
     let mut items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
         .iter()
         .map(|it| {
@@ -1306,17 +1324,32 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 checked_id(s, id, C)?
             };
-            let refs = checked_refs(it.get("anchors"), C)?;
-            Ok((id, refs.into_iter().collect()))
+            let mut refs: BTreeSet<_> = checked_refs(it.get("anchors"), C)?.into_iter().collect();
+            // Items apply in order: a later one replaces the picks of an earlier one on the same path.
+            segments.remove(&id);
+            if let Some(picks) = it.get("segments") {
+                if mode != "replace" {
+                    return Err(bad(C, "`segments` needs mode replace"));
+                }
+                if !picks.is_array() {
+                    return Err(bad(C, "`segments` must be an array of [subpath, segment] pairs"));
+                }
+                let picks: BTreeSet<_> = checked_refs(Some(picks), C)?.into_iter().collect();
+                if !picks.is_empty() {
+                    match segment_endpoints(&s.doc()?.doc, id, &picks, C) {
+                        Ok(endpoints) => {
+                            refs.extend(endpoints);
+                            segments.insert(id, picks);
+                        }
+                        // Playback leaves out segments the path no longer has.
+                        Err(_) if s.restoring_selection => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok((id, refs))
         })
         .collect::<Result<_>>()?;
-    // `add: true` is the older spelling of mode add.
-    let mode = match str_param(p, "mode") {
-        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
-        Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
-        None if bool_or(p, "add", false) => "add",
-        None => "set",
-    };
     if s.restoring_selection {
         let doc = &s.doc()?.doc;
         let editable = doc.editable();
@@ -1334,6 +1367,8 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             open_groups(d, sel, &parts);
         }
         select_anchor_items(d, sel, items, mode, drop_non_paths);
+        // A listed path that is not selected has no picked anchors, and takes no segments.
+        sel.segments.extend(segments.into_iter().filter(|(id, _)| sel.anchors.contains_key(id)));
     })?;
     ok()
 }
@@ -1370,7 +1405,7 @@ fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
 /// through `sel.objects`.
 /// With `drop_non_paths`, replace mode deselects a listed object that is not a path instead of
 /// leaving it selected.
-fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
+pub(super) fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BTreeSet<AnchorRef>)>, mode: &str, drop_non_paths: bool) {
     if mode == "set" {
         sel.clear();
     }

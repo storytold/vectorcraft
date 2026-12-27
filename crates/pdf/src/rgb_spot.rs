@@ -10,7 +10,7 @@ use craft::pdf::write::{self, backend as krilla};
 use krilla::configure::PdfVersion;
 
 use crate::PdfError;
-use crate::device_n::{DeviceN, mix_function, starts_with_any};
+use crate::device_n::{DeviceN, ink_spaces, mix_function};
 use crate::encrypt::Obj;
 use crate::lab_spot::pdf_name;
 use crate::patch::{Patch, Xref};
@@ -112,11 +112,8 @@ pub(crate) fn rgb_alternates(pdf: Vec<u8>, spots: &[RgbSpot], tagged: bool, vers
     let xref = Xref::read(&pdf).ok_or_else(|| failed("no cross-reference table"))?;
     let mut srgb = None;
     let mut found = vec![];
-    for (_, at) in xref.objects(&pdf) {
-        if !starts_with_any(&pdf, at, &[b"[/Separation", b"[/DeviceN"]) {
-            continue;
-        }
-        let o = indirect(&pdf, at).ok_or_else(|| failed("a color space can't be read"))?;
+    for o in ink_spaces(&pdf, &xref) {
+        let o = o.ok_or_else(|| failed("a color space can't be read"))?;
         match space(&o, spots) {
             Some(Space::Rgb(alternate)) => srgb = srgb.or(alternate),
             Some(other) => found.push((o.value_span, other)),

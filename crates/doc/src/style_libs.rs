@@ -173,7 +173,11 @@ struct NativeFile {
 
 /// `lib` as a `.vcstyles` file.
 pub fn write(lib: &StyleLibrary) -> String {
-    let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    let mut file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    // Non-path masks keep their mark only in memory; files find them by their first position.
+    for root in file.library.patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths(crate::ClippingPathAt::First);
+    }
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
@@ -211,18 +215,27 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
-/// has its Pucker & Bloat amounts halved.
+/// has its Pucker & Bloat amounts halved. The values of the pattern tiles' art are kept within their
+/// ranges ([`Node::keep_values_in_range`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
         return Err(format!("not a graphic style library (format `{}`)", f.format));
     }
     let mut lib = f.library;
+    for root in lib.patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).tidy_clipping_marks();
+    }
     if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
         crate::twist::negate_library(&mut lib);
     }
     if f.version < STYLES_VERSION {
         crate::pucker_bloat::halve_library(&mut lib);
+    }
+    // Untrusted: the values of the type and graphs in the pattern tiles, as a document's are. The
+    // walk recurses no deeper than the JSON reader's nesting limit.
+    for art in lib.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        Arc::make_mut(art).keep_values_in_range();
     }
     if lib.name.trim().is_empty() {
         lib.name = name.into();
@@ -906,6 +919,78 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    /// The type in a library file's pattern tiles is read with its values within their ranges, and
+    /// values within them stay exact.
+    #[test]
+    fn type_in_a_librarys_pattern_tiles_is_kept_within_its_ranges() {
+        use crate::{CharStyle, NodeId, TextObject};
+
+        let read_style = |style: CharStyle| {
+            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "abc", style))));
+            let tile = Arc::new(Node::group(NodeId(2), vec![Arc::new(text)]));
+            let lib = StyleLibrary { name: "Tiles".into(), patterns: vec![PatternDef::new("Letters", vec![tile])], ..Default::default() };
+            let read = read(&write(&lib), "x").unwrap();
+            let NodeKind::Text(t) = &read.patterns[0].art[0].children().unwrap()[0].kind else { panic!("type") };
+            t.runs[0].style.clone()
+        };
+        let damaged = CharStyle { size: -4.0, h_scale: 1e9, small_caps: Some(500.0), ..Default::default() };
+        let kept = read_style(damaged);
+        assert_eq!((kept.size, kept.h_scale, kept.small_caps), (CharStyle::default().size, crate::MAX_COORD, Some(200.0)));
+        let fine = CharStyle { size: 12.345, h_scale: 87.5, small_caps: Some(71.25), ..Default::default() };
+        assert_eq!(read_style(fine.clone()), fine);
+    }
+
+    #[test]
+    fn vcstyles_round_trip_keeps_a_topmost_compound_pattern_mask() {
+        use crate::{Node, NodeId, NodeKind};
+        use craft_geom::{FillRule, Rect, shapes};
+
+        let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), Appearance::default_art());
+        let contour = Node::path(NodeId(2), shapes::rectangle(Rect::new(10.0, 20.0, 40.0, 60.0)), Appearance::default());
+        let mut mask = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(contour)], rule: FillRule::EvenOdd });
+        mask.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0).into();
+        mask.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(4), vec![Arc::new(art.clone()), Arc::new(mask.clone())]);
+        clip.set_clips(true);
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Clipped", vec![Arc::new(clip)]));
+        let paint = Paint::Pattern { pattern: "Clipped".into(), xf: Default::default() };
+        d.graphic_styles.push(GraphicStyle::new("Pattern", Appearance::basic(paint, Paint::None, 0.0)));
+        let before = d.clone();
+        let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
+        let original = lib.clone();
+        let decoded = read(&write(&lib), "Fallback").unwrap();
+        let root = decoded.patterns.first().unwrap().art.first().unwrap();
+        let decoded_mask = root.clipping_path().unwrap();
+        assert_eq!(decoded_mask.kind, mask.kind, "the original compound geometry clips, rather than the artwork");
+        assert_eq!(decoded_mask.appearance, mask.appearance, "mask paint survives");
+        assert_eq!(root.children().unwrap().last().unwrap().as_ref(), &art, "clipped artwork survives");
+        assert_eq!(decoded.styles, lib.styles, "the style still paints the pattern");
+        assert_eq!(lib, original, "writing preserves the caller's topmost mask and mark");
+        assert_eq!(d, before, "extracting and writing a library preserves the document");
+    }
+
+    /// A file keeps each clipping path first in its clip: a mark on another member of a pattern's
+    /// clip comes off, and the first member goes on clipping.
+    #[test]
+    fn a_pattern_read_from_a_library_clips_by_its_first_member() {
+        use crate::{Node, NodeId};
+        use craft_geom::{Rect, shapes};
+
+        let path = |id: u64| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut stale = path(2);
+        stale.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(path(1)), Arc::new(stale)]);
+        clip.set_clips(true);
+        let library = StyleLibrary { name: "Old".into(), patterns: vec![PatternDef::new("Clipped", vec![Arc::new(clip)])], ..Default::default() };
+        // Written as it is: `write` would put the marked member first.
+        let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library };
+        let read = read(&serde_json::to_string(&file).unwrap(), "Old").unwrap();
+        let root = &read.patterns[0].art[0];
+        assert_eq!(root.clipping_path().map(|n| n.id), Some(NodeId(1)));
+        assert!(!root.children().unwrap()[1].is_clipping_path());
     }
 
     #[test]

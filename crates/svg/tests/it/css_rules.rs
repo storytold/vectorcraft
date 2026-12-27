@@ -4,9 +4,9 @@
 
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, export};
+use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
 fn doc() -> Document {
     Document::new(400.0, 300.0)
@@ -93,6 +93,29 @@ fn position_is_from_the_artboard_whose_edge_holds_the_center() {
         let id = add(&mut d, n);
         let r = one(&d, id, &opts);
         assert_eq!((prop(&r, "left"), prop(&r, "top")), (Some(want.0), Some(want.1)), "at ({x}, {y})");
+    }
+}
+
+/// A rule written as a picture is positioned from the artboard that holds the center of the art
+/// without brush art, also when the center of the picture is on another one.
+#[test]
+fn a_picture_is_positioned_from_the_artboard_of_its_object() {
+    let mut d = doc();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(400.0, 0.0, 800.0, 300.0);
+    d.artboards.push(second);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(370.0, 100.0), Point::new(370.0, 140.0)), look);
+    let id = add(&mut d, line);
+
+    let opts = CssOptions { position: true, rasterize: true, ..CssOptions::default() };
+    let picture = Rect::new(340.0, 100.0, 480.0, 140.0);
+    // The second art is moved to the other artboard by an effect.
+    for (art, left) in [(Rect::new(369.0, 100.0, 371.0, 140.0), "340px"), (Rect::new(469.0, 100.0, 471.0, 140.0), "-60px")] {
+        let sheet = css_rules_with(&d, &[id], &opts, &|_| Some((picture, art)));
+        let r = &sheet.rules[0];
+        assert!(r.image.is_some(), "{r:?}");
+        assert_eq!(prop(r, "left"), Some(left), "{art:?}");
     }
 }
 
@@ -213,8 +236,25 @@ fn type_gives_font_properties() {
     assert_eq!(prop(&r, "letter-spacing"), Some("0.9px"));
     assert_eq!(prop(&r, "line-height"), Some("24px"));
     assert_eq!(prop(&r, "text-decoration"), Some("underline"));
+    // The font's underline is 50 of its 1000 units thick, its top edge 50 below the baseline.
+    assert_eq!((prop(&r, "text-decoration-thickness"), prop(&r, "text-underline-offset")), (Some("max(5%, 0.5px)"), Some("5%")));
     assert_eq!(prop(&r, "text-align"), Some("center"));
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
+}
+
+/// Turned characters leave the thickness and place of their underline to the reader, as in SVG export.
+#[test]
+fn turned_type_gives_no_thickness_or_place_of_its_line() {
+    for (rotation, given) in [(0.0, true), (30.0, false)] {
+        let mut d = doc();
+        let st = CharStyle { font_family: "Source Sans 3".into(), size: 18.0, underline: true, rotation, ..CharStyle::default() };
+        let n = text(&mut d, "Hello", st);
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        assert_eq!(prop(&r, "text-decoration"), Some("underline"), "{r:?}");
+        let lines = ["text-decoration-thickness", "text-underline-offset"].map(|k| prop(&r, k).is_some());
+        assert_eq!(lines, [given, given], "{rotation}: {r:?}");
+    }
 }
 
 /// Area type that Shrink Text to Fit scales down gives the size, spacing and leading it draws at.
@@ -413,6 +453,30 @@ fn spread_gradients_give_repeating_css_gradients() {
     assert!(conic.ends_with("#000000 100%)"), "{conic}");
 }
 
+/// A reflected cycle with more Smooth midpoints than one gradient draws Smooth has stops along
+/// their curves, between stops of two process swatches too: CSS holds colors only.
+#[test]
+fn reflected_smooth_midpoints_between_swatches_keep_their_curves_in_css() {
+    let stops = (0..=129u8).map(|i| {
+        let (name, color) = if i.is_multiple_of(2) { ("Ink", Color::BLACK) } else { ("Snow", Color::rgb(0.9, 0.9, 0.9)) };
+        GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new(f32::from(i) / 129.0, color) }
+    });
+    let mut d = doc();
+    let g = Gradient {
+        spread: vectorcraft_color::GradientSpread::Reflect,
+        repeats: 2,
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, stops.collect())
+    };
+    let mut n = rect(&mut d, (0.0, 0.0, 100.0, 60.0), 0.0);
+    n.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0).into();
+    let id = add(&mut d, n);
+    let css = prop(&one(&d, id, &CssOptions::default()), "background-image").map(str::to_string).unwrap();
+    // One stop for each midpoint would make 260 stops and 258 midpoints.
+    let written = css.matches('#').count();
+    assert!(css.starts_with("repeating-linear-gradient(") && written > 4 * 258, "{written} stops");
+}
+
 #[test]
 fn shadows_and_unsupported_art() {
     let mut d = doc();
@@ -450,6 +514,21 @@ fn shadows_and_unsupported_art() {
     assert_eq!(r.image.as_deref(), Some("path.png"));
     assert_eq!(prop(&r, "background-image"), Some("url(path.png)"));
     assert!(prop(&r, "background-color").is_none());
+}
+
+/// The rule of a rasterized symbol instance has the box of its symbol's art.
+#[test]
+fn a_rasterized_symbol_instance_has_the_box_of_its_art() {
+    let mut d = doc();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), look);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((100.0, 50.0)) });
+    let id = add(&mut d, instance);
+    let r = one(&d, id, &CssOptions { position: true, rasterize: true, ..CssOptions::default() });
+    assert!(r.image.is_some(), "{r:?}");
+    let shown = ["left", "top", "width", "height"].map(|k| prop(&r, k));
+    assert_eq!(shown, [Some("100px"), Some("50px"), Some("60px"), Some("40px")]);
 }
 
 #[test]

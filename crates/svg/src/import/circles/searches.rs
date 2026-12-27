@@ -71,6 +71,8 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
     for (at, (n, times)) in held.elements.iter().zip(&held.times).enumerate() {
         let looks = match svg_name(*n) {
             Some("tref") => text_looks(reader, *n),
+            // It stops at the link of one that leads back, before it goes through anything.
+            Some("use") if held.read.get(at) == Some(&As::Alone) => 0,
             // What usvg makes of the element shown is counted as made.
             Some("use") => reader.measure.target(*n).filter(|shown| shown != n && svg_name(*shown).is_some()).map_or(0, |shown| {
                 let (first, count) = (shown.id().get_usize(), shown.descendants().len());
@@ -303,6 +305,8 @@ enum As {
 pub(super) struct Held<'a, 'i> {
     /// The root first, also those `<use>`s copy from where usvg reads nothing else.
     pub(super) elements: Vec<XNode<'a, 'i>>,
+    /// How usvg reads each.
+    read: Vec<As>,
     index: HashMap<(roxmltree::NodeId, As), usize>,
     /// The element a link to each id names: the last one usvg makes with it.
     ids: HashMap<&'a str, usize>,
@@ -404,7 +408,7 @@ impl<'a, 'i> Held<'a, 'i> {
                 patterns.get_mut(list).into_iter().for_each(|list: &mut Vec<usize>| list.push(at));
             }
         }
-        Held { elements, index, ids, patterns, patterns_at, to, order, sizes, times }
+        Held { elements, read, index, ids, patterns, patterns_at, to, order, sizes, times }
     }
 
     /// How many times usvg makes each element as one of those `inside`, or in one of them.
