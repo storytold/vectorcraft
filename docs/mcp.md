@@ -29097,7 +29097,8 @@ moves them all as one undo step (`object.mesh.movePoints`), a click on one of se
 and the arrow keys nudge them by the keyboard increment. With Direct Selection, points that a marquee picked together
 with path anchors or other objects move with them: a drag of a selected anchor, a selected object or a picked point, or
 an arrow key, moves them all in one undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
-points of the meshes stay. A press on a point that is not picked picks it alone, and it then moves alone. Points picked with another tool or with
+points of the meshes stay. A press without Shift on a point that is not picked picks it alone, and it then moves alone;
+with Shift the press adds it to the picked points, and a drag moves them all. Points picked with another tool or with
 Shift-clicks move with selected anchors, and not with objects that are only selected whole. The active tool lists them in its options
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
 the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
