@@ -133,6 +133,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !PAINT_KEYS.contains(&k.as_str()))) {
             return Err(bad(C, format!("{key}: unknown setting `{k}` (a paint takes {})", PAINT_KEYS.join(", "))));
         }
+        if super::paint::named_paint_count(v) > 1 {
+            return Err(bad(C, format!("{key}: give one of `swatch`, `gradient` and `pattern`")));
+        }
         if v.get("swatch").is_some_and(|w| !w.is_string()) {
             return Err(bad(C, format!("{key}: `swatch` must be a swatch name")));
         }

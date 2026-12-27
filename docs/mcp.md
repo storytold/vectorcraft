@@ -1855,7 +1855,8 @@ coordinates, the identity when it is left out. For an object selected in a symbo
 goes to the symbol's own coordinates, as in `symbol.instance.setAppearance`, and a graph that draws its labels again places the pattern from each label's own origin; both
 are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `color`, `swatch`, `tint`,
 `gradient` or `none`, a `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot
-be undone are errors, and nothing changes. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
+be undone are errors, and nothing changes. So is a `pattern` for the characters of type that has no place for it, such
+as type flattened to a line, whose characters take a pattern `swatch` all the same. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
 `appearance.setNewArt` take `pattern` and `patternMatrix` with the same rules, and the matrix goes to document
 coordinates there too, so the next object drawn shows the pattern where the document has it.
 `appearance.setNewArt` refuses a `swatch` or `tint` of null, so leave those out next to a `pattern`.
@@ -1865,6 +1866,10 @@ a `tint` next to a `pattern` (inside `paint` for `swatch.edit`), but use the `pa
 `patternMatrix`, since a swatch holds a pattern without a placement. In `paint.setFill`, `paint.setStroke` and
 `appearance.setItem`, a pattern `swatch` keeps the placement of a pattern paint it replaces. In `livePaint.fill` and `livePaint.strokeEdge` it
 takes the placement the swatch holds, the identity for a pattern's own swatch.
+On type too a pattern `swatch` keeps the placement of the pattern it replaces (a graph's labels keep it
+until the graph draws them again, as with `patternMatrix`). A swatch that an opened file gave a placement of its own
+uses that one. An object selected in a symbol instance is the exception, as VectorCraft's own rule: a swatch without a
+placement resets the scale and offset of the pattern there, to the symbol's own coordinates, or to the text's for type.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store
@@ -1896,6 +1901,10 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `target: "contents"` leaves the group's own fills or strokes as they are. `paint.lastColor` /
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
+A solid color updates the last color and the recent colors, a gradient only the last gradient, and a pattern or None nothing.
+In a `command.batch` that is no preview, a `standalonePaints` step, also a `shape.drawTrail` shape with `standalonePaints: true`,
+remembers the last paint applied so far as it ends, its own or that of a step before it, so a later step can use it. A paint
+applied after the last such step is remembered when the batch ends. A preview remembers only its last paint, when it is kept.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
 characters selected, each proxy shows the first selected character's paint and compares only those characters.
@@ -6698,7 +6707,7 @@ through `$`:
   throws an error that says `SpotColor.spot` must be a Spot, and the path keeps its paint. Assigning a `GradientColor` (https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/) paints
   the fill or stroke with its `gradient`, a `Gradient` of the path's document, or with a linear gradient from white to black when the
   color was never given one. The `gradient` of a `GradientColor` read from a path names the gradient swatch the path was painted with,
-  and is null when the document does not have it; a gradient on text and in a document's default colors always reads with a null `gradient`.
+  and is null when the document does not have it.
   Assigning a color whose `gradient` is null throws an error. The angle, origin, length and matrix of a `GradientColor`
   are not read or written, and a path that draws the gradient already keeps it at the angle and place it has. Assigning a `PatternColor`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PatternColor/) paints the fill or stroke with its `pattern`, a `Pattern` of the path's
@@ -6707,8 +6716,7 @@ through `$`:
   artboard whatever `app.coordinateSystem` is, and is the identity when it is left out. A `matrix` that cannot be undone throws, and
   so does a `pattern` that is null or was never given. `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle` and
   `shiftDistance` read as `false`, 0 and `[100, 100]`, and any other value given to one throws an error that says to use `matrix`.
-  The `pattern` of a color read from a path is null when the document does not have the pattern; a pattern on text and in a document's
-  default colors always reads with a null `pattern` and no `matrix`. `filled = true` on a path without a fill gives it the fill new
+  The `pattern` of a color read from a path is null when the document does not have the pattern. `filled = true` on a path without a fill gives it the fill new
   art gets (a color, gradient or pattern), or black when new art has none, and `stroked = true` does the same with the
   stroke. A copied solid new-art color keeps its color model. A new-art gradient goes on the bounds of the path, or of the compound path or compound shape whose paint
   it shows, a new-art pattern goes where new art places it, and one missing from the document throws an error.
@@ -6740,7 +6748,9 @@ through `$`:
   A value that changes nothing runs no command, and a bad value throws an error with nothing changed. VectorCraft's
   own rules: assigning a color also makes `defaultFilled` or `defaultStroked` true, and a `NoColor` makes it false;
   `defaultFilled` or `defaultStroked` set to true with no fill or stroke gives black; an RGB color is stored in the
-  front document's color mode, as `paint.setFill` stores it; `defaultStrokeWidth` is 0 to 1000 points, a dash or gap 0
+  front document's color mode, as `paint.setFill` stores it; the `Spot`, `Gradient` or `Pattern` of a `SpotColor`,
+  `GradientColor` or `PatternColor` must be one of the front document, whichever open document the default is set on;
+  `defaultStrokeWidth` is 0 to 1000 points, a dash or gap 0
   to 1,000,000 points (at most 64, not all 0), and `defaultStrokeDashOffset` -1,000,000 to 1,000,000 points, which
   needs a dash pattern unless it is 0; while New Art Has Basic Appearance is off and an object is selected, assigning
   a default throws an error, since new art then takes that object's appearance. `scaleFactor`
@@ -6916,7 +6926,10 @@ through `$`:
   `size` (0.1 to 1296 pt), `leading` (0.1 to
   5000 pt), `autoLeading`, `tracking` (-1000 to 10000), `baselineShift` (-1296 to 1296 pt), `horizontalScale` and
   `verticalScale` (1 to 10000 percent), `rotation` (-360 to 360 degrees), `underline`, `strikeThrough`, `textFont`,
-  `fillColor` and `strokeColor` (color objects, as a path takes them; a `NoColor` takes the paint away) and
+  `fillColor` and `strokeColor` (color objects, as a path takes them, a `SpotColor`, `GradientColor` or `PatternColor` of
+  the text's document among them; the `matrix` of a `PatternColor` places the pattern on the page, wherever the text has
+  been moved or turned; a `NoColor` takes the paint away, and a stroke color other than the one the characters have
+  gives characters without a stroke weight 1 pt) and
   `strokeWeight` (0 to 1000 pt) (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterAttributes/), set with
   `text.setRangeStyle`; sizes are document points, as the Character panel shows them. Reflection reports
   `fillColor` and `strokeColor` as `Color`. Paragraph attributes are
@@ -7070,7 +7083,11 @@ through `$`:
   followed by the panel's order. A name is trimmed and must then have 1 to 256 characters and no control characters.
   An attribute a style does not set reads `undefined`, and setting one changes text in the style where it had the
   style's old value. A character style's `fillColor` and `strokeColor` take and give the color objects a text range's
-  do; a `SpotColor`, `GradientColor` or `PatternColor` reads and cannot be assigned yet. A style that sets no color
+  do, a `SpotColor`, `GradientColor` or `PatternColor` with its `Spot`, `Gradient` or `Pattern`, one of the style's
+  document, among them. The `matrix` of a style's `PatternColor` places the pattern in the type that uses the style, with
+  Y up from the type's own origin (where point type starts), and the pattern moves, turns and scales with that type. The
+  `matrix` of the text's own color gives the place on the page. A gradient given to a style fits each type object that
+  uses the style, without the aspect ratio its swatch was saved with. A style that sets no color
   leaves the color the text has when `clearingOverrides` is false; when it is true, the text takes the Normal style's
   color, or the default color where that style sets none. A style set to a `NoColor` takes the paint away. A
   `strokeColor` that gives the style another color also gives a style whose `strokeWeight` is not set, or is 0, the
@@ -13157,8 +13174,10 @@ dash?, dashOffset?, alignDashes?}}`. `text.setStyle {ids?, stroke?, strokeWidth?
 and weight of the characters of each object given (without `start` and `end`: all of its text), with its other keys in
 one undo step; `strokeWidth` is in document points, as `stroke.set` gives the weight of scaled type. A `stroke` color
 without `strokeWidth` gives characters that have no stroke weight 1 pt, as `paint.setStroke` does.
-`text.setRangeStyle` does the same for its range, and its `strokeWidth` and `strokeOptions` lengths are in document
-points too. The 1 pt default of both commands is in the type's own units, so on type scaled to 200% it draws 2 pt wide.
+`text.setRangeStyle` does the same for its range, where `fill` and `stroke` also take one of `{swatch, tint?}`,
+`{gradient}` and `{pattern, patternMatrix?}`, as `paint.setFill` takes them, and its `strokeWidth` and `strokeOptions` lengths are in document
+points too. With `keepSame: true`, characters that already have the paint object given keep it, with the angle and place
+of their gradient, and a stroke weight of 0. The 1 pt default of both commands is in the type's own units, so on type scaled to 200% it draws 2 pt wide.
 `text.getRange {effective: true}` reports the runs at the size the type's scale draws them: `size`, `leading`,
 `baseline_shift`, `stroke_width`, the `stroke_dash` lengths, a contour gradient's distance and an inline graphic's
 `baseline_shift` are in document points, and pattern tiles and placed gradients are scaled with them. Under an uneven
@@ -19277,6 +19296,7 @@ art, the active proxy and Recent Colors as they were. `fill` and `stroke` take a
 art without one gets 1 pt only when that stored weight is 0. Every value is checked before
 anything changes, and any change while New Art Has Basic Appearance is off and an object is selected is an error. It
 returns `{changed}`, false when the next object would look the same.
+A `fill` or `stroke` with more than one of `swatch`, `gradient` and `pattern` is an error.
 
 ```json
 {"name":"run_command","arguments":{"command":"select.none","params":{}}}
@@ -27154,6 +27174,8 @@ its features turned off, distinct from unset.
 `charStyle.new`, `charStyle.setAttrs` and `charStyle.edit` reject a tint outside 0 to 1, a link to a swatch that is
 not a global swatch of the document, a stroke weight outside 0 to 4000000, more than 256 feature tags and an
 OpenType feature tag the shaper does not know, unless the style or the text it is made from already has that value.
+A gradient that names a gradient swatch of the document and equals the gradient the swatch holds keeps the links and
+colors of the swatch's stops, also where a stop links to a deleted swatch or its color differs from its swatch's color.
 They also reject a size outside 0.1 to 1296, explicit leading outside 0.1 to 5000, horizontal or vertical scale
 outside 1 to 10000, baseline shift or Tate-chu-yoko offsets outside -1296 to 1296, tracking or kerning
 outside -1000 to 10000, rotation outside -360 to 360, a stroke miter limit outside 1 to 500, a

@@ -124,6 +124,9 @@ struct Run<'a> {
     dest_folder: Option<&'a str>,
     dataset_file_naming: &'a str,
     resolved: Option<&'a Value>,
+    /// It replays a batch whose `standalonePaints` steps each updated the last color, the last gradient and the recent
+    /// colors ([`super::REMEMBERS_EACH_PAINT`]).
+    remembers_each_paint: bool,
     captured: &'a std::cell::RefCell<Capture>,
     written: &'a std::rc::Rc<std::cell::RefCell<Written>>,
     written_files: &'a std::cell::RefCell<HashSet<FileIdentity>>,
@@ -537,6 +540,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         dest_folder: dest_folder.as_deref(),
         dataset_file_naming,
         resolved: s.replaying().then(|| p.get(RESOLVED_STEPS)).flatten(),
+        remembers_each_paint: s.replaying() && p[super::REMEMBERS_EACH_PAINT] == true,
         captured: &captured,
         written: &written,
         written_files: &written_files,
@@ -559,6 +563,9 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         None => play(s),
     })?;
     s.note_journal(RESOLVED_STEPS, Value::Object(captured.into_inner().rows));
+    if !s.replaying() && !s.previewing && super::batch::has_standalone_paints(cmds) {
+        s.note_journal(super::REMEMBERS_EACH_PAINT, json!(true));
+    }
     Ok(result)
 }
 
@@ -1274,7 +1281,10 @@ fn play_steps(
         let remaining = run.captured.borrow().remaining;
         s.batch_input_notes.replace(crate::BatchInputNotes { depth: s.depth + 1, notes: Vec::new(), remaining })
     };
-    let params = json!({"label": run.label, "commands": commands, "requireSavePath": true});
+    let mut params = json!({"label": run.label, "commands": commands, "requireSavePath": true});
+    if run.remembers_each_paint {
+        params[super::REMEMBERS_EACH_PAINT] = json!(true);
+    }
     let mut assigned: Option<PathBuf> = None;
     let saved = s.active().map(|st| remembered_options(st, default_ext)).unwrap_or_default();
     let names = PassNames { stem, ext: output_extension(default_ext), saved };
@@ -2990,6 +3000,36 @@ mod tests {
         s.journal.iter().rev().find(|(id, _)| id == "action.batch").expect("the batch is journaled").1.clone()
     }
 
+    /// A replay of the whole entry remembers the paint of each `standalonePaints` step, as the run did.
+    #[test]
+    fn a_replay_remembers_the_paint_of_each_standalone_step() {
+        let mut s = with_data_sets(&["First"]);
+        let (before, active) = (s.docs.clone(), s.active);
+        let stops = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
+        let commands = json!([
+            {"command": "paint.setFill", "params": {"gradient": {"stops": stops}}, "standalonePaints": true},
+            {"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}
+        ]);
+        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands})).unwrap();
+        assert_eq!(result["failed"], 0);
+        let entry = last_batch_entry(&s);
+        assert_eq!(entry["remembersEachPaint"], true);
+        let mut replay = Session::new();
+        assert_ne!(replay.last_gradient, s.last_gradient);
+        (replay.docs, replay.active) = (before.clone(), active);
+        replay.replay("action.batch", &entry).unwrap();
+        assert_eq!((&replay.last_gradient, replay.last_solid), (&s.last_gradient, s.last_solid));
+        assert_eq!(replay.recent_colors, s.recent_colors);
+
+        // A preview remembers only its last paint, when it is kept.
+        let mut previewed = Session::new();
+        (previewed.docs, previewed.active) = (before, active);
+        previewed.begin_interaction("Batch").unwrap();
+        previewed.preview("action.batch", &json!({"source": "datasets", "commands": commands})).unwrap();
+        let it = previewed.active().unwrap().interaction.as_ref().unwrap();
+        assert!(it.preview.as_ref().unwrap().1.get("remembersEachPaint").is_none());
+    }
+
     #[test]
     fn a_source_stops_at_the_step_whose_capture_passes_the_limit() {
         let mut s = with_data_sets(&["First"]);
@@ -3077,6 +3117,7 @@ mod tests {
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3106,6 +3147,7 @@ mod tests {
             dest_folder: None,
             dataset_file_naming: "fileDataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3149,6 +3191,7 @@ mod tests {
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3194,6 +3237,7 @@ mod tests {
                 dest_folder: Some(&folder),
                 dataset_file_naming: "fileDataSetName",
                 resolved: None,
+                remembers_each_paint: false,
                 captured: &std::cell::RefCell::new(Capture::default()),
                 written: &Default::default(),
                 written_files: &Default::default(),
@@ -3234,6 +3278,7 @@ mod tests {
                 dest_folder: Some(&folder),
                 dataset_file_naming: "dataSetName",
                 resolved: None,
+                remembers_each_paint: false,
                 captured: &std::cell::RefCell::new(Capture::default()),
                 written: &Default::default(),
                 written_files: &Default::default(),
@@ -3291,6 +3336,7 @@ mod tests {
                 dest_folder: Some("out"),
                 dataset_file_naming: "dataSetName",
                 resolved: None,
+                remembers_each_paint: false,
                 captured: &std::cell::RefCell::new(Capture::default()),
                 written: &Default::default(),
                 written_files: &Default::default(),
@@ -3322,6 +3368,7 @@ mod tests {
             dest_folder: Some("out"),
             dataset_file_naming: "dataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3632,6 +3679,7 @@ mod tests {
             dest_folder: Some(&folder),
             dataset_file_naming: "dataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3658,6 +3706,7 @@ mod tests {
             dest_folder: Some("out"),
             dataset_file_naming: "dataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3684,6 +3733,7 @@ mod tests {
             dest_folder: Some(&folder),
             dataset_file_naming: "dataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3713,6 +3763,7 @@ mod tests {
             dest_folder: Some(&folder),
             dataset_file_naming: "fileDataSetName",
             resolved: None,
+            remembers_each_paint: false,
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),

@@ -45,6 +45,23 @@ fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
     assert!(r["hostCalls"].as_u64().unwrap() >= r0["hostCalls"].as_u64().unwrap() + 4, "{r}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn do_script_remembers_the_paint_of_each_standalone_step_of_a_batch_run() {
+    let mut s = doc();
+    s.execute("dataset.new", &json!({"name": "First"})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
+    let commands = json!([
+        {"command": "paint.setFill", "params": {"gradient": {"stops": stops}}, "standalonePaints": true},
+        {"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}
+    ]);
+    let actions = set(&[("Paint", vec![json!({"command": "action.batch", "params": {"source": "datasets", "commands": commands}})])]);
+    let before = s.last_gradient.clone();
+    run_with(&mut s, "app.doScript('Paint', 'Set');", &actions).unwrap();
+    assert_ne!(s.last_gradient, before);
+    assert_eq!(s.last_solid.to_hex(), "#ff0000");
+}
+
 #[test]
 fn do_script_skips_a_batch_selection_restoration_with_a_missing_target() {
     let restoration = json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true});

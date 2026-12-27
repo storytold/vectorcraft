@@ -58,8 +58,8 @@
 //!   at a `tint` of 100. A `GradientColor` gives the swatch a copy of its gradient, and any color
 //!   assigned to a swatch that holds a tint, a gradient or a pattern replaces it. A swatch that
 //!   stops being a spot or global color unlinks the art that used it, which keeps its color.
-//! - A `SpotColor` assigned to a path's `fillColor` or `strokeColor` links the paint to its `spot`,
-//!   a Spot of the path's document, at its `tint` (VectorCraft's own defaults: 100 from
+//! - A `SpotColor` assigned to the `fillColor` or `strokeColor` of a path or of text links the paint
+//!   to its `spot`, a Spot of the same document, at its `tint` (VectorCraft's own defaults: 100 from
 //!   `new SpotColor()`, 0 for a color object without a `tint`);
 //!   reading the paint back gives that `spot`. A paint linked to a global process swatch reads as
 //!   a `SpotColor` without a `spot`, which does not name the swatch, so assigning it throws an
@@ -78,6 +78,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::{self, Swatch};
 use vectorcraft_color::{Color, GradientPaint, GradientStop, Paint};
@@ -1057,10 +1058,22 @@ fn swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 /// Spot, whose `gradient` names the Gradient that `paint` is linked to and whose `pattern` names the
 /// Pattern it draws.
 pub(super) fn paint_color(h: &Host, doc: Doc, paint: &Paint) -> Answer {
+    paint_color_about(h, doc, paint, None)
+}
+
+/// [`paint_color`] for the paint of a character or paragraph style of `doc`, whose pattern lies in
+/// the type that uses the style.
+pub(super) fn style_color(h: &Host, doc: Doc, paint: &Paint) -> Answer {
+    paint_color_about(h, doc, paint, Some(patterns::TYPE_ORIGIN))
+}
+
+/// [`paint_color`], a pattern's `matrix` about `o`, or about the document's origin when it is `None`.
+fn paint_color_about(h: &Host, doc: Doc, paint: &Paint, o: Option<Point>) -> Answer {
     if let Paint::Pattern { pattern, xf } = paint {
         let held = with_doc(h, doc, |_, st| exists(&st.doc, Kind::Pattern, pattern));
         let pattern = if held { resource_ref(h, doc.uid, Kind::Pattern, pattern)? } else { Data::Null };
-        return patterns::read_color(h, doc, pattern, *xf);
+        let o = o.map_or_else(|| patterns::origin(h, doc), Ok)?;
+        return patterns::read_color(pattern, *xf, o);
     }
     let color = colors::of_paint(paint);
     let link = match paint {
