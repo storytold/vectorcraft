@@ -420,7 +420,10 @@ Color Guide: `color.harmony {color, rule, steps?, variation?, amount?}` returns 
 its variation grid; the panel draws the same grid. `ui.colorGuideOptions` opens the `colorGuideOptions` dialog
 (fields `steps` 1–20, `amount` 0–100) and `ui.dialog.confirm` sets the panel's options, which `ui.inspect` reports
 as `ui.color_guide` (`variation`, `steps`, `amount`). Save Colors as Swatches runs `swatch.new {colors: [...]}`
-(one swatch per colour, one undo step).
+(one swatch per colour, one undo step). The panel menu's Show None, Black and White (`colorGuide.plain_colors`) shows or
+hides the None, Black and White swatches beside the harmony rule, and `ui.inspect` reports it as
+`ui.color_guide_plain_colors`; a click on one runs `paint.setFill` or `paint.setStroke` with `none: true`, or with black
+or white in the document's color mode.
 
 Color Wheel contrast: `color.contrast {color?, against?, opacity?, for?}` answers the WCAG 2 contrast ratio of the
 active proxy's color against the color drawn behind the selection (`against: "below"`, the default) or against a given
