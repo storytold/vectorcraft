@@ -38,6 +38,9 @@ const MAX_NAMED: usize = 10;
 /// Said when the updates that follow the drawing would replace a build that this drawing is not known to have installed.
 const NOT_THIS_DRAWING: &str = tl_later!("Another drawing or app may have installed this font. To replace it with this drawing, click Update first.");
 
+/// Said in the window and in the status bar, by its message row in both.
+const REMOVED: &str = "The installed font was removed.";
+
 /// What the user asked for in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked {
@@ -120,7 +123,7 @@ impl Failed {
     fn text(&self, lang: Lang) -> String {
         match (self.glyph, self.error.split_once('\n')) {
             (Some((glyph, _)), Some((cause, _))) => {
-                fmt(tr(lang, tl_later!("{glyph}: {cause}")), &[("glyph", &glyph.to_string()), ("cause", tr(lang, cause))])
+                fmt(tr(lang, tl_later!("{glyph}: {cause}")), &[("glyph", &glyph.to_string()), ("cause", &crate::i18n::note(lang, cause))])
             }
             _ => super::error_text(lang, &self.error),
         }
@@ -174,7 +177,7 @@ impl Shown {
         let of_the_font = |template: &'static str| fmt(tr(lang, template), &[("font", self.family.trim())]);
         match self.state {
             State::Missing => tr(lang, "Not installed").to_owned(),
-            State::Removed => tr(lang, "The installed font was removed.").to_owned(),
+            State::Removed => crate::i18n::note(lang, REMOVED),
             State::Working(Work::Installing) => of_the_font(tl_later!("Installing {font}…")),
             State::Working(Work::Updating) => of_the_font(tl_later!("Updating {font}…")),
             State::Working(Work::Removing) => of_the_font(tl_later!("Removing {font}…")),
@@ -945,12 +948,12 @@ impl Report {
             // Stopped by the person before the cause mattered.
             Err(_) if canceled && !wrote => None,
             Err(failure) => Some(failure.error.replace('\n', " ")),
-            Ok(Done::Removed) => Some(tl_later!("The installed font was removed.").into()),
+            Ok(Done::Removed) => Some(REMOVED.into()),
             Ok(Done::Compared { .. } | Done::Installed { installed: Installed::Canceled, .. }) => None,
             Ok(Done::Installed { copies_behind: true, .. }) => Some(vectorcraft_engine::font_install::COPIES_BEHIND.into()),
-            Ok(Done::Installed { installed: Installed::Unchanged, .. }) => Some(tl_later!("The installed font is already up to date.").into()),
-            Ok(Done::Installed { .. }) if self.updated => Some(tl_later!("The installed font was updated.").into()),
-            Ok(Done::Installed { .. }) => Some(tl_later!("The font was installed.").into()),
+            Ok(Done::Installed { installed: Installed::Unchanged, .. }) => Some("The installed font is already up to date.".into()),
+            Ok(Done::Installed { .. }) if self.updated => Some("The installed font was updated.".into()),
+            Ok(Done::Installed { .. }) => Some("The font was installed.".into()),
         };
         let uid = Some(self.uid);
         // The settings can name another font by now, which is the one that the window's status is about.

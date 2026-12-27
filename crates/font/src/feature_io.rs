@@ -5,7 +5,7 @@
 //! in the exported font; a single ASCII letter may also identify that character.
 
 use crate::opentype::{Features, rules, script_tag};
-use craft_font_features::{Feature, Name, Rule, Statement, Tag};
+use craft_font_features::{Feature, Location, Name, Rule, Statement, Tag};
 use std::collections::{BTreeMap, BTreeSet};
 use write_fonts::types::Tag as FontTag;
 
@@ -118,8 +118,13 @@ fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(
 /// validates the returned draft against the actual outlines before committing it.
 /// Importing `vert` rules turns on vertical writing.
 pub fn import(source: &str, current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
-    let blocks = craft_font_features::read(source).map_err(|error| error.to_string())?;
+    let blocks = craft_font_features::read(source).map_err(|error| error_at(error.message, error.location))?;
     apply_blocks(&blocks, current, pairs, mapped)
+}
+
+/// `error` with its place in the feature file on the second line, as `line:column`.
+fn error_at(error: &str, place: Option<Location>) -> String {
+    place.map_or_else(|| error.to_owned(), |at| format!("{error}\n{}:{}", at.line, at.column))
 }
 
 fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
@@ -137,8 +142,7 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
         let mut inputs = BTreeSet::new();
         let mut rows = Vec::new();
         for statement in &feature.statements {
-            let (input, output) = read_rule(&tag, &statement.rule, &names)
-                .map_err(|error| statement.location.map_or_else(|| error.clone(), |at| format!("{}:{} {error}", at.line, at.column)))?;
+            let (input, output) = read_rule(&tag, &statement.rule, &names).map_err(|error| error_at(&error, statement.location))?;
             if !inputs.insert(input.clone()) {
                 return Err(format!("Duplicate {tag} rule for {input}."));
             }

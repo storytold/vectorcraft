@@ -363,8 +363,9 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
-  `tl!` and `tl_later!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
-  error meanings, default swatch names, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
+  `tl!` and `tl_later!` literals and literals given to `tr`, plural forms given to `trn`, undo step names, menu labels,
+  render-site labels, status and error messages, font messages, PostScript error meanings, default swatch names,
+  run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).

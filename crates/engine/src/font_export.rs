@@ -3,9 +3,9 @@ use crate::cmd::{
     newdoc::{side_error, side_in_range},
 };
 pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
-use crate::font_design::{GLYPH_LIMIT_ERROR, empty_glyph};
-pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject, is_reserved_glyph_name};
-pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES};
+use crate::font_design::GLYPH_LIMIT_ERROR;
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, empty_glyph, error_subject, is_reserved_glyph_name};
+pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES, mixed_import_warning};
 pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
 pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, LocationInstance, LocationMaster, OPTICAL_SIZES, OpticalRange, Style, VariationSequence};

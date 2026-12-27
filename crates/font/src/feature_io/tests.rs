@@ -111,6 +111,25 @@ fn unsupported_or_unmapped_rules_report_errors_without_changing_settings() {
     }
 }
 
+/// The place of a rule that cannot be imported, or of text that is no feature code, is on the error's second line, so
+/// the first line is the same message for every place.
+#[test]
+fn an_import_error_names_its_place_on_the_second_line() -> Result<(), String> {
+    let error_of = |source: &str| match import(source, &Features::default(), "", &mapped()) {
+        Ok(_) => Err(format!("unexpectedly imported {source}")),
+        Err(error) => error.split_once('\n').map(|(error, place)| (error.to_owned(), place.to_owned())).ok_or(error),
+    };
+    for [first, moved] in [
+        ["feature kern { pos A missing -60; } kern;", "\n\nfeature kern { pos A missing -60; } kern;"],
+        ["feature kern { nonsense; } kern;", "\n\nfeature kern { nonsense; } kern;"],
+    ] {
+        let ((error, place), (moved_error, moved_place)) = (error_of(first)?, error_of(moved)?);
+        assert_eq!(error, moved_error);
+        assert!(place.starts_with("1:") && moved_place.starts_with("3:"), "{place}, {moved_place}");
+    }
+    Ok(())
+}
+
 #[test]
 fn import_rejects_rules_that_exceed_the_project_field_limit() {
     let mut mapped = mapped();

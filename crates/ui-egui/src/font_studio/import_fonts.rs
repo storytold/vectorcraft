@@ -448,7 +448,12 @@ pub(super) fn pick(app: &mut VectorcraftApp, folder: bool) -> Result<(), String>
     if !file_asks::can(app, if folder { PickKind::Folder } else { PickKind::OpenMany }) {
         return Err(NO_PICKER.into());
     }
-    let request = if folder { PickRequest::folder("font outlines") } else { PickRequest::open_many("font outlines").filter("Font", &FORMATS) };
+    let request = if folder {
+        PickRequest::folder("font outlines")
+    } else {
+        let name = file_asks::filter_name(crate::i18n::current(), "Font");
+        PickRequest::open_many("font outlines").filter(name, &FORMATS)
+    };
     let ticket = Arc::new(());
     app.ui.font_import_pick = Some(ticket.clone());
     let pending = file_asks::ask_reading_at_most(app, request, MAX_FONT_IMPORT_BYTES, Owner::Free, move |app, picked| {
@@ -785,7 +790,6 @@ fn import(app: &mut VectorcraftApp) -> Result<(), String> {
     close(app);
     app.ui.font_studio_view.tab = window::Tab::Glyphs;
     if let Some(warning) = result["warning"].as_str() {
-        let warning = crate::i18n::tr(app.ui_language(), warning).to_owned();
         app.status(warning);
     }
     Ok(())

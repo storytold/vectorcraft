@@ -200,8 +200,8 @@ impl crate::opentype::Features {
 }
 
 fn too_far(character: Option<char>) -> String {
-    let label = character.map_or_else(String::new, |ch| format!("\n{ch}"));
-    format!("Move the vertical origin closer to the outline of this glyph.{label}")
+    let error = "Move the vertical origin closer to the outline of this glyph.";
+    character.map_or_else(|| error.to_owned(), |ch| format!("{error}\n{ch}"))
 }
 
 /// A `VORG` table with the origin of most glyphs, and the glyphs with another one in the order of their numbers.
