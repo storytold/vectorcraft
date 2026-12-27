@@ -732,6 +732,113 @@ fn ok_opens_a_replacement_with_a_damaged_pdf_part_only_from_its_editing_data() {
     open(false, &other, false, true);
 }
 
+/// The page of a `.ai` saved without PDF compatibility is only a notice. Without editing data that reads,
+/// OK refuses the file and the dialog stays. A page of art without editing data that reads still opens.
+#[test]
+fn ok_opens_a_replacement_with_a_placeholder_page_only_from_its_editing_data() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-placeholder");
+    let read = dir.join("read.pdf").to_string_lossy().into_owned();
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(10.0, 10.0, 30.0, 30.0));
+    let readable = ai::editing_data(200.0, 100.0, &ai::layer("Editing data", &art)).into_bytes();
+    let unreadable = b"%AI12_CompressedData not zlib".to_vec();
+    let notice = "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET";
+    let open = |background: bool, other: &str, opens: bool| {
+        let case = format!("{other}: background {background}");
+        let mut app = app_with_files();
+        let documents = app.session.documents().len();
+        io::open_file(&mut app, &read, background).unwrap();
+        let dialog = dialog_id(&app);
+        set(&mut app, "path", json!(other));
+        if opens {
+            confirm(&mut app).unwrap();
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!(app.session.documents().len(), documents + 1, "{case}");
+        } else {
+            let refusal = confirm(&mut app).unwrap_err();
+            assert!(refusal.contains("its editing data can't be read"), "{case}: {refusal}");
+            assert_eq!(dialog_id(&app), dialog, "{case}");
+            assert_eq!(app.session.documents().len(), documents, "{case}");
+            assert!(app.opening.pending.is_empty(), "{case}");
+        }
+    };
+    for (name, private, page, opens) in
+        [("readable.ai", &readable, notice, true), ("unreadable.ai", &unreadable, notice, false), ("art.ai", &unreadable, "0 g 0 0 10 10 re f", true)]
+    {
+        let other = dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(&other, ai::ai(private, page)).unwrap();
+        open(false, &other, opens);
+        crate::opening::tests::with_threads(|| open(true, &other, opens));
+    }
+}
+
+/// Only the pages picked tell whether a `.ai` has art to open: a notice is refused although the page after
+/// it states a box for its art, and that page opens.
+#[test]
+fn ok_refuses_a_range_of_a_replacements_placeholder_page() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-placeholder-range");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let entries = "/PieceInfo << /Editor << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let notice = PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: entries.into(),
+        ..PdfPage::new(100.0, 100.0, "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET")
+    };
+    let art = PdfPage { art: Some([0.0, 0.0, 100.0, 100.0]), entries: entries.into(), ..PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f") };
+    std::fs::write(&other, pdf(&[notice, art], None)).unwrap();
+    for (range, opens) in [("1", false), ("2", true)] {
+        let mut app = app_with_files();
+        let documents = app.session.documents().len();
+        io::open_path(&mut app, &read).unwrap();
+        set(&mut app, "allPages", json!(false));
+        set(&mut app, "range", json!(range));
+        set(&mut app, "path", json!(other));
+        let answer = confirm(&mut app);
+        assert_eq!(answer.is_ok(), opens, "page {range}: {answer:?}");
+        assert!(opens || answer.unwrap_err().contains("only a placeholder page"), "page {range}");
+        assert_eq!(is_open(&app), !opens, "page {range}");
+        assert_eq!(app.session.documents().len(), documents + usize::from(opens), "page {range}");
+    }
+}
+
+/// A PostScript `.ai` opens whole, as one page: OK refuses a range with a second page and the dialog stays.
+#[test]
+fn ok_refuses_a_range_outside_a_replacement_postscript_ai() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-postscript");
+    let [read, other] = ["read.pdf", "legacy.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let ps = b"%!PS-Adobe-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
+    std::fs::write(&other, ps).unwrap();
+    let open = |background: bool, range: Option<&str>, opens: bool| {
+        let case = format!("background {background}, range {range:?}");
+        let mut app = app_with_files();
+        let documents = app.session.documents().len();
+        io::open_file(&mut app, &read, background).unwrap();
+        let dialog = dialog_id(&app);
+        if let Some(range) = range {
+            set(&mut app, "allPages", json!(false));
+            set(&mut app, "range", json!(range));
+        }
+        set(&mut app, "path", json!(other));
+        if opens {
+            confirm(&mut app).unwrap();
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!(app.session.documents().len(), documents + 1, "{case}");
+        } else {
+            let refusal = confirm(&mut app).unwrap_err();
+            assert!(refusal.contains("page 2 is out of range (1\u{2013}1)"), "{case}: {refusal}");
+            assert_eq!(dialog_id(&app), dialog, "{case}");
+            assert_eq!(app.session.documents().len(), documents, "{case}");
+            assert!(app.opening.pending.is_empty(), "{case}");
+        }
+    };
+    for (range, opens) in [(None, true), (Some("1"), true), (Some("2"), false), (Some("1-2"), false)] {
+        open(false, range, opens);
+        crate::opening::tests::with_threads(|| open(true, range, opens));
+    }
+}
+
 /// OK refuses a `path` it can't read, and one that still waits for its own import options: nothing opens
 /// and the dialog stays.
 #[test]

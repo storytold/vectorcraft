@@ -990,21 +990,20 @@ const NOT_A_PDF: &str = "the file is not a PDF or .ai file";
 /// it has no pages to link, or when the PDF text preference makes its text outlines and the box for links was
 /// left as it was.
 fn other_can_link(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes: &Arc<Vec<u8>>, p: &Value) -> Result<bool, String> {
-    let opened = match vectorcraft_pdf::open_shared_pdf(bytes, s.password().as_deref()) {
-        Ok(opened) => opened,
-        Err(PdfError::PostScript) if format != "pdf" => return Ok(false),
-        Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
-        // The PDF part is damaged: the file opens only from editing data that reads.
-        Err(e) => {
-            let opts = fileio::LoadOptions::from_params("document.open", p).map_err(|e| e.to_string())?;
-            return fileio::check_opens_without_pdf_part(bytes, &opts, e).map(|()| false).map_err(|e| e.to_string());
-        }
-    };
     // A range selects PDF pages even when the file carries editing data.
     let range = p["pages"].as_str();
-    if let Some(range) = range {
-        parse_pages(range, opened.page_count()).map_err(|e| e.to_string())?;
-    }
+    let check_range = |count: usize| range.map_or(Ok(()), |range| parse_pages(range, count).map(|_| ()).map_err(|e| e.to_string()));
+    let options = || fileio::LoadOptions::from_params("document.open", p).map_err(|e| e.to_string());
+    let opened = match vectorcraft_pdf::open_shared_pdf(bytes, s.password().as_deref()) {
+        Ok(opened) => opened,
+        // PostScript artwork opens whole, as one page.
+        Err(PdfError::PostScript) if format != "pdf" => return check_range(1).map(|()| false),
+        Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
+        // The PDF part is damaged: the file opens only from editing data that reads.
+        Err(e) => return fileio::check_opens_without_pdf_part(bytes, &options()?, e).map(|()| false).map_err(|e| e.to_string()),
+    };
+    check_range(opened.page_count())?;
+    fileio::check_opens_placeholder(path, bytes, &opened, &options()?).map_err(|e| e.to_string())?;
     let prefers_outlines = s.link_pages.is_none()
         && !s.text_as_picked
         && fileio::LoadOptions {
