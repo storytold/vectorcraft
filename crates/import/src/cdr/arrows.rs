@@ -18,6 +18,8 @@ use super::shapes::{Builder, bez};
 const MAX_HEAD_ANCHORS: usize = vectorcraft_doc::geom::path::MAX_READ_ANCHORS / 8;
 /// The miter limit of the lines of an arrowhead: a new stroke's.
 const MITER_LIMIT: f64 = 10.0;
+/// The precision, in outline widths, that keeps narrow gaps of an arrowhead.
+const HEAD_PRECISION: f64 = 1e-4;
 
 /// The arrowheads made so far.
 pub(super) struct Made {
@@ -39,7 +41,8 @@ impl Builder {
     /// The stroke of outline `o` of shape `s` on `path`, with the shape's arrowheads. The start
     /// arrowhead goes on the first open subpath with a length, which is moved to the front of
     /// `path` for it, and the end arrowhead on the last. The ends between them get none, with a
-    /// warning, and so does a path without such a subpath.
+    /// warning, and so does a path whose open subpaths all have no length. A path with only
+    /// closed subpaths gets no arrowhead and no warning.
     pub(super) fn arrowed_stroke(&mut self, o: &cd::Outline, s: &cd::Shape, path: &mut PathData) -> StrokeLayer {
         let mut l = self.stroke(o, &s.matrix);
         let cd::Arrowheads { start, end } = &s.arrowheads;
@@ -48,7 +51,9 @@ impl Builder {
         }
         let mut open = path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed && has_length(sp)).map(|(i, _)| i);
         let Some(first) = open.next() else {
-            self.note(Warning::Arrowheads);
+            if path.subpaths.iter().any(|sp| !sp.closed) {
+                self.note(Warning::Arrowheads);
+            }
             return l;
         };
         let mut last = open.next_back();
@@ -129,7 +134,7 @@ fn custom_head(name: String, head: &cd::Arrowhead, end: bool) -> Option<CustomAr
     if lines.is_empty() && open.subpaths.iter().any(has_length) {
         return None;
     }
-    let area = craft_pathops::try_unite_all(&[(&filled, FillRule::EvenOdd), (&lines, FillRule::NonZero)]).ok()?;
+    let area = craft_pathops::try_unite_all_with(&[(&filled, FillRule::EvenOdd), (&lines, FillRule::NonZero)], HEAD_PRECISION).ok()?;
     // The drawing's x runs past the end of the line and its y to the left of the way the line runs.
     // A custom arrowhead's x runs back along the line and its y to the right of the way the head
     // points, which is against the line's way at its start.
@@ -219,6 +224,21 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_cutout_stays_hollow() {
+        let ring = head(
+            vec![
+                sub(&[(0.0, 2.0), (-4.0, 2.0), (-4.0, -2.0), (0.0, -2.0)], true),
+                sub(&[(-1.9975, 1.0), (-2.0025, 1.0), (-2.0025, -1.0), (-1.9975, -1.0)], true),
+            ],
+            4.0,
+        );
+        let made = custom_head("Narrow cutout".into(), &ring, true).unwrap();
+        let area = made.path.to_bezpath();
+        assert_eq!(area.winding((2.0, 0.0).into()), 0, "{area:?}");
+        assert_ne!(area.winding((2.01, 0.0).into()), 0, "{area:?}");
+    }
+
+    #[test]
     fn zero_length_subpaths_preserve_the_filled_arrowhead() {
         let mut subpaths = triangle().path.subpaths.clone();
         subpaths.push(sub(&[(0.0, 3.0), (0.0, 3.0)], false));
@@ -251,13 +271,16 @@ mod tests {
 
     #[test]
     fn arrowheads_need_an_open_subpath_with_length() {
-        let subpaths = vec![square(), sub(&[(20.0, 10.0), (20.0, 10.0)], false)];
-        let original = PathData::from_bezpath(&bez(&Path { subpaths: subpaths.clone() }));
-        let mut b = Builder::new();
-        let (path, l) = stroked(&mut b, &shape(subpaths, Some(triangle()), Some(triangle())));
-        assert_eq!(path, original);
-        assert_eq!((l.start_arrow, l.end_arrow), (None, None));
-        assert_eq!(b.notes, [Warning::Arrowheads]);
+        let closed = vec![square()];
+        let with_point = vec![square(), sub(&[(20.0, 10.0), (20.0, 10.0)], false)];
+        for (subpaths, warnings) in [(closed, vec![]), (with_point, vec![Warning::Arrowheads])] {
+            let original = PathData::from_bezpath(&bez(&Path { subpaths: subpaths.clone() }));
+            let mut b = Builder::new();
+            let (path, l) = stroked(&mut b, &shape(subpaths, Some(triangle()), Some(triangle())));
+            assert_eq!(path, original);
+            assert_eq!((l.start_arrow, l.end_arrow), (None, None));
+            assert_eq!(b.notes, warnings);
+        }
     }
 
     #[test]
@@ -320,7 +343,7 @@ mod tests {
         let Some(Arrowhead::Custom(end)) = &stroke.end_arrow else { panic!("{:?}", stroke.end_arrow) };
         assert_eq!(end.name, "Arrowhead 1");
         assert_eq!(end.stop, Some(2.0));
-        assert_eq!(b.notes, []);
+        assert!(b.notes.is_empty(), "{:?}", b.notes);
     }
 
     /// The first arrowhead past the import's limit ends the making of arrowheads, and is not kept.
@@ -340,7 +363,8 @@ mod tests {
     #[test]
     fn lines_share_their_arrowheads() {
         let mut b = Builder::new();
-        let s = shape(vec![line(0.0)], Some(triangle()), Some(triangle()));
+        let head = triangle();
+        let s = shape(vec![line(0.0)], Some(Arc::clone(&head)), Some(head));
         let (first, second) = (stroked(&mut b, &s).1, stroked(&mut b, &s).1);
         for (a, b) in [(&first.start_arrow, &second.start_arrow), (&first.end_arrow, &second.end_arrow)] {
             let (Some(Arrowhead::Custom(a)), Some(Arrowhead::Custom(b))) = (a, b) else { panic!("{a:?} {b:?}") };

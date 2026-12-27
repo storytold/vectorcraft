@@ -24311,7 +24311,8 @@ the size the drawing gives them in outline widths, with the line stopping under 
 square cap needs more room. The closed
 parts of an arrowhead are filled together with the even-odd rule, and its open parts are drawn as lines one outline
 width wide with butt caps and miter joins. The rule, caps and joins are VectorCraft's own readings. Open parts without
-a length take no arrowhead. A path with no open part with a length gets a warning when it asks for an arrowhead.
+a length take no arrowhead. A path whose parts are all closed takes no arrowhead and gives no warning. If a path
+asks for an arrowhead and has open parts that all have no length, it gives one warning.
 On a path with several open parts with a length, the start arrowhead goes on the first and the end arrowhead on the
 last. The arrowheads of the ends between are left out with a warning. An arrowhead with an anchor or handle more than
 64 outline widths from the end of its line along the line or across it, or with more than 4,096 anchors, is left out
