@@ -626,6 +626,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-fx-scribble.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Scribble…, on a custom toolbar |
 | `assets/icons/dc-fx-shift-to-color.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Shift to Color…, on a custom toolbar |
 | `assets/icons/dc-fx-temperature-tint.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Temperature/Tint…, on a custom toolbar |
+| `assets/icons/dc-fx-vector-bevel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Vector Bevel…, on a custom toolbar |
 | `assets/icons/dc-fx-vector-halftone.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Effects › Vector Halftone…, on a custom toolbar |
 | `assets/icons/dc-fx.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-fx-add-anchors.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Path Effects › Add Anchors…, on a custom toolbar |
@@ -850,6 +851,32 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-open-recent.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Open Recent File 1 through 30 (Command Palette commands), on a custom toolbar |
 | `assets/icons/dc-open-url.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Open the URL in the browser (Attributes) (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-optical-margin.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Optical Margin Alignment, on a custom toolbar |
+| `assets/icons/dc-option-blends-by-art.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select Blends and Envelopes by Artwork (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-box-direction.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Selection Box: Drag Direction (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-box-enclosed.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Selection Box: Fully Enclosed (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-box-touching.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Selection Box: Touching (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-character-alternates.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show Character Alternates (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-curvature-rubber-band.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Curvature Tool: Rubber Band (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-double-click-add-anchor.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Double-Click Adds Anchor Points (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-double-click-isolate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Double-Click to Isolate (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-force-snap-to-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Force Snap to Grid (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-grid-dots.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show Grid as Dots (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-grids-in-back.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Grids in Back (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-inside-unfilled-shapes.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select Inside Unfilled Shapes (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-join-after-delete.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Delete Removes Anchor Points and Keeps Paths Joined (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-keep-handle-angles.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Keep Handle Angles When Reshaping Segments (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-nearest-cut-point.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Scissors Tool: Show Nearest Cut Point (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-object-by-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object Selection by Path Only (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-pen-add-delete.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pen Options: Auto Add/Delete (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-pen-rubber-band.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pen Options: Rubber Band (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-pixel-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show Pixel Grid Above 600% Zoom (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-show-handles.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show Handles When Multiple Anchors Are Selected (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-snap-nudges.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Snap Keyboard Nudges to Grid (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-snap-targets-first.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Prioritize Snap Targets Over Grid (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-type-auto-size.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Auto Size New Area Type (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-type-by-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type Object Selection by Path Only (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-type-placeholder.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Fill New Type Objects With Placeholder Text (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-option-typed-lists.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Start Lists From Typed Markers (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-other-script.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Scripts › Other Script…, on a custom toolbar |
 | `assets/icons/dc-outline-stroke.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Outline Stroke, on a custom toolbar |
@@ -903,6 +930,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-pattern-done.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Done editing a pattern (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pattern-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Pattern › Edit Pattern, on a custom toolbar |
 | `assets/icons/dc-pattern-make.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Pattern › Make, on a custom toolbar |
+| `assets/icons/dc-pattern-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Empty Pattern (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pattern-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pattern Options (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pattern-save-copy.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save a Copy of a pattern (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pdf-preset-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | PDF Preset (a Command Palette command), on a custom toolbar |

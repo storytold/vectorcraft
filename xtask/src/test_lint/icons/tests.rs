@@ -3,8 +3,12 @@ use super::*;
 /// The file with the option buttons of [`APP`].
 const BAR: &str = PROPERTIES;
 
+/// A module of the Properties panel in the dialogs' crate.
+const DIALOG_PANEL: &str = "crates/ui-dialogs/src/panels/properties/graph.rs";
+
 /// An app whose buttons all have their icons, a file after another.
 const APP: &[(&str, &str)] = &[
+    (DIALOG_PANEL, "pub const CLOSE: &str = \"file.close\";\nfn tilt(ui: &mut Ui) {\n    IconButton::new(IconId::new(\"layers\")).show(ui);\n}\n"),
     (
         ICONS_RS,
         r#"pub(crate) const ICONS: &[(&str, &str)] = &[
@@ -266,6 +270,17 @@ fn an_app_icon_name_is_checked_in_a_tuple_and_in_a_call() {
 }
 
 #[test]
+fn the_dialogs_crate_is_read() {
+    assert!(is_source(DIALOG_PANEL));
+    let named = hits(ICONS_RS, "(\"file.close\"", "(crate::panels::properties::graph::CLOSE");
+    assert_eq!(named, Vec::<String>::new(), "the constant names the command");
+    let expected = format!("{DIALOG_PANEL}:3: no icon is called `missing`: neither the app nor the framework draws it");
+    assert_eq!(hits(DIALOG_PANEL, "\"layers\"", "\"missing\""), [expected]);
+    let words = hits(DIALOG_PANEL, "IconButton::new(IconId::new(\"layers\"))", "Button::new(tl!(\"Tilt\"))");
+    assert_eq!(words, [format!("{DIALOG_PANEL}:3: the button `tl!(\"Tilt\")` has no icon")]);
+}
+
+#[test]
 fn a_panel_button_icon_that_nothing_draws_is_found() {
     for (path, line, icon) in
         [(PATHFINDER, 1, "dc-pf-unite"), (PATHFINDER, 2, "dc-pf-divide"), (ALIGN, 3, "dc-al-left"), (ALIGN, 7, "align-start-vertical")]
@@ -344,6 +359,14 @@ fn a_text_button_needs_its_entry_and_an_entry_its_button() {
 }
 
 #[test]
+fn the_rows_of_a_loop_can_have_an_entry_beside_their_commands_icon() {
+    let row = (TREE, "c(\"Close\", \"file.close\")", "cp(\"Close\", \"file.close\", json!({ \"at\": size }))");
+    let of = |text: &str| first_sentences(checked(&[row], text, "<svg>close</svg>"));
+    assert_eq!(of(TEXT_BUTTONS), Vec::<String>::new());
+    assert_eq!(of(&format!("{TEXT_BUTTONS}file.close {{\"at\":*}}\n")), Vec::<String>::new());
+}
+
+#[test]
 fn an_option_button_needs_an_icon_or_an_entry() {
     let no_icon = hits(BAR, ".icon(IconId::new(\"search\"))", "");
     assert_eq!(no_icon, [format!("{BAR}:2: the button `tl!(\"Edit\")` has no icon")]);
@@ -385,6 +408,18 @@ fn a_later_button_does_not_give_the_first_button_an_icon() {
     assert_eq!(hits(BAR, from, later), std::slice::from_ref(&expected));
     let compared = later.replacen("button.show(ui);", "let _ = button == other;", 1);
     assert_eq!(hits(BAR, from, &compared), [expected]);
+}
+
+#[test]
+fn a_button_shown_in_a_block_does_not_get_the_icon_of_the_blocks_button() {
+    let from = "Button::new(tl!(\"Edit\")).icon(IconId::new(\"search\")).show(ui);";
+    let block = r#"let button = {
+        Button::new(tl!("First")).show(ui);
+        Button::new(tl!("Second"))
+    };
+    let button = button.icon(IconId::new("search"));
+    button.show(ui);"#;
+    assert_eq!(hits(BAR, from, block), [format!("{BAR}:3: the button `tl!(\"First\")` has no icon")]);
 }
 
 #[test]

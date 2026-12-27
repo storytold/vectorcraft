@@ -8,6 +8,7 @@
 reason: a size, an angle or a character that the menu writes out
 text.setStyle {"size":*}
 view.rotate {"angle":*}
+view.smartGuides.constructionAngles {"angles":*}
 type.insert {"char":*}
 
 reason: one choice from a list of names
@@ -39,7 +40,6 @@ object.textWrap.options
 text.areaOptions
 type.pathOptions
 ui.livePaintGapOptions
-view.snapToPixel.options
 
 reason: about the app itself
 app.quit

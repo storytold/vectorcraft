@@ -36,6 +36,8 @@ use super::{
 mod params_doc;
 
 const UI: &str = "crates/ui-egui/src/";
+/// The dialogs and the panel modules outside [`UI`]. Rows of [`ICONS_RS`] name constants of these.
+const DIALOGS: &str = "crates/ui-dialogs/src/";
 const ICONS_RS: &str = "crates/ui-egui/src/custom_toolbars/icons.rs";
 const TEXT: &str = "crates/ui-egui/src/custom_toolbars/text_buttons.txt";
 const EDITOR: &str = "crates/ui-egui/src/shortcut_editor.rs";
@@ -45,7 +47,7 @@ const STATE: &str = "crates/ui-egui/src/state.rs";
 const ALIGN: &str = "crates/ui-egui/src/panels/align.rs";
 const PATHFINDER: &str = "crates/ui-egui/src/panels/pathfinder.rs";
 const OPTION_ROWS: &str = "crates/ui-egui/src/panels/option_rows.rs";
-const VARIABLES: &str = "crates/ui-egui/src/dialogs/variables.rs";
+const VARIABLES: &str = "crates/ui-dialogs/src/variables.rs";
 const PROPERTIES: &str = "crates/ui-egui/src/panels/properties.rs";
 const QUICK_ACTIONS: &str = "crates/ui-egui/src/panels/properties/quick_actions.rs";
 const ICON_DATA: &str = "crates/ui-egui/src/icon_data.rs";
@@ -72,7 +74,7 @@ const LEFT_OUT: &[&str] = &["app.language", "effect.apply", "effect.dialog", "fi
 /// The effect that the rows of SVG filters apply, which is no row of its own.
 const SVG_FILTER: &str = "svg.filter";
 
-/// The files, without their extension, and the folders of the bars whose buttons need an icon, in [`UI`].
+/// The files, without their extension, and the folders of the bars whose buttons need an icon, in [`UI`] or [`DIALOGS`].
 const BARS: &[&str] = &[
     "chrome/control_bar",
     "canvas/alternates_bar",
@@ -86,7 +88,7 @@ const BARS: &[&str] = &[
 /// Buttons of [`BARS`] that show a word by design.
 struct Words {
     why: &'static str,
-    /// The file in [`UI`].
+    /// The file in [`UI`] or [`DIALOGS`].
     file: &'static str,
     /// The labels, as the source writes them.
     labels: &'static [&'static str],
@@ -97,7 +99,6 @@ const VALUE: &str = "a button that shows the current choice or the title of the 
 
 const WORD_BUTTONS: &[Words] = &[
     Words { why: "a button that opens a dialog", file: "chrome/control_bar.rs", labels: &[r#"tl!("Document Setup")"#, r#"tl!("Preferences")"#] },
-    Words { why: VALUE, file: "chrome/control_bar.rs", labels: &["label"] },
     Words { why: "the button that ends the edit", file: "canvas/contour_bar.rs", labels: &[r#"tl!("Bake")"#] },
     Words {
         why: "the corner styles are named in the Contour bar",
@@ -120,6 +121,11 @@ const WORD_BUTTONS: &[Words] = &[
         labels: &[r#"tl!("Graph Type…")"#, r#"tl!("Graph Data…")"#, r#"tl!("Column…")"#, r#"tl!("Marker…")"#],
     },
     Words {
+        why: "the grid styles are named in Grid Options",
+        file: "panels/properties/grid_options.rs",
+        labels: &[r#"tl!("Lines")"#, r#"tl!("Dots")"#],
+    },
+    Words {
         why: WIDE,
         file: "panels/properties/object_sections.rs",
         labels: &["action.label()", "label", r#"tl!("Replace…")"#, r#"tl!("Links")"#, r#"tl!("Image Trace")"#, r#"tl!("Detach")"#],
@@ -130,10 +136,7 @@ const WORD_BUTTONS: &[Words] = &[
 /// `cargo xtask icons`: fails when a button has no icon, or an icon is missing, unused or shared.
 pub fn run(root: &Path) -> Result<(), String> {
     let files = crate::repo_files(root)?;
-    let declares = |path: &&String| {
-        let source = path.starts_with(UI) || path.starts_with("crates/effects/src/") || path.starts_with("crates/engine/src/");
-        source && path.ends_with(".rs") && !is_test_file(path)
-    };
+    let declares = |path: &&String| is_source(path);
     let drawing = |path: &&String| path.starts_with(DRAWINGS) && path.ends_with(".svg");
     let sources = read_all(root, &files.iter().filter(declares).cloned().collect::<Vec<_>>())?;
     let drawings = read_all(root, &files.iter().filter(drawing).cloned().collect::<Vec<_>>())?;
@@ -151,6 +154,17 @@ pub fn run(root: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("icons: {} problem(s):\n  {}", hits.len(), hits.join("\n  ")))
+}
+
+/// Whether the step reads the file: the code of the interface, the effects and the engine.
+fn is_source(path: &str) -> bool {
+    let source = in_interface(path).is_some() || path.starts_with("crates/effects/src/") || path.starts_with("crates/engine/src/");
+    source && path.ends_with(".rs") && !is_test_file(path)
+}
+
+/// The path of a file of the interface inside [`UI`] or [`DIALOGS`]. None for any other file.
+fn in_interface(path: &str) -> Option<&str> {
+    path.strip_prefix(UI).or_else(|| path.strip_prefix(DIALOGS))
 }
 
 /// The names of the framework's icons, from the checkout that Cargo builds.
@@ -261,7 +275,7 @@ struct Row {
 struct Held {
     at: String,
     /// The command's id, when this is the command's only row and its params are not written out: the button
-    /// then has that id.
+    /// then has that id, unless a loop makes several.
     alone: Option<String>,
 }
 
@@ -618,10 +632,11 @@ impl App<'_> {
             }
         }
         for (id, button) in held {
-            if icons.has(id) || button.alone.as_deref().is_some_and(|id| icons.has(id)) {
+            if icons.has(id) {
                 continue;
             }
-            let mut listed = false;
+            // A loop can make several buttons of the command's only row. They then show text and have an entry.
+            let mut listed = button.alone.as_deref().is_some_and(|id| icons.has(id));
             for (_, _, used) in entries.iter_mut().filter(|(_, entry, _)| matches(entry, id)) {
                 (listed, *used) = (true, true);
             }
@@ -791,7 +806,7 @@ impl App<'_> {
         }
         names.extend(drawn.keys().cloned());
         let mut literals = vec![];
-        for file in self.files.iter().filter(|file| file.source.path.starts_with(UI)) {
+        for file in self.files.iter().filter(|file| in_interface(file.source.path).is_some()) {
             let m = &file.source.m;
             for (at, ..) in file.calls().filter(|(at, name, _)| name == "new" && m[..*at].ends_with(b"IconId::")) {
                 let id = arguments(m, at).first().map(|&id| unborrowed(m, id));
@@ -871,7 +886,7 @@ impl App<'_> {
     fn buttons_without_an_icon(&self, by_design: &[Words]) -> Vec<String> {
         let (mut hits, mut used) = (vec![], BTreeSet::new());
         for file in &self.files {
-            let Some(path) = file.source.path.strip_prefix(UI) else { continue };
+            let Some(path) = in_interface(file.source.path) else { continue };
             if !BARS.iter().any(|&bar| path.strip_prefix(bar).is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))) {
                 continue;
             }
@@ -895,7 +910,7 @@ impl App<'_> {
         for words in by_design {
             for label in words.labels.iter().filter(|label| !used.contains(&(words.file, **label))) {
                 hits.push(format!(
-                    "{}: `WORD_BUTTONS` lists `{label}` ({}), and {UI}{} has no such button without an icon",
+                    "{}: `WORD_BUTTONS` lists `{label}` ({}), and {} of the interface has no such button without an icon",
                     file!(),
                     words.why,
                     words.file
@@ -977,6 +992,7 @@ impl File<'_> {
         };
         let mut label = *arguments(m, at).get(label_index)?;
         let mut end = matching(m, skip_turbofish(m, skip_ws(m, at + len)))?;
+        let mut shown = false;
         loop {
             let dot = skip_ws(m, end + 1);
             if m.get(dot) != Some(&b'.') {
@@ -987,13 +1003,15 @@ impl File<'_> {
             match &m[from..from + name] {
                 b"icon" => return None,
                 b"label" => label = *arguments(m, from).first()?,
+                b"show" => shown = true,
                 _ => {}
             }
             // A field (`.response`) ends the calls that set the button up.
             let Some(close) = matching(m, skip_turbofish(m, skip_ws(m, from + name))) else { break };
             end = close;
         }
-        if self.gets_an_icon_later(at) {
+        // A later `.icon(…)` is too late for a button that its own calls show.
+        if !shown && self.gets_an_icon_later(at) {
             return None;
         }
         Some(self.source.src.get(label.0..label.1)?.split_whitespace().collect::<Vec<_>>().join(" "))
