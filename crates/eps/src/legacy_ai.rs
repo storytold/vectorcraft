@@ -65,11 +65,11 @@
 //! and color adjustments that are left, in the art of symbols and live objects too, but not in that
 //! of placed documents and pattern tiles. The rest is written as the format can hold it, each loss a
 //! warning: transparent objects are written opaque, sublayers become groups,
-//! live objects and symbols their art, other graphs their art, strokes a plain line can't draw
-//! their outlines, pattern fills their tiles clipped to the shape, freeform gradients their average
-//! colour, elliptical
-//! radial gradients circular (the gradient matrix is relative to a canvas the specification
-//! doesn't size), transparent image pixels over white. Hidden objects go to a hidden layer of
+//! live objects and symbols their art, other graphs their art, brushed strokes a group of their
+//! brush's art, other strokes a plain line can't draw their outlines, pattern fills their tiles
+//! clipped to the shape, freeform gradients their average color, elliptical radial gradients
+//! circular (the gradient matrix is relative to a canvas the specification doesn't size),
+//! transparent image pixels over white. Hidden objects go to a hidden layer of
 //! their own above their layer, are left out or show, as [`HiddenObjects`] says (in a hidden
 //! layer they stay where they are). Type that text strings can't hold (characters outside
 //! Windows-1252 and the Japanese encoding, Japanese characters in a font without kana or without their glyphs,
@@ -83,6 +83,7 @@
 //! meaning in PostScript, so the file also prints and previews as a PostScript program (its
 //! gradients flat, without its type, which apps that read the format draw).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -162,7 +163,8 @@ const DEEP_DISTORTED: &str =
 const OMITTED_SYMBOL: &str = "a symbol instance is left out because its sliced art exceeds the object limit";
 const DEEP_ART: &str = "art more than 8 deep in symbols and live objects is left out";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
-const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out";
+const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients and patterns among them, are left out of the graph's records, where the drawn art keeps those it shows";
+const SERIES_PATTERNS: &str = "the patterns of graph series print in one color on PostScript devices";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -1743,9 +1745,27 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
     }
 }
 
+/// `doc` with the type that starts before its path at the path's start, where it is written, for the box
+/// of the art.
+fn with_type_on_its_path(doc: &Document) -> Cow<'_, Document> {
+    let leads = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.kind.starts_before_path());
+    if !doc.any_node(leads) {
+        return Cow::Borrowed(doc);
+    }
+    let mut placed = doc.clone();
+    placed.edit_nodes_where(leads, |n| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let vectorcraft_doc::TextKind::OnPath { start, .. } = &mut t.kind
+        {
+            *start = 0.0;
+        }
+    });
+    Cow::Owned(placed)
+}
+
 /// Write the legacy editing program and its PostScript wrapper, with the graphs drawn with graph designs
-/// as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
-/// defines no design.
+/// or series patterns as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
+/// defines no design or pattern.
 fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: bool) -> Result<(LegacyAiOutput, usize), String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
@@ -1754,9 +1774,11 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     let drawn = doc.with_open_fills_hidden();
-    // Also adds the symbols, patterns and images that the art of placed documents uses.
-    let prepared = bake_written(&drawn, o.hidden);
-    let doc = prepared.doc.as_ref().unwrap_or(&drawn);
+    // Also adds the symbols, patterns and images that the art of placed documents uses, and the files
+    // whose brushes draw its strokes.
+    let scoped = vectorcraft_brush::with_placed_brushes(&drawn);
+    let prepared = bake_written(&scoped, o.hidden);
+    let doc = prepared.doc.as_ref().unwrap_or(&scoped);
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
     let top = if (height - height.round()).abs() < 1e-6 { height.round() } else { height.ceil() };
@@ -1787,12 +1809,15 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     if prepared.hidden_omitted && !w.setting_notes.iter().any(|note| note == HIDDEN) {
         w.setting_notes.push(HIDDEN.into());
     }
+    let placed = with_type_on_its_path(doc);
+    let doc = &*placed;
     let symbols = doc.symbol_boxes();
     let art = doc
         .layers
         .iter()
         .filter(|l| l.visible)
         .filter_map(|l| l.visual_bounds_with(&symbols))
+        .chain(stroke::without_lobe_fallback(|| vectorcraft_render::encode::output_bounds_as_held(doc)))
         .map(|b| to_art.transform_rect_bbox(b))
         .filter(|b| b.is_finite())
         .reduce(|a, b| a.union(b))
@@ -1802,7 +1827,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     s.push_str(PS_HEADER);
     s.push('\n');
     let _ = writeln!(s, "%%Creator: VectorCraft {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "%%Title: {}", latin_string(&title));
+    ps::push_comment(&mut s, "%%Title: ", &latin_string(&title));
     if let Some(t) = o.created {
         let [y, mo, d, h, mi, _] = vectorcraft_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({mo}/{d}/{y:04}) ({h:02}:{mi:02})");
@@ -1814,17 +1839,20 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     s.push('\n');
     s.push_str("%%DocumentProcessColors: Cyan Magenta Yellow Black\n");
     for (i, (name, _)) in w.spots.iter().enumerate() {
-        let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%DocumentCustomColors: " } else { ps::MORE }, &latin_string(name));
     }
+    let color = |values: &[f32], name: &str| {
+        let mut color = String::new();
+        for v in values {
+            ps::push_nums(&mut color, &[f64::from(*v)]);
+        }
+        color + &latin_string(name)
+    };
     for (i, (name, full)) in w.spots.iter().filter(|(_, full)| full.rgb.is_none()).enumerate() {
-        s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &full.cmyk.map(f64::from));
-        let _ = writeln!(s, "{}", latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%CMYKCustomColor: " } else { ps::MORE }, &color(&full.cmyk, name));
     }
     for (i, (name, rgb)) in w.spots.iter().filter_map(|(name, full)| Some((name, full.rgb?))).enumerate() {
-        s.push_str(if i == 0 { "%%RGBCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &rgb.map(f64::from));
-        let _ = writeln!(s, "{}", latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%RGBCustomColor: " } else { ps::MORE }, &color(&rgb, name));
     }
     for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {
         let _ = writeln!(s, "{} {name}", if i == 0 { "%%DocumentFonts:" } else { "%%+" });

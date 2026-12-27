@@ -41,7 +41,7 @@ fn read(clip: &BezPath) -> BezPath {
 }
 
 /// Is one of the subpaths of `path` open?
-fn has_open_subpath(path: &BezPath) -> bool {
+pub(crate) fn has_open_subpath(path: &BezPath) -> bool {
     let els = path.elements();
     (0..els.len())
         .any(|i| !matches!(els.get(i), Some(PathEl::MoveTo(_) | PathEl::ClosePath)) && matches!(els.get(i + 1), None | Some(PathEl::MoveTo(_))))
@@ -64,6 +64,12 @@ impl ClipPair {
     pub(crate) fn opens(&mut self, path: &BezPath, rule: FillRule, objects: usize) -> bool {
         self.found = None;
         self.outer.take().is_some_and(|(outer, by, held)| held == objects && by == rule && outer == *path)
+    }
+
+    /// Is the last clip that can be the outer one of a pair to `path` by `rule`, where the art
+    /// holds `objects` objects?
+    pub(crate) fn is_outer(&self, path: &BezPath, rule: FillRule, objects: usize) -> bool {
+        self.outer.as_ref().is_some_and(|(outer, by, held)| *held == objects && *by == rule && outer == path)
     }
 
     /// The clip to `path` by `rule` just opened can be the outer one of a pair. `objects`: how many

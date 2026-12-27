@@ -267,6 +267,8 @@ struct Rows {
     selection: bool,
     /// How many lines that fold (Crease, Partial Cut, Perforation) Set Fold Angle can change.
     fold_lines: u64,
+    /// How many of those lines keep an angle set on them.
+    settable: usize,
     /// The angle they all fold at (`None`: they differ, or there are none).
     angle: Option<f64>,
     /// How many of them hold a stored angle, readable or not: what Reset takes away.
@@ -281,6 +283,9 @@ fn read_rows(app: &mut VectorcraftApp) -> Rows {
         return app.addon_panels.fold.rows.clone();
     }
     let answer = app.session.execute("addon.packaging.roles", &json!({})).unwrap_or(Value::Null);
+    let selection = answer["scope"] == "selection";
+    let fold_lines = answer["foldLines"].as_u64().unwrap_or(0);
+    let settable = if selection && fold_lines > 0 { vectorcraft_engine::cmd::selection_fold_angles(&app.session).settable } else { 0 };
     let d = app.session.active().map(|st| st.doc.clone());
     let row = |r: &Value| {
         let swatch = r["swatch"].as_str()?.to_string();
@@ -290,8 +295,9 @@ fn read_rows(app: &mut VectorcraftApp) -> Rows {
     let kept = Rows {
         key: Some(key),
         rows: answer["roles"].as_array().into_iter().flatten().filter_map(row).collect(),
-        selection: answer["scope"] == "selection",
-        fold_lines: answer["foldLines"].as_u64().unwrap_or(0),
+        selection,
+        fold_lines,
+        settable,
         angle: answer["foldAngle"].as_f64(),
         stored_angles: answer["storedAngles"].as_u64().unwrap_or(0),
     };
@@ -313,10 +319,10 @@ fn rows(app: &mut VectorcraftApp) -> Vec<Row> {
 pub(crate) fn dialog_fields(app: &VectorcraftApp) -> Result<serde_json::Map<String, Value>, String> {
     let command = vectorcraft_engine::find_command(SET_FOLD_ANGLE).ok_or_else(|| format!("unknown command {SET_FOLD_ANGLE}"))?;
     (command.enabled)(&app.session)?;
-    let angle = vectorcraft_engine::cmd::selection_fold_angles(&app.session).angle.unwrap_or(90.0);
-    let ids: Vec<u64> = vectorcraft_engine::cmd::selection_fold_lines(&app.session).iter().map(|id| id.0).collect();
+    let (lines, angle) = vectorcraft_engine::cmd::selection_fold_lines(&app.session)?;
+    let ids: Vec<u64> = lines.iter().map(|id| id.0).collect();
     let doc = app.session.active().map(|st| st.uid);
-    match json!({ "angle": angle, "__params": { "ids": ids }, "__doc": doc }) {
+    match json!({ "angle": angle.unwrap_or(90.0), "__params": { "ids": ids }, "__doc": doc }) {
         Value::Object(fields) => Ok(fields),
         _ => Err("no fields".into()),
     }
@@ -340,6 +346,7 @@ fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
     let _ = Line::new().fill_width().show(ui, |ui, _| {
         Field::new(tl!("Fold Angle")).show(ui, |ui, _| {
             let field = NumberField::new(tl!("Fold Angle"), Bind::given(kept.angle))
+                .enabled(kept.settable > 0)
                 .unit_kind(UnitKind::Degrees)
                 .range(FOLD_ANGLES)
                 .max_decimals(angle_places(kept.angle));

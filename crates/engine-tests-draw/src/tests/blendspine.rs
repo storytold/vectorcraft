@@ -95,6 +95,133 @@ fn spine_points_move_together() {
     assert_eq!(spec(&s, g), before, "one undo step");
 }
 
+/// A Direct Selection drag of a straight segment of a spine from Replace Spine moves the segment as a
+/// whole, with the key object spread along it, in one undo step.
+#[test]
+fn a_dragged_straight_spine_segment_takes_the_key_on_it_along() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = session();
+    let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let line = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, line.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let before = spec(&s, g);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    // Between the middle key and the step before it. A drag back to where it began changes nothing.
+    let depth = s.doc().unwrap().history.undo.len();
+    for (kind, y) in [(PointerKind::Down, 0.0), (PointerKind::Drag, 30.0), (PointerKind::Drag, 0.0), (PointerKind::Up, 0.0)] {
+        s.pointer(&PointerEvent::new(kind, 75.0, y), view).unwrap();
+    }
+    assert_eq!((spec(&s, g), s.doc().unwrap().history.undo.len()), (before.clone(), depth));
+    let unknown = json!({"id": g.0, "anchor": 0, "x": 0, "y": 0, "with": [9]});
+    assert!(s.execute("object.blend.spine.moveAnchor", &unknown).is_err(), "a point the spine lacks is refused in place too");
+    for (kind, y) in [(PointerKind::Down, 0.0), (PointerKind::Drag, 30.0), (PointerKind::Up, 30.0)] {
+        s.pointer(&PointerEvent::new(kind, 75.0, y), view).unwrap();
+    }
+    let after = spec(&s, g);
+    assert_eq!(after.key_anchors, vec![0, 1, 3]);
+    let points: Vec<Point> = after.spine.unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect();
+    let want = [(0.0, 30.0), (100.0, 30.0), (150.0, 30.0), (200.0, 0.0)].map(Point::from);
+    assert!(points.len() == 4 && points.iter().zip(want).all(|(p, w)| p.distance(w) < 0.01), "{points:?}");
+    let middle = center(&steps(&s, g)[2]);
+    assert!(middle.distance(Point::new(100.0, 30.0)) < 0.01, "the key on the segment went along: {middle:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spec(&s, g), before, "one undo step");
+}
+
+#[test]
+fn dragging_a_spine_handle_keeps_only_the_original_picks() {
+    use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};
+
+    let mut s = session();
+    let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let curve = id_of(&s.execute("path.create", &json!({"d": "M100 200 C175 80 325 80 400 200"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, curve.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let path = spec(&s, g).spine.unwrap();
+    let anchors = &path.subpaths[0].anchors;
+    let [start, end] = [anchors[0].p, anchors[1].p];
+    let handle = anchors[1].h_in;
+    assert!(anchors[1].has_in());
+
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for (at, shift) in [(start, false), (end, true)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, at.x, at.y).with_mods(Mods { shift, ..Mods::default() }), view).unwrap();
+        }
+    }
+    let assert_picks = |s: &mut Session| {
+        let picks: Vec<_> =
+            s.overlays(view).into_iter().filter_map(|o| if let Overlay::Anchor { p, filled: true, .. } = o { Some(p) } else { None }).collect();
+        assert_eq!(picks.len(), 2, "only the endpoints should be picked: {picks:?}");
+        assert!([start, end].iter().all(|&at| picks.iter().any(|p| p.distance(at) < 0.01)), "{picks:?}");
+    };
+    assert_picks(&mut s);
+    let target = Point::new(handle.x, handle.y + 35.0);
+    s.pointer(&PointerEvent::new(PointerKind::Down, handle.x, handle.y), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, target.x, target.y), view).unwrap();
+    assert_eq!(spec(&s, g).key_anchors, vec![0, 1, 2], "the preview pins the middle key");
+    assert_picks(&mut s);
+    s.pointer(&PointerEvent::new(PointerKind::Up, target.x, target.y), view).unwrap();
+
+    let after = spec(&s, g);
+    assert_eq!(after.key_anchors, vec![0, 1, 2]);
+    assert!(after.spine.unwrap().subpaths[0].anchors[2].h_in.distance(target) < 0.01, "the handle moved");
+    assert_picks(&mut s);
+}
+
+/// The first edit of a closed spine opens it at its first point. The closing segment still moves as a
+/// whole when both of its ends move, and stays when only the first point does.
+#[test]
+fn the_closing_spine_segment_moves_with_both_of_its_ends() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    let square = id_of(&s.execute("path.create", &json!({"d": "M100 100 L300 100 L300 300 L100 300 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, square.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let moved = |s: &mut Session, params: Value| {
+        s.execute("object.blend.spine.moveAnchor", &params).unwrap();
+        let points: Vec<Point> = spec(s, g).spine.unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect();
+        s.execute("edit.undo", &json!({})).unwrap();
+        points
+    };
+    let near = |points: &[Point], want: [(f64, f64); 5]| points.len() == 5 && points.iter().zip(want).all(|(p, w)| p.distance(Point::from(w)) < 0.01);
+    let both = moved(&mut s, json!({"id": g.0, "anchor": 3, "x": 80, "y": 300, "with": [0]}));
+    assert!(near(&both, [(80.0, 100.0), (300.0, 100.0), (300.0, 300.0), (80.0, 300.0), (80.0, 100.0)]), "{both:?}");
+    let first = moved(&mut s, json!({"id": g.0, "anchor": 0, "x": 80, "y": 100}));
+    assert!(near(&first, [(80.0, 100.0), (300.0, 100.0), (300.0, 300.0), (100.0, 300.0), (100.0, 100.0)]), "{first:?}");
+}
+
+/// The points a first drag of a spine segment adds to it stay picked with its ends, so a second drag
+/// moves the same segment again.
+#[test]
+fn a_closing_spine_segment_dragged_twice_stays_whole() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    let square = id_of(&s.execute("path.create", &json!({"d": "M100 100 L300 100 L300 300 L100 300 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, square.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for (from, to) in [(100.0, 80.0), (80.0, 60.0)] {
+        for (kind, x) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        let points: Vec<Point> = spec(&s, g).spine.unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect();
+        let want = [(to, 100.0), (300.0, 100.0), (300.0, 300.0), (to, 300.0), (to, 100.0)].map(Point::from);
+        assert!(points.len() == 5 && points.iter().zip(want).all(|(p, w)| p.distance(w) < 0.01), "to {to}: {points:?}");
+        let picked = s.overlays(view).iter().filter(|o| matches!(o, Overlay::Anchor { filled: true, .. })).count();
+        assert_eq!(picked, 3, "both ends and the point added at the end");
+    }
+}
+
 /// #2544: an Anchor Point drag on a blend spine must create two symmetric
 /// handles, not bend the adjacent segment and leave one handle behind.
 #[test]

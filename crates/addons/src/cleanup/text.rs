@@ -172,8 +172,9 @@ impl Source {
 
     /// Point type holding bytes `a..b` (white space at its ends left out) where they were drawn.
     /// Lines the layout wrapped end in a forced line break; `lists` keeps bulleted paragraphs'
-    /// bullets where the piece starts its paragraph.
-    pub fn piece(&self, (a, b): (usize, usize), lists: bool) -> Option<TextObject> {
+    /// bullets where the piece starts its paragraph, and `hyphens` the hyphens of words the layout
+    /// broke.
+    pub fn piece(&self, (a, b): (usize, usize), lists: bool, hyphens: bool) -> Option<TextObject> {
         let (a, b) = trimmed(&self.text, a, b)?;
         let mut p = TextObject::point(Point::ZERO, "", CharStyle::default());
         p.runs = edit::slice_runs(&self.t.runs, a, b);
@@ -195,18 +196,28 @@ impl Source {
             }
         }
         p.set_paragraph_styles(paras);
+        // A piece ending inside a hyphenated word takes the hyphen drawn there.
+        if hyphens && self.lay.hyphenated_at(b) {
+            edit::replace_range(&mut p.runs, b - a, b - a, "-");
+            edit::clear_hyphen_spacing(&mut p.runs, b - a);
+            p.ruby_after_replace(b - a, b - a, 1);
+        }
         // Lines the layout wrapped end in a forced line break, in place of the spaces they ended in.
         let mut wraps = vec![];
         for next in self.lay.lines.iter().skip(1).filter(|l| a < l.start && l.start < b) {
             let content = self.text.get(..next.start)?.trim_end_matches([' ', '\t']);
             // A line that ends in a break of its own keeps it.
             if !content.ends_with(['\n', '\u{2028}']) {
-                wraps.push((content.len().max(a) - a, next.start - a));
+                let hyphen = hyphens && self.lay.hyphenated_at(next.start);
+                wraps.push((content.len().max(a) - a, next.start - a, if hyphen { "-\u{2028}" } else { "\u{2028}" }));
             }
         }
-        for &(s, e) in wraps.iter().rev() {
-            edit::replace_range(&mut p.runs, s, e, "\u{2028}");
-            p.ruby_after_replace(s, e, '\u{2028}'.len_utf8());
+        for &(s, e, line_break) in wraps.iter().rev() {
+            edit::replace_range(&mut p.runs, s, e, line_break);
+            if line_break.starts_with('-') {
+                edit::clear_hyphen_spacing(&mut p.runs, s);
+            }
+            p.ruby_after_replace(s, e, line_break.len());
         }
         self.place(&mut p, a)?;
         Some(p)

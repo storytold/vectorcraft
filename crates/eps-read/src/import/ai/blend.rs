@@ -189,7 +189,7 @@ pub fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
 /// for another kind of object.
 fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
     let mut scaled = Node::new(NodeId(0), blend.clone());
-    crate::import::scale_art(&mut scaled, k);
+    crate::import::scale_art(&mut scaled, k, false);
     if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
 }
 
@@ -768,6 +768,11 @@ impl TypedBlends {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
     }
 
+    /// The ids of the groups [`Self::own_art`] gives.
+    pub(crate) fn own_groups(&self) -> HashSet<NodeId> {
+        self.blends.iter().map(|b| b.edit).collect()
+    }
+
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
     pub(crate) fn own_art<'a>(&self, doc: &'a Document) -> Vec<&'a Node> {
         if self.blends.is_empty() {
@@ -868,20 +873,42 @@ impl TypedBlends {
 }
 
 /// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
-/// that has, when the layers also hold area type to wrap around them. Area type keeps out of the
-/// outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+/// that has, when the layers also hold area type to wrap around them: any outside the innermost
+/// object with options around the picked one, also in another group with options. Area type keeps out
+/// of the outline of each step of a blend read as drawn, and out of the bounds of a live blend.
 pub fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
-    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut (HashSet<NodeId>, bool)) {
-        let wrapped = wrapped || (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }));
-        if wrapped && is(n) {
-            out.0.insert(n.id);
-        }
-        out.1 |= !wrapped && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
-        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
+    #[derive(Default)]
+    struct Found {
+        /// How many area type objects that have no text wrap options themselves were met.
+        texts: usize,
+        /// How many of them are in each object with options.
+        held: Vec<usize>,
+        /// The picked objects, each with the place in `held` of the innermost object with options.
+        picked: Vec<(NodeId, usize)>,
     }
-    let mut out = (HashSet::new(), false);
-    doc.layers.iter().for_each(|l| find(l, false, is, &mut out));
-    if out.1 { out.0 } else { HashSet::new() }
+    fn find(n: &Node, around: Option<usize>, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
+        let own = (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. })).then_some(out.held.len());
+        if own.is_some() {
+            out.held.push(0);
+        }
+        let around = own.or(around);
+        if let Some(at) = around
+            && is(n)
+        {
+            out.picked.push((n.id, at));
+        }
+        let before = out.texts;
+        out.texts += usize::from(own.is_none() && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+        n.children().into_iter().flatten().for_each(|c| find(c, around, is, out));
+        let inside = out.texts - before;
+        if let Some(held) = own.and_then(|at| out.held.get_mut(at)) {
+            *held = inside;
+        }
+    }
+    let mut out = Found::default();
+    doc.layers.iter().for_each(|l| find(l, None, is, &mut out));
+    let Found { texts, held, picked } = out;
+    picked.into_iter().filter(|(_, at)| held.get(*at).is_some_and(|held| texts > *held)).map(|(id, _)| id).collect()
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -1514,7 +1541,7 @@ pub fn blend_reads(
     let NodeKind::Blend { spec, .. } = live_blend(&edit, &drawn, &record, &roles, budget)? else { return None };
     if grown != 1.0 {
         let grow = |mut n: Node| {
-            crate::import::scale_art(&mut n, grown);
+            crate::import::scale_art(&mut n, grown, false);
             n
         };
         let mut record = record;
@@ -4741,6 +4768,31 @@ mod tests {
                 assert!(doc.node(NodeId(10)).is_none(), "{what}");
                 assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{what}");
             }
+        }
+    }
+
+    /// Area type wraps around an object with text wrap options when it is outside that object, also in a
+    /// group with options that holds both. It does not wrap around the group that holds it, nor around an
+    /// object with no options but the group's.
+    #[test]
+    fn area_type_in_a_group_with_text_wrap_wraps_around_the_objects_there() {
+        let wrap = |mut n: Node| {
+            n.extras_mut().wrap = Some(Default::default());
+            n
+        };
+        for (own, in_text, wrapped) in [(true, true, vec![NodeId(41)]), (false, true, vec![]), (true, false, vec![])] {
+            let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            let mut art = vec![Arc::new(if own { wrap(square) } else { square })];
+            if in_text {
+                let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)) };
+                art.insert(0, Arc::new(Node::new(NodeId(40), NodeKind::Text(Box::new(t)))));
+            }
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, wrap(Node::group(NodeId(42), art))).unwrap();
+            let found = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. }));
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), wrapped, "own options {own}, type in the group {in_text}");
         }
     }
 

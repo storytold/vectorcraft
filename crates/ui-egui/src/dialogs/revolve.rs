@@ -656,6 +656,7 @@ fn reset_defaults(effect: &str) -> serde_json::Map<String, Value> {
         vectorcraft_effects::GRAPHICS,
         vectorcraft_effects::RENDER,
         vectorcraft_effects::MAP_ART,
+        vectorcraft_effects::MAP_RUNS,
         vectorcraft_effects::MAP_SHADE,
         vectorcraft_effects::MAP_INVISIBLE,
     ] {

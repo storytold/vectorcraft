@@ -1,8 +1,10 @@
 //! Image Trace objects' View: how a live trace draws on screen.
 //!
-//! An Image Trace object is a group whose `trace` holds `{preset, params, view, made}` (see
+//! An Image Trace object is a group whose `trace` holds `{preset, params, view, made, wrapLeft}` (see
 //! `imageTrace.make`). The view is a viewing aid only: exports, printing and Expand always use the
 //! tracing result, whatever it is set to. `made` names the objects the trace made ([`TraceMade`]).
+//! `wrapLeft` tells whether the trace left its text wrap options on the source image
+//! ([`TRACE_WRAP_LEFT`]).
 
 use crate::NodeId;
 use crate::node::Node;
@@ -12,6 +14,10 @@ pub const TRACE_NAME: &str = "Image Trace";
 
 /// The key of an Image Trace object's `trace` settings that names the objects its trace made.
 pub const TRACE_MADE: &str = "made";
+
+/// The key of an Image Trace object's `trace` settings that tells whether its tracing was too large
+/// for the text wrap options ([`Node::take_text_wrap`]), so its hidden source image holds them.
+pub const TRACE_WRAP_LEFT: &str = "wrapLeft";
 
 /// The objects the trace of an Image Trace object made, by id: the ranges `[first, last]` of their
 /// ids, ascending and apart. A trace gives out its ids one after the other, so a trace of any size
@@ -157,8 +163,26 @@ impl Node {
     /// Records `made` as the objects the trace of this Image Trace object made, when its `trace`
     /// settings are an object.
     pub fn set_trace_made(&mut self, made: &TraceMade) {
+        self.set_trace_setting(TRACE_MADE, made.to_json());
+    }
+
+    /// Whether the outline limit left the text wrap options of this Image Trace object on its source
+    /// image ([`TRACE_WRAP_LEFT`]), or `None` when its `trace` settings do not say, as in a tracing
+    /// saved before they did.
+    pub fn trace_wrap_left(&self) -> Option<bool> {
+        self.extras().trace.as_deref().and_then(|t| t.get(TRACE_WRAP_LEFT)).and_then(serde_json::Value::as_bool)
+    }
+
+    /// Records whether the outline limit left the text wrap options of this Image Trace object on its
+    /// source image, when its `trace` settings are an object.
+    pub fn set_trace_wrap_left(&mut self, left: bool) {
+        self.set_trace_setting(TRACE_WRAP_LEFT, left.into());
+    }
+
+    /// Sets `key` in the `trace` settings of this Image Trace object, when they are an object.
+    fn set_trace_setting(&mut self, key: &str, value: serde_json::Value) {
         if let Some(t) = self.extras_if_any().and_then(|e| e.trace.as_deref_mut()).and_then(serde_json::Value::as_object_mut) {
-            t.insert(TRACE_MADE.into(), made.to_json());
+            t.insert(key.into(), value);
         }
     }
 }
@@ -212,6 +236,20 @@ mod tests {
         assert_eq!(g.trace_made(), None);
         g.set_trace_made(&made);
         assert_eq!(g.trace_made(), Some(made));
+    }
+
+    #[test]
+    fn trace_wrap_left_is_unknown_until_the_settings_record_it() {
+        let mut g = Node::group(crate::NodeId(1), vec![]);
+        g.set_trace_wrap_left(true);
+        assert_eq!(g.trace_wrap_left(), None, "a group with no trace settings records nothing");
+        g.extras_mut().trace = Some(Box::new(serde_json::json!({"preset": "Default"})));
+        assert_eq!(g.trace_wrap_left(), None);
+        for left in [true, false] {
+            g.set_trace_wrap_left(left);
+            assert_eq!(g.trace_wrap_left(), Some(left));
+        }
+        assert_eq!(g.extras().trace.as_deref(), Some(&serde_json::json!({"preset": "Default", "wrapLeft": false})));
     }
 
     #[test]
