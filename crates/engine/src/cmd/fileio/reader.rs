@@ -5,7 +5,7 @@
 //! Library load commands read the whole file before decoding it.
 
 use vectorcraft_doc::Document;
-pub use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+pub use vectorcraft_doc::source::{OpenFile, Source};
 
 use super::super::Result;
 use super::{LoadOptions, load, share_file};

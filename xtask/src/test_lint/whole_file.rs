@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use super::{File, MAX_FILE, cfg_requires_test, cfgs_at, in_regions, is_scanned, matching, read_small, skip_ws, words};
+use super::{File, MAX_FILE, cfg_requires_test, cfgs_at, in_regions, is_scanned, matching, read_small, skip_turbofish, skip_ws, words};
 
 /// What a problem asks for.
 const ADVICE: &str = "read this format through the shared source";
@@ -167,9 +167,11 @@ fn text_at<'a>(file: &File<'a>, at: usize) -> Option<&'a str> {
 /// The lines with a call of `fs::read` or `read_to_end` in code that ships.
 fn calls(file: &File) -> Vec<usize> {
     let m = &file.m;
-    let called = |at: usize| m.get(skip_ws(m, at)) == Some(&b'(');
+    let called = |at: usize| m.get(skip_ws(m, skip_turbofish(m, skip_ws(m, at)))) == Some(&b'(');
+    // Comments are blank here, so only white space can stand between the parts of a path.
+    let of_fs = |at: usize| m[..at].trim_ascii_end().strip_suffix(b"::").is_some_and(|path| path.trim_ascii_end().ends_with(b"fs"));
     let whole = words(m, b"read_to_end", 0, m.len()).into_iter().filter(|at| called(at + "read_to_end".len()));
-    let read = words(m, b"read", 0, m.len()).into_iter().filter(|&at| called(at + "read".len()) && m[..at].ends_with(b"fs::"));
+    let read = words(m, b"read", 0, m.len()).into_iter().filter(|&at| called(at + "read".len()) && of_fs(at));
     let mut lines: Vec<usize> = shipped(file, whole.chain(read).collect()).map(|at| file.lines.of(at)).collect();
     lines.sort_unstable();
     lines
@@ -243,6 +245,16 @@ pub static FORMATS: &[Format] = &[
             found(&[(path, 2), (gone, 1)]),
             [format!("{gone}: not in the repository: take it off `READS` in xtask/src/test_lint/whole_file.rs")]
         );
+        for call in [
+            "std::fs::read::<_>(p)",
+            "std::fs:: /* all of it */ read(p)",
+            "fs ::\n        read :: <&Path> (p)",
+            "file.read_to_end /* all */ (&mut out)",
+        ] {
+            let src = format!("fn f(p: &Path) {{\n    {call};\n}}\n");
+            assert_eq!(calls(&File::new(path, &src)).len(), 1, "{call}");
+        }
+        assert_eq!(calls(&File::new(path, "fn f() {\n    fs::read;\n    buffer::read(p);\n    fs::read_dir(p);\n}\n")), [0; 0]);
         let other = [("crates/engine/src/cmd/export.rs", src.to_owned())];
         assert_eq!(problems(&other, &[], &[]), [""; 0], "code that opens no file");
     }

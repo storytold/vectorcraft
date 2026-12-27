@@ -556,7 +556,7 @@ pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> 
 /// Cancellation or a change detected during the read returns an error directly.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::OpenFile>> {
-    use super::reader::{OpenFile, SourceError};
+    use vectorcraft_doc::source::{OpenFile, SourceError};
 
     // Asked before the first bytes are read, and again of the file that was opened.
     let allowed = may_read(path).is_ok() && std::fs::metadata(path).is_ok_and(|meta| hash_read_allowed(meta.len()));

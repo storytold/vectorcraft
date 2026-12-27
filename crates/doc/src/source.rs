@@ -126,6 +126,8 @@ impl OpenFile {
         let version = Version::of(&meta);
         let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: AtomicU64::new(0) };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
+        // A caller may go by the first bytes alone and never finish the source.
+        open.unchanged()?;
         Ok(open)
     }
 
@@ -418,6 +420,21 @@ mod tests {
         writer.write_all(&vec![7; bytes.len()]).unwrap();
         writer.set_modified(before + Duration::from_secs(3600)).unwrap();
         assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)));
+    }
+
+    #[test]
+    fn a_change_or_a_cancel_during_the_first_read_ends_the_open() {
+        let opened = |during: Rc<dyn Fn(&Path, &cancel::CancelToken)>| {
+            let (_dir, path, _) = file_of(100);
+            let token = cancel::CancelToken::new();
+            let (at, raised) = (path.clone(), token.clone());
+            let sink: cancel::ProgressSink = Rc::new(move |_, _, _| during(&at, &raised));
+            cancel::scope(&token, Some(sink), || OpenFile::open(&path))
+        };
+        assert!(opened(Rc::new(|_, _| ())).is_ok());
+        let longer = opened(Rc::new(|path, _| File::options().write(true).open(path).unwrap().set_len(200).unwrap()));
+        assert!(matches!(longer, Err(SourceError::Changed)));
+        assert!(matches!(opened(Rc::new(|_, token| token.cancel())), Err(SourceError::Cancelled)));
     }
 
     #[test]
