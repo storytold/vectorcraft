@@ -4794,7 +4794,9 @@ fn a_clipping_path_counts_above_or_below_the_art_it_clips() {
         let children = children.into_iter().map(Arc::new).collect();
         let group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
         assert!(brush_has_knockout(&group, &plate), "the white fill, {order}");
-        assert_eq!(reach_within(&group), 24.0, "the 1 pt stroke's reach, {order}");
+        // The room for a 1 pt stroke, out to the points its art runs to at the right angles.
+        let reach = reach_within(&group);
+        assert!((reach - 24.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "the 1 pt stroke's reach, {order}: {reach}");
     }
 }
 

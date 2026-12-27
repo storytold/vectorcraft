@@ -500,12 +500,13 @@ fn embedding_an_image_that_shows_its_preview_warns_once_of_what_its_file_loses()
     cases.push(("plates.psd", multichannel(&[], &[&row, &row]), psdread::MULTICHANNEL_NOTE.to_owned()));
     with_active(under_policy(Policy::Convert), || {
         for (name, file, warning) in cases {
-            let want = json!([warning]);
+            // Embed Image takes several files, so it names the one each warning is about.
+            let want = json!([format!("{name}: {warning}")]);
             let path = write_file(&dir, name, &file);
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
             let r = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
-            assert_eq!(r["warnings"], want, "{name}: placed");
+            assert_eq!(r["warnings"], json!([warning]), "{name}: placed");
             s.execute("file.saveAs", &json!({"path": document})).unwrap();
             for ahead in [false, true] {
                 std::fs::remove_file(&path).unwrap();

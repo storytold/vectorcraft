@@ -1990,6 +1990,25 @@ pub(crate) fn measuring_left_out<T>(n: &Node, measure: impl FnOnce() -> T) -> T 
     if !n.visible || n.is_guide() || n.is_template() { effects::measuring_effects(measure) } else { measure() }
 }
 
+/// The bounds of `n`, which has a Vector Halftone: those of the object it samples, as `held` measures
+/// them, as far as its dots reach past it, with the area its inverted dots fill. With `drawn`, both are
+/// of the dots that are drawn.
+fn halftone_cull_bounds(symbols: &SymbolBoxes, n: &Node, drawn: bool, held: impl Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+    let reach = effects::addons::halftone::reach(n);
+    let inverted = match drawn.then(|| inverted_dots(symbols, n, true)).flatten() {
+        Some(InvertedDots::Everywhere(area)) => {
+            let reach = effects::addons::halftone::Halftone::of(n).map_or(reach, |h| h.unclipped_dot_reach());
+            return Some(area.inflate(reach, reach));
+        }
+        Some(InvertedDots::InOutline(area)) => Some(area),
+        None => None,
+    };
+    let art = effects::addons::halftone::split(n).0;
+    let dots = drawn.then(|| measured_as_dots(symbols, n, |symbols| unspiked_bounds(symbols, &art))).flatten();
+    let b = dots.unwrap_or_else(|| held(&art)).map(|b| b.inflate(reach, reach));
+    craft_geom::union_opt(b, inverted)
+}
+
 /// [`cull_bounds_in`] of `n`, measured as its visibility asks.
 fn measured_cull_bounds_in(
     symbols: &SymbolBoxes,
@@ -2037,21 +2056,7 @@ fn measured_cull_bounds_in(
             held(&art).map(|b| b.inflate(reach, reach))
         }
         // The object Vector Halftone samples, and as far as its dots reach past it.
-        _ if effects::addons::halftone::has_halftone(n) => {
-            let reach = effects::addons::halftone::reach(n);
-            let inverted = match work.drawn.then(|| inverted_dots(symbols, n, true)).flatten() {
-                Some(InvertedDots::Everywhere(area)) => {
-                    let reach = effects::addons::halftone::Halftone::of(n).map_or(reach, |h| h.unclipped_dot_reach());
-                    return Some(area.inflate(reach, reach));
-                }
-                Some(InvertedDots::InOutline(area)) => Some(area),
-                None => None,
-            };
-            let art = effects::addons::halftone::split(n).0;
-            let dots = work.drawn.then(|| measured_as_dots(symbols, n, |symbols| unspiked_bounds(symbols, &art))).flatten();
-            let b = dots.unwrap_or_else(|| held(&art)).map(|b| b.inflate(reach, reach));
-            craft_geom::union_opt(b, inverted)
-        }
+        _ if effects::addons::halftone::has_halftone(n) => halftone_cull_bounds(symbols, n, work.drawn, held),
         // A 3D effect's art, as the renderer draws it, and the raster effects' reach: the solid of
         // type or of a group's members reaches past the letters or members the arms below measure.
         _ if (effects::has_revolve(n) || effects::has_solid(n))

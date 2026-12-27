@@ -5290,7 +5290,6 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         let (own_key, own, left_out) = (img.key.clone(), img.blob.clone(), img.note.clone());
         let (img, note) = take_in(img)?;
         let note = note.filter(|note| fileio::keep_policy_note(note, left_out.as_slice()));
-        warnings.extend(left_out.filter(|note| !warnings.contains(note)));
         if shows_inks(&own) && img.key == own_key {
             if let Some(note) = note {
                 profile_notes.add(&link.path, note);
