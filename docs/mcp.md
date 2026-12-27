@@ -22933,7 +22933,8 @@ couldn't be decoded and is missing from the image; the files are written all the
 background. The defaults write the page described above.
 
 - HTML: `xhtml` (default false) writes XHTML 1.0 Transitional, with lowercase, quoted and closed tags and an `alt` on
-  every image, whatever the next keys say. A slice's own HTML is written as given, so it has to be valid XHTML itself.
+  every image, whatever the next keys say. A No Image slice's own HTML is written as well-formed XML; HTML that cannot be
+  (elements that overlap, say) is written as given, and `warnings` names its slice.
   `tagCase` and `attributeCase` are `lower` (default) or `upper`.
   `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
   without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
@@ -28434,13 +28435,14 @@ keep their size and place. A selected path of a compound path in perspective cou
 it is selected alone or first: the box takes in the whole compound path, and the resize scales all of it. An object
 selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
 by the same two rules, and a path in perspective inside a compound path that is not moves by itself. The arrow keys
-measure their step on the plane of the box.
+measure their step on the plane of the box. With `wholeCompounds: true`, `perspective.nudge` moves the whole compound
+path of such a path instead, and measures its step on the plane of the first object in paint order that is in
+perspective. The journal keeps the choice, and a saved nudge without it plays as `wholeCompounds: true`.
 `perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
 `onePlane: true` transforms every target. Without the option, `perspective.transform`
 turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
 of the transform it repeats: after a scale that named its objects and did not set `onePlane: true`, it scales every
-selected object. The journal keeps `onePlane: true`. For Transform Again across planes, it records `onePlane: false`
-when the targets differ from the ordinary selection roots. With no object IDs, `perspective.move` and a saved
+selected object. The journal keeps `onePlane: true`, and `onePlane: false` for Transform Again across planes. With no object IDs, `perspective.move` and a saved
 `perspective.transform` without `onePlane` use the ordinary selection roots, where a selected member stands for its
 compound path. A saved Transform Again without `onePlane` also uses those roots when it repeats a transform on all
 planes.
@@ -28457,7 +28459,7 @@ The perspective, width point, Liquify and Puppet Warp commands refuse a string, 
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
 they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` and `onePlane` in `perspective.transform`;
 `onePlane` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
-`big`, `fine` and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
+`big`, `fine`, `copy` and `wholeCompounds` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
 `affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is refused
 the same way, except for `visible`, where it toggles the grid as the key left out does. A saved step reads a null as

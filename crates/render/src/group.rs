@@ -142,6 +142,35 @@ impl Renderer {
         ctx.pop_layer();
     }
 
+    /// [`Self::group`] of the art that a clipping path clips. With `over_frame`, the art is the
+    /// elements of a knockout group over the frame the clipping path has painted. When they blend,
+    /// they are drawn offscreen inside the bounds of the clip, over a copy of what `ctx` holds there,
+    /// so they replace each other over the frame and blend with it. With a layer open around them,
+    /// which can't be copied, a layer of their own keeps their knockout shapes from erasing the
+    /// frame. The clip cuts the finished drawing once, so no element shows through from under
+    /// another at the edge of the clip.
+    ///
+    /// This drawing happens regardless of the budget. Its pixels, like those of
+    /// [`Self::knockout_over`], aren't charged to the groups in the art. The clip's own group is
+    /// drawn offscreen and charged for a region that contains the clip's region, so this drawing
+    /// adds at most two pixmaps of the clip's region for each such charged group.
+    pub(crate) fn clipped_group(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, over_frame: bool, draw: &mut Content) {
+        if !over_frame || !c.blends {
+            return self.group(ctx, f, c, draw);
+        }
+        if self.nested > 0 {
+            return self.group(ctx, f, Composite { blends: false, ..c }, draw);
+        }
+        let Some(r) = region(ctx, f, c.bounds) else { return };
+        let offscreen_live = self.offscreen_live;
+        self.group_offscreen(ctx, f, c, r, &mut |s, cx, fr| {
+            let charged = s.offscreen_live;
+            s.offscreen_live = offscreen_live;
+            draw(s, cx, fr);
+            s.offscreen_live = charged;
+        });
+    }
+
     /// Draw a fill with paint `paint` over `area` (document space) with `draw`, and composite it
     /// with `opacity` and `blend`.
     pub(crate) fn paint_layer(
@@ -468,11 +497,15 @@ impl Renderer {
 
     /// Whether an object inside knockout element `c` is a group of its own (by its opacity, blend
     /// mode, opacity mask or knockout setting) whose content blends with what is below it in `c`.
-    /// Not when `c` is isolated or has an opacity mask, which draws its content offscreen anyway, or
-    /// is a knockout group, whose elements don't blend with each other.
-    fn copies_inside(&mut self, symbols: &SymbolBoxes, c: &Node) -> bool {
+    /// Not when `c` is isolated or has an opacity mask, which draws its content offscreen anyway. The
+    /// elements of a knockout group don't blend with each other, so in one only the frame that a
+    /// clipping path paints behind them counts ([`Self::clipped_group`]).
+    fn copies_inside(&mut self, f: &Frame, c: &Node) -> bool {
         let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-        !masked && !c.isolate && !c.knocks_out(self.knockout) && self.member_copies(symbols, c)
+        if masked || c.isolate {
+            return false;
+        }
+        if c.knocks_out(self.knockout) { self.blends_over_frame(f, c) } else { self.member_copies(f.symbols, c) }
     }
 
     /// [`Self::copies_inside`] for the members of `n`, at any depth. The art of an instance or an
@@ -622,7 +655,7 @@ impl Renderer {
     pub(crate) fn knockout_add(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
         match backdrop {
             Some(b) => self.knockout_over(ctx, f, c, b),
-            None if !f.opts.outline && self.copies_inside(f.symbols, c) => self.knockout_apart(ctx, f, c),
+            None if !f.opts.outline && self.copies_inside(f, c) => self.knockout_apart(ctx, f, c),
             None => self.knockout_pass(ctx, f, c, Compose::Plus),
         }
     }
@@ -649,7 +682,7 @@ impl Renderer {
             blend
         };
         let as_shape = c.knockout_shape || opacity >= 1.0 && mask.is_none();
-        let copies = !f.opts.outline && self.copies_inside(f.symbols, c);
+        let copies = !f.opts.outline && self.copies_inside(f, c);
         if as_shape && backdrop.is_none() && !copies {
             return self.knockout_pass(ctx, f, c, Compose::SrcOver);
         }
