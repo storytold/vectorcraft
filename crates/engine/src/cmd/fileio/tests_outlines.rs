@@ -220,6 +220,60 @@ fn stroked_type_in_a_scaled_symbol_stays_type() {
     }
 }
 
+/// Type with a character stroke in a clipping path that paints as its type does stays type in a symbol
+/// shown at another size and in an envelope, as such type outside a clipping path does. It becomes
+/// outlines in a symbol shown at its own size, and where the clipping path paints nothing.
+#[test]
+fn stroked_type_that_paints_in_a_clipping_path_stays_type_where_its_stroke_would_change() {
+    for (what, scale, bends, paints, left) in
+        [("own size", 1.0, false, true, 0), ("scaled, no paint", 3.0, false, false, 0), ("scaled", 3.0, false, true, 1), ("bent", 1.0, true, true, 1)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let word = stroked(label(&mut d, "Hi", (4.0, 40.0), Color::BLACK));
+        let mut clip = group(&mut d, vec![word]);
+        clip.extras_mut().clip_pieces = paints;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        if bends {
+            art = bent(&mut d, art);
+        }
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(scale));
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), left, "{what}");
+        assert_eq!(warnings, if left == 0 { vec![] } else { vec![HELD] }, "{what}");
+        same_look(what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Stroked type that only clips a clip group within a painted clipping path paints nothing, so it becomes
+/// outlines in a scaled symbol, and the type that paints beside it stays type.
+#[test]
+fn stroked_type_that_clips_within_a_painted_clipping_path_becomes_outlines() {
+    let mut d = Document::new(200.0, 200.0);
+    let painting = stroked(label(&mut d, "H", (4.0, 40.0), Color::BLACK));
+    let mut inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
+    inner.set_clipping_path(true);
+    let (painting_id, inner_id) = (painting.id, inner.id);
+    let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
+    let mut within = group(&mut d, vec![inner, window]);
+    within.set_clips(true);
+    let mut clip = group(&mut d, vec![painting, within]);
+    clip.extras_mut().clip_pieces = true;
+    clip.set_clipping_path(true);
+    let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+    let mut art = group(&mut d, vec![clip, block]);
+    art.set_clips(true);
+    let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
+
+    let (out, warnings) = outlined(&d);
+    let left = [painting_id, inner_id].map(|id| count(&out, |n| is_type(n) && n.id == id));
+    assert_eq!(left, [1, 0]);
+    assert_eq!(warnings, [HELD]);
+}
+
 /// A group with type of two colors, painted by `ap`, whose fill or stroke at `row` has `effect`.
 fn two_colors(d: &mut Document, mut ap: Appearance, row: usize, effect: Effect) -> Node {
     let mut word = label(d, "Hi", (0.0, 40.0), Color::BLACK);
