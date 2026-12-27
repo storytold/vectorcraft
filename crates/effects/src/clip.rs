@@ -1312,8 +1312,9 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         let mut p = if fill { plain.only_fills() } else { plain.only_strokes() };
         // The group has the name, the visibility, the attributes and the slice options.
         (p.name, p.visible, p.locked) = (None, true, false);
+        crate::reshape::drop_attributes(&mut p);
         let mut extras = p.extras_mut();
-        (extras.attrs, extras.slice, extras.trace, extras.wrap) = (None, None, None, None);
+        (extras.trace, extras.wrap) = (None, None);
         drop(extras);
         // The effects below scale a hidden stroke as they do the path's own.
         crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);
@@ -1362,9 +1363,9 @@ fn keep_fill_pieces(n: &mut Node) -> bool {
 }
 
 /// The path or compound path that `n`'s own geometry effects make of it, with its fills and strokes
-/// as those effects leave them and its transparency, opacity mask and raster effects. `plain` is `n`
-/// without the mark of a clipping path. `None` when a fill or stroke has a geometry effect of its own
-/// and when the effects make several objects, as copies are.
+/// as those effects leave them and its transparency, opacity mask, attributes and raster effects.
+/// `plain` is `n` without the mark of a clipping path. `None` when a fill or stroke has a geometry
+/// effect of its own and when the effects make several objects, as copies are.
 fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     if n.appearance.items.iter().any(|i| crate::has_geometry(crate::bake::item_effects(i))) {
         return None;
@@ -1382,7 +1383,7 @@ fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     p.appearance.effects = art.appearance.effects.clone();
     p.set_clipping_path(n.is_clipping_path());
     let _ = p.take_text_wrap(n);
-    Some(p)
+    Some(crate::reshape::with_attributes(p, n))
 }
 
 /// Is what `n`, a path or compound path that clips, paints ([`Node::clip_paint`]) drawn from the

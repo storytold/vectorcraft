@@ -1829,10 +1829,7 @@ pub fn split(n: &Node) -> (Node, Node) {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.extras_mut().attrs = object.extras_mut().attrs.take();
-    if object.slice_for_art().is_some() {
-        g.extras_mut().slice = object.extras_mut().slice.take();
-    }
+    crate::reshape::move_attributes(&mut object, &mut g);
     (object, g)
 }
 
