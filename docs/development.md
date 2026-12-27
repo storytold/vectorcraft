@@ -757,8 +757,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `steps.rs` when about ten tests or more need the same private function. A test that names another
   private item or field, or something that exists only in the interface's own test build, stays in
   `crates/ui-egui`; do not make an item public for a test. A helper that the interface's own tests and
-  one test crate use is in `crates/ui-egui/src/tests/support`; one that several test crates use is in
-  `crates/ui-egui/src/testing/`. Inside the interface, code that runs otherwise in a test asks
+  one test crate use is in `crates/ui-egui/src/tests/support`; one that several test crates use, or that
+  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. Inside the interface, code that runs otherwise in a test asks
   `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
   has a test crate. After a change to the interface, run them all:
   `cargo nextest run -p vectorcraft-ui-egui -p 'vectorcraft-ui-egui-tests-*'`.
