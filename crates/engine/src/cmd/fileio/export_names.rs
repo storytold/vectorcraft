@@ -213,9 +213,12 @@ fn commit_writes(writes: Vec<(&str, &[u8], bool)>, lossy: Option<(&super::LossyS
 /// this read, holding them. A file of another size is not read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn holds_bytes(path: &str, bytes: &[u8]) -> bool {
+    if super::may_read(path).is_err() {
+        return false;
+    }
     let same_size =
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.permissions().readonly() && meta.len() == bytes.len() as u64);
-    same_size && super::may_read(path).is_ok() && std::fs::read(path).is_ok_and(|held| held == bytes)
+    same_size && std::fs::read(path).is_ok_and(|held| held == bytes)
 }
 
 /// Whether the file at `path` holds `bytes` already: never on the web, which writes no files.

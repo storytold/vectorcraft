@@ -88,6 +88,86 @@ fn bad_params_are_refused_and_writes_stay_inside_the_automation_roots() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A confined caller gets the same refusal for a folder outside the write roots whether or not the names
+/// of the copies are taken there.
+#[test]
+fn a_refused_folder_does_not_show_which_names_are_taken() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-taken");
+    let (allowed, outside) = (dir.join("allowed"), dir.join("outside"));
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = session();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[&allowed]).unwrap();
+    for (id, p) in [
+        ("addon.document.saveTimestampedCopy", json!({"folder": outside, "time": TIME, "format": "svg"})),
+        ("addon.document.exportAllOpen", json!({"folder": outside, "format": "svg"})),
+    ] {
+        // The export tells what failed for each document, and the copy is an error.
+        let refused = |s: &mut Session| match crate::file_access::confine(roots.as_ref(), || s.execute(id, &p)) {
+            Ok(r) => {
+                assert_eq!((&r["files"], r["failed"].as_array().unwrap().len()), (&json!([]), 1), "{r}");
+                r["failed"][0]["error"].as_str().unwrap().to_owned()
+            }
+            Err(e) => e.to_string(),
+        };
+        let free = refused(&mut s);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{id}: refused");
+        s.execute(id, &p).unwrap();
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{id}: the name is taken");
+        assert_eq!(refused(&mut s), free, "{id}");
+        for copy in std::fs::read_dir(&outside).unwrap() {
+            std::fs::remove_file(copy.unwrap().path()).unwrap();
+        }
+    }
+}
+
+/// A link in a write root that leads out of it keeps its name: the copy takes the next number.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_write_root_takes_a_name() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-link");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir_all(&allowed).unwrap();
+    let elsewhere = dir.join("elsewhere.svg");
+    std::fs::write(&elsewhere, "kept").unwrap();
+    let mut s = session();
+    let p = json!({"folder": allowed, "time": TIME, "format": "svg"});
+    let first = stamp(&mut s, p.clone()).unwrap()["path"].as_str().unwrap().to_owned();
+    std::fs::remove_file(&first).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &first).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[&allowed]).unwrap();
+    let next = crate::file_access::confine(roots.as_ref(), || stamp(&mut s, p)).unwrap();
+    assert_eq!(next["path"].as_str().unwrap(), first.replace(".svg", "-2.svg"));
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
+}
+
+#[test]
+fn a_file_held_by_a_script_for_writing_takes_a_name() {
+    use vectorcraft_engine_base::file_access::{ScriptGate, ScriptScope, check_write_unguarded, with_script_gate};
+
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-held");
+    let folder = dir.as_path();
+    let mut s = session();
+    let p = json!({"folder": folder, "time": TIME, "format": "svg"});
+    let first = stamp(&mut s, p.clone()).unwrap()["path"].as_str().unwrap().to_owned();
+    std::fs::write(&first, "kept").unwrap();
+    let gate = ScriptGate {
+        read: ScriptScope::default(),
+        write: ScriptScope::of_folder(folder),
+        documents: vec![],
+        held: vec![Path::new(&first).canonicalize().unwrap()],
+        linked: Default::default(),
+        also: None,
+    };
+    let next = with_script_gate(gate, || {
+        assert!(check_write_unguarded(&folder.to_string_lossy()).is_ok());
+        assert!(check_write_unguarded(&first).is_err());
+        stamp(&mut s, p).unwrap()
+    });
+    assert_eq!(next["path"].as_str().unwrap(), first.replace(".svg", "-2.svg"));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "kept");
+}
+
 fn enabled_without_document() -> bool {
     Session::new().commands().into_iter().find(|c| c.id == "addon.document.saveTimestampedCopy").unwrap().enabled
 }

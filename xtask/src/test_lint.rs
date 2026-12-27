@@ -271,6 +271,9 @@
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
 //!   system can start no more threads ([`thread_spawn`]).
 //!
+//! Every run also compares the files that the engine, the text crate and the interface read and write
+//! directly with a list, whichever lines a change has ([`direct_files`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -314,6 +317,7 @@ mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
+mod direct_files;
 mod document_date;
 mod double_borrow;
 mod dropped_frame;
@@ -1033,12 +1037,17 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
-        if let Err(problems) = unseeded_random::check(root, &crate::repo_files(root)?) {
-            println!("{problems}");
+        let repo = crate::repo_files(root)?;
+        for checked in [unseeded_random::check(root, &repo), direct_files::check(root, &repo)] {
+            if let Err(problems) = checked {
+                println!("{problems}");
+            }
         }
         return Ok(());
     }
-    unseeded_random::check(root, &crate::repo_files(root)?)?;
+    let repo = crate::repo_files(root)?;
+    unseeded_random::check(root, &repo)?;
+    direct_files::check(root, &repo)?;
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
     finish(&found.counted, found.older, found.files, &base)
