@@ -105,7 +105,7 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws_effects,
+    SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects,
     evaluate_container, evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder,
     has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path, keeps_members_three_d,
     measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
@@ -128,9 +128,9 @@ pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, below_only_from, blend_mode, color_param, effect_mode,
-    follow_items, has_raster_effects, item_effects_in, members_outline, nested_places, outline_in_places, outset, over_art_without_frame,
-    paints_without_art, pin_transforms, placed_outline, raster_effects, raster_effects_draw, raster_effects_of, raster_fx_below, rasterize_stage,
-    stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
+    follow_items, has_raster_effects, item_effects_in, item_paints_without_input, members_outline, nested_places, outline_in_places, outset,
+    over_art_without_frame, paints_without_art, paints_without_input, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
+    raster_effects_of, raster_fx_below, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;

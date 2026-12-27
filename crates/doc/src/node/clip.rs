@@ -1,5 +1,6 @@
 use super::kind::NodeKind;
 use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, Outliner, Rect, shapes};
+use crate::appearance::effects_leave_pixels;
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
@@ -418,6 +419,8 @@ impl Node {
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
+    /// A stroke of no weight paints when an effect of its own creates pixels without painted input
+    /// ([`crate::AppearanceItem::paints_without_input`]).
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -457,9 +460,7 @@ impl Node {
         let background = self
             .type_path_shape()
             .filter(|frame| {
-                self.visible
-                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i))
-                        || frame.appearance.effects.iter().any(crate::Effect::paints_without_input))
+                self.visible && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i)) || effects_leave_pixels(&frame.appearance.effects, true))
             })
             .map(|mut frame| {
                 if !self.effects_on_pieces().is_empty() {
@@ -570,12 +571,16 @@ impl Node {
 }
 
 /// Whether `item` is a fill (`fill`) or a stroke (not `fill`) that paints. On a plate (`plate`,
-/// [`Node::clip_paint_on`]) one that overprints without a paint does too.
+/// [`Node::clip_paint_on`]) one that overprints without a paint does too. A stroke of no weight paints
+/// when an effect of its own creates pixels without painted input
+/// ([`crate::AppearanceItem::paints_without_input`]).
 fn item_paints(fill: bool, item: &crate::appearance::AppearanceItem, plate: bool) -> bool {
     use crate::appearance::AppearanceItem;
     match item {
         AppearanceItem::Fill(f) => fill && f.visible && (!f.paint.is_none() || (plate && f.overprint)),
-        AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
+        AppearanceItem::Stroke(s) => {
+            !fill && (s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0 || item.paints_without_input())
+        }
     }
 }
 

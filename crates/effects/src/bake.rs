@@ -2270,7 +2270,8 @@ pub fn type_rows_need_frame(n: &Node) -> bool {
         && crate::has_painted_type_frame(n)
         && !crate::below_only_from(n, crate::over_art_without_frame(n))
         && n.appearance.items.iter().any(|i| {
-            paints(i) && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
+            crate::draws(i)
+                && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
         })
 }
 
@@ -3519,11 +3520,10 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// copy stroked by that stroke alone (its weight, caps, joins, dashes, arrowheads, alignment and
 /// width profile stay stroke attributes, which Object → Expand or Outline Stroke outline later,
 /// #3089), or for a brushed stroke the brush art `stroke_art` makes of it; each with its fill's or
-/// stroke's opacity and blend mode as its own (they stay on a fill or stroke that casts shadows or
-/// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
-/// transparency, opacity mask and remaining (raster) effects. A single piece
-/// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// stroke's opacity and blend mode placed by [`hoist_transparency`], in paint order, as the members
+/// of a group that keeps `n`'s id, name, transparency, opacity mask and remaining raster effects.
+/// A single piece without transparency or effects of its own takes `n`'s place itself. Hidden fills,
+/// strokes and effects are dropped, and so are Pathfinder effects, which do nothing on a path.
 /// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::vector_bevel_art(d, n) {
@@ -3562,13 +3562,21 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
 /// its shadows and outer glows show through it, and would not through the object. They stay on one
 /// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
+/// Effects that paint without input keep them on the row. A readable SVG filter on a painted row
+/// takes the row's opacity as input, as does a drawn transparent Bitmap Rasterize for its cutoff.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
         && !item.darkened()
     {
         let fx = crate::raster_effects(item.effects());
-        if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
+        if (!item.paint().is_none() && fx.iter().any(|f| matches!(f, crate::RasterFx::Pixel(crate::PixelFx::Svg(_)))))
+            || crate::raster::item_paints_without_input(item)
+            || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below))
+            || crate::raster::drawn_rasterize(&fx)
+                .iter()
+                .any(|f| matches!(f, crate::RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap))
+        {
             return p;
         }
         let (opacity, blend) = match item {

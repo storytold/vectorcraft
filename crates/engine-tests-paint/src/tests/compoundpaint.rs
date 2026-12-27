@@ -526,6 +526,38 @@ fn expanding_a_compound_ignores_hidden_or_unpainted_rows_in_paint_order() {
     }
 }
 
+/// Expand keeps a stroke of no weight that draws a white image as the editable base below the brush
+/// art, also while the stroke is hidden. One with a clear Rasterize draws nothing, so the brush art
+/// alone is left.
+#[test]
+fn expanding_a_compound_keeps_a_stroke_of_no_weight_that_draws() {
+    for (background, visible) in [("white", true), ("white", false), ("transparent", true)] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let ap = &mut d.node_mut(shape).unwrap().appearance;
+        ap.items.retain(|item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(_)));
+        let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        row.visible = visible;
+        row.effects = vec![vectorcraft_doc::Effect { id: "rasterize".into(), params: json!({"background": background}), visible: true }];
+        let row = vectorcraft_doc::AppearanceItem::Stroke(row);
+        ap.items.insert(0, row.clone());
+        let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let doc = &s.doc().unwrap().doc;
+        let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+        let what = format!("a {background} image, shown {visible}");
+        let (art, base) = group.children().unwrap().split_last().unwrap();
+        assert!(!art.is_compound_shape() && art.path_data().is_some(), "{what}: the brush art is on top");
+        if background == "white" {
+            let [kept] = base else { panic!("{what}: one editable base") };
+            assert!(kept.is_compound_shape(), "{what}");
+            assert_eq!(kept.appearance.items, [row], "{what}");
+        } else {
+            assert!(base.is_empty(), "{what}: nothing else draws");
+        }
+    }
+}
+
 #[test]
 fn expanding_keeps_hidden_paint_editable_without_changing_paint_order() {
     for make in COMPOUNDS {

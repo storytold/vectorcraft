@@ -1104,7 +1104,7 @@ fn active_brushed_row(item: &AppearanceItem) -> bool {
 /// Paint rows run from back to front. One editable base can sit on either side of the brush art,
 /// but cannot preserve a stack that alternates between brushed and other paint more than once.
 fn compound_brush_below_paint(n: &Node) -> Result<bool> {
-    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::paints(item));
+    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::draws(item));
     let Some(first) = rows.next() else { return Ok(false) };
     let first_brushed = active_brushed_row(first);
     let mut previous = first_brushed;
@@ -1126,7 +1126,7 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
 
 /// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
 /// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
-/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out. A path whose
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that draw nothing are left out. A path whose
 /// fill or stroke has a random Transform effect becomes the art it draws ([`random_row_art`]).
 fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if brush::has_brush(n)
@@ -1141,7 +1141,7 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if let NodeKind::Group { children, .. } = &mut out.kind {
         children.retain(|c| {
             !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
+                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::draws(item) || keeps_hidden_row(item))
         });
         for c in children {
             *c = Arc::new(expand_brushes_within(d, c)?);
@@ -1150,7 +1150,7 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     Ok(out)
 }
 
-/// `n`, a path with one fill or stroke, as the art it draws when that row paints with a Transform
+/// `n`, a path with one fill or stroke, as the art it draws when that row draws with a Transform
 /// effect with Random on: the object's id seeds Random, and each expanded path gets an id of its
 /// own. An error when the row's effects cannot be applied in full. Any other path stays as it is, a
 /// hidden row's included.
@@ -1158,7 +1158,7 @@ fn random_row_art(d: &Document, n: &Node) -> Result<Node> {
     use crate::cmd::expand;
     use vectorcraft_render::effects;
 
-    if !n.appearance.items.iter().any(effects::paints) || !expand::has_seeded(n) {
+    if !n.appearance.items.iter().any(effects::draws) || !expand::has_seeded(n) {
         return Ok(n.clone());
     }
     effects::try_whole_effects(|| expand::bake_seeded(d, n)).ok().flatten().ok_or_else(|| {
@@ -1184,7 +1184,7 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
     if !n.appearance.items.iter().any(keeps_hidden_row) {
         return Ok(evaluated.clone());
     }
-    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
+    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::draws(item) || keeps_hidden_row(item));
     effects::try_whole_effects(evaluate).ok().flatten().and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
