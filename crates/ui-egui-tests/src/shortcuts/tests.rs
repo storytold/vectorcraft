@@ -1901,6 +1901,51 @@ fn quick_pen_modified_arrows_preserve_held_arcs_and_nudge_after_release() {
     assert_ne!(after, before, "after release, Shift+Arrow nudges the artwork");
 }
 
+/// An arrow key moves a picked spine point of a blend. With Backtick held (pattern paint only) and in Presentation Mode
+/// the point stays, and Alt nudges a copy of the blend.
+#[test]
+fn arrows_nudge_a_picked_spine_point_only_when_they_nudge_art() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = new_app();
+    let mut add = |x| app.run("shape.rectangle", json!({"x": x, "y": 40, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let keys = [add(40), add(240)];
+    let blend = app.run("object.blend.make", json!({"ids": keys, "steps": 1})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.blend.spine.addAnchor", json!({"id": blend, "x": 150, "y": 50})).unwrap();
+    app.run("select.set", json!({"ids": [blend]})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 150.0, 50.0), view).unwrap();
+    }
+    // The picked middle point, and the two ends.
+    let point = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Blend { spec, .. } = &doc.node(NodeId(blend)).unwrap().kind else { panic!("blend expected") };
+        let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
+        (anchors[1].p, [anchors[0].p, anchors[2].p])
+    };
+    let start = point(&app);
+    key_frame(&mut app, &ctx, press(Key::Backtick, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::Backtick, Modifiers::NONE));
+    assert_eq!(point(&app), start, "a pattern-only arrow moves no point");
+    app.ui.screen_mode = 3;
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(point(&app), start, "Presentation Mode moves no point");
+    app.ui.screen_mode = 0;
+    key_frame(&mut app, &ctx, vec![]);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    let nudged = point(&app);
+    assert!(nudged.0.y > start.0.y && (nudged.0.x - start.0.x).abs() < 1e-9, "{start:?} -> {nudged:?}");
+    assert_eq!(nudged.1, start.1, "the points that are not picked stay");
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::ALT));
+    assert_eq!(point(&app), nudged, "Alt leaves the original's point");
+    assert_ne!(app.session.active().unwrap().selection.objects.as_slice(), [NodeId(blend)], "Alt nudges a copy");
+}
+
 /// With the Live Paint Bucket a plain Right picks the next swatch; Alt+Right and Shift+Right do not.
 #[test]
 fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {

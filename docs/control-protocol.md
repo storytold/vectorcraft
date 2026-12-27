@@ -1499,6 +1499,8 @@ A selected blend shows its spine. With Direct Selection (`directSelection`) a `u
 moves it (`object.blend.spine.moveAnchor`, one undo step) and, once a point is clicked, from one of its handles
 reshapes the curve. A drag on a curved spine segment bends it (`object.blend.spine.reshapeSegment`).
 Without Shift or Alt, a drag on a straight segment moves its two points, or every picked point when both ends are picked.
+With only the blend selected and no drag running, an arrow key (`ui.key`) nudges the picked points, one undo step per
+press. With Alt it nudges a copy of the blend, with Backtick held only pattern paint, and in Presentation Mode nothing.
 The Anchor Point tool (`anchorPoint`) bends any segment of a selected blend's spine, straight ones too. Direct and Group Selection
 pick a blend's key objects. With the Pen tool a click on a selected
 blend's spine adds a point (on a point no key sits on, deletes it).

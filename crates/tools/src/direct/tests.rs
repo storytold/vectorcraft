@@ -1644,6 +1644,67 @@ fn escape_cancels_a_marquee_and_keeps_the_picked_spine_points() {
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })), "the picked point shows");
 }
 
+/// An arrow key moves the picked points of the selected blend's spine by Keyboard Increment, ten
+/// times as far with Shift.
+#[test]
+fn the_arrow_keys_nudge_the_picked_spine_points() {
+    let (d, g) = blend_doc_with_three_spine_points();
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = ToolContext { keyboard_increment: 2.0, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Mods::default() };
+    let moved = |params: Value| vec![Action::Exec("object.blend.spine.moveAnchor".into(), params)];
+    let mut t = DirectSelectionTool::new(false);
+    assert!(!t.claims_key(&c, ToolKey::Right), "no point is picked");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    assert!(!t.claims_key(&c, ToolKey::Right), "the press is still held");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 160.0, 310.0));
+    assert!(t.claims_key(&c, ToolKey::Right) && !t.claims_key(&c, ToolKey::Delete));
+    let alt = Mods { alt: true, ..Mods::default() };
+    assert!(!t.claims_key_with(&c, ToolKey::Right, alt), "Alt nudges a copy of the selection");
+    assert_eq!(t.key(&c, ToolKey::Right, alt), vec![]);
+    assert_eq!(t.key(&c, ToolKey::Right, Mods::default()), moved(json!({"id": g.0, "anchor": 1, "x": 162.0, "y": 310.0})));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 210.0, 310.0).with_mods(shift));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 210.0, 310.0).with_mods(shift));
+    assert_eq!(t.key(&c, ToolKey::Up, shift), moved(json!({"id": g.0, "anchor": 2, "x": 210.0, "y": 290.0, "with": [1]})));
+}
+
+/// Picked spine points leave the arrow keys to the selection when more than their blend is selected,
+/// and when the blend is not selected, is locked or lies outside the isolated object.
+#[test]
+fn the_arrow_keys_move_the_selection_when_the_spine_points_are_not_alone() {
+    let (mut d, g, _) = blend_doc();
+    let Some(rect) = d.layers[0].children().into_iter().flatten().map(|n| n.id).find(|id| *id != g) else { panic!("rectangle") };
+    let p = paint();
+    let mut alone = Selection::default();
+    alone.set([g]);
+    let mut t = DirectSelectionTool::new(false);
+    {
+        let c = cx(&d, &alone, &p);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 210.0, 310.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 210.0, 310.0));
+        assert!(t.claims_key(&c, ToolKey::Left));
+        let isolated = ToolContext { isolation: Some(rect), ..cx(&d, &alone, &p) };
+        assert!(!t.claims_key(&isolated, ToolKey::Left), "outside the isolated object");
+    }
+    let mut both = Selection::default();
+    both.set([g, rect]);
+    let mut other = Selection::default();
+    other.set([rect]);
+    let mut anchors = both.clone();
+    anchors.anchors.insert(rect, BTreeSet::from([(0, 0)]));
+    let mut guide = alone.clone();
+    guide.guides.push(rect);
+    for (what, s) in [("another object too", &both), ("another object", &other), ("an anchor too", &anchors), ("a ruler guide too", &guide)] {
+        let c = cx(&d, s, &p);
+        assert!(!t.claims_key(&c, ToolKey::Left), "{what}");
+        assert_eq!(t.key(&c, ToolKey::Left, Mods::default()), vec![], "{what}");
+    }
+    d.node_mut(g).unwrap().locked = true;
+    assert!(!t.claims_key(&cx(&d, &alone, &p), ToolKey::Left), "locked");
+}
+
 /// #1111: the Anchor Point tool bends a selected blend's straight spine; Direct Selection
 /// reshapes a curved spine segment and does not bend a straight one, as with a path's.
 #[test]

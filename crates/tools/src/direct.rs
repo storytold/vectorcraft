@@ -38,7 +38,8 @@
 //! Direct Selection also deletes a segment with Cmd/Ctrl+Alt-click and straightens it with
 //! Shift+Alt-click on a curve. Straight edges keep their Shift+Alt selection gesture.
 //! Direct Selection also edits a blend's spine: drag its points (Shift-click and, on a selected
-//! blend, the marquee pick several, which drag together; a key object on a point moves with it),
+//! blend, the marquee pick several, which drag together, and which the arrow keys nudge while
+//! only that blend is selected; a key object on a point moves with it),
 //! drag its segments (a straight one moves its two points, a curved one bends) and, once a
 //! point is clicked, its handles; and the points of selected gradient meshes
 //! and of mesh and warp envelopes, and the anchors of a top object envelope's outline, and their
@@ -662,6 +663,37 @@ impl DirectSelectionTool {
             return None;
         }
         self.mesh.nudge(cx, key, mods, &|id| cx.selection.contains(id))
+    }
+
+    /// An arrow key's nudge of the picked points of the selected blend's spine: the blend and the
+    /// params of `object.blend.spine.moveAnchor`. `None` when more than that blend is selected
+    /// (another object, anchors or a ruler guide), and the arrow keys then move the selection.
+    /// `None` with Alt too, which nudges a copy of the selection.
+    fn spine_nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<(NodeId, Value)> {
+        if mods.alt || !matches!(self.state, State::Idle) {
+            return None;
+        }
+        let d = cx.arrow_nudge(key, mods)?;
+        let (id, anchor) = self.spine?;
+        let alone = cx.selection.objects == [id] && cx.selection.anchors.is_empty() && cx.selection.guides.is_empty();
+        if !alone || !cx.editable_in_isolation()(id) {
+            return None;
+        }
+        let from = spine_anchor(cx, (id, anchor))?.p;
+        Some((id, self.move_spine_params(cx, id, anchor, from + d)))
+    }
+
+    /// The params of `object.blend.spine.moveAnchor` moving point `anchor` of blend `id`'s spine to
+    /// `to`, with the other picked points.
+    fn move_spine_params(&self, cx: &ToolContext, id: NodeId, anchor: usize, to: Point) -> Value {
+        let mut params = json!({"id": id.0, "anchor": anchor, "x": to.x, "y": to.y});
+        let spine = spine_path(cx, id);
+        let count = spine.as_ref().and_then(|sp| sp.subpaths.first()).map_or(0, |sp| sp.anchors.len());
+        let with: Vec<usize> = self.spine_more.iter().copied().filter(|a| *a < count).collect();
+        if !with.is_empty() {
+            params["with"] = json!(with);
+        }
+        params
     }
 
     /// Is `key` the E that Group Selection takes while a marquee is being dragged? Direct
@@ -2001,7 +2033,8 @@ impl Tool for DirectSelectionTool {
     /// goes back and the tool waits for the next press (#1743).
     /// With Group Selection, E during a marquee drag makes the marquee select only the objects
     /// entirely inside it, whole, and E pressed again makes it select what it selects by default.
-    /// The arrow keys nudge picked mesh points and selected frame anchors of area type.
+    /// The arrow keys nudge picked mesh points, selected frame anchors of area type and the picked
+    /// points of a blend's spine while only that blend is selected.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
         let cx = &self.context(cx);
         // Up and Down while a corner widget is pressed: the corners' kind (#2898).
@@ -2017,6 +2050,14 @@ impl Tool for DirectSelectionTool {
             // The guides keep to the page's axes, as `object.nudge` moves them.
             let guides = ToolContext { constrain_angle: 0.0, ..*cx }.arrow_nudge(key, mods).unwrap_or(d);
             return vec![Action::Exec("text.reshapeArea".into(), picked_frame_params(cx, &items, d, guides)), Action::Notify(FRAME_PICKED.into())];
+        }
+        if let Some((id, params)) = self.spine_nudge(cx, key, mods) {
+            self.hover = None;
+            self.spine_pin = None;
+            self.remember_spine_pin(cx, id, true);
+            let mut out = vec![Action::Exec("object.blend.spine.moveAnchor".into(), params)];
+            out.extend(self.spine_pin_notification());
+            return out;
         }
         if self.claims_letter(key)
             && let State::Marquee { enclosed, .. } = &mut self.state
@@ -2059,11 +2100,16 @@ impl Tool for DirectSelectionTool {
         }
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
+        self.claims_key_with(cx, key, Mods::default())
+    }
+    /// Alt with an arrow key copies the selection, so picked spine points leave it to the window.
+    fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> bool {
         let cx = &self.context(cx);
         (matches!(self.state, State::Corner(_)) && matches!(key, ToolKey::Up | ToolKey::Down))
             || self.claims_letter(key)
             || self.mesh_nudge(cx, key, Mods::default()).is_some()
             || self.frame_nudge(cx, key, Mods::default()).is_some()
+            || self.spine_nudge(cx, key, mods).is_some()
             || (key == ToolKey::Escape
                 && (cx.selection.key_anchor.is_some() || !matches!(self.state, State::Idle) || !self.picked_handles(cx).is_empty()))
     }
@@ -2169,7 +2215,7 @@ impl Tool for DirectSelectionTool {
                     && let Some((out, origin)) = hit_spine_handle(cx, sel, p, point)
                 {
                     self.state = State::SpineHandle { id: sel.0, anchor: sel.1, out, origin };
-                    self.remember_spine_pin(cx, sel.0);
+                    self.remember_spine_pin(cx, sel.0, false);
                     return vec![Action::Begin("Reshape Spine".into())];
                 }
                 let held = self.spine.take().filter(|(id, _)| cx.selection.contains(*id));
@@ -2321,17 +2367,10 @@ impl Tool for DirectSelectionTool {
                     }
                     out.push(Action::Begin("Reshape Spine".into()));
                     self.state = State::SpinePoint { id, anchor, from, start, began: true };
-                    self.remember_spine_pin(cx, id);
+                    self.remember_spine_pin(cx, id, true);
                 }
                 let q = from + move_delta(start, p, ev.mods.shift, cx.constrain_angle);
-                let mut params = json!({"id": id.0, "anchor": anchor, "x": q.x, "y": q.y});
-                let spine = spine_path(cx, id);
-                let count = spine.as_ref().and_then(|sp| sp.subpaths.first()).map_or(0, |sp| sp.anchors.len());
-                let with: Vec<usize> = self.spine_more.iter().copied().filter(|a| *a < count).collect();
-                if !with.is_empty() {
-                    params["with"] = json!(with);
-                }
-                out.push(Action::Preview("object.blend.spine.moveAnchor".into(), params));
+                out.push(Action::Preview("object.blend.spine.moveAnchor".into(), self.move_spine_params(cx, id, anchor, q)));
                 out
             }
             (PointerKind::Drag, State::SpineSegment { id, seg, t, start, began }) => {
@@ -2342,7 +2381,7 @@ impl Tool for DirectSelectionTool {
                     }
                     out.push(Action::Begin("Reshape Spine".into()));
                     self.state = State::SpineSegment { id, seg, t, start, began: true };
-                    self.remember_spine_pin(cx, id);
+                    self.remember_spine_pin(cx, id, false);
                 }
                 let d = p - start;
                 out.push(Action::Preview(
@@ -2957,14 +2996,15 @@ impl DirectSelectionTool {
         self.spine_pin.as_ref().map(|_| Action::Notify("blendSpinePinned".into()))
     }
 
-    /// Remember how pinning changes the picked spine points for this gesture.
-    fn remember_spine_pin(&mut self, cx: &ToolContext, id: NodeId) {
+    /// Remember how pinning changes the picked spine points for this gesture or arrow key.
+    /// `moves_points`: it moves the picked points, and not a handle or a segment's curve.
+    fn remember_spine_pin(&mut self, cx: &ToolContext, id: NodeId, moves_points: bool) {
         if self.spine.is_some_and(|(held, _)| held == id)
             && let Some(NodeKind::Blend { children, spec }) = cx.doc.node(id).map(|n| &n.kind)
             && let Some(edit) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec)
             && edit.path.subpaths.first().is_some_and(|pinned| pinned.anchors.len() != edit.displayed.anchors.len())
         {
-            self.spine_pin = Some(SpinePin { id, edit, moves_points: matches!(self.state, State::SpinePoint { .. }) });
+            self.spine_pin = Some(SpinePin { id, edit, moves_points });
         }
     }
 
