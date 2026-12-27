@@ -5376,6 +5376,23 @@ fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
     }
 }
 
+/// A brush draws nothing along a path that reaches past 1e9 pt, so a near contour of it draws nothing
+/// on its own either.
+#[test]
+fn a_contour_of_a_path_that_reaches_too_far_draws_nothing() {
+    let doc = Document::new(300.0, 100.0);
+    let near = line(0.0, 10.0, 100.0, 10.0);
+    let mut whole = near.clone();
+    whole.extend(line(2e9, 40.0, 2e9, 60.0).iter());
+    let bristle = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) };
+    for brush in [scatter_brush(100.0), calli(0.0, 50.0, 12.0), bristle] {
+        assert!(!stroke_pieces(&doc, &brush, &near, &stroke(1.0)).is_empty(), "{}: the contour as a path", brush.name);
+        assert!(stroke_pieces(&doc, &brush, &whole, &stroke(1.0)).is_empty(), "{}: the whole path", brush.name);
+        let drawn = contour_pieces(&doc, &brush, &whole, &near, &stroke(1.0), &mut ContourValues::default());
+        assert!(drawn.is_empty(), "{}: the contour of the whole path", brush.name);
+    }
+}
+
 #[test]
 fn art_and_pattern_brushes_use_explicit_profile_sides() {
     let bp = line(0.0, 0.0, 100.0, 0.0);

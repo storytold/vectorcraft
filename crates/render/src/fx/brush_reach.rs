@@ -10,7 +10,7 @@ use craft_geom::{BezPath, FillRule, PathData, union_opt};
 use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, symbol_overrides::dynamic_art};
+use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, TextKind, TextObject, symbol_overrides::dynamic_art};
 
 use super::bounds::{
     any_shown_symbol, apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran,
@@ -359,6 +359,10 @@ impl Measure<'_, '_> {
                     && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
             };
             vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| source(&step));
+            // Few steps between painted keys are made, and an inline graphic can fit in another one only.
+            if !in_step || left > 0 {
+                children.iter().filter_map(|c| showing_every_inline(c)).for_each(|c| source(&c));
+            }
             self.in_step.set(in_step);
         }
         for c in n.children().into_iter().flatten() {
@@ -931,6 +935,30 @@ fn show_templates(n: &mut Node) {
     }
 }
 
+/// `n` with its area type and type on a path that hold inline graphics made point type, in which every
+/// graphic shows, or `None` when it holds no such type.
+fn showing_every_inline(n: &Node) -> Option<Node> {
+    fn can_hide(t: &TextObject) -> bool {
+        !matches!(t.kind, TextKind::Point) && t.runs.iter().any(|r| r.inline.is_some())
+    }
+    fn show(n: &mut Node) {
+        if let NodeKind::Text(t) = &mut n.kind
+            && can_hide(t)
+        {
+            t.kind = TextKind::Point;
+            t.cached_bounds = None;
+        }
+        n.children_mut().into_iter().flatten().for_each(|c| show(Arc::make_mut(c)));
+    }
+    let mut hides = false;
+    n.walk(&mut |c| hides |= matches!(&c.kind, NodeKind::Text(t) if can_hide(t)));
+    hides.then(|| {
+        let mut shown = n.clone();
+        show(&mut shown);
+        shown
+    })
+}
+
 /// The largest axis-aligned expansion of a square under the linear transform.
 fn geometric_scale(xf: Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
@@ -942,7 +970,7 @@ mod tests {
     use craft_geom::{Point, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::text::{InlineArt, TextRun};
-    use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol, TextObject};
+    use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol};
 
     use super::*;
 
@@ -1146,6 +1174,33 @@ mod tests {
             bounds
         });
         assert!(bounds.is_none() && estimated.get());
+    }
+
+    /// Past the placement budget, a blend of area type leaves room for the brush art of an inline graphic
+    /// that fits in none of the steps it samples: another step may show it. Type without inline graphics
+    /// has no brush art.
+    #[test]
+    fn a_blend_past_the_budget_keeps_the_reach_of_an_inline_graphic_that_no_sampled_step_shows() {
+        let (doc, text) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let key = |id, inline: bool| {
+            let mut key = text.clone();
+            key.id = NodeId(id);
+            let NodeKind::Text(t) = &mut key.kind else { panic!("the type") };
+            // Too small for the type.
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)) };
+            t.runs.retain(|r| inline || r.inline.is_none());
+            Arc::new(key)
+        };
+        let blend = |inline: bool| {
+            let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(9), ..Default::default() };
+            Node::new(NodeId(20), NodeKind::Blend { children: vec![key(10, inline), key(11, inline)], spec: Box::new(spec) })
+        };
+        let measure = |n: &Node| measured_with(&symbols, &Cell::new(0), None, |m| m.object(n));
+        assert_eq!(measure(&key(10, true)), None, "the graphic does not fit in the key");
+        let b = measure(&blend(true)).expect("room for the graphic's brush art");
+        assert!(b.width() > 90.0 && b.height() > 90.0, "the 100 pt nib's reach: {b:?}");
+        assert_eq!(measure(&blend(false)), None, "no inline graphic");
     }
 
     /// The effects of a repeat, of a group around it and of an instance of it do not make its nine

@@ -1679,6 +1679,10 @@ pub fn contour_pieces(
     stroke: &StrokeLayer,
     values: &mut ContourValues,
 ) -> Vec<Node> {
+    // The brush draws nothing along a path that reaches too far, so nothing along its near contours.
+    if track::past_drawing(path) {
+        return vec![];
+    }
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     let geometry = (craft_geom::Vec2::ZERO, Some(path), Some(values));
