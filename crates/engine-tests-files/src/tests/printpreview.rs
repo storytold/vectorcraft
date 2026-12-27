@@ -1223,6 +1223,12 @@ fn a_raster_effect_on_one_stroke_leaves_the_brush_of_another_alone() {
     let [live, ..] = print_jobs();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    // A new document has Discard White Overprint on, which would draw both images.
+    s.edit("Keep white overprints", |d, _| {
+        d.setup.discard_white_overprint = false;
+        Ok(())
+    })
+    .unwrap();
     paper_white_brushes(&mut s);
     for (brush, width, notes) in [("Overprints", 2.0, 0), ("Overprints", 0.0, 1), ("Knocks Out", 2.0, 1)] {
         let id = brushed_rectangle(&mut s, brush);
