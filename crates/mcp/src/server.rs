@@ -303,7 +303,8 @@ impl Server {
     /// Returns when `input` ends and everything read has been answered, or when `output` fails
     /// (the running call is then cancelled and the queue dropped; the reader thread ends with its
     /// next line, which a client that closed our output closes as well). When the system cannot
-    /// start one of the two threads, it returns that error without reading `input`.
+    /// start one of the two threads, it returns an error that names the thread, without reading
+    /// `input`.
     pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, output: W) -> std::io::Result<()> {
         self.serve_on(Builder::new(), Builder::new(), input, output)
     }
