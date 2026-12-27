@@ -338,6 +338,7 @@ impl GlyphSheet {
     }
 
     /// Places an outline in font units on the artboard at `rect`, moved `shift` units sideways.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
     fn font_to_artboard(&self, rect: Rect, shift: f64) -> Affine {
         Affine::new([1., 0., 0., -1., rect.x0 + shift, rect.y0 + f64::from(self.baseline)])
     }
