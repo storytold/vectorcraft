@@ -217,16 +217,27 @@ fn fails(m: &[u8], call: Span, batch: bool) -> bool {
 fn batch_sets_pref(file: &File, at: usize) -> bool {
     let m = &file.m;
     let Some(object) = enclosing_open(m, at).filter(|&open| m[open] == b'{') else { return false };
-    let Some(parent) = enclosing_open(m, object).filter(|&open| m[open] == b'{') else { return false };
-    let (step, params) = if file.src_norm((parent + 1, object)).ends_with("\"values\":") {
-        let Some(step) = enclosing_open(m, parent).filter(|&open| m[open] == b'{') else { return false };
-        (step, parent)
-    } else {
-        (parent, object)
-    };
-    let Some(end) = matching(m, step) else { return false };
-    file.src_norm((step + 1, params)).ends_with("\"params\":")
-        && split_args(m, step + 1, end).into_iter().any(|field| file.src_norm(field) == "\"command\":\"prefs.set\"")
+    let values = enclosing_open(m, object).filter(|&open| m[open] == b'{' && file.src_norm((open + 1, object)).ends_with("\"values\":"));
+    step_runs(file, values.unwrap_or(object), "\"prefs.set\"")
+}
+
+/// The object whose `params` are the object at `at`, which can have a `json!` of its own.
+fn with_params(file: &File, at: usize) -> Option<usize> {
+    let m = &file.m;
+    let outer = enclosing_open(m, at)?;
+    let own = m[outer] == b'(' && m[..outer].trim_ascii_end().ends_with(b"json!");
+    let step = if own { enclosing_open(m, outer)? } else { outer };
+    let head = file.src_norm((step + 1, at));
+    let head = if own { head.strip_suffix("json!(")?.trim_end_matches("serde_json::") } else { &head };
+    Some(step).filter(|&step| m[step] == b'{' && head.ends_with("\"params\":"))
+}
+
+/// Whether the object at `params` holds the parameters of a batch step that runs the command `id`,
+/// written with its quotes.
+fn step_runs(file: &File, params: usize, id: &str) -> bool {
+    with_params(file, params).and_then(|step| Some((step + 1, matching(&file.m, step)?))).is_some_and(|(from, to)| {
+        split_args(&file.m, from, to).into_iter().any(|field| file.src_norm(field).strip_prefix("\"command\":") == Some(id))
+    })
 }
 
 /// The places in `t` that give the preference `key`, written with its quotes, another value than
@@ -261,15 +272,23 @@ fn font_changes(file: &File, t: &TestFn) -> Vec<usize> {
     let commands = FONT_COMMANDS.iter().flat_map(|command| strings(file, t, command)).filter(|&at| {
         call_around(m, t, at).is_some_and(|(open, close)| {
             let direct = runs_command(m, open) && enclosing_open(m, at) == Some(open) && !expected_to_fail(m, (open, close));
-            // An earlier batch step can run before a later one fails.
-            direct || (command_is(file, (open, close), "\"command.batch\"") && file.src_norm((open + 1, at)).ends_with("\"command\":"))
+            // An earlier batch step can run before a later one fails. A `command` in the parameters of
+            // a step is a value that the step stores.
+            let step = || {
+                file.src_norm((open + 1, at)).ends_with("\"command\":")
+                    && enclosing_open(m, at).is_some_and(|object| with_params(file, object).is_none())
+            };
+            direct || (command_is(file, (open, close), "\"command.batch\"") && step())
         })
     });
     let opens = strings(file, t, LOAD_FONTS).into_iter().filter(|&at| {
         let Some((open, close)) = call_around(m, t, at) else { return false };
         let head = m[..open].trim_ascii_end();
         let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
-        let command = ["\"document.open\"", "\"command.batch\""].iter().any(|id| command_is(file, (open, close), id));
+        // Another step of a batch can store the parameter without opening anything.
+        let id = "\"document.open\"";
+        let step = || command_is(file, (open, close), "\"command.batch\"") && enclosing_open(m, at).is_some_and(|params| step_runs(file, params, id));
+        let command = command_is(file, (open, close), id) || step();
         let value = file.src_norm((at + LOAD_FONTS.len(), close));
         // `null` leaves the choice to the preference, whose change is found itself, and a string is
         // refused. An open that fails later can have loaded the fonts.
@@ -764,6 +783,12 @@ mod tests {
 ]})).unwrap_err();",
                 4,
             ),
+            (
+                "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"document.open\", \"params\": json!({\"path\": path, \"loadDocumentFonts\": true})}
+]})).unwrap();",
+                4,
+            ),
             ("s.replay(\"text.rescanFonts\", &json!({})).unwrap();", 3),
             ("assert!(db.use_document_fonts(user, faces));", 3),
             ("lay_out(&mut doc, |_| {\ncrate::cmd::fonts::fonts_changed();\n});", 4),
@@ -794,6 +819,14 @@ mod tests {
             "s.execute(\"command.describe\", &json!({\"id\": \"text.rescanFonts\"})).unwrap();",
             "s.execute(\"actionStudio.setParams\", &json!({\"command\": \"text.rescanFonts\"})).unwrap();",
             "s.execute(\"actionStudio.setParams\", &json!({\"loadDocumentFonts\": true})).unwrap();",
+            // A batch step that stores the parameters of an open, or a command, runs neither.
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"params\": {\"loadDocumentFonts\": true}}},
+{\"command\": \"document.open\", \"params\": {\"path\": path}}
+]})).unwrap();",
+            "s.execute(\"command.batch\", &json!({\"commands\": [
+{\"command\": \"actionStudio.setParams\", \"params\": {\"id\": 1, \"params\": {\"command\": \"text.rescanFonts\"}}}
+]})).unwrap();",
             "assert!(db.installed_fonts_changed());",
             "s.prefs.load_document_fonts = false;\nassert!(!s.prefs.load_document_fonts);\nlet on = s.prefs.load_document_fonts == true;",
             "let _serial = serial();\nset_hyphenation_exceptions(\"a-b\");",
