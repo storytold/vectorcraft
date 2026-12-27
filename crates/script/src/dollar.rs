@@ -38,7 +38,7 @@ pub const MAX_ENV_BYTES: usize = 64;
 pub const LOCALIZE_FLAG: f64 = 512.0;
 
 /// What `$` knows of its realm.
-pub(crate) struct RunInfo {
+pub struct RunInfo {
     /// The realm reads scripts as strict mode code.
     pub strict: bool,
     /// The name `#targetengine` or `#engine` gave the realm's engine.
@@ -46,7 +46,7 @@ pub(crate) struct RunInfo {
 }
 
 /// The values of `$` that belong to one run, which the run's host holds.
-pub(crate) struct RunState {
+pub struct RunState {
     /// The locale the run starts with, such as `de_DE`.
     locale: String,
     env: RefCell<Vec<(&'static str, Option<String>)>>,
@@ -55,13 +55,13 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
-    pub(crate) fn new(locale: &str) -> RunState {
+    pub fn new(locale: &str) -> RunState {
         RunState { locale: locale.to_string(), env: RefCell::new(process_env()), timer: Cell::new(Duration::ZERO) }
     }
 }
 
 /// Sets `localization` as a run starts: `locale`, this system's platform and localization off.
-pub(super) fn start_run(localization: &Localization, locale: &str) {
+pub fn start_run(localization: &Localization, locale: &str) {
     localization.set_enabled(false);
     localization.set_locale(locale);
     localization.set_platform(platform());
@@ -70,7 +70,7 @@ pub(super) fn start_run(localization: &Localization, locale: &str) {
 /// The locale for an interface language code such as `de`, `pt-br` or `zh-hant`: the language,
 /// with its region after `_` where the code gives one (`pt_BR`; `zh_CN` for `zh-hans` and `zh_TW`
 /// for `zh-hant`); `en` for a code that is not a language.
-pub(crate) fn ui_locale(code: &str) -> String {
+pub fn ui_locale(code: &str) -> String {
     let mut parts = code.split(['-', '_']);
     let language = parts.next().unwrap_or_default().to_ascii_lowercase();
     if !(2..=3).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_lowercase()) {
@@ -110,13 +110,13 @@ const DECIMAL_COMMA: &[&str] = &[
 ];
 
 /// The character `locale` writes before a number's fraction.
-pub(crate) fn decimal_point(locale: &str) -> &'static str {
+pub fn decimal_point(locale: &str) -> &'static str {
     let language = locale.split('_').next().unwrap_or_default();
     if DECIMAL_COMMA.contains(&language) { "," } else { "." }
 }
 
 /// The platform suffix of a localization object's names on this system.
-pub(crate) fn platform() -> Option<&'static str> {
+pub fn platform() -> Option<&'static str> {
     if cfg!(target_arch = "wasm32") {
         None
     } else if cfg!(windows) {
@@ -173,7 +173,7 @@ fn text(s: impl Into<String>) -> Data {
 
 /// The members `$` has besides `write`, `writeln`, `evalFile`, `fileName` and `includePath`. They
 /// act for the run that `link` holds when they are called.
-pub(super) fn members(link: &Link, info: RunInfo, localization: &Rc<Localization>) -> Vec<(String, HostItem)> {
+pub fn members(link: &Link, info: RunInfo, localization: &Rc<Localization>) -> Vec<(String, HostItem)> {
     let version = env!("CARGO_PKG_VERSION");
     let getter = |f: Rc<dyn Fn() -> Data>| HostItem::Getter(function(move |_| Ok(f())));
     let property = |get: Rc<dyn Fn() -> Data>, set: Rc<dyn Fn(Data) -> Result<(), HostError>>| HostItem::Property {

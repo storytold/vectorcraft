@@ -9468,6 +9468,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
@@ -9478,6 +9479,7 @@ dependencies = [
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
+ "vectorcraft-script",
  "vectorcraft-text",
  "vectorcraft-text-import",
  "vectorcraft-tools",
@@ -9699,7 +9701,6 @@ dependencies = [
  "hayro-ccitt",
  "hmac 0.12.1",
  "image",
- "js-sys",
  "keyring-core",
  "kurbo 0.13.1",
  "log",
@@ -9740,6 +9741,7 @@ dependencies = [
  "vectorcraft-plugins",
  "vectorcraft-quicklook",
  "vectorcraft-render",
+ "vectorcraft-script",
  "vectorcraft-scriptcheck",
  "vectorcraft-svg",
  "vectorcraft-testkit",
@@ -9773,9 +9775,13 @@ name = "vectorcraft-engine-base"
 version = "0.25.3"
 dependencies = [
  "log",
+ "same-file",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "vectorcraft-doc",
+ "vectorcraft-engine-base",
+ "winapi-util",
 ]
 
 [[package]]
@@ -9814,6 +9820,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
@@ -9823,6 +9830,7 @@ dependencies = [
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
+ "vectorcraft-script",
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -9866,6 +9874,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
@@ -9876,6 +9885,7 @@ dependencies = [
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
+ "vectorcraft-script",
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -9909,6 +9919,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
@@ -9918,6 +9929,7 @@ dependencies = [
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
+ "vectorcraft-script",
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -9949,6 +9961,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
@@ -9959,6 +9972,7 @@ dependencies = [
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
+ "vectorcraft-script",
  "vectorcraft-scriptcheck",
  "vectorcraft-svg",
  "vectorcraft-testkit",
@@ -10338,6 +10352,27 @@ dependencies = [
  "wat",
  "weezl 0.2.1",
  "winsafe",
+]
+
+[[package]]
+name = "vectorcraft-script"
+version = "0.25.3"
+dependencies = [
+ "chrono",
+ "craft-xml",
+ "js-sys",
+ "log",
+ "same-file",
+ "serde_json",
+ "vectorcraft-cad",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine-base",
+ "vectorcraft-format",
+ "vectorcraft-js",
+ "vectorcraft-pdf",
+ "vectorcraft-plugins",
+ "vectorcraft-script",
 ]
 
 [[package]]

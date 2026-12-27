@@ -47,7 +47,7 @@ const CLASSES: &[(&str, &[&str])] = &[
     ("PatternColor", &[]),
 ];
 
-pub(super) fn color_object(class: &str, values: &[(&str, f64)]) -> Data {
+pub fn color_object(class: &str, values: &[(&str, f64)]) -> Data {
     let mut items = vec![("typename".to_string(), text(class))];
     items.extend(values.iter().map(|(k, v)| ((*k).to_string(), num(*v))));
     Data::Object(items)
@@ -69,12 +69,12 @@ fn shown_as(exact: f64, v: f32, back: impl Fn(f64) -> f32) -> f64 {
 }
 
 /// A component stored as `v`, from 0 to 1, that the script sees times `scale`.
-pub(super) fn shown(v: f32, scale: f64) -> f64 {
+pub fn shown(v: f32, scale: f64) -> f64 {
     shown_as(f64::from(v) * scale, v, |r| unit(r, scale))
 }
 
 /// The color object for a solid color.
-pub(in crate::script) fn of_color(c: &Color) -> Data {
+pub fn of_color(c: &Color) -> Data {
     match *c {
         Color::Rgb { r, g, b } => color_object("RGBColor", &[("red", shown(r, 255.0)), ("green", shown(g, 255.0)), ("blue", shown(b, 255.0))]),
         Color::Cmyk { c, m, y, k } => color_object(
@@ -89,7 +89,7 @@ pub(in crate::script) fn of_color(c: &Color) -> Data {
 /// What reading `fillColor` or `strokeColor` gives for `paint`: a new color object, a `SpotColor`
 /// with its `tint` for a color linked to a global or spot swatch, a `GradientColor` whose `gradient`
 /// is null for a gradient and a `PatternColor` whose `pattern` is null for a pattern.
-pub(super) fn of_paint(paint: &Paint) -> Data {
+pub fn of_paint(paint: &Paint) -> Data {
     let without = |class: &str, member: &str| Data::Object(vec![("typename".into(), text(class)), (member.into(), Data::Null)]);
     match paint {
         Paint::None => color_object("NoColor", &[]),
@@ -104,7 +104,7 @@ pub(super) fn of_paint(paint: &Paint) -> Data {
 /// `NoColor` on no paint, or on an unlinked color either a color equal to it once `store` makes
 /// it what the document stores, or the components reading `now` gives (a Gray value read back can
 /// stand for an ink amount that no Gray value names exactly).
-pub(super) fn unchanged(d: &Data, assigned: Option<Color>, now: &Paint, store: impl FnOnce(Color) -> Color) -> bool {
+pub fn unchanged(d: &Data, assigned: Option<Color>, now: &Paint, store: impl FnOnce(Color) -> Color) -> bool {
     match (assigned, now) {
         (None, Paint::None) => true,
         (Some(c), Paint::Solid { color, swatch: None, .. }) => store(c) == *color || shows(d, &of_color(color)),
@@ -129,36 +129,36 @@ fn component(o: &[(String, Data)], class: &str, key: &str, min: f64, max: f64) -
 }
 
 /// The properties of `d` when it is a color object of `class`.
-pub(super) fn color_of<'a>(d: &'a Data, class: &str) -> Option<&'a [(String, Data)]> {
+pub fn color_of<'a>(d: &'a Data, class: &str) -> Option<&'a [(String, Data)]> {
     let Data::Object(o) = d else { return None };
     matches!(property(o, "typename"), Data::String(s) if s == class).then_some(o)
 }
 
 /// The property `key` of the object `o`, `undefined` when it has none.
-pub(super) fn property<'a>(o: &'a [(String, Data)], key: &str) -> &'a Data {
+pub fn property<'a>(o: &'a [(String, Data)], key: &str) -> &'a Data {
     o.iter().find(|(k, _)| k == key).map_or(&Data::Undefined, |(_, v)| v)
 }
 
 /// The `spot` and the `tint` (0 to 100, 0 when left out) of `d` when it is a `SpotColor`, else
 /// `None`.
-pub(super) fn spot_parts(d: &Data) -> std::result::Result<Option<(&Data, f64)>, HostError> {
+pub fn spot_parts(d: &Data) -> std::result::Result<Option<(&Data, f64)>, HostError> {
     let Some(o) = color_of(d, "SpotColor") else { return Ok(None) };
     let tint = component(o, "SpotColor", "tint", 0.0, 100.0)?;
     Ok(Some((property(o, "spot"), tint)))
 }
 
 /// The `gradient` of `d` when it is a `GradientColor`, else `None`.
-pub(super) fn gradient_part(d: &Data) -> Option<&Data> {
+pub fn gradient_part(d: &Data) -> Option<&Data> {
     color_of(d, "GradientColor").map(|o| property(o, "gradient"))
 }
 
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn unit(v: f64, scale: f64) -> f32 {
+pub fn unit(v: f64, scale: f64) -> f32 {
     (v / scale) as f32
 }
 
 /// The color a script assigned, checked: `None` for a `NoColor`. `what` names the property.
-pub(super) fn assigned(d: &Data, what: &str) -> std::result::Result<Option<Color>, HostError> {
+pub fn assigned(d: &Data, what: &str) -> std::result::Result<Option<Color>, HostError> {
     let Data::Object(o) = d else { return Err(HostError::Type(format!("{what} must be a color object"))) };
     let class = match o.iter().find(|(k, _)| k == "typename").map(|(_, v)| v) {
         Some(Data::String(s)) => s.as_str(),
@@ -185,7 +185,7 @@ pub(super) fn assigned(d: &Data, what: &str) -> std::result::Result<Option<Color
 
 /// The solid color a script gave `what`, checked as [`assigned`] checks it: a `NoColor`, a
 /// `GradientColor`, a `SpotColor` or a `PatternColor` throws a `TypeError`.
-pub(super) fn solid(d: &Data, what: &str) -> std::result::Result<Color, HostError> {
+pub fn solid(d: &Data, what: &str) -> std::result::Result<Color, HostError> {
     let not_solid = || HostError::Type(format!("{what} must be an RGBColor, CMYKColor, GrayColor or LabColor"));
     match assigned(d, what) {
         Ok(Some(c)) => Ok(c),
@@ -196,12 +196,12 @@ pub(super) fn solid(d: &Data, what: &str) -> std::result::Result<Color, HostErro
 }
 
 /// `color` as `paint.setFill` and `paint.setStroke` take it.
-pub(super) fn param(color: &Color) -> Value {
+pub fn param(color: &Color) -> Value {
     serde_json::to_value(color).unwrap_or(Value::Null)
 }
 
 /// The constructors of the color classes, and `cmykColor`.
-pub(super) fn classes(link: &Link) -> Vec<HostClass> {
+pub fn classes(link: &Link) -> Vec<HostClass> {
     let make = |name: &str, components: &'static [&'static str]| {
         let l = link.clone();
         let class = name.to_string();

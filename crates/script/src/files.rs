@@ -106,39 +106,39 @@ pub const MAX_PATH_CHARS: usize = 32_767;
 /// The most steps one `getFiles` listing spends matching its mask against names.
 pub const MAX_MASK_STEPS: usize = 1 << 24;
 
-pub(crate) const ACCESS_DENIED: &str = "Script file access denied";
-pub(crate) const TOO_LARGE: &str = "Script file exceeds 8 MiB";
+pub const ACCESS_DENIED: &str = "Script file access denied";
+pub const TOO_LARGE: &str = "Script file exceeds 8 MiB";
 /// The largest document `app.open` reads, checked before the file is read.
-pub(crate) const MAX_OPEN_BYTES: u64 = 256 << 20;
-pub(crate) const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
-pub(crate) const NOT_OPEN: &str = "Script file is not open";
-pub(crate) const UNDECODABLE: &str = "Script file cannot be decoded";
-pub(crate) const NOT_REGULAR: &str = "Script file is not a regular file";
-pub(crate) const NOT_FOUND: &str = "Script file does not exist";
-pub(crate) const READ_FAILED: &str = "Script file could not be read";
-pub(crate) const LISTING_TOO_LARGE: &str = "Script folder has more than 2,048 entries";
-pub(crate) const BAD_MODE: &str = "Script file open mode must be r, w, e or a";
-pub(crate) const NO_PICKER: &str = "Script file dialogs need a person to answer them";
-pub(crate) const NO_EXECUTE: &str = "Script files cannot be opened in another application";
-pub(crate) const NO_WEB: &str = "Script file access is unavailable on the web";
-pub(crate) const TOO_MANY_OPEN: &str = "Script has 256 files open";
-pub(crate) const PATH_TOO_LONG: &str = "Script file path exceeds 32,767 characters";
-pub(crate) const MASK_TOO_COSTLY: &str = "Script folder mask takes too many steps to match";
-pub(crate) const NOT_WRITABLE: &str = "Script file is not open for writing";
-pub(crate) const UNENCODABLE: &str = "Script file cannot encode the text";
-pub(crate) const WRITE_FAILED: &str = "Script file could not be written";
-pub(crate) const READ_ONLY: &str = "Script file is read-only";
-pub(crate) const OPEN_FOR_WRITING: &str = "Script file is open for writing";
-pub(crate) const NOT_EMPTY: &str = "Script folder is not empty";
-pub(crate) const NOT_FOLDER: &str = "Script folder is a file";
-pub(crate) const NAME_TAKEN: &str = "Script file name is already in use";
-pub(crate) const BAD_NAME: &str = "Script file name must be a name without a folder";
+pub const MAX_OPEN_BYTES: u64 = 256 << 20;
+pub const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
+pub const NOT_OPEN: &str = "Script file is not open";
+pub const UNDECODABLE: &str = "Script file cannot be decoded";
+pub const NOT_REGULAR: &str = "Script file is not a regular file";
+pub const NOT_FOUND: &str = "Script file does not exist";
+pub const READ_FAILED: &str = "Script file could not be read";
+pub const LISTING_TOO_LARGE: &str = "Script folder has more than 2,048 entries";
+pub const BAD_MODE: &str = "Script file open mode must be r, w, e or a";
+pub const NO_PICKER: &str = "Script file dialogs need a person to answer them";
+pub const NO_EXECUTE: &str = "Script files cannot be opened in another application";
+pub const NO_WEB: &str = "Script file access is unavailable on the web";
+pub const TOO_MANY_OPEN: &str = "Script has 256 files open";
+pub const PATH_TOO_LONG: &str = "Script file path exceeds 32,767 characters";
+pub const MASK_TOO_COSTLY: &str = "Script folder mask takes too many steps to match";
+pub const NOT_WRITABLE: &str = "Script file is not open for writing";
+pub const UNENCODABLE: &str = "Script file cannot encode the text";
+pub const WRITE_FAILED: &str = "Script file could not be written";
+pub const READ_ONLY: &str = "Script file is read-only";
+pub const OPEN_FOR_WRITING: &str = "Script file is open for writing";
+pub const NOT_EMPTY: &str = "Script folder is not empty";
+pub const NOT_FOLDER: &str = "Script folder is a file";
+pub const NAME_TAKEN: &str = "Script file name is already in use";
+pub const BAD_NAME: &str = "Script file name must be a name without a folder";
 #[cfg(not(unix))]
-pub(crate) const NO_ALIAS: &str = "Script files cannot make aliases";
-pub(crate) const NO_HIDDEN: &str = "Script file hidden setting cannot be changed";
-pub(crate) const PROTECTED: &str = "Script file access to the app's own folders is not allowed";
-pub(crate) const NOT_SAVED: &str = "Script file permission could not be saved";
-pub(crate) const NO_ALWAYS: &str = "Script file permission can be kept only for a script run from a file";
+pub const NO_ALIAS: &str = "Script files cannot make aliases";
+pub const NO_HIDDEN: &str = "Script file hidden setting cannot be changed";
+pub const PROTECTED: &str = "Script file access to the app's own folders is not allowed";
+pub const NOT_SAVED: &str = "Script file permission could not be saved";
+pub const NO_ALWAYS: &str = "Script file permission can be kept only for a script run from a file";
 const OVER_RUN_BYTES: &str = "the script opened more file data than one run may open (32 MiB)";
 const OVER_RUN_WRITES: &str = "the script wrote more file data than one run may write (32 MiB)";
 /// The most grants the grants file keeps.
@@ -153,7 +153,7 @@ pub const MAX_RUN_CODE: usize = 256;
 
 /// The SHA-256 of `units`, source text a script evaluated, as UTF-16 code units in little-endian
 /// order.
-pub(crate) fn code_hash(units: &[u16]) -> String {
+pub fn code_hash(units: &[u16]) -> String {
     let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
     vectorcraft_plugins::permissions::sha256_hex(&bytes)
 }
@@ -217,7 +217,7 @@ pub enum PickAnswer {
 
 /// What a run's `File` and `Folder` objects start with.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Setup {
+pub struct Setup {
     /// The run is in the app, where a person answers its file dialogs.
     pub framed: bool,
     /// The file the script was read from.
@@ -227,7 +227,7 @@ pub(crate) struct Setup {
     /// The SHA-256 the grants are for in place of `source`'s: for the run of a ScriptUI palette's
     /// handler, the one of the script that showed the palette.
     pub own: Option<String>,
-    /// The folder that holds each script's data folder ([`crate::Session::attach_script_data`]).
+    /// The folder that holds each script's data folder (`Session::attach_script_data`).
     pub data_dir: Option<std::path::PathBuf>,
     /// The code the run's named engine kept from its earlier runs: the SHA-256 of each source
     /// ([`code_hash`] for evaluated code), and whether there was more than it keeps.
@@ -245,7 +245,7 @@ struct Stored {
 
 /// The script's file state: where it reads and writes, where `Folder.current` starts, the files it
 /// has open, how much it has read and written, and the file dialog it waits at.
-pub(crate) struct Disk {
+pub struct Disk {
     scope: ScriptScope,
     /// Where the script writes: its temporary and data folders and what was granted for writing.
     writes: ScriptScope,
@@ -270,9 +270,9 @@ pub(crate) struct Disk {
     temp: Option<std::path::PathBuf>,
     user_data: Option<std::path::PathBuf>,
     /// The file dialog the script waits at.
-    pub(crate) picker: Option<ScriptPicker>,
+    pub picker: Option<ScriptPicker>,
     /// The error that ended the run when a dialog's answer could not reach the script.
-    pub(crate) failed: Option<vectorcraft_js::RunError>,
+    pub failed: Option<vectorcraft_js::RunError>,
     /// The files written since the host last took them ([`Disk::take_written`]).
     wrote: Vec<String>,
     /// The places granted at the start (the script's own folder) and by the run itself (its
@@ -292,7 +292,7 @@ pub(crate) struct Disk {
     recorded: usize,
     /// While set, the gate of a command the script runs leaves out the files of the open documents
     /// ([`Disk::gate`]): the command reads and writes only where the script's `File` objects may.
-    pub(crate) exact: bool,
+    pub exact: bool,
     /// The script has ended, and what still runs for it writes no file ([`Disk::end_all_writes`]).
     ended: bool,
     /// The write bits setting `readonly` cleared from each file in this run, by its device and
@@ -313,7 +313,7 @@ impl Drop for Disk {
 
 impl Disk {
     /// The state of a run whose own files are read in `scope`.
-    pub(crate) fn new(scope: &ScriptScope, setup: Setup) -> Self {
+    pub fn new(scope: &ScriptScope, setup: Setup) -> Self {
         let home = home_folder();
         let start = scope.folder().map_or_else(|| home.clone(), |p| p.to_string_lossy().into_owned());
         let web = cfg!(target_arch = "wasm32");
@@ -385,14 +385,14 @@ impl Disk {
 
     /// Notes that the run evaluates the source `units` (`eval`, `Function`, `$.evalFile`), before
     /// it runs: the kept grants that were not kept for it are withdrawn.
-    pub(crate) fn saw_code(&mut self, units: &[u16]) {
+    pub fn saw_code(&mut self, units: &[u16]) {
         if self.saw(code_hash(units)) {
             self.withdraw();
         }
     }
 
     /// The SHA-256 the run's grants are for ([`Setup::own`]).
-    pub(crate) fn own(&self) -> &str {
+    pub fn own(&self) -> &str {
         &self.own
     }
 
@@ -412,7 +412,7 @@ impl Disk {
     /// What the run's code may run, for its named engine to keep: each source's SHA-256 (the
     /// script's own included, also for a script given as text) and whether there was more than
     /// [`MAX_RUN_CODE`].
-    pub(crate) fn code(&self) -> (Vec<String>, bool) {
+    pub fn code(&self) -> (Vec<String>, bool) {
         (std::iter::once(self.own.clone()).chain(self.ran.iter().cloned()).collect(), self.ran_too_much)
     }
 
@@ -452,7 +452,7 @@ impl Disk {
     /// a file outside the write roots is written with what the script gave it before the answer and takes no more
     /// writes, and one whose text was read from outside the read roots gives no more of it. Text that only the script
     /// wrote (`w`) it can still read.
-    pub(crate) fn hold_to_roots(&mut self) {
+    pub fn hold_to_roots(&mut self) {
         let writable = |real: &Path| crate::file_access::check_write_unrecorded(&shown(real)).is_ok();
         let ids = self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !writable(t))).map(|(id, _)| *id).collect();
         self.end_writes(ids);
@@ -490,7 +490,7 @@ impl Disk {
     /// Writes the evaluated code this run ran into the grants it kept with Always, so a later run
     /// of the same script that evaluates the same code keeps them in force. A grant that cannot be
     /// updated keeps the code it was kept with.
-    pub(crate) fn record_code(&mut self) {
+    pub fn record_code(&mut self) {
         if self.kept.is_empty() || self.ran_too_much || self.ran.len() == self.recorded {
             return;
         }
@@ -514,7 +514,7 @@ impl Disk {
     /// The gate for a command the script runs: the places it reads and writes now, the files the
     /// person gave the open documents, `documents`, and the files it may only read because the documents open when
     /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
-    pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
+    pub fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
         // A save, export or open of a `File` the script names reads and writes as its `File` would, and
         // once the script has ended, a command only reads the documents' own files.
         let (documents, linked) = match (self.exact, self.ended) {
@@ -528,7 +528,7 @@ impl Disk {
 
     /// Takes away every place the script may write, once its files are flushed ([`Disk::flush_all`]):
     /// the getters read to show its palettes after it ended change no file. They may still read.
-    pub(crate) fn end_all_writes(&mut self) {
+    pub fn end_all_writes(&mut self) {
         self.ended = true;
         self.writes = ScriptScope::default();
         for file in self.open.values_mut() {
@@ -537,7 +537,7 @@ impl Disk {
     }
 
     /// The files written since this was last asked, to name in the report.
-    pub(crate) fn take_written(&mut self) -> Vec<String> {
+    pub fn take_written(&mut self) -> Vec<String> {
         std::mem::take(&mut self.wrote)
     }
 
@@ -561,7 +561,7 @@ impl Disk {
 
     /// Names the file or folder at `real` in the report.
     fn report(&mut self, real: &Path) {
-        let shown = crate::cmd::findfiles::plain(real.to_path_buf()).to_string_lossy().into_owned();
+        let shown = crate::paths::plain(real.to_path_buf()).to_string_lossy().into_owned();
         if !self.wrote.contains(&shown) {
             self.wrote.push(shown);
         }
@@ -595,7 +595,7 @@ impl Disk {
             self.grant(made.clone(), true, true);
             self.temp = Some(made);
         }
-        self.temp.clone().map(crate::cmd::findfiles::plain)
+        self.temp.clone().map(crate::paths::plain)
     }
 
     /// The script's data folder, made the first time it is asked for: for a script run from a file,
@@ -644,7 +644,7 @@ impl Disk {
             self.grant(real.clone(), write, true);
             self.user_data = Some(real);
         }
-        self.user_data.clone().map(crate::cmd::findfiles::plain)
+        self.user_data.clone().map(crate::paths::plain)
     }
 
     /// The grants file, beside the scripts' data folders.
@@ -710,7 +710,7 @@ impl Disk {
     /// later runs too), or denied; → what the dialog's call gives the script (a path, a list of
     /// paths for an open dialog that picks more than one, `null`, or `{error}`), `None` when no
     /// dialog waits.
-    pub(crate) fn answer(&mut self, answer: PickAnswer) -> Option<Data> {
+    pub fn answer(&mut self, answer: PickAnswer) -> Option<Data> {
         let picker = self.picker.take()?;
         let PickAnswer::Allow { paths, always } = answer else { return Some(Data::Null) };
         Some(self.allow(&picker, &paths, always).unwrap_or_else(error))
@@ -785,7 +785,7 @@ impl Disk {
     /// writing would write it ([`Disk::target`]), or why it may not: a folder is not a file, a
     /// read-only file is not written over, and neither is a file a `File` object holds open for
     /// writing, whose bytes the run's end would write over the saved file.
-    pub(crate) fn save_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+    pub fn save_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
         let real = self.target(path, true)?;
         self.closed_for_writing(&real)?;
         match std::fs::metadata(&real) {
@@ -797,7 +797,7 @@ impl Disk {
 
     /// Refuses the real path `real` while a `File` object holds it open for writing: what the object
     /// wrote is not in the file until it closes.
-    pub(crate) fn closed_for_writing(&self, real: &Path) -> Result<(), &'static str> {
+    pub fn closed_for_writing(&self, real: &Path) -> Result<(), &'static str> {
         if self.open.values().any(|o| o.target.as_deref() == Some(real)) { Err(OPEN_FOR_WRITING) } else { Ok(()) }
     }
 
@@ -805,11 +805,11 @@ impl Disk {
     /// opened for writing there would reach it ([`Disk::target`]), or why it may not: a file is
     /// not a folder. A root (`/`, `E:\`) has no name of its own: its real path must be inside a
     /// folder the script may write to and the automation write roots in force.
-    pub(crate) fn folder_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+    pub fn folder_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
         let p = self.checked(path)?;
         if p.file_name().is_none() {
             let real = std::fs::canonicalize(p).map_err(|_| ACCESS_DENIED)?;
-            let writable = crate::file_access::check_write(&crate::cmd::findfiles::plain(real.clone()).to_string_lossy()).is_ok();
+            let writable = crate::file_access::check_write(&crate::paths::plain(real.clone()).to_string_lossy()).is_ok();
             return if self.writes.allows(&real) && writable { Ok(real) } else { Err(ACCESS_DENIED) };
         }
         let real = self.target(path, true)?;
@@ -822,7 +822,7 @@ impl Disk {
     /// The real path of the file `path` that opening it as a document reads, as a `File` reads it
     /// ([`ScriptScope::locate`]), or why it may not: it is not there, it is not a regular file, or
     /// the script may not read it.
-    pub(crate) fn open_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+    pub fn open_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
         let p = self.checked(path)?;
         let real = match self.scope.locate(p) {
             Ok(real) => real,
@@ -930,7 +930,7 @@ impl Disk {
         // it is opened its old bytes are gone, so a write that then fails names it in the report too.
         let mut out = std::fs::File::create(&real).map_err(|_| WRITE_FAILED)?;
         let written = std::io::Write::write_all(&mut out, &file.bytes).is_ok();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-access"))]
         let written = written && !FLUSH_WRITE_FAILS.with(|f| f.replace(f.get().saturating_sub(1)) > 0);
         if written {
             file.dirty = false;
@@ -941,7 +941,7 @@ impl Disk {
 
     /// Writes every open file that has changed: at the end of the run. → the files that could not
     /// be written, as the report gives them.
-    pub(crate) fn flush_all(&mut self) -> Vec<String> {
+    pub fn flush_all(&mut self) -> Vec<String> {
         // In the order the files were opened, so the object opened last writes a file last.
         let mut ids: Vec<u32> = self.open.keys().copied().collect();
         ids.sort_unstable();
@@ -1039,7 +1039,7 @@ impl Disk {
 
 /// The real path `real` as the grants file and the report give it.
 fn shown(real: &Path) -> String {
-    crate::cmd::findfiles::plain(real.to_path_buf()).to_string_lossy().into_owned()
+    crate::paths::plain(real.to_path_buf()).to_string_lossy().into_owned()
 }
 
 /// The path `p` with its links followed; for a missing file whose folder is there, that folder's
@@ -1129,7 +1129,7 @@ fn load_store(store: &Path, strict: bool) -> std::io::Result<Vec<serde_json::Val
 
 /// The number in the name of the next file [`write_store`] writes before it takes the grants file's
 /// place.
-pub(crate) static NEXT_PART: AtomicU32 = AtomicU32::new(0);
+pub static NEXT_PART: AtomicU32 = AtomicU32::new(0);
 
 /// Writes `grants` as the grants file at `store`: to a new file beside it, named for this process
 /// and this write, which then takes its place. `Err`, with the file left as it was, when the grants
@@ -1165,7 +1165,7 @@ fn write_store(store: &Path, grants: Vec<serde_json::Value>) -> std::io::Result<
 /// How many times [`lock_store`] tries to take the grants file's lock, [`LOCK_PAUSE`] apart, before
 /// it gives up.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const LOCK_TRIES: u32 = 20;
+pub const LOCK_TRIES: u32 = 20;
 
 /// The wait between two tries of [`lock_store`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -1177,7 +1177,7 @@ const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// then the result is `Err` with [`std::io::ErrorKind::TimedOut`]. A change is not made when the
 /// lock cannot be taken.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn lock_store(store: &Path) -> std::io::Result<crate::store::LockedFile> {
+pub fn lock_store(store: &Path) -> std::io::Result<crate::LockedFile> {
     let lock = store.with_extension("lock");
     let opened = store
         .parent()
@@ -1192,18 +1192,18 @@ pub(crate) fn lock_store(store: &Path) -> std::io::Result<crate::store::LockedFi
 
 /// `file`, locked within [`lock_store`]'s tries.
 #[cfg(not(target_arch = "wasm32"))]
-fn take_lock(file: std::fs::File) -> std::io::Result<crate::store::LockedFile> {
+fn take_lock(file: std::fs::File) -> std::io::Result<crate::LockedFile> {
     let mut tries = 1;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(crate::store::LockedFile::new(file)),
+            Ok(()) => return Ok(crate::LockedFile::new(file)),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
             Err(std::fs::TryLockError::WouldBlock) if tries >= LOCK_TRIES => {
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "another process holds the lock"));
             }
             Err(std::fs::TryLockError::WouldBlock) => tries += 1,
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-access"))]
         if WHILE_GRANTS_LOCKED.with_borrow_mut(|w| w.as_mut().map(|waiting| waiting()).is_some()) {
             continue;
         }
@@ -1211,21 +1211,21 @@ fn take_lock(file: std::fs::File) -> std::io::Result<crate::store::LockedFile> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-access"))]
 thread_local! {
     /// Tests: runs on this thread in place of each wait of [`lock_store`] for a lock that is held.
-    pub(crate) static WHILE_GRANTS_LOCKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    pub static WHILE_GRANTS_LOCKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The browser has no folders to keep anything in.
 #[cfg(target_arch = "wasm32")]
-fn lock_store(_: &Path) -> std::io::Result<crate::store::LockedFile> {
+fn lock_store(_: &Path) -> std::io::Result<crate::LockedFile> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system"))
 }
 
 /// The grants the grants file beside the data folder `data_dir` keeps: each script, the SHA-256 of
-/// its text, the path and whether it may be written (`script.grants`); as [`list_store`] reads them.
-pub(crate) fn stored_grants(data_dir: &Path) -> std::io::Result<Vec<serde_json::Value>> {
+/// its text, the path and whether it may be written (`script.grants`).
+pub fn stored_grants(data_dir: &Path) -> std::io::Result<Vec<serde_json::Value>> {
     list_store(&data_dir.with_file_name(GRANTS_FILE))
 }
 
@@ -1234,7 +1234,7 @@ pub(crate) fn stored_grants(data_dir: &Path) -> std::io::Result<Vec<serde_json::
 /// The spellings of each are tried in order, the script's first, and the first pair that some grant
 /// holds is the one removed, so a grant kept under the spellings given first is removed without the
 /// grants of later ones. → how many were removed.
-pub(crate) fn revoke_grants(data_dir: &Path, script: Option<&[String]>, path: Option<&[String]>) -> std::io::Result<usize> {
+pub fn revoke_grants(data_dir: &Path, script: Option<&[String]>, path: Option<&[String]>) -> std::io::Result<usize> {
     let store = data_dir.with_file_name(GRANTS_FILE);
     let _lock = lock_store(&store)?;
     let grants = try_read_store(&store)?;
@@ -1461,7 +1461,7 @@ fn encode(s: &str) -> String {
 }
 
 /// `s` with its `%xx` escapes read as UTF-8 bytes; `s` as it is when they do not make UTF-8.
-pub(crate) fn decode(s: &str) -> String {
+pub fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1997,7 +1997,7 @@ fn copy(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     if let Err(m) = ids.iter().try_for_each(|id| disk.flush(*id)) {
         return Ok(error(m));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-access"))]
     if let Some(hook) = BEFORE_COPY_READ.with(|h| h.borrow_mut().take()) {
         hook(Path::new(&from), &source);
     }
@@ -2194,11 +2194,11 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
             return Ok(error(WRITE_FAILED));
         };
         let mut write_temp = || {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-access"))]
             if XMP_WRITE_FAILS.with(std::cell::Cell::get) {
                 return Err(std::io::Error::other("write failed"));
             }
-            #[cfg(all(test, unix))]
+            #[cfg(all(any(test, feature = "test-access"), unix))]
             {
                 let mode = std::os::unix::fs::PermissionsExt::mode(&out.metadata()?.permissions());
                 XMP_TEMP_MODE.with(|m| m.set(Some(mode)));
@@ -2251,7 +2251,7 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     }
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     let r = r.and_then(|()| {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-access"))]
         if XMP_DIRECTORY_SYNC_FAILS.with(std::cell::Cell::get) {
             return Err(std::io::Error::other("directory flush failed"));
         }
@@ -2417,7 +2417,7 @@ fn create_alias(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         Err(m) => return Ok(error(m)),
     };
     let Some(real) = real else { return Ok(error(ACCESS_DENIED)) };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-access"))]
     if let Some(hook) = BEFORE_ALIAS_LINK.with(|h| h.borrow_mut().take()) {
         hook(&at);
     }
@@ -2482,9 +2482,11 @@ fn create(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         Err(m) => return Ok(error(m)),
     };
     // Each missing folder above it that is made on the way must be a place the script may write too.
-    let outside = target.ancestors().skip(1).take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err()).any(|a| {
-        !disk.writes.allows(a) || crate::file_access::check_write(&crate::cmd::findfiles::plain(a.to_path_buf()).to_string_lossy()).is_err()
-    });
+    let outside = target
+        .ancestors()
+        .skip(1)
+        .take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err())
+        .any(|a| !disk.writes.allows(a) || crate::file_access::check_write(&crate::paths::plain(a.to_path_buf()).to_string_lossy()).is_err());
     if outside {
         return Ok(error(ACCESS_DENIED));
     }
@@ -2614,7 +2616,7 @@ const MAX_FILTER_CHARS: usize = 4096;
 /// `*.ext` pattern gives the extension `ext`, and `*` and `*.*` give `*`, every file; other patterns
 /// are left out, and so is a type left without extensions. Only types that give every file: none
 /// (every file).
-pub(crate) fn dialog_filters(filter: &str) -> Vec<(String, Vec<String>)> {
+pub fn dialog_filters(filter: &str) -> Vec<(String, Vec<String>)> {
     let filter: String = filter.chars().take(MAX_FILTER_CHARS).collect();
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     // Whether the last type was started by a pattern without a name, and is named by its patterns.
@@ -2766,7 +2768,7 @@ fn resolve(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     Ok(match target {
         Some(real) => {
             let dir = real.is_dir();
-            let fs = crate::cmd::findfiles::plain(real).to_string_lossy().into_owned();
+            let fs = crate::paths::plain(real).to_string_lossy().into_owned();
             Data::Object(vec![("fs".into(), Data::String(fs)), ("dir".into(), Data::Bool(dir))])
         }
         None => Data::Object(vec![("fs".into(), Data::Null)]),
@@ -2817,7 +2819,7 @@ fn start_folder(host: &Host, _: &[Data]) -> Result<Data, HostError> {
 }
 
 /// Adds `File` and `Folder` to the realm, their host functions acting for the run `link` holds.
-pub(super) fn install(realm: &mut Realm, link: &super::Link) -> Result<(), RunError> {
+pub fn install(realm: &mut Realm, link: &super::Link) -> Result<(), RunError> {
     let unchecked = |f: fn(&Host, &[Data]) -> Result<Data, HostError>| {
         let l = link.clone();
         HostItem::Function(Rc::new(move |a| {
@@ -2890,28 +2892,28 @@ pub(super) fn install(realm: &mut Realm, link: &super::Link) -> Result<(), RunEr
 
 /// Tests: what the next `copy` does with its source's path, as given and as its real path, after
 /// looking it up and before reading it.
-#[cfg(test)]
-pub(crate) type CopyHook = Box<dyn FnOnce(&Path, &Path)>;
+#[cfg(any(test, feature = "test-access"))]
+pub type CopyHook = Box<dyn FnOnce(&Path, &Path)>;
 
 /// Tests: what the next `createAlias` does with the real path of its link.
-#[cfg(test)]
-pub(crate) type AliasHook = Box<dyn FnOnce(&Path)>;
+#[cfg(any(test, feature = "test-access"))]
+pub type AliasHook = Box<dyn FnOnce(&Path)>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-access"))]
 thread_local! {
-    pub(crate) static BEFORE_COPY_READ: std::cell::RefCell<Option<CopyHook>> = const { std::cell::RefCell::new(None) };
+    pub static BEFORE_COPY_READ: std::cell::RefCell<Option<CopyHook>> = const { std::cell::RefCell::new(None) };
     /// Tests: what the next `createAlias` does with the real path of its link, after looking it up
     /// and before making the link.
-    pub(crate) static BEFORE_ALIAS_LINK: std::cell::RefCell<Option<AliasHook>> = const { std::cell::RefCell::new(None) };
+    pub static BEFORE_ALIAS_LINK: std::cell::RefCell<Option<AliasHook>> = const { std::cell::RefCell::new(None) };
     /// Tests: how many of the next writes of `flush` fail, each after the file was opened for its bytes.
-    pub(crate) static FLUSH_WRITE_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static FLUSH_WRITE_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Tests: while set, `xmpWrite` fails after its checks and before it writes.
-    pub(crate) static XMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static XMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(unix)]
-    pub(crate) static XMP_DIRECTORY_SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static XMP_DIRECTORY_SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the permission bits of the last temporary file `xmpWrite` made, before it wrote to it.
     #[cfg(unix)]
-    pub(crate) static XMP_TEMP_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub static XMP_TEMP_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
