@@ -99,6 +99,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// This function writes `path` atomically with `fill`, which writes content into a temporary file.
 /// A failure from `fill`, flushing that file, or cancellation ([`vectorcraft_doc::cancel`]) leaves `path` unchanged.
+/// A link at `path` is followed once. When it leads to another file once `fill` is done, the write fails and replaces neither.
 /// Cleanup attempts to remove the temporary file and ignores removal errors.
 /// When the folder refuses the temporary file or the rename, the content is copied into `path` instead (see the module docs).
 pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
@@ -119,7 +120,8 @@ fn create_new(path: &Path) -> io::Result<File> {
 /// where the folder refuses the replacement, and the folder flush all go through that open folder,
 /// and none of them looks its path up again. A folder replaced (or swapped for a link) before it is
 /// opened fails `allowed`. A folder replaced after it is opened does not receive the file. A link at
-/// the final name is followed once before the folder is opened, as [`write_atomic_with`] follows it;
+/// the final name is followed once before the folder is opened, as [`write_atomic_with`] follows it,
+/// and fails the write when it leads to another file by the time the file is put in place;
 /// a link put there later is replaced, never followed. A folder that moved after it was opened is
 /// checked with `allowed` again at its new path right before the file is put in place, and a folder
 /// whose new path the system does not report fails. Elsewhere this is `allowed(path)` followed by
@@ -179,6 +181,7 @@ fn write_checked_in(
     // Right before the file is put in place: a folder that moved since it was opened is checked
     // again where it is now, so a move out of the allowed folders does not receive the file.
     let still_allowed = || -> io::Result<()> {
+        still_leads_to(path, &resolved)?;
         let here = folder_now(&dir, &real);
         let open = rustix::fs::fstat(&dir)?;
         // The path itself, not a link that leads to the folder from elsewhere.
@@ -587,6 +590,7 @@ fn write_atomic_staged(
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let target = resolve_link(path)?;
+    let check = || still_leads_to(path, &target).and_then(|()| check());
     let beside = temp_path(&target)?;
     // `refused`: why the folder takes no temporary file (it is in the system's folder then).
     let (tmp, mut f, refused) = match create(&beside) {
@@ -1094,6 +1098,20 @@ fn resolve_link(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Fails when `path` was a link to `target` as the write began ([`resolve_link`]) and leads elsewhere
+/// now: the content would replace a file that `path` no longer names. Where both are missing there is
+/// no file to replace.
+fn still_leads_to(path: &Path, target: &Path) -> io::Result<()> {
+    if path == target {
+        return Ok(());
+    }
+    let same = match std::fs::canonicalize(path) {
+        Ok(now) => now == target,
+        Err(e) => e.kind() == io::ErrorKind::NotFound && !target.exists(),
+    };
+    if same { Ok(()) } else { Err(io::Error::other("the link changed while the file was written, so nothing was replaced")) }
+}
+
 /// A fresh hidden name beside `target` (the same folder, so the rename stays on one volume).
 fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1485,6 +1503,49 @@ mod tests {
         assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A link, or a link it leads through, that comes to lead to another file or to none while the new
+    /// content is written fails the write, and every file stays as it was. A file removed meanwhile that
+    /// the link still names is made again.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_changed_while_its_file_is_written_replaces_no_file() {
+        use std::os::unix::fs::symlink;
+
+        for (checked, moved, to) in [("link.txt", "second.txt"), ("middle.txt", "second.txt"), ("middle.txt", "absent.txt")]
+            .into_iter()
+            .flat_map(|(moved, to)| [(false, moved, to), (true, moved, to)])
+        {
+            let case = format!("checked: {checked}, {moved} to {to}");
+            let (d, root, _) = checked_folders("changed-link");
+            let (link, first, second) = (root.join("link.txt"), root.join("first.txt"), root.join("second.txt"));
+            let write = |fill: &dyn Fn(&mut File) -> io::Result<()>| {
+                if checked { write_atomic_checked(&link, fill, under(&root)) } else { write_atomic_with(&link, fill) }
+            };
+            std::fs::write(&first, b"first").unwrap();
+            std::fs::write(&second, b"second").unwrap();
+            symlink("middle.txt", &link).unwrap();
+            symlink("first.txt", root.join("middle.txt")).unwrap();
+            write(&|f| {
+                f.write_all(b"new")?;
+                std::fs::remove_file(&first)
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&first).unwrap(), b"new", "{case}");
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "{case}");
+
+            let r = write(&|f| {
+                f.write_all(b"newer")?;
+                std::fs::remove_file(root.join(moved))?;
+                symlink(to, root.join(moved))
+            });
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("the link changed")), "{case}: {r:?}");
+            assert_eq!(std::fs::read(&first).unwrap(), b"new", "{case}");
+            assert_eq!(std::fs::read(&second).unwrap(), b"second", "{case}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5, "{case}: no other file is left");
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// Permissions taken away from the file while the new content is written stay taken away.
