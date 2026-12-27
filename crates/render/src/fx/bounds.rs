@@ -2102,11 +2102,19 @@ fn measured_cull_bounds_in(
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => container_cull_bounds(symbols, n, after_reshape, brush, painted_results, work),
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+            // Inherited knockout can be on when measuring a subtree on its own.
+            let can_ignore_clear = effects::requires_whole_effects()
+                && !outline_view()
+                && !n.knocks_out(true)
+                && !has_object_fx(n)
+                && !effects::has_pathfinder(n)
+                && n.extras().shaper.is_none();
             // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members = children
-                .iter()
-                .skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
+            let members =
+                children.iter().skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some())).fold(None, |acc, c| {
+                    let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                    craft_geom::union_opt(acc, bounds)
+                });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
@@ -2612,6 +2620,21 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
+    // An effect that can't be applied on a clipping path does not count when neither the path nor what
+    // it clips draws anything.
+    if effects::requires_whole_effects()
+        && n.clips()
+        && !n.knocks_out(false)
+        && !has_object_fx(n)
+        && !crate::node_checks::members_may_draw(n, false, &|_| false)
+    {
+        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
+    }
+    clip_region_bounds(symbols, n, b, drawn)
+}
+
+/// [`with_clip_region`], where every effect that can't be applied counts.
+fn clip_region_bounds(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
             let Some(c) = n.clipping_path() else { return b };

@@ -1924,7 +1924,7 @@ mod tests {
         let layer = doc.layers[0].id;
         doc.insert(Some(layer), 0, instance).unwrap();
 
-        assert_eq!(expand_drawn_instance(&mut doc, id, &mut 1_000).unwrap(), Some(true));
+        assert_eq!(expand_drawn_instance(&mut doc, id, &mut 1_000, None).unwrap(), Some(true));
         let mut combining = 0;
         doc.node(id).unwrap().walk(&mut |n| {
             assert!(!n.extras().object_pieces, "{n:?}");
@@ -1997,7 +1997,7 @@ mod tests {
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, holder).unwrap();
 
-            assert_eq!(expand_drawn_instance(&mut d, id, &mut 1_000).unwrap(), Some(true));
+            assert_eq!(expand_drawn_instance(&mut d, id, &mut 1_000, None).unwrap(), Some(true));
 
             let mut found = 0;
             d.node(id).unwrap().walk(&mut |n| found += usize::from(n.extras().raised_copy));

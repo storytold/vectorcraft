@@ -88,9 +88,9 @@ pub use bake::{
     bake_document_leaving_files, bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks,
     bake_isolated_document, bake_type_appearance, bake_whole_appearance, before_raster, blend_steps_left_out, blends_left_out_since, builds_faces,
     drawn_patterns, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, keeping_failed_outlines, keeping_spot_blends,
-    needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
-    try_bake_appearance, type_rows_need_frame, with_copied_anchor_limit, written_anchors,
+    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, incomplete_in_isolated_document, is_undistorted_group,
+    keeping_failed_outlines, keeping_spot_blends, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in,
+    take_group_effects, take_live_effects, try_bake_appearance, type_rows_need_frame, with_copied_anchor_limit, written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
@@ -107,10 +107,10 @@ pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws_effects,
     evaluate_container, evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder,
-    has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_pathfinder, keeps_members_three_d, measuring_three_d_members,
-    member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
-    reshapes_three_d_members, settle_raised_copies, shape_art, solids_may_carry_raster, takes_part, takes_pathfinder_options,
-    within_budget as pathfinder_within_budget,
+    has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path, keeps_members_three_d,
+    measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
+    pinned_container_appearance, reshapes_three_d_members, settle_raised_copies, shape_art, solids_may_carry_raster, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -129,8 +129,8 @@ pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, below_only_from, blend_mode, color_param, effect_mode,
     follow_items, has_raster_effects, item_effects_in, members_outline, nested_places, outline_in_places, outset, over_art_without_frame,
-    pin_transforms, placed_outline, raster_effects, raster_effects_draw, raster_effects_of, raster_fx_below, rasterize_stage, stage_maps, staged,
-    valid_stored_raster_effects, white_image_outline, without_geometry,
+    paints_without_art, pin_transforms, placed_outline, raster_effects, raster_effects_draw, raster_effects_of, raster_fx_below, rasterize_stage,
+    stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
@@ -199,13 +199,11 @@ pub use catalog::{
     plugin_effects, raster_px_range, texture_surface_range,
 };
 pub use distort::transform_translation;
-pub(crate) use geometry::{
-    Budget, HiddenArt, apply_counted, note_incomplete_effect, painted_run_needs_document, requires_whole_effects, spend_painted_run, trial_effects,
-};
+pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
-    apply_geometry_carrying, apply_geometry_with, is_id_seeded, keep_parts, live_outlines_failed, measuring_effects, requires_complete_outlines,
-    try_live_outlines, try_whole_effects,
+    apply_geometry_carrying, apply_geometry_with, is_id_seeded, keep_parts, live_outlines_failed, measuring_effects, note_incomplete_effect,
+    noting_incomplete_effects, requires_complete_outlines, requires_whole_effects, try_live_outlines, try_whole_effects, whole_effects_failed,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

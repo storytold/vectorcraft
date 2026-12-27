@@ -162,9 +162,10 @@ pub fn expands_as_drawn(inst: &Node) -> bool {
 /// ([`crate::analysis::instance_group_as_drawn`]). The estimate of what it makes
 /// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
 /// a Repeat and the outlines of type. The copies of raised members in drawn art keep their marks inside
-/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). → whether it was
-/// replaced; `None` when it does not fit.
-pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
+/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). With `incomplete`, an
+/// instance stays when a geometry effect in the art drawn for it could not be applied in full, which
+/// `incomplete` is set for. → whether it was replaced; `None` when it does not fit.
+pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incomplete: Option<&mut bool>) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
     let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
@@ -174,7 +175,15 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Re
     }
     let faces = crate::analysis::shows_faces(d, &inst);
     let _marks = crate::intertwine::marks_around(d, id);
-    let Some((mut art, wrap_dropped)) = crate::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let draw = || crate::instance_group_as_drawn(d, &inst, faces);
+    let drawn = if let Some(incomplete) = incomplete {
+        let (drawn, failed) = vectorcraft_render::effects::noting_incomplete_effects(draw);
+        *incomplete = failed;
+        drawn.filter(|_| !failed)
+    } else {
+        draw()
+    };
+    let Some((mut art, wrap_dropped)) = drawn else { return Ok(Some(false)) };
     vectorcraft_render::effects::settle_object_pieces(d, &mut art, crate::in_clipping_path(d, id));
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;

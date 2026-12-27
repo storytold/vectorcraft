@@ -164,6 +164,11 @@ pub struct FlattenOptions {
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The flat art replaces the objects in the document, so the flattening fails when a geometry
+    /// effect of one of them could not be applied in full. Off for exports and the Flattener Preview,
+    /// which show the art as the canvas draws it. Not a preset option.
+    #[serde(skip)]
+    pub whole_effects: bool,
     /// The document is a plate of PostScript separations: every color is the gray of one ink's
     /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
     /// have none, and flat colors stay grays. Not a preset option.
@@ -228,6 +233,7 @@ impl FlattenOptions {
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
             in_layers: false,
+            whole_effects: false,
             plate: false,
         }
     }

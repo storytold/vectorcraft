@@ -70,6 +70,31 @@ fn an_object_whose_painted_effect_returns_nothing_takes_part_without_area() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A path whose fill is at 0% opacity paints nothing, unless an effect on the fill paints there: a white
+/// Rasterize background and an installed painting plug-in do, a blur and a missing plug-in don't.
+#[test]
+fn a_path_with_a_clear_fill_is_clear_unless_an_effect_paints_there() {
+    let id = "test.effects.clearfill";
+    install_painting(id, &json!({"objects": []}));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    for (effect, params, clear) in [
+        ("blur.gaussian", json!({"radius": 2}), true),
+        ("plugin.test.effects.clearfillmissing", json!({}), true),
+        (crate::RASTERIZE, json!({"background": "white"}), false),
+        ("plugin.test.effects.clearfill", json!({}), false),
+    ] {
+        let mut n = Node::path(NodeId(1), square.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        assert!(!crate::is_clear_path(&n), "an opaque fill paints");
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.opacity = 0.0;
+        fill.effects.push(Effect { id: effect.into(), params, visible: true });
+        assert_eq!(crate::is_clear_path(&n), clear, "{effect}");
+        n.appearance.fill_mut().unwrap().effects[0].visible = false;
+        assert!(crate::is_clear_path(&n), "a hidden {effect}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// A fill of closed subpaths alone paints those of the pieces a painted effect returns, whatever a later
 /// effect of the object closes.
 #[test]

@@ -3955,13 +3955,13 @@ pub fn before_raster<T>(rasterizing: impl Fn(&Node) -> bool + 'static, bake: imp
 /// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files
 /// itself. The distorted Repeaters in those take nothing from what the others may generate.
 pub fn bake_document_leaving_files(doc: &Document) -> Option<Document> {
-    bake_with(doc, None, None, &[])
+    bake_with(doc, None, None, &[], None)
 }
 
 /// [`bake_document`] for a writer that leaves opacity masks out: the distorted Repeaters in the placed
 /// files that only masks show take what the other art leaves of what they may generate.
 pub fn bake_document_without_masks(doc: &Document) -> Option<Document> {
-    bake_with(doc, None, Some(false), &[])
+    bake_with(doc, None, Some(false), &[], None)
 }
 
 /// [`bake_document_leaving_files`] for a `doc` whose layers hold objects taken out of the groups and layers around
@@ -3969,7 +3969,18 @@ pub fn bake_document_without_masks(doc: &Document) -> Option<Document> {
 /// it reshape its 3D art and leave images as they are ([`crate::has_paths_only_effects_around`]). Its
 /// 3D effects in Render Settings › Rendered then give their shaded faces instead of their image.
 pub fn bake_isolated_document(doc: &Document, faces: &[bool]) -> Option<Document> {
-    bake_with(doc, None, None, faces)
+    bake_with(doc, None, None, faces, None)
+}
+
+/// Whether each object in the one layer of `doc`, in order, has a geometry effect that
+/// [`bake_isolated_document`] could not apply in full. The objects share the limits of one bake, so one
+/// whose effects apply in full on its own can count when those before it used them up.
+pub fn incomplete_in_isolated_document(doc: &Document, faces: &[bool]) -> Vec<bool> {
+    let mut incomplete = vec![];
+    crate::noting_incomplete_effects(|| bake_with(doc, None, None, faces, Some(&mut incomplete)));
+    // Nothing is baked in a document without anything to bake.
+    incomplete.resize(faces.len(), false);
+    incomplete
 }
 
 /// Runs `f` with each [`bake_document`] and [`bake_art`] in it leaving a live object live when a
@@ -4051,7 +4062,7 @@ pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: 
 /// `layers` gives what it writes in each top-level layer. The distorted Repeaters in the art of placed
 /// files stay live, as in [`bake_document_leaving_files`].
 pub fn bake_document_placing_symbols_by_layer(doc: &Document, clip_slices: bool, layers: &dyn Fn(&Node) -> WrittenLayers) -> Option<Document> {
-    bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[])
+    bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[], None)
 }
 
 /// Restores what [`bake`] changes in the thread's baking state when it ends.
@@ -4141,9 +4152,9 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
-    let Some((clip_slices, most_nodes, layers)) = placing else { return bake_with(doc, None, Some(true), &[]) };
+    let Some((clip_slices, most_nodes, layers)) = placing else { return bake_with(doc, None, Some(true), &[], None) };
     let every: &dyn Fn(&Node) -> WrittenLayers = &|_| layers;
-    bake_with(doc, Some((clip_slices, most_nodes, every)), Some(layers.masks), &[])
+    bake_with(doc, Some((clip_slices, most_nodes, every)), Some(layers.masks), &[], None)
 }
 
 /// The [`Placing::layers`] of each top-level layer.
@@ -4151,8 +4162,15 @@ type LayersOf<'a> = &'a dyn Fn(&Node) -> WrittenLayers;
 
 /// [`bake`] with the `faces` of [`bake_isolated_document`], and with [`Placing::layers`] by top-level
 /// layer. `files`: whether the export draws opacity masks, when the art of the placed files is baked
-/// too ([`PlacedFiles::of`]), as an export that writes the same in every layer does.
-fn bake_with(doc: &Document, placing: Option<(bool, u64, LayersOf<'_>)>, files: Option<bool>, faces: &[bool]) -> Option<Document> {
+/// too ([`PlacedFiles::of`]), as an export that writes the same in every layer does. `incomplete` gets
+/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]).
+fn bake_with(
+    doc: &Document,
+    placing: Option<(bool, u64, LayersOf<'_>)>,
+    files: Option<bool>,
+    faces: &[bool],
+    mut incomplete: Option<&mut Vec<bool>>,
+) -> Option<Document> {
     let mut placed = doc.with_placed_art();
     let written = placing.map(|(_, _, layers)| layers);
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
@@ -4230,7 +4248,7 @@ fn bake_with(doc: &Document, placing: Option<(bool, u64, LayersOf<'_>)>, files: 
     let layers = d.layers.clone();
     let mut bake_layer = |l: &Arc<Node>| {
         enter_layer(l);
-        if !faces.contains(&true) {
+        if !faces.contains(&true) && incomplete.is_none() {
             return bake_whole(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
         }
         let mut layer = l.clone();
@@ -4238,7 +4256,15 @@ fn bake_with(doc: &Document, placing: Option<(bool, u64, LayersOf<'_>)>, files: 
         let mut changed = false;
         for (c, faces) in whole.children_mut().into_iter().flatten().zip(faces) {
             FACES.set(*faces);
-            if let Some(baked) = crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c))) {
+            let mut bake = || crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c)));
+            let baked = if let Some(incomplete) = incomplete.as_deref_mut() {
+                let (baked, failed) = crate::noting_incomplete_effects(bake);
+                incomplete.push(failed);
+                baked
+            } else {
+                bake()
+            };
+            if let Some(baked) = baked {
                 *c = Arc::new(baked);
                 changed = true;
             }

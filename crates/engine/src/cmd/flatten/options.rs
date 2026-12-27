@@ -59,7 +59,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 /// Plan and apply the flattening using the current trimming setting. `applied` takes what is left to
 /// report ([`Applied`]).
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
-    o.in_layers = true;
+    (o.in_layers, o.whole_effects) = (true, true);
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
     let mut roots = named.clone();

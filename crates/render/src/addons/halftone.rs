@@ -315,10 +315,14 @@ pub fn art(doc: &Document, n: &Node) -> Option<Node> {
 /// draws them while a 3D and Materials panel control is dragged.
 pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
     let ht = Halftone::of(n)?;
-    // Strict evaluation must see any outline failure in the source. Its dots may omit partial
+    // Strict evaluation must see any outline failure in the source, and one that requires whole
+    // geometry effects any effect left incomplete there. The dots of the first may omit partial
     // outlines the canvas draws, so they cannot replace the shared result.
     // Limited sampling must also count nested work without sharing incomplete dots.
-    if vectorcraft_effects::requires_complete_outlines() || vectorcraft_effects::render_allowance::is_active() {
+    if vectorcraft_effects::requires_complete_outlines()
+        || vectorcraft_effects::requires_whole_effects()
+        || vectorcraft_effects::render_allowance::is_active()
+    {
         return make(doc, n, &ht, draft);
     }
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));

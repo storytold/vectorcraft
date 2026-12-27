@@ -130,8 +130,8 @@ pub mod testing {
         live_clip_work, painted,
     };
     pub use super::apply::{
-        GUIDES_SEEN, KEPT_SEEN, coverage_document, drop_overprints, expand_see_through, flatten_document, flatten_expanded, held_guides,
-        layers_show_transparency, opaque, render_raster, split_placed_source_groups, with_clips_ignored, with_every_region,
+        EFFECT_INCOMPLETE, GUIDES_SEEN, KEPT_SEEN, coverage_document, drop_overprints, expand_see_through, flatten_document, flatten_expanded,
+        held_guides, layers_show_transparency, opaque, render_raster, split_placed_source_groups, with_clips_ignored, with_every_region,
     };
     pub use super::compose::with_source_preparations;
     pub use super::families::PASSES;

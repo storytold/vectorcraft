@@ -163,6 +163,10 @@ struct TileEntry {
     view_sensitive: bool,
     editor_marks: bool,
     nesting: Nesting,
+    /// Whether the tile was drawn in an evaluation that requires whole geometry effects, with none in
+    /// it left incomplete ([`vectorcraft_effects::try_whole_effects`]). Such an evaluation uses no
+    /// other kept tile.
+    whole_effects: bool,
 }
 
 /// A renderer kept for tiles that are inside no other.
@@ -681,7 +685,10 @@ pub(crate) fn tile_depth() -> u32 {
 /// nested past [`MAX_TILE_DEPTH`] (effect images, shadows, sampled art) is not used where that
 /// pattern can be drawn as tiles.
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> T {
-    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
+    // The shared renderer can hold art drawn with an incomplete outline or geometry effect.
+    let keep = !vectorcraft_effects::requires_complete_outlines()
+        && !vectorcraft_effects::requires_whole_effects()
+        && !vectorcraft_effects::render_allowance::is_active();
     let (mut r, swatch) = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         // Outside a render, no [`TileFrame`] is open.
@@ -828,9 +835,11 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let cms = vectorcraft_color::cms::active();
     // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
     let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
+    let whole_effects = vectorcraft_effects::requires_whole_effects();
     let charged = &r.band_pixels;
     let current = |e: &TileEntry| {
-        e.brush_plate.as_ref() == f.brush_plate
+        (e.whole_effects || !whole_effects)
+            && e.brush_plate.as_ref() == f.brush_plate
             && e.params == params
             && same_art(&e.art, &def.art)
             && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
@@ -1035,6 +1044,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     view_sensitive,
                     editor_marks,
                     nesting,
+                    whole_effects: whole_effects && !vectorcraft_effects::whole_effects_failed(),
                 };
                 tiles.insert(key, entry, bytes, t);
             });
