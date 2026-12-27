@@ -441,7 +441,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.coloredPencil",
             "Colored Pencil…",
             ARTISTIC,
-            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide, all of it from 9 up), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide: in busy areas all but the strokes left out from 9 up, along edges all from 12 up), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"pencilWidth": 4.0, "strokePressure": 8.0, "paperBrightness": 25.0}),
         ),
         r(
@@ -497,7 +497,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.plasticWrap",
             "Plastic Wrap…",
             ARTISTIC,
-            "{highlightStrength: 0..20 (15; brighter highlights), detail: 0..15 (9; fainter edges shape the plastic too), smoothness: 1..15 (7; wider, softer folds)} wraps the object in a shiny film that bulges between its edges and folds along its fine detail, keeping its coverage. highlightStrength 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
+            "{highlightStrength: 0..20 (15; brighter highlights), detail: 0..15 (9; fainter edges fold the plastic too), smoothness: 1..15 (7; wider, softer folds)} wraps the object in a shiny film that bulges over its middle and folds along its edges, white where it shines, keeping its coverage. highlightStrength 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
             json!({"highlightStrength": 15.0, "detail": 9.0, "smoothness": 7.0}),
         ),
         r(
@@ -540,7 +540,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.underpainting",
             "Underpainting…",
             ARTISTIC,
-            "{brushSize: 0..40 (6; a wider brush, which leaves out more detail), textureCoverage: 0..40 (16; more of the surface shows), texture: \"brick\"|\"burlap\"|\"canvas\"|\"sandstone\" (\"canvas\"; surfaces made in code), scaling: % 50..200 (100), relief: 0..50 (4), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\"), invert: bool (false; turns the surface's heights over)} lays the object in with a broad, soft brush that leaves out thin marks, over a textured ground that shows where one color runs into another and not in flat areas, keeping its coverage. Slider ranges follow the documented controls; numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults. Original visual approximation.",
+            "{brushSize: 0..40 (6; a wider brush, which leaves out more detail), textureCoverage: 0..40 (16; more of the surface shows), texture: \"brick\"|\"burlap\"|\"canvas\"|\"sandstone\" (\"canvas\"; surfaces made in code), scaling: % 50..200 (100), relief: 0..50 (4), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\"), invert: bool (false; turns the surface's heights over)} lays the object in with a broad, soft brush that leaves out thin marks, over a textured ground that shows where one tone runs into another and not in flat areas or between hues as light as each other, keeping its coverage. Slider ranges follow the documented controls; numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults. Original visual approximation.",
             json!({
                 "brushSize": 6.0,
                 "textureCoverage": 16.0,

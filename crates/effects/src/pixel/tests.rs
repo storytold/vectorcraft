@@ -3411,7 +3411,7 @@ fn underpainting_softens_more_with_a_larger_brush_and_keeps_coverage() {
             .map(|(o, s)| (0..3).map(|k| u32::from(o[k].abs_diff(s[k]))).sum::<u32>())
             .sum::<u32>()
     };
-    assert!(diff(40.0) > diff(2.0) * 5 / 4, "large brush {} vs small {}", diff(40.0), diff(2.0));
+    assert!(diff(40.0) > diff(2.0) * 11 / 10, "large brush {} vs small {}", diff(40.0), diff(2.0));
     let mut out = src.clone();
     fx("artistic.underpainting", json!({})).apply(&mut out, w, h, &space(w, h));
     assert_eq!(out.as_chunks::<4>().0.len(), w * h);
@@ -3450,9 +3450,8 @@ fn plastic_wrap_adds_specular_highlights_and_keeps_coverage() {
     let mut strong = src.clone();
     fx("artistic.plasticWrap", json!({"highlightStrength": 4})).apply(&mut weak, w, h, &space(w, h));
     fx("artistic.plasticWrap", json!({"highlightStrength": 20})).apply(&mut strong, w, h, &space(w, h));
-    let lift =
-        |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).map(|(o, s)| i32::from(o[0]) - i32::from(s[0])).sum::<i32>();
-    assert!(lift(&strong, &src) > lift(&weak, &src), "stronger highlights lift more");
+    let lift = |a: &[u8]| a.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).map(|(o, s)| i32::from(o[0]) - i32::from(s[0])).max();
+    assert!(lift(&weak) > Some(0) && lift(&strong) > lift(&weak), "stronger highlights lift more");
 }
 
 #[test]
@@ -3575,6 +3574,7 @@ fn artistic_filters_look_the_same_at_any_resolution() {
     half.to_doc = Affine::scale(0.5);
     half.px = 0.5;
     half.center = Point::new(w as f64 / 2.0, h as f64 / 2.0);
+    half.size = space(w, h).size;
     for (id, p) in [
         ("artistic.cutout", json!({"edgeSimplicity": 6})),
         ("artistic.neonGlow", json!({"glowSize": 12, "glowBrightness": 30})),

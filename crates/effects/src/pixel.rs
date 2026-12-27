@@ -758,12 +758,12 @@ impl PixelFx {
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
-            PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::Crosshatch { .. }
             | PixelFx::NeonGlow { .. }
+            | PixelFx::PlasticWrap { .. }
             | PixelFx::PosterEdges { .. }
             | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
@@ -815,14 +815,13 @@ impl PixelFx {
             }
             PixelFx::Crystallize { cell } => Some(1.5 * cell),
             PixelFx::ColoredPencil { width, .. } => Some(drawn::colored_pencil_reach(width)),
+            PixelFx::PlasticWrap { smoothness, .. } => Some(drawn::plastic_wrap_reach(smoothness)),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             // Cutout's palette and the tones Fresco and Watercolor spread come from the whole object.
-            // The Sketch filters but Stamp measure where the object ends, and Plastic Wrap how far
-            // from every edge a pixel lies.
+            // The Sketch filters but Stamp measure where the object ends.
             PixelFx::Cutout { .. }
-            | PixelFx::PlasticWrap { .. }
             | PixelFx::Fresco { .. }
             | PixelFx::Watercolor { .. }
             | PixelFx::BasRelief { .. }
@@ -867,8 +866,12 @@ impl PixelFx {
     /// Glowing Edges' lines read a further pixel in part, and Glass and Ocean Ripple take the pixel
     /// that holds a point, whose center lies up to half a pixel farther each way. Glowing Edges and
     /// Diffuse Glow work on tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]).
+    /// Plastic Wrap and Underpainting compare a pixel's neighbors, and Plastic Wrap gives an uncovered
+    /// one the color of the covered or less faint ones beside it.
     pub fn pixels_around(&self) -> f64 {
         match *self {
+            PixelFx::PlasticWrap { highlight, .. } if highlight > 0.0 => 3.0,
+            PixelFx::Underpainting { .. } => 1.0,
             PixelFx::GlowingEdges { .. } => 1.0 + paper::TONE_PIXELS,
             PixelFx::DiffuseGlow { glow, .. } if glow > 0.0 => paper::TONE_PIXELS,
             PixelFx::Glass { distortion, .. } if distortion > 0.0 => std::f64::consts::FRAC_1_SQRT_2,

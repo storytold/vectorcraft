@@ -97,25 +97,30 @@ Colored Pencil, Neon Glow, Plastic Wrap, Poster Edges, Rough Pastels and Underpa
 defaults chosen for VectorCraft. They keep coverage, paint nothing outside the object, and work in document units
 at any Document Raster Effects resolution.
 - Colored Pencil (Pencil Width 1–24, default 4; Stroke Pressure 0–15, default 8; Paper Brightness 0–50, default
-  25): crossed diagonal lines along edges and in busy areas, in bands that widen with Pencil Width. Flat areas
-  stay as gray paper, from black at Paper Brightness 0 to white at 50.
+  25): crossed diagonal lines along edges and in busy areas, where some strokes are left out. An outline inside the
+  object's bounds is an edge; the sides of an image are not. The bands along edges widen with Pencil Width, and more paper shows through them at a lower Stroke
+  Pressure. Flat areas stay as gray paper, from black at Paper Brightness 0 to white at 50.
 - Neon Glow (Glow Size -24–24, default 5; Glow Brightness 0–50, default 15; Color, default blue): the object
   in grays. From size 0 up the light areas glow around darker ones and go dark farther in; below 0 the dark areas
   glow.
 - Plastic Wrap (Highlight Strength 0–20, default 15; Detail 0–15, default 9; Smoothness 1–15, default 7): a shiny
-  film that bulges over flat areas and folds over busy ones. Detail lets fainter edges shape it, and Smoothness
-  widens the folds. It measures the whole object, so a zoomed-in view draws it from a raster of all of it.
+  film that bulges over the middle of the object and folds along its edges. It is white where it shines and grays
+  the colors beside its highlights. Detail lets fainter edges fold it, and Smoothness widens the folds. An
+  object's outline does not fold it.
 - Poster Edges (Edge Thickness 0–10, default 2; Edge Intensity 0–10, default 1; Posterization 0–6, default 2):
   2^(Posterization + 1) even steps of tone above black, in the object's own hues, with black lines on the darker
   side of its edges and inside its outline. A tone is a color's largest channel, so pure hues and white meet
   without a line.
 - Rough Pastels (Stroke Length 0–40, default 6; Stroke Detail 1–20, default 4; Relief 0–50, default 20; Light
-  Direction, default Bottom): colors dragged up to the right in broken strokes over the surface, with the white of
-  the paper around the object dragged in over its lower left edges. Stroke Detail sets their contrast. Flat areas
-  show the surface only faintly.
+  Direction, default Bottom): colors dragged up to the right in strokes that the surface breaks up: its raised parts
+  keep the object's own colors. White paper is dragged in from the parts of the object's bounds that it does not
+  cover. Stroke Detail sets how much each stroke stands out from those beside it, and Relief how sharply the surface
+  breaks them up. Flat areas show the surface only faintly.
 - Underpainting (Brush Size 0–40, default 6; Texture Coverage 0–40, default 16; Relief 0–50, default 4): soft
-  brushwork that leaves out marks narrower than the brush. Only what the object covers counts, so a thin line by
-  itself keeps its color. The surface shows where colors change.
+  brushwork that leaves out narrow marks lighter or darker than what is around them, and lets a mark that differs only
+  in hue run into its ground. Only what the object covers counts, so a thin line by
+  itself keeps its color. The surface shows where tones (a color's largest channel) change, and not between two hues
+  that are as light as each other.
 
 Tests: `pixel::tests_drawn::*` and `tests_rasterfilters`.
 
