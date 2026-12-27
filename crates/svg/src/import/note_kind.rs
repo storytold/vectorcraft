@@ -1,7 +1,7 @@
 //! What an import warning says about the file: that it holds something the document doesn't, or
 //! only how the document holds it.
 
-use super::{colors, variables};
+use super::{colors, files, variables};
 
 /// A part of the text of each warning that says the file has something the document left out or
 /// changed. Writing the document over the file loses that.
@@ -39,8 +39,12 @@ const SPLIT_TEXT_END: &str = " point type objects in a group, since one object c
 /// text that is no warning of this crate's import. Check the split-text warning before looking for
 /// loss wording that its quoted ID might contain. Its ending is longer than a single color or CSS
 /// variable name can be in a warning. Its opening also distinguishes it from loss warnings ending
-/// in lists of quoted values or other file text.
+/// in lists of quoted values or other file text. The files embedded in filters are in the document,
+/// whatever their names contain.
 pub(super) fn loses(note: &str) -> Option<bool> {
+    if note.starts_with(files::EMBEDDED_IN_FILTERS) {
+        return Some(false);
+    }
     if note.ends_with(SPLIT_TEXT_END) && (note.starts_with("a text: imported as ") || note.starts_with("text '")) {
         return Some(false);
     }

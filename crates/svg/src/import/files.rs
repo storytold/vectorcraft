@@ -72,6 +72,9 @@ const MAX_FILTER_FILES: usize = 64 << 20;
 /// Most paths looked for because an imported SVG's filters link to them, found or not.
 const MAX_FILTER_PATHS: usize = 1024;
 
+/// The start of the warning about the files embedded in filters, whose names follow it.
+pub(in crate::import) const EMBEDDED_IN_FILTERS: &str = "images linked from filters are embedded in the document: ";
+
 /// Most files that the warning about the files embedded in filters names.
 const MAX_NAMED: usize = 10;
 
@@ -390,7 +393,7 @@ pub(in crate::import) fn embedded_note(names: &BTreeSet<&str>) -> Option<String>
     if let Some(more) = names.len().checked_sub(MAX_NAMED).filter(|more| *more > 0) {
         list.push_str(&format!(" and {more} more"));
     }
-    Some(format!("images linked from filters are embedded in the document: {list}"))
+    Some(format!("{EMBEDDED_IN_FILTERS}{list}"))
 }
 
 enum DataUrl {

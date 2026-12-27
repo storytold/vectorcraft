@@ -1130,7 +1130,10 @@ impl<'o> Art<'o> {
             // An absolute size ends the chain of relative sizes.
             resets.push(format!("font-size:{DEFAULT_FONT_SIZE}px"));
         }
-        let mut out = format!("<defs xmlns=\"{SVG_NS}\" xml:space=\"default\" xml:lang=\"\" style=\"{}\">", xml_escape(&resets.join(";")));
+        // A `style` around a filter keeps the filter from becoming an effect, so none is written without need
+        // ([`vectorcraft_effects::svg_filter::depends_on_styles`]).
+        let style = if resets.is_empty() { String::new() } else { format!(" style=\"{}\"", xml_escape(&resets.join(";"))) };
+        let mut out = format!("<defs xmlns=\"{SVG_NS}\" xml:space=\"default\" xml:lang=\"\"{style}>");
         for file in 0..self.files.len() {
             self.write((file, 0), None, &mut out);
         }
