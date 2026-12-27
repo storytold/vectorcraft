@@ -29,6 +29,11 @@ pub(crate) const LAYERS_UNREAD: &str = "the file's layers weren't read";
 /// followed by the layers they are on.
 pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from the file's own page came in as its art";
 
+/// Objects of the layers that the page leaves out, in data that doesn't say which objects are
+/// hidden, followed by the layers they are on.
+pub(super) const SHOWN_NOT_ON_PAGE: &str =
+    "objects that the file's own page doesn't draw came in shown, as the file doesn't say whether they are hidden";
+
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
 /// layers that could not be read, the look of type whose art style wasn't read, glyphs of a font it
 /// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones

@@ -93,6 +93,7 @@ impl<'a> Reader<'a> {
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
+                self.straight_previews = self.illustrator_creator;
                 return Ok(());
             }
             if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
@@ -122,8 +123,13 @@ impl<'a> Reader<'a> {
             return definition_read();
         }
         if m == "BeginSymbol" {
+            let art_space = line.starts_with("AI10_");
             let section = self.section("EndSymbol")?;
-            self.define_symbol(section);
+            if art_space {
+                self.define_symbol_in_art_space(section);
+            } else {
+                self.define_symbol(section);
+            }
             return definition_read();
         }
         if m == "BeginSymbolList" {
@@ -275,8 +281,12 @@ impl<'a> Reader<'a> {
             && let Ok(n) = v.trim().parse::<u8>()
         {
             self.ruler_units = Some(n);
-        } else if self.frames.is_empty() && line.starts_with("AI5_FileFormat") {
+        } else if self.frames.is_empty()
+            && let Some(v) = line.strip_prefix("AI5_FileFormat")
+        {
             self.file_format = true;
+            // Version 10, whose format is 6.0, is the first that writes `Xw`.
+            self.says_hidden = v.trim().parse::<f64>().ok().is_none_or(|format| format >= 6.0);
         } else if let Some(v) = line.strip_prefix("AI5_ArtSize:") {
             self.art_size = two(v);
         } else if let Some(v) = line.strip_prefix("AI3_TemplateBox:").or_else(|| line.strip_prefix("%TemplateBox:")) {
@@ -826,6 +836,19 @@ impl<'a> Reader<'a> {
     /// unbalanced groups, art it leaves out) isn't kept: its instances come in as the page draws
     /// them, within its art's box when that can be measured.
     fn define_symbol(&mut self, section: &[u8]) {
+        self.define_symbol_from(section, SymbolHead::default());
+    }
+
+    /// [`Self::define_symbol`] for a definition whose art is written in art space
+    /// ([`SymbolHead::art_space`]). Without a template box to place the art by, it isn't kept.
+    fn define_symbol_in_art_space(&mut self, section: &[u8]) {
+        if self.canvas_origin().is_some() {
+            self.define_symbol_from(section, SymbolHead { art_space: true, ..Default::default() });
+        }
+    }
+
+    /// [`Self::define_symbol`], its reader starting from `head`.
+    fn define_symbol_from(&mut self, section: &[u8], head: SymbolHead) {
         if self.symbol.is_some()
             || self.pattern.is_some()
             || self.symbols_checked
@@ -842,7 +865,7 @@ impl<'a> Reader<'a> {
         sub.names = self.names.part();
         sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
-        sub.symbol = Some(SymbolHead::default());
+        sub.symbol = Some(head);
         sub.template = self.template;
         // The gradients, art styles and patterns defined so far and the names given, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -1332,6 +1355,7 @@ impl<'a> Reader<'a> {
         (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
+        sub.straight_previews = self.straight_previews;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
@@ -2028,6 +2052,18 @@ mod tests {
 
     /// Blends in symbols' definitions lay out their objects from the import's one budget: once a
     /// definition has spent it, the next definition's blend keeps its drawn steps.
+    /// A definition's reader reads the previews of placed files as the reader of the layers does.
+    #[test]
+    fn a_definitions_previews_have_the_alpha_of_the_files() {
+        for straight in [false, true] {
+            let mut reader = Reader::new(b"");
+            reader.straight_previews = straight;
+            let mut sub = Reader::new(b"");
+            reader.lend_budgets(&mut sub);
+            assert_eq!(sub.straight_previews, straight);
+        }
+    }
+
     #[test]
     fn blends_in_symbol_definitions_spend_the_imports_budget() {
         let mut reader = Reader::new(b"");

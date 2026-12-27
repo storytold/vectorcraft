@@ -57,7 +57,8 @@
 //!   write `() 1 XG` before their embedded images) stays an embedded image.
 //! - Placed (linked) files, as written in files users sent: `%AI5_BeginPlace`, `[matrix] llx lly urx
 //!   ury … (path)` and the operator `` ` ``, the file's preview between `%AI26_BeginPlacedObjectPreview`
-//!   and its end (`w h rowBytes 32 n `, then rows of premultiplied ARGB, the top one first), `~`. The
+//!   and its end (`w h rowBytes 32 n `, then rows of ARGB, the top one first, with straight alpha in
+//!   Illustrator's data and premultiplied in VectorCraft's), `~`. The
 //!   box is as large as the file has pixels; the matrix takes them into art space from the canvas
 //!   (y down, its centre the template box's), where they start at the point of art space's origin,
 //!   the first row the top one. Each is a linked image showing the preview until its file is found.
@@ -125,7 +126,7 @@
 //!   style's appearance and transparency is linked to it. A `1` naming a style the list doesn't
 //!   have is the object's own appearance, not a link.
 //!
-//! - Symbols: `%AI14_BeginSymbol` (or `%AI10_`), `(name)`, `0 A 0 Xw 0 Ae`, the art (in the
+//! - Symbols: `%AI14_BeginSymbol`, `(name)`, `0 A 0 Xw 0 Ae`, the art (in the
 //!   symbol's space, y down; an image's matrix, a gradient mesh's corners and the space that a
 //!   `/ForeignObject`'s `/RTransform` maps onto in the canvas's space turned y up about art space's
 //!   origin there, an envelope's contents in its dictionary in the canvas's space, y down), a
@@ -136,9 +137,11 @@
 //!   panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx ty
 //!   /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
 //!   it takes it to art space about the canvas point of art space's origin, as a pattern's
-//!   gradients are. Files of versions 10 to 13 write `a b c d tx ty /TransformMatrix` instead,
-//!   the matrix taking the symbol's art to the canvas (y down, art space's origin at the canvas
-//!   point the template box gives); in a symbol's art, it takes the art to that symbol's space.
+//!   gradients are. Files of versions 10 to 13 start a definition with `%AI10_BeginSymbol` and
+//!   write its art in art space, and an instance's matrix as `a b c d tx ty /TransformMatrix`: it
+//!   takes the symbol's art, moved to the canvas (y down, art space's origin at the canvas point
+//!   the template box gives), to its place there; in a symbol's art, to its place in that symbol's
+//!   space.
 //!   Its hide and lock come before it (`Xw`, `A`) and its transparency (`Xy`) after it. A dynamic
 //!   symbol's instance keeps its changes to the symbol's parts in the dictionary after it
 //!   ([`dynamic`]).
@@ -330,6 +333,10 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// The data says which objects are hidden (`Xw`). `false` for data whose `%AI5_FileFormat` is
+    /// below 6 (versions before 10) and that has no `Xw`: an object hidden in the file is read as
+    /// shown.
+    pub says_hidden: bool,
     /// The symbols whose 9-slice guides are on, by name, with their grids: the importer gives them
     /// their guides once the type in their art is made ([`crate::symbol_guides::settle`]).
     pub symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
@@ -629,8 +636,9 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
             let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
             r.large_canvas = large_canvas.then_some(1.0);
             r.page_art = page_art;
-            // A creator line of the editing data's own replaces this as it is read.
+            // A creator line of the editing data's own replaces these as it is read.
             r.crops_are_artboards = header.crops_are_artboards;
+            r.straight_previews = header.straight_previews;
             // The program's custom colors have swatches of their names, which no gradient or pattern takes.
             for n in &header.custom_colors {
                 r.global_names.reserve(&n.name);
@@ -1411,6 +1419,11 @@ struct Reader<'a> {
     symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
+    /// The previews of placed files have straight alpha, as Illustrator writes them, not colors
+    /// multiplied by it ([`preview_png`]).
+    straight_previews: bool,
+    /// [`Structure::says_hidden`].
+    says_hidden: bool,
     /// The header's `%%Creator` names a version whose crop areas are its artboards.
     crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
@@ -1786,6 +1799,8 @@ impl<'a> Reader<'a> {
             symbols_own_size: false,
             symbol_guides: vec![],
             illustrator_creator: false,
+            straight_previews: false,
+            says_hidden: true,
             crops_are_artboards: false,
             pattern_raster_canvas: false,
             template_layers_flagged: false,
@@ -1849,7 +1864,7 @@ impl<'a> Reader<'a> {
                 Tok::Data(d) => self.image(d, hidden)?,
                 Tok::Preview(d) => {
                     if let Some(p) = self.place.as_mut() {
-                        p.preview = preview_png(d);
+                        p.preview = preview_png(d, self.straight_previews);
                     }
                 }
                 // A placed file's document, included whole: its art isn't read here, its bytes are

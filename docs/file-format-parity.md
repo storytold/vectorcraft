@@ -116,6 +116,9 @@ private editing data. VectorCraft:
   Level 3 interpreter. The transparency of an RGB document on a CMYK page is compared with the page blended in
   screen colors and in inks, and the layers are used when they draw as the page in either. The document stays in
   RGB: when only the inks match, it can look different from the page, and a note gives the share that does.
+  Objects that draw differently from the page, up to 64 and at most half of them, come in as the page's art,
+  and the rest stay live. A file older than version 10 doesn't say which objects are hidden: one that its page
+  leaves out comes in shown, with a note.
   A `.ai` in PostScript form (versions 3 to 8, and what Rhino and other CAD apps
   write) is its own editing data: it opens through the layers its program has, compared with its page
   when the program runs, from the layers alone when it names its prolog without including it (#1027), and with its art on one

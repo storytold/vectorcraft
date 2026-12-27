@@ -55,6 +55,15 @@ impl<'a> Reader<'a> {
             if self.defs_only {
                 self.make_no_checks();
             }
+            // A layer's art starts from the default transparency, not from that of the art before
+            // it: a placed file writes no `Xy` when it has none of its own. VectorCraft's data
+            // leaves out an `Xy` that the art before the layer set.
+            if !self.symbols_own_size {
+                let plain = GState::default();
+                let gs = &mut self.gs;
+                (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape, gs.set_in) =
+                    (plain.opacity, plain.blend, plain.isolate, plain.knockout, plain.knockout_shape, plain.set_in);
+            }
         }
         // An image that nothing ended is in the art before this, not in it.
         if !matches!(kind, Kind::Obj(_)) {

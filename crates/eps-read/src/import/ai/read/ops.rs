@@ -445,7 +445,10 @@ impl<'a> Reader<'a> {
             "Xd" if group_ended => self.group_state_without_transparency(),
             // `0 Ae` can stand between a look's end and the `XP` of the plug-in group it is.
             "Ae" => self.look_ended = look_ended,
-            "Xw" => self.gs.hidden = Self::nums(&vals).last() == Some(&1.0),
+            "Xw" => {
+                self.gs.hidden = Self::nums(&vals).last() == Some(&1.0);
+                self.says_hidden = true;
+            }
             "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
             "XW" => self.state_marker(&vals, hidden, look_ended),
             // Gradients.
