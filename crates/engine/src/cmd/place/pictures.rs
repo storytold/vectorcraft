@@ -52,7 +52,7 @@ fn metafile(format: &'static Format, bytes: &[u8]) -> std::result::Result<Metafi
     let mut doc = read.doc;
     let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
     let layers = std::mem::take(&mut doc.layers);
-    let nodes = on_artboard(&doc.symbol_boxes(), &layers, frame);
+    let (nodes, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
     let copy = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
     Ok(Metafile { src: Box::new(doc), nodes, frame, copy, warnings: read.warnings })
 }

@@ -382,6 +382,23 @@ fn unrolled_and_cycle_stops() {
     assert!(matches!(Gradient::default().unrolled(), std::borrow::Cow::Borrowed(_)));
 }
 
+/// Holding the end colors out to the ends of a run adds no midpoint to those that count toward
+/// [`MAX_SMOOTH_MIDPOINTS`]: a gradient with exactly that many between inks stays Smooth.
+#[test]
+fn held_out_ends_do_not_count_as_midpoints() {
+    let count = MAX_SMOOTH_MIDPOINTS + 1;
+    for shift in [0, 1] {
+        // The first stop after 0, or the last one before 1.
+        let stops = (0..count).map(|i| {
+            let (name, color) = if i.is_multiple_of(2) { ("Gold", Color::BLACK) } else { ("Leaf", Color::rgb(0.5, 0.9, 0.2)) };
+            GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new((i + shift) as f32 / count as f32, color) }
+        });
+        let g = Gradient { spread: GradientSpread::Repeat, midpoints: MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops.collect()) };
+        assert_eq!(g.painted_midpoints(), MidpointCurve::Smooth);
+        assert_eq!(g.unrolled().painted_midpoints(), MidpointCurve::Smooth, "shifted by {shift}");
+    }
+}
+
 /// A gradient of more stops than [`MAX_SPREAD_STOPS`] allows for all its runs keeps every run
 /// when unrolled, each run without the stops that change its colors least: its last run ends on
 /// its last color instead of the rest padding with it.

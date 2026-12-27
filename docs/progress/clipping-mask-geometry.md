@@ -1,0 +1,2 @@
+Rendering, hit testing, effects, and export use the marked clipping path of a clip, wherever it lies among the clip's members. Clips without a mark use their first artwork member. Native files and stored brushes keep the clipping path first, and marks on other members are taken off when they are read.
+Nested clip groups use their marked masks to measure overlap. Fill Area excludes the undrawn outlines of empty masks.

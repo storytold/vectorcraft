@@ -514,12 +514,17 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
     }
 }
 
+/// Set beside `useArtboards: false` for a document whose first artboard is the page of its art
+/// already, as a selection's is ([`super::export::selection_page_params`]).
+pub(super) const ART_PAGE_IS_ARTBOARD: &str = "_artPageIsArtboard";
+
 /// With `useArtboards: false` in `p`: `doc` without its opacity-mask or symbol editing layer and
-/// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
+/// with one artboard, the bounds of its visible art (or its first artboard, with
+/// [`ART_PAGE_IS_ARTBOARD`]), and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
 /// other visible art is refused. `objects` says whether `left_out` can pick more than layers. The
-/// bounds hold brush art unless the format measures its page by paths ([`page_bounds`]). A layer's
+/// bounds hold the brush art that the format's page does ([`page_bounds`]). A layer's
 /// own appearance is measured without its template sublayers
 /// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
 /// off it.
@@ -535,12 +540,18 @@ pub(super) fn art_page(
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let doc = &*doc.with_open_fills_hidden();
-    let bounds = bounds_without(&doc.without_template_sublayers(), format, objects, &left_out)
-        .ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let measure = |doc: &Document| bounds_without(&doc.with_open_fills_hidden().without_template_sublayers(), format, objects, &left_out);
+    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, measure) } else { measure(doc) };
+    let mut bounds = bounds.ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    if p.get(ART_PAGE_IS_ARTBOARD).and_then(Value::as_bool) == Some(true)
+        && let Some(artboard) = doc.artboards.first()
+    {
+        bounds = artboard.rect;
+    }
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
+        o.remove(ART_PAGE_IS_ARTBOARD);
     }
     Ok(Some((single_artboard(doc, bounds, "Art"), q)))
 }
@@ -560,16 +571,30 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
-/// Whether the page of a format is measured by plain paths and strokes. HP-GL plots the paths;
-/// DXF and DWG use the region to set the drawing's origin.
-pub(super) fn page_uses_paths(format: &str) -> bool {
-    matches!(format, "hpgl" | "dxf" | "dwg")
+/// [`export_art_bounds`] with the files of linked art back, as the page of the exported file is
+/// measured.
+pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
+    crate::cmd::place::document::measured_full(doc, |full| export_art_bounds(full, format))
 }
 
-/// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
-/// page uses paths.
+/// The bounds of the art of `doc` as it is held for a `format` file. HP-GL draws a brushed stroke along
+/// its path alone, in live objects and symbols too, so its page has no brush art. DXF and DWG, which use
+/// the region to set the drawing's origin, hold the brush art of the strokes in live objects and on the
+/// path of type, which they write, and measure other brushed strokes by their width
+/// ([`vectorcraft_render::effect_bounds`]). The other formats hold all brush art, that of placed files
+/// not read yet too.
 fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
-    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
+    match format {
+        "hpgl" => vectorcraft_render::encode::plain_art_bounds_as_held(doc),
+        "dxf" | "dwg" => vectorcraft_render::encode::art_bounds_as_held(doc),
+        _ => vectorcraft_render::encode::read_output_bounds_as_held(doc),
+    }
+}
+
+/// Whether the encoder of a format takes the original document, for its editing data, and prepares
+/// the placed files of what it draws itself.
+fn prepares_its_files(format: &str) -> bool {
+    matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz")
 }
 
 /// The bounds ([`page_bounds`]) of the visible art of `doc` with the objects that `left_out` picks hidden
@@ -1736,9 +1761,8 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 
 pub(super) fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let format = super::writable(C, Some(format), None)?.id;
-    // Formats with editing data prepare their drawn output separately from their original
-    // document. Other formats only need the placed files' art.
-    if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
+    // Other formats only need the placed files' art.
+    if !prepares_its_files(format) {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
         let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {
@@ -1759,7 +1783,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
@@ -1769,9 +1793,11 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
-    // that silently lacks it.
-    if f.raster
+    // that silently lacks it. The other formats draw effects as pictures, which lack an image whose
+    // inks there isn't enough memory for.
+    if (f.raster || vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks())
         && let Some(w) = crate::cmd::rasterfx::undecoded_warning(failed)
+        && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());
     }
@@ -1781,8 +1807,9 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         enc.warnings.push(w.into());
     }
     // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
-    if !matches!(f.id, "vectorcraft" | "template") {
-        crate::cmd::rasterfx::note_group_effects(effects_left_out, &mut enc.warnings);
+    // The PDF encoder gives these warnings itself, for the pages it writes.
+    if !matches!(f.id, "vectorcraft" | "template" | "pdf") {
+        crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
     }
     if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
         && !enc.warnings.iter().any(|note| note == w)

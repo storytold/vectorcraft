@@ -64,11 +64,11 @@ pub fn gradient_mesh(cx: &ContentPainterCx<'_>, rect: Rect, gradient: &GradientP
 const LINEAR_CHIP_CUTS_PER_POINT: f32 = 2.0;
 
 /// Cuts a Classic linear gradient without spread into strips at each stop and
-/// midpoint, with up to three more cuts in each half of a span, the widest slices first, while the
+/// midpoint and along the curve of a Smooth midpoint, with up to three more cuts in each half of a span, the widest slices first, while the
 /// budget set by [`LINEAR_CHIP_CUTS_PER_POINT`] has room for them. Returns `None` for other mixing
 /// methods, for stops out of offset order or with a non-finite offset or midpoint, for a chip too
-/// small to hold the two outer cuts, and when the distinct stop and midpoint positions inside the
-/// chip alone exceed the budget.
+/// small to hold the two outer cuts, and when the distinct stop, midpoint and curve positions
+/// inside the chip alone exceed the budget.
 fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
     const SLICES_PER_HALF: usize = 4;
     let g = &gp.gradient;
@@ -95,6 +95,11 @@ fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
     let spans: Vec<_> =
         g.stops.windows(2).filter(|w| w[0].offset < w[1].offset).map(|w| (w[0].offset, w[0].half_mix_offset(&w[1]), w[1].offset)).collect();
     cuts.extend(spans.iter().map(|&(_, middle, _)| middle));
+    // Smooth midpoints curve on both sides, so the strips are cut where straight mixes follow them.
+    let curve = g.painted_midpoints();
+    if !curve.is_straight() {
+        cuts.extend(g.stops.windows(2).flat_map(|w| curve.stops_between(&w[0], &w[1])).map(|(t, _)| t));
+    }
     cuts.retain(|t| (0.0..=1.0).contains(t));
     cuts.sort_by(f32::total_cmp);
     cuts.dedup();
@@ -892,6 +897,26 @@ mod tests {
             let at_edge: Vec<_> = between.iter().filter(|v| (v.pos.x - edge).abs() < 1e-3).collect();
             assert!(!at_edge.is_empty() && at_edge.iter().all(|v| near(v.color, mix)), "{at_edge:?} vs {mix:?}");
         }
+    }
+
+    /// The chip shows a Smooth midpoint's curve: each strip starts at the color the gradient has
+    /// there, and halfway to the midpoint it differs from a Straight one's.
+    #[test]
+    fn linear_face_follows_a_smooth_midpoint() {
+        let mut gp = paint(GradientKind::Linear, 0.0);
+        gp.gradient.stops[0].midpoint = 0.8;
+        let shade = |gp: &GradientPaint| {
+            let mesh = face_mesh(gp.clone(), 1.0, Some(200.0));
+            let bounds = mesh.calc_bounds();
+            let at = bounds.left() + 0.4 * bounds.width();
+            let v = mesh.vertices.iter().min_by(|a, b| (a.pos.x - at).abs().total_cmp(&(b.pos.x - at).abs())).expect("the face has vertices");
+            let own = rgba(gp.gradient.sampler()((v.pos.x - bounds.left()) / bounds.width()));
+            assert!(v.color.r().abs_diff(own.r()) <= 1, "{:?} is not {own:?}", v.color);
+            v.color.r()
+        };
+        let straight = shade(&gp);
+        gp.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+        assert!(straight.abs_diff(shade(&gp)) > 20, "{straight}");
     }
 
     /// A linear gradient at 90 degrees runs from its start stop at the bottom to its end stop at the

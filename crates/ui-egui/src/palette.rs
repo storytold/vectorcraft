@@ -14,6 +14,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
+use crate::prefs_dialog::moved::{of_command, window_command};
 use crate::{VectorcraftApp, menus};
 
 mod settings;
@@ -601,13 +602,14 @@ fn toggle_states(app: &VectorcraftApp, toggles: &[Toggle]) -> Vec<bool> {
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
-/// command, the one its result id stands for ([`crate::keymap::command_of`]); the runner runs a
-/// command with no params as its menu item does. An entry is found by its label, its English name,
-/// its menu path, its id (and the id of the engine command a UI command wraps), its description and
-/// both labels of a [`Toggle`], and shows its home ([`home_text`]) in place of its path. The homes
-/// name places in the menu bar as it is shown now. The Preferences pages follow the commands, and
-/// the settings inside windows ([`settings`]) follow the pages with `every`, which the preference
-/// that lists them gives. The second list tells which of the entries are a [`Toggle`].
+/// command, the one its result id stands for ([`crate::keymap::command_of`]) or the one that opens a
+/// setting's window; the runner runs a command with no params as its menu item does. An entry is found
+/// by its label, its English name, its menu path, its id (and the id of the engine command a UI command
+/// wraps), its description and both labels of a [`Toggle`], and shows its home ([`home_text`]) in place
+/// of its path. The homes name places in the menu bar as it is shown now. The Preferences pages follow
+/// the commands, and the settings inside windows ([`settings`]) follow the pages with `every`, which the
+/// preference that lists them gives; without it, only the preferences that a tool's options hold do
+/// ([`settings::tool_preferences`]). The second list tells which of the entries are a [`Toggle`].
 fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry>, Vec<Toggle>) {
     let mut toggles = Vec::new();
     let homes = menu_homes(&home_bar(app));
@@ -689,10 +691,8 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
         if words.is_empty() { entry } else { entry.with_words(words) }
     });
     let mut entries: Vec<HelpEntry> = commands.into_iter().chain(pages).collect();
-    if every {
-        let settings = settings::entries(app, lang, &entries);
-        entries.extend(settings);
-    }
+    let settings = if every { settings::entries(app, lang, &entries) } else { settings::tool_preferences(lang, &entries) };
+    entries.extend(settings);
     (entries, toggles)
 }
 
@@ -1087,13 +1087,14 @@ pub(crate) fn toggle(app: &mut VectorcraftApp) {
 /// recent picks.
 // PLAN: counted by the command's key, not its id as the sheet says: panels, effects and filters share an id (`window.panel`, `effect.dialog`, `plugin.dialog`) and differ only in params
 pub(crate) fn record_pick(app: &mut VectorcraftApp, command: &CommandRef) {
-    app.ui.command_uses.count(&command.key_text());
+    app.ui.command_uses.count(&window_command(command).key_text());
 }
 
 /// Why a palette pick of `command` runs nothing now, as the status line says it, or `None` while it
 /// can run: a panel can't be shown in Presentation Mode, and any other result's menu item is dimmed
 /// (an effect's or a filter's while nothing is selected), with the engine's reason when it gives one.
-/// A tool can always be chosen; a choice that fails says so itself.
+/// The Width tool's option needs the Control bar ([`crate::toolbar::width_options_off`]). A tool can
+/// always be chosen; a choice that fails says so itself.
 pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<String> {
     let id = command.id.as_str();
     if id.starts_with("tool:") {
@@ -1101,6 +1102,9 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
     }
     if id == "window.panel" {
         return (app.ui.screen_mode >= 3).then(|| "panels can't be shown in Presentation Mode".to_string());
+    }
+    if id == "tool.options" && command.params["tool"] == crate::toolbar::WIDTH {
+        return crate::toolbar::width_options_off(app).map(str::to_string);
     }
     let why = match crate::menus::why_off(app, id)? {
         Some(why) => Some(why),
@@ -1126,9 +1130,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let label = Env::of(ui).words::<PanelWords>().palette_search.clone();
     let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut app.ui;
     let uses: &CommandUses = command_uses;
-    let count = |command: &CommandRef| uses.count_of(&command.key_text());
+    let count = |command: &CommandRef| uses.count_of(&window_command(command).key_text());
+    let before = recent_commands.clone();
     let shown =
         CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
+    // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
+    if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
+        let panel = window_command(setting);
+        *recent_commands = before;
+        CommandPalette::remember(recent_commands, panel);
+    }
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;
         if let Some(why) = refusal(app, &command) {
@@ -1399,7 +1410,7 @@ mod tests {
     fn a_pick_opens_the_dialog_its_menu_item_opens() {
         type Opened = fn(&VectorcraftApp) -> bool;
         let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 7] = [
+        let expected: [(&str, Opened); _] = [
             ("object.path.cleanUp", any),
             ("object.mesh.create", any),
             ("type.smartPunctuation", |app| {
@@ -1412,6 +1423,10 @@ mod tests {
             ("view.snapToPixel.options", |app| {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
+            }),
+            ("view.snapToGlyph.options", |app| {
+                app.dialogs()
+                    .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND))))
             }),
             // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
             ("ui.cutDialog", |app| {
@@ -1462,6 +1477,31 @@ mod tests {
         crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
         assert!(!app.any_dialog_open());
         assert_eq!(in_use(&mut app), "default");
+    }
+
+    /// A pick of Construction Guide Angles opens a dialog on the set in use, and OK applies the one chosen. While
+    /// Construction Guides is off the pick opens nothing and says why.
+    #[test]
+    fn a_pick_of_construction_guide_angles_asks_for_the_set() {
+        let command = menus::smart_guides::ANGLES;
+        let mut app = app_on(Session::new());
+        app.run(command, json!({"angles": "60° Angles"})).unwrap();
+
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(app.session.prefs.construction_angles, "60° Angles", "OK with nothing changed keeps the set in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("angles", json!("90° & 45° & 30° Angles"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(app.session.prefs.construction_angles, "90° & 45° & 30° Angles");
+
+        app.session.prefs.construction_guides = false;
+        app.ui.status.clear();
+        pick(&mut app, command);
+        assert!(!app.any_dialog_open());
+        assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -1765,6 +1805,14 @@ mod tests {
         assert!(window.app.ui.command_uses.is_empty(), "a failed run is not counted");
     }
 
+    /// The Shared Points tool, hidden in the Direct Selection group, is found by its name and chosen.
+    #[test]
+    fn the_shared_points_tool_is_found_by_its_name() {
+        let mut window = Window::on(Session::new());
+        window.pick_typed("shared points", 0);
+        assert_eq!(window.app.session.tool_id(), "sharedPoints");
+    }
+
     /// A pick that opens a dialog is recorded in the recent picks when the dialog opens, so it
     /// stays there when the dialog is canceled.
     #[test]
@@ -1900,6 +1948,8 @@ mod tests {
         for e in &entries {
             if let Some(page) = id_of(e).strip_prefix("preferences:") {
                 assert_eq!(e.command(), &CommandRef::with_params("edit.preferences", json!({"category": page})));
+            } else if id_of(e) == "tool:width#Start Arrow" {
+                assert_eq!(e.command(), &CommandRef::with_params("tool.options", json!({"tool": "width"})));
             } else {
                 assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
             }

@@ -1156,26 +1156,38 @@ fn searches_and_curves_past_the_limits_are_refused() {
     assert_eq!(rects(&d), 201);
 }
 
-/// A resource whose links lead into a circle of others is refused, and an SVG image with one is left
-/// out. The first assertion fails, or usvg doesn't end, when such a circle isn't found.
+/// A file with a gradient whose links lead into a circle of others is read, and so is an SVG image with
+/// one, with a warning that links were left out. When the circle isn't opened, the file is refused with
+/// [`SvgError::EndlessLinks`] and the image is left out.
 #[test]
-fn links_into_a_circle_are_refused_and_left_out_of_images() {
+fn links_into_a_circle_are_read_also_in_images() {
     let linked = |last: &str| {
-        let gradient = |id: &str, to: &str| format!(r##"<linearGradient id="{id}" href="#{to}"/>"##);
+        let gradient = |id: &str, to: &str| {
+            let stops = r#"<stop stop-color="red"/><stop offset="1" stop-color="blue"/>"#;
+            format!(r##"<linearGradient id="{id}" href="#{to}">{stops}</linearGradient>"##)
+        };
         format!(r#"{}{}{}<rect width="60" height="60" fill="url(#a)"/>"#, gradient("a", "b"), gradient("b", "c"), gradient("c", last))
     };
-    let err = import_with(&svg(&linked("b")), &ImportOptions::default()).unwrap_err();
-    assert!(matches!(err, SvgError::EndlessLinks), "{err:?}");
-    // One that links back to the first, or to itself, ends.
-    for last in ["a", "c"] {
-        let read = import_with(&svg(&linked(last)), &ImportOptions::default());
-        assert!(!matches!(read, Err(SvgError::EndlessLinks)), "{last}");
+    let opened = |w: &[String]| w.iter().any(|w| w.starts_with("links of gradients, patterns or filters that lead into a circle were left out"));
+    // Into a circle of the others, back to the first, and to itself.
+    for last in ["b", "a", "c"] {
+        let (d, w) = import_with_report(&svg(&linked(last))).unwrap();
+        assert_eq!((rects(&d), opened(&w)), (1, last == "b"), "{last}: {w:?}");
+        let shown = format!(r#"{}<rect width="60" height="60"/>"#, image_of("image/svg+xml", &svg(&linked(last))));
+        let (d, w) = import_with_report(&svg(&shown)).unwrap();
+        assert!(!w.iter().any(|w| w.starts_with("SVG images were left out")), "{last}: {w:?}");
+        assert_eq!((rects(&d), opened(&w)), (2, last == "b"), "{last}: {w:?}");
     }
-    let shown = format!(r#"{}<rect width="60" height="60"/>"#, image_of("image/svg+xml", &svg(&linked("b"))));
-    let (d, w) = import_with_report(&svg(&shown)).unwrap();
-    let warning = "SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle";
-    assert!(w.iter().any(|w| w == warning), "{w:?}");
-    assert_eq!(rects(&d), 1);
+    // The rule matches the image as written but not with the key import writes in place of its data URL,
+    // so only then is the filter that leads into the circle drawn.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
+    let filters = r##"<filter id="a" href="#b"/><filter id="b" href="#c"><feOffset/></filter><filter id="c" href="#b"/>"##;
+    let inner = format!(
+        r#"<style>image[href^="data:"]{{filter:none}}</style>{filters}<rect width="60" height="60"/><image href="data:image/png;base64,{png}" width="4" height="4" filter="url(#a)"/>"#
+    );
+    let (d, w) = import_with_report(&svg(&image_of("image/svg+xml", &svg(&inner)))).unwrap();
+    assert!(!w.iter().any(|w| w.starts_with("SVG images were left out")), "{w:?}");
+    assert!(rects(&d) > 0 && opened(&w), "{w:?}");
 }
 
 /// Long dashes count for each shape that takes them from the group around it, and stops for each shape

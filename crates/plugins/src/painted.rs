@@ -457,8 +457,12 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
             only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour"])?;
             if let Some(g) = v.get("gradient") {
                 let at = format!("{at}.gradient");
-                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats"])?;
+                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats", "midpoints"])?;
                 spread_values(g, &at)?;
+                // A document reads a curve it doesn't have as Straight; a plug-in's is an error.
+                if g.get("midpoints").is_some_and(|m| m.as_str().and_then(vectorcraft_color::MidpointCurve::parse).is_none()) {
+                    return Err(out_err(&at, "`midpoints` must be \"Straight\" or \"Smooth\""));
+                }
                 each(g.get("stops"), &format!("{at}.stops"), |s, at| {
                     only_keys(s, at, &["offset", "color", "opacity", "midpoint", "swatch", "tint", "plates"])?;
                     s.get("color").map_or(Ok(()), |c| color_keys(c, &format!("{at}.color")))

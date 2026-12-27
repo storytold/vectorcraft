@@ -794,25 +794,6 @@ fn a_revolved_gradient_runs_along_its_profile() {
     assert!(is_red(ends[0]) && is_blue(ends[1]) || is_blue(ends[0]) && is_red(ends[1]), "{ends:?}");
 }
 
-/// Fill the object of 3D asset `asset` with a pattern of tiles 40 pt wide, red in their left half.
-fn fill_with_bars(s: &mut Session, asset: u64) {
-    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
-    s.edit("Pattern", |d, _| {
-        let bar = vectorcraft_doc::Node::path(
-            d.alloc_id(),
-            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 40.0)),
-            vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
-        );
-        d.patterns.push(vectorcraft_doc::PatternDef {
-            tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
-            ..vectorcraft_doc::PatternDef::new("Bars", vec![std::sync::Arc::new(bar)])
-        });
-        d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Bars"));
-        Ok(())
-    })
-    .unwrap();
-}
-
 #[test]
 fn a_patterns_gaps_are_clear_in_the_picture_of_every_format() {
     for format in ["usda", "gltf", "obj"] {
@@ -848,6 +829,41 @@ fn a_patterns_gaps_are_clear_in_the_picture_of_every_format() {
         assert!(out.iter().all(|(n, _)| !n.ends_with(".png")), "{format}");
         assert!(!String::from_utf8_lossy(&out[0].1).contains("data:image/png"), "{format}");
     }
+}
+
+/// A pattern with a CMYK image whose inks there isn't the memory for stops the export with an error,
+/// where one color in the pattern's place would leave the image out. With the memory it is exported.
+#[test]
+fn a_pattern_without_the_memory_for_its_images_inks_stops_the_export() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let (mut s, asset) = painted("usda");
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
+    s.edit("Pattern", |d, _| {
+        let inks = Inks::new(4, 4, [0, 181, 167, 33].repeat(16)).unwrap();
+        d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap());
+        let im = vectorcraft_doc::ImageObject {
+            key: "inks".into(),
+            width: 4,
+            height: 4,
+            xf: craft_geom::Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = vectorcraft_doc::Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::Image(Box::new(im)));
+        d.patterns.push(vectorcraft_doc::PatternDef {
+            tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
+            ..vectorcraft_doc::PatternDef::new("Photo", vec![std::sync::Arc::new(image)])
+        });
+        d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Photo"));
+        Ok(())
+    })
+    .unwrap();
+    let mut export = || s.execute("assets.export3D", &json!({"textureSize": 128}));
+    let e = with_image_room(1, &mut export).unwrap_err().to_string();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    let out = files(&export().unwrap());
+    assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Box.usda", "Box-texture-1.png"]);
 }
 
 /// A prepared export keeps its document's profiles and composite fonts when another document's are

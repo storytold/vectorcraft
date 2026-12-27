@@ -15,6 +15,22 @@ impl Document {
         im.pixels.as_deref().or_else(|| self.images.get(&im.key))
     }
 
+    /// The process inks (C, M, Y, K, 0..1) spot plate `plate` of an image prints as in `cms`'s
+    /// working CMYK when it has no plate of its own: those of the swatch of its ink, as
+    /// [`Self::brush_plate`] converts it, or without one the equivalent its file gives.
+    pub fn plate_equivalent(&self, plate: &crate::separated::InkPlate, cms: &vectorcraft_color::cms::Cms) -> [f32; 4] {
+        use vectorcraft_color::Paint;
+        let Some((color, spot)) = self.swatch(&plate.name).and_then(|w| Some((w.paint.color()?, w.spot))) else { return plate.cmyk };
+        // The document's conversion separates a CMYK color again without Preserve Numbers.
+        let fill = Paint::solid(self.linked_color(color, spot));
+        let mut swatch = Node::path(crate::NodeId(0), Default::default(), Appearance::basic(fill, Paint::None, 0.0));
+        if let Some(convert) = &self.brush_plate {
+            convert.convert(&mut swatch);
+        }
+        let inks = swatch.appearance.fill_paint().color().map_or(plate.cmyk, |c| cms.to_cmyk(&c, cms.settings().intent));
+        inks.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+    }
+
     /// Take the pixels the images in `n` (its opacity masks' art included) hold themselves (art
     /// made outside a document) into [`Self::images`]: under the image's key, or a free one when
     /// the key shows other pixels.
@@ -969,10 +985,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
         NodeKind::Compound { .. } => return None,
         _ => n.children()?,
     };
+    let clip_at = n.clipping_path_index();
     let members = match &n.kind {
-        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => 1..children.len(),
-        NodeKind::Repeat(r) => 0..r.repeated().len(),
-        _ => 0..children.len(),
+        NodeKind::Repeat(r) => r.repeated().len(),
+        _ => children.len(),
     };
     // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
     if n.is_template() && (read || all) {
@@ -1019,7 +1035,11 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
     let (paint, effect) = visible_appearance(n);
     let read = read || paint || effect;
     with_changed_children(n, |i, c| {
-        if members.contains(&i) { with_template_sublayers_emptied(c, read, all, sliced) } else { with_templates_emptied_in_masks_alone(c, all) }
+        if i < members && Some(i) != clip_at {
+            with_template_sublayers_emptied(c, read, all, sliced)
+        } else {
+            with_templates_emptied_in_masks_alone(c, all)
+        }
     })
 }
 
@@ -1276,7 +1296,7 @@ fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> 
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
         if has_clipping_path(n) {
             clips.push(n);
-            paints |= i == 0;
+            paints |= n.clipping_path_index() == Some(i as usize);
         }
         n = c;
     }
@@ -1306,9 +1326,9 @@ impl<'a> crate::SymbolBoxes<'a> {
         }
         match &n.kind {
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                let Some((clip, clipped)) = children.split_first() else { return false };
+                let Some((clip, mut clipped)) = crate::split_clipping_path(children) else { return false };
                 let paint = clip.clip_paint();
-                paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clipped.iter().any(|c| self.holds_art(c, known))
+                paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clipped.any(|c| self.holds_art(c, known))
             }
             NodeKind::Layer { clip: false, .. }
             | NodeKind::Group { clip: false, .. }

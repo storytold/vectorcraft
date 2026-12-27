@@ -789,6 +789,38 @@ fn inline_brush_art_is_measured_without_the_natural_size_of_its_symbol() {
     assert!((0.4..0.6).contains(&(twice / as_drawn)), "{twice} beside {as_drawn}");
 }
 
+/// The brush art in an inline graphic scales with the type alone, not with the stretch from the
+/// symbol's art to its natural size (here a tenth), also past the first 4,096 placements.
+#[test]
+fn output_bounds_hold_inline_brush_art_of_a_symbol_with_a_natural_size() {
+    for placements in [0, 4096] {
+        let mut d = wide_nib_doc();
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line.clone()) });
+        let side = 0.2 * vectorcraft_doc::SYMBOL_HALF;
+        d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Nib": [side, side] }));
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(5000.0, 5000.0), "A", style.clone());
+        t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
+        let id = d.alloc_id();
+        let xf = craft_geom::Affine::IDENTITY;
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+        let mut children = vec![instance; placements];
+        children.push(Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))));
+        let group = Node::group(d.alloc_id(), children);
+        let mut d = holding(d, group);
+        d.resolve_inline_art();
+
+        let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("the type") };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let mut drawn = line;
+        d.inline_placement("Nib", t.xf * layout.inlines[0].xf).place(&mut drawn);
+        let want = crate::bounds::output_bounds(&d.symbol_boxes(), &drawn).unwrap();
+        let b = output_bounds(&d).unwrap().inflate(0.5, 0.5);
+        assert!(b.contains_rect(want), "{placements} placements first: {b:?} holds the drawn brush art {want:?}");
+    }
+}
+
 /// A 100 pt nib paints past the estimated stroke reach of a live repeat.
 #[test]
 fn output_bounds_hold_brush_art_of_a_repeat() {
@@ -1127,6 +1159,34 @@ fn nib_instance() -> (Document, Node) {
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
     let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
     (d, n)
+}
+
+/// The layers of a document share the 4,096 placements: an instance past them is estimated in a second
+/// layer as it is in the layer of the others, with more room than its brush art takes by itself.
+#[test]
+fn output_bounds_share_the_placement_budget_between_layers() {
+    let (mut d, n) = nib_instance();
+    let xf = craft_geom::Affine::translate((1000.0, 0.0));
+    let far = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+    let alone = output_bounds(&holding(d.clone(), far.as_ref().clone())).unwrap();
+
+    let near = Arc::new(n);
+    let mut members = vec![near; 4096];
+    let first = Node::group(d.alloc_id(), members.clone());
+    members.push(far.clone());
+    let all = Node::group(d.alloc_id(), members);
+    let together = output_bounds(&holding(d.clone(), all)).unwrap();
+
+    let mut apart = holding(d, first);
+    let mut second = Node::layer(apart.alloc_id(), "Second", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, .. } = &mut second.kind {
+        children.push(far);
+    }
+    apart.layers.push(Arc::new(second));
+    // The brush art reaches the nib's 50 pt past the line. An estimate adds that to the box the
+    // instance is culled by: the line, half its 1 pt stroke and the 24 pt left for its brush art.
+    assert!(together.x1 >= alone.x1 + 24.0, "{together:?} is estimated, {alone:?} is not");
+    assert_eq!(output_bounds(&apart).unwrap(), together);
 }
 
 /// Past the first 4,096 placements, a symbol instance and a repeat whose Transform effect scales their

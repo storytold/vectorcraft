@@ -70,18 +70,19 @@ pub use envelope::{
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
 pub use expand::{
-    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
-    expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
-    expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, forget_generation_refusals, generation_left, generation_refusals, has_work_room, is_drawn_live, is_live,
-    mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work,
-    restore_generation, subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_placement_work,
-    with_placement_work, without_second_charge, work_left,
+    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
+    counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
+    expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
+    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, forget_generation_refusals, generation_left,
+    generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
+    move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live, undoing_failed_work,
+    warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work, without_second_charge,
+    work_left,
 };
 pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    blend_as_group, budget_running, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset,
-    max_outset_enveloped, max_outset_turned, note_generation_refusal, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+    TileWork, blend_as_group, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
+    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub(crate) use expand::{blend_step_room, max_outset_reshaped};
 pub use expand::{fits_generation, fits_placement_work};
@@ -1795,6 +1796,26 @@ mod tests {
                 }
             });
             assert_eq!(pieces, [true; 8], "masked {masked}");
+        }
+    }
+
+    /// A blend above the art it clips still clips it once expanded, and one that isn't a clipping
+    /// path takes no mark.
+    #[test]
+    fn an_expanded_blend_stays_the_clipping_path() {
+        let path = |id: u64, x: f64| {
+            let r = craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0);
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
+        };
+        for marked in [true, false] {
+            let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![path(3, 0.0), path(4, 50.0)], spec: Default::default() });
+            blend.set_clipping_path(marked);
+            let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![path(1, 0.0), Arc::new(blend)], clip: true });
+            let out = expand_deep(&clip, None);
+            let members = out.children().unwrap();
+            assert!(matches!(members[1].kind, NodeKind::Group { .. }), "{marked}: the blend is expanded");
+            assert_eq!(members[1].is_clipping_path(), marked);
+            assert_eq!(out.clipping_path().map(|n| n.id), Some(NodeId(if marked { 2 } else { 1 })));
         }
     }
 
