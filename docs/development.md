@@ -914,8 +914,9 @@ input from anywhere else: `rand::rng()`, `thread_rng()`, `from_os_rng()`, `getra
 `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test
 (`StdRng::seed_from_u64(7)`). When a test needs a random value, write
 `// test-lint: allow unseeded-random <reason>` on the line above. The lint also fails when
-`.cargo/config.toml` has no fixed seed, or when a workflow that a pull request or a push starts sets
-the variable to anything but a number.
+`.cargo/config.toml` has no fixed seed, or when a workflow that a pull request or a push starts names
+the variable, even in a comment. When such a workflow has to name it, write
+`# test-lint: allow unseeded-random <reason>` on the line above.
 
 ### Time and memory in proportion to the file
 
