@@ -50,6 +50,7 @@ mod plan;
 mod slots;
 mod stored_wrap;
 mod symbol_type;
+mod symbols_left_out;
 
 #[cfg(test)]
 pub(super) use build::placed_documents;
