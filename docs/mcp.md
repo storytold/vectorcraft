@@ -4845,11 +4845,13 @@ A key the effect has a default for takes a value of its default's type. A key on
 type the effect reads: the earlier 3D `perspective`, `lightAzimuth` and `lightElevation` and Scribble's `variation` are
 numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear` and the `onArt` of Outline Stroke,
 Scribble and Convert to Shape are true or false. With `onArt` on, these effects work on what the fills and strokes draw.
-`effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`).
-A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on other objects and in an
-effect saved without the option, it is off. With `defaultOnArt: false`, `effect.apply` leaves it off on a path too. The
-journal records `defaultOnArt: true` for a new effect whose `params` leave `onArt` out, and an action or journal step
-saved without either plays with `onArt` off, as does a call from a filter plug-in. `effect.move` leaves it out
+`effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a
+guide or clipping path. A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on
+other objects and in an effect saved without the option, it is off. When `params` leave `onArt` out, `effect.apply` takes
+`defaultOnArt` (true or false, default true): `false` leaves the option off on a path too. The journal records the
+`defaultOnArt` used, and a step that `ui.action.insertMenuItem` inserts holds `defaultOnArt: true`. An action or journal
+step saved without either plays with `onArt` off, as does a call from a filter plug-in. In the Appearance panel, the
+option is the Apply to Fills and Strokes checkbox of the effect's row. `effect.move` leaves it out
 of an effect that it moves or copies to a fill or stroke. An aligned edit matches two effects that differ only in
 `onArt`. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
@@ -11720,8 +11722,9 @@ such a dialog, Apply SVG Filter excepted, is refused with a request to reopen it
 objects is no longer what the confirmed drawing has, and so is `ui.dialog.confirm` of Edit on the question (control
 protocol, Effect dialogs).
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
-value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
-identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
+value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within object
+effect lists that are identical or differ only in `onArt`, or within a shared fill or stroke. Copies and moves between
+lists require equal appearances.
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. When `item` is omitted, the
 standard effect dialog keeps the active fill or stroke row from the opening. For another object, the dialog uses the equal row

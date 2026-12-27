@@ -120,7 +120,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Move Effect",
             [],
             None,
-            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step (an effect moved or copied to a fill or stroke loses its onArt) → {ids (the object that item and index describe comes first), index, item}",
+            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within object effect lists that are identical or differ only in onArt; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step (an effect moved or copied to a fill or stroke loses its onArt) → {ids (the object that item and index describe comes first), index, item}",
             has_doc,
             move_effect
         ),
@@ -608,7 +608,7 @@ const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compo
 /// calls records nothing, so it has it off too, live and in a replay.
 fn new_on_art(s: &mut Session, p: &Value, id: &str, params: &Value, cmd: &str) -> Result<bool> {
     let on = switch_or(p, DEFAULT_ON_ART, s.notes_preferences(), cmd)?;
-    if !effects::takes_on_art(id) || params.get(ON_ART).is_some_and(|v| !v.is_null()) {
+    if !effects::takes_on_art(id) || params.get(ON_ART).is_some() {
         return Ok(false);
     }
     s.note_journal(DEFAULT_ON_ART, on.into());

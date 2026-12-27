@@ -44,6 +44,36 @@ fn check_on_art_row(effect: &str) {
     }
 }
 
+/// The checkbox shows off for an effect that stores no `onArt`, and turns the option on and off again.
+/// Two paths, one without the option and one with it off, share the row.
+#[test]
+fn the_on_art_checkbox_edits_an_effect_that_stores_no_option() {
+    let label = "Apply to Fills and Strokes";
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        let mut app = app_with_a_selected_rectangle();
+        let path = node(&app).id;
+        let other = app.run("shape.rectangle", json!({"x": 60, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [path.0], "effect": effect, "item": null, "defaultOnArt": false})).unwrap();
+        app.run("effect.apply", json!({"ids": [other], "effect": effect, "item": null, "params": {"onArt": false}})).unwrap();
+        let option = |app: &VectorcraftApp, id: NodeId| {
+            let doc = &app.session.active().unwrap().doc;
+            doc.node(id).unwrap().appearance.effects[0].params.get("onArt").cloned()
+        };
+        assert_eq!(option(&app, path), None, "{effect}");
+        app.run("select.set", json!({"ids": [path.0, other]})).unwrap();
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        assert_eq!(row_values(&app, mixed(&app).as_ref(), None, 0, &e).get("onArt"), Some(&json!(false)), "{effect}");
+
+        app.run("select.set", json!({"ids": [path.0]})).unwrap();
+        app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+        let mut panel = Panel::new(app, show);
+        for on in [true, false] {
+            panel.click(label);
+            assert_eq!(option(&panel.app(), path), Some(json!(on)), "{effect}");
+        }
+    }
+}
+
 #[test]
 fn activating_shared_contents_selects_members_of_both_groups() {
     let mut app = app_with_a_selected_rectangle();

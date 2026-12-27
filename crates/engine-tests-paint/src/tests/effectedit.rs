@@ -116,8 +116,63 @@ fn a_new_effect_of_a_compound_clipping_path_has_no_on_art() {
     let given = json!({"ids": [compound.0], "item": null, "effect": "path.outlineStroke"});
     run(&mut s, "effect.apply", given.clone());
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(compound).unwrap().set_clipping_path(true);
-    run(&mut s, "effect.apply", given);
+    run(&mut s, "effect.apply", given.clone());
     assert_eq!((on_art(&s, compound, None, 0), on_art(&s, compound, None, 1)), (Some(true), None));
+
+    // `onArt: true` given for it is refused, and nothing changes.
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let mut explicit = given;
+    explicit["params"] = json!({"onArt": true});
+    for (command, p) in
+        [("effect.apply", explicit), ("effect.setParams", json!({"ids": [compound.0], "item": null, "index": 1, "params": {"onArt": true}}))]
+    {
+        let err = s.execute(command, &p).unwrap_err().to_string();
+        assert!(err.contains("`onArt` requires"), "{command}: {err}");
+        assert_eq!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()), before, "{command}");
+    }
+}
+
+/// `defaultOnArt: false` leaves the option out on a path, and an `onArt` in `params` is taken over it. The
+/// journal keeps the `defaultOnArt` used, for a step of a batch too, so playing it gives the same effect.
+#[test]
+fn default_on_art_applies_when_params_leave_the_option_out() {
+    for (given, applied, recorded) in [
+        (json!({}), Some(true), Some(json!(true))),
+        (json!({"defaultOnArt": false}), None, Some(json!(false))),
+        (json!({"defaultOnArt": false, "params": {"onArt": true}}), Some(true), Some(json!(false))),
+        (json!({"defaultOnArt": true, "params": {"onArt": false}}), Some(false), Some(json!(true))),
+        (json!({"params": {"onArt": true}}), Some(true), None),
+    ] {
+        let mut p = json!({"item": null, "effect": "path.outlineStroke"});
+        p.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        for batch in [false, true] {
+            let (mut s, path) = session_with_rect();
+            if batch {
+                run(&mut s, "command.batch", json!({"commands": [{"command": "effect.apply", "params": p}]}));
+            } else {
+                run(&mut s, "effect.apply", p.clone());
+            }
+            assert_eq!(on_art(&s, path, None, 0), applied, "{p}, batch {batch}");
+            let (command, entry) = s.journal.last().unwrap().clone();
+            let step = if batch { &entry["commands"][0]["params"] } else { &entry };
+            assert_eq!(step.get("defaultOnArt").cloned(), recorded, "{p}, batch {batch}");
+
+            run(&mut s, "edit.undo", json!({}));
+            s.replay(&command, &entry).unwrap();
+            assert_eq!(on_art(&s, path, None, 0), applied, "{p} played, batch {batch}");
+        }
+    }
+}
+
+/// An effect plug-in's own parameter named `onArt` stays when its effect moves to a fill.
+#[test]
+fn a_plugin_effects_own_on_art_moves_with_it() {
+    let (mut s, path) = session_with_rect();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let effect = vectorcraft_doc::Effect { id: "plugin.test.lines".into(), params: json!({"onArt": true}), visible: true };
+    doc.node_mut(path).unwrap().appearance.effects.push(effect);
+    run(&mut s, "effect.move", json!({"ids": [path.0], "from": 0, "fromItem": null, "to": 0, "toItem": 0}));
+    assert_eq!((fx(&s, path, None), on_art(&s, path, Some(0), 0)), (vec![], Some(true)));
 }
 
 /// An Outline Stroke saved without `onArt` opens without it, draws on the path, and stays so when its
@@ -160,6 +215,12 @@ fn a_played_step_has_on_art_on_only_when_it_records_it() {
     let mut explicit = given;
     explicit["params"] = json!({"onArt": true});
     assert!(s.replay("effect.apply", &explicit).is_err());
+
+    // The default doesn't take the place of a value that is no switch, which draws as off.
+    run(&mut s, "edit.undo", json!({}));
+    let malformed = json!({"ids": [path.0], "item": null, "effect": "stylize.scribble", "params": {"onArt": null}, "defaultOnArt": true});
+    s.replay("effect.apply", &malformed).unwrap();
+    assert_eq!(node(&s, path).appearance.effects[0].params["onArt"], Value::Null);
 }
 
 #[test]

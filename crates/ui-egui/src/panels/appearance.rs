@@ -35,7 +35,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
+use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind, ParamRows};
 use craft::ui::patterns::presets::{
     PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetTiles, PresetView,
 };
@@ -48,6 +48,7 @@ use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::appearance::ON_ART;
 use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId};
 
@@ -1149,17 +1150,23 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
     row
 }
 
-/// The values the row of effect `e`, number `k` of list `item`, edits ([`editor_params`]). The `onArt`
-/// of a built-in effect is left out when a selected object doesn't take it there, or when the objects
-/// that share the row in selection `mix` differ in it.
+/// The values the row of effect `e`, number `k` of list `item`, edits ([`editor_params`]). An effect
+/// that takes `onArt` lists it, off when it stores none, except when a selected object doesn't take it
+/// there or when the objects that share the row in selection `mix` differ in it.
 fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k: usize, e: &Effect) -> serde_json::Map<String, Value> {
     let mut values = editor_params(e);
     if vectorcraft_effects::takes_on_art(&e.id) {
+        let on_art = |e: &Effect| e.params.get(ON_ART) == Some(&Value::Bool(true));
         let same = |i: usize, n: &Node| {
-            mix.is_none_or(|mix| mix.shared.effect_in(k, i).and_then(|at| n.appearance.effects.get(at)).is_some_and(|other| other == e))
+            mix.is_none_or(|mix| {
+                let other = mix.shared.effect_in(k, i).and_then(|at| n.appearance.effects.get(at));
+                other.is_some_and(|other| on_art(other) == on_art(e))
+            })
         };
-        if !app.session.appearance_selection().enumerate().all(|(i, n)| n.accepts_on_art(item) && same(i, n)) {
-            values.remove(vectorcraft_doc::appearance::ON_ART);
+        if app.session.appearance_selection().enumerate().all(|(i, n)| n.accepts_on_art(item) && same(i, n)) {
+            values.insert(ON_ART.into(), on_art(e).into());
+        } else {
+            values.remove(ON_ART);
         }
     }
     values
@@ -1238,13 +1245,14 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     }
     // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
     if rows.is_empty() {
-        return stored_params(&effect, values);
+        rows = stored_params(&effect, values);
     }
-    // The dialogs of Scribble and Convert to Shape have no row for `onArt`.
+    // The effect dialogs have no row for `onArt`.
     if vectorcraft_effects::takes_on_art(&e.id)
-        && let Some((key, on)) = values.get_key_value(vectorcraft_doc::appearance::ON_ART)
+        && let Some(on) = values.get(ON_ART).and_then(Value::as_bool)
     {
-        rows.extend(stored_params(&effect, &serde_json::Map::from_iter([(key.clone(), on.clone())])));
+        rows.retain(|row| row.key != ON_ART);
+        rows.push(Param::new(ON_ART, tl!("Apply to Fills and Strokes"), ParamKind::bool(on)));
     }
     rows
 }
