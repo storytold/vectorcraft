@@ -1585,9 +1585,9 @@ mod tests {
             // the font tests, whose own turn could be canceled after the others had started.
             assert_eq!(count(gate, "needs: turn"), gate_groups::GATE_GROUPS.len() + 1);
             assert_eq!((count(font_tests, "needs: turn"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
-            // The groups' steps, the lint job and the font tests.
+            // Each group's job, the lint job and the font tests.
             let mut fonts: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("craft-fonts-ref: ")).collect();
-            assert_eq!(fonts.len(), 3);
+            assert_eq!(fonts.len(), gate_groups::GATE_GROUPS.len() + 2);
             fonts.dedup();
             assert_eq!(fonts.len(), 1, "every job reads the same craft-fonts commit: {fonts:?}");
         }
