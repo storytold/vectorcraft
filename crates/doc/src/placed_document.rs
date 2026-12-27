@@ -651,6 +651,9 @@ impl Document {
             if let Some(stored) = stored.as_object_mut() {
                 stored.insert(name.clone(), size.clone());
             }
+            // The groups use the resources and swatches that were mounted, so they are the document's own.
+            self.placed_reads.mounted = Default::default();
+            self.placed_reads.private_swatches = Default::default();
         }
     }
 
@@ -1291,6 +1294,16 @@ struct MountedNames {
     images: BTreeSet<String>,
 }
 
+/// The names of the resources that mounting placed documents added to a prepared document. A
+/// document can hold resources of its own whose names start with [`RESOURCE_PREFIX`] too: a save
+/// for a version before placed documents writes the art they show with such names.
+#[derive(Clone, Default)]
+struct MountedNames {
+    symbols: BTreeSet<String>,
+    patterns: BTreeSet<String>,
+    images: BTreeSet<String>,
+}
+
 /// How the colors of a placed file's art link to swatches in the document that shows it: a link
 /// to a swatch the document defines the same way stays, and one to a swatch the document defines
 /// differently is dropped, so the color keeps its look.
@@ -1373,6 +1386,72 @@ impl PlacedSwatchLinks {
             }
         }
         out
+    }
+
+    /// Let the links to the swatches of `file` stay that differ from those of `host` only in the
+    /// links that this drops: a tint or a gradient whose base swatch `host` defines differently.
+    /// Links that name a swatch of `host` that `file` lacks are dropped too.
+    fn share_relinked(&mut self, file: &Document, host: &Document) {
+        for w in host.swatches_iter().filter(|w| w.name != REGISTRATION) {
+            self.links.entry(w.name.clone()).or_insert(None);
+        }
+        // A link names the first swatch of its name.
+        let mut seen = BTreeSet::new();
+        let mut waiting: Vec<(&Swatch, &Swatch)> = file
+            .swatches_iter()
+            .filter(|w| seen.insert(w.name.as_str()) && matches!(self.links.get(&w.name), Some(None)))
+            .filter_map(|w| Some((w, host.swatch(&w.name)?)))
+            .filter(|(w, held)| (w.global, w.spot) == (held.global, held.spot))
+            .collect();
+        // A swatch is compared after those it links to. Swatches that link to each other stay dropped.
+        let mut undecided: BTreeSet<&str> = waiting.iter().map(|(w, _)| w.name.as_str()).collect();
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(w, held)| {
+                let (mut paint, mut early) = (w.paint.clone(), false);
+                paint.map_links(&mut |_, link, _| {
+                    early |= link.as_deref().is_some_and(|base| base != w.name && undecided.contains(base));
+                    false
+                });
+                if early {
+                    return true;
+                }
+                undecided.remove(w.name.as_str());
+                // A gradient swatch's paint can name the swatch itself.
+                self.links.insert(w.name.clone(), Some(w.name.clone()));
+                self.relink_paint(&mut paint);
+                if paint != held.paint {
+                    self.links.insert(w.name.clone(), None);
+                }
+                false
+            });
+            if waiting.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Link the colors of `paint` as [`Self::relink`] says. Without private names, the link of a
+    /// gradient to its own swatch too. True when any changed.
+    fn relink_paint(&self, paint: &mut Paint) -> bool {
+        let colors = paint.map_links(&mut |_, link, _| self.relink(link));
+        let gradient = match paint {
+            Paint::Gradient(g) if self.private.is_none() => self.relink(&mut g.swatch),
+            _ => false,
+        };
+        colors | gradient
+    }
+
+    /// The paints of `art` and its subtree linked by [`Self::relink_paint`]; how many changed. The
+    /// art stays shared when none does.
+    fn relink_art(&self, art: &mut Arc<Node>) -> usize {
+        crate::swatches::map_tree(art, &mut |p| {
+            if !matches!(p, Paint::Solid { .. } | Paint::Gradient(_)) {
+                return None;
+            }
+            let mut paint = p.clone();
+            self.relink_paint(&mut paint).then_some(paint)
+        })
     }
 }
 
@@ -2899,11 +2978,10 @@ impl Document {
             };
             // The swatch links go in the art that is mounted.
             let read = if editable { read.map(ReadDocument::editable) } else { read };
-            let links = self.placed_reads.own_swatches.as_ref().zip(read.as_ref()).map(|(own, e)| {
-                let (own, conflicts) = (own.clone(), self.placed_reads.keeps_conflicts);
-                PlacedSwatchLinks::new(&e.doc, &p.key, self, true, move |w| own.get(&w.name).map(|own| own == w).filter(|same| *same || !conflicts))
-            });
+            let own = self.placed_reads.own_swatches.clone();
+            let links = read.as_ref().and_then(|e| self.links_for_mounting(e, &p.key, own.as_deref(), editable));
             let read = match (read, &links) {
+                (Some(e), Some(links)) if own.is_none() => Some(relinked_designs(relinked(e, links), links)),
                 (Some(e), Some(links)) => Some(relinked(e, links)),
                 (read, _) => read,
             };
@@ -2935,9 +3013,15 @@ impl Document {
             if let Some((source, original)) = source.zip(original.as_deref()) {
                 self.bake_alias(source, original, &p.key);
             }
+            let held = self.swatches.len();
             add_resources(self, &e.doc, &p.key, &namespace);
             if let Some(links) = links {
                 relink_resources(self, &namespace, &links);
+                if own.is_none() {
+                    for w in self.swatches.iter_mut().skip(held) {
+                        links.relink_paint(&mut w.paint);
+                    }
+                }
                 let private = links.private_swatches(&e.doc);
                 // Mounting a file again replaces the definitions it gave before.
                 self.swatches.retain(|w| !private.contains_key(&w.name));
@@ -2984,6 +3068,31 @@ impl Document {
             }
         }
         incomplete
+    }
+
+    /// How the colors of `read`, mounted under `key`, link to swatches here. `own`: the document's own
+    /// swatches, once [`Self::separate_placed_swatches`] tells them apart. `editable`: the art is for a
+    /// copy that keeps it. `None` when the links stay as they are.
+    fn links_for_mounting(
+        &self,
+        read: &ReadDocument,
+        key: &str,
+        own: Option<&BTreeMap<String, Swatch>>,
+        editable: bool,
+    ) -> Option<PlacedSwatchLinks> {
+        if let Some(own) = own {
+            let conflicts = self.placed_reads.keeps_conflicts;
+            let agrees = |w: &Swatch| own.get(&w.name).map(|own| own == w).filter(|same| *same || !conflicts);
+            return Some(PlacedSwatchLinks::new(&read.doc, key, self, true, agrees));
+        }
+        if !editable {
+            return None;
+        }
+        // An editable copy keeps the art as the document's own, so its links name the document's
+        // swatches from then on. Those that the files before this one added count.
+        let mut links = PlacedSwatchLinks::new(&read.doc, key, self, false, |w| self.swatch(&w.name).map(|held| held == w));
+        links.share_relinked(&read.doc, self);
+        links.changes().then_some(links)
     }
 
     /// Shows what baking made of the art of the file that `source` mounts under `original`
@@ -3388,22 +3497,37 @@ fn nesting(mut key: &str) -> usize {
 /// `read` with [`ReadDocument::expanded_art`] linked by `links`; the same read when no link changes.
 fn relinked(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocument> {
     let mut art = read.art.clone();
-    match crate::swatches::map_shared_solid_paints(&mut art, &mut |_, link, _| links.relink(link)) {
+    match links.relink_art(&mut art) {
         0 => read,
         _ => Arc::new(ReadDocument { linked: Some(art), ..(*read).clone() }),
     }
 }
 
-/// The colors of the symbols and patterns `d` holds under `prefix` linked by `links`, those of the
-/// symbols' copies without 9-slice guides ([`show_unsliced`]) included. Those of a document placed
-/// in that file are under `placed:<prefix><key>/`, which does not start with `prefix`: they take the
-/// links of their own file.
+/// The colors of the symbols and patterns that mounting added to `d` under `prefix` linked by
+/// `links`, those of the symbols' copies without 9-slice guides ([`show_unsliced`]) included. Those
+/// of a document placed in that file are under `placed:<prefix><key>/`, which does not start with
+/// `prefix`: they take the links of their own file. The document's own resources keep their links,
+/// those under such names included.
 pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLinks) {
     let unsliced = unsliced_name(prefix, "");
-    let symbols = d.symbols.iter_mut().filter(|s| s.name.starts_with(prefix) || s.name.starts_with(&unsliced)).map(|s| &mut s.art);
-    let tiles = d.patterns.iter_mut().filter(|p| p.name.starts_with(prefix)).flat_map(|p| &mut p.art);
+    let mounted = d.placed_reads.mounted.clone();
+    let added = |names: &BTreeSet<String>, name: &String| (name.starts_with(prefix) || name.starts_with(&unsliced)) && names.contains(name);
+    let symbols = d.symbols.iter_mut().filter(|s| added(&mounted.symbols, &s.name)).map(|s| &mut s.art);
+    let tiles = d.patterns.iter_mut().filter(|p| added(&mounted.patterns, &p.name)).flat_map(|p| &mut p.art);
     for art in symbols.chain(tiles) {
-        crate::swatches::map_shared_solid_paints(art, &mut |_, link, _| links.relink(link));
+        links.relink_art(art);
+    }
+}
+
+/// `read` with its graph designs linked by `links`; the same read when no link changes.
+fn relinked_designs(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocument> {
+    let mut designs = read.doc.graph_designs.clone();
+    match designs.iter_mut().map(|g| links.relink_art(&mut g.art)).sum::<usize>() {
+        0 => read,
+        _ => {
+            let doc = Document { graph_designs: designs, ..(*read.doc).clone() };
+            Arc::new(ReadDocument { doc: Arc::new(doc), ..(*read).clone() })
+        }
     }
 }
 
@@ -4070,6 +4194,10 @@ pub(crate) mod tests {
         prime(&p, blob.bytes.clone(), (file, art, frame));
         let mut host = Document::new(200.0, 200.0);
         host.swatches.extend([spot("Clash", white), spot("Same", black), spot("Lost", white)]);
+        // Resources of the document, under names that the file's could have.
+        let kept = "placed:separated-swatches/Kept";
+        host.symbols.push(Symbol { name: kept.into(), art: filled("Clash"), dynamic: false });
+        host.patterns.push(PatternDef::new(kept, vec![filled("Clash")]));
         host.images.insert(p.key.clone(), blob);
         let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
         host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
@@ -4097,12 +4225,23 @@ pub(crate) mod tests {
             }
             let ghost = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Ghost").unwrap();
             assert_eq!(links(&ghost.art), [None]);
+            let symbol = d.symbols.iter().find(|s| s.name == kept).unwrap();
+            for art in [&symbol.art, &d.pattern(kept).unwrap().art[0]] {
+                assert_eq!(links(art), [Some("Clash".to_owned())], "the document's own keeps its link");
+            }
             let private: Vec<_> = d.private_placed_swatches().iter().map(|(key, w)| (key.as_str(), w.name.as_str())).collect();
             assert_eq!(private, [(own, "Own")]);
             assert_eq!(d.swatch(own), Some(&spot(own, black)));
             assert_eq!(d.swatches_iter().filter(|w| w.name == own).count(), 1);
         }
         assert!(host.swatch(own).is_none());
+
+        // The groups an older version gets link to the file's swatch, so it is not dropped.
+        let mut older = mounted.clone();
+        older.placed_as_groups();
+        older.drop_placed_resources();
+        assert_eq!(links(&older.layers[0]), relinked);
+        assert_eq!(older.swatch(own), Some(&spot(own, black)));
 
         *again.swatch_mut(own).unwrap() = spot(own, white);
         again.mount_placed_resources([p]);
@@ -4731,6 +4870,39 @@ pub(crate) mod tests {
         let group = older.node(NodeId(7)).unwrap();
         assert!(matches!(group.kind, NodeKind::Group { .. }));
         assert_eq!(group.appearance.effects, kept);
+    }
+
+    /// A document can hold resources of its own under names that placed documents' take, as a save for
+    /// a version before placed documents writes them. Only the mounted ones are dropped.
+    #[test]
+    fn dropping_mounted_resources_leaves_the_documents_own() {
+        fn give(d: &mut Document, name: &str) {
+            let art = Arc::new(Node::group(NodeId(60), vec![]));
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: art.clone() });
+            d.patterns.push(PatternDef::new(name, vec![art]));
+            d.images.insert(name.into(), ImageBlob::new("image/png", vec![1, 2, 3]));
+        }
+        fn names(d: &Document) -> [Vec<String>; 3] {
+            [
+                d.symbols.iter().map(|s| s.name.clone()).collect(),
+                d.patterns.iter().map(|p| p.name.clone()).collect(),
+                d.images.keys().cloned().collect(),
+            ]
+        }
+        let mut file = Document::new(40.0, 20.0);
+        give(&mut file, "Own");
+        give(&mut file, "Added");
+        let mut d = Document::new(200.0, 200.0);
+        give(&mut d, "placed:doc1-1/Own");
+        let own = names(&d);
+        // Nothing is mounted.
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+        // The file's `Own` has a name that the document uses, and `Added` is mounted.
+        add_resources(&mut d, &file, "doc1-1", &prefix("doc1-1"));
+        assert_eq!(names(&d).map(|names| names.len()), own.each_ref().map(|names| names.len() + 1));
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
     }
 
     #[test]

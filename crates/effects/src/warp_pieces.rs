@@ -21,9 +21,10 @@ use crate::clip::{clip_outline_for_output, convex_intersection, signed_area};
 /// Piece `n` of a mesh-warped image with the triangle that cuts its image (a clipping path or the
 /// art of an opacity mask) widened by `reach` points along both axes, each way. It reaches past the
 /// image's own frame only as far as the triangle does, so the image's outer edges stay. `None` when
-/// `n` is not such a piece, or its image or the triangle has been changed.
+/// `n` is not such a piece, its image or the triangle has been changed, or it holds other art too.
 pub fn widened_warp_piece(n: &Node, reach: f64) -> Option<Node> {
-    let t = piece_triangle(n)?;
+    // A wider triangle would show more of the other art.
+    let t = piece_triangle(n).filter(|_| !holds_other_art(n))?;
     let wide = convex_intersection(&around(&t, reach), &piece_frame(n, &t)?);
     with_shape(n, &wide)
 }
@@ -33,9 +34,12 @@ pub fn widened_warp_piece(n: &Node, reach: f64) -> Option<Node> {
 /// piece that meets a pixel on the image's outer edge fills that pixel, and the outline alone gives
 /// the edge its coverage. It stops at the sides of the frame that `within` names
 /// ([`warp_pieces_edge_over`]). A piece whose image is placed too small to widen comes back as it is,
-/// so it is drawn with the others.
+/// so it is drawn with the others. `None` for the pieces that [`widened_warp_piece`] leaves alone too.
 pub fn spread_warp_piece(n: &Node, reach: f64, within: Sides) -> Option<Node> {
     let NodeKind::Image(im) = &n.warp_piece_image()?.kind else { return None };
+    if holds_other_art(n) {
+        return None;
+    }
     if too_small_to_widen(im.xf) {
         // Wound as the wider pieces are.
         let mut t = stored_triangle(n)?;
@@ -435,13 +439,20 @@ pub fn warp_pieces_edge_over(pieces: &[Arc<Node>], images: &[Option<usize>], rea
 }
 
 /// Is `n` a piece of a mesh-warped image that shows nothing: the warp squeezed its image to a line
-/// or a point, and its clipping path has no paint of its own?
+/// or a point, its clipping path has no paint of its own, and it holds no other art?
 pub fn collapsed_warp_piece(n: &Node) -> bool {
     collapsed_image(n)
+        && !holds_other_art(n)
         && n.children().and_then(|c| c.first()).is_none_or(|clip| {
             let paint = clip.clip_paint();
             paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()
         })
+}
+
+/// Does the clip group of piece `n` of a mesh-warped image show more than its image, as when art was
+/// moved into it?
+fn holds_other_art(n: &Node) -> bool {
+    n.children().is_some_and(|c| c.iter().skip(2).any(|c| c.visible))
 }
 
 /// Did the warp squeeze the image of piece `n` to a line or a point?
@@ -602,6 +613,12 @@ mod tests {
             ImageObject { key: "k".into(), width: 8, height: 8, xf: Affine::scale(5.0), link: None, placement: Default::default(), pixels: None };
         let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
         mesh_warp_image(&n, &im, &|p| p, 4, false, masked).children().unwrap().to_vec()
+    }
+
+    /// A black square that reaches past the triangles of [`pieces`] around it.
+    fn square() -> Node {
+        let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(NodeId(90), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), paint)
     }
 
     #[test]
@@ -810,6 +827,10 @@ mod tests {
         let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         Arc::make_mut(&mut painted.children_mut().unwrap()[0]).appearance = paint.into();
         assert!(!collapsed_warp_piece(&painted));
+        // So does other art that was moved into the piece.
+        let mut filled = (*bent(&|p| Point::new(p.x, 3.0), Affine::scale(5.0), false)[0]).clone();
+        filled.children_mut().unwrap().push(Arc::new(square()));
+        assert!(!collapsed_warp_piece(&filled));
     }
 
     #[test]
@@ -963,5 +984,25 @@ mod tests {
         *path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
         assert!(widened_warp_piece(&reshaped, 1.0).is_none());
         assert!(spread_warp_piece(&reshaped, 1.0, Sides::default()).is_none());
+        // Other art in the piece would show past the triangle.
+        let mut filled = (*piece).clone();
+        filled.children_mut().unwrap().push(Arc::new(square()));
+        assert!(widened_warp_piece(&filled, 1.0).is_none());
+        assert!(spread_warp_piece(&filled, 1.0, Sides::default()).is_none());
+        // Hidden art shows nothing there.
+        Arc::make_mut(&mut filled.children_mut().unwrap()[2]).visible = false;
+        assert!(widened_warp_piece(&filled, 1.0).is_some());
+    }
+
+    #[test]
+    fn a_piece_that_holds_other_art_keeps_its_place_in_the_image() {
+        // The first piece of the second copy starts that copy, and the pieces beside it stop there.
+        let mut copies = pieces(false);
+        copies.extend(pieces(false));
+        let (images, sides) = (warp_piece_images(&copies), edges(&copies, 1.0));
+        assert_eq!(images[32], Some(1));
+        Arc::make_mut(&mut copies[32]).children_mut().unwrap().push(Arc::new(square()));
+        assert_eq!(warp_piece_images(&copies), images);
+        assert_eq!(edges(&copies, 1.0), sides);
     }
 }

@@ -5064,7 +5064,8 @@ mod tests {
 
     /// The mask in the art of a placed file's symbol makes 60 copies that a Pathfinder effect unites.
     /// The copies come out of the object limit with the 60 other objects of the art, though the mask
-    /// that is left has few objects.
+    /// that is left has few objects. When the mask and the art fit the limit only one at a time, the
+    /// instance stays as it is and the limit is reported.
     #[test]
     fn objects_a_mask_in_symbol_art_makes_and_loses_count() {
         use crate::tests_links::{Folder, place, session, write};
@@ -5093,7 +5094,7 @@ mod tests {
         s.execute("object.scale", &json!({"sx": 160})).unwrap();
         let d = s.doc().unwrap().doc.with_placed_art().into_owned();
         let n = d.node(id).unwrap().clone();
-        let mut sc = Scratch::new(d, Default::default());
+        let mut sc = Scratch::new(d.clone(), Default::default());
         let budget = sc.symbol_nodes_left;
 
         let plain = sc.plain(&n);
@@ -5102,6 +5103,19 @@ mod tests {
         assert!(plain.count_with_masks() < 90, "the copies are united: {} objects", plain.count_with_masks());
         let used = budget - sc.symbol_nodes_left;
         assert!(used >= 120, "{used} objects taken from the limit");
+
+        for (limit, refused) in [(used, false), (used - 1, true)] {
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.symbol_nodes_left = limit;
+
+            let plain = sc.plain(&n);
+
+            let mut instances = 0;
+            plain.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!(instances, usize::from(refused), "{limit} of {used} objects");
+            assert_eq!(sc.live_refused, refused, "{limit} of {used} objects");
+            assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), refused.then_some(TOO_MANY_MASK_OBJECTS));
+        }
     }
 
     /// A placed file has a small opacity mask on the left page and one past the object limit on the

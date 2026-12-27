@@ -706,11 +706,6 @@ pub fn map_node_solid_paints(n: &mut Node, f: &mut LinkFn) -> usize {
     map_node_paints(n, &mut relink(f))
 }
 
-/// [`map_node_solid_paints`] for a shared node, which stays shared when no paint changes.
-pub fn map_shared_solid_paints(n: &mut Arc<Node>, f: &mut LinkFn) -> usize {
-    map_tree(n, &mut relink(f))
-}
-
 /// [`Document::map_paints`] for art a document keeps outside its trees, such as the art of a brush:
 /// `f` applied to every paint of `n` and its subtree (opacity masks included). Only the nodes
 /// holding a changed paint are copied. Returns the number of changed paints.
@@ -729,7 +724,7 @@ pub fn map_shared_paints(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     map_tree(n, f)
 }
 
-fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+pub(crate) fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
             *n = Arc::new(new);

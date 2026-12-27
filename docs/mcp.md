@@ -22271,7 +22271,10 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   share. Each blend counts there with its own objects and the most that its steps can hold. In a graph design it also
   keeps them when its steps could take the design past 2,000 objects or when one of its objects also shows a placed
   document's art, in an opacity mask or clipped by another object. The region it clips to then changes when its objects
-  are turned to different angles.
+  are turned to different angles. When a design would hold more than 2,000 objects all the same, opening the saved file
+  drops it. The symbols, patterns and images that the art uses are saved under names that start with `placed:`. Later
+  saves of the opened file keep them, in every version. A color of the art that links to a swatch the document defines
+  differently is saved without the link.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one

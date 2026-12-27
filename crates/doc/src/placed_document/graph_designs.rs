@@ -16,18 +16,18 @@ pub(super) struct PlacedDesigns(BTreeMap<String, Names>);
 
 impl PlacedDesigns {
     /// Copy the designs that the graphs of the files read for `d` name into `d`, which
-    /// [`Document::with_editable_placed_art`] prepared, and rename those that the graphs in the files'
-    /// symbols and patterns name. A design that differs from the one `d` has under its name gets a free
-    /// name (`Coin 2`), as does one whose name a graph of `d` gives for a design that `d` lacks. A graph
-    /// lets go of a design that is not copied when `d` has another under its name.
+    /// [`Document::with_editable_placed_art`] prepared, and rename those that the graphs in the symbols
+    /// and patterns that the files added to `d` name. A design that differs from the one `d` has under
+    /// its name gets a free name (`Coin 2`), as does one whose name a graph of `d` gives for a design
+    /// that `d` lacks. A graph lets go of a design that is not copied when `d` has another under its name.
     pub(super) fn join(d: &mut Document) -> Self {
         let files = d.placed_reads.files.clone();
-        let reads = || files.iter().filter_map(|(key, read)| Some((key, read.as_deref()?)));
-        let used: Vec<_> = reads().map(|(key, read)| (key, read, named(read))).filter(|(_, _, names)| !names.is_empty()).collect();
+        let reads = files.iter().filter_map(|(key, read)| Some((key, read.as_deref()?)));
+        let used: Vec<_> = reads.map(|(key, read)| (key, read, named(read))).filter(|(_, _, names)| !names.is_empty()).collect();
         if used.is_empty() {
             return Self(BTreeMap::new());
         }
-        let lacking = lacking(d, reads());
+        let lacking = lacking(d);
         let mut all = BTreeMap::new();
         let mut left = vec![];
         for (key, read, used) in used {
@@ -86,27 +86,26 @@ fn designs_in<'a>(n: &'a Node, f: &mut impl FnMut(&'a str)) {
     });
 }
 
-/// The names that the symbols, with their copies without 9-slice guides, and the patterns of the
-/// placed file of `key` have in prepared document `d`.
+/// The names of the symbols, with their copies without 9-slice guides, and the patterns that the
+/// placed file of `key` added to prepared document `d`. Not those of the file that `d` already had
+/// one of its own for.
 fn resources(d: &Document, key: &str, read: &ReadDocument) -> [BTreeSet<String>; 2] {
     let prefix = d.placed_prefix(key);
-    let symbols = read.doc.symbols.iter().flat_map(|s| [format!("{prefix}{}", s.name), unsliced_name(&prefix, &s.name)]).collect();
-    [symbols, read.doc.patterns.iter().map(|p| format!("{prefix}{}", p.name)).collect()]
+    let mounted = &d.placed_reads.mounted;
+    let symbols = read.doc.symbols.iter().flat_map(|s| [format!("{prefix}{}", s.name), unsliced_name(&prefix, &s.name)]);
+    let patterns = read.doc.patterns.iter().map(|p| format!("{prefix}{}", p.name));
+    [symbols.filter(|name| mounted.symbols.contains(name)).collect(), patterns.filter(|name| mounted.patterns.contains(name)).collect()]
 }
 
-/// The designs that graphs of `d` itself, not those of the placed `files`, name and `d` does not have.
-fn lacking<'a>(d: &Document, files: impl Iterator<Item = (&'a String, &'a ReadDocument)>) -> BTreeSet<String> {
-    let [mut symbols, mut patterns] = [BTreeSet::new(), BTreeSet::new()];
-    for (key, read) in files {
-        let [s, p] = resources(d, key, read);
-        symbols.extend(s);
-        patterns.extend(p);
-    }
+/// The designs that graphs of prepared document `d` itself, not those of the placed files, name and
+/// `d` does not have.
+fn lacking(d: &Document) -> BTreeSet<String> {
+    let mounted = &d.placed_reads.mounted;
     let own = d
         .layers
         .iter()
-        .chain(d.symbols.iter().filter(|s| !symbols.contains(&s.name)).map(|s| &s.art))
-        .chain(d.patterns.iter().filter(|p| !patterns.contains(&p.name)).flat_map(|p| &p.art))
+        .chain(d.symbols.iter().filter(|s| !mounted.symbols.contains(&s.name)).map(|s| &s.art))
+        .chain(d.patterns.iter().filter(|p| !mounted.patterns.contains(&p.name)).flat_map(|p| &p.art))
         .chain(d.mounted_art.iter().map(|(n, _)| n));
     let mut names = BTreeSet::new();
     for art in own {
@@ -193,7 +192,7 @@ fn same(a: &Node, b: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, Rect, shapes};
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::{Color, Gradient, GradientPaint, Paint, Swatch};
 
     use super::super::{PageBox, PlacedDocument, prime};
     use super::*;
@@ -368,6 +367,126 @@ mod tests {
         let d = older(d, vec![placed_node(10, "older-lacking")]);
         assert_eq!(held(&d), ["Coin 2"]);
         assert_eq!(designs(&d.layers[0]), ["Coin 2", "Coin 2", "Coin", "Coin"]);
+    }
+
+    /// A symbol and a pattern of the document whose names a placed file's would take, as a file saved
+    /// for an older version holds them, keep naming the document's designs, also one it lacks. Those
+    /// that the file adds name the file's.
+    #[test]
+    fn graphs_in_the_documents_own_placed_resources_keep_their_designs() {
+        let chart = |name: &str| Symbol { dynamic: false, name: name.into(), art: Arc::new(graph("Coin", "Gone")) };
+        let tile = |name: &str| PatternDef::new(name, vec![Arc::new(graph("Coin", "Gone"))]);
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs = ["Coin", "Gone"].map(|name| design(name, square(Color::BLACK))).to_vec();
+        file.symbols = ["Chart", "Added"].map(chart).to_vec();
+        file.patterns = ["Tile", "Added"].map(tile).to_vec();
+        for in_symbol in [true, false] {
+            let mut d = Document::new(200.0, 200.0);
+            d.graph_designs.push(design("Coin", square(Color::WHITE)));
+            let own = if in_symbol {
+                d.symbols.push(chart("placed:older-own/Chart"));
+                "Chart"
+            } else {
+                d.patterns.push(tile("placed:older-own/Tile"));
+                "Tile"
+            };
+            give(&mut d, ["older-own"; 2], file.clone(), vec![graph("Coin", "Gone")]);
+            let d = older(d, vec![placed_node(10, "older-own")]);
+            assert_eq!(held(&d), ["Coin", "Coin 2", "Gone 2"], "{own}");
+            assert_eq!(designs(&d.layers[0]), ["Coin 2", "Gone 2"], "{own}");
+            let symbols = d.symbols.iter().map(|s| (&s.name, &s.art));
+            let named = symbols.chain(d.patterns.iter().map(|p| (&p.name, &p.art[0]))).map(|(name, art)| (name.clone(), designs(art)));
+            let want = ["Chart", "Added", "Tile", "Added"].map(|name| {
+                let names = if name == own { ["Coin", "Gone"] } else { ["Coin 2", "Gone 2"] };
+                (format!("placed:older-own/{name}"), names.map(str::to_owned).to_vec())
+            });
+            assert_eq!(named.collect::<Vec<_>>(), want, "{own}");
+        }
+    }
+
+    /// Colors of a placed file that link to a swatch the document defines differently keep their look
+    /// without the link in a save for an older version: in the file's art, symbols, patterns and
+    /// designs, and in the swatches it brings. The other links stay, also when the file is placed twice.
+    #[test]
+    fn placed_colors_do_not_link_to_other_swatches_of_the_document() {
+        fn links(n: &Node) -> Vec<String> {
+            let mut names = vec![];
+            walk_all(n, &mut |c| {
+                for item in &c.appearance.items {
+                    match item.paint() {
+                        Paint::Solid { swatch, .. } => names.push(swatch.clone()),
+                        Paint::Gradient(g) => names.extend([g.swatch.clone(), g.gradient.stops[0].swatch.clone()]),
+                        _ => {}
+                    }
+                }
+            });
+            names.into_iter().map(|name| name.unwrap_or_else(|| "-".into())).collect()
+        }
+        let linked = |name: &str| Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 };
+        let gradient = |name: Option<&str>, base: Option<&str>| {
+            let mut paint = GradientPaint::new(Gradient::default());
+            paint.swatch = name.map(str::to_owned);
+            paint.gradient.stops[0].set_color(Color::BLACK, base.map(|base| (base.to_owned(), 1.0)));
+            Paint::Gradient(Box::new(paint))
+        };
+        let swatch = |name: &str, paint: Paint| Swatch { name: name.into(), paint, global: true, spot: false };
+        let filled = |paint: Paint| Arc::new(Node { appearance: Appearance::basic(paint, Paint::None, 0.0).into(), ..square(Color::BLACK) });
+        let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+
+        let mut file = Document::new(40.0, 20.0);
+        file.swatches.extend([
+            swatch("Ink", black.clone()),
+            swatch("Same", black.clone()),
+            swatch("New", black.clone()),
+            swatch("Tint", linked("Ink")),
+            swatch("Shade", linked("Ink")),
+            swatch("Fade", gradient(None, Some("Ink"))),
+            swatch("Blend", gradient(None, Some("Same"))),
+        ]);
+        let paints = [
+            linked("Ink"),
+            linked("Same"),
+            linked("New"),
+            linked("Tint"),
+            linked("Shade"),
+            gradient(Some("Fade"), Some("Ink")),
+            gradient(Some("Blend"), Some("Same")),
+            // The file has no such swatch, and the document has one.
+            linked("Lost"),
+        ];
+        let colors = Node::group(NodeId(0), paints.into_iter().map(filled).collect());
+        file.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(colors.clone()) });
+        file.patterns.push(PatternDef::new("Tile", vec![Arc::new(colors.clone())]));
+        file.graph_designs.push(design("Coin", colors.clone()));
+
+        let mut d = Document::new(200.0, 200.0);
+        // The document holds `Shade` as this save would bring it, without the link to `Ink`.
+        d.swatches.extend([
+            swatch("Ink", white.clone()),
+            swatch("Same", black.clone()),
+            swatch("Shade", black.clone()),
+            swatch("Fade", white.clone()),
+            swatch("Lost", white.clone()),
+        ]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node { id: NodeId(30), ..(*filled(linked("Ink"))).clone() }).unwrap();
+        for key in ["older-inks", "older-inks-again"] {
+            give(&mut d, [key; 2], file.clone(), vec![graph("Coin", "Coin"), colors.clone()]);
+        }
+        let d = older(d, vec![placed_node(10, "older-inks"), placed_node(11, "older-inks-again")]);
+
+        let want = ["-", "Same", "New", "Tint", "Shade", "-", "-", "Blend", "Same", "-"];
+        assert_eq!(links(&d.layers[0]), [&want[..], &want[..], &["Ink"]].concat());
+        for key in ["older-inks", "older-inks-again"] {
+            let badge = d.symbols.iter().find(|s| s.name == format!("placed:{key}/Badge")).unwrap();
+            assert_eq!(links(&badge.art), want, "symbol of {key}");
+            assert_eq!(links(&d.pattern(&format!("placed:{key}/Tile")).unwrap().art[0]), want, "pattern of {key}");
+        }
+        assert_eq!(held(&d), ["Coin"]);
+        assert_eq!(links(&d.graph_designs[0].art), want);
+        let paint = |name: &str| d.swatch(name).unwrap().paint.clone();
+        assert_eq!(["Ink", "Tint", "New"].map(paint), [white, black.clone(), black]);
+        assert_eq!(paint("Blend"), gradient(None, Some("Same")));
     }
 
     /// The free name of a design is no longer than a design's name can be.

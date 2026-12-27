@@ -857,7 +857,8 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool, desig
     (used, src_brushes, families, dimension_families)
 }
 
-/// The names of the symbols of `src` that `nodes` use, directly or through other resources.
+/// The names of the symbols of `src` that `nodes` use, directly or through other resources, graph
+/// designs included.
 pub(super) fn used_symbols(src: &Document, nodes: &mut [Node]) -> BTreeSet<String> {
     collect_resources(src, nodes, false, true).0.symbols.into_iter().collect()
 }
@@ -1413,18 +1414,10 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
             dst.swatches.push(swatch.clone());
         }
     }
-    let mut brushes = vectorcraft_brush::library(dst);
-    let had = brushes.len();
-    for name in &used.brushes {
-        if !brushes.iter().any(|b| b.name == *name)
-            && let Some(brush) = src_brushes.iter().find(|b| b.name == *name)
-        {
-            brushes.push(brush.clone());
-        }
-    }
-    if brushes.len() > had {
-        vectorcraft_brush::store(dst, &brushes);
-    }
+    let held = vectorcraft_brush::library(dst);
+    let lacks = |name: &&String| !held.iter().any(|b| b.name == **name);
+    let brushes: Vec<Brush> = used.brushes.iter().filter(lacks).filter_map(|name| src_brushes.iter().find(|b| b.name == *name)).cloned().collect();
+    vectorcraft_brush::append(dst, &brushes);
     let named =
         |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
     let fonts: Vec<CompositeFont> = families.union(&dimension_families).filter_map(named).cloned().collect();
